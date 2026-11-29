@@ -176,7 +176,7 @@ mod session_v3_g3b {
         assert_eq!(
             db.execute(
                 "UPDATE session_wal_records SET bytes=x'ff' WHERE session_ref=?1 AND seq=?2",
-                rusqlite::params![id.as_slice(), plan.last_seq]
+                rusqlite::params![id.as_slice(), i64::try_from(plan.last_seq).unwrap()]
             )
             .unwrap(),
             1
@@ -339,10 +339,13 @@ mod session_v3_g3b_import {
         } else {
             imported.unwrap();
             let count = |kind| {
-                db.query_row(
-                    "SELECT COUNT(*) FROM import_writes WHERE kind=?1",
-                    [kind],
-                    |r| r.get::<_, u64>(0),
+                u64::try_from(
+                    db.query_row(
+                        "SELECT COUNT(*) FROM import_writes WHERE kind=?1",
+                        [kind],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap(),
                 )
                 .unwrap()
             };
@@ -356,10 +359,10 @@ mod session_v3_g3b_import {
             let seqs: Vec<u64> = db
                 .prepare("SELECT seq FROM import_writes WHERE kind='wal' ORDER BY seq")
                 .unwrap()
-                .query_map([], |r| r.get(0))
+                .query_map([], |r| r.get::<_, i64>(0))
                 .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
+                .map(|row| u64::try_from(row.unwrap()).unwrap())
+                .collect();
             assert_eq!(seqs, ((held + 1)..=7).collect::<Vec<_>>());
             assert_eq!(
                 session::records::decode(&local.read_session_wal(id, 1, 7).unwrap()).unwrap(),
@@ -454,7 +457,7 @@ mod session_v3_g3b_compaction {
         trim(store, id, 320);
         let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
         let below = || {
-            db.query_row("SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND end_offset<=320", [id.as_slice()], |r| r.get::<_,u64>(0)).unwrap()
+            db.query_row("SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND end_offset<=320", [id.as_slice()], |r| r.get::<_,i64>(0)).unwrap()
         };
         let held_below = below();
         assert_eq!(held_below, 8);
@@ -1033,7 +1036,7 @@ mod session_v3_g3b_ancestry {
         let snapshot = path.join("delayed-journal.db");
         {
             let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
-            let busy: u64 = db
+            let busy: i64 = db
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(busy, 0);

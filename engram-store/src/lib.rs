@@ -35,6 +35,8 @@ use std::collections::BTreeMap;
 
 mod retention;
 pub use retention::*;
+mod sql_integer;
+use sql_integer::{get_optional_unsigned, get_unsigned, sql_u64};
 mod enrollment;
 mod generation_skip;
 pub use generation_skip::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
@@ -124,15 +126,6 @@ fn decode_entry_references(bytes: Vec<u8>) -> Result<BTreeMap<String, u64>, rusq
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(14, Type::Blob, Box::new(error)))
 }
 
-fn sql_u64<T: TryInto<i64>>(value: T) -> Result<i64, rusqlite::Error>
-where
-    T::Error: std::error::Error + Send + Sync + 'static,
-{
-    value
-        .try_into()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
 // Payload pruning must not rewind either the allocator or the admission head.
 const SESSION_WAL_HEAD_SQL: &str = "SELECT MAX(COALESCE((SELECT MAX(seq) FROM session_wal_records WHERE session_ref=?1),0),COALESCE((SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1),0),COALESCE((SELECT floor FROM session_sequence_floors WHERE session_ref=?1),0))";
 
@@ -140,30 +133,30 @@ const GENERATION_COLUMNS: &str = "device_seq, pub_id, commit_hash, manifest_obje
 
 fn decode_generation(r: &rusqlite::Row<'_>) -> Result<GenerationRow, rusqlite::Error> {
     Ok(GenerationRow {
-        device_seq: r.get(0)?,
+        device_seq: get_unsigned(r, 0)?,
         pub_id: fixed_bytes(r.get(1)?, "generation pub_id must be 16 bytes")?,
         commit_hash: fixed_bytes(r.get(2)?, "generation hash must be 32 bytes")?,
         manifest_object_id: fixed_bytes(r.get(3)?, "generation manifest id must be 16 bytes")?,
         key_epoch: r.get(4)?,
         chunk_policy: ChunkPolicy::parse(&r.get::<_, String>(5)?)?,
-        entry_count: r.get(6)?,
-        staged_bytes: r.get(7)?,
-        uploaded_bytes: r.get(8)?,
-        uploaded_objects: r.get(9)?,
+        entry_count: get_unsigned(r, 6)?,
+        staged_bytes: get_unsigned(r, 7)?,
+        uploaded_bytes: get_optional_unsigned(r, 8)?,
+        uploaded_objects: get_optional_unsigned(r, 9)?,
         capture_skips: r
             .get::<_, Option<Vec<u8>>>(10)?
             .map(decode_capture_skips)
             .transpose()?,
-        created_at: r.get(11)?,
+        created_at: get_unsigned(r, 11)?,
         published: r.get(12)?,
-        generation_closure_objects: r.get(13)?,
+        generation_closure_objects: get_optional_unsigned(r, 13)?,
         generation_closure_entries: r
             .get::<_, Option<Vec<u8>>>(14)?
             .map(decode_entry_references)
             .transpose()?,
-        reused_objects: r.get(15)?,
-        new_objects: r.get(16)?,
-        new_bytes: r.get(17)?,
+        reused_objects: get_optional_unsigned(r, 15)?,
+        new_objects: get_optional_unsigned(r, 16)?,
+        new_bytes: get_optional_unsigned(r, 17)?,
         entry_new: r
             .get::<_, Option<Vec<u8>>>(18)?
             .map(decode_generation_entry_new)
@@ -3221,7 +3214,7 @@ impl EngramStore {
                 COALESCE((SELECT unpublished FROM generation_status_counts WHERE singleton=1),0),
                 (SELECT device_seq FROM generations WHERE published=1 ORDER BY device_seq DESC LIMIT 1),
                 (SELECT published_at FROM generations WHERE published=1 ORDER BY published_at DESC LIMIT 1)", [], |r| Ok(GenerationStats {
-                staged:r.get(0)?, staged_unpublished:r.get(1)?, last_published:r.get(2)?, last_publish_unix:r.get(3)?,
+                staged:get_unsigned(r, 0)?, staged_unpublished:get_unsigned(r, 1)?, last_published:get_optional_unsigned(r, 2)?, last_publish_unix:get_optional_unsigned(r, 3)?,
             }))
         }).map_err(Into::into)
     }
@@ -3304,7 +3297,7 @@ impl EngramStore {
                 "SELECT slab_object_id, dead_since_ms FROM page_db_slab_deaths WHERE entry_id = ?1 ORDER BY slab_object_id"
             )?;
             let times = statement.query_map([entry_id], |row| {
-                Ok((fixed_bytes::<16>(row.get(0)?, "slab object id must be 16 bytes")?, row.get(1)?))
+                Ok((fixed_bytes::<16>(row.get(0)?, "slab object id must be 16 bytes")?, get_unsigned(row, 1)?))
             })?.collect();
             times
         }).map_err(Into::into)
@@ -3347,7 +3340,7 @@ impl EngramStore {
                 for capture in &deaths.captured {
                     let mut statement = conn.prepare("SELECT slab_object_id, dead_since_ms FROM page_db_slab_deaths WHERE entry_id = ?1")?;
                     let previous: std::collections::BTreeMap<[u8; 16], u64> = statement.query_map([&capture.entry_id], |row| {
-                        Ok((fixed_bytes::<16>(row.get(0)?, "slab object id must be 16 bytes")?, row.get(1)?))
+                        Ok((fixed_bytes::<16>(row.get(0)?, "slab object id must be 16 bytes")?, get_unsigned(row, 1)?))
                     })?.collect::<Result<_, _>>()?;
                     conn.execute("DELETE FROM page_db_slab_deaths WHERE entry_id = ?1", [&capture.entry_id])?;
                     for slab in &capture.dead_slabs {
@@ -3420,8 +3413,8 @@ impl EngramStore {
     ) -> Result<Option<GenerationRetirementTombstone>, EngramStoreError> {
         self.inner.with_conn(|conn| {
             conn.query_row("SELECT device_seq,pub_id,commit_hash,retired_at,cause FROM generation_retirement_tombstones WHERE commit_hash=?1", params![commit_hash], |r| Ok(GenerationRetirementTombstone {
-                device_seq:r.get(0)?, pub_id:fixed_bytes(r.get(1)?, "retired pub_id")?,
-                commit_hash:fixed_bytes(r.get(2)?, "retired commit_hash")?, retired_at:r.get(3)?, cause:r.get(4)?,
+                device_seq:get_unsigned(r, 0)?, pub_id:fixed_bytes(r.get(1)?, "retired pub_id")?,
+                commit_hash:fixed_bytes(r.get(2)?, "retired commit_hash")?, retired_at:get_unsigned(r, 3)?, cause:r.get(4)?,
             })).optional()
         }).map_err(Into::into)
     }
@@ -4001,7 +3994,7 @@ impl EngramStore {
             let mut stmt = conn.prepare(&format!("SELECT {GENERATION_COLUMNS} FROM generations WHERE published=1 ORDER BY device_seq DESC LIMIT ?1"))?;
             let mut recent = stmt.query_map(params![limit], decode_generation)?.collect::<Result<Vec<_>, _>>()?;
             recent.reverse();
-            let (sample_count, invalid) = conn.query_row("SELECT sample_count, invalid_intervals != 0 FROM published_history_summary WHERE singleton=1", [], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, bool>(1)?))).optional()?.unwrap_or((0, false));
+            let (sample_count, invalid) = conn.query_row("SELECT sample_count, invalid_intervals != 0 FROM published_history_summary WHERE singleton=1", [], |r| Ok((get_unsigned(r, 0)?, r.get::<_, bool>(1)?))).optional()?.unwrap_or((0, false));
             Ok(PublishedHistory { recent, sample_count, intervals_valid: !invalid })
         }).map_err(Into::into)
     }
@@ -6097,7 +6090,7 @@ impl EngramStore {
                         AND excluded.roots = session_protected_unions.roots)",
                 params![session_ref, token_object_id, sql_u64(token_seq)?, roots_wire],
             )?;
-            let stored = conn.query_row("SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1", params![session_ref], |r| Ok((r.get::<_, Vec<u8>>(0)?,r.get::<_, u64>(1)?,r.get::<_, Vec<u8>>(2)?)))?;
+            let stored = conn.query_row("SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1", params![session_ref], |r| Ok((r.get::<_, Vec<u8>>(0)?,get_unsigned(r, 1)?,r.get::<_, Vec<u8>>(2)?)))?;
             if stored != (token_object_id.to_vec(), token_seq, roots_wire) {
                 return Err(store_conflict("session protected union would regress or change binding"));
             }
@@ -6136,7 +6129,7 @@ impl EngramStore {
             let stored = conn.query_row(
                 "SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1",
                 params![expected.session_ref],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u64>(1)?, row.get::<_, Vec<u8>>(2)?)),
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, get_unsigned(row, 1)?, row.get::<_, Vec<u8>>(2)?)),
             ).optional()?;
             if stored != Some((expected.token_object_id.to_vec(), expected.token_seq, expected_roots.clone())) {
                 return Err(store_conflict("takeover protected union snapshot changed"));
@@ -6225,7 +6218,7 @@ impl EngramStore {
             let stored = conn.query_row(
                 "SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1",
                 params![expected.session_ref],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u64>(1)?, row.get::<_, Vec<u8>>(2)?)),
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, get_unsigned(row, 1)?, row.get::<_, Vec<u8>>(2)?)),
             ).optional()?;
             if stored != Some((expected.token_object_id.to_vec(), expected.token_seq, expected_roots.clone())) {
                 return Err(store_conflict("confirmed protected union snapshot changed"));
@@ -6263,7 +6256,7 @@ impl EngramStore {
                    UNION ALL SELECT completed_token_seq FROM writer_fold_watermarks WHERE session_ref=?1
                    UNION ALL SELECT 0)",
                 params![expected.session_ref],
-                |row| row.get(0),
+                |row| get_unsigned(row, 0),
             )?;
             if confirmed > token_seq || confirmed >= expected.token_seq {
                 return Err(store_conflict("confirmed protected union would overwrite confirmed binding"));
@@ -6639,7 +6632,7 @@ impl EngramStore {
             }).transpose()?;
             if plan.as_ref().map(|plan| plan.token_header_hash) != pending_header { return Err(store_conflict("pending fold changed during root recovery")); }
             if let Some(plan) = &plan {
-                let union: Option<(Vec<u8>, u64)> = conn.query_row("SELECT token_object_id,token_seq FROM session_protected_unions WHERE session_ref=?1", params![session_ref], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+                let union: Option<(Vec<u8>, u64)> = conn.query_row("SELECT token_object_id,token_seq FROM session_protected_unions WHERE session_ref=?1", params![session_ref], |row| Ok((row.get(0)?,get_unsigned(row, 1)?))).optional()?;
                 // A pending fold now keeps its planned union outside this table.
                 // Preserve an older confirmed binding while rebuilding; only a
                 // legacy speculative binding at the refused sequence needs removal.
@@ -8610,7 +8603,7 @@ mod tests {
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "UPDATE generations SET key_epoch=4294967296 WHERE device_seq=?1",
-                    params![seq],
+                    params![sql_u64(seq)?],
                 )?;
                 Ok(())
             })
@@ -9266,11 +9259,11 @@ mod tests {
             for table in ["staging_journal","dedup_map","retired_roots"] {
                 assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", params![table], |r| r.get::<_, bool>(0))?);
             }
-            assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_table_info('generation_retirement_tombstones') WHERE name LIKE 'landed_%'", [], |r| r.get::<_, u64>(0))?, 0);
-            assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_table_info('lease_state') WHERE name='classification_blob'", [], |r| r.get::<_, u64>(0))?, 0);
-            assert_eq!(conn.query_row("SELECT captured_through FROM generation_seq_watermark", [], |r| r.get::<_, u64>(0))?, 2);
-            assert_eq!(conn.query_row("SELECT COUNT(*) FROM generation_retirement_tombstones", [], |r| r.get::<_, u64>(0))?, 1);
-            assert_eq!(conn.query_row("SELECT COUNT(*) FROM restore_unit_runs", [], |r| r.get::<_, u64>(0))?, 100);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_table_info('generation_retirement_tombstones') WHERE name LIKE 'landed_%'", [], |r| r.get::<_, i64>(0))?, 0);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_table_info('lease_state') WHERE name='classification_blob'", [], |r| r.get::<_, i64>(0))?, 0);
+            assert_eq!(conn.query_row("SELECT captured_through FROM generation_seq_watermark", [], |r| r.get::<_, i64>(0))?, 2);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM generation_retirement_tombstones", [], |r| r.get::<_, i64>(0))?, 1);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM restore_unit_runs", [], |r| r.get::<_, i64>(0))?, 100);
             assert_eq!(conn.query_row("SELECT chunk_blob FROM dedup_map_chunks WHERE seq=0", [], |r| r.get::<_, Vec<u8>>(0))?, vec![0x12,0x34]);
             Ok(())
         }).unwrap();
@@ -9359,7 +9352,7 @@ mod tests {
         }
         s.inner
             .with_conn(|conn| {
-                let count: u64 = conn.query_row(
+                let count: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM restore_unit_runs WHERE state='completed'",
                     [],
                     |r| r.get(0),
@@ -12381,7 +12374,7 @@ mod tests {
                         .inner
                         .with_conn(|conn| conn.query_row(
                             "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
-                            params![session, seq],
+                            params![session, sql_u64(seq)?],
                             |row| row.get::<_, Vec<u8>>(0)
                         ))
                         .unwrap()
@@ -13283,14 +13276,13 @@ mod tests {
         let observed = select_count.clone();
         store
             .inner
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
                     if matches!(context.action, rusqlite::hooks::AuthAction::Select) {
                         observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     rusqlite::hooks::Authorization::Allow
-                }));
-                Ok(())
+                }))
             })
             .unwrap();
 
@@ -13583,15 +13575,14 @@ mod tests {
             let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let observed = counter.clone();
             s.inner
-                .with_conn(|conn| {
+                .with_conn_mut(|conn| {
                     conn.progress_handler(
                         1,
                         Some(move || {
                             observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             false
                         }),
-                    );
-                    Ok(())
+                    )
                 })
                 .unwrap();
             let result = s.published_history(3);
@@ -13600,10 +13591,7 @@ mod tests {
             assert!(stats.staged > 0);
             assert!(s.latest_capture_unix().unwrap() > 0);
             s.inner
-                .with_conn(|conn| {
-                    conn.progress_handler(0, None::<fn() -> bool>);
-                    Ok(())
-                })
+                .with_conn_mut(|conn| conn.progress_handler(0, None::<fn() -> bool>))
                 .unwrap();
             assert_eq!(result.unwrap().recent.len(), 3);
             counter.load(std::sync::atomic::Ordering::Relaxed)

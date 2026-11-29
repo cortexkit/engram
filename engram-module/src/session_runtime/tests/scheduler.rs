@@ -1770,7 +1770,7 @@ fn restart_recovery_walks_slabs_when_any_exact_head_condition_fails_real_worker(
                 // Model a process whose store still has the last confirmed
                 // older head, but whose write-ahead log already has the new record.
                 let roots: Vec<u8> = union.roots.into_iter().flatten().collect();
-                db.execute("UPDATE session_protected_unions SET token_seq=?1,token_object_id=?2,roots=?3 WHERE session_ref=?4", rusqlite::params![union.token_seq,union.token_object_id,roots,id]).unwrap();
+                db.execute("UPDATE session_protected_unions SET token_seq=?1,token_object_id=?2,roots=?3 WHERE session_ref=?4", rusqlite::params![i64::try_from(union.token_seq).unwrap(),union.token_object_id,roots,id]).unwrap();
             }
             "index digest" => {
                 db.execute("UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1", [id]).unwrap();

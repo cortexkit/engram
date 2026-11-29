@@ -247,7 +247,7 @@ fn scenario(mode: &str) {
                     assert!(!requests[refused_commit+1..].iter().any(|r| r.path.contains(&engram_worker_harness::hex(&id)) || r.json_body.as_ref().is_some_and(|v| names_id(v,id))),"recapture must not name refused ids");
                 }
                 let db = rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
-                let strikes: u64 = db.query_row("SELECT consecutive_failures FROM capture_attempt_latch WHERE id=1",[],|r|r.get(0)).unwrap();
+                let strikes: i64 = db.query_row("SELECT consecutive_failures FROM capture_attempt_latch WHERE id=1",[],|r|r.get(0)).unwrap();
                 assert_eq!(strikes,0,"recapture is not a failure strike");
             }
             std::fs::rename(&staging, &aside).unwrap();

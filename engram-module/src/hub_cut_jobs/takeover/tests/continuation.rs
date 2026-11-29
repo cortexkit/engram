@@ -125,7 +125,7 @@ async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
                 rusqlite::params![
                     SESSION,
                     A,
-                    floor as u64,
+                    i64::try_from(floor).unwrap(),
                     prefix.chaining_value(),
                     prefix.tail()
                 ],

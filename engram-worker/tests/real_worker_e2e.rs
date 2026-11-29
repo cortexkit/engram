@@ -5354,7 +5354,7 @@ fn edge_unauthenticated_sync_is_unbilled(
     let billed_counts = |persist: &std::path::Path| {
         let (db, _) = real_worker::open_account_do(persist, account.id)?;
         db.query_row("SELECT COALESCE(SUM(do_requests),0),COALESCE(SUM(worker_requests),0),COALESCE(SUM(do_sql_rows_written),0),COALESCE(SUM(do_sql_rows_read),0) FROM v2_usage_open", [], |row| {
-            Ok((row.get::<_,u64>(0)?, row.get::<_,u64>(1)?, row.get::<_,u64>(2)?, row.get::<_,u64>(3)?))
+            Ok((row.get::<_,i64>(0)?, row.get::<_,i64>(1)?, row.get::<_,i64>(2)?, row.get::<_,i64>(3)?))
         }).map_err(|error|error.to_string())
     };
     let before = harness.with_worker_stopped(billed_counts)?;
@@ -6893,11 +6893,11 @@ fn account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered(
     let flag = harness.persist_dir().join("account-state-enabled");
     let published_at = harness.with_worker_stopped(|persist| {
         let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        let tables: u64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('v2_account_state','v3_generations_published_at')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+        let tables: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('v2_account_state','v3_generations_published_at')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
         assert_equal(tables, 0, "switch off computes no snapshot metadata or index")?;
-        let at: u64 = db.query_row("SELECT published_at FROM v3_generations WHERE device=? AND rank=1", [account.pseudonym.to_vec()], |row| row.get(0)).map_err(|e| e.to_string())?;
+        let at: i64 = db.query_row("SELECT published_at FROM v3_generations WHERE device=? AND rank=1", [account.pseudonym.to_vec()], |row| row.get(0)).map_err(|e| e.to_string())?;
         std::fs::write(&flag, b"1").map_err(|e| e.to_string())?;
-        Ok(at)
+        u64::try_from(at).map_err(|e| e.to_string())
     })?;
     let result = (|| {
         let at = hour + 2 * HOUR_MS + 10;

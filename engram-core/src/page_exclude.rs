@@ -1055,7 +1055,10 @@ pub fn dbpage_geometry(connection: &Connection) -> Result<(u32, usize), ExcludeR
         .query_row("PRAGMA main.page_count", [], |row| row.get(0))
         .map_err(schema_error)?;
     let page_size: usize = connection
-        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+        .query_row("PRAGMA main.page_size", [], |row| {
+            let value = row.get::<_, i64>(0)?;
+            usize::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
+        })
         .map_err(schema_error)?;
     Ok((page_count, page_size))
 }
@@ -1567,11 +1570,11 @@ mod tests {
             image.free_after,
             image.free_before + image.tree_pages - roots
         );
-        let freelist: u64 = Connection::open(&masked)
+        let freelist: i64 = Connection::open(&masked)
             .unwrap()
             .query_row("PRAGMA freelist_count", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(freelist, image.free_after);
+        assert_eq!(u64::try_from(freelist).unwrap(), image.free_after);
         assert_masked(
             &source,
             &masked,

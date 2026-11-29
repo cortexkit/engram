@@ -131,7 +131,7 @@ fn update_random_rows(conn: &Connection, count: usize, seed: usize) {
         let id = ((seed * 31 + i * 17) % 50) + 1;
         let content = format!("updated row seed {seed} idx {i}");
         let extra = vec![((seed + i) % 256) as u8; 64];
-        let _ = stmt.execute((content, extra, id));
+        let _ = stmt.execute((content, extra, i64::try_from(id).unwrap()));
     }
 }
 
@@ -1846,9 +1846,11 @@ fn capture_heap_is_bounded_by_working_set() {
         INSERT INTO large SELECT zeroblob(65000) FROM n;",
     )
     .unwrap();
-    let pages: usize = conn
-        .query_row("PRAGMA page_count", [], |r| r.get(0))
-        .unwrap();
+    let pages = usize::try_from(
+        conn.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+    )
+    .unwrap();
     assert!(pages >= 2048);
     let staging = make_staging(&BMK, tmp.join("stage"));
     CAPTURE_HEAP.with(|s| s.set(Some((0, 0))));

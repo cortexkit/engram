@@ -69,8 +69,7 @@ impl SqlBackend for Sqlite {
         let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
         let names = statement
             .column_names()
-            .iter()
-            .map(|name| (*name).to_string())
+            .map(str::to_owned)
             .collect::<Vec<_>>();
         let rows = statement
             .query_map(

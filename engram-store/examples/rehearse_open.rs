@@ -13,7 +13,7 @@ fn main() {
     assert!(path.exists(), "no store.db in {dir}");
     let descriptor = StorageDescriptor {
         module_id: "engram".to_string(),
-        storage_namespace: "engram".to_string(),
+        storage_namespace: "default".to_string(), // Match the daemon's HELLO_ACK owner.
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {
             path: path.to_string_lossy().to_string(),

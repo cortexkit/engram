@@ -6422,9 +6422,9 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         let s = staged["result"]["generation"].as_u64().unwrap();
         let store_path = home.join("store.db");
         let local = rusqlite::Connection::open(&store_path).unwrap();
-        let saved: Vec<rusqlite::types::Value> = local.query_row("SELECT * FROM generations WHERE device_seq=?1", [s], |row| (0..row.as_ref().column_count()).map(|i| row.get(i)).collect()).unwrap();
-        let s_pub: Vec<u8> = local.query_row("SELECT pub_id FROM generations WHERE device_seq=?1", [s], |row| row.get(0)).unwrap();
-        let s_manifest: Vec<u8> = local.query_row("SELECT manifest_object_id FROM generations WHERE device_seq=?1", [s], |row| row.get(0)).unwrap();
+        let saved: Vec<rusqlite::types::Value> = local.query_row("SELECT * FROM generations WHERE device_seq=?1", [i64::try_from(s).unwrap()], |row| (0..row.as_ref().column_count()).map(|i| row.get(i)).collect()).unwrap();
+        let s_pub: Vec<u8> = local.query_row("SELECT pub_id FROM generations WHERE device_seq=?1", [i64::try_from(s).unwrap()], |row| row.get(0)).unwrap();
+        let s_manifest: Vec<u8> = local.query_row("SELECT manifest_object_id FROM generations WHERE device_seq=?1", [i64::try_from(s).unwrap()], |row| row.get(0)).unwrap();
         let s_dir = home.join("staging").join(hex(&s_pub));
         let bmk = bytes::<32>(&json!({"bmk":keys["bmks"][0][1]}), "bmk");
         let s_journal = engram_core::staging::Staging {
@@ -6528,7 +6528,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         // Restore only the client-side delayed plan, modeling interrupted cleanup.
         let local = rusqlite::Connection::open(&store_path).unwrap();
         let placeholders = (1..=saved.len()).map(|i|format!("?{i}")).collect::<Vec<_>>().join(",");
-        local.execute("DELETE FROM generation_retirement_tombstones WHERE device_seq=?1", [s]).unwrap();
+        local.execute("DELETE FROM generation_retirement_tombstones WHERE device_seq=?1", [i64::try_from(s).unwrap()]).unwrap();
         local.execute(&format!("INSERT INTO generations VALUES ({placeholders})"), rusqlite::params_from_iter(saved)).unwrap();
         drop(local);
         std::fs::create_dir_all(&s_dir).unwrap();
@@ -6550,9 +6550,9 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         let commits = requests.iter().filter(|request| !request.refused && request.json_body.as_ref().is_some_and(|body|body["request"]["op"]=="v3.commit")).count();
         assert_eq!(commits,1,"one replacement generation must publish");
         let local = rusqlite::Connection::open(&store_path).unwrap();
-        let c: u64 = local.query_row("SELECT MAX(device_seq) FROM generations",[],|row|row.get(0)).unwrap();
-        assert_eq!(c,s+2,"only one replacement capture is allocated");
-        let strikes: u64 = local.query_row("SELECT consecutive_failures FROM capture_attempt_latch WHERE id=1",[],|row|row.get(0)).unwrap();
+        let c: i64 = local.query_row("SELECT MAX(device_seq) FROM generations",[],|row|row.get(0)).unwrap();
+        assert_eq!(c,i64::try_from(s+2).unwrap(),"only one replacement capture is allocated");
+        let strikes: i64 = local.query_row("SELECT consecutive_failures FROM capture_attempt_latch WHERE id=1",[],|row|row.get(0)).unwrap();
         assert_eq!(strikes,0,"obsolete staged base must not spend a capture strike");
         drop(local);
         std::fs::rename(home.join("staging"),home.join("staging-hidden")).unwrap();
@@ -6622,13 +6622,13 @@ fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect()
             let error = rpc_error(&mut consumer, route, 20 + index as u64 * 3,
                 "backup.run", params.clone()).await;
             let local = rusqlite::Connection::open(home.join("store.db")).unwrap();
-            let generation: u64 = local.query_row(
-                "SELECT MAX(device_seq) FROM generations", [], |row| row.get(0)
-            ).unwrap();
+            let generation = u64::try_from(local.query_row(
+                "SELECT MAX(device_seq) FROM generations", [], |row| row.get::<_, i64>(0)
+            ).unwrap()).unwrap();
             assert_eq!(generation, last_generation + 1,
                 "head read failure must still stage a local generation: {error}");
             let (published, pub_id): (bool, Vec<u8>) = local.query_row(
-                "SELECT published,pub_id FROM generations WHERE device_seq=?1", [generation],
+                "SELECT published,pub_id FROM generations WHERE device_seq=?1", [i64::try_from(generation).unwrap()],
                 |row| Ok((row.get(0)?,row.get(1)?))
             ).unwrap();
             assert!(!published, "the unavailable cloud cannot publish this generation");
@@ -6667,9 +6667,9 @@ fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect()
                 .expect("reconnected publication must claim its staged uploads");
             assert!(head_read < claim, "publication admission must precede claims");
             assert!(!forwarded_put_ids(&requests).is_empty());
-            assert_eq!(local.query_row::<u64,_,_>(
+            assert_eq!(local.query_row::<i64,_,_>(
                 "SELECT MAX(device_seq) FROM generations", [], |row| row.get(0)
-            ).unwrap(), generation);
+            ).unwrap(), i64::try_from(generation).unwrap());
             drop(local);
             last_generation = generation;
         }

@@ -456,7 +456,7 @@ fn hex(bytes: &[u8]) -> String {
 fn store_descriptor(path: &Path) -> Result<cortexkit_store_types::StorageDescriptor> {
     Ok(cortexkit_store_types::StorageDescriptor {
         module_id: "engram".into(),
-        storage_namespace: "engram".into(),
+        storage_namespace: "default".into(), // Match the daemon's HELLO_ACK owner.
         isolation: cortexkit_store_types::Isolation::Module,
         backend: cortexkit_store_types::StorageBackend::Sqlite {
             path: path.to_str().ok_or("store path is not UTF-8")?.into(),

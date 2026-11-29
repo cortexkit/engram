@@ -776,7 +776,7 @@ pub(crate) mod fold_scale_worker {
         let (db, _) =
             engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id).unwrap();
         for (reference, index) in &plan.indexes {
-            let (finalized, count): (bool, u64) = db
+            let (finalized, count): (bool, i64) = db
                 .query_row(
                     "SELECT finalized,expected_count FROM v3_index_sets WHERE index_id=?1",
                     [reference.object_id.as_slice()],
@@ -784,7 +784,7 @@ pub(crate) mod fold_scale_worker {
                 )
                 .unwrap();
             assert!(finalized);
-            assert_eq!(count, index.entries.len() as u64);
+            assert_eq!(count, i64::try_from(index.entries.len()).unwrap());
             let mut expected: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
             expected.sort_unstable();
             assert_eq!(

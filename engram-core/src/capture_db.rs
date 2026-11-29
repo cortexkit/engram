@@ -3163,12 +3163,12 @@ fn sweep_page_digests(
     let mut rows = statement
         .query([])
         .map_err(|e| DbCaptureError::PageSweep(format!("query dbpage sweep: {e}")))?;
-    let mut expected_page = 1u64;
+    let mut expected_page = 1i64;
     while let Some(row) = rows
         .next()
         .map_err(|e| DbCaptureError::PageSweep(format!("read dbpage row: {e}")))?
     {
-        let number: u64 = row
+        let number: i64 = row
             .get(0)
             .map_err(|e| DbCaptureError::PageSweep(format!("read page number: {e}")))?;
         let page = row
@@ -3180,7 +3180,8 @@ fn sweep_page_digests(
                 "dbpage shape mismatch: expected page {expected_page} of {page_size} bytes, got {number} of {} bytes", page.len()
             )));
         }
-        let index = (number - 1) as u32;
+        let index = u32::try_from(number - 1)
+            .map_err(|e| DbCaptureError::PageSweep(format!("page number {number}: {e}")))?;
         let digest = match overrides.get(index) {
             Some((_, digest)) => *digest,
             None => *blake3::hash(page).as_bytes(),
@@ -3253,21 +3254,27 @@ fn spool_page_ranges(
         .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno = ?1")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
     for &index in selected.iter().filter(|&&index| !overrides.contains(index)) {
+        let expected_page = i64::from(index) + 1;
         let mut rows = statement
-            .query([u64::from(index) + 1])
+            .query([expected_page])
             .map_err(|e| DbCaptureError::PageSweep(format!("query dbpage copy: {e}")))?;
         while let Some(row) = rows
             .next()
             .map_err(|e| DbCaptureError::PageSweep(format!("read copy row: {e}")))?
         {
-            let number: u64 = row
+            let number: i64 = row
                 .get(0)
                 .map_err(|e| DbCaptureError::PageSweep(format!("read copy pgno: {e}")))?;
+            if number != expected_page {
+                return Err(DbCaptureError::PageSweep(format!(
+                    "dbpage copy expected page {expected_page}, got {number}"
+                )));
+            }
             let page = row
                 .get_ref(1)
                 .and_then(|v| v.as_blob().map_err(Into::into))
                 .map_err(|e| DbCaptureError::PageSweep(format!("read copy page bytes: {e}")))?;
-            let offset = (number - 1) * page_size as u64;
+            let offset = u64::from(index) * page_size as u64;
             if offset != next_offset {
                 file.seek(SeekFrom::Start(offset))?;
             }

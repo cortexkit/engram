@@ -162,7 +162,7 @@ fn cloud_rows(
     let (db, _) =
         engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id).unwrap();
     let closure = stored_closure(&db, id);
-    let open: u64 = db
+    let open: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM v3_claim_batches WHERE domain=1 AND owner=?1 AND state IN (0,2)",
             [id.as_slice()],

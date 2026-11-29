@@ -1299,7 +1299,7 @@ fn import_identical_records_changes_nothing_and_repairs_only_missing_rows() {
     let changes = || {
         s.inner
             .with_conn(|conn| {
-                conn.query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))
+                conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
             })
             .unwrap()
     };

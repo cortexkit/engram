@@ -206,7 +206,7 @@ impl EngramStore {
     ) -> Result<Option<Vec<SessionHistoryStream>>, EngramStoreError> {
         self.inner.with_conn(|conn| {
             let Some(added) = through.checked_sub(from) else { return Ok(None); };
-            let indexed: u64 = conn.query_row("SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND seq>?2 AND seq<=?3", params![session, sql_u64(from)?, sql_u64(through)?], |r| r.get(0))?;
+            let indexed: u64 = conn.query_row("SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND seq>?2 AND seq<=?3", params![session, sql_u64(from)?, sql_u64(through)?], |r| get_unsigned(r, 0))?;
             if indexed != added || !eligible(conn, session)? {
                 return Ok(None);
             }

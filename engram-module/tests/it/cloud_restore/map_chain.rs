@@ -112,7 +112,7 @@ fn long_page_map_chain_to_first_cloud_slab() {
             if patch != 0 {
                 // Touch enough adjacent pages to split each patch, without
                 // invalidating most of the database's slab references.
-                let first = 4000 * (patch - 1) + 1;
+                let first = 4000 * i64::try_from(patch - 1).unwrap() + 1;
                 db.execute("UPDATE t SET v=CAST(zeroblob(416)||randomblob(24) AS BLOB) WHERE id>=?1 AND id<?2", [first, first + 4000]).unwrap();
             }
             db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();

@@ -856,8 +856,8 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
         let floor = loop {
             let frame = route_request_with(&mut mc_stream,mc_route,30,json!({"method":"session.cover","params":{"sessionRef":id}}),CLOUD_WORK_TIMEOUT).await;
             let value: Value = serde_json::from_slice(&frame.body).unwrap();
-            let first: Option<u64> = db.query_row("SELECT MIN(seq) FROM session_wal_records WHERE session_ref=?1",rusqlite::params![session.as_slice()],|r| r.get(0)).unwrap();
-            if value["result"]["cloudOffset"].as_u64()==Some(payload.len() as u64) && first.is_some_and(|seq| seq>1) { break first.unwrap(); }
+            let first: Option<i64> = db.query_row("SELECT MIN(seq) FROM session_wal_records WHERE session_ref=?1",rusqlite::params![session.as_slice()],|r| r.get(0)).unwrap();
+            if value["result"]["cloudOffset"].as_u64()==Some(payload.len() as u64) && first.is_some_and(|seq| seq>1) { break u64::try_from(first.unwrap()).unwrap(); }
             assert!(tokio::time::Instant::now()<deadline,"no completed fold pruned the holder's WAL: {value}, first held seq {first:?}");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
@@ -1285,9 +1285,9 @@ fn session_first_copy_backlogs(sizes: &[usize]) {
                 offset += raw.len();
                 expected.push(json!({"stream":label,"offset":stream_offset,"walBytes":encoded}));
             }
-            let local: (u64,u64) = db.query_row("SELECT count(*),sum(length(bytes)) FROM session_wal_records WHERE session_ref=?1", rusqlite::params![id.as_slice()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-            assert_eq!(local.0, expected.len() as u64, "every staged record must be durable locally");
-            assert!(local.1 >= size as u64, "stored WAL must contain the full backlog plus record framing");
+            let local: (i64,i64) = db.query_row("SELECT count(*),sum(length(bytes)) FROM session_wal_records WHERE session_ref=?1", rusqlite::params![id.as_slice()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(local.0, i64::try_from(expected.len()).unwrap(), "every staged record must be durable locally");
+            assert!(local.1 >= i64::try_from(size).unwrap(), "stored WAL must contain the full backlog plus record framing");
             let staging = proxy.take_requests();
             assert!(!staging.iter().any(|r| r.method=="PUT" || operation(r,"v3.session_cas") || operation(r,"v3.session_claim_batch")), "publication was not paused: {staging:?}");
             db.execute("UPDATE lease_state SET pub_ok=?2 WHERE session_ref=?1", rusqlite::params![id.as_slice(),engram_store::LeasePubOk::Ok.as_str()]).unwrap();
@@ -1410,8 +1410,8 @@ fn session_full_wal_fold_transfer(baseline_mib: &[u64]) {
             // Completed tail upload must not prune the retained open slab or
             // the suffix waiting for a covering fold.
             let db = rusqlite::Connection::open(a.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
-            let count: u64 = db.query_row("SELECT COUNT(*) FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 AND seq<=?3", rusqlite::params![id.as_slice(), old.retention_floor, seq], |r| r.get(0)).unwrap();
-            assert_eq!(count, seq - old.retention_floor + 1, "full WAL must retain the open slab and (F,L] after upload");
+            let count: i64 = db.query_row("SELECT COUNT(*) FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 AND seq<=?3", rusqlite::params![id.as_slice(), i64::try_from(old.retention_floor).unwrap(), i64::try_from(seq).unwrap()], |r| r.get(0)).unwrap();
+            assert_eq!(count, i64::try_from(seq - old.retention_floor + 1).unwrap(), "full WAL must retain the open slab and (F,L] after upload");
             let (input_token, _, _) = tokio::task::block_in_place(|| session_fixture_state(&client, &keys, id));
             assert_eq!(input_token.last_seq, seq, "fold input ends at the published tail's L");
             proxy.take_requests();
@@ -1427,7 +1427,7 @@ fn session_full_wal_fold_transfer(baseline_mib: &[u64]) {
             let (token, state, indexes) = tokio::task::block_in_place(|| session_fixture_state(&client, &keys, id));
             assert_eq!(token.last_seq, seq); assert!(token.tails.is_empty());
             assert_session_fold_transfer(&requests, &old, &state, &input_token.tails, &old_indexes, &indexes);
-            let covered: u64 = db.query_row("SELECT covered_through FROM writer_fold_watermarks WHERE session_ref=?1", rusqlite::params![id.as_slice()], |r| r.get(0)).unwrap(); assert_eq!(covered, seq);
+            let covered: i64 = db.query_row("SELECT covered_through FROM writer_fold_watermarks WHERE session_ref=?1", rusqlite::params![id.as_slice()], |r| r.get(0)).unwrap(); assert_eq!(covered, i64::try_from(seq).unwrap());
             if leg + 1 < baseline_mib.len() { rpc(&mut stream, route, 5000 + seq, "session.force_take", take.clone()).await; }
         }
     });
@@ -2453,7 +2453,7 @@ impl<'a> RetentionDevice<'a> {
         let db =
             rusqlite::Connection::open(self.daemon.temp_dir.join("data/cortexkit/engram/store.db"))
                 .unwrap();
-        let last: u64 = db
+        let last: i64 = db
             .query_row(
                 "SELECT max(seq) FROM session_wal_records WHERE session_ref=?1",
                 rusqlite::params![SESSION.as_slice()],
@@ -2465,7 +2465,7 @@ impl<'a> RetentionDevice<'a> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let token = tokio::task::block_in_place(|| session_token(&client, &self.keys, SESSION));
-            if token.last_seq >= last && token.tails.is_empty() {
+            if token.last_seq >= u64::try_from(last).unwrap() && token.tails.is_empty() {
                 return;
             }
             assert!(
@@ -2641,8 +2641,8 @@ fn session_trim_prunes_local_wal_and_index_only_below_floor_real_worker() {
         device.admit(0, &payload).await;
         device.cover(payload.len()).await;
         let db = rusqlite::Connection::open(device.daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
-        let count = |sql: &str| -> u64 {
-            db.query_row(sql, rusqlite::params![SESSION.as_slice(), floor as u64], |r| r.get(0)).unwrap()
+        let count = |sql: &str| -> i64 {
+            db.query_row(sql, rusqlite::params![SESSION.as_slice(), i64::try_from(floor).unwrap()], |r| r.get(0)).unwrap()
         };
         assert!(count("SELECT count(*) FROM session_record_index WHERE session_ref=?1 AND end_offset<=?2") > 0, "prune fixture must start with below-floor index rows");
         device.call("session.checkpoint", json!({"sessionRef":hex(&SESSION),"start":floor,"end":payload.len()})).await;
@@ -2666,14 +2666,14 @@ fn session_trim_prunes_local_wal_and_index_only_below_floor_real_worker() {
         assert_eq!(summary["digest"], prefix_digest, "the signed floor preserves the full-prefix digest after its index rows are pruned");
         let cutoff = head.body.history.retention_floor;
         assert!(cutoff > 1, "prune fixture must advance the WAL sequence floor");
-        let below_wal: u64 = db.query_row("SELECT count(*) FROM session_wal_records WHERE session_ref=?1 AND seq<?2", rusqlite::params![SESSION.as_slice(), cutoff], |r| r.get(0)).unwrap();
+        let below_wal: i64 = db.query_row("SELECT count(*) FROM session_wal_records WHERE session_ref=?1 AND seq<?2", rusqlite::params![SESSION.as_slice(), i64::try_from(cutoff).unwrap()], |r| r.get(0)).unwrap();
         assert_eq!(below_wal, 0, "below-floor WAL rows are gone");
-        let kept_wal: u64 = db.query_row("SELECT count(*) FROM session_wal_records WHERE session_ref=?1 AND seq>=?2", rusqlite::params![SESSION.as_slice(), cutoff], |r| r.get(0)).unwrap();
+        let kept_wal: i64 = db.query_row("SELECT count(*) FROM session_wal_records WHERE session_ref=?1 AND seq>=?2", rusqlite::params![SESSION.as_slice(), i64::try_from(cutoff).unwrap()], |r| r.get(0)).unwrap();
         assert!(kept_wal > 0, "WAL rows at and above the sequence floor remain");
         let client = tokio::task::block_in_place(|| device.client(&worker, account));
         let status = tokio::task::block_in_place(|| client.post_v2(account,"session",&json!({"operation":"v3.container_read","session_ref":hex(&SESSION)}),V2Credential::WorkerToken).unwrap().json().unwrap());
-        let completed: u64 = db.query_row("SELECT completed_token_seq FROM writer_fold_watermarks WHERE session_ref=?1", rusqlite::params![SESSION.as_slice()], |r| r.get(0)).unwrap();
-        assert!(status["container"]["head"]["seq"].as_u64().unwrap() >= completed, "pruning follows an accepted native head");
+        let completed: i64 = db.query_row("SELECT completed_token_seq FROM writer_fold_watermarks WHERE session_ref=?1", rusqlite::params![SESSION.as_slice()], |r| r.get(0)).unwrap();
+        assert!(status["container"]["head"]["seq"].as_u64().unwrap() >= u64::try_from(completed).unwrap(), "pruning follows an accepted native head");
         // Compaction publishes a folded ESC2 commit without an ordinary-fold
         // marker. The native unit regression
         // g3b_native_compaction_sent_uncertainty_unsent_discard_and_restart_fences_real_worker
@@ -3189,7 +3189,7 @@ fn session_trim_plane_two_refuses_without_cloud_changes_real_worker() {
         assert_eq!(tokio::task::block_in_place(snapshot),before,"plane refusals must not change the cloud");
         let db=rusqlite::Connection::open(device.daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
         for table in ["session_checkpoints","session_trim_requests"] {
-            let n:u64=db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap();
+            let n:i64=db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap();
             assert_eq!(n,0,"plane refusals must not write {table}");
         }
     });

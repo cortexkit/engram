@@ -584,9 +584,11 @@ fn a_page_db_whose_own_consolidated_closure_cannot_fit_is_refused_typed_with_not
     // zero-fills, so the content drops below a 1,024-page slab boundary.
     free_pages(&fleet._connections[0], 1, 4_000);
     let conn = Connection::open(path).unwrap();
-    let pages: u64 = conn
-        .query_row("PRAGMA page_count", [], |row| row.get(0))
-        .unwrap();
+    let pages = u64::try_from(
+        conn.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+    )
+    .unwrap();
     // Full consolidation writes one slot per distinct page. The fleet's freed
     // pages are zero-filled (`secure_delete`), so they share one slot and the
     // minimum is below the one-slot-per-page geometric closure.

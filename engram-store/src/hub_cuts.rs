@@ -695,9 +695,9 @@ fn read_source_range(
     let mut bytes = Vec::new();
     while let Some(row) = rows.next()? {
         let (seq, start, end) = (
-            row.get::<_, u64>(0)?,
-            row.get::<_, u64>(1)?,
-            row.get::<_, u64>(2)?,
+            get_unsigned::<u64>(row, 0)?,
+            get_unsigned::<u64>(row, 1)?,
+            get_unsigned::<u64>(row, 2)?,
         );
         let Some(raw) = row.get::<_, Option<Vec<u8>>>(3)? else {
             return Ok(None);
@@ -828,12 +828,12 @@ impl EngramStore {
                     return refused(CutOutcome::refused("cut_reservations_full"));
                 }
                 if receiver.is_some() {
-                    let seq: u64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| r.get(0))?;
+                    let seq: u64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| get_unsigned(r, 0))?;
                     hub_seq_heads.insert(cut_hex(&session), seq);
                 }
             }
             for item in items {
-                let end: Option<u64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| r.get(0)).optional()?;
+                let end: Option<u64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| get_unsigned(r, 0)).optional()?;
                 let fail = |code: &str| refused(CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end });
                 if end.is_none() && (receiver.is_none() || item.end_offset != 0) {
                     return fail("cut_item_unknown");
@@ -865,7 +865,7 @@ impl EngramStore {
             cut_save(conn, &row)?;
             if let Some(receiver) = receiver {
                 conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
-                conn.execute("INSERT INTO session_hub_upload_jobs(cut_id,state,object_count) VALUES(?1,'queued',?2)", params![id, items.len() + 1])?;
+                conn.execute("INSERT INTO session_hub_upload_jobs(cut_id,state,object_count) VALUES(?1,'queued',?2)", params![id, sql_u64(items.len() + 1)?])?;
             }
             for session in sessions {
                 conn.execute("INSERT INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,session])?;
@@ -992,7 +992,7 @@ fn source_cut(conn: &rusqlite::Connection, row: CutRow) -> rusqlite::Result<Opti
         let hash = r.get::<_, Option<Vec<u8>>>(4)?;
         let key = r.get::<_, Option<Vec<u8>>>(5)?;
         Ok(HubSourceCut {
-            row, receiver, handoff, upload_state: r.get(0)?, objects: r.get(1)?, object_count: r.get(2)?, bytes: r.get(3)?,
+            row, receiver, handoff, upload_state: r.get(0)?, objects: get_unsigned(r, 1)?, object_count: get_unsigned(r, 2)?, bytes: get_unsigned(r, 3)?,
             manifest_sha256: hash.map(|v| fixed_bytes(v, "bad hub manifest hash")).transpose()?,
             sealed_key: key.map(|v| fixed_bytes(v, "bad hub sealed key")).transpose()?,
             failure_code: r.get(6)?, release_outcome: r.get(7)?,
@@ -1260,7 +1260,7 @@ impl EngramStore {
             let steps = q.query_map([], |r| Ok(HubHandoffStep {
                 cut_id: fixed_bytes(r.get(0)?, "bad hub handoff cut id")?,
                 session_ref: fixed_bytes(r.get(1)?, "bad hub handoff session ref")?,
-                lease_term: r.get(2)?,
+                lease_term: get_optional_unsigned(r, 2)?,
             }))?.collect();
             steps
         }).map_err(Into::into)
@@ -1420,7 +1420,7 @@ impl EngramStore {
                 conn.query_row(
                     "SELECT COUNT(*) FROM session_hub_outstanding_deletes",
                     [],
-                    |r| r.get(0),
+                    |r| get_unsigned(r, 0),
                 )
             })
             .map_err(Into::into)
@@ -1670,7 +1670,7 @@ fn receiver_cut(
                         .transpose()
                         .map_err(|e| index_error(&e.to_string()))?;
                     Some(HubTakeoverFailure {
-                        index: r.get(6)?,
+                        index: get_optional_unsigned(r, 6)?,
                         code,
                         detail,
                     })
@@ -1772,7 +1772,7 @@ fn visit_unindexed_wal(
         let raw: Vec<u8> = row.get(1)?;
         let frame = engram_core::session_index::parse_record_frame(&raw)
             .map_err(|_| store_conflict("cut_import_conflict"))?;
-        visit(row.get(0)?, frame)?;
+        visit(get_unsigned(row, 0)?, frame)?;
     }
     Ok(())
 }
@@ -2013,7 +2013,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             if takeover_live(conn, id)? {
-                conn.execute("UPDATE session_hub_takeover_jobs SET job_state='failed',failure_index=?2,failure_code=?3,failure_detail=?4 WHERE cut_id=?1", params![id, failure.index, failure.code, failure.detail.as_ref().map(serde_json::Value::to_string)])?;
+                conn.execute("UPDATE session_hub_takeover_jobs SET job_state='failed',failure_index=?2,failure_code=?3,failure_detail=?4 WHERE cut_id=?1", params![id, failure.index.map(sql_u64).transpose()?, failure.code, failure.detail.as_ref().map(serde_json::Value::to_string)])?;
             }
             Ok(())
         })
@@ -2106,7 +2106,7 @@ impl EngramStore {
                 row.hub_floors.insert(hub_floor_key(cut_item), item.floor);
                 row.hub_stream_indexes.insert(hub_floor_key(cut_item), item.index);
                 row.hub_seq_heads.insert(cut_hex(&item.session_ref), item.seq_head);
-                conn.execute("INSERT INTO session_hub_takeover_streams(cut_id,object_index,state) VALUES(?1,?2,'pending')", params![id, item.index])?;
+                conn.execute("INSERT INTO session_hub_takeover_streams(cut_id,object_index,state) VALUES(?1,?2,'pending')", params![id, sql_u64(item.index)?])?;
             }
             cut_save(conn, &row)?;
             retention::cancel_unplanned_floors(conn, &items)?;
@@ -2116,7 +2116,7 @@ impl EngramStore {
                 }
             }
             record_receipt(conn, id, None, token)?;
-            conn.execute("UPDATE session_hub_takeover_jobs SET manifest_verified=1,phase=CASE WHEN ?2=0 THEN 'taken' ELSE phase END WHERE cut_id=?1", params![id, items.len()])?;
+            conn.execute("UPDATE session_hub_takeover_jobs SET manifest_verified=1,phase=CASE WHEN ?2=0 THEN 'taken' ELSE phase END WHERE cut_id=?1", params![id, sql_u64(items.len())?])?;
             Ok(HubManifestInstall::Ready)
         })
     }
@@ -2186,7 +2186,7 @@ fn verify_takeover_overlap(
         .query_row(
             "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
             params![session, label],
-            |r| r.get(0),
+            |r| get_unsigned(r, 0),
         )
         .optional()?;
     if local_end.is_some_and(|end| end > item.end_offset) {
@@ -2226,7 +2226,7 @@ fn verify_takeover_overlap(
     })?;
     let expected_matches: u64 = conn.query_row(
         "SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset>?3",
-        params![session, label, sql_u64(item.floor)?], |r| r.get(0),
+        params![session, label, sql_u64(item.floor)?], |r| get_unsigned(r, 0),
     )?;
     let mut matches = 0;
     let mut indexed = conn.prepare_cached(
@@ -2244,8 +2244,8 @@ fn verify_takeover_overlap(
             if indexed
                 .query_row(params![session, sql_u64(seq)?], |r| {
                     Ok(r.get::<_, String>(0)? == label
-                        && r.get::<_, u64>(1)? == start
-                        && r.get::<_, u64>(2)? == end
+                        && get_unsigned::<u64>(r, 1)? == start
+                        && get_unsigned::<u64>(r, 2)? == end
                         && r.get::<_, Vec<u8>>(3)? == running.chaining_value()
                         && r.get::<_, Vec<u8>>(4)? == running.tail())
                 })
@@ -2295,7 +2295,7 @@ impl EngramStore {
             }
             let pending = conn.query_row(
                 "SELECT state='pending' FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2",
-                params![id, item.index], |r| r.get::<_, bool>(0),
+                params![id, sql_u64(item.index)?], |r| r.get::<_, bool>(0),
             ).optional()?;
             if pending != Some(true) || receiver_fence(conn, item.session_ref)? != Some(id) {
                 return Ok(false);
@@ -2330,7 +2330,7 @@ impl EngramStore {
             )?;
             raise_sequence_floor(conn, session, item.seq_head)?;
             record_receipt(conn, id, Some(item.index), token)?;
-            conn.execute("UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![id, item.index])?;
+            conn.execute("UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
             conn.execute("UPDATE session_hub_takeover_jobs SET phase='taken' WHERE cut_id=?1 AND NOT EXISTS (
                           SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND state='pending')", params![id])?;
             Ok(true)

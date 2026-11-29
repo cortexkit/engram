@@ -69,14 +69,15 @@ fn import_floor(
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
     let mut sha = RunningSha256::new();
     sha.update(prefix);
+    let len = i64::try_from(sha.len()).unwrap();
     db.execute(
         "INSERT INTO session_stream_floors VALUES(?1,?2,?3,?4,?5)",
-        rusqlite::params![session, stream, sha.len(), sha.chaining_value(), sha.tail()],
+        rusqlite::params![session, stream, len, sha.chaining_value(), sha.tail()],
     )
     .unwrap();
     db.execute(
         "INSERT INTO session_stream_offsets VALUES(?1,?2,?3)",
-        rusqlite::params![session, stream, sha.len()],
+        rusqlite::params![session, stream, len],
     )
     .unwrap();
     db.execute(
@@ -386,7 +387,7 @@ fn continuation(case: Overlap) {
             store.session_stream_read_floor(id, B).unwrap().unwrap().0,
             1
         );
-        let imports: u64 = db
+        let imports: i64 = db
             .query_row("SELECT count(*) FROM imports_during_verify", [], |row| {
                 row.get(0)
             })
@@ -587,7 +588,7 @@ fn hub_accept_runs_writer(enroll_after_accept: bool) {
             .prepare("SELECT seq FROM upload_progress ORDER BY rowid")
             .unwrap();
         let progress = q
-            .query_map([], |r| r.get::<_, u64>(0))
+            .query_map([], |r| r.get::<_, i64>(0))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
@@ -1133,7 +1134,7 @@ fn hub_move_back_releases_both_hosts_and_accept_drops_any_earlier_source_reserva
         let second_db = rusqlite::Connection::open(second_path.join("store.db")).unwrap();
         let count = |db: &rusqlite::Connection, table| {
             db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
-                r.get::<_, u64>(0)
+                r.get::<_, i64>(0)
             })
             .unwrap()
         };

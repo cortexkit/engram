@@ -1204,7 +1204,7 @@ fn d2_worker_claim_state_refusals_and_current_closure_index_admission() {
             batch_id,
         );
         edit_worker_rows(&mut f, |c| {
-            assert_eq!(c.execute("UPDATE v3_claim_batches SET owner=?,device=?,state=?,expires_at=?,states=?,claims=? WHERE batch_id=?",rusqlite::params![owner.as_slice(),device.as_slice(),state,expires,states,claims,batch_id.as_slice()]).unwrap(),1);
+            assert_eq!(c.execute("UPDATE v3_claim_batches SET owner=?,device=?,state=?,expires_at=?,states=?,claims=? WHERE batch_id=?",rusqlite::params![owner.as_slice(),device.as_slice(),state,i64::try_from(expires).unwrap(),states,claims,batch_id.as_slice()]).unwrap(),1);
         });
         let code = if variant == 4 {
             "claim_expired"
@@ -1218,7 +1218,7 @@ fn d2_worker_claim_state_refusals_and_current_closure_index_admission() {
     let device = f.device;
     let expires = f.now + 900_000;
     edit_worker_rows(&mut f, |c| {
-        c.execute("UPDATE v3_claim_batches SET owner=?,device=?,state=0,expires_at=?,states=?,claims=? WHERE batch_id=?",rusqlite::params![SESSION.as_slice(),device.as_slice(),expires,original,original_claims,batch_id.as_slice()]).unwrap();
+        c.execute("UPDATE v3_claim_batches SET owner=?,device=?,state=0,expires_at=?,states=?,claims=? WHERE batch_id=?",rusqlite::params![SESSION.as_slice(),device.as_slice(),i64::try_from(expires).unwrap(),original,original_claims,batch_id.as_slice()]).unwrap();
     });
     ok(f.send(declare));
     ok(f.send(f.request(Request::IndexChunk {
@@ -1246,7 +1246,7 @@ fn d2_worker_claim_state_refusals_and_current_closure_index_admission() {
         edit_worker_rows(&mut f, |c| {
             c.execute(
                 "UPDATE v3_claim_batches SET state=?,expires_at=?,states=?,claims=? WHERE batch_id=?",
-                rusqlite::params![state, expiry, states,claims, batch_id.as_slice()],
+                rusqlite::params![state, i64::try_from(expiry).unwrap(), states,claims, batch_id.as_slice()],
             )
             .unwrap();
         });
@@ -1264,7 +1264,12 @@ fn d2_worker_claim_state_refusals_and_current_closure_index_admission() {
     edit_worker_rows(&mut f, |c| {
         c.execute(
             "UPDATE v3_claim_batches SET state=0,expires_at=?,states=?,claims=? WHERE batch_id=?",
-            rusqlite::params![expires, original, original_claims, batch_id.as_slice()],
+            rusqlite::params![
+                i64::try_from(expires).unwrap(),
+                original,
+                original_claims,
+                batch_id.as_slice()
+            ],
         )
         .unwrap();
     });
@@ -1333,7 +1338,7 @@ fn d2_worker_deletion_batches_fence_claim_cas_and_index_finalize() {
         let wire_len = f.object(1, ObjectType::Slab).0.wire_len;
         let payload = deletion_fixture([1; 16], wire_len, state);
         edit_worker_rows(&mut f, |c| {
-            c.execute("INSERT INTO v3_deletion_batches(epoch,seq,batch_id,state,members,bytes,decremented) VALUES(?,0,?,?,?,?,0) ON CONFLICT(epoch,seq) DO UPDATE SET state=excluded.state,members=excluded.members",rusqlite::params![[0x91u8;16].as_slice(),[0x91u8;16].as_slice(),state,payload,wire_len]).unwrap();
+            c.execute("INSERT INTO v3_deletion_batches(epoch,seq,batch_id,state,members,bytes,decremented) VALUES(?,0,?,?,?,?,0) ON CONFLICT(epoch,seq) DO UPDATE SET state=excluded.state,members=excluded.members",rusqlite::params![[0x91u8;16].as_slice(),[0x91u8;16].as_slice(),state,payload,i64::try_from(wire_len).unwrap()]).unwrap();
         });
         refused(
             f.send(f.claim(3, vec![f.object(1, ObjectType::Slab).0])),

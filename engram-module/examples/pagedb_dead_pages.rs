@@ -73,8 +73,8 @@ fn published_generations(path: &Path) -> Result<Vec<Generation>> {
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
-            row.get::<_, u64>(0)?,
-            row.get::<_, u64>(1)?,
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
             row.get::<_, Vec<u8>>(2)?,
             row.get::<_, Vec<u8>>(3)?,
             row.get::<_, u32>(4)?,
@@ -85,8 +85,8 @@ fn published_generations(path: &Path) -> Result<Vec<Generation>> {
         let (generation, seconds, manifest, commit, key_epoch, entry_new) = row?;
         Ok(Generation {
             observation: Observation {
-                generation,
-                created_ms: seconds
+                generation: u64::try_from(generation)?,
+                created_ms: u64::try_from(seconds)?
                     .checked_mul(1000)
                     .ok_or("generation time overflow")?,
             },

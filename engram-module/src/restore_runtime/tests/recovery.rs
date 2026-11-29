@@ -856,7 +856,7 @@ fn restore_journal_plan_bytes_are_linear_in_entry_count() {
                 journal.record(entry_id, state).unwrap();
             }
         }
-        let (bytes, plans): (u64, u64) = conn
+        let (bytes, plans): (i64, i64) = conn
             .query_row("SELECT bytes, plans FROM journal_bytes", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
@@ -873,7 +873,7 @@ fn restore_journal_plan_bytes_are_linear_in_entry_count() {
             "entries={count}: persist the run plan exactly once"
         );
         assert!(
-            bytes <= plan_bytes + count as u64 * 1024,
+            u64::try_from(bytes).unwrap() <= plan_bytes + u64::try_from(count).unwrap() * 1024,
             "entries={count}: {bytes} blob bytes"
         );
     }

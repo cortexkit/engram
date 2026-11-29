@@ -401,7 +401,7 @@ fn daily_capture_and_publish_remain_healthy_at_23_hours() {
     connection
         .execute(
             "UPDATE generations SET created_at = unixepoch() - ?1",
-            [age_secs],
+            [i64::try_from(age_secs).unwrap()],
         )
         .unwrap();
     state.refresh_health_cache();

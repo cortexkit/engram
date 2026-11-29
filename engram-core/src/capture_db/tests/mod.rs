@@ -1456,9 +1456,11 @@ fn chunked_map_closure_refuses_before_staging() {
     let tmp = tempdir("chunked-planning");
     let db = tmp.join("live.db");
     let conn = make_chunking_db(&db, 300_000);
-    let pages: u64 = conn
-        .query_row("PRAGMA page_count", [], |r| r.get(0))
-        .unwrap();
+    let pages = u64::try_from(
+        conn.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+    )
+    .unwrap();
     // The fixed-width rows alone exceed this fixture's single-map capacity,
     // so this assertion does not depend on the projected map count.
     assert!(pages * PAGE_MAP_ROW_BYTES as u64 > PAGE_MAP_CHUNK_PLAINTEXT_BUDGET as u64);

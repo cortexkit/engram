@@ -202,8 +202,10 @@ fn append_at(store: &EngramStore, label: &str, seq: u64, offset: u64, bytes: &[u
 }
 
 fn count(db: &rusqlite::Connection, table: &str) -> u64 {
-    db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-        .unwrap()
+    let count: i64 = db
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap();
+    u64::try_from(count).unwrap()
 }
 
 #[tokio::test]
@@ -814,7 +816,7 @@ async fn move_back_keeps_higher_matching_floor_and_skips_compacted_records() {
         b"ghi"
     );
     assert_eq!(store.session_sequence_floor(SESSION).unwrap(), 20);
-    let floor: u64 = db
+    let floor: i64 = db
         .query_row("SELECT floor FROM session_stream_floors", [], |row| {
             row.get(0)
         })

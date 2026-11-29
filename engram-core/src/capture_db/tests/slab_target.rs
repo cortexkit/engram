@@ -41,10 +41,13 @@ fn full_historical_256_page_slabs_are_not_mass_repacked_without_dirty_pages() {
     let db = tmp.join("live.db");
     let source = make_page_db(&db, 4_000);
     let mut id = 4_000;
-    while !source
-        .query_row("PRAGMA page_count", [], |row| row.get::<_, usize>(0))
-        .unwrap()
-        .is_multiple_of(256)
+    while !usize::try_from(
+        source
+            .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+    )
+    .unwrap()
+    .is_multiple_of(256)
     {
         source
             .execute("INSERT INTO t VALUES (?1, zeroblob(960))", [id])

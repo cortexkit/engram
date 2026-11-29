@@ -815,7 +815,7 @@ impl EngramStore {
                 "SELECT seq,bytes FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 ORDER BY seq LIMIT ?3",
             )?;
             let rows = q.query_map(params![session,sql_u64(first)?,limit.min(256)], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((get_unsigned(row, 0)?, row.get(1)?))
             })?;
             rows.collect()
         }).map_err(Into::into)
