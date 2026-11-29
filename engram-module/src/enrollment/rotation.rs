@@ -1,3 +1,4 @@
+use super::{genesis_confirmation, has_recovery_witness};
 use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::*;
 
@@ -297,10 +298,13 @@ impl EngramState {
             return self.resume_rotation(&ks, kf, store, &target, wal, None);
         }
         if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
-            if pending.key_epoch == 0 {
+            if has_recovery_witness(&pending)
+                || !ks.genesis_recovery_confirmed
+                || genesis_confirmation(&ks, &pending).is_some()
+            {
                 return Err((
                     "recovery_confirmation_pending".into(),
-                    "confirm the genesis recovery code before rotating account keys".into(),
+                    "finish the pending recovery confirmation before rotating account keys".into(),
                 ));
             }
             return pending_rotation_response(&ks, &pending);
@@ -754,10 +758,17 @@ impl EngramState {
             ));
         }
         if let Some(reset_wire) = pending.reset_record.clone() {
-            let reset = engram_core::control::record_from_bytes(&reset_wire).ok_or((
-                "recovery_rekey_invalid".into(),
-                "the durable RECOVERY_RESET witness is malformed".into(),
-            ))?;
+            let reset = engram_core::control::record_from_bytes(&reset_wire)
+                .filter(|record| {
+                    matches!(
+                        record.body,
+                        engram_core::control::RecordBody::RecoveryReset { .. }
+                    )
+                })
+                .ok_or((
+                    "recovery_rekey_invalid".into(),
+                    "the durable RECOVERY_RESET witness is malformed".into(),
+                ))?;
             let ks = ks.ok_or((
                 "enrollment_state_invalid".into(),
                 "recovery confirmation exists without its keystore".into(),
@@ -800,17 +811,16 @@ impl EngramState {
             );
         }
 
-        if pending.key_epoch == 0 {
-            let ks = ks.ok_or((
-                "enrollment_state_invalid".into(),
-                "genesis confirmation exists without its keystore".into(),
-            ))?;
-            if ks.account_id != pending.account_id {
-                return Err((
-                    "enrollment_state_invalid".into(),
-                    "genesis confirmation belongs to another account".into(),
-                ));
-            }
+        if pending.rekey_record.is_some() {
+            return Err((
+                "recovery_rekey_invalid".into(),
+                "the durable ROSTER_REKEY witness has no RECOVERY_RESET".into(),
+            ));
+        }
+        let genesis = ks
+            .as_ref()
+            .filter(|ks| genesis_confirmation(ks, &pending).is_some());
+        if let Some(ks) = genesis {
             engram_core::wrapper::open_wrapper(
                 value,
                 &ks.account_id,
@@ -828,6 +838,13 @@ impl EngramState {
             // fails, re-entry is idempotent and can finish deleting the row.
             kf.confirm_genesis_recovery(ks.account_id)
                 .map_err(crate::keystore::ceremony_failure)?;
+        } else if ks.as_ref().is_some_and(|ks| !ks.genesis_recovery_confirmed)
+            || (ks.is_none() && pending.derivation_seed.is_some())
+        {
+            return Err((
+                "enrollment_state_invalid".into(),
+                "the pending row does not match this device's unconfirmed genesis".into(),
+            ));
         }
         store
             .clear_pending_recovery_confirm()
@@ -835,7 +852,7 @@ impl EngramState {
         Ok(json!({
             "complete": true,
             "keyEpoch": pending.key_epoch,
-            "detail": if pending.key_epoch == 0 {
+            "detail": if genesis.is_some() {
                 "genesis recovery code confirmed"
             } else {
                 "revocation and key rotation confirmed"
@@ -870,35 +887,44 @@ impl EngramState {
             ));
         }
 
-        let mut chain = decode_verified_chain(
-            &target
-                .get_chain(&ks.account_id, 0)
-                .map_err(cloud_route_error)?,
-        )?;
+        let wires = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(cloud_route_error)?;
+        let mut chain = decode_verified_chain(&wires)?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
-        if !chain
-            .iter()
-            .any(|record| engram_core::control::record_to_bytes(record) == reset_wire)
-        {
+        if !wires.contains(&reset_wire) {
             return Err((
                 "recovery_reset_conflict".into(),
                 "the exact witnessed RECOVERY_RESET is absent from the verified chain".into(),
             ));
         }
 
-        let witnessed_rekey = rekey_record.and_then(|wire| {
-            let record = engram_core::control::record_from_bytes(&wire)?;
-            let matches_reset = matches!(
-                record.body,
-                engram_core::control::RecordBody::RosterRekey {
-                    old_pubkey,
-                    device_pseudonym,
-                    ..
-                } if old_pubkey == bootstrap_pubkey && device_pseudonym == pseudonym
-            );
-            matches_reset.then_some((record, wire))
-        });
+        let (witnessed_rekey, superseded) = if let Some(wire) = rekey_record {
+            let record = engram_core::control::record_from_bytes(&wire)
+                .filter(|record| {
+                    matches!(record.body, engram_core::control::RecordBody::RosterRekey {
+                    old_pubkey, device_pseudonym, ..
+                } if old_pubkey == bootstrap_pubkey && device_pseudonym == pseudonym)
+                })
+                .ok_or((
+                    "recovery_rekey_invalid".into(),
+                    "the durable ROSTER_REKEY witness does not match the recovery reset".into(),
+                ))?;
+            // A verified competitor at the signed position rules out a late
+            // commit. Prepare a replacement only while the bootstrap key can
+            // still sign for this roster identity.
+            if chain.iter().any(|landed| landed.seq == record.seq)
+                && roster.devices.get(&bootstrap_pubkey) == Some(&pseudonym)
+                && !wires.contains(&wire)
+            {
+                (None, Some(wire))
+            } else {
+                (Some((record, wire)), None)
+            }
+        } else {
+            (None, None)
+        };
 
         let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
             .verifying_key()
@@ -963,21 +989,20 @@ impl EngramState {
             let wire = engram_core::control::record_to_bytes(&record);
             // The exact public record is stored in the recovery-specific witness
             // after the fresh private seed is durable and before the server mutation.
-            store
-                .put_pending_recovery_rekey_record(&wire)
-                .map_err(store_error)?;
+            if let Some(old_wire) = superseded {
+                store.replace_pending_recovery_rekey_record(&reset_wire, &old_wire, &wire)
+            } else {
+                store.put_pending_recovery_rekey_record(&wire)
+            }
+            .map_err(store_error)?;
             (record, wire, operational_seed)
         };
 
-        let mut exact_landed = chain
-            .iter()
-            .any(|record| engram_core::control::record_to_bytes(record) == rekey_wire);
-        if !exact_landed {
+        if !wires.contains(&rekey_wire) {
             if roster.head != rekey.parent || roster.head_seq + 1 != rekey.seq {
                 return Err((
                     "recovery_rekey_conflict".into(),
-                    "a different control record occupies the witnessed ROSTER_REKEY position"
-                        .into(),
+                    "the witnessed ROSTER_REKEY does not extend the verified chain head".into(),
                 ));
             }
             admit_control_record(
@@ -1011,10 +1036,7 @@ impl EngramState {
             chain = decode_verified_chain(&readback)?;
             roster = engram_core::control::verify_chain(&chain)
                 .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
-            exact_landed = chain
-                .iter()
-                .any(|record| engram_core::control::record_to_bytes(record) == rekey_wire);
-            if !exact_landed {
+            if !readback.contains(&rekey_wire) {
                 let foreign_at_position = chain.iter().any(|record| record.seq == rekey.seq);
                 return Err((
                     if foreign_at_position {

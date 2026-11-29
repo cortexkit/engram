@@ -73,32 +73,56 @@ pub(crate) fn derived_genesis_code(
     ))
 }
 
-pub(crate) fn pending_genesis_response(
+fn has_recovery_witness(pending: &engram_store::PendingRecoveryConfirm) -> bool {
+    pending.reset_record.is_some() || pending.rekey_record.is_some()
+}
+
+enum GenesisConfirmation {
+    Legacy,
+    Reproducible(zeroize::Zeroizing<String>),
+}
+
+fn genesis_confirmation(
     ks: &keystore::Keystore,
     pending: &engram_store::PendingRecoveryConfirm,
-) -> Result<serde_json::Value, (String, String)> {
-    if pending.account_id != ks.account_id || pending.key_epoch != 0 {
-        return Err((
-            "enrollment_state_invalid".into(),
-            "pending recovery confirmation does not belong to this genesis ceremony".into(),
-        ));
+) -> Option<GenesisConfirmation> {
+    use engram_core::control::{record_from_bytes, ControlRecord, RecordBody};
+
+    if pending.account_id != ks.account_id || has_recovery_witness(pending) {
+        return None;
     }
-    let seed = pending.derivation_seed.ok_or((
-        "recovery_confirmation_pending".into(),
-        "the legacy enrollment recovery code was never journalled and cannot be displayed again"
-            .into(),
-    ))?;
+    // Genesis and rotation share the confirmation row shape. The genesis
+    // record identifies the original wrapper; the code hash binds this row
+    // to the genesis ceremony's separate derivation domain.
+    let ControlRecord {
+        body:
+            RecordBody::Genesis {
+                account_id,
+                keyset_id,
+                wrapper_locator,
+                ..
+            },
+        ..
+    } = record_from_bytes(&ks.genesis_wire)?
+    else {
+        return None;
+    };
+    if (account_id, keyset_id, wrapper_locator) != (ks.account_id, ks.keyset_id, ks.wrapper_locator)
+    {
+        return None;
+    }
+    let Some(seed) = pending.derivation_seed else {
+        return Some(GenesisConfirmation::Legacy);
+    };
     let code = derived_genesis_code(&ks.device_seed, &ks.account_id, &ks.keyset_id, &seed);
-    let normalized = engram_core::wrapper::normalize_code(&code)
-        .map_err(|error| ("enrollment_state_invalid".into(), format!("{error:?}")))?;
-    if *blake3::hash(normalized.as_bytes()).as_bytes() != pending.code_hash {
-        return Err((
-            "enrollment_state_invalid".into(),
-            "pending recovery code no longer matches its device-keyed derivation".into(),
-        ));
-    }
+    let normalized = engram_core::wrapper::normalize_code(&code).ok()?;
+    (*blake3::hash(normalized.as_bytes()).as_bytes() == pending.code_hash)
+        .then_some(GenesisConfirmation::Reproducible(code))
+}
+
+fn pending_genesis_response(ks: &keystore::Keystore, code: &str) -> serde_json::Value {
     let wrapper_ct_hash = blake3::hash(&ks.wrapper_wire);
-    Ok(json!({
+    json!({
         "account": hex16(&ks.account_id),
         "accountUlid": engram_core::ulid::encode(ks.account_id),
         "engramBinding": {
@@ -107,7 +131,7 @@ pub(crate) fn pending_genesis_response(
             "genesis_hash": engram_core::jwt::b64url_encode(&ks.control_head),
         },
         "devicePseudonym": hex16(&ks.device_pseudonym),
-        "recoveryCode": code.as_str(),
+        "recoveryCode": code,
         "wrapperLocator": hex32(&ks.wrapper_locator),
         // The wrapper and genesis record land with this device's first
         // publish (the bootstrap branch of `publish_generation`).
@@ -119,7 +143,7 @@ pub(crate) fn pending_genesis_response(
         "complete": false,
         "recoveryConfirmationRequired": true,
         "detail": "type the recovery code again with engram.recovery_confirm before treating enrollment as complete",
-    }))
+    })
 }
 
 pub(crate) fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
@@ -188,25 +212,15 @@ impl EngramState {
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
         if let Some(ks) = kf.load().map_err(crate::keystore::ceremony_failure)? {
             if ks.genesis_recovery_confirmed {
-                if pending
-                    .as_ref()
-                    .is_some_and(|row| row.account_id == ks.account_id && row.key_epoch == 0)
-                {
-                    store
-                        .clear_pending_recovery_confirm()
-                        .map_err(store_error)?;
-                }
                 return Err(("already_enrolled".into(), "this device already holds a confirmed enrollment; unenroll is an explicit destructive operation".into()));
             }
-            return match pending {
-                Some(ref row) if row.account_id == ks.account_id && row.key_epoch == 0 => {
-                    pending_genesis_response(&ks, row)
-                }
-                Some(_) => Err((
-                    "already_enrolled".into(),
-                    "this device already holds an enrollment with a different recovery confirmation pending".into(),
-                )),
-                None => Err((
+            return match pending.as_ref().and_then(|row| genesis_confirmation(&ks, row)) {
+                Some(GenesisConfirmation::Reproducible(code)) => Ok(pending_genesis_response(&ks, &code)),
+                None if pending.is_some() => Err((
+                        "already_enrolled".into(),
+                        "this device already holds an enrollment with a different recovery confirmation pending".into(),
+                    )),
+                None | Some(GenesisConfirmation::Legacy) => Err((
                     "recovery_confirmation_pending".into(),
                     "this legacy enrollment has no journalled derivation seed, so its recovery code cannot be displayed again; confirm only from the originally recorded code"
                         .into(),
@@ -214,14 +228,15 @@ impl EngramState {
             };
         }
 
-        // A pending row without a keystore has no durable wrapper to preserve.
-        // It is the harmless pre-commit side of a crashed ceremony, so a fresh
-        // attempt may replace it before choosing its own device-keyed material.
-        if pending.is_some() {
-            store
-                .clear_pending_recovery_confirm()
-                .map_err(store_error)?;
+        if pending.as_ref().is_some_and(has_recovery_witness) {
+            return Err((
+                "recovery_confirmation_pending".into(),
+                "resume the pending recovery before starting an enrollment".into(),
+            ));
         }
+        // Without a keystore or recovery witness, a pending row can only be
+        // from an interrupted genesis: rotation needs an enrolled keystore.
+        // The new genesis row may replace it once enrollment is ready to write.
         let local_only = params["localOnly"].as_bool() == Some(true);
         let cloud_quota_bytes = if local_only {
             None
@@ -351,7 +366,7 @@ impl EngramState {
                 "keystore_failed".into(),
                 "persisted enrollment disappeared".into(),
             ))?;
-        pending_genesis_response(&ks, &pending)
+        Ok(pending_genesis_response(&ks, &out.recovery_code))
     }
 
     pub(crate) fn enroll_request(
@@ -874,12 +889,13 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
-        if self.enrollment_checked()?.is_some() {
-            return Err((
+        let installed = self.enrollment_checked()?;
+        let already_enrolled = || {
+            (
                 "already_enrolled".into(),
                 "this device already holds an enrollment".into(),
-            ));
-        }
+            )
+        };
         let store = self
             .store
             .as_ref()
@@ -888,14 +904,34 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        // Opening the map sweeps a requester left behind after its row was
+        // deleted, before returning already_enrolled for a finished promotion.
         let mut ceremonies = ceremony::open(&guard, store, kf)?;
-        let pending = store.pending_enrollment().map_err(store_error)?.ok_or((
-            "enrollment_missing".into(),
-            "no pending enrollment request".into(),
-        ))?;
+        let Some(pending) = store.pending_enrollment().map_err(store_error)? else {
+            return Err(if installed.is_some() {
+                already_enrolled()
+            } else {
+                (
+                    "enrollment_missing".into(),
+                    "no pending enrollment request".into(),
+                )
+            });
+        };
+        if installed
+            .as_ref()
+            .is_some_and(|ks| ks.account_id != pending.account_id)
+        {
+            return Err(already_enrolled());
+        }
         let secrets = ceremonies
             .requester(pending.request_digest)
             .map_err(ceremony_failure)?;
+        if installed
+            .as_ref()
+            .is_some_and(|ks| ks.device_seed != *secrets.device_seed)
+        {
+            return Err(already_enrolled());
+        }
         let request = engram_core::enrollment::EnrollmentRequest::decode(&pending.request_blob)
             .map_err(|e| ("enrollment_invalid".into(), format!("pending request: {e}")))?;
         if engram_core::enrollment::EnrollmentRequest::digest(&pending.request_blob)
@@ -982,6 +1018,50 @@ impl EngramState {
                 "transferred chain identity does not match the transfer".into(),
             ));
         }
+        let transferred_pseudonym = transferred_roster
+            .devices
+            .get(&device_key.verifying_key().to_bytes())
+            .copied()
+            .ok_or((
+                "enrollment_rejected".into(),
+                "the transferred control chain does not contain this device".into(),
+            ))?;
+        engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
+            (
+                "roots_invalid".into(),
+                format!("transferred data roots: {e:?}"),
+            )
+        })?;
+        let completed = |device_pseudonym: [u8; 16]| {
+            json!({
+                "account": hex16(&transfer.account_id),
+                "devicePseudonym": hex16(&device_pseudonym),
+                "enrolled": true,
+                "epochs": transfer.bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<_>>(),
+                "sas": challenge.sas,
+            })
+        };
+
+        if let Some(ks) = installed {
+            if ks.keyset_id != transfer.keyset_id
+                || ks.device_pseudonym != transferred_pseudonym
+                || ks.genesis_wire != genesis_wire
+            {
+                return Err(already_enrolled());
+            }
+            engram_core::account::verify_transferred_bmks(&transferred_roster, &transfer.bmks)
+                .map_err(|e| ("bmk_mismatch".into(), format!("{e:?}")))?;
+            // The matching installed key proves that cloud validation already
+            // passed. Finish the remaining writes offline without reinstalling
+            // keys that the device may have updated since then.
+            ceremony::resume_promoted_request(
+                store,
+                &mut ceremonies,
+                &transfer.last_data_root,
+                pending.request_digest,
+            )?;
+            return Ok(completed(ks.device_pseudonym));
+        }
 
         // Approval already enrolled this key in the cloud. Use its possession
         // proof, not an account JWT, to learn the live head and mint a read token.
@@ -991,14 +1071,7 @@ impl EngramState {
             unknown: Default::default(),
             account_id: transfer.account_id,
             keyset_id: transfer.keyset_id,
-            device_pseudonym: transferred_roster
-                .devices
-                .get(&device_key.verifying_key().to_bytes())
-                .copied()
-                .ok_or((
-                    "enrollment_rejected".into(),
-                    "the transferred control chain does not contain this device".into(),
-                ))?,
+            device_pseudonym: transferred_pseudonym,
             device_seed: *secrets.device_seed,
             pending_device_seed: None,
             bmks: transfer.bmks.clone(),
@@ -1084,12 +1157,6 @@ impl EngramState {
                 "enrollment_rejected".into(),
                 "the cloud control chain does not contain this device at its head".into(),
             ))?;
-        engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
-            (
-                "roots_invalid".into(),
-                format!("transferred data roots: {e:?}"),
-            )
-        })?;
         ks.device_pseudonym = device_pseudonym;
         ks.wrapper_locator = cloud_roster.wrapper_locator;
         ks.control_head = cloud_roster.head;
@@ -1108,13 +1175,7 @@ impl EngramState {
             &transfer.last_data_root,
             pending.request_digest,
         )?;
-        Ok(json!({
-            "account": hex16(&transfer.account_id),
-            "devicePseudonym": hex16(&device_pseudonym),
-            "enrolled": true,
-            "epochs": transfer.bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<_>>(),
-            "sas": challenge.sas,
-        }))
+        Ok(completed(device_pseudonym))
     }
 }
 

@@ -1,7 +1,10 @@
 mod ceremonies;
 mod chain;
 mod cloud_target;
+mod confirmation;
 mod custody;
 mod genesis;
 mod lifecycle;
+mod promotion;
 mod rotation;
+mod test_cloud;

@@ -17,6 +17,26 @@ pub(super) fn promote_request(
     // durable and its SQLite witness has been removed.
     kf.store_recovered(ks).map_err(ceremony_failure)?;
     store.put_root_set(roots).map_err(store_error)?;
+    finish_request(store, ceremonies, digest)
+}
+
+pub(super) fn resume_promoted_request(
+    store: &EngramStore,
+    ceremonies: &mut Ceremonies<'_>,
+    roots: &[u8],
+    digest: [u8; 32],
+) -> Result<(), Refusal> {
+    store
+        .put_enrollment_roots_if_missing(roots)
+        .map_err(store_error)?;
+    finish_request(store, ceremonies, digest)
+}
+
+fn finish_request(
+    store: &EngramStore,
+    ceremonies: &mut Ceremonies<'_>,
+    digest: [u8; 32],
+) -> Result<(), Refusal> {
     store
         .clear_pending_enrollment(digest)
         .map_err(store_error)?;

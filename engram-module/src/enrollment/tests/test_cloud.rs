@@ -1,0 +1,148 @@
+use crate::test_support::{mock_read_request, mock_respond};
+use engram_core::{cloud::sync, control, jwt::b64url_encode};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+pub(super) struct CloudState {
+    pub chain: Vec<control::ControlRecord>,
+    pub sent: Vec<Vec<u8>>,
+    pub refuse_append: bool,
+    pub unreadable: bool,
+}
+
+pub(super) struct TestCloud {
+    pub url: String,
+    pub state: Arc<Mutex<CloudState>>,
+    stop: std::sync::mpsc::Sender<()>,
+    addr: SocketAddr,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TestCloud {
+    pub fn start(chain: Vec<control::ControlRecord>, joiner: Option<[u8; 32]>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(CloudState {
+            chain,
+            sent: Vec::new(),
+            refuse_append: false,
+            unreadable: false,
+        }));
+        let worker = state.clone();
+        let (stop, stopping) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut sync_key = Zeroizing::new([0; 32]);
+            getrandom::getrandom(&mut *sync_key).unwrap();
+            for stream in listener.incoming() {
+                if stopping.try_recv().is_ok() {
+                    break;
+                }
+                serve(
+                    &mut stream.unwrap(),
+                    &mut worker.lock().unwrap(),
+                    joiner,
+                    &sync_key,
+                );
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            state,
+            stop,
+            addr,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for TestCloud {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        let _ = TcpStream::connect(self.addr);
+        let finished = self.thread.take().unwrap().join();
+        if !std::thread::panicking() {
+            finished.unwrap();
+        }
+    }
+}
+
+fn serve(
+    stream: &mut TcpStream,
+    state: &mut CloudState,
+    joiner: Option<[u8; 32]>,
+    sync_key: &[u8; 32],
+) {
+    let (method, path, body) = mock_read_request(stream);
+    let now = crate::now_micros() / 1_000;
+    let roster = control::verify_chain(&state.chain).unwrap();
+    let response = match (method.as_str(), path.rsplit('/').next().unwrap()) {
+        ("GET", "health") => json!({"version": 2}),
+        ("GET", "sync-challenge") => json!(sync::issue_challenge(
+            sync_key,
+            roster.account_id,
+            joiner.unwrap(),
+            now,
+            [18; 16],
+        )),
+        ("POST", "sync") => {
+            let request: sync::SyncRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(Some(request.device_public), joiner);
+            assert!(roster.devices.contains_key(&request.device_public));
+            let mut ephemeral = Zeroizing::new([0; 32]);
+            getrandom::getrandom(&mut *ephemeral).unwrap();
+            json!(sync::verify_and_seal(
+                sync_key,
+                &[sync::device_pseudonym(&request.device_public)].into(),
+                &request,
+                now,
+                &sync::SyncStateView {
+                    account_generation: 0,
+                    current_head: roster.head,
+                    chain_tail: vec![roster.head.to_vec()],
+                },
+                *ephemeral,
+            )
+            .unwrap())
+        }
+        ("POST", "auth") => {
+            let claims = b64url_encode(json!({"exp": now / 1_000 + 900}).to_string().as_bytes());
+            json!({"token": format!("test.{claims}.test")})
+        }
+        ("GET", path) if path.starts_with("chain?from=") => {
+            let mut bytes = Vec::new();
+            if state.unreadable {
+                bytes.push(0);
+            } else {
+                let from: usize = path.trim_start_matches("chain?from=").parse().unwrap();
+                for record in state.chain.iter().skip(from) {
+                    let wire = control::record_to_bytes(record);
+                    bytes.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+                    bytes.extend(wire);
+                }
+            }
+            mock_respond(stream, "application/octet-stream", &bytes);
+            return;
+        }
+        ("POST", "roster") => {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let wire: Vec<u8> = serde_json::from_value(body["record"].clone()).unwrap();
+            state.sent.push(wire.clone());
+            if state.refuse_append {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return;
+            }
+            state.chain.push(control::record_from_bytes(&wire).unwrap());
+            control::verify_chain(&state.chain).unwrap();
+            json!({})
+        }
+        _ => panic!("unexpected cloud request {method} {path}"),
+    };
+    mock_respond(stream, "application/json", response.to_string().as_bytes());
+}

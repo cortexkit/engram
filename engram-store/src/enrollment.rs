@@ -43,6 +43,42 @@ pub struct EnrollmentIntentRow {
 }
 
 impl EngramStore {
+    /// Replace only the exact witness that recovery has ruled out on the verified chain.
+    pub fn replace_pending_recovery_rekey_record(
+        &self,
+        reset: &[u8],
+        old_record: &[u8],
+        new_record: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE pending_recovery_confirm SET rekey_record=?1
+                 WHERE id=1 AND reset_record=?2 AND rekey_record=?3",
+                params![new_record, reset, old_record],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict(
+                    "recovery witnesses changed before rekey replacement",
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// A root set installed or advanced since promotion must not be replaced by an older transfer.
+    pub fn put_enrollment_roots_if_missing(&self, roots: &[u8]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO root_store(id, roots_blob, updated_at) VALUES(1, ?1, unixepoch())
+                 ON CONFLICT(id) DO NOTHING",
+                params![roots],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     // ---- lifecycle ceremony state ---------------------------------------
 
     pub fn put_pending_enrollment(
