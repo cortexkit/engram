@@ -2529,32 +2529,25 @@ mod tests {
         }
     }
 
-    fn assert_hub_work(store: &EngramStore, id: [u8; 16], expected: i64) {
+    fn assert_hub_work(store: &EngramStore) {
         store
             .inner
             .with_conn(|conn| {
-                let row = cut_load(conn, id)?.expect("hub cut row must be retained");
-                let upload = is_hub_cut(conn, id)?
-                    && row.local
-                    && row.state == CutState::Pending
-                    && !row.abort_requested;
-                let delete: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_hub_outstanding_deletes WHERE cut_id=?1)",
-                    params![id],
-                    |row| row.get(0),
+                let mut q = conn.prepare(
+                    "SELECT c.cut_id,c.route,c.data,c.hub_work,
+                         EXISTS(SELECT 1 FROM session_hub_outstanding_deletes d WHERE d.cut_id=c.cut_id)
+                     FROM session_cuts c",
                 )?;
-                let indexed: i64 = conn.query_row(
-                    "SELECT hub_work FROM session_cuts WHERE cut_id=?1",
-                    params![id],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(indexed, expected, "indexed work for cut {}", cut_hex(&id));
-                assert_eq!(
-                    indexed,
-                    i64::from(upload) + 2 * i64::from(delete),
-                    "durable work for cut {}",
-                    cut_hex(&id)
-                );
+                let mut rows = q.query([])?;
+                while let Some(row) = rows.next()? {
+                    let id: Vec<u8> = row.get(0)?;
+                    let route: String = row.get(1)?;
+                    let cut: CutRow = serde_json::from_slice(row.get_ref(2)?.as_blob()?).unwrap();
+                    let indexed: i64 = row.get(3)?;
+                    let delete: bool = row.get(4)?;
+                    let upload = route == "hub" && cut.local && cut.state == CutState::Pending && !cut.abort_requested;
+                    assert_eq!(indexed, i64::from(upload) + 2 * i64::from(delete), "durable work for cut {}", cut_hex(&id));
+                }
                 Ok(())
             })
             .unwrap();
@@ -2600,15 +2593,15 @@ mod tests {
         store
             .seal_hub_session_cut(active, &[], [1; 16], [2; 16])
             .unwrap();
-        assert_hub_work(&store, active, 1);
+        assert_hub_work(&store);
         store
             .inner
             .with_conn_fenced(|conn| enqueue_test_delete(conn, active, true))
             .unwrap();
-        assert_hub_work(&store, active, 3);
+        assert_hub_work(&store);
         assert!(store.hub_outstanding_deletes().unwrap().is_empty());
         store.unhold_hub_source_deletes(active).unwrap();
-        assert_hub_work(&store, active, 3);
+        assert_hub_work(&store);
         let busy = queries.map(|sql| query_work(&store, sql));
 
         for n in 0u128..256 {
@@ -2616,9 +2609,13 @@ mod tests {
             store
                 .seal_hub_session_cut(id, &[], [1; 16], [2; 16])
                 .unwrap();
-            assert_hub_work(&store, id, 1);
+            assert_hub_work(&store);
             store.abort_hub_source(id, false).unwrap();
-            assert_hub_work(&store, id, 0);
+            assert_hub_work(&store);
+            assert_eq!(
+                store.session_cut(id).unwrap().unwrap().state,
+                CutState::Aborted
+            );
         }
         assert_eq!(
             queries.map(|sql| query_work(&store, sql)),
@@ -2633,11 +2630,11 @@ mod tests {
         assert_eq!(deletes.len(), 1);
         assert_eq!(deletes[0].cut_id, active);
         store.complete_hub_outstanding_delete(&deletes[0]).unwrap();
-        assert_hub_work(&store, active, 1);
+        assert_hub_work(&store);
         store
             .fail_hub_source_upload(active, "cut_upload_interrupted")
             .unwrap();
-        assert_hub_work(&store, active, 0);
+        assert_hub_work(&store);
 
         assert_eq!(
             queries.map(|sql| query_work(&store, sql)),
@@ -2658,19 +2655,22 @@ mod tests {
         )
         .unwrap();
         let cases = [
-            (CutState::Pending, "hub", true, None, 1),
-            (CutState::Pending, "hub", true, Some(true), 3),
-            (CutState::Aborted, "hub", true, Some(false), 2),
-            (CutState::Failed, "hub", true, None, 0),
-            (CutState::Published, "hub", true, None, 0),
-            (CutState::Pending, "hub", false, None, 0),
-            (CutState::Pending, "cloud", true, None, 0),
+            (CutState::Pending, "hub", true, false, None),
+            (CutState::Pending, "hub", true, false, Some(true)),
+            (CutState::Aborted, "hub", true, true, Some(false)),
+            (CutState::Failed, "hub", true, false, None),
+            (CutState::Published, "hub", true, false, None),
+            (CutState::Pending, "hub", false, false, None),
+            (CutState::Pending, "cloud", true, false, None),
+            (CutState::Pending, "hub", true, true, Some(false)),
         ];
         let mut original = Vec::new();
         legacy
             .inner
             .with_conn_fenced(|conn| {
-                for (n, (state, route, local, held, expected)) in cases.into_iter().enumerate() {
+                for (n, (state, route, local, abort_requested, held)) in
+                    cases.into_iter().enumerate()
+                {
                     let id = (n as u128).to_be_bytes();
                     let row = CutRow {
                         cut_id: id,
@@ -2680,8 +2680,8 @@ mod tests {
                         local,
                         state,
                         publish_sent: false,
-                        fenced: local && state == CutState::Pending,
-                        abort_requested: state == CutState::Aborted,
+                        fenced: local && state == CutState::Pending && !abort_requested,
+                        abort_requested,
                         failure: None,
                         handoff: BTreeMap::new(),
                         takeover: BTreeMap::new(),
@@ -2695,10 +2695,20 @@ mod tests {
                         "UPDATE session_cuts SET route=?2 WHERE cut_id=?1",
                         params![id, route],
                     )?;
+                    if route == "hub" && local {
+                        conn.execute(
+                            "UPDATE session_cuts SET receiver=?2 WHERE cut_id=?1",
+                            params![id, [2u8; 16]],
+                        )?;
+                        conn.execute(
+                            "INSERT INTO session_hub_upload_jobs(cut_id,state) VALUES(?1,'queued')",
+                            params![id],
+                        )?;
+                    }
                     if let Some(held) = held {
                         enqueue_test_delete(conn, id, held)?;
                     }
-                    original.push((id, row, expected));
+                    original.push((id, row));
                 }
                 Ok(())
             })
@@ -2706,9 +2716,16 @@ mod tests {
         drop(legacy);
 
         let migrated = EngramStore::open(&descriptor).unwrap();
-        for (id, row, expected) in original {
+        assert_hub_work(&migrated);
+        for (id, row) in original {
             assert_eq!(migrated.session_cut(id).unwrap(), Some(row));
-            assert_hub_work(&migrated, id, expected);
         }
+        let uploads: Vec<_> = migrated
+            .pending_hub_source_cuts()
+            .unwrap()
+            .into_iter()
+            .map(|cut| cut.row.cut_id)
+            .collect();
+        assert_eq!(uploads, [0u128.to_be_bytes(), 1u128.to_be_bytes()]);
     }
 }

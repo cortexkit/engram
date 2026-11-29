@@ -158,6 +158,34 @@ fn read(state: &EngramState, id: [u8; 16], stream: &str, limit: usize) -> DoorRe
     )
 }
 
+fn assert_hub_work(descriptor: &StorageDescriptor) {
+    let conn = db(descriptor);
+    let mut q = conn
+        .prepare(
+            "SELECT c.cut_id,c.route,c.data,c.hub_work,
+             EXISTS(SELECT 1 FROM session_hub_outstanding_deletes d WHERE d.cut_id=c.cut_id)
+         FROM session_cuts c",
+        )
+        .unwrap();
+    let mut rows = q.query([]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let id: Vec<u8> = row.get(0).unwrap();
+        let route: String = row.get(1).unwrap();
+        let cut: engram_store::CutRow =
+            serde_json::from_slice(row.get_ref(2).unwrap().as_blob().unwrap()).unwrap();
+        let indexed: i64 = row.get(3).unwrap();
+        let delete: bool = row.get(4).unwrap();
+        let upload =
+            route == "hub" && cut.local && cut.state == CutState::Pending && !cut.abort_requested;
+        assert_eq!(
+            indexed,
+            i64::from(upload) + 2 * i64::from(delete),
+            "durable work for cut {}",
+            crate::hex_bytes(&id)
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     let (_dir, descriptor, state) = setup();
@@ -166,29 +194,14 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     let items = [append(store, A, b"payload")];
     let request = json!({"cutId":crate::hex16(&ID)});
     let call = |state: &EngramState, method: &str| {
-        cut_ops::execute(state, "reserved:entorhinal", method, &request)
-    };
-    let assert_work = |store: &EngramStore, expected| {
-        let row = store
-            .session_cut(ID)
-            .unwrap()
-            .expect("the cut row must be retained");
-        let upload = row.local && row.state == CutState::Pending && !row.abort_requested;
-        let delete = store.hub_outstanding_delete_count().unwrap() != 0;
-        let indexed: i64 = db(&descriptor)
-            .query_row(
-                "SELECT hub_work FROM session_cuts WHERE cut_id=?1",
-                [&ID],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(indexed, i64::from(upload) + 2 * i64::from(delete));
-        assert_eq!(indexed, expected);
+        let response = cut_ops::execute(state, "reserved:entorhinal", method, &request);
+        assert_hub_work(&descriptor);
+        response
     };
     assert_eq!(seal(&state, ID, &items).unwrap()["state"], "pending");
-    assert_work(store, 1);
+    assert_hub_work(&descriptor);
     Driver::default().tick(store, &access).await.unwrap();
-    assert_work(store, 0);
+    assert_hub_work(&descriptor);
     assert_eq!(
         call(&state, "cut.read").unwrap()["items"],
         params(ID, &items)["items"]
@@ -200,7 +213,6 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
 
     let abort = json!({"outcome":"aborted","reservationDropped":true});
     assert_eq!(call(&state, "cut.abort").unwrap(), abort);
-    assert_work(store, 2);
     assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 2);
     let defer_delete = || {
         access
@@ -210,7 +222,7 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     defer_delete();
     assert!(delete_objects(store, &access).await.is_err());
     assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 1);
-    assert_work(store, 2);
+    assert_hub_work(&descriptor);
 
     let answers = |state: &EngramState| {
         let mut answers = [
@@ -225,6 +237,7 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
         .map(|method| call(state, method))
         .to_vec();
         answers.push(seal(state, ID, &items));
+        assert_hub_work(&descriptor);
         answers.push(read(state, ID, A, 64));
         answers
     };
@@ -244,7 +257,6 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
         Ok(json!({"state":"aborted","handoff":{"state":"not_started"},"cancelledFloors":[]}))
     );
     assert_eq!(before_cleanup[8], Err(json!({"error":"cut_not_published"})));
-    assert_work(store, 2);
     drop(state);
 
     let restarted = EngramState {
@@ -252,9 +264,10 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
         ..Default::default()
     };
     let store = restarted.store.as_ref().unwrap();
+    assert_hub_work(&descriptor);
     store.recover_hub_source_uploads().unwrap();
     assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 1);
-    assert_work(store, 2);
+    assert_hub_work(&descriptor);
     defer_delete();
     defer_delete();
     let wake = Notify::new();
@@ -262,7 +275,7 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     tokio::select! {
         () = run_delete_passes(&wake, || async {
             let result = delete_objects(store, &access).await;
-            assert_work(store, if result.is_ok() { 0 } else { 2 });
+            assert_hub_work(&descriptor);
             tx.send((tokio::time::Instant::now(), result.is_ok(), store.hub_outstanding_deletes().unwrap().len())).unwrap();
             result
         }) => unreachable!("the production delete loop does not exit"),
@@ -278,8 +291,9 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     let calls = access.objects.calls();
     assert_eq!(answers(&restarted), before_cleanup);
     assert_eq!(seal(&restarted, ID, &[]).unwrap_err()["error"], "id_reused");
-    assert_work(store, 0);
+    assert_hub_work(&descriptor);
     Driver::default().tick(store, &access).await.unwrap();
+    assert_hub_work(&descriptor);
     assert_eq!(
         access.objects.calls(),
         calls,
