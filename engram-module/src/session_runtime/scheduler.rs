@@ -385,8 +385,11 @@ impl EngramState {
             let renewal = {
                 let mut lease = runtime.lock().expect("device lease");
                 lease.renew(target, ks.account_id).map(|remaining| {
-                    let deadline =
-                        session_wall_now_ms().saturating_add(remaining.as_millis() as u64);
+                    // Persist the shortened expiry against the grant's clock
+                    // sample rather than applying a second margin here.
+                    let deadline = lease
+                        .renewal_deadline_unix_ms()
+                        .expect("renewed lease deadline");
                     // The device lease is shared, but only current-term bindings
                     // are covered. A persisted row can outlive its local binding.
                     let covered = rows

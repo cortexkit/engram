@@ -974,6 +974,7 @@ pub fn publish_blocking(
     target.publish(&args)
 }
 
+mod session_request;
 mod wrapper_put;
 
 impl CloudTarget {
@@ -1891,59 +1892,6 @@ impl CloudTarget {
                 .map_err(AttemptError::into_cloud_error);
         }
         retrying("v3 session request", || self.session_once(account, body))
-    }
-
-    fn session_once(
-        &self,
-        account_id: [u8; 16],
-        body: &serde_json::Value,
-    ) -> Result<serde_json::Value, AttemptError> {
-        self.session_once_with_timeout(account_id, body, &|| {
-            Ok(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
-        })
-    }
-
-    /// One `/session` request whose timeout is `timeout()`, asked for only
-    /// once the bearer is in hand: `bearer()` may have to mint first, and a
-    /// timeout fixed before that mint would let the request run past the
-    /// deadline it was derived from by as long as the mint took.
-    fn session_once_with_timeout(
-        &self,
-        account_id: [u8; 16],
-        body: &serde_json::Value,
-        timeout: &dyn Fn() -> Result<std::time::Duration, CloudError>,
-    ) -> Result<serde_json::Value, AttemptError> {
-        let pseudonym = self
-            .mint_creds
-            .lock()
-            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
-            .as_ref()
-            .map(|creds| creds.device_pseudonym)
-            .ok_or_else(|| {
-                CloudError::Http("/session requires minted device credentials".into())
-            })?;
-        let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
-        let bearer = self.bearer()?;
-        let timeout = timeout()?;
-        let request = self
-            .client()
-            .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
-            .timeout(timeout)
-            .bearer_auth(bearer)
-            .header("content-type", "application/json")
-            .header("x-engram-device-pseudonym", hex(&pseudonym))
-            .body(wire);
-        #[cfg(test)]
-        let request = SESSION_TEST_NOW_MS.with(|clock| match clock.get() {
-            Some(now) => request.header("x-engram-test-now-ms", now.to_string()),
-            None => request,
-        });
-        let reply = exchange(request)?;
-        if reply.status != 200 {
-            return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-        }
-        serde_json::from_slice(&reply.body)
-            .map_err(|error| CloudError::Http(format!("bad session response: {error}")).into())
     }
 
     pub fn session_status(
@@ -3275,10 +3223,10 @@ impl CloudTarget {
             },
         })
         .map_err(|e| CloudError::Http(e.to_string()))?;
-        let started = std::time::Instant::now();
+        let started = crate::session::device_lease::GrantTime::now();
         let reply: Reply = serde_json::from_value(self.v3_session_request(account, &body)?)
             .map_err(|_| CloudError::Http("invalid session claim reply".into()))?;
-        runtime.lock().expect("device lease").traffic(started);
+        runtime.lock().expect("device lease").traffic(term, started);
         let Reply::Claimed {
             batch_id,
             expires_at,
@@ -3496,7 +3444,7 @@ impl CloudTarget {
             request,
         })
         .map_err(|e| CloudError::Http(e.to_string()))?;
-        let started = std::time::Instant::now();
+        let started = crate::session::device_lease::GrantTime::now();
         let reply: Reply = serde_json::from_value(self.v3_session_request(account, &body)?)
             .map_err(|e| CloudError::Http(e.to_string()))?;
         if !matches!(
@@ -3505,7 +3453,7 @@ impl CloudTarget {
         ) {
             return Err(CloudError::Http("unexpected index reply".into()));
         }
-        runtime.lock().expect("device lease").traffic(started);
+        runtime.lock().expect("device lease").traffic(term, started);
         Ok(())
     }
 
