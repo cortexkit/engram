@@ -676,6 +676,10 @@ impl EngramState {
         {
             return Err((code.into(), "container is not held here".into()));
         }
+        // A sealed sync can advance the verified epoch without installing a
+        // key. Refuse before resuming or planning uploads, including a fresh
+        // attempt after stale-CAS reconciliation.
+        ks.require_current_bmks()?;
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let _cache = session::read_cache::writer_scope(cache);
         // Final folds must finish before handoff; ordinary admission and timer
@@ -1416,5 +1420,132 @@ impl EngramState {
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "fenceEpoch": fence_epoch, "cloudTerm": row.classification_term.unwrap_or(0) }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{session_fix_acquire, session_fix_pub, session_worker_fixture};
+    use engram_core::control::{self, RecordBody};
+    use engram_worker_harness::{proxy::RecordingProxy, HarnessBindings};
+
+    #[test]
+    fn synced_missing_epoch_fences_session_uploads_real_worker() {
+        let _serial = crate::test_support::SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"missing-epoch-01";
+        let Some((worker, path, state, rotation_target, mut params)) =
+            session_worker_fixture(id, HarnessBindings::default())
+        else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = proxy.url().into();
+        let target = cloud::CloudTarget::new(proxy.url(), rotation_target.jwt.clone(), None);
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+
+        // Publish a small tail and checkpoint before rotating so the old
+        // epoch's ciphertext can be read again after the writer is fenced.
+        request_session_flush(&state, id).unwrap();
+        params["walBytes"] = "aa".into();
+        let admitted = session_mutation(&state, SESSION_ADMIT_OP, &params).unwrap();
+        assert_eq!(admitted["admittedWalSeq"], 1);
+        let (old_blob, old_token) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_token.body.last_seq, 1);
+        assert_eq!(old_token.body.tails.len(), 1);
+        proxy.take_requests();
+
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let rotation = control::sign_record(
+            ks.control_head,
+            ks.control_seq + 1,
+            &signer,
+            RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [26; 32],
+                new_wrapper_ct_hash: [27; 32],
+                new_recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[23; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                bmk_commitment: [28; 32],
+                ts: 2,
+            },
+        );
+        let rotated_head = control::record_hash(&rotation);
+        let account = ks.account_id;
+        rotation_target.ensure_worker_token(&ks).unwrap();
+        session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                rotation_target
+                    .control_append(
+                        account,
+                        &signer,
+                        rotation.parent,
+                        control::record_to_bytes(&rotation),
+                    )
+                    .unwrap();
+            })));
+        });
+        store.put_writer_schedule(id, 0, 250).unwrap();
+
+        let retry = state.drive_session_writer(&target, &ks, id, true);
+        assert_eq!(
+            retry.err().map(|(code, _)| code).as_deref(),
+            Some("keys_out_of_date"),
+            "stale CAS retry"
+        );
+        let synced = state.enrollment().unwrap();
+        assert_eq!(synced.control_head, rotated_head);
+        assert_eq!(synced.verified_key_epoch, Some(1));
+        assert!(synced.bmk_for_epoch(1).is_none());
+        assert_eq!(
+            proxy
+                .take_requests()
+                .iter()
+                .filter(|r| r
+                    .json_body
+                    .as_ref()
+                    .is_some_and(|b| b["operation"] == "v3.session_cas"))
+                .count(),
+            1,
+            "only the original, stale CAS may be sent"
+        );
+        let (blob, token) = read_current_session_token(&target, &synced, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob.object_id, old_blob.object_id);
+        assert_eq!(token.body.last_seq, 1);
+
+        let claim_seq = store.writer_claim_seq(id).unwrap();
+        request_session_flush(&state, id).unwrap();
+        params["walBytes"] = "bb".into();
+        let admitted = session_mutation(&state, SESSION_ADMIT_OP, &params).unwrap();
+        assert_eq!(admitted["admittedWalSeq"], 2);
+        assert_eq!(
+            admitted["writerUpload"]["error"], "keys_out_of_date",
+            "tail and checkpoint"
+        );
+        assert_eq!(
+            state
+                .drive_session_writer(&target, &synced, id, true)
+                .err()
+                .map(|(code, _)| code)
+                .as_deref(),
+            Some("keys_out_of_date"),
+            "fold"
+        );
+        assert_eq!(store.writer_claim_seq(id).unwrap(), claim_seq);
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 2);
+        assert!(store.pending_tail_claim(id).unwrap().is_none());
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+        assert!(store.session_cas_intent_v3(id).unwrap().is_none());
     }
 }

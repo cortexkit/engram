@@ -124,6 +124,14 @@ issued to a session writer.
 | `409` | `publish_storage_ceiling_exceeded` | Wait for the backup reservation's storage ceiling to permit publication; no typed session recovery. | `unavailable` |
 | `409` | `account_purging` | Wait for the account operation to finish; no typed session recovery. | `unavailable` |
 
+### Local writer refusals
+
+Local upload planning can stop even though WAL admission and historical decryption remain available.
+
+| local writer refusal | affected planning | writer action |
+|---|---|---|
+| `keys_out_of_date` | Tail, fold and checkpoint uploads, including replanning after a stale CAS refusal and sync | Keep local data and resume sealing only once all backup keys up to and including the epoch named by the verified control chain are installed. |
+
 ## Claims and atomic publication
 
 Session containers, device leases, claim batches and CAS state live in the
