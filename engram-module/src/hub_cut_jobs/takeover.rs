@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::cloud_cut::invalid_field;
 
+mod retry;
 mod spool;
 
 struct PreparedManifest {
@@ -31,6 +32,7 @@ pub(super) struct ActiveImport {
     running: Mutex<Option<([u8; 16], CancellationToken)>>,
     done: Condvar,
     deferred_manifests: Mutex<BTreeMap<[u8; 16], PreparedManifest>>,
+    retries: Arc<Mutex<retry::StreamRetries>>,
 }
 
 impl ActiveImport {
@@ -61,6 +63,7 @@ impl ActiveImport {
             }
         }
         self.deferred_manifests.lock().unwrap().remove(&id);
+        self.retries.lock().unwrap().forget_cut(id);
     }
 
     fn take_manifest(&self, id: [u8; 16]) -> Option<PreparedManifest> {
@@ -78,6 +81,17 @@ impl ActiveImport {
 struct ImportGuard<'a> {
     active: &'a ActiveImport,
     cancel: CancellationToken,
+}
+
+impl ImportGuard<'_> {
+    fn defer_stream(&self, id: [u8; 16], index: usize) -> Result<()> {
+        let mut retries = self.active.retries.lock().unwrap();
+        if self.cancel.is_cancelled() {
+            return Err(Stop::Closed);
+        }
+        retries.defer(id, index);
+        Ok(())
+    }
 }
 
 impl Drop for ImportGuard<'_> {
@@ -354,6 +368,9 @@ impl From<engram_core::hub_cut::Error> for Stop {
 
 impl From<EngramStoreError> for Stop {
     fn from(error: EngramStoreError) -> Self {
+        if error.is_sqlite_disk_full() {
+            return Self::code("receiver_disk_full");
+        }
         if let EngramStoreError::Conflict(conflict) = &error {
             if matches!(conflict.reason, "cut_import_conflict" | "verify_failed") {
                 return Self::code(conflict.reason);
@@ -455,10 +472,10 @@ async fn verify_manifest(
     .map_err(|error| Stop::defer("manifest verification task", error))?
 }
 
-struct Disk<'a, F> {
+struct ImportContext<'a, F> {
     root: &'a Path,
     free_space: F,
-    cancel: &'a CancellationToken,
+    guard: &'a ImportGuard<'a>,
 }
 
 async fn import_stream(
@@ -468,18 +485,19 @@ async fn import_stream(
     manifest: Arc<Manifest>,
     index: usize,
     key: &zeroize::Zeroizing<[u8; 32]>,
-    disk: &Disk<'_, impl Fn(&Path) -> std::io::Result<u64>>,
+    context: &ImportContext<'_, impl Fn(&Path) -> std::io::Result<u64>>,
 ) -> Result<()> {
+    let cancel = &context.guard.cancel;
     let item = &manifest.items[index];
     let name = format!("{}/{index}", crate::hex16(&job.id));
-    let mut download = spool::Download::new(cancellable(disk.cancel, hub.get(&name)).await??)?;
+    let mut download = spool::Download::new(cancellable(cancel, hub.get(&name)).await??)?;
     live(store, job.id)?;
     download.check_stream_length(item.plain_length)?;
     let (spool, mut file) =
-        spool::Spool::create(disk.root, job.id, download.size(), &disk.free_space)?;
+        spool::Spool::create(context.root, job.id, download.size(), &context.free_space)?;
     let mut opener = FrameOpener::new(key, &job.id, ObjectIndex::Stream(index));
     let mut running = item.running_at_floor()?;
-    while let Some((wire, last)) = cancellable(disk.cancel, download.next()).await?? {
+    while let Some((wire, last)) = cancellable(cancel, download.next()).await?? {
         live(store, job.id)?;
         running.update(&opener.open_frame(&wire, last)?);
         spool::write_frame(&mut file, &wire).await?;
@@ -495,14 +513,16 @@ async fn import_stream(
     let key = key.clone();
     let token = download.token();
     let size = download.size();
+    let retries = Arc::clone(&context.guard.active.retries);
     tokio::task::spawn_blocking(move || {
         let item = &manifest.items[index];
-        let imported = store.import_hub_takeover_stream(
+        let imported = store.import_hub_takeover_stream_with_progress(
             id,
             &import_item(item),
             token.as_str(),
             crate::session::writer::MAX_RECORD_BYTES,
             || spool.reader(&key, id, index, size),
+            || retries.lock().unwrap().progress(id, index),
         )?;
         if imported {
             Ok(())
@@ -519,12 +539,12 @@ async fn takeover(
     store: &EngramStore,
     access: &impl TakeoverAccess,
     job: &HubTakeover,
-    disk: &Disk<'_, impl Fn(&Path) -> std::io::Result<u64>>,
+    context: &ImportContext<'_, impl Fn(&Path) -> std::io::Result<u64>>,
 ) -> Result<()> {
     live(store, job.id)?;
-    let cancel = disk.cancel;
+    let cancel = &context.guard.cancel;
     let connect = || async { Ok(cancellable(cancel, access.objects()).await??) };
-    let active = &state.hub_cuts.importing;
+    let active = context.guard.active;
     let mut hub = None;
     let prepared = match active.take_manifest(job.id) {
         Some(prepared) => prepared,
@@ -572,7 +592,9 @@ async fn takeover(
     result?;
     let PreparedManifest { manifest, key, .. } = prepared;
     for index in 0..manifest.items.len() {
-        if job.imported.get(index) == Some(&true) {
+        if job.imported.get(index) == Some(&true)
+            || !active.retries.lock().unwrap().due(job.id, index)
+        {
             continue;
         }
         let objects = match hub {
@@ -583,7 +605,7 @@ async fn takeover(
                 objects
             }
         };
-        retry_hub(store, job.id, cancel, || {
+        let result = retry_hub(store, job.id, cancel, || {
             import_stream(
                 store,
                 objects,
@@ -591,11 +613,14 @@ async fn takeover(
                 Arc::clone(&manifest),
                 index,
                 &key,
-                disk,
+                context,
             )
         })
-        .await
-        .map_err(|stop| stop.at(index))?;
+        .await;
+        match result {
+            Err(Stop::Deferred) => context.guard.defer_stream(job.id, index)?,
+            result => result.map_err(|stop| stop.at(index))?,
+        }
     }
     Ok(())
 }
@@ -607,18 +632,35 @@ pub(super) async fn tick(
     spool_root: &Path,
     free_space: impl Fn(&Path) -> std::io::Result<u64>,
 ) -> std::result::Result<(), EngramStoreError> {
+    let active = &state.hub_cuts.importing;
     for id in store.running_hub_takeovers()? {
-        let importing = state.hub_cuts.importing.start(id);
+        let importing = active.start(id);
         let Some(job) = store.hub_takeover(id)? else {
             continue;
         };
-        let disk = Disk {
+        if job.manifest_verified && !active.retries.lock().unwrap().has_due(&job) {
+            continue;
+        }
+        let context = ImportContext {
             root: spool_root,
             free_space: &free_space,
-            cancel: &importing.cancel,
+            guard: &importing,
         };
-        if let Err(Stop::Failure(failure)) = takeover(state, store, access, &job, &disk).await {
-            store.fail_hub_takeover(id, &failure)?;
+        match takeover(state, store, access, &job, &context).await {
+            Err(Stop::Failure(failure)) => {
+                if let Err(error) = store.fail_hub_takeover(id, &failure) {
+                    // A full database may not even have room for the failure status.
+                    if let Some(index) = failure.index {
+                        let _ = importing.defer_stream(id, index);
+                    }
+                    return Err(error);
+                }
+                if !failure.retryable() {
+                    active.retries.lock().unwrap().forget_cut(id);
+                }
+            }
+            Err(Stop::Closed) => active.retries.lock().unwrap().forget_cut(id),
+            _ => {}
         }
     }
     Ok(())
