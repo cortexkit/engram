@@ -179,6 +179,165 @@ mod session_v3_writer_recovery {
     }
 
     #[test]
+    fn stale_account_generation_remints_checkpoint_real_worker() {
+        use engram_core::cloud::{session_gateway::TokenCasRequest, token::AncestryHeader};
+        use engram_worker_harness::proxy::ProxyFault;
+
+        let _serial = serial();
+        let id = *b"stale-generation";
+        let Some((_worker, proxy, path, state, target, _)) = proxied(id, retention_plane()) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        append(store, id, 0);
+        session_idle_settle(&state, &target, id);
+        store.put_writer_schedule(id, 0, 250).unwrap();
+        append(store, id, 1);
+        proxy.set_fault(Some(Box::new(|r| {
+            r.json_body.as_ref().is_some_and(|b| b["operation"] == "v3.session_cas")
+                .then_some(ProxyFault::DropRequest)
+        })));
+        assert!(state.drive_session_writer(&target, &ks, id, false).is_err());
+        proxy.set_fault(None);
+        sent_cas(&proxy);
+        let original = store.session_cas_intent_v3(id).unwrap().unwrap();
+        let mut pending = TokenCasRequest::decode(&original).unwrap();
+        let mut stale = pending.ancestry_header.body.clone();
+        stale.account_generation = ks.account_generation + 1;
+        pending.ancestry_header = AncestryHeader::sign(
+            stale,
+            pending.ancestry_header.token_blob_b3,
+            pending.fold_marker.as_ref(),
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+        ).unwrap();
+        store.clear_session_cas_intent_v3(id, &original).unwrap();
+        store.put_session_cas_intent_v3(id, &pending.encode().unwrap()).unwrap();
+
+        let result = state.drive_session_writer(&target, &ks, id, false);
+        assert!(result.is_ok(), "writer did not re-mint the refused token: {:?}", result.err());
+        let requests = sent_cas(&proxy);
+        assert_eq!(requests.len(), 2, "one refused candidate and one fresh CAS");
+        assert_ne!(requests[0]["token"]["object_id"], requests[1]["token"]["object_id"]);
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(2));
+        assert!(store.session_cas_intent_v3(id).unwrap().is_none());
+        assert!(read_fold_journal(store, id).unwrap().history_unrepairable.is_none());
+    }
+
+    #[test]
+    fn expired_unfinished_index_replans_fold_with_fresh_ids_real_worker() {
+        let _serial = serial();
+        let id = *b"index-expiration";
+        let Some((worker, proxy, path, state, target, _)) = proxied(id, retention_plane()) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut client = worker.client_for_account(ks.account_id).unwrap();
+        client.mint_worker_token(
+            ks.account_id,
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            ks.control_head,
+            ks.account_generation,
+        ).unwrap();
+        let account = ks.account_id;
+        let mut declared = false;
+        let mut injected = false;
+        proxy.set_fault(Some(Box::new(move |r| {
+            let operation = r.json_body.as_ref().and_then(|b| b["operation"].as_str());
+            if operation == Some("v3.index_declare") {
+                declared = true;
+            }
+            if declared && !injected && operation == Some("v3.index_finalize") {
+                injected = true;
+                let response = client.post_v2_with_header(
+                    account,
+                    "test-v3",
+                    &serde_json::json!({"operation":"run_alarm","task":"IndexExpiry"}),
+                    engram_worker_harness::V2Credential::WorkerToken,
+                    "x-engram-test-now-ms",
+                    &(session_wall_now_ms() + 24 * 60 * 60 * 1000 + 1000).to_string(),
+                ).unwrap();
+                assert_eq!(response.status, 200, "{}", response.text());
+            }
+            None
+        })));
+        append(store, id, 0);
+        let published = state.drive_session_writer(&target, &ks, id, true);
+        assert!(published.is_ok(), "writer did not replan the expired index: {:?}", published.err());
+        let declarations: Vec<_> = proxy.take_requests().into_iter().filter_map(|r| r.json_body)
+            .filter(|b| b["operation"] == "v3.index_declare").collect();
+        assert_eq!(declarations.len(), 2);
+        assert_ne!(declarations[0]["index"]["object_id"], declarations[1]["index"]["object_id"]);
+        assert_eq!(token_seq(&target, &ks, id), 1);
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(1));
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn claim_expired_on_tail_put_replans_with_fresh_ids_real_worker() {
+        expired_checkpoint_upload(*b"tail-claim-stale", engram_core::envelope::ObjectType::Slab);
+    }
+
+    #[test]
+    fn claim_expired_on_token_put_remints_checkpoint_real_worker() {
+        expired_checkpoint_upload(*b"token-claim-gone", engram_core::envelope::ObjectType::Token);
+    }
+
+    fn expired_checkpoint_upload(id: [u8; 16], kind: engram_core::envelope::ObjectType) {
+        use engram_worker_harness::proxy::ProxyFault;
+
+        let _serial = serial();
+        let Some((_worker, proxy, path, state, target, _)) = proxied(id, retention_plane()) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        append(store, id, 0);
+        session_idle_settle(&state, &target, id);
+        store.put_writer_schedule(id, 0, 250).unwrap();
+        append(store, id, 1);
+        proxy.take_requests();
+        let mut injected = false;
+        let mut refused_path = None;
+        proxy.set_fault(Some(Box::new(move |r| {
+            if injected {
+                return None;
+            }
+            if let Some(object_id) = r.json_body.as_ref()
+                .and_then(|body| checkpoint_claim_id(body, kind))
+            {
+                refused_path = Some(format!("/o/{object_id}"));
+            }
+            if r.method == "PUT" && refused_path.as_ref() == Some(&r.path) {
+                injected = true;
+                Some(ProxyFault::ClaimExpired)
+            } else {
+                None
+            }
+        })));
+        let failure = state.drive_session_writer(&target, &ks, id, false).err().expect("checkpoint PUT must be refused");
+        assert!(failure.1.contains("ClaimExpired"), "{failure:?}");
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(1));
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 2);
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let requests = proxy.take_requests();
+        assert_eq!(requests.iter().filter(|r| r.fault == Some(ProxyFault::ClaimExpired)).count(), 1);
+        let ids: Vec<_> = requests.iter().filter_map(|r| checkpoint_claim_id(r.json_body.as_ref()?, kind)).collect();
+        assert_eq!(ids.len(), 2, "one refused claim and one replacement for {kind:?}");
+        assert_ne!(ids[0], ids[1], "the writer reused the expired {kind:?} id");
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(2));
+    }
+
+    fn checkpoint_claim_id(body: &serde_json::Value, kind: engram_core::envelope::ObjectType) -> Option<&str> {
+        (body["operation"] == "v3.session_claim_batch").then_some(())?;
+        body["claims"].as_array()?.iter().find(|c| c["object_type"].as_u64() == Some(kind as u64))?["object_id"].as_str()
+    }
+
+    #[test]
     fn direct_folds_drain_large_backlog_on_successive_writer_passes_real_worker() {
         let _serial = serial();
         let id = [0x79; 16];

@@ -28,8 +28,13 @@ pub enum UploadError {
     ClosureDigestMismatch,
     AdditionWithoutClaim,
     ClaimBatchConflict,
+    StaleControlHead,
+    StaleAccountGeneration,
+    IndexExpired,
+    InvalidInput(String),
     CloudPlaneVersionMismatch,
     StorageCeiling,
+    BackupWipePending,
     Rejected(String),
 }
 ```
@@ -38,18 +43,18 @@ pub enum UploadError {
 codes without a typed writer variant. It never consumes a pending tail claim.
 A known code under the wrong HTTP status also becomes `Rejected`; status alone
 is not enough to identify a refusal. The decoder and
-`session_upload_refusals_keep_the_closed_typed_contract` pin this boundary.
+`documented_upload_refusal_pairs_match_the_decoder` pin these typed pairs.
 
-Only `ObjectExists` and `ObjectBeingDeleted` consume a refused pending tail
-claim: persist the advanced `claim_seq` before clearing the pending row, then
-mint a fresh random object id. Never retry either refusal with the same id.
-The four digest/claim-consistency variants are writer defects, not retry hints.
+`ObjectExists`, `ObjectBeingDeleted` and `ClaimExpired` retire refused tail
+claims. Persist the advanced `claim_seq` before clearing a pending row, then
+mint a fresh random object id from the retained WAL. Never retry these refusals
+with the same tail id. `InvalidInput` and the four digest/claim-consistency
+variants are writer defects, not retry hints.
 `CloudPlaneVersionMismatch` stops the attempt until the deployment is upgraded;
 it does not consume the claim. `StorageCeiling` admits nothing and preserves the
 claim until the account's fixed storage safety ceiling is raised or space is
-reclaimed. The remaining variants preserve the pending attempt while the writer
-performs the action below; preserving bytes is not permission to write under an
-inactive or foreign binding.
+reclaimed. When recovery replaces a candidate, it still retains the WAL;
+preserving bytes is not permission to write under an inactive or foreign binding.
 
 ## Status, writer action and door mapping
 
@@ -71,13 +76,18 @@ internal code, such as `storage_ceiling_exceeded` or `batch_floor`.
 | `409` | `container_handed_off` | `ContainerHandedOff` | Keep the container non-writable here and continue on the receiver. | `container_handed_off` |
 | `409` | `object_exists` | `ObjectExists` | Consume the refused pending claim, mint a fresh id and claim again; replan uncommitted fold objects when necessary. Never retry the same id. | `unavailable` |
 | `409` | `object_being_deleted` | `ObjectBeingDeleted` | Consume the refused pending claim, mint a fresh id and claim again. Do not wait for deletion and reuse the condemned id. | `unavailable` |
-| `409` | `claim_expired` | `ClaimExpired` | Claim again. A pending tail may keep its immutable id and bytes; an expired CAS publication is reconciled against the head before fresh claims are prepared. | `unavailable` |
+| `409` | `claim_expired` | `ClaimExpired` | Retire the expired tail claim and claim fresh tail ids from retained WAL. Re-mint a checkpoint token if its PUT expires before CAS. Reconcile an expired CAS publication against the head before preparing fresh claims. | `unavailable` |
 | `409` | `set_digest_mismatch` | `SetDigestMismatch` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `closure_digest_mismatch` | `ClosureDigestMismatch` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `addition_without_claim` | `AdditionWithoutClaim` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `claim_batch_conflict` | `ClaimBatchConflict` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
+| `409` | `stale_control_head` | `StaleControlHead` | Verify current account context and reconcile the refused CAS against the cloud head before preparing a fresh token. | `unavailable` |
+| `409` | `stale_account_generation` | `StaleAccountGeneration` | Verify current account context and reconcile the refused CAS against the cloud head before re-minting the token with the current generation. | `unavailable` |
+| `409` | `index_expired` | `IndexExpired` | An unfinished index declaration is missing. Retire the unsent publication and replan with fresh object ids from retained input. | `unavailable` |
+| `400` | `invalid_input` | `InvalidInput(String)` | A rejected CAS is a writer defect, including a wrong predecessor header hash or overflowing the header interval. Persist the writer stop and retain all local data. | `unavailable` |
 | `426` | `cloud_plane_version_mismatch` | `CloudPlaneVersionMismatch` | Stop the attempt without advancing `claim_seq`; upgrade the deployment before retrying. This is not the retention opt-in refusal. | `unavailable` |
 | `409` | `storage_ceiling_exceeded` or `quota_exceeded` | `StorageCeiling` | Preserve the pending claim; retry only after the account's storage safety ceiling permits it. | `unavailable` |
+| `409` | `backup_wipe_required` or `backup_wipe_in_progress` | `BackupWipePending` | Keep the local WAL and wait for the operator-confirmed backup wipe to finish before resuming uploads. | `unavailable` |
 | any other status/body pair | unknown, malformed, or wrong-status code | `Rejected(String)` | Preserve immutable pending state across retry/restart; reconcile an ambiguous CAS from the cloud head before changing its candidate. No terminal consumption is inferred from an unknown code. | `unavailable` |
 
 A `429` `batch_floor` without a positive unsigned integer `retryAfterDoMs` is
@@ -100,9 +110,7 @@ issued to a session writer.
 | HTTP | v3 refusal | writer action | door code |
 |---|---|---|---|
 | `409` | `head_conflict` | Read the authenticated container head. Confirm an exact accepted candidate, or prepare a fresh token against the observed head without dropping local WAL. | `unavailable` |
-| `409` | `backup_wipe_required` | Leave local data intact; complete the operator-confirmed backup wipe before v3 work can resume. | `unavailable` |
 | `500` | `set_corrupt` | Keep local data and report the cloud set failure; do not infer an accepted head or discard pending bytes. | `unavailable` |
-| `400` | `invalid_input` | Preserve pending state and diagnose the rejected request; no typed claim recovery. | `unavailable` |
 | `403` | `receipt_invalid` | Preserve pending state and diagnose the receipt/authentication failure; no typed claim recovery. | `unavailable` |
 | `400` | `reservation_too_long` | Repair the backup reservation expiry; no session claim-consumption action. | `unavailable` |
 | `409` | `floor_rank_stale` | Reconcile the retention operation's rank; no session claim-consumption action. | `unavailable` |
@@ -111,6 +119,7 @@ issued to a session writer.
 | `409` | `reuse_not_in_source` | Replan backup reuse against the selected source; no session claim-consumption action. | `unavailable` |
 | `409` | `reuse_being_deleted` | Replan the backup publication without the deleting reuse id; no session claim-consumption action. | `unavailable` |
 | `409` | `publish_storage_ceiling_exceeded` | Wait for the backup reservation's storage ceiling to permit publication; no typed session recovery. | `unavailable` |
+| `409` | `account_purging` | Wait for the account operation to finish; no typed session recovery. | `unavailable` |
 
 ## Claims and atomic publication
 
@@ -120,6 +129,9 @@ a container binding additionally uses `bind_gen`. A successful bind is required
 before local admission. Binding with expected generation 0 and an empty head is
 the only way to create a new container; replay of a lost successful bind is
 idempotent. A delayed release cannot release a newer binding.
+The container's cut id and sender describe only a pending handoff; taking the
+binding clears them without changing the head. A successful holder CAS clears
+any remaining legacy handoff metadata when no handoff is pending.
 
 `session_claim_batch` uses a durable `client_key` for idempotent retry and gives
 new uploads a 15-minute claim window. The writer seals and PUTs the claimed
@@ -183,13 +195,13 @@ local error path. The matrix describes the v3 contract, not the removed v2
 | scenario | variants | required schedule/assertion |
 |---|---|---|
 | S1 — pacing | `BatchFloor` | A positive server delay preserves the pending claim and survives restart, with a 30-second cap before re-observation; malformed delays decode to `Rejected`. |
-| S2 — retryable/ceiling failure | `Rejected`, `StorageCeiling` | Unknown codes, wrong statuses and transport ambiguity preserve the immutable pending claim across restart. The storage ceiling admits nothing and preserves the claim until capacity permits retry; stream-door failures remain `unavailable`. |
+| S2 — retryable/ceiling failure | `Rejected`, `StorageCeiling`, `BackupWipePending`, `StaleControlHead`, `StaleAccountGeneration`, `IndexExpired` | Unknown codes, wrong statuses and transport ambiguity preserve the immutable pending claim across restart. Keep local data while capacity or a pending backup wipe prevents publication. A stale CAS verifies the current account and cloud head before re-minting; expire an unfinished index and verify the writer replans with fresh ids. Stream-door failures remain `unavailable`. |
 | S3 — acquire and bind | `DeviceLeaseNotActive`, `DeviceLeaseOtherInstance`, `ContainerNotBound` | The first admit after restart or lease lapse answers `lease_acquiring` before any local write. Two daemons on one device cannot both write; a lost first-bind reply retries idempotently, and claim/CAS cannot create a container. |
 | S4 — ownership change | `TakenOver`, `ContainerHandedOff` | Run TakeoverVerify before making the local writer Active. A foreign holder answers `lease_held_elsewhere`; a handed-off container answers `container_handed_off`. A stale release cannot undo a newer `bind_gen`. |
 | S5 — immutable-id collision | `ObjectExists`, `ObjectBeingDeleted` | Persist the consumed sequence, clear the refused pending claim and claim a fresh random id. Restart and fold recovery never reuse the refused identity or drop confirmed data. |
-| S6 — expired claim | `ClaimExpired` | Claim again without replaying expired receipts. A pending tail can retain its immutable object identity; CAS/fold recovery first checks the head and prepares fresh claims or a fresh publication from retained bytes. A rotation invalidates the old local attempt before resealing. |
+| S6 — expired claim | `ClaimExpired` | Claim again without replaying expired receipts. Replan a refused tail from retained WAL and re-mint a refused checkpoint token before CAS; both use fresh object ids. CAS/fold recovery first checks the head and prepares fresh claims or a fresh publication. An account generation or key epoch change retires the old claim before the writer reseals the retained WAL records. |
 | S7 — format preflight | `CloudPlaneVersionMismatch` | The typed `426` mismatch stops the attempt without advancing `claim_seq` and requires an upgrade. Plane-2 ordinary folds remain valid; the separate plane-3 retention opt-in and its no-op refusal remain unchanged. |
-| S8 — writer defects | `SetDigestMismatch`, `ClosureDigestMismatch`, `AdditionWithoutClaim`, `ClaimBatchConflict` | Each `409` logs a writer defect, persists the session's stopped/degraded state, retains all local data, answers `unavailable` and does not retry automatically. |
+| S8 — writer defects | `SetDigestMismatch`, `ClosureDigestMismatch`, `AdditionWithoutClaim`, `ClaimBatchConflict`, `InvalidInput` | Each defect persists the session's stopped/degraded state, retains all local data, answers `unavailable` and does not retry automatically. The digest and claim defects are `409`; `invalid_input` is `400`. |
 
 Current coverage includes the typed-contract and pending-claim tests in
 `session::writer::tests`,

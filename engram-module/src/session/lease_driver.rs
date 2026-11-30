@@ -1251,8 +1251,8 @@ impl TailUploader for CycleTailUploader {
         let _ = upload;
         Ok(())
     }
-    fn consumes_pending_claim(&self, error: &UploadError) -> bool {
-        self.inner.consumes_pending_claim(error)
+    fn claim_needs_fresh_id(&self, error: &UploadError) -> bool {
+        self.inner.claim_needs_fresh_id(error)
     }
     fn receipt(&self, object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
         self.inner.receipt(object)
@@ -1406,7 +1406,9 @@ impl CloudTokenCasPublisher<'_> {
                 },
             ) {
                 let error = upload_cloud_error(error);
-                if error.consumes_pending_claim() {
+                if error.claim_needs_fresh_id() {
+                    // This token PUT failed before CAS. Replace its identity
+                    // without invalidating the other objects' receipts.
                     self.record_v3_refusal(
                         &request,
                         &encoded,
@@ -1509,7 +1511,7 @@ impl CloudTokenCasPublisher<'_> {
             }
             Err(error) => {
                 let error = upload_cloud_error(error);
-                if error == UploadError::StaleControlHead {
+                if error.stale_cas_context() {
                     // A failed readback or chain sync must not cause another
                     // send of a header the account has already fenced.
                     let _lane = crate::FOLD_RECOVERY_LANE
@@ -1523,11 +1525,14 @@ impl CloudTokenCasPublisher<'_> {
                 }
                 let (_, current) =
                     super::device_lease::read(&self.target, self.account_id, self.session_ref)
-                        .map_err(|read_error| match error {
-                            UploadError::InvalidInput(_) | UploadError::StaleControlHead => {
+                        .map_err(|read_error| {
+                            if matches!(error, UploadError::InvalidInput(_))
+                                || error.stale_cas_context()
+                            {
                                 error.clone()
+                            } else {
+                                upload_cloud_error(read_error)
                             }
-                            _ => upload_cloud_error(read_error),
                         })?;
                 if let Some(confirmed) = current.filter(|c| {
                     c.head.seq == seq
@@ -1568,7 +1573,7 @@ impl CloudTokenCasPublisher<'_> {
                             &encoded,
                             engram_store::SessionCasRetryV3::FreshClaims,
                         )?;
-                    } else if error.consumes_pending_claim()
+                    } else if error.claim_needs_fresh_id()
                         || matches!(&error,UploadError::Rejected(body) if body.contains("\"head_conflict\""))
                     {
                         self.record_v3_refusal(

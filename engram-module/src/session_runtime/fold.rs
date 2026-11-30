@@ -596,11 +596,16 @@ pub(crate) fn upload_prepared_tails_v3(
         target.put_session_fold_batch(ks.account_id, ks.account_generation, &uploads)
     {
         let error = session::lease_driver::upload_cloud_error(error);
-        if error.consumes_pending_claim() {
+        if error.claim_needs_fresh_id() {
             for upload in &uploads {
                 store
                     .clear_completed_tail_upload(session, upload.object_id)
                     .map_err(store_error)?;
+                runtime
+                    .lock()
+                    .expect("device lease")
+                    .receipts
+                    .remove(&upload.object_id);
             }
         }
         return Err(session_upload_error(error, "writer_upload_failed"));
@@ -750,10 +755,9 @@ pub(crate) fn retire_unsent_fold_for_fresh_ids(
     let _guard = FOLD_RECOVERY_LANE
         .lock()
         .map_err(|e| failed(e.to_string()))?;
-    // No CAS was sent. ObjectExists or ObjectBeingDeleted from a claim or PUT
-    // therefore permits retiring the candidate without racing a publication.
-    // The atomic replan operation keeps all retained WAL
-    // while removing its old receipts and proposed publication bindings.
+    // With no CAS sent, a refused object or expired index can be replaced
+    // without racing a publication. Keep the retained WAL while retiring the
+    // old receipts and proposed publication bindings.
     if store.writer_fold_cas_sent(session).map_err(store_error)? {
         return Ok(false);
     };
@@ -783,6 +787,18 @@ pub(crate) fn retire_unsent_fold_for_fresh_ids(
         runtime.upload_metadata.remove(&object.object_id);
     }
     Ok(true)
+}
+
+fn fold_replan_refusal(plan: &engram_store::WriterFoldPlan) -> (String, String) {
+    let code = if plan.kind == engram_store::WriterFoldKind::Compaction {
+        "object_replan_compaction"
+    } else {
+        "object_replan_fold"
+    };
+    (
+        code.into(),
+        "refused immutable identities retired; replanning from retained input".into(),
+    )
 }
 
 pub(crate) fn resume_writer_fold(
@@ -831,15 +847,7 @@ pub(crate) fn resume_writer_fold(
                 | session::writer::UploadError::ObjectBeingDeleted
         ) && retire_unsent_fold_for_fresh_ids(store, target, ks, session, plan)?
         {
-            let code = if plan.kind == engram_store::WriterFoldKind::Compaction {
-                "object_replan_compaction"
-            } else {
-                "object_replan_fold"
-            };
-            return Err((
-                code.into(),
-                "refused immutable identities retired; replanning from retained input".into(),
-            ));
+            return Err(fold_replan_refusal(plan));
         }
         if expired == session::writer::UploadError::ClaimExpired
             && recover_expired_fold_v3(store, target, ks, session, plan, true)?
@@ -877,12 +885,23 @@ pub(crate) fn resume_writer_fold(
     writer_fold_crash_point("after_v3_uploads")?;
     let indexes = fold_plan_indexes(ks, plan).map_err(|e| ("writer_fold_failed".into(), e))?;
     for (id, index) in &indexes {
-        target
+        if let Err(error) = target
             .declare_session_index(ks, session, *id, index)
-            .map_err(cloud_route_error)?;
-        target
-            .finalize_session_index(ks, session, *id, index)
-            .map_err(cloud_route_error)?;
+            .and_then(|()| target.finalize_session_index(ks, session, *id, index))
+        {
+            if matches!(&error, cloud::CloudError::Rejected(status, body)
+                if session::writer::UploadError::from_status_body(*status, body) == session::writer::UploadError::IndexExpired)
+            {
+                if retire_unsent_fold_for_fresh_ids(store, target, ks, session, plan)? {
+                    return Err(fold_replan_refusal(plan));
+                }
+                return Err(session_upload_error(
+                    session::writer::UploadError::IndexExpired,
+                    "unavailable",
+                ));
+            }
+            return Err(cloud_route_error(error));
+        }
     }
     store
         .mark_writer_fold_cas_sent(session, plan.token_header_hash)

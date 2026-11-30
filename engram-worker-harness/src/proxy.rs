@@ -50,11 +50,13 @@ pub struct ProxiedRequest {
     pub fault: Option<ProxyFault>,
 }
 
-/// Inject a storage error, drop a request/reply, or stall reply delivery.
+/// Inject a refusal, drop a request/reply, or stall reply delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyFault {
     /// Answer with the Worker's storage-error envelope without forwarding.
     InternalError,
+    /// Answer with `409 claim_expired` without forwarding the request.
+    ClaimExpired,
     DropRequest,
     DropResponse,
     DelayResponse(Duration),
@@ -312,6 +314,12 @@ fn serve_one(
         let body = r#"{"code":"internal_error"}"#;
         record_response(body.len());
         write_simple(&mut stream, 500, "Internal Server Error", body);
+        return Ok(());
+    }
+    if record.fault == Some(ProxyFault::ClaimExpired) {
+        let body = r#"{"code":"claim_expired"}"#;
+        record_response(body.len());
+        write_simple(&mut stream, 409, "Conflict", body);
         return Ok(());
     }
     let method = match reqwest::Method::from_bytes(record.method.as_bytes()) {

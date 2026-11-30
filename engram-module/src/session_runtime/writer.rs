@@ -1,6 +1,6 @@
 use crate::*;
 
-const STALE_CONTROL_HEAD: &str = "stale_control_head";
+const STALE_CAS_CONTEXT: &str = "stale_cas_context";
 
 pub(crate) fn session_upload_error(
     error: session::writer::UploadError,
@@ -20,9 +20,13 @@ pub(crate) fn session_upload_error(
             "container_handed_off".into(),
             "container was handed off".into(),
         ),
-        session::writer::UploadError::StaleControlHead => (
-            STALE_CONTROL_HEAD.into(),
-            "signed session CAS used a stale control head".into(),
+        error if error.stale_cas_context() => (
+            STALE_CAS_CONTEXT.into(),
+            "signed session CAS used stale account context".into(),
+        ),
+        session::writer::UploadError::IndexExpired => (
+            "unavailable".into(),
+            "session index expired before publication".into(),
         ),
         session::writer::UploadError::InvalidInput(_) => {
             ("unavailable".into(), "writer_defect: invalid_input".into())
@@ -208,7 +212,7 @@ impl EngramState {
         }
         let recover = attempt;
         let mut result = if journal.stale_cas_header.is_some() {
-            Err((STALE_CONTROL_HEAD.into(), String::new()))
+            Err((STALE_CAS_CONTEXT.into(), String::new()))
         } else {
             recover()
         };
@@ -243,9 +247,9 @@ impl EngramState {
         }
         if result
             .as_ref()
-            .is_err_and(|(code, _)| code == STALE_CONTROL_HEAD)
+            .is_err_and(|(code, _)| code == STALE_CAS_CONTEXT)
         {
-            result = match self.recover_stale_control_cas(store, target, ks, session_ref) {
+            result = match self.recover_stale_cas_context(store, target, ks, session_ref) {
                 Ok(Some(synced)) => self.drive_session_writer_once_in_store(
                     target,
                     &synced,
@@ -257,8 +261,8 @@ impl EngramState {
                 Err(error) => Err(error),
             };
             if let Err((code, _)) = &mut result {
-                if code == STALE_CONTROL_HEAD {
-                    // Another control record was appended while recovery ran.
+                if code == STALE_CAS_CONTEXT {
+                    // The account context changed again while recovery ran.
                     // Leave its marker for the next writer pass instead of
                     // syncing in a loop. Modules calling the session door get
                     // the retryable `unavailable`, never this cloud-internal
@@ -323,7 +327,7 @@ impl EngramState {
         result
     }
 
-    fn recover_stale_control_cas(
+    fn recover_stale_cas_context(
         &self,
         store: &engram_store::EngramStore,
         target: &cloud::CloudTarget,
@@ -353,7 +357,7 @@ impl EngramState {
             .map_err(|e| failed(format!("invalid CAS header: {e:?}")))?;
         if journal.stale_cas_header != Some(hash) {
             return Err(failed(
-                "stale control refusal does not name the saved CAS".into(),
+                "stale account context refusal does not name the saved CAS".into(),
             ));
         }
         let (_, current) = session::device_lease::read(target, ks.account_id, session_ref)
@@ -402,9 +406,11 @@ impl EngramState {
                     && current.device_pseudonym == ks.device_pseudonym
             })
             .ok_or_else(|| failed("enrollment changed during control sync".into()))?;
-        if control_head == header.body.control_head {
+        if control_head == header.body.control_head
+            && synced.account_generation == header.body.account_generation
+        {
             return Err(failed(
-                "verified control head did not advance past the refused CAS".into(),
+                "verified account context still matches the refused CAS".into(),
             ));
         }
 

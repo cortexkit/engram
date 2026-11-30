@@ -153,6 +153,8 @@ pub enum UploadError {
     AdditionWithoutClaim,
     ClaimBatchConflict,
     StaleControlHead,
+    StaleAccountGeneration,
+    IndexExpired,
     /// The account refused the request as malformed (`invalid_input`). It
     /// carries the reply body so logs and callers still see the account's
     /// `invalid_input` error code.
@@ -193,6 +195,8 @@ impl UploadError {
             (409, Some("addition_without_claim")) => Self::AdditionWithoutClaim,
             (409, Some("claim_batch_conflict")) => Self::ClaimBatchConflict,
             (409, Some("stale_control_head")) => Self::StaleControlHead,
+            (409, Some("stale_account_generation")) => Self::StaleAccountGeneration,
+            (409, Some("index_expired")) => Self::IndexExpired,
             (400, Some("invalid_input")) => Self::InvalidInput(body.to_owned()),
             (426, Some("cloud_plane_version_mismatch")) => Self::CloudPlaneVersionMismatch,
             // The account's storage safety ceiling refused the claim; nothing
@@ -209,8 +213,15 @@ impl UploadError {
         }
     }
 
-    pub fn consumes_pending_claim(&self) -> bool {
-        matches!(self, Self::ObjectExists | Self::ObjectBeingDeleted)
+    pub fn claim_needs_fresh_id(&self) -> bool {
+        matches!(
+            self,
+            Self::ObjectExists | Self::ObjectBeingDeleted | Self::ClaimExpired
+        )
+    }
+
+    pub fn stale_cas_context(&self) -> bool {
+        matches!(self, Self::StaleControlHead | Self::StaleAccountGeneration)
     }
 
     pub fn writer_defect(&self) -> bool {
@@ -272,8 +283,8 @@ impl From<&PendingTailClaim> for engram_store::PendingTailClaimRow {
 
 pub trait TailUploader {
     fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError>;
-    fn consumes_pending_claim(&self, error: &UploadError) -> bool {
-        error.consumes_pending_claim()
+    fn claim_needs_fresh_id(&self, error: &UploadError) -> bool {
+        error.claim_needs_fresh_id()
     }
     fn receipt(&self, _object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
         None
@@ -890,7 +901,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                         Ok(uploaded)
                     };
                 }
-                Err(error) if self.uploader.consumes_pending_claim(&error) => {
+                Err(error) if self.uploader.claim_needs_fresh_id(&error) => {
                     self.next_claim_seq =
                         self.next_claim_seq.max(claim.claim_seq.saturating_add(1));
                     self.persist_claim_seq(store)
@@ -1708,10 +1719,62 @@ mod tests {
             UploadError::from_status_body(503, r#"{"code":"session_root_delete_pending"}"#),
             UploadError::Rejected(_)
         ));
-        assert!(!UploadError::ClaimExpired.consumes_pending_claim());
-        assert!(!UploadError::StorageCeiling.consumes_pending_claim());
+        assert!(UploadError::ClaimExpired.claim_needs_fresh_id());
+        assert!(!UploadError::StorageCeiling.claim_needs_fresh_id());
     }
 
+    #[test]
+    fn documented_upload_refusal_pairs_match_the_decoder() {
+        use engram_core::cloud::v3::refusal::Refusal;
+        use std::collections::BTreeSet;
+
+        let contract = include_str!("../../../SESSION_WRITER_CONTRACT.md");
+        let table = contract
+            .split_once("## Status, writer action and door mapping\n")
+            .unwrap()
+            .1
+            .split("\n##")
+            .next()
+            .unwrap();
+        let documented: BTreeSet<_> = table
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.strip_prefix("| `")?.split('|');
+                let status = cells.next()?.split('`').next()?.parse::<u16>().unwrap();
+                Some(
+                    cells
+                        .next()
+                        .unwrap()
+                        .split(" or ")
+                        .map(move |part| (status, part.split('`').nth(1).unwrap())),
+                )
+            })
+            .flatten()
+            .collect();
+
+        // Pacing and the two gateway aliases are not in the core v3 enum.
+        let decoded: BTreeSet<_> = Refusal::ALL
+            .iter()
+            .map(|code| (code.http_status(), code.code()))
+            .chain([
+                (429, "batch_floor"),
+                (409, "quota_exceeded"),
+                (409, "backup_wipe_in_progress"),
+            ])
+            .filter(|&(status, code)| {
+                let body = serde_json::json!({"code": code, "retryAfterDoMs": 1}).to_string();
+                assert!(matches!(
+                    UploadError::from_status_body(200, &body),
+                    UploadError::Rejected(_)
+                ));
+                !matches!(
+                    UploadError::from_status_body(status, &body),
+                    UploadError::Rejected(_)
+                )
+            })
+            .collect();
+        assert_eq!(documented, decoded);
+    }
     #[test]
     fn never_folded_and_rebooted_sessions_are_idle_due() {
         let now = Instant::now();
@@ -1773,7 +1836,7 @@ mod tests {
     }
 
     #[test]
-    fn f1_object_refusals_remint_but_claim_expiry_reclaims_the_same_object() {
+    fn tail_refusals_remint_colliding_or_expired_object_ids() {
         struct Once {
             error: UploadError,
             ids: Vec<[u8; 16]>,
@@ -1813,11 +1876,7 @@ mod tests {
                 .unwrap();
             let (_, uploader) = writer.into_parts();
             assert_eq!(uploader.ids.len(), 2);
-            assert_eq!(
-                uploader.ids[0] == uploader.ids[1],
-                error == UploadError::ClaimExpired,
-                "{error:?}"
-            );
+            assert_ne!(uploader.ids[0], uploader.ids[1], "{error:?}");
         }
     }
 

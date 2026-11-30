@@ -32,8 +32,9 @@ const DAY: u64 = 86_400_000;
 const PAGE: usize = 256;
 pub(crate) const SESSION_BATCH_EXPIRY: i64 = crate::rows_sql::task_kinds::SESSION_BATCH_EXPIRY;
 pub(crate) const SESSION_INDEX_EXPIRY: i64 = crate::rows_sql::task_kinds::SESSION_INDEX_EXPIRY;
+const HEADER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID";
 pub(crate) const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID",
+    HEADER_SCHEMA,
     "CREATE TABLE IF NOT EXISTS v3_session_indexes (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, declared_at INTEGER NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_session_index_chunks (index_id BLOB NOT NULL, chunk INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(index_id,chunk)) WITHOUT ROWID",
 ];
@@ -111,8 +112,20 @@ fn response<T: Serialize>(r: Decision<T>) -> Result<Response> {
     }
 }
 fn bound<B: SqlBackend>(s: &SqlStore<'_, B>, id: Id, w: Writer) -> Decision<Container> {
+    bound_for_sender(s, id, w, None)
+}
+fn bound_for_sender<B: SqlBackend>(
+    s: &SqlStore<'_, B>,
+    id: Id,
+    w: Writer,
+    sender: Option<Hex<16>>,
+) -> Decision<Container> {
     let c = s.container(id)?.ok_or(Refusal::ContainerNotBound)?;
     if c.holder_device != w.device || c.holder_term != w.term || c.released {
+        // A legacy header can still name the sender after the binding moved.
+        if c.handoff_to.is_some() && sender == Some(Hex(w.device)) {
+            return Err(Refusal::ContainerHandedOff);
+        }
         return Err(Refusal::TakenOver);
     }
     if c.handoff_to.is_some() {
@@ -141,6 +154,13 @@ struct Headers {
     cut_id: Option<Hex<16>>,
     sender: Option<Hex<16>>,
 }
+impl Headers {
+    fn clear_handoff(&mut self) -> bool {
+        let cut_id = self.cut_id.take();
+        let sender = self.sender.take();
+        cut_id.is_some() || sender.is_some()
+    }
+}
 fn headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<Headers> {
     Ok(load(
         rows,
@@ -151,6 +171,15 @@ fn headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<Headers> {
 }
 fn save_headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id, h: &Headers) -> Decision<()> {
     exec(rows,"INSERT INTO v3_session_headers(session_ref,payload) VALUES(?,?) ON CONFLICT(session_ref) DO UPDATE SET payload=excluded.payload", &[blob(id),json(h)?])
+}
+pub(super) fn clear_taken_handoff<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
+    // ContainerTake can run before the first signed session request.
+    exec(rows, HEADER_SCHEMA, &[])?;
+    let mut h = headers(rows, id)?;
+    if h.clear_handoff() {
+        save_headers(rows, id, &h)?;
+    }
+    Ok(())
 }
 #[derive(Serialize, Deserialize)]
 struct IndexMeta {
@@ -173,7 +202,7 @@ fn index_meta<B: SqlBackend>(rows: &SqlRows<B>, id: Id, owner: Id) -> Decision<I
         "SELECT payload FROM v3_session_indexes WHERE index_id=?",
         &[blob(id)],
     )?
-    .ok_or(Refusal::InvalidInput)?;
+    .ok_or(Refusal::IndexExpired)?;
     if m.session_ref.0 != owner {
         return Err(Refusal::InvalidInput);
     }
@@ -264,12 +293,7 @@ fn cas<B: SqlBackend>(
         return Err(Refusal::InvalidInput);
     };
     let mut h = headers(rows, session_ref.0)?;
-    let old = match bound(store, session_ref.0, writer) {
-        Err(Refusal::TakenOver) if h.sender == Some(Hex(writer.device)) => {
-            return Err(Refusal::ContainerHandedOff)
-        }
-        result => result?,
-    };
+    let old = bound_for_sender(store, session_ref.0, writer, h.sender)?;
     #[derive(Deserialize)]
     struct Key {
         #[serde(with = "serde_bytes")]
@@ -349,10 +373,7 @@ fn cas<B: SqlBackend>(
         receipts,
         now,
     )?;
-    if !authentic
-        || body.account_generation != generation
-        || body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0)
-    {
+    if !authentic || body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0) {
         return Err(Refusal::InvalidInput);
     }
     let token_proof = proof(store, session_ref.0, &token)?;
@@ -384,10 +405,14 @@ fn cas<B: SqlBackend>(
         }
         h.last_fold = false;
     }
-    h.interval.push(*header);
-    if h.interval.len() > engram_core::cloud::token::HEADER_INTERVAL_LIMIT {
+    if h.interval.len() >= engram_core::cloud::token::HEADER_INTERVAL_LIMIT {
         return Err(Refusal::InvalidInput);
     }
+    if body.account_generation != generation {
+        return Err(Refusal::StaleAccountGeneration);
+    }
+    h.interval.push(*header);
+    h.clear_handoff();
     store.apply(&effects)?;
     save_headers(rows, session_ref.0, &h)?;
     Ok(SessionReply::SessionCasCommitted {
@@ -679,7 +704,7 @@ fn mutate<B: SqlBackend>(
             expected_bind_gen,
         } => {
             let mut c = store.container(owner)?.ok_or(Refusal::ContainerNotBound)?;
-            let h = headers(rows, owner)?;
+            let mut h = headers(rows, owner)?;
             if c.handoff_to != Some(writer.device)
                 || h.cut_id != Some(cut_id)
                 || c.bind_gen != expected_bind_gen
@@ -696,6 +721,8 @@ fn mutate<B: SqlBackend>(
             c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
             let bind_gen = c.bind_gen;
             store.apply(&[Effect::Container(c)])?;
+            h.clear_handoff();
+            save_headers(rows, owner, &h)?;
             Ok(Reply::TakenOver { bind_gen })
         }
     }

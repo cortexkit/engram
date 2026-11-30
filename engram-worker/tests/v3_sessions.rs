@@ -140,6 +140,19 @@ impl Fixture {
     fn read(&self) -> Value {
         ok(self.send(json!({"operation":"v3.container_read","session_ref":hex(&SESSION)})))
     }
+    fn assert_handoff_cleared(&mut self) {
+        assert!(self.read()["container"]["cut_id"].is_null());
+        assert_eq!(
+            self.harness
+                .account_rows(
+                    ACCOUNT,
+                    "SELECT json_extract(CAST(payload AS TEXT), '$.cut_id'), \
+                        json_extract(CAST(payload AS TEXT), '$.sender') FROM v3_session_headers",
+                )
+                .unwrap(),
+            vec![vec![None, None]],
+        );
+    }
     fn object(&self, n: u8, kind: ObjectType) -> (PublishClaim, Vec<u8>) {
         let context = ObjectContext {
             account_id: ACCOUNT,
@@ -651,7 +664,7 @@ fn d2_index_rejects_unfinalized_super_member_and_wrong_count_digest() {
 
 #[test]
 fn d2_handoff_takeover_binds_receiver_and_fences_sender() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.setup();
     let (cas, _) = f.first();
     ok(f.send(cas.clone()));
@@ -682,10 +695,145 @@ fn d2_handoff_takeover_binds_receiver_and_fences_sender() {
     let read = f.read();
     assert_eq!(read["container"]["holder_device"], hex(&receiver));
     assert_eq!(read["container"]["bind_gen"], 2);
-    refused(f.send(cas.clone()), "container_handed_off");
+    refused(f.send(cas.clone()), "taken_over");
+    f.assert_handoff_cleared();
     ok(f.send(json!({"operation":"v3.container_take","session_ref":hex(&SESSION),"term":1,"instance_id":hex(&INSTANCE),"expected_seq":1,"expected_bind_gen":2,"force":true})));
     assert_eq!(f.read()["container"]["holder_device"], hex(&f.device));
     refused(f.send(cas), "head_conflict");
+}
+
+#[test]
+fn handoff_metadata_is_cleared_by_container_take() {
+    let mut f = Fixture::new();
+    f.setup();
+    let receiver = device_pseudonym(
+        &SigningKey::from_bytes(&[0xe4; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    ok(f.send(f.request(Request::Handoff {
+        receiver: Hex(receiver),
+        cut_id: Hex([7; 16]),
+        expected_seq: 0,
+        expected_bind_gen: 1,
+    })));
+    assert_eq!(f.read()["container"]["cut_id"], hex(&[7; 16]));
+    ok(f.send_with(
+        &f.second,
+        f.now,
+        json!({"operation":"v3.device_lease","instance_id":hex(&INSTANCE)}),
+    ));
+    ok(f.send_with(&f.second, f.now, json!({"operation":"v3.container_take","session_ref":hex(&SESSION),"term":1,"instance_id":hex(&INSTANCE),"expected_seq":0,"expected_bind_gen":1,"force":false})));
+    f.assert_handoff_cleared();
+}
+
+#[test]
+fn handoff_metadata_on_legacy_row_does_not_remap_taken_over_and_is_cleared_by_holder_cas() {
+    let mut f = Fixture::new();
+    f.setup();
+    let (cas, _) = f.first();
+    let sender = device_pseudonym(
+        &SigningKey::from_bytes(&[0xe4; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    edit_worker_rows(&mut f, |db| {
+        db.execute(
+            "INSERT INTO v3_session_headers(session_ref,payload) VALUES (?1,?2)",
+            rusqlite::params![
+                SESSION.as_slice(),
+                serde_json::to_vec(&json!({
+                    "interval": [], "archives": [], "last_fold": false,
+                    "cut_id": hex(&[7; 16]), "sender": hex(&sender)
+                }))
+                .unwrap()
+            ],
+        )
+        .unwrap();
+    });
+    ok(f.send_with(
+        &f.second,
+        f.now,
+        json!({"operation":"v3.device_lease","instance_id":hex(&INSTANCE)}),
+    ));
+    let response = f.send_with(&f.second, f.now, cas.clone());
+    let legacy_refusal = response.json().unwrap();
+    ok(f.send(cas));
+    let stored = edit_worker_rows(&mut f, |db| {
+        db.query_row(
+            "SELECT payload FROM v3_session_headers WHERE session_ref=?1",
+            [SESSION.as_slice()],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    });
+    let headers: Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(
+        (
+            response.status,
+            legacy_refusal["code"].as_str(),
+            headers["cut_id"].as_str(),
+            headers["sender"].as_str()
+        ),
+        (409, Some("taken_over"), None, None),
+    );
+}
+
+#[test]
+fn s17_cas_with_stale_signed_account_generation_is_retryable() {
+    let f = Fixture::new();
+    f.setup();
+    let (mut cas, _) = f.first();
+    let Header(header) = serde_json::from_value(cas["header"].clone()).unwrap();
+    let mut body = header.body;
+    body.account_generation = 0;
+    let stale = Header(AncestryHeader::sign(body, header.token_blob_b3, None, &f.key).unwrap());
+    let current = cas["header"].clone();
+    cas["header"] = serde_json::to_value(stale).unwrap();
+    let response = f.send(cas.clone());
+    assert_eq!(response.status, 409, "{}", response.text());
+    refused(response, "stale_account_generation");
+    assert_eq!(f.read()["container"]["head"]["seq"], 0);
+    cas["header"] = current;
+    ok(f.send(cas));
+}
+
+#[test]
+fn cas_wrong_predecessor_and_header_interval_overflow_are_invalid_input() {
+    let mut f = Fixture::new();
+    f.setup();
+    let (cas, _) = f.first();
+    let Header(header) = serde_json::from_value(cas["header"].clone()).unwrap();
+    let mut body = header.body;
+    body.predecessor_header_hash = [7; 32];
+    let wrong = Header(AncestryHeader::sign(body, header.token_blob_b3, None, &f.key).unwrap());
+    let mut malformed = cas.clone();
+    malformed["header"] = serde_json::to_value(wrong).unwrap();
+    let response = f.send(malformed);
+    assert_eq!(response.status, 400);
+    refused(response, "invalid_input");
+
+    // Saturate the stored interval without changing the candidate's expected
+    // head, so the request reaches the interval check rather than head conflict.
+    let full = vec![cas["header"].clone(); engram_core::cloud::token::HEADER_INTERVAL_LIMIT];
+    edit_worker_rows(&mut f, |db| {
+        db.execute(
+            "INSERT INTO v3_session_headers(session_ref,payload) VALUES (?1,?2)",
+            rusqlite::params![
+                SESSION.as_slice(),
+                serde_json::to_vec(&json!({
+                    "interval": full, "archives": [], "last_fold": false,
+                    "cut_id": null, "sender": null
+                }))
+                .unwrap()
+            ],
+        )
+        .unwrap();
+    });
+    let response = f.send(cas);
+    assert_eq!(response.status, 400);
+    refused(response, "invalid_input");
+    assert_eq!(f.read()["container"]["head"]["seq"], 0);
 }
 
 #[test]
@@ -1485,4 +1633,29 @@ fn d2_worker_unfinished_index_expires_at_twenty_four_hours_by_alarm() {
         .account_rows(ACCOUNT, "SELECT kind FROM v2_tasks WHERE kind=121")
         .unwrap()
         .is_empty());
+    let now = f.now + day;
+    let lease = ok(f.send_with(
+        &f.client,
+        now,
+        json!({"operation":"v3.device_lease","instance_id":hex(&INSTANCE)}),
+    ));
+    let term = lease["term"].as_u64().unwrap();
+    ok(f.send_with(&f.client, now, json!({"operation":"v3.container_bind","session_ref":hex(&SESSION),"term":term,"instance_id":hex(&INSTANCE),"expected_bind_gen":1,"expected_head":{"seq":0,"token_object_id":null,"token_digest":null,"header_hash":null}})));
+    for request in [
+        Request::IndexChunk {
+            index_id: uploads[0].object_id,
+            chunk: 0,
+            members: vec![],
+            receipts: vec![],
+        },
+        Request::IndexFinalize {
+            index_id: uploads[0].object_id,
+        },
+    ] {
+        let mut body = f.request(request);
+        body["term"] = term.to_string().into();
+        let response = f.send_with(&f.client, now, body);
+        assert_eq!(response.status, 409, "{}", response.text());
+        refused(response, "index_expired");
+    }
 }

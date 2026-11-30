@@ -1599,6 +1599,76 @@ fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
 }
 
 #[test]
+fn idle_wake_after_handoff_and_take_reuses_exact_head_real_worker() {
+    use engram_core::cloud::v3::{
+        session::Hex,
+        session_wire::{Envelope, Request},
+    };
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"idle-taken-head!";
+    let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let _dir = session::TestDirectory(path);
+    let foreign = super::fold::fold_scale_worker::second_device(&worker, &state);
+    let ks = state.enrollment().unwrap();
+    let offset = publish_and_prune_writer_history(&worker, &state, &target, id);
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    let (_, current) = session::device_lease::read(&target, ks.account_id, id).unwrap();
+    let current = current.unwrap();
+    let handoff = Envelope {
+        session_ref: Hex(id),
+        term: current.holder_term,
+        instance_id: current.holder_instance_id,
+        request: Request::Handoff {
+            receiver: Hex(foreign.device_pseudonym),
+            cut_id: Hex([7; 16]),
+            expected_seq: current.head.seq,
+            expected_bind_gen: current.bind_gen,
+        },
+    };
+    target
+        .v3_session_request(ks.account_id, &serde_json::to_value(handoff).unwrap())
+        .unwrap();
+    // Retake the binding without touching the head: the saved proof still
+    // names the exact token, and only the handoff metadata should change.
+    target
+        .session_runtime(ks.account_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .bind(
+            &target,
+            ks.account_id,
+            id,
+            [8; 16],
+            session::device_lease::BindMode::Forced,
+        )
+        .unwrap();
+    release_for_idle_wake(&state, &target, id);
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    assert_eq!(
+        door_admit(&state, id, offset, b"wake").unwrap_err()["error"],
+        "lease_acquiring"
+    );
+    let lines = finish_door_wake(&state);
+    assert_eq!(count_idle_wake_slab_gets(&proxy, &slabs), 0, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("history verification exact-head:")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        door_admit(&state, id, offset, b"wake").unwrap()["durableOffset"],
+        offset + 4
+    );
+}
+
+#[test]
 fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS

@@ -284,6 +284,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 force,
             )?;
             store.apply(&[Effect::Container(c.clone())])?;
+            super::sessions::clear_taken_handoff(rows, session_ref.0)?;
             Ok(SessionReply::ContainerTaken {
                 head: c.head,
                 bind_gen: c.bind_gen,
