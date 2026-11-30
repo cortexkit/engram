@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
@@ -42,24 +43,24 @@ impl Drop for Clock {
 
 struct Device {
     path: PathBuf,
-    state: Option<EngramState>,
+    state: Option<Arc<EngramState>>,
 }
 
 impl Device {
     fn new((path, state): (PathBuf, EngramState)) -> Self {
         Self {
             path,
-            state: Some(state),
+            state: Some(Arc::new(state)),
         }
     }
 
     fn state(&self) -> &EngramState {
-        self.state.as_ref().unwrap()
+        self.state.as_deref().unwrap()
     }
 
     fn reopen(&mut self) {
         drop(self.state.take());
-        self.state = Some(ceremony_test_state_at(self.path.clone()).1);
+        self.state = Some(Arc::new(ceremony_test_state_at(self.path.clone()).1));
     }
 
     fn db(&self) -> rusqlite::Connection {
@@ -207,6 +208,39 @@ impl Fixture {
             .unwrap()
     }
 
+    fn copy_intents(&self, request: &Request, ids: std::ops::Range<u8>, committed_at: Option<i64>) {
+        let db = self.approver.db();
+        let mut insert = db
+            .prepare(
+                "INSERT INTO enrollment_intents(challenge_id,account_id,request_digest,request_blob,
+                     challenge_blob,transcript_hash,responder_signing_public,initiator_signing_public,
+                     initiator_ephemeral_public,expected_head,expected_seq,new_pseudonym,record_wire,
+                     created_at,expires_at,committed_at)
+                 SELECT ?1,account_id,request_digest,request_blob,challenge_blob,transcript_hash,
+                     responder_signing_public,initiator_signing_public,initiator_ephemeral_public,
+                     expected_head,expected_seq,new_pseudonym,record_wire,created_at,0,?2
+                 FROM enrollment_intents WHERE challenge_id=?3",
+            )
+            .unwrap();
+        for id in ids {
+            assert_eq!(
+                insert
+                    .execute(rusqlite::params![[id; 32], committed_at, request.id()])
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    fn intent_count(&self) -> i64 {
+        self.approver
+            .db()
+            .query_row("SELECT COUNT(*) FROM enrollment_intents", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
     fn assert_persisted(&self, request: &Request, epoch: u32, reply: &Value) {
         let store = self.approver.state().store.as_ref().unwrap();
         let blob = b64url_decode(reply["approveBlob"].as_str().unwrap()).unwrap();
@@ -219,6 +253,50 @@ impl Fixture {
     fn restart(&mut self) {
         self.approver.reopen();
         self.approver.state().reconcile_ceremony_vault().unwrap();
+    }
+
+    fn abandon_three_intents(&self) -> (Request, Request) {
+        self.cloud.state.lock().unwrap().refuse_append = true;
+        assert!(self.approve(&self.request).is_err());
+        self.append(
+            &self.signer,
+            RecordBody::GcPlan {
+                plan_digest: [9; 32],
+                sweep_epoch: 1,
+                ts: 2,
+            },
+        );
+
+        let landed = Request::new(self.approver.state());
+        {
+            let mut cloud = self.cloud.state.lock().unwrap();
+            cloud.refuse_append = false;
+            cloud.drop_append_and_readback = true;
+        }
+        assert!(self.approve(&landed).is_err());
+        let ambiguous = Request::new(self.approver.state());
+        {
+            let mut cloud = self.cloud.state.lock().unwrap();
+            cloud.unreadable = false;
+            cloud.refuse_append = true;
+        }
+        assert!(self.approve(&ambiguous).is_err());
+        for request in [&self.request, &landed, &ambiguous] {
+            assert_eq!(self.committed_at(request), None);
+            assert!(self.responder_exists(request));
+        }
+        (landed, ambiguous)
+    }
+
+    fn assert_intents_reconciled(&self, landed: &Request, ambiguous: &Request, observed: i64) {
+        assert_eq!(self.committed_at(landed), Some(observed));
+        assert!(self.responder_exists(landed));
+        assert!(!self.row_exists(&self.request));
+        assert!(!self.responder_exists(&self.request));
+        assert!(self.row_exists(ambiguous));
+        assert_eq!(self.committed_at(ambiguous), None);
+        assert!(self.responder_exists(ambiguous));
+        assert_eq!(self.cloud.state.lock().unwrap().sent.len(), 3);
     }
 
     fn other_rotation(&self) {
@@ -530,7 +608,104 @@ fn reseal_crossing_the_deadline_while_boot_waits_recreates_nothing() {
 }
 
 #[test]
-fn an_expired_intent_with_no_add_on_a_verified_chain_is_retired_without_appending() {
+fn boot_and_ceremony_open_reconcile_expired_intents_by_verified_slot() {
+    let _slot = kdf();
+    for at_boot in [true, false] {
+        let clock = Clock::new();
+        let mut f = Fixture::new();
+        let (landed, ambiguous) = f.abandon_three_intents();
+        let observed = approval_now_ms() + 16 * 60 * 1_000;
+        clock.set(observed);
+        if at_boot {
+            f.approver.reopen();
+        }
+        let state = f.approver.state();
+        state.settings.test_worker_url(&f.cloud.url);
+        f.cloud.state.lock().unwrap().unreadable = true;
+        state.reconcile_ceremony_vault().unwrap();
+        for request in [&f.request, &landed, &ambiguous] {
+            assert_eq!(f.committed_at(request), None);
+            assert!(f.responder_exists(request));
+        }
+        f.cloud.state.lock().unwrap().unreadable = false;
+        if at_boot {
+            state.reconcile_ceremony_vault().unwrap();
+        } else {
+            Request::new(state);
+        }
+        f.assert_intents_reconciled(&landed, &ambiguous, observed);
+        clock.set(observed + 60 * 60 * 1_000);
+        state.reconcile_ceremony_vault().unwrap();
+        f.assert_intents_reconciled(&landed, &ambiguous, observed);
+    }
+}
+
+#[test]
+fn hourly_tick_reconciles_expired_intents_only_when_due() {
+    let _slot = kdf();
+    let f = Fixture::new();
+    let (landed, ambiguous) = f.abandon_three_intents();
+    for request in [&f.request, &landed, &ambiguous] {
+        f.age_past_challenge_expiry(request);
+    }
+    let state = f.approver.state.as_ref().unwrap();
+    state.settings.test_worker_url(&f.cloud.url);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    let mut last_run = start;
+    let hour = Duration::from_secs(60 * 60);
+    let due = start + hour;
+
+    runtime.block_on(
+        state.reconcile_ceremony_vault_on_tick(&mut last_run, due - Duration::from_millis(1)),
+    );
+    assert_eq!(f.committed_at(&landed), None);
+    assert!(f.row_exists(&f.request));
+
+    let before = approval_now_ms();
+    runtime.block_on(state.reconcile_ceremony_vault_on_tick(&mut last_run, due));
+    let observed = f.committed_at(&landed).unwrap();
+    assert!((before..=approval_now_ms()).contains(&observed));
+    f.assert_intents_reconciled(&landed, &ambiguous, observed);
+    assert_eq!(last_run, due);
+}
+
+#[test]
+fn expired_intent_reconciliation_shares_one_page_with_ended_retention() {
+    let _slot = kdf();
+    let clock = Clock::new();
+    let f = Fixture::new();
+    let (landed, ambiguous) = f.abandon_three_intents();
+    f.copy_intents(&f.request, 1..64, None);
+    f.copy_intents(&f.request, 64..65, Some(1));
+    f.copy_intents(&ambiguous, 65..129, None);
+    assert_eq!(f.intent_count(), 131);
+    let observed = approval_now_ms() + 16 * 60 * 1_000;
+    clock.set(observed);
+    let state = f.approver.state();
+    state.settings.test_worker_url(&f.cloud.url);
+
+    state.reconcile_ceremony_vault().unwrap();
+    assert_eq!(f.intent_count(), 131 - 64);
+    assert_eq!(f.committed_at(&landed), None);
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .enrollment_intent([64; 32])
+        .unwrap()
+        .is_none());
+
+    state.reconcile_ceremony_vault().unwrap();
+    assert_eq!(f.intent_count(), 66);
+    f.assert_intents_reconciled(&landed, &ambiguous, observed);
+}
+
+#[test]
+fn an_expired_approval_is_refused_but_its_intent_survives_until_displaced() {
     let _slot = kdf();
     let clock = Clock::new();
     let f = Fixture::new();
@@ -539,6 +714,17 @@ fn an_expired_intent_with_no_add_on_a_verified_chain_is_retired_without_appendin
     assert!(f.row_exists(&f.request));
     assert_eq!(f.committed_at(&f.request), None);
     clock.set(approval_now_ms() + 16 * 60 * 1_000);
+    assert_eq!(f.approve(&f.request).unwrap_err().0, "enrollment_expired");
+    assert!(f.row_exists(&f.request));
+    assert!(f.responder_exists(&f.request));
+    f.append(
+        &f.signer,
+        RecordBody::GcPlan {
+            plan_digest: [9; 32],
+            sweep_epoch: 1,
+            ts: 2,
+        },
+    );
     assert_eq!(f.approve(&f.request).unwrap_err().0, "enrollment_expired");
     assert!(!f.row_exists(&f.request));
     assert!(!f.responder_exists(&f.request));

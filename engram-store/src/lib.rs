@@ -40,7 +40,7 @@ mod sql_integer;
 use sql_integer::{get_optional_unsigned, get_unsigned, sql_u64};
 mod ceremony_scrub;
 mod enrollment;
-pub use enrollment::{EnrollmentChallengeRow, EnrollmentIntentRow, PendingEnrollmentRow};
+pub use enrollment::*;
 mod generation_skip;
 pub use generation_skip::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
 pub mod hub_cuts;
@@ -53,8 +53,6 @@ pub use hub_cuts::{
 const NS: &str = "engram";
 // Published generation manifests use the v1 whole-object encoding on the wire.
 const GENERATION_ENCODING_ID: u8 = 1;
-// Bound outstanding enrollment secrets while allowing concurrent ceremonies.
-const MAX_ACTIVE_ENROLLMENT_CHALLENGES: i64 = 4;
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -1429,6 +1427,7 @@ const MIGRATIONS: &[Migration] = &[
     hub_cuts::HUB_WORK_MIGRATION,
     hub_cuts::CHUNKED_IMPORT_MIGRATION,
     revoke_journal::SUPERSEDED_MIGRATION,
+    enrollment::INTENT_RECONCILIATION_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.

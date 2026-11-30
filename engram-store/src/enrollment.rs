@@ -11,26 +11,52 @@ pub(super) const APPROVAL_RETENTION_MIGRATION: Migration = Migration {
     "#,
 };
 
+pub(super) const INTENT_RECONCILIATION_MIGRATION: Migration = Migration {
+    version: 72,
+    statements: r#"
+    CREATE INDEX enrollment_intents_unobserved_expiry ON enrollment_intents(expires_at)
+        WHERE committed_at IS NULL;
+    CREATE INDEX enrollment_intents_unobserved_slot ON enrollment_intents(account_id, expected_seq)
+        WHERE committed_at IS NULL;
+    CREATE INDEX enrollment_intents_retention ON enrollment_intents(committed_at)
+        WHERE committed_at IS NOT NULL;
+    "#,
+};
+
+// Bound outstanding enrollment challenges while allowing concurrent ceremonies.
+const MAX_ACTIVE_ENROLLMENT_CHALLENGES: i64 = 4;
 const APPROVAL_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+pub const ENROLLMENT_INTENT_RECONCILIATION_LIMIT: usize = 64;
 
 fn retire_ended_approvals(
     conn: &rusqlite::Connection,
     now_ms: i64,
     id: Option<[u8; 32]>,
-) -> rusqlite::Result<bool> {
-    let mut expired = conn.prepare(
-        "DELETE FROM enrollment_intents
-         WHERE (?3 IS NULL OR challenge_id=?3) AND ?1 >= committed_at + ?2
-         RETURNING challenge_id",
-    )?;
-    let mut ids = expired.query(params![now_ms, APPROVAL_RETENTION_MS, id])?;
-    let mut retired = false;
+) -> rusqlite::Result<usize> {
+    let mut expired = conn.prepare(if id.is_some() {
+        "DELETE FROM enrollment_intents WHERE challenge_id=?2 AND committed_at<=?1
+         RETURNING challenge_id"
+    } else {
+        "DELETE FROM enrollment_intents WHERE challenge_id IN (
+             SELECT challenge_id FROM enrollment_intents WHERE committed_at<=?1
+             ORDER BY committed_at LIMIT ?2
+         ) RETURNING challenge_id"
+    })?;
+    let cutoff = now_ms.saturating_sub(APPROVAL_RETENTION_MS);
+    let mut ids = match id {
+        Some(id) => expired.query(params![cutoff, id])?,
+        None => expired.query(params![
+            cutoff,
+            sql_u64(ENROLLMENT_INTENT_RECONCILIATION_LIMIT)?
+        ])?,
+    };
+    let mut retired = 0;
     while let Some(row) = ids.next()? {
         conn.execute(
             "DELETE FROM enrollment_challenges WHERE challenge_id=?1",
             [row.get::<_, Vec<u8>>(0)?],
         )?;
-        retired = true;
+        retired += 1;
     }
     Ok(retired)
 }
@@ -75,6 +101,12 @@ pub struct EnrollmentIntentRow {
     pub record_wire: Vec<u8>,
     pub created_at: i64,
     pub expires_at: i64,
+}
+
+pub struct EnrollmentIntentWitness {
+    pub challenge_id: [u8; 32],
+    pub sequence: u64,
+    pub record_wire: Vec<u8>,
 }
 
 fn empty_root_set_bytes() -> Vec<u8> {
@@ -197,9 +229,12 @@ impl EngramStore {
         Ok(())
     }
 
-    /// A committed intent's retention starts at verified observation, not at
-    /// challenge creation. An unobserved intent may already be on the chain.
-    pub fn clear_expired_enrollment_ceremonies(&self, now_ms: i64) -> Result<(), EngramStoreError> {
+    /// Clear expired challenges and up to one batch of ended approvals. Return
+    /// the number of intent slots used so chain reconciliation shares the limit.
+    pub fn clear_expired_enrollment_ceremonies(
+        &self,
+        now_ms: i64,
+    ) -> Result<usize, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM enrollment_challenges
@@ -208,9 +243,56 @@ impl EngramStore {
                  )",
                 [now_ms / 1_000],
             )?;
-            retire_ended_approvals(conn, now_ms, None)?;
-            Ok(())
+            retire_ended_approvals(conn, now_ms, None)
         })
+    }
+
+    pub fn has_expired_unobserved_enrollment_intents(
+        &self,
+        now_ms: i64,
+    ) -> Result<bool, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM enrollment_intents
+                     WHERE committed_at IS NULL AND expires_at<=?1)",
+                [now_ms / 1_000],
+                |row| row.get(0),
+            )
+        })?)
+    }
+
+    /// Select only intents whose next-record slot is occupied on the verified
+    /// chain, so an arbitrarily long ambiguous backlog cannot block progress.
+    pub fn expired_enrollment_intent_witnesses(
+        &self,
+        account_id: [u8; 16],
+        now_ms: i64,
+        head_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<EnrollmentIntentWitness>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT challenge_id, expected_seq, record_wire FROM enrollment_intents
+                 WHERE account_id=?1 AND committed_at IS NULL AND expected_seq<?2 AND expires_at<=?3
+                 ORDER BY expected_seq LIMIT ?4",
+            )?;
+            let mut rows = stmt.query(params![
+                account_id,
+                sql_u64(head_seq)?,
+                now_ms / 1_000,
+                sql_u64(limit.min(ENROLLMENT_INTENT_RECONCILIATION_LIMIT))?
+            ])?;
+            let mut witnesses = Vec::new();
+            while let Some(row) = rows.next()? {
+                let expected_seq = get_unsigned::<u64>(row, 1)?;
+                witnesses.push(EnrollmentIntentWitness {
+                    challenge_id: fixed_bytes(row.get(0)?, "intent challenge id")?,
+                    sequence: expected_seq + 1,
+                    record_wire: row.get(2)?,
+                });
+            }
+            Ok(witnesses)
+        })?)
     }
 
     pub fn retire_ended_enrollment_intent(
@@ -218,7 +300,7 @@ impl EngramStore {
         id: [u8; 32],
         now_ms: i64,
     ) -> Result<bool, EngramStoreError> {
-        self.with_conn_fenced(|conn| retire_ended_approvals(conn, now_ms, Some(id)))
+        self.with_conn_fenced(|conn| Ok(retire_ended_approvals(conn, now_ms, Some(id))? != 0))
     }
 
     pub fn retire_enrollment_intent(&self, id: [u8; 32]) -> Result<(), EngramStoreError> {

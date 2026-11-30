@@ -551,8 +551,15 @@ pub(crate) async fn scheduler_loop_with_params(
     scheduler_params: serde_json::Value,
 ) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    let mut last_ceremony_cleanup = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(SAMPLE_EVERY).await;
+        state
+            .reconcile_ceremony_vault_on_tick(
+                &mut last_ceremony_cleanup,
+                tokio::time::Instant::now(),
+            )
+            .await;
         let tick_state = Arc::clone(&state);
         let tick_params = scheduler_params.clone();
         let Ok(Some((inputs, prepared_capture, staged_backlog, can_publish))) =

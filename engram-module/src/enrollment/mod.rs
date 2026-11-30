@@ -213,7 +213,7 @@ impl EngramState {
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
         let ceremony_guard = ceremony_lock();
-        ceremony::open(&ceremony_guard, store, kf)?;
+        ceremony::open(self, &ceremony_guard, store, kf, params)?;
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
         if let Some(ks) = kf.load().map_err(crate::keystore::ceremony_failure)? {
             if ks.genesis_recovery_confirmed {
@@ -387,7 +387,7 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(&guard, store, kf)?;
+        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
         if self.enrollment_checked()?.is_some() {
             return Err((
                 "already_enrolled".into(),
@@ -467,7 +467,7 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(&guard, store, kf)?;
+        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
         let ks = self.enrollment_checked()?.ok_or((
             "not_enrolled".into(),
             "an enrolled device must issue the enrollment challenge".into(),
@@ -567,7 +567,7 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(&guard, store, kf)?;
+        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
         if params["confirm"].as_bool() != Some(true) {
             return Err((
                 "confirmation_required".into(),
@@ -767,17 +767,12 @@ impl EngramState {
                 ))
             }
         };
-        let exact_add = |chain: &[engram_core::control::ControlRecord]| {
-            usize::try_from(intended.seq)
-                .ok()
-                .and_then(|seq| chain.get(seq))
-                .is_some_and(|record| {
-                    engram_core::control::record_to_bytes(record) == intent.record_wire
-                })
+        use ceremony::IntentPlacement;
+        let place = |chain: &[engram_core::control::ControlRecord]| {
+            ceremony::intent_placement(chain, intended.seq, &intent.record_wire)
         };
-        if !exact_add(&chain) {
-            // An unobserved intent is only known to have expired once a
-            // verified read has resolved the otherwise ambiguous append.
+        let placement = place(&chain);
+        if placement != IntentPlacement::Landed {
             if store
                 .enrollment_add_observed(challenge_id)
                 .map_err(store_error)?
@@ -788,7 +783,11 @@ impl EngramState {
                 ));
             }
             if ceremony::approval_now_ms() / 1_000 >= intent.expires_at {
-                ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
+                // An append can still land while its slot is empty. Expiry
+                // stops retries but does not prove the intent can be erased.
+                if placement == IntentPlacement::Displaced {
+                    ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
+                }
                 return Err(approval::expired());
             }
             ceremonies
@@ -819,7 +818,7 @@ impl EngramState {
                 )
                 .map_err(cloud_route_error)?;
             (chain, roster) = approval::read_chain(&target, &ks)?;
-            if !exact_add(&chain) {
+            if place(&chain) != IntentPlacement::Landed {
                 return Err((
                     "enrollment_conflict".into(),
                     "the intended ROSTER_ADD is not present in the cloud chain".into(),
@@ -863,7 +862,7 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         // Opening the map sweeps a requester left behind after its row was
         // deleted, before returning already_enrolled for a finished promotion.
-        let mut ceremonies = ceremony::open(&guard, store, kf)?;
+        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
         let installed = self.enrollment_checked()?;
         let Some(pending) = store.pending_enrollment().map_err(store_error)? else {
             return Err(if installed.is_some() {
