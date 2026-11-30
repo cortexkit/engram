@@ -145,6 +145,7 @@ pub struct EngramAccountDo {
     pub(super) env: Env,
     instance_gauge: Arc<rows_sql::InstanceGauge>,
     publish_schema_ready: Arc<std::sync::atomic::AtomicBool>,
+    claim_schema_ready: Cell<bool>,
     test_retained_rows: RefCell<Vec<rows_sql::Tracked<Vec<u8>>>>,
     /// Set only through the test route: the edge meter post is refused, so
     /// the real-Worker suite can show a GET survives a failed meter post.
@@ -450,6 +451,7 @@ impl DurableObject for EngramAccountDo {
             env,
             instance_gauge: Arc::new(rows_sql::InstanceGauge::new(nonce)),
             publish_schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            claim_schema_ready: Cell::new(false),
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
             test_meter_refusals: Cell::new(0),
@@ -529,6 +531,24 @@ impl DurableObject for EngramAccountDo {
 }
 
 impl EngramAccountDo {
+    fn ensure_claim_schema(&self) -> Result<()> {
+        if self.claim_schema_ready.get() {
+            return Ok(());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let backend = Arc::new(self.worker_sql.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let backend = Arc::new(rows_sql::MockSqlBackend::new());
+        // The synchronous SQL transaction completes before the invocation's
+        // first await. Count migration SQL separately from request metering.
+        let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+        let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters));
+        let ready = crate::v3::store::activate_claim_schema(&rows, Date::now().as_millis())
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        self.claim_schema_ready.set(ready);
+        Ok(())
+    }
+
     fn capture_request_incarnation<B: rows_sql::SqlBackend>(
         &self,
         rows: &rows_sql::SqlRows<B>,
@@ -613,6 +633,7 @@ impl EngramAccountDo {
     }
 
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
+        self.ensure_claim_schema()?;
         let request_now = crate::request_now(&req, &self.env)?;
         #[cfg(feature = "test-hooks")]
         let request_now = self.v3_hooks.borrow().clock(&self.env, request_now);
@@ -1221,6 +1242,7 @@ impl EngramAccountDo {
     }
 
     async fn alarm_inner(&self) -> Result<Response> {
+        self.ensure_claim_schema()?;
         #[cfg(feature = "test-hooks")]
         if crate::test_hooks_enabled(&self.env) {
             self.v3_hooks.borrow_mut().alarm_passes += 1;

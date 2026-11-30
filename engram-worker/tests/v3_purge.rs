@@ -839,6 +839,79 @@ fn g1b_purge_fences_new_ownership_until_final_sweep() {
 }
 
 #[test]
+fn genesis_after_old_claim_purge_starts_with_no_claim_expiry() {
+    use engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
+    use publish_wire::{Reply, Request};
+
+    let h = harness();
+    let mut a = Account::new(&h, 0xc4);
+    let register = |a: &Account| {
+        a.query("SELECT claim_expiry_high_water,v3_ready,backup_wipe_progress FROM v2_registers")[0]
+            .clone()
+    };
+    assert_eq!(register(&a)["claim_expiry_high_water"], 0);
+    let (claim, _) = a.object(20, ObjectType::Chunk);
+    let pub_id = Hex([20; 16]);
+    a.publish_request(Request::Reserve {
+        pub_id,
+        bytes: claim.wire_len,
+        expires_at: now() + 600_000,
+        sources: vec![],
+    });
+    let Reply::Claimed { expires_at, .. } = a.publish_request(Request::ClaimBatch {
+        pub_id,
+        batch_seq: 0,
+        claims: vec![claim],
+    }) else {
+        panic!("old claim was not admitted");
+    };
+    assert_eq!(a.query("SELECT state FROM v3_claim_batches")[0]["state"], 0);
+    // Give the old incarnation a nonzero mark so re-enrollment must discard it.
+    a.sql(format!(
+        "UPDATE v2_registers SET claim_expiry_high_water={expires_at} WHERE id=1"
+    ));
+    a.sign_purge();
+    a.wipe();
+
+    let deadline = expires_at + MAX_EDGE_UPLOAD_MS;
+    assert_eq!(a.followup_at(deadline - 1)["pending"], true);
+    a.ownership_fenced();
+    a.finish_at(deadline + 1);
+    expect(&a.genesis(), 200);
+    assert_eq!(register(&a)["claim_expiry_high_water"], 0);
+    assert_eq!(a.count("v3_claim_batches"), 0);
+
+    a.fixture(json!({"action":"manual","on":true}));
+    let record = control::sign_record(
+        a.head,
+        1,
+        &a.key,
+        RecordBody::Lifecycle(LifecycleAct::BackupWipe),
+    );
+    expect(
+        &a.client
+            .post_v2(
+                a.id,
+                "lifecycle",
+                &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap(),
+        200,
+    );
+    for _ in 0..150 {
+        if a.fixture(json!({"action":"page"}))["complete"] == true {
+            let register = register(&a);
+            assert_eq!(register["claim_expiry_high_water"], 0);
+            assert_eq!(register["v3_ready"], 1);
+            assert_eq!(register["backup_wipe_progress"], Value::Null);
+            return;
+        }
+    }
+    panic!("backup wipe did not finish for the new incarnation");
+}
+
+#[test]
 fn g1b_purge_rechecks_v3_session_cohorts() {
     let mut h = harness();
     let mut a = Account::new(&h, 0xc2);

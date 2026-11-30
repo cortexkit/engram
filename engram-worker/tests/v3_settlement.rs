@@ -308,6 +308,131 @@ fn header(claim: &PublishClaim, batch_id: Hex<16>, expires_at: u64, mac: Hex<16>
         mac: mac.0,
     }
 }
+
+#[test]
+fn cold_account_upgrades_claims_and_uncharged_before_its_first_request() {
+    let mut a = Account::new();
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+
+    let historical = object(&a, 0x50, ObjectType::Chunk).0;
+    let resolving = object(&a, 0x51, ObjectType::Chunk).0;
+    let open = object(&a, 0x52, ObjectType::Chunk).0;
+    a.reserve(1, historical.wire_len, a.at + 100);
+    a.claim(1, vec![historical]);
+    a.at += 100;
+    a.run("PublishExpiry");
+    a.at += MAX_EDGE_UPLOAD_MS;
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 1);
+
+    a.reserve(2, resolving.wire_len, a.at + 100);
+    a.claim(2, vec![resolving.clone()]);
+    a.at += 100;
+    a.run("PublishExpiry");
+    a.reserve(3, 10_000, a.at + MAX_RESERVATION_MS);
+    let receipt = a.claim(3, vec![open.clone()]);
+
+    let recorded_at = a.at;
+    let deadline = recorded_at + 30 * 24 * 60 * 60 * 1000;
+    a.harness
+        .with_worker_stopped(|root| {
+            let (db, _) = runtime::open_account_do(root, a.id)?;
+            // Restore the deployed schema regardless of which Worker built the fixture.
+            db.execute_batch(
+                "DROP INDEX IF EXISTS v3_reservations_state_expires_at;
+                 DROP INDEX IF EXISTS v3_claim_batches_state_domain_expires_at;
+                 DROP INDEX IF EXISTS v3_claim_batches_state_domain_owner;
+                 DROP INDEX IF EXISTS v3_uncharged_min_deadline;
+                 DROP TABLE IF EXISTS v3_open_claims;
+                 DELETE FROM v3_uncharged;",
+            )
+            .unwrap();
+            for (table, column) in [
+                ("v2_registers", "claim_expiry_high_water"),
+                ("v2_registers", "uncharged_deadline"),
+                ("v3_uncharged", "min_deadline"),
+            ] {
+                let count: i64 = db
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?"),
+                        [column],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if count == 1 {
+                    db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                        .unwrap();
+                }
+            }
+            // The old chunks store version 1 followed by a count and (id, recorded time) pairs.
+            for (chunk, values) in [
+                [(0x60, recorded_at + 200), (0x61, recorded_at + 100)],
+                [(0x62, recorded_at), (0x63, recorded_at + 300)],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut bytes = vec![1];
+                bytes.extend(2u64.to_le_bytes());
+                for (id, at) in values {
+                    bytes.extend([id; 16]);
+                    bytes.extend(at.to_le_bytes());
+                }
+                db.execute(
+                    "INSERT INTO v3_uncharged(chunk,bytes) VALUES(?,?)",
+                    rusqlite::params![chunk as i64, bytes],
+                )
+                .unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(a.claim(3, vec![open.clone()]), receipt);
+    for (index, columns) in [
+        (
+            "v3_reservations_state_expires_at",
+            vec!["state", "expires_at"],
+        ),
+        (
+            "v3_claim_batches_state_domain_expires_at",
+            vec!["state", "domain", "expires_at"],
+        ),
+        (
+            "v3_claim_batches_state_domain_owner",
+            vec!["state", "domain", "owner"],
+        ),
+        ("v3_uncharged_min_deadline", vec!["min_deadline"]),
+    ] {
+        let actual = a.sql(&format!(
+            "SELECT name FROM pragma_index_info('{index}') ORDER BY seqno"
+        ));
+        assert_eq!(actual.concat(), columns, "migration must install {index}");
+    }
+    assert_eq!(
+        a.sql("SELECT object_id FROM v3_open_claims ORDER BY object_id"),
+        vec![vec![hex(&resolving.object_id)], vec![hex(&open.object_id)]]
+    );
+    assert_eq!(
+        a.sql("SELECT min_deadline FROM v3_uncharged ORDER BY chunk")
+            .concat(),
+        vec![(deadline + 100).to_string(), deadline.to_string()]
+    );
+    assert_eq!(
+        a.sql("SELECT uncharged_deadline,claim_expiry_high_water FROM v2_registers"),
+        vec![vec![deadline.to_string(), receipt.1.to_string()]]
+    );
+    for claim in [resolving, object(&a, 0x62, ObjectType::Chunk).0] {
+        refusal(
+            a.post(Request::ClaimBatch {
+                pub_id: Hex([3; 16]),
+                batch_seq: 1,
+                claims: vec![claim],
+            }),
+            "object_exists",
+        );
+    }
+}
+
 #[test]
 fn expiry_refunds_allotment_and_resolution_crash_retries_each_outcome_once() {
     let mut a = Account::new();

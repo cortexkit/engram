@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const PAGE: usize = 256;
 pub(crate) const BLOB_CHUNK: usize = 512 * 1024;
 const MEMBERS_PER_CHUNK: usize = 8192;
+const UNCHARGED_RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
+mod activation;
 mod cleanup;
 #[cfg(test)]
 mod cleanup_tests;
@@ -28,6 +30,8 @@ mod memory_tests;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+
+pub(crate) use activation::{activate_claim_schema, prepare_genesis_claim_schema};
 
 pub const SCHEMA: &[&str] = &[
     super::set_store::SCHEMA,
@@ -46,6 +50,7 @@ pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v3_device_leases (device BLOB PRIMARY KEY, term INTEGER NOT NULL, instance_id BLOB NOT NULL, expires_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_index_sets (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, kind INTEGER NOT NULL, finalized INTEGER NOT NULL, declared_at INTEGER NOT NULL DEFAULT 0, expected_digest BLOB, expected_count INTEGER NOT NULL, last_named_at INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_open_claims (object_id BLOB PRIMARY KEY) WITHOUT ROWID",
 ];
 
 /// Borrows the account's counting backend, including its transactionSync bridge.
@@ -1040,11 +1045,10 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
 
 impl<B: SqlBackend> SqlStore<'_, B> {
     pub fn prune_uncharged(&self, now: u64) -> Result<()> {
-        const RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
         let values = self.read_chunks::<(Id, u64)>("v3_uncharged", None)?;
         let effects = values
             .into_iter()
-            .filter(|(_, at)| now.saturating_sub(*at) >= RETAIN_MS)
+            .filter(|(_, at)| now.saturating_sub(*at) >= UNCHARGED_RETAIN_MS)
             .map(|(id, _)| Effect::RemoveUncharged(id))
             .collect::<Vec<_>>();
         if !effects.is_empty() {
@@ -1057,7 +1061,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         Ok(self
             .read_chunks::<(Id, u64)>("v3_uncharged", None)?
             .into_iter()
-            .map(|(_, at)| at.saturating_add(30 * 24 * 60 * 60 * 1000))
+            .map(|(_, at)| at.saturating_add(UNCHARGED_RETAIN_MS))
             .min())
     }
 
@@ -1919,7 +1923,18 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
     struct Name {
         name: String,
     }
-    if !store.query::<Name>("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name>='v3_' AND tbl_name<'v3`' LIMIT 1",&[])?.is_empty(){return Err(Refusal::SetCorrupt)}
+    let indexes = store.query::<Name>(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name>='v3_' AND tbl_name<'v3`'",
+        &[],
+    )?;
+    if indexes
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect::<BTreeSet<_>>()
+        != activation::INDEXES.iter().map(|(name, _)| *name).collect()
+    {
+        return Err(Refusal::SetCorrupt);
+    }
     #[derive(Deserialize)]
     struct Column {
         name: String,

@@ -231,8 +231,7 @@ async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
         .in_ownership_transaction(rows, move |write_rows| {
             write_rows.apply(&effects)?;
             write_rows.replace_roster_bindings(&bindings)?;
-            crate::v3::store::SqlStore::new(write_rows)
-                .map_err(|e| RowsError::Storage(e.code().into()))?;
+            crate::v3::store::prepare_genesis_claim_schema(write_rows)?;
             write_rows
                 .counting()
                 .exec_direct("UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])

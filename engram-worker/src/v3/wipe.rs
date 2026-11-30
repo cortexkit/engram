@@ -67,7 +67,9 @@ pub(crate) fn v3_tables() -> Vec<&'static str> {
         .filter_map(|sql| sql.strip_prefix("CREATE TABLE IF NOT EXISTS "))
         .filter_map(|sql| sql.split_whitespace().next())
         .collect::<Vec<_>>();
-    tables.sort_unstable();
+    // Wipe checkpoints store a table position, not a name. Keep new tables
+    // after the old inventory so an interrupted wipe resumes at the same table.
+    tables.sort_unstable_by_key(|name| (*name == "v3_open_claims", *name));
     tables.dedup();
     tables
 }
@@ -409,7 +411,7 @@ fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) 
     if drain.is_none() {
         create_v3_schema(rows)?;
     }
-    exec(rows, "UPDATE v2_registers SET used_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=?,backup_wiping=0,backup_wipe_progress=? WHERE id=1", &[used.try_into()?,p.wrapper_bytes.try_into()?,i64::from(drain.is_none()).into(),drain.map_or(SqlParam::Null, SqlParam::Text)])?;
+    exec(rows, "UPDATE v2_registers SET used_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,uncharged_deadline=NULL,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=?,backup_wiping=0,backup_wipe_progress=? WHERE id=1", &[used.try_into()?,p.wrapper_bytes.try_into()?,i64::from(drain.is_none()).into(),drain.map_or(SqlParam::Null, SqlParam::Text)])?;
     if p.upload_deadline > now {
         exec(
             rows,
