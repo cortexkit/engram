@@ -284,6 +284,15 @@ pub trait Store {
     fn owner_batches(&self, domain: Domain, owner: Id) -> Result<Vec<Batch>>;
     fn event_batches(&self) -> Result<Vec<Batch>>;
     fn generation(&self, key: GenerationKey) -> Result<Option<Generation>>;
+    /// Commit checks a source's closure and state, not its mutable floors.
+    fn generation_for_commit(&self, key: GenerationKey) -> Result<Option<Generation>> {
+        self.generation(key).map(|generation| {
+            generation.map(|mut generation| {
+                generation.floors.clear();
+                generation
+            })
+        })
+    }
     /// Active floors (including non-overlapping entries) of the generations on
     /// `device` that own at least one entry in `entries`. Does not load closures.
     fn generation_floor_owners(
@@ -291,6 +300,12 @@ pub trait Store {
         device: Id,
         entries: &BTreeSet<Id>,
     ) -> Result<Vec<GenerationFloorOwner>>;
+    /// Active owners of the named entries only, grouped by generation.
+    fn commit_floor_owners(
+        &self,
+        device: Id,
+        entries: &BTreeSet<Id>,
+    ) -> Result<BTreeMap<GenerationKey, BTreeSet<Id>>>;
     fn generations(&self) -> Result<Vec<Generation>>;
     fn head(&self, device: Id) -> Result<Option<Id>>;
     fn lease(&self, device: Id) -> Result<Option<Lease>>;
@@ -603,6 +618,32 @@ impl Store for MemStore {
                 state: g.state,
                 manifest: g.manifest,
                 floors: g.floors.clone(),
+            })
+            .collect())
+    }
+    fn commit_floor_owners(
+        &self,
+        device: Id,
+        entries: &BTreeSet<Id>,
+    ) -> Result<BTreeMap<GenerationKey, BTreeSet<Id>>> {
+        if entries.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        Ok(self
+            .generations
+            .range(
+                GenerationKey { device, rank: 0 }..=GenerationKey {
+                    device,
+                    rank: u64::MAX,
+                },
+            )
+            .filter_map(|(key, generation)| {
+                let owned: BTreeSet<_> = entries
+                    .iter()
+                    .copied()
+                    .filter(|entry| generation.floors.contains(entry))
+                    .collect();
+                (!owned.is_empty()).then_some((*key, owned))
             })
             .collect())
     }

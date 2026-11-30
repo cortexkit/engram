@@ -72,7 +72,7 @@ pub(super) fn response<B: SqlBackend>(
             if live_entries(rows, device, &roster)?.contains_key(&entry) {
                 return Err(RowsError::Conflict("floor_entry_live".into()));
             }
-            let rank = floors(rows, device)?
+            let rank = named_floors(rows, device, &[entry])?
                 .get(&entry)
                 .filter(|f| f.captured > f.released)
                 .ok_or_else(|| RowsError::Conflict("floor_rank_stale".into()))?
@@ -134,8 +134,7 @@ fn page<B: SqlBackend>(
     struct Device {
         device: serde_bytes::ByteBuf,
     }
-    // One device's floor blob per page. Resume within that blob by entry
-    // pseudonym, or seek to the next device by the table's primary key.
+    // Resume within a device by entry pseudonym, or seek to the next device.
     let device = if let (Some(device), Some(_)) = (after_device, after_entry) {
         device
     } else {
@@ -156,15 +155,8 @@ fn page<B: SqlBackend>(
         };
         next.device.as_ref().try_into().map_err(|_| corrupt())?
     };
-    use std::ops::Bound::{Excluded, Unbounded};
-    let floors = floors(rows, device)?;
     let live = live_entries(rows, device, roster)?;
-    let mut page = floors
-        .range((after_entry.map_or(Unbounded, Excluded), Unbounded))
-        .filter(|(entry, f)| f.captured > f.released && !live.contains_key(*entry))
-        .map(|(&entry, f)| (entry, f.captured))
-        .take(FLOOR_PAGE_ROWS + 1)
-        .collect::<Vec<_>>();
+    let mut page = projected_page(rows, device, after_entry, &live)?;
     let device_hex = crate::hex(&device);
     let next = if page.len() > FLOOR_PAGE_ROWS {
         page.pop();
@@ -174,6 +166,58 @@ fn page<B: SqlBackend>(
     };
     let values = floor_values(rows, device, device_status(roster, caller, device), page)?;
     Ok(json!({"rows":values,"next":next}))
+}
+
+fn projected_page<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    after_entry: Option<Id>,
+    live: &BTreeMap<Id, u8>,
+) -> R<Vec<(Id, u64)>> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    const LIMIT: usize = FLOOR_PAGE_ROWS + 1;
+    let legacy = legacy_floors(rows, device)?;
+    let mut legacy = legacy
+        .range((after_entry.map_or(Unbounded, Excluded), Unbounded))
+        .filter(|(entry, floor)| floor.captured > floor.released && !live.contains_key(*entry));
+    let mut page = BTreeMap::new();
+    while page.len() < LIMIT {
+        let batch: Vec<_> = legacy.by_ref().take(FLOOR_LOOKUP_BATCH).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let names = batch.iter().map(|(entry, _)| **entry).collect::<Vec<_>>();
+        let overrides = named_floor_rows(rows, device, &names)?;
+        page.extend(
+            batch
+                .into_iter()
+                .filter(|(entry, _)| !overrides.contains_key(*entry))
+                .map(|(&entry, floor)| (entry, floor.captured)),
+        );
+    }
+
+    let mut after = after_entry.map_or_else(|| blob([]), blob);
+    let mut found = 0;
+    while found < LIMIT {
+        let batch = query::<_, EntryFloorRow>(rows,
+            "SELECT entry,rank AS captured,released FROM v3_entry_floors WHERE device=? AND entry>? AND rank>released ORDER BY entry LIMIT ?",
+            &[blob(device), after, number(LIMIT as u64)?])?;
+        let done = batch.len() < LIMIT;
+        let mut last = None;
+        for row in batch {
+            let (entry, floor) = row.decode()?;
+            last = Some(entry);
+            if !live.contains_key(&entry) {
+                page.insert(entry, floor.captured);
+                found += 1;
+            }
+        }
+        if done {
+            break;
+        }
+        after = blob(last.ok_or_else(corrupt)?);
+    }
+    Ok(page.into_iter().take(LIMIT).collect())
 }
 
 fn floor_values<B: SqlBackend>(

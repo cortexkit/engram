@@ -104,9 +104,22 @@ fn live_pin<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey, now: u64) -> R
 }
 
 fn active_floor<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey) -> R<bool> {
-    Ok(floors(rows, key.device)?
-        .values()
-        .any(|f| f.captured == key.rank && f.released != f.captured))
+    if !query::<_, serde::de::IgnoredAny>(
+        rows,
+        "SELECT 1 FROM v3_entry_floors WHERE device=? AND rank=? AND rank<>released LIMIT 1",
+        &[blob(key.device), number(key.rank)?],
+    )?
+    .is_empty()
+    {
+        return Ok(true);
+    }
+    // A row at another rank or marked released masks its legacy entry.
+    for batch in legacy_rank_entries(rows, key.device, key.rank)?.chunks(FLOOR_LOOKUP_BATCH) {
+        if named_floor_rows(rows, key.device, batch)?.len() < batch.len() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn key(g: &Meta) -> R<GenerationKey> {

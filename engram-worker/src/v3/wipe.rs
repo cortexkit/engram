@@ -44,6 +44,32 @@ pub(crate) const BACKUP_TABLES: &[&str] = &[
 ];
 const EMPTIED: &[&str] = &["v2_journal", "v2_pins", "v2_cut_receipts"];
 
+// Wipe checkpoints store a table index. Keep the original sorted order as
+// its prefix and append new tables so an interrupted wipe keeps its place.
+const V3_WIPE_ORDER: &[&str] = &[
+    "v3_abandoned",
+    "v3_candidates",
+    "v3_claim_batches",
+    "v3_containers",
+    "v3_deletion_batches",
+    "v3_device_leases",
+    "v3_floors",
+    "v3_generations",
+    "v3_index_sets",
+    "v3_open_batches",
+    "v3_pin_events",
+    "v3_reservations",
+    "v3_session_headers",
+    "v3_session_index_chunks",
+    "v3_session_indexes",
+    "v3_set_chunks",
+    "v3_staging",
+    "v3_sweep",
+    "v3_uncharged",
+    "v3_entry_floors",
+    "v3_floor_migration",
+];
+
 pub(crate) async fn arm(account: &EngramAccountDo) -> Result<()> {
     let delay = 1i64;
     #[cfg(feature = "test-hooks")]
@@ -60,6 +86,7 @@ pub(crate) async fn arm(account: &EngramAccountDo) -> Result<()> {
 
 /// Read table names from the production DDL, never from a prefix query of the
 /// account's schema.
+#[cfg(any(test, feature = "test-hooks", target_arch = "wasm32"))]
 pub(crate) fn v3_tables() -> Vec<&'static str> {
     let mut tables = super::store::SCHEMA
         .iter()
@@ -267,15 +294,14 @@ fn sql_page<B: SqlBackend>(
     delete_limit: usize,
 ) -> R<(bool, usize)> {
     let mut deleted = 0;
-    let tables = v3_tables();
-    let total = BACKUP_TABLES.len() + EMPTIED.len() + tables.len();
+    let total = BACKUP_TABLES.len() + EMPTIED.len() + V3_WIPE_ORDER.len();
     if p.table < total {
         let name = if p.table < BACKUP_TABLES.len() {
             BACKUP_TABLES[p.table]
         } else if p.table < BACKUP_TABLES.len() + EMPTIED.len() {
             EMPTIED[p.table - BACKUP_TABLES.len()]
         } else {
-            tables[p.table - BACKUP_TABLES.len() - EMPTIED.len()]
+            V3_WIPE_ORDER[p.table - BACKUP_TABLES.len() - EMPTIED.len()]
         };
         deleted = crate::rows_sql::purge_rows::empty_page(rows, name, delete_limit)?;
         if deleted < delete_limit {
@@ -782,6 +808,11 @@ mod tests {
             }
         }
         assert_eq!(actual, v3_tables().iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            actual,
+            V3_WIPE_ORDER.iter().map(|s| s.to_string()).collect()
+        );
+        assert_eq!(actual.len(), V3_WIPE_ORDER.len());
         for table in [
             "v3_session_headers",
             "v3_session_indexes",
@@ -795,5 +826,44 @@ mod tests {
         assert!(!delete_raw_task(crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP).unwrap());
         assert!(!delete_raw_task(crate::rows_sql::task_kinds::RETIRED_AGENT_SYNC_CLEANUP).unwrap());
         assert!(delete_raw_task(999).is_err());
+    }
+
+    #[test]
+    fn wipe_resume_keeps_legacy_index_when_a_new_table_sorts_ahead() {
+        use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
+        use std::sync::Arc;
+
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("wipe-resume".into()))),
+        ));
+        super::super::store::SqlStore::new(&rows).unwrap();
+        exec(&rows, "INSERT INTO v3_floors(device) VALUES(x'01')", &[]).unwrap();
+        exec(
+            &rows,
+            "INSERT INTO v3_entry_floors VALUES(x'01',x'02',1,0)",
+            &[],
+        )
+        .unwrap();
+        let mut checkpoint = Progress {
+            // Before entry floors existed, v3_floors was index 6.
+            table: BACKUP_TABLES.len() + EMPTIED.len() + 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            rows.atomic(|| sql_page(&rows, &mut checkpoint, 1)).unwrap(),
+            (false, 1)
+        );
+        assert!(
+            query::<_, serde::de::IgnoredAny>(&rows, "SELECT 1 FROM v3_floors", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            query::<_, serde::de::IgnoredAny>(&rows, "SELECT 1 FROM v3_entry_floors", &[])
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

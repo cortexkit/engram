@@ -37,12 +37,55 @@ mod stream;
 mod stream_tests;
 mod uncharged;
 
-pub(crate) use activation::{activate_claim_schema, prepare_genesis_claim_schema};
+const ENTRY_FLOOR_SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS v3_entry_floors (device BLOB NOT NULL, entry BLOB NOT NULL, rank INTEGER NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(device,entry)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_floor_migration (id INTEGER PRIMARY KEY CHECK(id=1), device BLOB, entry BLOB) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS v3_entry_floors_active_rank ON v3_entry_floors(device,rank) WHERE rank<>released",
+    "CREATE INDEX IF NOT EXISTS v3_entry_floors_active_entry ON v3_entry_floors(device,entry) WHERE rank>released",
+];
+
+pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(
+    rows: &SqlRows<B>,
+) -> crate::rows_sql::R<()> {
+    activation::prepare_genesis_claim_schema(rows)?;
+    super::retention::mark_floor_migration_complete(rows)
+}
+
+pub(crate) fn activate_claim_schema<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    now: u64,
+) -> crate::rows_sql::R<bool> {
+    if !activation::activate_claim_schema(rows, now)? {
+        return Ok(false);
+    }
+    if let Err(error) = rows
+        .counting()
+        .query_typed::<serde::de::IgnoredAny>("SELECT id FROM v3_floor_migration LIMIT 0", &[])
+    {
+        if !error.contains("no such table") {
+            return Err(crate::rows_sql::RowsError::Storage(error));
+        }
+        rows.atomic(|| {
+            let store = SqlStore::existing(rows);
+            for ddl in ENTRY_FLOOR_SCHEMA {
+                store
+                    .exec(ddl, &[])
+                    .map_err(|error| crate::rows_sql::RowsError::Storage(error.code().into()))?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(true)
+}
 
 pub const SCHEMA: &[&str] = &[
     super::set_store::SCHEMA,
     "CREATE TABLE IF NOT EXISTS v3_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB, head_hash BLOB, published_at INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL, quarantined_at INTEGER, set_version INTEGER NOT NULL DEFAULT 0, object_count INTEGER NOT NULL, mirror_state INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, PRIMARY KEY(device,rank)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_floors (device BLOB PRIMARY KEY, floors BLOB NOT NULL DEFAULT x'', head BLOB) WITHOUT ROWID",
+    ENTRY_FLOOR_SCHEMA[0],
+    ENTRY_FLOOR_SCHEMA[1],
+    ENTRY_FLOOR_SCHEMA[2],
+    ENTRY_FLOOR_SCHEMA[3],
     "CREATE TABLE IF NOT EXISTS v3_reservations (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, sources BLOB NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_claim_batches (domain INTEGER NOT NULL, owner BLOB NOT NULL, seq_key BLOB NOT NULL, batch_id BLOB NOT NULL, device BLOB NOT NULL, named_seq INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, state INTEGER NOT NULL, claims BLOB NOT NULL, states BLOB NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(domain,owner,seq_key)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_open_batches (id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL) WITHOUT ROWID",
@@ -773,12 +816,31 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         .map(|g| super::retention::overlay_generation(self.rows, g))
         .transpose()
     }
+    fn generation_for_commit(&self, key: GenerationKey) -> Result<Option<Generation>> {
+        self.one(
+            "SELECT payload FROM v3_generations WHERE device=? AND rank=?",
+            &[blob(key.device), number(key.rank)?],
+        )?
+        .map(|mut generation: Generation| {
+            generation.state = super::retention::stored_generation_state(self.rows, key)?;
+            generation.floors.clear();
+            Ok(generation)
+        })
+        .transpose()
+    }
     fn generation_floor_owners(
         &self,
         device: Id,
         entries: &BTreeSet<Id>,
     ) -> Result<Vec<GenerationFloorOwner>> {
         super::retention::generation_floor_owners(self.rows, device, entries)
+    }
+    fn commit_floor_owners(
+        &self,
+        device: Id,
+        entries: &BTreeSet<Id>,
+    ) -> Result<BTreeMap<GenerationKey, BTreeSet<Id>>> {
+        super::retention::commit_floor_owners(self.rows, device, entries)
     }
     fn generations(&self) -> Result<Vec<Generation>> {
         self.pages(
@@ -1155,7 +1217,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             for effect in effects {
                 match effect {
                     Effect::Candidate(_)|Effect::RemoveCandidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates=>{}
-                    Effect::RemoveGenerationFloors { .. } => {} // Already coalesced into v3_floors.
+                    Effect::RemoveGenerationFloors { .. } => {} // Already applied to entry floors.
                     Effect::Uncharged(id, at) => { uncharged.insert(*id, Some(*at)); }
                     Effect::RemoveUncharged(id) => { uncharged.insert(*id, None); }
                     Effect::Mark(mark)=>{

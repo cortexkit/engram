@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod request_history;
 
 const WIRE: u64 = 64;
+const FLOOR_INDEX_WRITES: u64 = 2;
 
 struct Acct {
     client: WorkerClient,
@@ -756,6 +757,351 @@ fn receipt_batch(acct: &Acct, pub_id: u8, seq: u64, ids: &[u32], manifest: u32) 
         .collect()
 }
 
+fn floor_fixture(acct: &Acct, data: Value) -> Value {
+    let response = acct.hook(json!({"operation":"retention_fixture", "data":data}));
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    serde_json::from_str(&response.text().unwrap()).unwrap()
+}
+
+const OLD_FLOOR_HEAD: [u8; 16] = [0x55; 16];
+
+fn seed_floor_head(acct: &Acct, entries: &[[u8; 16]]) {
+    floor_fixture(
+        acct,
+        json!({
+            "action":"seed", "device":acct.device, "rank":1, "manifest":OLD_FLOOR_HEAD,
+            "full":[OLD_FLOOR_HEAD], "generation_section":[OLD_FLOOR_HEAD],
+            "sections":entries.iter().map(|entry| (*entry, Vec::<[u8;16]>::new())).collect::<Vec<_>>(),
+            "state":0,"at":null,"published_at":0,"head":true,"captured":entries,
+        }),
+    );
+}
+
+fn stage_floor_commit(acct: &Acct, entry: [u8; 16]) -> Request {
+    let publication = [0x61; 16];
+    let rank = 2;
+    let manifest = 1u32;
+    let head_hash = Hex([0x33; 32]);
+    let reserve = acct.publish(Request::Reserve {
+        pub_id: Hex(publication),
+        bytes: WIRE,
+        expires_at: now_ms() + 3_600_000,
+        sources: vec![Source {
+            device: Hex(acct.device),
+            rank: 1,
+        }],
+    });
+    assert_eq!(reserve.status(), 200, "{}", reserve.text().unwrap());
+    measured_claim(
+        acct,
+        "floor seed claim",
+        publication[0],
+        1,
+        &[manifest],
+        manifest,
+    );
+    let declaration = Declaration {
+        entries: vec![Entry {
+            pseudonym: entry,
+            disposition: 0,
+            members: vec![id_at(manifest), OLD_FLOOR_HEAD],
+        }],
+        uploads: receipt_batch(acct, publication[0], 1, &[manifest], manifest),
+    };
+    let counts = Counts {
+        entries: 1,
+        members: 2,
+        uploads: 1,
+    };
+    let page = Page {
+        pub_id: publication,
+        page_index: 0,
+        control_head: acct.head,
+        payload: declaration.encode().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    let begin = acct.publish(Request::CommitBegin(Begin {
+        pub_id: Hex(publication),
+        device: Hex(acct.device),
+        rank,
+        manifest_id: Hex(id_at(manifest)),
+        expected_manifest_id: Some(Hex(OLD_FLOOR_HEAD)),
+        head_hash,
+        entry_count: counts.entries,
+        member_count: counts.members,
+        upload_count: counts.uploads,
+        page_count: 1,
+        commitment: Hex(publication::commitment(
+            publication,
+            acct.device,
+            rank,
+            counts,
+            acct.head,
+            std::slice::from_ref(&page),
+        )
+        .unwrap()),
+    }));
+    assert_eq!(begin.status(), 200, "{}", begin.text().unwrap());
+    let staged = acct.page(page);
+    assert_eq!(staged.status(), 200, "{}", staged.text().unwrap());
+    Request::Commit {
+        pub_id: Hex(publication),
+        device: Hex(acct.device),
+        rank,
+        manifest_id: Hex(id_at(manifest)),
+        head_hash,
+    }
+}
+
+fn floor_get(acct: &Acct, params: &[(&str, &str)]) -> Response {
+    acct.http
+        .get(acct.url("generations?floors=1"))
+        .query(params)
+        .bearer_auth(acct.token())
+        .send()
+        .unwrap()
+}
+
+fn floor_reads(cell: &Cell, predicate: impl Fn(&str) -> bool) -> (u64, u64) {
+    cell.trace["reads_by_statement_calls_rows"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(sql, _)| predicate(sql))
+        .fold((0, 0), |(calls, rows), (_, v)| {
+            (
+                calls + v[0].as_u64().unwrap(),
+                rows + v[1].as_u64().unwrap(),
+            )
+        })
+}
+
+#[test]
+fn v3_cost_commit_and_retention_floor_reads_are_keyed() {
+    let h =
+        WorkerHarness::start(runtime_or_skip().expect("floor costs require workerd"), &[]).unwrap();
+    let sample = |id, total: u32| {
+        let acct = open(&h, [id; 16], [id; 32]);
+        let entries = (1_000..1_000 + total).map(id_at).collect::<Vec<_>>();
+        seed_floor_head(&acct, &entries);
+        let target = entries[0];
+        let kept = entries[1];
+        let commit = stage_floor_commit(&acct, target);
+        let cell = measure(&acct, "entry floor commit", || acct.publish(commit));
+        let writes = cell.trace["writes"].as_array().unwrap();
+        assert!(
+            writes
+                .iter()
+                .filter(|hit| hit["table"] == "v3_floors")
+                .all(|hit| hit["statement"].as_str().unwrap().contains("device,head")),
+            "a commit must not rewrite the device's legacy floor BLOB"
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|hit| hit["table"] == "v3_entry_floors")
+                .count(),
+            1,
+            "one entry-floor row update for one captured entry"
+        );
+        let cost = floor_reads(&cell, |sql| {
+            sql.starts_with("SELECT") && sql.contains("v3_entry_floors")
+        });
+        assert_eq!(
+            cost,
+            (4, 4),
+            "all floor reads in this commit are the same captured entry"
+        );
+        assert_eq!(
+            floor_reads(&cell, |sql| sql.starts_with("SELECT")
+                && sql.contains("v3_entry_floors")
+                && !sql.contains("entry IN (?)")),
+            (0, 0)
+        );
+        assert_eq!(acct.fixture(json!({"action":"query", "sql":"SELECT rank,COUNT(*) AS n FROM v3_entry_floors GROUP BY rank ORDER BY rank"})),
+            json!([{"rank":1,"n":total - 1},{"rank":2,"n":1}]));
+
+        let device = hex_of(&acct.device);
+        let entry = hex_of(&kept);
+        let get = measure(&acct, "targeted entry floor", || {
+            floor_get(&acct, &[("device", &device), ("entry", &entry)])
+        });
+        assert_eq!(
+            serde_json::from_str::<Value>(&get.body).unwrap()["rows"][0]["entry"],
+            entry
+        );
+        let get_cost = floor_reads(&get, |sql| sql.contains("v3_entry_floors"));
+        assert_eq!(get_cost, (1, 1), "the targeted read uses one entry key");
+
+        acct.fixture(
+            json!({"action":"sql", "sql":"UPDATE v3_generations SET state=2 WHERE rank=1"}),
+        );
+        let retire = measure(&acct, "retention active floor", || acct.run("Retention"));
+        let retire_cost = floor_reads(&retire, |sql| sql.contains("v3_entry_floors"));
+        assert_eq!(
+            retire_cost,
+            (1, 2),
+            "one active entry at the named rank bills an index and a row read"
+        );
+        assert_eq!(
+            acct.fixture(
+                json!({"action":"query", "sql":"SELECT state FROM v3_generations WHERE rank=1"})
+            )[0]["state"],
+            2
+        );
+        (cost, get_cost, retire_cost)
+    };
+    assert_eq!(
+        sample(0x64, 2),
+        sample(0x65, 300),
+        "unrelated floors at the displaced rank must not increase rows read"
+    );
+}
+
+fn floor_projection(acct: &Acct) -> Vec<(String, u64)> {
+    let mut result = Vec::new();
+    let mut after = None::<String>;
+    loop {
+        let response = match after.as_deref() {
+            Some(cursor) => floor_get(acct, &[("after", cursor)]),
+            None => floor_get(acct, &[]),
+        };
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+        let page: Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+        result.extend(page["rows"].as_array().unwrap().iter().map(|row| {
+            (
+                row["entry"].as_str().unwrap().to_string(),
+                row["rank"].as_u64().unwrap(),
+            )
+        }));
+        let Some(next) = page["next"].as_str() else {
+            return result;
+        };
+        assert!(
+            after.as_deref().is_none_or(|after| after < next),
+            "floor pagination did not advance"
+        );
+        after = Some(next.to_string());
+    }
+}
+
+#[test]
+fn v3_cost_floor_migration_resumes_across_commit_and_release() {
+    const PAGE: usize = 64;
+    let mut h = WorkerHarness::start(
+        runtime_or_skip().expect("floor migration requires workerd"),
+        &[],
+    )
+    .unwrap();
+    let acct = open(&h, [0x66; 16], [0x66; 32]);
+    seed_floor_head(&acct, &[]);
+    let entries = (1_000..1_000 + 3 * PAGE as u32 + 5)
+        .map(id_at)
+        .collect::<Vec<_>>();
+    let captured = entries[2 * PAGE + 3];
+    let released = entries[2 * PAGE + 4];
+    let prior_release = entries[PAGE + 1];
+    let expected = |after_commit: bool| {
+        entries
+            .iter()
+            .filter(|entry| {
+                **entry != prior_release
+                    && (!after_commit || (**entry != captured && **entry != released))
+            })
+            .map(|entry| (hex_of(entry), 1))
+            .collect::<Vec<_>>()
+    };
+
+    let mut legacy = 1u32.to_le_bytes().to_vec();
+    legacy.extend((entries.len() as u32).to_le_bytes());
+    for entry in &entries {
+        legacy.extend(entry);
+        legacy.extend(1u64.to_le_bytes());
+        legacy.extend(u64::from(*entry == prior_release).to_le_bytes());
+    }
+    h.with_worker_stopped(|persist| {
+        let (db, _) = engram_worker_harness::open_account_do(persist, acct.id)?;
+        db.execute_batch(
+            "DROP TABLE IF EXISTS v3_entry_floors; DROP TABLE IF EXISTS v3_floor_migration;",
+        )
+        .and_then(|_| {
+            db.execute(
+                "UPDATE v3_floors SET floors=? WHERE device=?",
+                rusqlite::params![legacy, acct.device],
+            )
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+    let pause = || {
+        let response = acct.hook(json!({"operation":"manual_alarms", "paused":true}));
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    };
+    pause();
+    assert_eq!(floor_projection(&acct), expected(false));
+
+    let migrate = || {
+        let page = measure(&acct, "floor migration page", || acct.run("Retention"));
+        assert_eq!(page.body, "floor migration page complete");
+        // The row, two partial indexes, compacted BLOB, and persisted cursor.
+        page.gate(
+            "floor migration",
+            3 * PAGE as u64 + 2,
+            Some(1),
+            None,
+            Some(0),
+            Some(0),
+        );
+    };
+    migrate();
+    h.with_worker_stopped(|persist| {
+        let (db, _) = engram_worker_harness::open_account_do(persist, acct.id)?;
+        let cursor: (Vec<u8>, Vec<u8>) = db
+            .query_row(
+                "SELECT device,entry FROM v3_floor_migration WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(cursor, (acct.device.to_vec(), entries[PAGE - 1].to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    pause();
+    assert_eq!(floor_projection(&acct), expected(false));
+
+    let commit = stage_floor_commit(&acct, captured);
+    let response = acct.publish(commit);
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    floor_fixture(
+        &acct,
+        json!({"action":"release", "device":acct.device, "entry":released, "rank":1}),
+    );
+    assert_eq!(floor_projection(&acct), expected(true));
+    for _ in 0..3 {
+        migrate();
+        assert_eq!(floor_projection(&acct), expected(true));
+    }
+    let response = acct.run("Retention");
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    assert_eq!(
+        acct.fixture(json!({"action":"query", "sql":"SELECT length(floors) AS n FROM v3_floors"}))
+            [0]["n"],
+        0
+    );
+    assert_eq!(
+        acct.fixture(
+            json!({"action":"query", "sql":"SELECT device IS NULL AS done FROM v3_floor_migration"})
+        )[0]["done"],
+        1
+    );
+    assert_eq!(acct.fixture(json!({"action":"query", "sql":format!(
+        "SELECT rank,released FROM v3_entry_floors WHERE entry IN (x'{}',x'{}') ORDER BY entry", hex_of(&captured), hex_of(&released))})),
+        json!([{"rank":2,"released":1},{"rank":1,"released":1}]));
+}
+
 /// Reserve, claim, stage and commit one publication. `reused` ids already live
 /// in `source_rank`; `new_ids` are claimed. Returns billed writes of the
 /// publish steps and the committed manifest.
@@ -921,7 +1267,9 @@ fn publish_shape(
     // bounded maintenance. The expiry task upsert now preserves pruning of
     // terminal reservations instead of deleting the task (two extra writes).
     // Each batch transition maintains its state/expiry index for settlement.
-    let commit_writes = 19 + 2 * batches + begin.page_count + set_pages;
+    // The entry-floor upsert now maintains two partial indexes in place of
+    // rewriting the one unindexed legacy BLOB. This shape captures one entry.
+    let commit_writes = 19 + FLOOR_INDEX_WRITES + 2 * batches + begin.page_count + set_pages;
     committed.gate(
         "commit+mirror",
         commit_writes,
@@ -969,7 +1317,7 @@ fn publish_shape(
     // SetStore pages vary with the closure size.
     assert_eq!(
         total_writes,
-        27 + 11 * batches + 2 * begin.page_count + set_pages
+        27 + FLOOR_INDEX_WRITES + 11 * batches + 2 * begin.page_count + set_pages
     );
     say(format!(
         "COST_PUBLISH {label} closure={total} new={new_ids} pages={} W={total_writes} commit_body={}",
@@ -1225,7 +1573,7 @@ fn v3_cost_cells_and_closure_read_bound() {
     // Two 4,096-object batches pay the indexed upserts and terminal expiry
     // task upsert budgeted by publish_shape; reused objects add only set pages.
     assert!(
-        s1_writes <= 60,
+        s1_writes <= 60 + FLOOR_INDEX_WRITES,
         "S1 writes={s1_writes}, above the publish budget"
     );
     say(format!(

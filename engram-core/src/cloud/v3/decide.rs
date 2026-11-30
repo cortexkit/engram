@@ -406,7 +406,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
     let mut g = c.generation;
     if g.key.device != p.device
         || g.state != GenerationState::Retained
-        || s.generation(g.key)?.is_some()
+        || s.generation_for_commit(g.key)?.is_some()
         || s.head(p.device)? != c.expected_manifest
     {
         return Err(Refusal::HeadConflict);
@@ -417,7 +417,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
     }
     let mut sources = vec![];
     for key in &p.sources {
-        if let Some(source) = s.generation(*key)? {
+        if let Some(source) = s.generation_for_commit(*key)? {
             if source.state == GenerationState::Retained {
                 ids_valid(&source.full)?;
                 sources.push(source);
@@ -482,11 +482,8 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
     p.unspent = 0;
     p.state = ReservationState::Committed;
     let mut effects = vec![];
-    for old in s.generation_floor_owners(g.key.device, &g.floors)? {
-        effects.push(Effect::RemoveGenerationFloors {
-            key: old.key,
-            entries: old.floors.intersection(&g.floors).copied().collect(),
-        });
+    for (key, entries) in s.commit_floor_owners(g.key.device, &g.floors)? {
+        effects.push(Effect::RemoveGenerationFloors { key, entries });
     }
     effects.extend([
         Effect::Registers(r),

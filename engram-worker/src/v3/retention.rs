@@ -16,10 +16,9 @@ use worker::{Request, Response, Result};
 
 mod alarm_pages;
 mod entry_floors;
+pub(super) use alarm_pages::pin_page;
 #[cfg(feature = "test-hooks")]
 use alarm_pages::scan_number;
-pub(crate) use alarm_pages::seed_pin_alarm;
-pub(super) use alarm_pages::{page, pin_page};
 
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
@@ -27,6 +26,8 @@ pub(crate) const TASK: i64 = crate::rows_sql::task_kinds::RETENTION;
 // Task ranges: retention 100, settlement 101-109, sweep 110-119, sessions 120-129.
 pub(crate) const SWEEP_TASK: i64 = crate::rows_sql::task_kinds::SWEEP;
 const PAGE: usize = 256;
+const FLOOR_MIGRATION_PAGE: usize = 64;
+const FLOOR_LOOKUP_BATCH: usize = 32;
 
 fn number(value: u64) -> R<SqlParam> {
     crate::bounded_sql_integer(value).map_err(|code| RowsError::InvalidInput(code.into()))?;
@@ -84,7 +85,7 @@ pub(crate) fn ready<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     )
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 struct Floor {
     captured: u64,
     released: u64,
@@ -143,7 +144,7 @@ struct FloorRow {
     #[serde(with = "serde_bytes")]
     floors: Vec<u8>,
 }
-fn floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<Floors> {
+fn legacy_floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<Floors> {
     query::<_, FloorRow>(
         rows,
         "SELECT floors FROM v3_floors WHERE device=?",
@@ -153,8 +154,216 @@ fn floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<Floors> {
     .map(|r| decode_floors(&r.floors))
     .unwrap_or_else(|| Ok(Floors::new()))
 }
-fn write_floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id, floors: &Floors) -> R<()> {
-    exec(rows, "INSERT INTO v3_floors(device,floors) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET floors=excluded.floors", &[blob(device),blob(encode_floors(floors))])
+fn write_legacy_floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id, floors: &Floors) -> R<()> {
+    let bytes = if floors.is_empty() {
+        vec![]
+    } else {
+        encode_floors(floors)
+    };
+    exec(
+        rows,
+        "UPDATE v3_floors SET floors=? WHERE device=?",
+        &[blob(bytes), blob(device)],
+    )
+}
+
+#[derive(Deserialize)]
+struct EntryFloorRow {
+    entry: serde_bytes::ByteBuf,
+    captured: u64,
+    released: u64,
+}
+impl EntryFloorRow {
+    fn decode(self) -> R<(Id, Floor)> {
+        Ok((
+            self.entry.as_ref().try_into().map_err(|_| corrupt())?,
+            Floor {
+                captured: self.captured,
+                released: self.released,
+            },
+        ))
+    }
+}
+
+fn named_floor_rows<B: SqlBackend>(rows: &SqlRows<B>, device: Id, entries: &[Id]) -> R<Floors> {
+    let mut found = Floors::new();
+    for batch in entries.chunks(FLOOR_LOOKUP_BATCH) {
+        let slots = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let params = std::iter::once(blob(device))
+            .chain(batch.iter().map(blob))
+            .collect::<Vec<_>>();
+        for row in query::<_, EntryFloorRow>(rows, &format!(
+            "SELECT entry,rank AS captured,released FROM v3_entry_floors WHERE device=? AND entry IN ({slots})"
+        ), &params)? {
+            let (entry, floor) = row.decode()?;
+            found.insert(entry, floor);
+        }
+    }
+    Ok(found)
+}
+
+fn named_floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id, entries: &[Id]) -> R<Floors> {
+    let mut found = named_floor_rows(rows, device, entries)?;
+    if found.len() != entries.len() {
+        let legacy = legacy_floors(rows, device)?;
+        for entry in entries {
+            if let Some(floor) = legacy.get(entry) {
+                found.entry(*entry).or_insert(*floor);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn put_floor<B: SqlBackend>(rows: &SqlRows<B>, device: Id, entry: Id, floor: Floor) -> R<()> {
+    exec(rows, "INSERT INTO v3_entry_floors(device,entry,rank,released) VALUES(?,?,?,?) ON CONFLICT(device,entry) DO UPDATE SET rank=excluded.rank,released=excluded.released",
+        &[blob(device), blob(entry), number(floor.captured)?, number(floor.released)?])
+}
+
+fn ensure_floor_device<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<()> {
+    exec(
+        rows,
+        "INSERT INTO v3_floors(device) VALUES(?) ON CONFLICT(device) DO NOTHING",
+        &[blob(device)],
+    )
+}
+
+fn rank_floor_rows<B: SqlBackend>(rows: &SqlRows<B>, device: Id, rank: u64) -> R<BTreeSet<Id>> {
+    let mut found = BTreeSet::new();
+    let mut after = blob([]);
+    loop {
+        let page = query::<_, EntryFloorRow>(rows,
+            "SELECT entry,rank AS captured,released FROM v3_entry_floors WHERE device=? AND entry>? AND rank=? AND rank<>released ORDER BY entry LIMIT ?",
+            &[blob(device), after, number(rank)?, number(PAGE as u64)?])?;
+        let last = page.len() == PAGE;
+        for row in page {
+            found.insert(row.decode()?.0);
+        }
+        if !last {
+            return Ok(found);
+        }
+        after = blob(found.last().ok_or_else(corrupt)?);
+    }
+}
+
+fn legacy_rank_entries<B: SqlBackend>(rows: &SqlRows<B>, device: Id, rank: u64) -> R<Vec<Id>> {
+    Ok(legacy_floors(rows, device)?
+        .into_iter()
+        .filter_map(|(entry, floor)| {
+            (floor.captured == rank && floor.released != rank).then_some(entry)
+        })
+        .collect())
+}
+
+fn active_rank_entries<B: SqlBackend>(rows: &SqlRows<B>, device: Id, rank: u64) -> R<BTreeSet<Id>> {
+    let mut active = rank_floor_rows(rows, device, rank)?;
+    let legacy = legacy_rank_entries(rows, device, rank)?;
+    // A row at another rank or marked released also masks its legacy entry.
+    let overridden = named_floor_rows(rows, device, &legacy)?;
+    active.extend(
+        legacy
+            .into_iter()
+            .filter(|entry| !overridden.contains_key(entry)),
+    );
+    Ok(active)
+}
+
+#[derive(Deserialize)]
+struct FloorMigrationCursor {
+    // No row starts the backfill. A NULL device finishes it. A device with
+    // no entry has been drained, so the next page seeks the following device.
+    device: Option<serde_bytes::ByteBuf>,
+    entry: Option<serde_bytes::ByteBuf>,
+}
+
+fn floor_migration_cursor<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<FloorMigrationCursor>> {
+    Ok(query(
+        rows,
+        "SELECT device,entry FROM v3_floor_migration WHERE id=1",
+        &[],
+    )?
+    .pop())
+}
+
+fn save_floor_migration_cursor<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Option<Id>,
+    entry: Option<Id>,
+) -> R<()> {
+    exec(rows, "INSERT INTO v3_floor_migration(id,device,entry) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET device=excluded.device,entry=excluded.entry",
+        &[device.map_or(SqlParam::Null, blob), entry.map_or(SqlParam::Null, blob)])
+}
+
+pub(super) fn mark_floor_migration_complete<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+    save_floor_migration_cursor(rows, None, None)
+}
+
+fn migrate_floor_page<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
+    let cursor = floor_migration_cursor(rows)?;
+    if cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.device.is_none())
+        || !ready(rows)?
+    {
+        return Ok(false);
+    }
+    rows.atomic(|| {
+        #[derive(Deserialize)]
+        struct DeviceFloors {
+            device: serde_bytes::ByteBuf,
+            floors: serde_bytes::ByteBuf,
+        }
+        let (after_device, after_entry) = cursor.map_or((None, None), |c| (c.device, c.entry));
+        let bound = after_device.as_ref().map_or_else(|| blob([]), blob);
+        let sql = if after_entry.is_some() {
+            "SELECT device,floors FROM v3_floors WHERE device=?"
+        } else {
+            "SELECT device,floors FROM v3_floors WHERE device>? ORDER BY device LIMIT 1"
+        };
+        let Some(row) = query::<_, DeviceFloors>(rows, sql, &[bound])?.pop() else {
+            mark_floor_migration_complete(rows)?;
+            return Ok(false);
+        };
+        let device = row.device.as_ref().try_into().map_err(|_| corrupt())?;
+        let after: Option<Id> = after_entry.map(|entry| entry.as_ref().try_into().map_err(|_| corrupt())).transpose()?;
+        let mut legacy = decode_floors(&row.floors)?;
+        use std::ops::Bound::{Excluded, Unbounded};
+        let entries = legacy.range((after.map_or(Unbounded, Excluded), Unbounded))
+            .take(FLOOR_MIGRATION_PAGE).map(|(&entry, _)| entry).collect::<Vec<_>>();
+        for &entry in &entries {
+            let floor = legacy.remove(&entry).ok_or_else(corrupt)?;
+            // A commit or release may already have written the newer value.
+            exec(rows, "INSERT INTO v3_entry_floors(device,entry,rank,released) VALUES(?,?,?,?) ON CONFLICT(device,entry) DO NOTHING",
+                &[blob(device), blob(entry), number(floor.captured)?, number(floor.released)?])?;
+        }
+        if !entries.is_empty() {
+            write_legacy_floors(rows, device, &legacy)?;
+        }
+        let next = if legacy.is_empty() { None } else { entries.last().copied() };
+        save_floor_migration_cursor(rows, Some(device), next)?;
+        Ok(true)
+    })
+}
+
+pub(crate) fn seed_pin_alarm<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+    alarm_pages::seed_pin_alarm(rows)?;
+    if ready(rows)? && floor_migration_cursor(rows)?.is_none_or(|cursor| cursor.device.is_some()) {
+        arm(rows, rows.request_time())?;
+    }
+    Ok(())
+}
+
+pub(super) async fn page<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
+) -> Result<(Response, Option<u64>)> {
+    if migrate_floor_page(rows).map_err(|e| worker::Error::RustError(e.to_string()))? {
+        return Ok((Response::ok("floor migration page complete")?, Some(now)));
+    }
+    alarm_pages::page(rows, account, now).await
 }
 #[derive(Clone)]
 struct StoredGeneration {
@@ -304,20 +513,32 @@ pub(crate) fn record_commit_floors<B: SqlBackend>(
         return Err(RowsError::InvalidInput("invalid_generation_entries".into()));
     }
     let entries = entries.iter().copied().collect::<BTreeMap<_, _>>();
-    let mut current = floors(rows, device)?;
-    let before = current.clone();
-    for (entry, disposition) in &entries {
-        if *disposition != 0 {
-            continue;
-        }
-        let floor = current.entry(*entry).or_default();
+    let captured: Vec<_> = entries
+        .iter()
+        .filter_map(|(entry, disposition)| (*disposition == 0).then_some(*entry))
+        .collect();
+    let current = named_floors(rows, device, &captured)?;
+    let mut device_exists = false;
+    for entry in captured {
+        let floor = current.get(&entry).copied().unwrap_or_default();
         if rank < floor.captured {
             return Err(corrupt());
         }
-        floor.captured = rank;
-    }
-    if current != before {
-        write_floors(rows, device, &current)?;
+        if rank != floor.captured {
+            if !device_exists {
+                ensure_floor_device(rows, device)?;
+                device_exists = true;
+            }
+            put_floor(
+                rows,
+                device,
+                entry,
+                Floor {
+                    captured: rank,
+                    ..floor
+                },
+            )?;
+        }
     }
     write_generation_metadata(
         rows,
@@ -335,16 +556,20 @@ pub(crate) fn record_commit_floors<B: SqlBackend>(
 }
 
 fn release_floor<B: SqlBackend>(rows: &SqlRows<B>, device: Id, entry: Id, rank: u64) -> R<()> {
-    let mut current = floors(rows, device)?;
-    let floor = current
-        .get_mut(&entry)
+    let mut legacy = legacy_floors(rows, device)?;
+    let mut floor = named_floor_rows(rows, device, &[entry])?
+        .remove(&entry)
+        .or_else(|| legacy.get(&entry).copied())
         .filter(|f| f.captured == rank)
         .ok_or_else(|| RowsError::Conflict("floor_rank_stale".into()))?;
     if entry_floors::live_entries(rows, device, &rows.roster()?)?.contains_key(&entry) {
         return Err(RowsError::Conflict("floor_entry_live".into()));
     }
     floor.released = rank;
-    write_floors(rows, device, &current)?;
+    put_floor(rows, device, entry, floor)?;
+    if legacy.remove(&entry).is_some() {
+        write_legacy_floors(rows, device, &legacy)?;
+    }
     arm(rows, rows.request_time())
 }
 
@@ -404,32 +629,32 @@ fn generation_state(
     })
 }
 
+pub(crate) fn commit_floor_owners<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    entries: &BTreeSet<Id>,
+) -> std::result::Result<BTreeMap<GenerationKey, BTreeSet<Id>>, Refusal> {
+    let names = entries.iter().copied().collect::<Vec<_>>();
+    let mut owners: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for (entry, floor) in named_floors(rows, device, &names).map_err(|_| Refusal::SetCorrupt)? {
+        if floor.captured != floor.released {
+            owners
+                .entry(GenerationKey {
+                    device,
+                    rank: floor.captured,
+                })
+                .or_default()
+                .insert(entry);
+        }
+    }
+    Ok(owners)
+}
+
 pub(crate) fn generation_floor_owners<B: SqlBackend>(
     rows: &SqlRows<B>,
     device: Id,
     entries: &BTreeSet<Id>,
 ) -> std::result::Result<Vec<GenerationFloorOwner>, Refusal> {
-    if entries.is_empty() {
-        return Ok(vec![]);
-    }
-    let current = floors(rows, device).map_err(|_| Refusal::SetCorrupt)?;
-    let mut owners: BTreeMap<u64, BTreeSet<Id>> = entries
-        .iter()
-        .filter_map(|entry| current.get(entry))
-        .filter(|floor| floor.captured != floor.released)
-        .map(|floor| (floor.captured, BTreeSet::new()))
-        .collect();
-    if owners.is_empty() {
-        return Ok(vec![]);
-    }
-    // Keep the full active floor projection of just the ranks being displaced.
-    for (entry, floor) in current {
-        if floor.captured != floor.released {
-            if let Some(entries) = owners.get_mut(&floor.captured) {
-                entries.insert(entry);
-            }
-        }
-    }
     #[derive(Deserialize)]
     struct OwnerRow {
         #[serde(with = "serde_bytes")]
@@ -437,9 +662,10 @@ pub(crate) fn generation_floor_owners<B: SqlBackend>(
         state: u8,
         quarantined_at: Option<u64>,
     }
-    owners
-        .into_iter()
-        .map(|(rank, floors)| {
+    commit_floor_owners(rows, device, entries)?
+        .into_keys()
+        .map(|key| {
+            let rank = key.rank;
             let row = query::<_, OwnerRow>(
                 rows,
                 "SELECT manifest_id,state,quarantined_at FROM v3_generations WHERE device=? AND rank=?",
@@ -449,10 +675,10 @@ pub(crate) fn generation_floor_owners<B: SqlBackend>(
             .pop()
             .ok_or(Refusal::SetCorrupt)?;
             Ok(GenerationFloorOwner {
-                key: GenerationKey { device, rank },
+                key,
                 state: generation_state(row.state, row.quarantined_at)?,
                 manifest: row.manifest_id.try_into().map_err(|_| Refusal::SetCorrupt)?,
-                floors,
+                floors: active_rank_entries(rows, device, rank).map_err(|_| Refusal::SetCorrupt)?,
             })
         })
         .collect()
@@ -464,80 +690,131 @@ pub(crate) fn overlay_generation<B: SqlBackend>(
     rows: &SqlRows<B>,
     mut generation: Generation,
 ) -> std::result::Result<Generation, Refusal> {
+    generation.state = stored_generation_state(rows, generation.key)?;
+    generation.floors = active_rank_entries(rows, generation.key.device, generation.key.rank)
+        .map_err(|_| Refusal::SetCorrupt)?;
+    Ok(generation)
+}
+
+pub(super) fn stored_generation_state<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    key: GenerationKey,
+) -> std::result::Result<GenerationState, Refusal> {
     let state = query::<_, StateRow>(
         rows,
         "SELECT state,quarantined_at FROM v3_generations WHERE device=? AND rank=?",
         &[
-            blob(generation.key.device),
-            number(generation.key.rank).map_err(|_| Refusal::SetCorrupt)?,
+            blob(key.device),
+            number(key.rank).map_err(|_| Refusal::SetCorrupt)?,
         ],
     )
     .map_err(|_| Refusal::SetCorrupt)?
     .pop()
     .ok_or(Refusal::SetCorrupt)?;
-    generation.state = generation_state(state.state, state.quarantined_at)?;
-    generation.floors = floors(rows, generation.key.device)
-        .map_err(|_| Refusal::SetCorrupt)?
-        .into_iter()
-        .filter(|(_, f)| f.captured == generation.key.rank && f.released != f.captured)
-        .map(|(entry, _)| entry)
-        .collect();
-    Ok(generation)
+    generation_state(state.state, state.quarantined_at)
 }
 
-/// Coalesce floor removals and generation projections into one row write per device.
+/// Coalesce removals and recaptures so a handover writes each changed entry once.
 pub(crate) fn generation_effect_floors<B: SqlBackend>(
     rows: &SqlRows<B>,
     effects: &[engram_core::cloud::v3::store::Effect],
 ) -> std::result::Result<(), Refusal> {
+    apply_floor_effects(rows, effects).map_err(|_| Refusal::SetCorrupt)
+}
+
+fn apply_floor_effects<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    effects: &[engram_core::cloud::v3::store::Effect],
+) -> R<()> {
     use engram_core::cloud::v3::store::Effect as StoreEffect;
-    let mut devices = BTreeMap::<Id, (Floors, Floors)>::new();
+    let mut names = BTreeMap::<Id, BTreeSet<Id>>::new();
     for effect in effects {
-        let key = match effect {
-            StoreEffect::Generation(g) => g.key,
-            StoreEffect::RemoveGenerationFloors { key, .. } => *key,
-            _ => continue,
-        };
-        let (_, current) = match devices.entry(key.device) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let current = floors(rows, key.device).map_err(|_| Refusal::SetCorrupt)?;
-                entry.insert((current.clone(), current))
-            }
-        };
         match effect {
-            StoreEffect::RemoveGenerationFloors { entries, .. } => {
+            StoreEffect::Generation(g) => {
+                let named = names.entry(g.key.device).or_default();
+                named.extend(&g.floors);
+                // Replacing an existing projection can drop entries. A new
+                // generation (the publish path) has no old projection to read.
+                if !query::<_, serde::de::IgnoredAny>(
+                    rows,
+                    "SELECT 1 FROM v3_generations WHERE device=? AND rank=?",
+                    &[blob(g.key.device), number(g.key.rank)?],
+                )?
+                .is_empty()
+                {
+                    named.extend(active_rank_entries(rows, g.key.device, g.key.rank)?);
+                }
+            }
+            StoreEffect::RemoveGenerationFloors { key, entries } => {
+                names.entry(key.device).or_default().extend(entries);
+            }
+            _ => {}
+        }
+    }
+    let mut devices = BTreeMap::<Id, (Floors, Floors)>::new();
+    for (device, names) in names {
+        let current = named_floors(rows, device, &names.into_iter().collect::<Vec<_>>())?;
+        devices.insert(device, (current.clone(), current));
+    }
+    for effect in effects {
+        match effect {
+            StoreEffect::RemoveGenerationFloors { key, entries } => {
+                let (_, current) = devices.get_mut(&key.device).ok_or_else(corrupt)?;
                 for entry in entries {
                     let floor = current
                         .get_mut(entry)
                         .filter(|f| f.captured == key.rank && f.released != f.captured)
-                        .ok_or(Refusal::SetCorrupt)?;
+                        .ok_or_else(corrupt)?;
                     floor.released = key.rank;
                 }
             }
             StoreEffect::Generation(g) => {
+                let (_, current) = devices.get_mut(&g.key.device).ok_or_else(corrupt)?;
                 for (entry, floor) in current.iter_mut() {
-                    if floor.captured == key.rank && !g.floors.contains(entry) {
-                        floor.released = key.rank;
+                    if floor.captured == g.key.rank && !g.floors.contains(entry) {
+                        floor.released = g.key.rank;
                     }
                 }
                 for entry in &g.floors {
                     let floor = current.entry(*entry).or_default();
-                    if floor.captured > key.rank {
-                        return Err(Refusal::SetCorrupt);
+                    if floor.captured > g.key.rank {
+                        return Err(corrupt());
                     }
-                    floor.captured = key.rank;
-                    if floor.released == key.rank {
+                    floor.captured = g.key.rank;
+                    if floor.released == g.key.rank {
                         floor.released = 0;
                     }
                 }
             }
-            _ => unreachable!("only generation floor effects were selected"),
+            _ => {}
         }
     }
     for (device, (before, current)) in devices {
-        if current != before {
-            write_floors(rows, device, &current).map_err(|_| Refusal::SetCorrupt)?;
+        let mut released = Vec::new();
+        let mut device_exists = effects
+            .iter()
+            .any(|effect| matches!(effect, StoreEffect::Head(dev, _) if *dev == device));
+        for (entry, floor) in current {
+            if before.get(&entry) != Some(&floor) && floor != Floor::default() {
+                if !device_exists {
+                    ensure_floor_device(rows, device)?;
+                    device_exists = true;
+                }
+                put_floor(rows, device, entry, floor)?;
+                if floor.captured == floor.released {
+                    released.push(entry);
+                }
+            }
+        }
+        if !released.is_empty() {
+            let mut legacy = legacy_floors(rows, device)?;
+            let before = legacy.len();
+            for entry in released {
+                legacy.remove(&entry);
+            }
+            if legacy.len() != before {
+                write_legacy_floors(rows, device, &legacy)?;
+            }
         }
     }
     Ok(())
@@ -1018,6 +1295,11 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
     account: &EngramAccountDo,
     now: u64,
 ) -> Result<Response> {
+    if matches!(task, super::routes::AlarmTask::Retention)
+        && migrate_floor_page(rows).map_err(|e| worker::Error::RustError(e.to_string()))?
+    {
+        return Response::ok("floor migration page complete");
+    }
     alarm_pages::force(task, rows, account, now).await
 }
 
@@ -1151,7 +1433,11 @@ fn commit_floor_counters<B: SqlBackend>(
             exec(rows,&format!("CREATE TRIGGER c1_chunk_{op} AFTER {op} ON v3_set_chunks WHEN {which}.owner_key IN (SELECT owner_key FROM c1_old_owners) BEGIN INSERT INTO c1_write_audit VALUES(0); END"),&[])?;
         }
         exec(rows,"CREATE TRIGGER c1_generation_write AFTER UPDATE ON v3_generations WHEN (old.device,old.rank) IN (SELECT device,rank FROM c1_old_generations) BEGIN INSERT INTO c1_write_audit VALUES(1); END",&[])?;
-        exec(rows,"CREATE TRIGGER c1_floor_write AFTER UPDATE ON v3_floors BEGIN INSERT INTO c1_write_audit VALUES(2); END",&[])?;
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            exec(rows,&format!("CREATE TRIGGER c1_entry_floor_{op} AFTER {op} ON v3_entry_floors BEGIN INSERT INTO c1_write_audit VALUES(2); END"),&[])?;
+        }
+        exec(rows,"CREATE TRIGGER c1_head_write AFTER UPDATE OF head ON v3_floors BEGIN INSERT INTO c1_write_audit VALUES(3); END",&[])?;
+        exec(rows,"CREATE TRIGGER c1_legacy_floor_write AFTER UPDATE OF floors ON v3_floors BEGIN INSERT INTO c1_write_audit VALUES(4); END",&[])?;
         let account_id=crate::decode_hex::<16>(account).ok_or_else(corrupt)?;
         let keys=claim::ReceiptKeys::derive(&[9;32]);
         let proof=decide::UploadProof{key,batch_id:[80;16],object_id:manifest.object_id,receipt:claim::mac(&keys.upload,&claim::upload_mac_input(account_id,[80;16],&manifest))};
@@ -1160,8 +1446,8 @@ fn commit_floor_counters<B: SqlBackend>(
         let effects=decide::commit(&store,decide::Commit{pub_id:[60;16],expected_manifest:Some([old;16]),generation,uploads:vec![proof]},decide::Receipts{account:account_id,keys:&keys},now).map_err(core_error)?;
         store.apply(&effects).map_err(core_error)?;
         record_commit_floors(rows,account,device,rank,[60;16],&entries)?;arm(rows,now)?;
-        #[derive(Deserialize,serde::Serialize)] struct Counters {chunk_writes:u64,generation_writes:u64,floor_writes:u64}
-        let counts=||->R<Counters>{query(rows,"SELECT COALESCE(SUM(kind=0),0) AS chunk_writes,COALESCE(SUM(kind=1),0) AS generation_writes,COALESCE(SUM(kind=2),0) AS floor_writes FROM c1_write_audit",&[])?.pop().ok_or_else(corrupt)};
+        #[derive(Deserialize,serde::Serialize)] struct Counters {chunk_writes:u64,generation_writes:u64,floor_writes:u64,head_writes:u64,legacy_floor_writes:u64}
+        let counts=||->R<Counters>{query(rows,"SELECT COALESCE(SUM(kind=0),0) AS chunk_writes,COALESCE(SUM(kind=1),0) AS generation_writes,COALESCE(SUM(kind=2),0) AS floor_writes,COALESCE(SUM(kind=3),0) AS head_writes,COALESCE(SUM(kind=4),0) AS legacy_floor_writes FROM c1_write_audit",&[])?.pop().ok_or_else(corrupt)};
         let commit=counts()?;
         let mut state=store.generation(GenerationKey{device,rank:1}).map_err(core_error)?.ok_or_else(corrupt)?;
         state.state=GenerationState::Quarantined(now);store.apply(&[V3::Generation(state.clone())]).map_err(core_error)?;

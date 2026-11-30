@@ -1034,15 +1034,19 @@ fn c1_commit_floor_handover_writes_no_old_chunks_or_rows() {
         "floor handover leaves immutable generation rows alone"
     );
     assert_eq!(
-        counts["commit"]["floor_writes"], 2,
-        "one floor-map update and one publish-head update"
+        counts["commit"]["floor_writes"], 4,
+        "one keyed write per handed-over entry"
     );
+    assert_eq!(counts["commit"]["head_writes"], 1);
+    assert_eq!(counts["commit"]["legacy_floor_writes"], 0);
     assert_eq!(
         counts["state_only"]["chunk_writes"], 0,
         "state-only Generation effects reuse existing chunks"
     );
     assert_eq!(counts["state_only"]["generation_writes"], 1);
-    assert_eq!(counts["state_only"]["floor_writes"], 2);
+    assert_eq!(counts["state_only"]["floor_writes"], 4);
+    assert_eq!(counts["state_only"]["head_writes"], 1);
+    assert_eq!(counts["state_only"]["legacy_floor_writes"], 0);
     assert_eq!(
         counts["identical"], counts["state_only"],
         "replaying an identical Generation effect writes nothing"
