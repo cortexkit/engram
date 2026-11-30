@@ -266,14 +266,20 @@ unrecovered run or a boot recovery error takes precedence. Boot only reclaims
 `staging/restore-unit/<run>` when the run is no longer pending and all its
 journal entries are `Prepared`, `RolledBack` or `Committed` with undo retired.
 
+If installation stopped before parking the original, recovery can leave the
+verified temp tree in place for an immediate retry. Boot recovery abandons that
+retry: it retires staging that matches the durable preparation after a proven
+rollback, and reclaims empty scratch for finished runs. A discarded copy that
+cannot be verified is kept and named in health instead of being deleted.
+
 **Ambiguous restore recovery.** If boot cannot prove which tree to restore, it
-leaves live, undo and temp unchanged. Health names the entry and all three
-paths, as does the scoped `restore_recovery_pending` refusal. Keep the owner
+leaves live, undo, temp and any discarded copies unchanged. Health and the
+scoped `restore_recovery_pending` refusal name the entry and paths. Keep the owner
 stopped, and move any content you want to keep out of
 those paths into safe storage. Put the original, unchanged pre-restore tree
 back at the live path. If the path was absent before the restore, leave it
-absent rather than creating an empty directory. Remove the undo and temp roots
-once their contents are safe. Restart Engram. If it can verify the original at
+absent rather than creating an empty directory. Remove the undo, temp and discarded
+copies once their contents are safe. Restart Engram. If it can verify the original at
 live, it records `RolledBack` and allows the owner to start. If health still
 reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.
 

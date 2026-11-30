@@ -7,18 +7,23 @@ pub(crate) struct RestoreRecoveryAmbiguity {
     live: PathBuf,
     undo: PathBuf,
     temp: PathBuf,
+    retained_staging: Vec<PathBuf>,
 }
 
 impl RestoreRecoveryAmbiguity {
     fn sentence(&self) -> String {
-        format!(
+        let mut message = format!(
             "Restore {} entry {} needs inspection at live path {}, undo path {}, and temp root {}.",
             self.restore_id,
             self.entry_id,
             self.live.display(),
             self.undo.display(),
             self.temp.display(),
-        )
+        );
+        for path in &self.retained_staging {
+            message.push_str(&format!(" Retained scratch copy at {}.", path.display()));
+        }
+        message
     }
 
     fn refusal(&self) -> (String, String) {
@@ -75,8 +80,16 @@ fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
 
 fn restore_retirement_has_work(work: &Path) -> std::io::Result<bool> {
     // A committed absence marker can outlive the removal of its empty undo.
-    Ok(restore_undo_root_has_entries(&work.join("undo"))?
-        || restore_undo_root_has_entries(&work.join("absence"))?)
+    for name in ["undo", "absence", "tmp"] {
+        if restore_undo_root_has_entries(&work.join(name))? {
+            return Ok(true);
+        }
+    }
+    match std::fs::symlink_metadata(work.join("discarded")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 impl EngramState {
@@ -119,6 +132,7 @@ impl EngramState {
             if !rows.is_empty()
                 && rows.iter().all(|row| row.state == "prepared")
                 && matches!(restore_undo_root_has_entries(&path.join("undo")), Ok(false))
+                && matches!(std::fs::symlink_metadata(path.join("discarded")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                 && std::fs::remove_dir_all(&path).is_ok()
             {
                 removed.push(path);
@@ -302,7 +316,8 @@ impl EngramState {
             .iter()
             .find(|entry| {
                 [&entry.live, &entry.undo, &entry.temp]
-                    .iter()
+                    .into_iter()
+                    .chain(&entry.retained_staging)
                     .any(|path| paths_overlap(staging, path))
             })
             .map_or(Ok(()), |entry| Err(entry.refusal()))
@@ -360,9 +375,26 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return Ok(Vec::new());
         };
-        let candidates = store.restore_recovery_candidates().map_err(|error| {
+        let summaries = store.restore_run_summaries().map_err(|error| {
             ModuleError::Message(format!("list restore recovery runs: {error}"))
         })?;
+        // A crash can leave retirement work after RolledBack was written.
+        let candidates = summaries.into_iter().filter_map(|summary| {
+            summary
+                .states
+                .iter()
+                .any(|state| {
+                    matches!(
+                        state.as_str(),
+                        "installing"
+                            | "installed"
+                            | "validated_offline"
+                            | "committed"
+                            | "rolled_back"
+                    )
+                })
+                .then_some(summary.restore_id)
+        });
         self.unrecovered_restore_runs
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.restore_recovery_failures
@@ -373,7 +405,8 @@ impl EngramState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
-        if candidates.is_empty() {
+        let mut candidates = candidates.peekable();
+        if candidates.peek().is_none() {
             return Ok(Vec::new());
         }
         let data_dir = self
@@ -434,7 +467,7 @@ impl EngramState {
                     return Ok(None);
                 }
                 if !needs_rollback && work_dirs.iter().all(|work| work == &work_dir) {
-                    // Validate IDs only when rollback or undo cleanup must act on
+                    // Validate IDs only when rollback or cleanup must act on
                     // per-entry paths, including when only an absence marker remains.
                     match restore_retirement_has_work(&work_dir) {
                         Ok(false) => return Ok(None),
@@ -442,7 +475,7 @@ impl EngramState {
                         Err(error) => {
                             validate_restore_journal_rows(restore_id, &rows)?;
                             return Err(ModuleError::Message(format!(
-                                "inspect restore run {} undo root or absence markers for recovery: {error}",
+                                 "inspect restore run {} undo root or other scratch for recovery: {error}",
                                 hex16(&restore_id)
                             )));
                         }
@@ -489,16 +522,20 @@ impl EngramState {
                     detail,
                 };
                 let recovery_plan = journal.detail.consented_plan.clone();
-                let outcome = run.recover(&recovery_plan, &mut journal).map_err(|error| {
-                    ModuleError::Message(format!(
-                        "recover restore run {}: {error:?}",
-                        hex16(&restore_id)
-                    ))
-                })?;
-                // A successful recovery visits every active entry: each one
-                // either reaches RolledBack or remains in this outcome list.
-                // Committed entries retire undo separately and never enter it.
-                for entry_id in &outcome.ambiguous_entries {
+                let mut outcome = run
+                    .recover_at_startup(&recovery_plan, &mut journal)
+                    .map_err(|error| {
+                        ModuleError::Message(format!(
+                            "recover restore run {}: {error:?}",
+                            hex16(&restore_id)
+                        ))
+                    })?;
+                let needs_inspection: std::collections::BTreeSet<_> = outcome
+                    .ambiguous_entries
+                    .into_iter()
+                    .chain(outcome.retained_staging.keys().cloned())
+                    .collect();
+                for entry_id in &needs_inspection {
                     let scratch = run.scratch_dirs.get(entry_id).unwrap_or(&run.work_dir);
                     let key = engram_core::restore::restore_entry_key(entry_id)
                         .expect("validated entry ID");
@@ -508,6 +545,10 @@ impl EngramState {
                         live: run.targets[entry_id].clone(),
                         undo: scratch.join("undo").join(&key),
                         temp: scratch.join("tmp").join(&key),
+                        retained_staging: outcome
+                            .retained_staging
+                            .remove(entry_id)
+                            .unwrap_or_default(),
                     };
                     eprintln!("engram: {}", ambiguity.sentence());
                     ambiguities.push(ambiguity);
@@ -616,8 +657,8 @@ impl EngramState {
     ///
     /// - each journaled target-local scratch directory (or legacy `restore/<id>/`)
     ///   of a run whose every entry is
-    ///   Committed or RolledBack, but only while it holds nothing but the empty
-    ///   `tmp` and `undo` directories (anything else is refused and logged);
+    ///   Committed or RolledBack, but only while it holds nothing but empty
+    ///   `tmp`, `undo` or `discarded` directories (anything else is refused and logged);
     /// - the pre-restore copy in each scratch directory's `restore-backups/`
     ///   (or legacy `restore-backups/<id>/`) of a run whose every entry
     ///   is Committed and whose journal positively records keepBackup consent,
@@ -641,9 +682,16 @@ impl EngramState {
         };
         let restore_root = kf.data_dir().join("restore");
         let backup_root = kf.data_dir().join("restore-backups");
+        let retained_runs: std::collections::BTreeSet<_> = self
+            .restore_recovery_ambiguities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|entry| entry.restore_id.clone())
+            .collect();
         for summary in summaries {
             let name = hex16(&summary.restore_id);
-            if !restore_run_is_finished(&summary.states) {
+            if !restore_run_is_finished(&summary.states) || retained_runs.contains(&name) {
                 continue;
             }
             let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {

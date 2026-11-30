@@ -2632,6 +2632,128 @@ async fn startup_rolls_back_installed_restore_to_pre_restore_bytes() {
 }
 
 #[tokio::test]
+async fn startup_reclaims_finished_restore_scratch_after_undo_park() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA9; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "installing", true, true);
+    upgrade_startup_fixture_to_shared(&descriptor, restore_id);
+    let work = path.join("restore").join(hex16(&restore_id));
+    let temp = work.join("tmp/configs_tree");
+    std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+    std::fs::rename(&live_entry, &temp).unwrap();
+
+    drive_production_startup(&descriptor).await;
+
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"pre-restore data"
+    );
+    assert!(!work.exists(), "finished restore scratch should be removed");
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_reclaims_finished_restore_scratch_without_touching_ambiguous_copies() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAA; 16];
+    let (path, descriptor, live) = startup_restore_fixture(restore_id, "installed", true, true);
+    upgrade_startup_fixture_to_shared(&descriptor, restore_id);
+    engram_store::EngramStore::open(&descriptor)
+        .unwrap()
+        .put_restore_state(&engram_store::RestoreRow {
+            restore_id,
+            entry_id: "other/tree".into(),
+            state: "installing".into(),
+            detail_blob: None,
+        })
+        .unwrap();
+    let work = path.join("restore").join(hex16(&restore_id));
+    let temp = work.join("tmp/configs_tree");
+    let undo = work.join("undo/configs_tree");
+    std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+    std::fs::rename(&live, &temp).unwrap();
+    std::fs::rename(undo, &live).unwrap();
+    let other_live = live.with_file_name("other_tree");
+    let other_undo = work.join("undo/other_tree");
+    let other_temp = work.join("tmp/other_tree");
+    let other_discarded = work.join("discarded/other_tree/0/temp");
+    let copies: [(&Path, &[u8]); 4] = [
+        (&other_live, b"owner data"),
+        (&other_undo, b"parked data"),
+        (&other_temp, b"temporary data"),
+        (&other_discarded, b"displaced data"),
+    ];
+    for (root, bytes) in copies {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("data.bin"), bytes).unwrap();
+    }
+
+    let state = startup_restore_state(&path, &descriptor);
+    state.recover_pending_restore_runs().unwrap();
+
+    for (root, bytes) in copies {
+        assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), bytes);
+    }
+    assert_eq!(
+        std::fs::read(live.join("data.bin")).unwrap(),
+        b"pre-restore data"
+    );
+    assert!(
+        !work.join("discarded/configs_tree").exists(),
+        "the proven sibling's discarded plaintext should be removed"
+    );
+    let (health, detail, _) = state.health_report();
+    assert_eq!(health, HealthStatus::Degraded);
+    for root in [other_live, other_undo, other_temp, other_discarded] {
+        assert!(
+            detail.contains(root.to_str().unwrap()),
+            "health should name {}: {detail}",
+            root.display()
+        );
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_reports_unknown_discarded_staging_after_rollback() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAB; 16];
+    let (path, descriptor, live) = startup_restore_fixture(restore_id, "installed", true, true);
+    upgrade_startup_fixture_to_shared(&descriptor, restore_id);
+    let work = path.join("restore").join(hex16(&restore_id));
+    let temp = work.join("tmp/configs_tree");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("other"), b"unverified staging").unwrap();
+    let retained = work.join("discarded/configs_tree/0/temp");
+
+    for _ in 0..2 {
+        let state = startup_restore_state(&path, &descriptor);
+        state.recover_pending_restore_runs().unwrap();
+
+        assert_eq!(
+            std::fs::read(live.join("data.bin")).unwrap(),
+            b"pre-restore data"
+        );
+        assert_eq!(
+            std::fs::read(retained.join("other")).unwrap(),
+            b"unverified staging"
+        );
+        assert!(!temp.exists());
+        assert!(!work.join("discarded/configs_tree/1").exists());
+        let (health, detail, _) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(detail.contains(retained.to_str().unwrap()), "{detail}");
+        assert!(state
+            .sweep_restore_retention(unix_now_secs())
+            .removed_work_dirs
+            .is_empty());
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn startup_keeps_committed_restore_bytes_live() {
     let _kdf_slot = crate::test_support::kdf();
     let restore_id = [0xA2; 16];

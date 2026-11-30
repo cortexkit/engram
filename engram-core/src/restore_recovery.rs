@@ -3,6 +3,9 @@ use std::io::ErrorKind;
 
 use super::rollback::verify_prepared_tree;
 
+#[path = "restore/recovery_staging.rs"]
+mod recovery_staging;
+
 #[derive(Clone, Copy)]
 enum Undo {
     Absent,
@@ -18,6 +21,75 @@ enum Action {
 }
 
 impl RestoreRun<'_> {
+    /// Reconcile interrupted restores, preserving verified pre-swap staging for retry.
+    pub fn recover(
+        &self,
+        plan: &[PlannedChange],
+        journal: &mut dyn RestoreJournal,
+    ) -> Result<RecoveryOutcome, RestoreError> {
+        self.recover_impl(plan, journal, false)
+    }
+
+    /// Reconcile abandoned runs at boot, where no in-process retry owns their staging.
+    pub fn recover_at_startup(
+        &self,
+        plan: &[PlannedChange],
+        journal: &mut dyn RestoreJournal,
+    ) -> Result<RecoveryOutcome, RestoreError> {
+        self.recover_impl(plan, journal, true)
+    }
+
+    fn recover_impl(
+        &self,
+        plan: &[PlannedChange],
+        journal: &mut dyn RestoreJournal,
+        abandon_temp: bool,
+    ) -> Result<RecoveryOutcome, RestoreError> {
+        use RestoreState::*;
+        let states = journal.try_states()?;
+        validate_restore_entry_ids(states.keys().map(String::as_str))?;
+        let mut outcome = RecoveryOutcome::default();
+        let mut first_error = None;
+        for (entry_id, mut state) in states {
+            let result = (|| -> Result<(), RestoreError> {
+                let mut just_rolled_back = false;
+                match state {
+                    Installing | Installed | ValidatedOffline => {
+                        if self.recover_entry(&entry_id, state, plan, journal)? {
+                            state = RolledBack;
+                            just_rolled_back = true;
+                            outcome.rolled_back.push(entry_id.clone());
+                        } else {
+                            outcome.ambiguous_entries.push(entry_id.clone());
+                        }
+                    }
+                    Committed => {
+                        if let Some(retained) = self.finish_commit(&entry_id, Some(plan), None)? {
+                            outcome.retained_unconsented_data.push(retained);
+                        }
+                    }
+                    Prepared | RolledBack => {}
+                }
+                let retained = self.reconcile_recovery_staging(
+                    &entry_id,
+                    state,
+                    plan,
+                    journal.preparation(&entry_id).as_ref(),
+                    just_rolled_back,
+                    abandon_temp,
+                )?;
+                if !retained.is_empty() {
+                    outcome.retained_staging.insert(entry_id, retained);
+                }
+                Ok(())
+            })();
+            if first_error.is_none() {
+                first_error = result.err();
+            }
+        }
+        first_error.map_or(Ok(outcome), Err)
+    }
+
     pub(super) fn recover_entry(
         &self,
         entry_id: &str,
@@ -60,7 +132,7 @@ impl RestoreRun<'_> {
         use Action::*;
         use RestoreState::*;
         let action = match (state, undo_state, temp_present) {
-            (Installing, Undo::Absent, _) if preimage() => DiscardTemp,
+            (Installing, Undo::Absent, _) if preimage() => RecordRollback,
             (Installing, Undo::ParkedTree | Undo::ParkedAbsence, true) if live_absent => {
                 RestoreUndo
             }
@@ -381,9 +453,7 @@ mod tests {
                     assert_original(run, original_absent);
                     let temp = run.temp_root(ENTRY).unwrap();
                     match row {
-                        Row::BeforePark | Row::AfterRestore | Row::ManualExit => {
-                            assert!(!temp.exists())
-                        }
+                        Row::AfterRestore | Row::ManualExit => assert!(!temp.exists()),
                         _ => assert_eq!(fs::read(temp.join("a.toml")).unwrap(), PREPARED),
                     }
                 });
@@ -471,6 +541,7 @@ mod tests {
             .map(|slot| slot.unwrap().path().join("temp/a.toml"));
         assert!(
             std::iter::once(run.temp_root(ENTRY).unwrap().join("a.toml"))
+                .chain(std::iter::once(run.targets[ENTRY].join("a.toml")))
                 .chain(copies)
                 .any(|path| fs::read(path).is_ok_and(|bytes| bytes == PREPARED))
         );
@@ -489,10 +560,7 @@ mod tests {
         ] {
             for original_absent in [false, true] {
                 let mut steps = Vec::new();
-                if matches!(
-                    row,
-                    Row::BeforePark | Row::InstalledPreparedLive | Row::AfterRestore
-                ) {
+                if matches!(row, Row::InstalledPreparedLive | Row::AfterRestore) {
                     steps.push("discard temp");
                 }
                 if matches!(row, Row::InstallingAfterSwap | Row::InstalledPreparedLive) {
@@ -543,16 +611,30 @@ mod tests {
                                     b"1"
                                 );
                             }
-                            assert_eq!(run.recover(plan, journal).unwrap().rolled_back, [ENTRY]);
-                            assert_original(run, original_absent);
                             if !matches!(row, Row::ManualExit) {
                                 assert_prepared_retained(run);
                             }
+                            let discard_on_restart = state != RestoreState::Installing
+                                && !run.undo_root(ENTRY).unwrap().exists();
+                            assert_eq!(run.recover(plan, journal).unwrap().rolled_back, [ENTRY]);
+                            assert_original(run, original_absent);
+                            let temp = run.temp_root(ENTRY).unwrap();
+                            if discard_on_restart || matches!(row, Row::ManualExit) {
+                                assert!(!temp.exists());
+                            } else {
+                                assert_eq!(fs::read(temp.join("a.toml")).unwrap(), PREPARED);
+                            }
                             if matches!(row, Row::InstalledPreparedLive) {
+                                assert!(!run
+                                    .scratch_dir(ENTRY)
+                                    .join("discarded/configs_tree/1")
+                                    .exists());
                                 let displaced = run
                                     .scratch_dir(ENTRY)
                                     .join("discarded/configs_tree/0/temp/other");
                                 assert_eq!(fs::read(displaced).unwrap(), b"keep this other tree");
+                            } else {
+                                assert!(!run.scratch_dir(ENTRY).join("discarded").exists());
                             }
                         });
                     }
@@ -588,23 +670,58 @@ mod tests {
                             .unwrap();
                         });
                         assert_ne!(journal.0[ENTRY], RestoreState::RolledBack);
+                        let installing = journal.0[ENTRY] == RestoreState::Installing;
                         if step == "remove empty undo" {
                             assert!(!run.undo_root(ENTRY).unwrap().exists());
                             assert_eq!(fs::read(run.absence_marker(ENTRY).unwrap()).unwrap(), b"1");
                         }
+                        assert_prepared_retained(run);
                         assert_eq!(run.recover(plan, journal).unwrap().rolled_back, [ENTRY]);
                         assert_original(run, original_absent);
-                        assert_prepared_retained(run);
-                        // If undo was already restored before boot, the
-                        // prepared temp belongs in the discard area instead.
+                        assert!(!run.scratch_dir(ENTRY).join("discarded").exists());
+                        // Installing with undo already restored looks like a
+                        // pre-swap crash, so core keeps the prepared temp.
                         assert_eq!(
                             run.temp_root(ENTRY).unwrap().exists(),
-                            step == "move prepared live to temp"
+                            installing || step == "move prepared live to temp"
                         );
                     });
                 }
             }
         }
+    }
+
+    #[test]
+    fn boot_resumes_retiring_staging_after_partial_delete() {
+        with_entry(false, |run, journal, plan| {
+            journal.record(ENTRY, RestoreState::Installed).unwrap();
+            let retiring = run
+                .scratch_dir(ENTRY)
+                .join("discarded/configs_tree/0/retiring");
+            let interrupted = retiring.clone();
+            crate::restore_fs::set_fault(Some(Box::new(move |operation, path, _| {
+                if operation == "remove" && path == interrupted {
+                    fs::remove_file(path.join("a.toml"))?;
+                    return Err(std::io::Error::other("interrupted staging deletion"));
+                }
+                Ok(())
+            })));
+            let result = run.recover_at_startup(plan, journal);
+            crate::restore_fs::set_fault(None);
+
+            assert!(
+                matches!(result, Err(RestoreError::Io(error)) if error.to_string() == "interrupted staging deletion")
+            );
+            assert_eq!(journal.0[ENTRY], RestoreState::RolledBack);
+            assert_original(run, false);
+            assert!(retiring.is_dir() && !retiring.join("a.toml").exists());
+
+            let outcome = run.recover_at_startup(plan, journal).unwrap();
+            assert!(outcome.retained_staging.is_empty());
+            assert!(!run.scratch_dir(ENTRY).join("discarded").exists());
+            assert!(!run.temp_root(ENTRY).unwrap().exists());
+            assert_original(run, false);
+        });
     }
 
     #[test]

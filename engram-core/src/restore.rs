@@ -1037,8 +1037,8 @@ fn per_run_dir(root: &Path, name: &str) -> Result<Option<PathBuf>, RestoreError>
 /// are all finished (Committed or RolledBack) and whose undo trees have been
 /// retired. The caller owns that journal check; this function owns the
 /// filesystem check, which is independent of it: the directory is removed
-/// only when it contains nothing but an empty `tmp` and an empty `undo`
-/// directory. Anything else -- an undo tree kept because it held data the
+/// only when it contains nothing but empty `tmp`, `undo` or `discarded`
+/// directories. Anything else -- an undo tree kept because it held data the
 /// user did not consent to lose, a leftover temp tree, a link -- refuses with
 /// `UnexpectedWorkContent` and nothing is deleted. Each directory is removed
 /// with `remove_dir`, which fails on a non-empty directory, so a file that
@@ -1056,8 +1056,12 @@ pub fn remove_finished_work_dir(
     for child in fs::read_dir(&work_dir)? {
         let child = child?;
         let path = child.path();
-        let expected_name = matches!(child.file_name().to_str(), Some("tmp" | "undo"));
-        let real_dir = fs::symlink_metadata(&path)?.is_dir();
+        let expected_name = matches!(
+            child.file_name().to_str(),
+            Some("tmp" | "undo" | "discarded")
+        );
+        let metadata = fs::symlink_metadata(&path)?;
+        let real_dir = metadata.is_dir() && !target_is_link(&path, &metadata)?;
         if !expected_name || !real_dir || fs::read_dir(&path)?.next().is_some() {
             return Err(RestoreError::UnexpectedWorkContent { path });
         }
@@ -1133,6 +1137,8 @@ pub struct InstallOutcome {
 pub struct RecoveryOutcome {
     /// Entries requiring operator inspection; their trees and journal are intact.
     pub ambiguous_entries: Vec<String>,
+    /// Scratch copies recovery could not prove were safe to delete.
+    pub retained_staging: BTreeMap<String, Vec<PathBuf>>,
     pub rolled_back: Vec<String>,
     pub retained_unconsented_data: Vec<RetainedUnconsentedData>,
 }
@@ -2460,48 +2466,6 @@ impl RestoreRun<'_> {
         Ok(())
     }
 
-    /// Reconcile each interrupted restore while its owner is stopped. If the
-    /// journal and filesystem cannot prove a safe rollback, preserve the entry
-    /// for inspection. A committed entry only needs undo retirement.
-    pub fn recover(
-        &self,
-        consented_plan: &[PlannedChange],
-        journal: &mut dyn RestoreJournal,
-    ) -> Result<RecoveryOutcome, RestoreError> {
-        let states = journal.try_states()?;
-        validate_restore_entry_ids(states.keys().map(String::as_str))?;
-        let mut outcome = RecoveryOutcome::default();
-        let mut first_error = None;
-        for (entry_id, state) in states {
-            let result = (|| -> Result<(), RestoreError> {
-                match state {
-                    RestoreState::Installing
-                    | RestoreState::Installed
-                    | RestoreState::ValidatedOffline => {
-                        if self.recover_entry(&entry_id, state, consented_plan, journal)? {
-                            outcome.rolled_back.push(entry_id.clone());
-                        } else {
-                            outcome.ambiguous_entries.push(entry_id.clone());
-                        }
-                    }
-                    RestoreState::Committed => {
-                        if let Some(retained) =
-                            self.finish_commit(&entry_id, Some(consented_plan), None)?
-                        {
-                            outcome.retained_unconsented_data.push(retained);
-                        }
-                    }
-                    RestoreState::Prepared | RestoreState::RolledBack => {}
-                }
-                Ok(())
-            })();
-            if first_error.is_none() {
-                first_error = result.err();
-            }
-        }
-        first_error.map_or(Ok(outcome), Err)
-    }
-
     fn absence_marker(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
         entry_child_root(&self.scratch_dir(entry_id).join("absence"), entry_id)
     }
@@ -2821,6 +2785,11 @@ mod tests {
         assert!(
             matches!(fs::symlink_metadata(&live), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
         );
+        let temp = run.temp_root("configs/tree").unwrap();
+        assert!(
+            temp.is_dir(),
+            "a pre-swap rollback leaves staging for retry"
+        );
 
         fs::create_dir_all(&live).unwrap();
         journal
@@ -2848,6 +2817,9 @@ mod tests {
             run.recover(&[], &mut journal).unwrap().ambiguous_entries,
             ["configs/tree"]
         );
+        // The legacy Installed/ValidatedOffline rows below model rollback
+        // with no remaining temp; without preparation they cannot prove it.
+        fs::remove_dir_all(temp).unwrap();
         for state in [RestoreState::Installed, RestoreState::ValidatedOffline] {
             journal.record("configs/tree", state).unwrap();
             let outcome = run.recover(&plan, &mut journal).unwrap();
@@ -4627,6 +4599,8 @@ mod tests {
         let work = committed_run("workdir-clean", None);
         // A committed run leaves exactly the empty tmp and undo trees.
         assert!(work.join("tmp").is_dir() && work.join("undo").is_dir());
+        // A crash after retiring the last slot can leave its parent behind.
+        fs::create_dir(work.join("discarded")).unwrap();
         let (root, name) = split_run_dir(&work);
         assert_eq!(
             remove_finished_work_dir(&root, &name).unwrap(),
