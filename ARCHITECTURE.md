@@ -477,11 +477,14 @@ days apart; abandoned
 uploads that were never named have a separate path. A fresh claim check closes
 the mark-to-delete race before a deletion batch is persisted.
 
-Deletion writes a MACed intent under `{account}/retired/v3/` before issuing R2
+Deletion writes an intent under `{account}/retired/v3/` before issuing R2
 deletes. After R2 acknowledges a delete, `confirm_delete` refunds quota and marks
 the batch Deleted. Later listing/HEAD verification confirms absence or accepts
-a re-upload newer than the confirmed deletion. Corrupt sets, closure-digest
-mismatch and safety-check anomalies halt the sweep. There is no `/reclamation`
+a re-upload newer than the confirmed deletion, then deletes the intent before
+removing the batch row. The sweep also removes orphan intents older than any
+retained batch, or all intents if no batch remains. Corrupt sets, a stored
+closure that fails its digest check, and safety-check anomalies halt the
+sweep. There is no `/reclamation`
 route and no implemented server reconstruction from R2 mirrors. See
 [`CLOUD_PLANE_V3.md`](CLOUD_PLANE_V3.md#mark-and-sweep).
 

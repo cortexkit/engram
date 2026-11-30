@@ -150,6 +150,47 @@ impl Test {
         self.run("Scan");
         assert_eq!(self.inspect()["progress"]["phase"], "Delete");
     }
+    fn intent_key(&self, epoch: u64, seq: u64) -> String {
+        format!("{}/retired/v3/{epoch}/{seq}", hex(&self.account))
+    }
+    fn pause_until_daily_sweep(&self) {
+        expect(
+            &self.hook(json!({"operation":"manual_alarms","paused":true})),
+            200,
+        );
+        let deadline =
+            self.query("SELECT deadline FROM v2_tasks WHERE kind=110")[0]["deadline"].clone();
+        expect(
+            &self.hook(json!({"operation":"freeze_clock","now":deadline})),
+            200,
+        );
+        self.fixture(json!({"action":"list_limit","limit":1}));
+    }
+    fn alarm(&self) -> Value {
+        expect(
+            &self.hook(json!({"operation":"wipe_fixture","data":{"action":"alarm"}})),
+            200,
+        )
+    }
+    fn advance_until_first_orphan_deleted(&self, oldest: &str) {
+        for _ in 0..12 {
+            self.alarm();
+            if !self.exists(oldest) {
+                assert_eq!(self.inspect()["progress"]["finished"], false);
+                return;
+            }
+        }
+        panic!("the daily sweep alarm never deleted the first orphan intent");
+    }
+    fn finish_with_alarms(&self) {
+        for _ in 0..12 {
+            self.alarm();
+            if self.inspect()["progress"]["finished"] == true {
+                return;
+            }
+        }
+        panic!("the daily sweep did not finish after exhausting its list pages");
+    }
 }
 fn hex(id: &[u8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
@@ -174,6 +215,89 @@ fn v3_sweep_deletes_once_and_verifies_next_scan() {
     t.run("Mark");
     t.run("Scan");
     assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
+fn v3_sweep_verified_intent_delete_is_retried_before_row_removal() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    let epoch = t.inspect()["progress"]["epoch"].as_u64().unwrap();
+    let intent = t.intent_key(epoch, 1);
+    t.run("Delete");
+    t.run("Verify");
+    assert!(t.exists(&intent));
+    assert_eq!(t.count("v3_deletion_batches WHERE state=2"), 1);
+
+    t.offset(DAY + 1000);
+    t.run("Mark");
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"R2Delete"})),
+        200,
+    );
+    expect(&t.phase("Scan"), 500);
+    assert!(!t.exists(&intent), "the crash must follow the R2 delete");
+    assert_eq!(t.count("v3_deletion_batches WHERE state=2"), 1);
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"R2Delete"})),
+        200,
+    );
+    expect(&t.phase("Scan"), 500);
+    assert_eq!(t.count("v3_deletion_batches WHERE state=2"), 1);
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert!(!t.exists(&intent));
+}
+
+#[test]
+fn v3_sweep_alarm_cleans_orphan_only_account_across_pages() {
+    let (_h, t) = setup();
+    t.pause_until_daily_sweep();
+    let keys: Vec<_> = (1..=3).map(|seq| t.intent_key(1, seq)).collect();
+    for key in &keys {
+        t.object(key, vec![1]);
+    }
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    t.advance_until_first_orphan_deleted(&keys[0]);
+    assert!(
+        t.exists(&keys[1]) && t.exists(&keys[2]),
+        "one page per alarm"
+    );
+    t.alarm();
+    assert!(!t.exists(&keys[1]) && t.exists(&keys[2]));
+    let epoch = t.inspect()["progress"]["epoch"].as_u64().unwrap();
+    expect(
+        &t.hook(json!({"operation":"freeze_clock","now":epoch + DAY})),
+        200,
+    );
+    t.finish_with_alarms();
+    assert!(!t.exists(&keys[2]));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
+fn v3_sweep_alarm_protects_a_batch_created_between_intent_pages() {
+    let (_h, t) = setup();
+    t.pause_until_daily_sweep();
+    let orphan = t.intent_key(1, 1);
+    let batch_part = u64::from_be_bytes([90; 8]);
+    let retained = t.intent_key(batch_part, batch_part);
+    let newer = t.intent_key(batch_part, batch_part + 1);
+    // This key sorts after the retained intent but its numeric epoch is older.
+    let later_page_orphan = t.intent_key(9, 1);
+    for key in [&orphan, &later_page_orphan, &newer] {
+        t.object(key, vec![1]);
+    }
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    t.advance_until_first_orphan_deleted(&orphan);
+    assert!(t.exists(&later_page_orphan));
+
+    t.fixture(json!({"action":"verify_batch","count":1}));
+    t.object(&retained, vec![1]);
+    t.finish_with_alarms();
+    assert!(t.exists(&retained), "a retained batch must keep its intent");
+    assert!(t.exists(&newer), "newer intents are not yet eligible");
+    assert!(!t.exists(&later_page_orphan));
+    assert_eq!(t.count("v3_deletion_batches"), 1);
 }
 
 fn halt_case(kind: &str) {

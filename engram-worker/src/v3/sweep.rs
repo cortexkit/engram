@@ -52,6 +52,8 @@ struct Progress {
     phase: SweepPhase,
     cursor: String,
     listed_end: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orphan_intent_cursor: Option<String>,
     missing_after: Option<Id>,
     verified_after: Option<Id>,
     verified_members: Vec<(Id, Option<u64>)>,
@@ -178,14 +180,18 @@ fn allowed<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     .first()
     .is_some_and(|r| r.v3_ready != 0 && r.purging == 0 && r.halted == 0))
 }
-/// A step may act only while this sweep is still the stored one and its mark
-/// is less than a day old. `now` must be read after the step's last await;
-/// the alarm's start time would let a long alarm run past the deadline.
+/// A step may act only while this sweep is still the stored one. Steps that
+/// depend on the mark must also finish within a day of taking it. Use the
+/// time after the step's last await, not the alarm's start time.
 fn current<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) -> R<bool> {
-    Ok(now < p.epoch.saturating_add(DAY)
+    Ok(!mark_expired(p, now)
         && allowed(rows)?
         && rows.registers()?.account_incarnation == p.incarnation
         && progress(rows)?.as_ref() == Some(p))
+}
+fn mark_expired(p: &Progress, now: u64) -> bool {
+    // Orphan cleanup no longer depends on the mark or its scan observations.
+    p.phase != SweepPhase::Verify && now >= p.epoch.saturating_add(DAY)
 }
 /// The current time for a stale-mark decision, never earlier than the alarm's.
 fn fresh(account: &EngramAccountDo, now: u64) -> u64 {
@@ -260,6 +266,7 @@ fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<
         phase: SweepPhase::Scan,
         cursor: String::new(),
         listed_end: false,
+        orphan_intent_cursor: None,
         missing_after: None,
         verified_after: None,
         verified_members: Vec::new(),
@@ -691,7 +698,10 @@ async fn run_inner<B: SqlBackend + 'static>(
         match p.phase {
             SweepPhase::Scan => scan_step(rows, account, p, now).await?,
             SweepPhase::Delete => delete_step(rows, account, p, now).await?,
-            SweepPhase::Verify => finish(rows, p, now)?,
+            SweepPhase::Verify => {
+                orphan_intent_step(rows, account, p, now).await?;
+                break;
+            }
             SweepPhase::Mark => return Err(error("set_corrupt")),
         }
     }
@@ -706,7 +716,7 @@ fn abandon_stale<B: SqlBackend>(
     mut p: Progress,
     now: u64,
 ) -> R<bool> {
-    if p.finished || now < p.epoch.saturating_add(DAY) {
+    if p.finished || !mark_expired(&p, now) {
         return Ok(false);
     }
     rows.atomic(|| {
@@ -944,13 +954,26 @@ async fn scan_step<B: SqlBackend + 'static>(
                 save(rows, &p, now)
             });
         }
+        let effects =
+            decide::verify_deletion(&store, d.batch_id, &p.verified_members).map_err(core)?;
+        if !effects.is_empty() {
+            // Keep the Deleted row until R2 acknowledges the intent delete.
+            // If the alarm stops here, verification retries the idempotent delete.
+            bucket
+                .delete(intent_key(&prefix, d.batch_id))
+                .await
+                .map_err(error)?;
+            #[cfg(feature = "test-hooks")]
+            super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete)
+                .map_err(error)?;
+            if account.sweep_frozen().await.map_err(error)?
+                || !current(rows, &p, fresh(account, now))?
+            {
+                return Ok(());
+            }
+        }
         rows.atomic(|| {
-            store
-                .apply(
-                    &decide::verify_deletion(&store, d.batch_id, &p.verified_members)
-                        .map_err(core)?,
-                )
-                .map_err(core)?;
+            store.apply(&effects).map_err(core)?;
             p.verified_after = Some(d.batch_id);
             p.verified_members.clear();
             audit_observe(rows, &mut p)?;
@@ -1034,12 +1057,22 @@ fn intent(d: &Deletion) -> Vec<u8> {
     }
     bytes
 }
-fn intent_key(prefix: &str, id: Id) -> String {
-    format!(
-        "{prefix}retired/v3/{}/{}",
+fn intent_prefix(prefix: &str) -> String {
+    format!("{prefix}retired/v3/")
+}
+fn intent_order(id: Id) -> (u64, u64) {
+    (
         u64::from_be_bytes(id[..8].try_into().unwrap()),
-        u64::from_be_bytes(id[8..].try_into().unwrap())
+        u64::from_be_bytes(id[8..].try_into().unwrap()),
     )
+}
+fn intent_key(prefix: &str, id: Id) -> String {
+    let (epoch, seq) = intent_order(id);
+    format!("{}{epoch}/{seq}", intent_prefix(prefix))
+}
+fn parse_intent_order(suffix: &str) -> Option<(u64, u64)> {
+    let (epoch, seq) = suffix.split_once('/')?;
+    Some((epoch.parse().ok()?, seq.parse().ok()?))
 }
 fn claim<B: SqlBackend>(
     rows: &SqlRows<B>,
@@ -1232,13 +1265,94 @@ async fn delete_step<B: SqlBackend + 'static>(
         Ok(())
     })
 }
-fn finish<B: SqlBackend>(rows: &SqlRows<B>, mut p: Progress, now: u64) -> R<()> {
-    p.finished = true;
-    save(
+/// Reap intents left behind before batch verification deleted them. Run after
+/// the normal scan and deletes, when this sweep has no more batches to create.
+async fn orphan_intent_step<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    mut p: Progress,
+    now: u64,
+) -> R<()> {
+    const PAGE_LIMIT: u32 = 1000;
+    let prefix = intent_prefix(&prefix(rows)?);
+    let bucket = account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
+    let mut list = bucket.list().prefix(prefix.clone()).limit(PAGE_LIMIT);
+    #[cfg(feature = "test-hooks")]
+    if let Some(limit) = account.v3_hooks.borrow().sweep_list_limit {
+        list = list.limit(limit.min(PAGE_LIMIT));
+    }
+    if let Some(cursor) = &p.orphan_intent_cursor {
+        list = list.cursor(cursor.clone());
+    }
+    let page = list.execute().await.map_err(error)?;
+    rows.counting()
+        .counters()
+        .add_usage(crate::metering::MeterDelta {
+            r2_class_a_ops: 1,
+            ..Default::default()
+        });
+    let next = if page.truncated() {
+        Some(
+            page.cursor()
+                .filter(|cursor| {
+                    !cursor.is_empty() && Some(cursor) != p.orphan_intent_cursor.as_ref()
+                })
+                .ok_or_else(|| error("R2 intent listing cursor did not advance"))?,
+        )
+    } else {
+        None
+    };
+    if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))? {
+        return Ok(());
+    }
+
+    #[derive(Deserialize)]
+    struct Oldest {
+        #[serde(with = "serde_bytes")]
+        epoch: Vec<u8>,
+    }
+    // The primary key starts with the big-endian (epoch, sequence) batch ID.
+    // Read it after listing, with no await before issuing the deletes. Only
+    // the sweep can add a batch, and it has already passed that phase.
+    let oldest = query::<_, Oldest>(
         rows,
-        &p,
-        next_start(now.max(p.epoch.saturating_add(DAY - 1))),
-    )
+        "SELECT epoch FROM v3_deletion_batches ORDER BY epoch,seq LIMIT 1",
+        &[],
+    )?
+    .pop()
+    .map(|row| {
+        row.epoch
+            .try_into()
+            .map(intent_order)
+            .map_err(|_| error("set_corrupt"))
+    })
+    .transpose()?;
+    let keys: Vec<_> = page
+        .objects()
+        .into_iter()
+        .filter_map(|object| {
+            let key = object.key();
+            let suffix = key.strip_prefix(&prefix)?;
+            oldest
+                .is_none_or(|oldest| parse_intent_order(suffix).is_some_and(|order| order < oldest))
+                .then_some(key)
+        })
+        .collect();
+    if !keys.is_empty() {
+        bucket.delete_multiple(keys).await.map_err(error)?;
+        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))?
+        {
+            return Ok(());
+        }
+    }
+    p.finished = next.is_none();
+    p.orphan_intent_cursor = next;
+    let deadline = if p.finished {
+        next_start(now.max(p.epoch.saturating_add(DAY - 1)))
+    } else {
+        now
+    };
+    save(rows, &p, deadline)
 }
 
 #[cfg(feature = "test-hooks")]
