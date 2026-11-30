@@ -153,6 +153,16 @@ enum Command {
         paused: bool,
     },
     StoreConformance,
+    SeedRequestCost {
+        history: bool,
+        device: engram_core::cloud::v3::Id,
+        minimum: u64,
+        successor: u64,
+    },
+    RequestCostFloorOwners {
+        device: engram_core::cloud::v3::Id,
+        entries: std::collections::BTreeSet<engram_core::cloud::v3::Id>,
+    },
     RetentionFixture {
         data: serde_json::Value,
     },
@@ -214,6 +224,28 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                 }
                 Command::ManualAlarms { paused } => account.pause_test_alarms(paused).await?,
                 Command::StoreConformance => return super::store::conformance_response(rows),
+                Command::SeedRequestCost {
+                    history,
+                    device,
+                    minimum,
+                    successor,
+                } => {
+                    return super::store::cost_fixture::seed(
+                        rows, history, device, minimum, successor,
+                    );
+                }
+                Command::RequestCostFloorOwners { device, entries } => {
+                    let owners = super::retention::generation_floor_owners(rows, device, &entries)
+                        .map_err(|e| worker::Error::RustError(e.code().into()))?;
+                    let floors: Vec<_> = owners
+                        .into_iter()
+                        .flat_map(|owner| {
+                            let rank = owner.key.rank;
+                            owner.floors.into_iter().map(move |entry| (entry, rank))
+                        })
+                        .collect();
+                    return Response::from_json(&floors);
+                }
                 Command::RetentionFixture { data } => {
                     return super::retention::fixture(rows, account, &req.path(), data).await
                 }

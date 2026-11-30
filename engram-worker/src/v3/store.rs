@@ -28,6 +28,8 @@ mod cleanup;
 mod cleanup_tests;
 #[cfg(test)]
 mod commit_floors_tests;
+#[cfg(feature = "test-hooks")]
+pub(super) mod cost_fixture;
 #[cfg(test)]
 mod memory_tests;
 mod stream;

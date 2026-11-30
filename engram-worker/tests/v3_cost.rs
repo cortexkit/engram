@@ -27,6 +27,9 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "v3_cost/request_history.rs"]
+mod request_history;
+
 const WIRE: u64 = 64;
 
 struct Acct {

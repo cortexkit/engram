@@ -902,6 +902,10 @@ impl EngramAccountDo {
             }
         }
 
+        // The route delta includes its own alarm arming, but not schema
+        // activation or the DO's request bookkeeping on either side.
+        #[cfg(feature = "test-hooks")]
+        let route_reads_before = _trace.as_ref().map(|_| crate::v3::store::read_count(&rows));
         let mut response = match test_response {
             Some(response) => response,
             None => match routes_v2::dispatch(&mut req, &rows, self).await {
@@ -909,6 +913,13 @@ impl EngramAccountDo {
                 None => Response::error("not found", 404),
             },
         };
+        #[cfg(feature = "test-hooks")]
+        if let (Some(before), Ok(response)) = (route_reads_before, &mut response) {
+            let delta = crate::v3::store::read_count(&rows) - before;
+            response
+                .headers_mut()
+                .set("x-engram-test-route-sql-rows-read", &delta.to_string())?;
+        }
         // The alarm has no request path, yet the delete executor needs the
         // account's R2 prefix; keep the id the first request names.
         let identity = req
