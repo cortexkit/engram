@@ -1334,6 +1334,13 @@ impl<B: SqlBackend> SqlRows<B> {
         }
     }
 
+    /// Keep once-per-instance work separate from the request's row counters.
+    pub fn with_separate_counters(&self) -> Self {
+        let mut rows = self.fork();
+        rows.counting.counters = RequestCounters::new(Arc::clone(&self.counting.counters.gauge));
+        rows
+    }
+
     /// The roster pseudonym the control chain binds to `pubkey`, if that
     /// pseudonym is on the roster now.
     ///

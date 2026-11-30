@@ -62,6 +62,31 @@ impl TestClient {
             uploads: Mutex::new(BTreeMap::new()),
         }
     }
+    pub(super) fn put_signed_wrapper(
+        &self,
+        locator: &[u8; 32],
+        wire: &[u8],
+        epoch: u64,
+        signature: &[u8; 64],
+    ) -> Result<real_worker::HttpResponse, String> {
+        use engram_core::wrapper_put::{EPOCH_HEADER, SIGNATURE_HEADER};
+
+        let token = self.worker_token().ok_or("missing worker token")?;
+        let http = real_worker::local_http_client()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let path = format!("/wrapper/{}", hex(locator));
+        let started = std::time::Instant::now();
+        let reply = http
+            .put(format!("{}{path}", self.base_url))
+            .bearer_auth(token)
+            .header(EPOCH_HEADER, epoch.to_string())
+            .header(SIGNATURE_HEADER, engram_core::jwt::b64url_encode(signature))
+            .body(wire.to_vec())
+            .send()
+            .map_err(|e| e.to_string())?;
+        response(reply, "PUT", path, started)
+    }
     pub(super) fn put_object(
         &self,
         id: &str,
