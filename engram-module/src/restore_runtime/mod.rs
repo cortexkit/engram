@@ -13,11 +13,14 @@ use crate::*;
 pub(crate) type RestoreEntryHook = Box<dyn FnMut(&str, &Path)>;
 
 #[cfg(test)]
+type RestoreAfterSwapHook = Box<dyn FnMut(&str, &Path) -> Result<(), String>>;
+
+#[cfg(test)]
 std::thread_local! {
     pub(crate) static RESTORE_BEFORE_ENTRY_INSTALL: std::cell::RefCell<Option<RestoreEntryHook>> =
         const { std::cell::RefCell::new(None) };
-    // Runs after the swap, before offline validation is recorded.
-    pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreEntryHook>> =
+    // Runs after the swap and can reject the replacement during validation.
+    pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreAfterSwapHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -991,18 +994,26 @@ impl EngramState {
                     &|_| {
                         #[cfg(test)]
                         RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
-                            if let Some(hook) = hook.borrow_mut().as_mut() {
-                                hook(&entry.entry_id, &run.scratch_dirs[&entry.entry_id]);
-                            }
-                        });
+                            hook.borrow_mut().as_mut().map_or(Ok(()), |hook| {
+                                hook(&entry.entry_id, &run.scratch_dirs[&entry.entry_id])
+                            })
+                        })?;
                         Ok(())
                     },
                 )
                 .map_err(|error| {
-                    let unrecovered = matches!(
-                        error,
-                        engram_core::restore::RestoreError::PostSwapJournalFailure { .. }
-                    );
+                    use engram_core::restore::{RestoreError, RestoreJournal, RestoreState};
+
+                    // An install error alone does not tell us whether rollback
+                    // finished. A journal still in the swap window could undo a
+                    // subsequent restore of the same bytes at boot.
+                    let unrecovered = matches!(error, RestoreError::PostSwapJournalFailure { .. })
+                        || !journal.try_states().is_ok_and(|states| {
+                            matches!(
+                                states.get(&entry.entry_id),
+                                Some(RestoreState::Prepared | RestoreState::RolledBack)
+                            )
+                        });
                     let refusal = restore_install_refusal(&entry.entry_id, error, &installed);
                     if unrecovered {
                         // Leave the run's trees for recovery; the live owner must

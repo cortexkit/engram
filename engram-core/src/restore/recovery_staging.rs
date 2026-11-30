@@ -5,7 +5,7 @@ impl RestoreRun<'_> {
         &self,
         entry_id: &str,
         state: RestoreState,
-        plan: &[PlannedChange],
+        _plan: &[PlannedChange],
         preparation: Option<&PreparedEntry>,
         just_rolled_back: bool,
         abandon_temp: bool,
@@ -36,17 +36,11 @@ impl RestoreRun<'_> {
         if !inspect_discards && temp.is_none() {
             return Ok(retained);
         }
+        // A rolled-back entry's live tree may have changed since rollback.
+        // Without an undo tree, the preparation alone identifies disposable staging.
         let can_retire = state == Committed
             || state == RolledBack
-                && (just_rolled_back
-                    || self.targets.get(entry_id).is_some_and(|live| {
-                        plan_preimage_matches(
-                            entry_id,
-                            live,
-                            Some(plan),
-                            preparation.is_some_and(|prep| prep.original_absent),
-                        )
-                    }) && metadata(&self.undo_root(entry_id)?)?.is_none());
+                && (just_rolled_back || metadata(&self.undo_root(entry_id)?)?.is_none());
         let verified = |path: &Path| {
             can_retire
                 && preparation

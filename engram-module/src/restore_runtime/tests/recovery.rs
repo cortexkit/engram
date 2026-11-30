@@ -627,6 +627,7 @@ fn assert_changed_live_is_preserved(temp_present: bool) {
                 std::fs::create_dir(&temp).unwrap();
                 std::fs::write(temp.join("kept"), b"unexpected temp data").unwrap();
             }
+            Ok(())
         }));
     });
 
@@ -840,6 +841,73 @@ fn restore_failed_rolled_back_write_keeps_both_trees_and_refuses_work() {
 }
 
 #[test]
+fn committed_retry_survives_restart_after_failed_in_run_rollback() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live) = restore_safety_fixture(false);
+    let original = b"original before the failed restore";
+    std::fs::write(live.join("data.bin"), original).unwrap();
+    let request = json!({
+        "generation": generation,
+        "targetRoot": target_root,
+        "overwrite": true,
+        "captureOnly": true,
+    });
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_, scratch| {
+            std::fs::rename(
+                scratch.join("undo/configs_tree"),
+                scratch.join("hidden-undo"),
+            )
+            .unwrap();
+            Err("offline validation rejected the replacement".into())
+        }));
+    });
+    let failed = state.restore_run(&request);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| *hook.borrow_mut() = None);
+    let (code, detail) = failed.unwrap_err();
+    assert_eq!(code, "restore_failed", "{detail}");
+    assert!(detail.contains("UndoUnavailable"), "{detail}");
+    assert_eq!(
+        latest_restore_state(&rusqlite::Connection::open(path.join("store.db")).unwrap()),
+        "installed"
+    );
+
+    let scratch = journal_failure_scratch(&target_root);
+    std::fs::rename(
+        scratch.join("hidden-undo"),
+        scratch.join("undo/configs_tree"),
+    )
+    .unwrap();
+
+    // Retry the same generation, whose bytes the older run's journal would
+    // recognize as its own installed tree. If the retry is gated, let boot
+    // recover the older run before trying it again.
+    let retry = state.restore_run(&request);
+    drop(state);
+    let blocked = retry.is_err();
+    let result = match retry {
+        Ok(result) => result,
+        Err((code, detail)) => {
+            assert_eq!(code, "restore_recovery_pending", "{detail}");
+            let (_, state) = ceremony_test_state_at(path.clone());
+            boot_recovery(&state).unwrap();
+            assert_single_file(&live, "data.bin", original);
+            state.restore_run(&request).unwrap()
+        }
+    };
+    assert_eq!(result["restored"], json!(["configs/tree"]));
+    let replacement = vec![0x5a; 96_000];
+    assert_single_file(&live, "data.bin", &replacement);
+
+    let (_, state) = ceremony_test_state_at(path.clone());
+    boot_recovery(&state).unwrap();
+    assert_single_file(&live, "data.bin", &replacement);
+    assert!(blocked, "the retry must wait for recovery of the older run");
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn real_restore_preserves_work_directory_and_pre_restore_backup() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
@@ -911,6 +979,7 @@ fn assert_committed_cleanup_recovers(undo_already_removed: bool) {
             let blocker = scratch.join("undo").join(key).join("must-not-delete");
             std::fs::write(&blocker, b"block retirement of the parked absence").unwrap();
             *recorded.borrow_mut() = blocker;
+            Ok(())
         }));
     });
     let result = state.restore_run(&json!({"generation": generation, "targetRoot": target_root}));
@@ -1225,6 +1294,7 @@ fn seed_shared_startup_restore(
         "installed" => RestoreState::Installed,
         "validated_offline" => RestoreState::ValidatedOffline,
         "committed" => RestoreState::Committed,
+        "rolled_back" => RestoreState::RolledBack,
         _ => panic!("unknown phase {phase}"),
     };
     journal.record(entry_id, state).unwrap();
@@ -2714,6 +2784,56 @@ fn startup_reclaims_finished_restore_scratch_without_touching_ambiguous_copies()
     }
     drop(state);
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_retires_verified_rolled_back_temp_after_live_changes() {
+    assert_rolled_back_temp_after_live_changes(b"restored data", false, true);
+}
+
+#[test]
+fn startup_keeps_unverified_rolled_back_temp_after_live_changes() {
+    assert_rolled_back_temp_after_live_changes(b"altered bytes", false, false);
+}
+
+#[test]
+fn startup_keeps_verified_rolled_back_temp_with_undo_after_live_changes() {
+    assert_rolled_back_temp_after_live_changes(b"restored data", true, false);
+}
+
+fn assert_rolled_back_temp_after_live_changes(temp_bytes: &[u8], undo_present: bool, retire: bool) {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAC; 16];
+    let (path, descriptor, live) =
+        startup_restore_fixture(restore_id, "rolled_back", undo_present, true);
+    upgrade_startup_fixture_to_shared(&descriptor, restore_id);
+    let work = path.join("restore").join(hex16(&restore_id));
+    let temp = work.join("tmp/configs_tree");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("data.bin"), temp_bytes).unwrap();
+    std::fs::write(live.join("data.bin"), b"owner changed live after rollback").unwrap();
+
+    let state = startup_restore_state(&path, &descriptor);
+    boot_recovery(&state).unwrap();
+
+    assert_single_file(&live, "data.bin", b"owner changed live after rollback");
+    let undo = work.join("undo/configs_tree");
+    if undo_present {
+        assert_single_file(&undo, "data.bin", b"pre-restore data");
+    } else {
+        assert!(!undo.exists());
+    }
+    let target_gate = state.check_restore_recovery_paths([&live]);
+    if retire {
+        assert!(!temp.exists(), "boot should retire the proven staging tree");
+        assert!(!work.exists(), "no restore scratch should remain");
+        target_gate.unwrap();
+    } else {
+        assert_single_file(&temp, "data.bin", temp_bytes);
+        assert_eq!(target_gate.unwrap_err().0, "restore_recovery_pending");
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
