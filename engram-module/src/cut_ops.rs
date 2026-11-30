@@ -2145,6 +2145,7 @@ mod tests {
     /// An enrolled device with a pending cloud cut over one 50-byte record.
     /// The fold journal confirms coverage, but there is no manifest transport.
     fn covered_cut(with_mirror: bool) -> (session::TestDirectory, EngramState) {
+        let _kdf_slot = crate::test_support::kdf();
         let (dir, store) = container(1);
         crate::write_fold_journal(
             &store,
@@ -2159,13 +2160,13 @@ mod tests {
             .seal_session_cut(ID, &[item(&store)], [2; 16])
             .unwrap();
         let keystore = crate::keystore::KeystoreFile::new(&dir.0);
-        keystore.enroll_for_test();
         let state = EngramState {
             store: Some(store),
             keystore: Some(keystore),
             ..Default::default()
         };
-        crate::test_support::activate_session_lease(&state, SESSION);
+        // A unique enrollment keeps this grant out of other tests' door cache.
+        crate::test_support::enroll_local_only(&state);
         if with_mirror {
             confirm(
                 state.store.as_ref().unwrap(),
@@ -2175,6 +2176,7 @@ mod tests {
                 LeaseState::Active,
             );
         }
+        crate::test_support::activate_session_lease(&state, SESSION);
         (dir, state)
     }
 
@@ -2222,6 +2224,7 @@ mod tests {
         // manifest write. With no manifest transport configured, the cut
         // stays pending with publish_sent set.
         confirm(store, 1, 50, &[ID], LeaseState::Active);
+        crate::test_support::activate_session_lease(&state, SESSION);
         let current = cover_pass(&state, &server.target);
         assert_eq!(*forced.borrow(), vec![true, true]);
         assert_eq!(current.state, CutState::Pending);

@@ -138,7 +138,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "lease_acquiring",
         methods: &[ADMIT, COVER],
-        meaning: "Lease acquisition is ambiguous or takeover verification is pending; clears after acquisition and import finish.",
+        meaning: "A valid lease grant is not yet available, or takeover verification is pending. For admission, an expired or missing persisted deadline or a clock step can also invalidate the grant; retry to start recovery.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -192,7 +192,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_import_pending",
         methods: &[READ],
-        meaning: "The receiver has not imported this stream yet; retry after takeover progresses.",
+        meaning: "The receiver has not imported this stream yet, including after a retryable failure such as `receiver_disk_full`.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -540,7 +540,7 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_takeover_incomplete",
         methods: &[CUT_ACCEPT, RELEASE],
-        meaning: "The receiver has not reached the phase this call requires; wait for `taken` before accepting and accept before releasing.",
+        meaning: "The receiver has not reached the phase this call requires, including after `receiver_disk_full`. Wait for `taken` before accepting, and accept before releasing.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {

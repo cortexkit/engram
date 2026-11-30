@@ -82,7 +82,7 @@ internal code, such as `storage_ceiling_exceeded` or `batch_floor`.
 | `409` | `closure_digest_mismatch` | `ClosureDigestMismatch` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `addition_without_claim` | `AdditionWithoutClaim` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `claim_batch_conflict` | `ClaimBatchConflict` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
-| `409` | `too_many_open_claims` | `TooManyOpenClaims` | The account already holds 64 open or resolving claim batches (16 for one publication). Preserve pending claims and records and retry on the writer's next pass. A slot frees when another batch's objects are committed (by a publish commit or a session CAS), or when an expired batch finishes resolving; a session claim batch expires 15 minutes after it is issued. A preserved claim that expired meanwhile is answered `claim_expired` and handled as in that row. | `unavailable` |
+| `409` | `too_many_open_claims` | `TooManyOpenClaims` | The session writer has hit the account-wide limit of 64 open or resolving claim batches. The separate limit of 16 applies only to batches for one backup publication. Preserve pending claims and records and retry on the writer's next pass. A slot frees when another batch's objects are committed (by a publish commit or a session CAS), or when an expired batch finishes resolving; a session claim batch expires 15 minutes after it is issued. A preserved claim that expired meanwhile is answered `claim_expired` and handled as in that row. | `unavailable` |
 | `409` | `stale_control_head` | `StaleControlHead` | Verify current account context and reconcile the refused CAS against the cloud head before preparing a fresh token. | `unavailable` |
 | `409` | `stale_account_generation` | `StaleAccountGeneration` | Verify current account context and reconcile the refused CAS against the cloud head before re-minting the token with the current generation. | `unavailable` |
 | `409` | `index_expired` | `IndexExpired` | An unfinished index declaration is missing. Retire the unsent publication and replan with fresh object ids from retained input. | `unavailable` |
@@ -143,10 +143,12 @@ set, closure and digests. The account validates the binding, expected head,
 claims and receipts, then commits the head, sets and claim settlement in one
 transaction. There is no session DO, cross-DO settlement outbox, asynchronous
 settlement acknowledgement or separate roots attestation.
-The account cap of 64 Open batches is shared by session and publish batches.
-Replaying an existing batch does not consume a slot. A batch that
-moves to Resolving no longer counts toward the cap, but its ids still block
-overlapping claims until settlement.
+The account cap of 64 active batches is shared by session and publish batches.
+Both Open and Resolving batches count; their ids block overlapping claims until
+settlement. Replaying an existing batch does not consume another slot. A session
+checkpoint claims all new tails in one batch and its token in a second batch;
+a fold claims its objects and token together. A backlog of tails therefore does
+not fill the claim directory before its own CAS can settle the batches.
 
 A lost CAS reply is not a refusal. Read `container_read` and compare the exact
 candidate sequence, token object id, token digest and signed-header hash before
