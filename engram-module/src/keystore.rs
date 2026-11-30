@@ -225,12 +225,10 @@ impl Keystore {
         self.cloud_quota_bytes.is_some() || self.cloud_account
     }
 
-    /// The (epoch, BMK) pair to SEAL new objects under: always the
-    /// current (highest) epoch and ITS BMK. Returns the pair together
-    /// so a caller can never seal under one epoch's key while stamping
-    /// another's (audit #10 — the write path used bmks.first() for the
-    /// key but bmks.last() for the stamp; identical at one epoch, silent
-    /// corruption the moment KEY_ROTATE adds a second).
+    /// The newest locally held (epoch, BMK) pair for sealing new objects.
+    /// Returning the pair prevents sealing with one epoch's key while
+    /// stamping another. Call `require_current_bmks` first when sealing for
+    /// publication, since the verified control chain can name a newer epoch.
     ///
     /// Returns a copy of the key, as `bmk_for_epoch` does, because the
     /// engram-core seal and open paths take keys by value (`open_log` asks for
