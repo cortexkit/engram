@@ -32,9 +32,8 @@ const DAY: u64 = 86_400_000;
 const PAGE: usize = 256;
 pub(crate) const SESSION_BATCH_EXPIRY: i64 = crate::rows_sql::task_kinds::SESSION_BATCH_EXPIRY;
 pub(crate) const SESSION_INDEX_EXPIRY: i64 = crate::rows_sql::task_kinds::SESSION_INDEX_EXPIRY;
-const HEADER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID";
 pub(crate) const SCHEMA: &[&str] = &[
-    HEADER_SCHEMA,
+    "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_session_indexes (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, declared_at INTEGER NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_session_index_chunks (index_id BLOB NOT NULL, chunk INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(index_id,chunk)) WITHOUT ROWID",
 ];
@@ -81,12 +80,6 @@ fn load<B: SqlBackend, T: for<'de> Deserialize<'de>>(
 }
 fn json<T: Serialize>(v: &T) -> Decision<SqlParam> {
     Ok(blob(serde_json::to_vec(v).map_err(storage_error)?))
-}
-fn prepare<B: SqlBackend>(rows: &SqlRows<B>) -> Decision<()> {
-    for sql in SCHEMA {
-        exec(rows, sql, &[])?;
-    }
-    Ok(())
 }
 fn schedule<B: SqlBackend>(
     rows: &SqlRows<B>,
@@ -173,8 +166,6 @@ fn save_headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id, h: &Headers) -> Decisi
     exec(rows,"INSERT INTO v3_session_headers(session_ref,payload) VALUES(?,?) ON CONFLICT(session_ref) DO UPDATE SET payload=excluded.payload", &[blob(id),json(h)?])
 }
 pub(super) fn clear_taken_handoff<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
-    // ContainerTake can run before the first signed session request.
-    exec(rows, HEADER_SCHEMA, &[])?;
     let mut h = headers(rows, id)?;
     if h.clear_handoff() {
         save_headers(rows, id, &h)?;
@@ -751,10 +742,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     else {
         return crate::typed_error(403, "device_token_required");
     };
-    let store = match SqlStore::new(rows).and_then(|s| {
-        prepare(rows)?;
-        Ok(s)
-    }) {
+    let store = match SqlStore::new(rows) {
         Ok(s) => s,
         Err(e) => return response::<Reply>(Err(e)),
     };
@@ -877,7 +865,6 @@ pub(crate) fn index_cleanup<B: SqlBackend>(
     completed_scan: bool,
 ) -> Decision<()> {
     let store = SqlStore::new(rows)?;
-    prepare(rows)?;
     store.transaction(|| {
         let mut live = BTreeSet::new();
         if completed_scan {
@@ -942,7 +929,6 @@ struct ExpiryTask {
 }
 fn expire_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
     let store = SqlStore::new(rows)?;
-    prepare(rows)?;
     store.transaction(|| {
         let tasks = query::<_,ExpiryTask>(rows,"SELECT kind,task_key,cursor FROM v2_tasks WHERE kind BETWEEN 120 AND 129 AND deadline<=? ORDER BY deadline,kind,task_key LIMIT 256", &[number(now)?])?;
         for task in tasks {
@@ -1113,7 +1099,6 @@ mod tests {
         let counters = RequestCounters::new(Arc::new(InstanceGauge::new("d2-sessions".into())));
         let rows = SqlRows::new(CountingSql::new(backend, counters)).with_request_time(1);
         let s = SqlStore::new(&rows).unwrap();
-        prepare(&rows).unwrap();
         s.put_lease(
             DEVICE,
             &Lease {

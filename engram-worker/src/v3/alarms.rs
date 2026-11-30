@@ -19,6 +19,15 @@ fn worker_error(error: RowsError) -> Error {
     Error::RustError(error.to_string())
 }
 
+fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, args: &[SqlParam]) -> R<()> {
+    let written = rows
+        .counting()
+        .exec_direct(sql, args)
+        .map_err(RowsError::Storage)?;
+    super::store::note_write(rows, sql, written);
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Task {
     kind: i64,
@@ -70,12 +79,11 @@ fn select<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<Selection>> {
             return Ok(None);
         };
         let retry = now.saturating_add(RETRY_MS);
-        rows.counting()
-            .exec_direct(
-                "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=?",
-                &[number(retry)?, task.kind.into(), key.into()],
-            )
-            .map_err(RowsError::Storage)?;
+        exec(
+            rows,
+            "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=?",
+            &[number(retry)?, task.kind.into(), key.into()],
+        )?;
         Ok(Some(Selection {
             kind: task.kind,
             key,
@@ -100,18 +108,18 @@ pub(super) fn finish<B: SqlBackend>(
     // The row might have been removed by a wipe. Never recreate it here.
     let args = [kind.into(), key.into(), number(retry)?];
     if let Some(next) = next {
-        rows.counting().exec_direct(
+        exec(
+            rows,
             "UPDATE v2_tasks SET deadline=CASE WHEN deadline<?3 THEN MIN(deadline,?4) ELSE ?4 END
              WHERE kind=?1 AND task_key=?2 AND deadline<=?3",
             &[kind.into(), key.into(), number(retry)?, number(next)?],
-        ).map_err(RowsError::Storage)?;
+        )?;
     } else {
-        rows.counting()
-            .exec_direct(
-                "DELETE FROM v2_tasks WHERE kind=? AND task_key=? AND deadline=?",
-                &args,
-            )
-            .map_err(RowsError::Storage)?;
+        exec(
+            rows,
+            "DELETE FROM v2_tasks WHERE kind=? AND task_key=? AND deadline=?",
+            &args,
+        )?;
     }
     Ok(())
 }
@@ -124,12 +132,11 @@ pub(super) fn consume_for_test<B: SqlBackend>(
     now: u64,
 ) -> R<u64> {
     let retry = now.saturating_add(RETRY_MS);
-    rows.counting()
-        .exec_direct(
-            "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=?",
-            &[number(retry)?, kind.into(), key.into()],
-        )
-        .map_err(RowsError::Storage)?;
+    exec(
+        rows,
+        "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=?",
+        &[number(retry)?, kind.into(), key.into()],
+    )?;
     Ok(retry)
 }
 

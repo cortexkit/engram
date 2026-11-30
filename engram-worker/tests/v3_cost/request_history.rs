@@ -107,7 +107,6 @@ fn forbid_displaced_chunk_writes(acct: &Acct) {
 
 fn assert_seed_partitions(acct: &Acct, history: bool, now: u64) {
     let expired = if history { 4_000 } else { 1 };
-    let resolving = if history { 30 } else { 1 };
     assert_eq!(
         query(
             acct,
@@ -129,10 +128,18 @@ fn assert_seed_partitions(acct: &Acct, history: bool, now: u64) {
             "SELECT state,domain,COUNT(*) AS n FROM v3_claim_batches \
         GROUP BY state,domain ORDER BY state,domain"
         ),
-        json!([
-            {"state": 0, "domain": 0, "n": 1}, {"state": 0, "domain": 1, "n": 1},
-            {"state": 2, "domain": 0, "n": resolving}, {"state": 2, "domain": 1, "n": resolving},
-        ])
+        if history {
+            json!([
+                {"state": 0, "domain": 0, "n": 1}, {"state": 0, "domain": 1, "n": 1},
+                {"state": 2, "domain": 0, "n": 1}, {"state": 2, "domain": 1, "n": 1},
+                {"state": 3, "domain": 0, "n": 29}, {"state": 3, "domain": 1, "n": 29},
+            ])
+        } else {
+            json!([
+                {"state": 0, "domain": 0, "n": 1}, {"state": 0, "domain": 1, "n": 1},
+                {"state": 2, "domain": 0, "n": 1}, {"state": 2, "domain": 1, "n": 1},
+            ])
+        }
     );
     assert_eq!(
         query(acct, "SELECT COUNT(*) AS n FROM v3_uncharged"),

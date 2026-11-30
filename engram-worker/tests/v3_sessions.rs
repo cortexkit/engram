@@ -128,6 +128,18 @@ impl Fixture {
         self.acquire();
         self.bind();
     }
+    fn assert_active_directory(&self, count: usize) {
+        let reply = self
+            .client
+            .post_v2(
+                ACCOUNT,
+                "test-v3",
+                &json!({"operation":"check_active_batch_directory"}),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(ok(reply), json!({"active": count}));
+    }
     fn request(&self, request: Request) -> Value {
         serde_json::to_value(Envelope {
             session_ref: Hex(SESSION),
@@ -312,9 +324,11 @@ fn d2_first_bind_claim_retry_cas_and_lease_free_read() {
     assert!(f.read()["container"].is_null());
     f.setup();
     let (cas, _) = f.first();
+    f.assert_active_directory(1);
     let before = f.read();
     assert_eq!(before["container"]["head"]["seq"], 0);
     let committed = ok(f.send(cas));
+    f.assert_active_directory(0);
     assert_eq!(committed["head"]["seq"], 1);
     assert_eq!(committed["bind_gen"], 1);
     assert_eq!(
@@ -856,15 +870,63 @@ fn d2_nonempty_bind_release_take_each_write_one_row() {
 }
 
 #[test]
-fn claim_admission_session_only_cap_drains_and_preserves_membership() {
+fn first_session_claim_works_after_cold_session_schema_activation() {
+    let mut f = Fixture::new();
+    f.setup();
+    f.harness
+        .with_worker_stopped(|root| {
+            let (db, _) = engram_worker_harness::open_account_do(root, ACCOUNT)?;
+            db.execute_batch(
+                "DROP TABLE v3_session_headers;
+                 DROP TABLE v3_session_indexes;
+                 DROP TABLE v3_session_index_chunks;",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let reply = ok(f.send(f.claim(1, vec![f.object(1, ObjectType::Slab).0])));
+    assert!(matches!(
+        serde_json::from_value::<Reply>(reply).unwrap(),
+        Reply::Claimed { .. }
+    ));
+    assert_eq!(
+        f.harness
+            .account_rows(
+                ACCOUNT,
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN
+                 ('v3_session_headers','v3_session_indexes','v3_session_index_chunks') ORDER BY name",
+            )
+            .unwrap(),
+        [
+            [Some("v3_session_headers".into())],
+            [Some("v3_session_index_chunks".into())],
+            [Some("v3_session_indexes".into())],
+        ]
+    );
+}
+
+#[test]
+fn claim_admission_session_cap_counts_resolving_until_settlement() {
     let mut f = Fixture::new();
     f.setup();
     let claim = |f: &Fixture, key, id| f.send(f.claim(key, vec![f.object(id, ObjectType::Slab).0]));
-    let first = ok(claim(&f, 1, 1));
+    // One batch fills a resolution page, leaving the other 63 still active.
+    let first_request = f.claim(
+        1,
+        (100..200)
+            .map(|id| f.object(id, ObjectType::Slab).0)
+            .collect(),
+    );
+    let first = ok(f.send(first_request.clone()));
+    let overlap = claim(&f, 2, 100);
+    assert_eq!(overlap.status, 409, "{}", overlap.text());
+    assert_eq!(overlap.json().unwrap()["code"], "object_exists");
     for id in 2..=64 {
         ok(claim(&f, id, id));
     }
-    assert_eq!(ok(claim(&f, 1, 1)), first);
+    f.assert_active_directory(64);
+    assert_eq!(ok(f.send(first_request)), first);
     let denied = claim(&f, 65, 65);
     assert_eq!(denied.status, 409, "{}", denied.text());
     assert_eq!(denied.json().unwrap()["code"], "too_many_open_claims");
@@ -892,9 +954,8 @@ fn claim_admission_session_only_cap_drains_and_preserves_membership() {
         [[Some("64".into())]]
     );
     assert!(rows(&mut f, "SELECT kind FROM v2_tasks WHERE kind=120").is_empty());
-    let overlap = claim(&f, 65, 1);
-    assert_eq!(overlap.json().unwrap()["code"], "object_exists");
-    ok(claim(&f, 65, 65));
+    f.assert_active_directory(64);
+    refused(claim(&f, 65, 65), "too_many_open_claims");
     ok(f.client
         .post_v2_with_header(
             ACCOUNT,
@@ -910,13 +971,13 @@ fn claim_admission_session_only_cap_drains_and_preserves_membership() {
             &mut f,
             "SELECT count(*) FROM v3_claim_batches WHERE state=3"
         ),
-        [[Some("64".into())]]
+        [[Some("1".into())]]
     );
-    assert_eq!(
-        rows(&mut f, "SELECT object_id FROM v3_open_claims"),
-        [[Some(hex(&[65; 16]))]]
-    );
-    assert_eq!(claim(&f, 66, 1).json().unwrap()["code"], "object_exists");
+    f.assert_active_directory(63);
+    refused(claim(&f, 65, 2), "object_exists");
+    refused(claim(&f, 65, 100), "object_exists");
+    ok(claim(&f, 65, 65));
+    f.assert_active_directory(64);
 }
 
 #[test]

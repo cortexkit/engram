@@ -247,8 +247,23 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
     {
         return invalid();
     }
-    s.check_claim_capacity(key)?;
+    let mut active = s.open_batches()?;
+    check_open_claim_capacity(key, &active)?;
     let mut bytes = 0;
+    let mut overlapping = BTreeSet::new();
+    // The directory includes resolving batches because their claims still
+    // protect object IDs. Historical batches are not checked for overlap.
+    for &k in &active {
+        let batch = s.batch_snapshot(k)?.ok_or(Refusal::SetCorrupt)?;
+        for claim in &batch.claims {
+            if claims
+                .binary_search_by_key(&claim.object_id, |c| c.object_id)
+                .is_ok()
+            {
+                overlapping.insert(claim.object_id);
+            }
+        }
+    }
     for c in &claims {
         if key.domain == Domain::Publish
             && !crate::cloud::gateway::is_publication_object_type(c.object_type)
@@ -258,7 +273,7 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         if active_deletion(s, c.object_id)? {
             return Err(Refusal::ObjectBeingDeleted);
         }
-        if s.uncharged(c.object_id)? || s.open_claim(c.object_id)? {
+        if s.uncharged(c.object_id)? || overlapping.contains(&c.object_id) {
             return Err(Refusal::ObjectExists);
         }
         bytes = add(bytes, c.wire_len)?;
@@ -274,7 +289,12 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         state: BatchState::Open,
         named_seq: 0,
     };
-    let mut effects = vec![batch_effect(s, vec![batch], vec![])?];
+    active.insert(key);
+    let mut effects = vec![Effect::Batches {
+        put: vec![batch],
+        remove: vec![],
+        open: active,
+    }];
     if let Some(mut p) = reservation {
         p.unspent = p
             .unspent

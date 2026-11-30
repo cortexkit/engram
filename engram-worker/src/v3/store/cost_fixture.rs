@@ -87,27 +87,24 @@ pub(in crate::v3) fn seed<B: SqlBackend>(
                     now + 900_000,
                 ),
             ];
-            for i in 0..if history { 30 } else { 1 } {
-                let owner = if i < 15 { RECENT_COMMIT } else { RECENT_EXPIRY };
-                put.extend([
-                    batch(
-                        2 + 2 * i,
-                        Domain::Publish,
-                        owner,
-                        SeqKey::BatchSeq(u64::from(i % 15)),
-                        BatchState::Resolving,
-                        resolving_at,
-                    ),
-                    batch(
-                        3 + 2 * i,
-                        Domain::Session,
-                        id_at(500_000 + i),
-                        SeqKey::ClientKey([0x95; 16]),
-                        BatchState::Resolving,
-                        resolving_at,
-                    ),
-                ]);
-            }
+            put.extend([
+                batch(
+                    2,
+                    Domain::Publish,
+                    RECENT_COMMIT,
+                    SeqKey::BatchSeq(0),
+                    BatchState::Resolving,
+                    resolving_at,
+                ),
+                batch(
+                    3,
+                    Domain::Session,
+                    id_at(500_000),
+                    SeqKey::ClientKey([0x95; 16]),
+                    BatchState::Resolving,
+                    resolving_at,
+                ),
+            ]);
             let mut registers = store.registers()?;
             let claimed_objects = put.len() as u64;
             let claimed_bytes = put.iter().map(|b| b.claims[0].wire_len).sum::<u64>();
@@ -117,8 +114,30 @@ pub(in crate::v3) fn seed<B: SqlBackend>(
             registers.claimed_objects += claimed_objects;
             registers.pending_claim_objects += claimed_objects;
             effects.push(Effect::Registers(registers));
+            let open = put.iter().map(|b| b.key).collect();
+            // Resolving uploads are live work that must block overlapping claims.
+            // Grow only terminal batch history so both fixtures have the same live work.
+            if history {
+                for i in 0..29 {
+                    for (domain, seq_key, n) in [
+                        (Domain::Publish, SeqKey::BatchSeq(0), 4 + 2 * i),
+                        (Domain::Session, SeqKey::ClientKey([0x95; 16]), 5 + 2 * i),
+                    ] {
+                        let mut terminal = batch(
+                            n,
+                            domain,
+                            id_at(600_000 + i),
+                            seq_key,
+                            BatchState::Resolved,
+                            resolving_at,
+                        );
+                        terminal.settlements = vec![Settlement::Refunded];
+                        put.push(terminal);
+                    }
+                }
+            }
             effects.push(Effect::Batches {
-                open: put.iter().map(|b| b.key).collect(),
+                open,
                 put,
                 remove: vec![],
             });

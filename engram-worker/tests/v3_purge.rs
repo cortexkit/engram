@@ -882,6 +882,10 @@ fn genesis_after_old_claim_purge_starts_with_no_claim_expiry() {
         panic!("old claim was not admitted");
     };
     assert_eq!(a.query("SELECT state FROM v3_claim_batches")[0]["state"], 0);
+    assert_eq!(
+        a.hook(json!({"operation":"check_active_batch_directory"})),
+        json!({"active":1})
+    );
     // Give the old incarnation a nonzero mark so re-enrollment must discard it.
     a.sql(format!(
         "UPDATE v2_registers SET claim_expiry_high_water={expires_at} WHERE id=1"
@@ -896,6 +900,10 @@ fn genesis_after_old_claim_purge_starts_with_no_claim_expiry() {
     expect(&a.genesis(), 200);
     assert_eq!(register(&a)["claim_expiry_high_water"], 0);
     assert_eq!(a.count("v3_claim_batches"), 0);
+    assert_eq!(
+        a.hook(json!({"operation":"check_active_batch_directory"})),
+        json!({"active":0})
+    );
 
     a.fixture(json!({"action":"manual","on":true}));
     let record = control::sign_record(

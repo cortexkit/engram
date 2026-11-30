@@ -153,6 +153,7 @@ enum Command {
         paused: bool,
     },
     StoreConformance,
+    CheckActiveBatchDirectory,
     SeedRequestCost {
         history: bool,
         device: engram_core::cloud::v3::Id,
@@ -224,6 +225,12 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                 }
                 Command::ManualAlarms { paused } => account.pause_test_alarms(paused).await?,
                 Command::StoreConformance => return super::store::conformance_response(rows),
+                Command::CheckActiveBatchDirectory => {
+                    let active = super::store::SqlStore::existing(rows)
+                        .check_active_directory()
+                        .map_err(|e| worker::Error::RustError(e.code().into()))?;
+                    return Response::from_json(&serde_json::json!({"active": active}));
+                }
                 Command::SeedRequestCost {
                     history,
                     device,

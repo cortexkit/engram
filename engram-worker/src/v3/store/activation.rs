@@ -13,10 +13,6 @@ pub(super) const INDEXES: &[(&str, &str)] = &[
         "v3_claim_batches_state_domain_expires_at",
         "v3_claim_batches(state,domain,expires_at)",
     ),
-    (
-        "v3_claim_batches_state_domain_owner",
-        "v3_claim_batches(state,domain,owner)",
-    ),
     ("v3_uncharged_min_deadline", "v3_uncharged(min_deadline)"),
     ("v3_uncharged_first_id", "v3_uncharged(first_id)"),
 ];
@@ -88,6 +84,25 @@ fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64, now: u64) 
             Ok(())
         }).map_err(storage)?;
     }
+    // Older accounts may not have opened a session yet. Prepare those tables
+    // before dispatch so session requests and alarms don't repeat the DDL.
+    let session_tables = store
+        .query::<serde::de::IgnoredAny>(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN
+             ('v3_session_headers','v3_session_indexes','v3_session_index_chunks')",
+            &[],
+        )
+        .map_err(storage)?;
+    if session_tables.len() != super::super::sessions::SCHEMA.len() {
+        store
+            .transaction(|| {
+                for sql in super::super::sessions::SCHEMA {
+                    store.exec(sql, &[])?;
+                }
+                Ok(())
+            })
+            .map_err(storage)?;
+    }
     Ok(())
 }
 
@@ -101,8 +116,6 @@ fn has_column<B: SqlBackend>(store: &SqlStore<'_, B>, table: &str, column: &str)
 }
 
 fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
-    // Deploy the backfill and the writers that maintain these derived values
-    // together. The claim membership and deadlines are authoritative only with those writers.
     for statement in SCHEMA {
         store.exec(statement, &[])?;
     }
@@ -127,7 +140,6 @@ fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
             &[],
         )?;
     }
-    backfill_open_claims(store)?;
     backfill_uncharged(store)?;
     store.exec(
         "ALTER TABLE v2_registers ADD COLUMN claim_expiry_high_water INTEGER NOT NULL DEFAULT 0",
@@ -136,32 +148,6 @@ fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
     store.exec(
         "UPDATE v2_registers SET claim_expiry_high_water=MAX(?,COALESCE((SELECT MAX(expires_at) FROM v3_claim_batches),0)) WHERE id=1",
         &[number(floor)?],
-    )
-}
-
-fn backfill_open_claims<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
-    store.exec("DELETE FROM v3_open_claims", &[])?;
-    store.visit_records(
-        "(SELECT state,domain,owner,seq_key,claims AS payload FROM v3_claim_batches)",
-        &[
-            ("domain", KeyColumn::Number),
-            ("owner", KeyColumn::BlobA),
-            ("seq_key", KeyColumn::BlobB),
-        ],
-        "state IN (0,2)",
-        &[],
-        |payload| {
-            let batch: Batch = store.decode_record(payload)?;
-            for claims in batch.claims.chunks(SQL_BIND_PARAM_CAP) {
-                let args: Vec<_> = claims.iter().map(|claim| blob(claim.object_id)).collect();
-                let slots = vec!["(?)"; args.len()].join(",");
-                store.exec(
-                    &format!("INSERT INTO v3_open_claims(object_id) VALUES {slots} ON CONFLICT(object_id) DO NOTHING"),
-                    &args,
-                )?;
-            }
-            Ok(())
-        },
     )
 }
 
@@ -298,7 +284,6 @@ mod tests {
         store
             .apply(&[Effect::Registers(Registers::default())])
             .unwrap();
-        store.exec("DROP TABLE v3_open_claims", &[]).unwrap();
         store
             .exec(
                 "INSERT INTO v3_uncharged(chunk,bytes) VALUES(0,?)",
@@ -312,7 +297,6 @@ mod tests {
         assert!(activate_claim_schema(&rows, 100).is_err());
         assert!(!has_column(&store, "v3_uncharged", "min_deadline").unwrap());
         assert!(!has_column(&store, "v2_registers", "claim_expiry_high_water").unwrap());
-        assert!(store.exec("DELETE FROM v3_open_claims", &[]).is_err());
 
         store
             .exec("DELETE FROM v3_uncharged WHERE chunk=1", &[])
