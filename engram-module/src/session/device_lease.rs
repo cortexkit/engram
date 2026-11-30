@@ -3,7 +3,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -18,6 +21,7 @@ type Registry = HashMap<Key, Arc<Mutex<DeviceLease>>>;
 static LEASES: OnceLock<Mutex<Registry>> = OnceLock::new();
 static INSTANCE: OnceLock<[u8; 16]> = OnceLock::new();
 static ADMISSION: OnceLock<Mutex<AdmissionCache>> = OnceLock::new();
+const CLOCK_STEP_TOLERANCE: Duration = Duration::from_secs(5);
 
 type SessionKey = ([u8; 16], [u8; 16], [u8; 16], [u8; 16]);
 
@@ -30,18 +34,35 @@ struct AdmissionCache {
 }
 
 struct Admission {
+    grant: Arc<DeviceGrant>,
     expires: Option<Instant>,
     bound: HashMap<[u8; 16], GrantTime>,
 }
 
+struct DeviceGrant {
+    term: u64,
+    acquired: Instant,
+    invalidated: AtomicBool,
+}
+
+impl DeviceGrant {
+    fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Relaxed);
+    }
+
+    fn valid(&self) -> bool {
+        !self.invalidated.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone, Copy)]
-struct GrantTime {
+pub(crate) struct GrantTime {
     wall_ms: u64,
-    instant: Instant,
+    pub(crate) instant: Instant,
 }
 
 impl GrantTime {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         #[cfg(test)]
         if let Some((wall_ms, instant)) = TEST_ADMISSION_CLOCK.get() {
             return Self { wall_ms, instant };
@@ -60,7 +81,7 @@ impl GrantTime {
             .instant
             .saturating_duration_since(self.instant)
             .as_millis();
-        wall_ms.abs_diff(elapsed_ms as i128) > 5_000
+        wall_ms.abs_diff(elapsed_ms as i128) > CLOCK_STEP_TOLERANCE.as_millis()
     }
 }
 
@@ -129,6 +150,29 @@ pub(crate) fn forget_account(account: [u8; 16], device: [u8; 16]) {
     }
 }
 
+pub(crate) fn refuse_term(
+    base_url: &str,
+    account: [u8; 16],
+    device: [u8; 16],
+    instance: [u8; 16],
+    term: u64,
+    sent: Instant,
+) {
+    let Some(admission) = ADMISSION.get() else {
+        return;
+    };
+    let cache = admission.lock().expect("admission cache");
+    let key = (base_url.to_owned(), account, device, instance);
+    if let Some(admission) = cache.grants.get(&key) {
+        let grant = &admission.grant;
+        // The device mutex may be held by the caller. Share the invalidation
+        // with admission immediately, and ignore replies sent before a re-acquire.
+        if grant.term == term && grant.acquired <= sent {
+            grant.invalidate();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn bind_fixture(
     target: &CloudTarget,
@@ -140,15 +184,24 @@ pub(crate) fn bind_fixture(
     // as a successful device lease and bind, without a network transport.
     let runtime = runtime(target, account, device);
     let mut lease = runtime.lock().unwrap();
+    let started = GrantTime::now();
+    if lease.grant.is_none() {
+        lease.grant = Some(Arc::new(DeviceGrant {
+            term: 1,
+            acquired: started.instant,
+            invalidated: AtomicBool::new(false),
+        }));
+    }
     lease.term = 1;
-    lease.expires = Some(Instant::now() + Duration::from_secs(60));
+    lease.renewed_at = Some(started);
+    lease.expires = Some(started.instant + Duration::from_secs(60));
     lease.bindings.insert(
         session,
         Binding {
             generation: 1,
             term: 1,
             acquire_id: [0; 16],
-            granted: GrantTime::now(),
+            granted: started,
         },
     );
     lease.publish();
@@ -160,24 +213,28 @@ pub(crate) fn admits(account: [u8; 16], device: [u8; 16], session: [u8; 16]) -> 
         .get_or_init(Default::default)
         .lock()
         .expect("admission cache");
+    let now = GrantTime::now();
     !cache.clock_refusals.contains(&key)
-        && cache
-            .bindings(key)
-            .any(|(expires, _)| expires.is_some_and(|at| Instant::now() < at))
+        && cache.bindings(key).any(|(admission, granted)| {
+            if granted.clock_stepped(now) {
+                admission.grant.invalidate();
+            }
+            admission.grant.valid() && admission.expires.is_some_and(|at| now.instant < at)
+        })
 }
 
 impl AdmissionCache {
     fn bindings(
         &self,
         (account, device, instance, session): SessionKey,
-    ) -> impl Iterator<Item = (Option<Instant>, GrantTime)> + '_ {
+    ) -> impl Iterator<Item = (&Admission, GrantTime)> + '_ {
         self.grants
             .iter()
             .filter_map(move |((_, a, d, i), admission)| {
                 if (*a, *d, *i) != (account, device, instance) {
                     return None;
                 }
-                Some((admission.expires, *admission.bound.get(&session)?))
+                Some((admission, *admission.bound.get(&session)?))
             })
     }
 }
@@ -208,12 +265,15 @@ pub(crate) fn check_door_grant(
     let now = GrantTime::now();
     let mut live = false;
     let mut refused = false;
-    for (expires, granted) in cache.bindings(key) {
-        if deadline.is_none_or(|deadline| now.wall_ms >= deadline) || granted.clock_stepped(now) {
-            refused = true;
-            break;
+    for (admission, granted) in cache.bindings(key) {
+        let stepped = granted.clock_stepped(now);
+        if stepped {
+            admission.grant.invalidate();
         }
-        live |= expires.is_some_and(|expires| now.instant < expires);
+        if stepped || deadline.is_none_or(|deadline| now.wall_ms >= deadline) {
+            refused = true;
+        }
+        live |= admission.grant.valid() && admission.expires.is_some_and(|at| now.instant < at);
     }
     if refused {
         cache.clock_refusals.insert(key);
@@ -261,9 +321,10 @@ pub(crate) enum BindMode {
 pub(crate) struct DeviceLease {
     key: Option<Key>,
     term: u64,
+    grant: Option<Arc<DeviceGrant>>,
     expires: Option<Instant>,
     renew_at: Option<Instant>,
-    renewed_at: Option<Instant>,
+    renewed_at: Option<GrantTime>,
     bindings: HashMap<[u8; 16], Binding>,
     pub(crate) receipts: Receipts,
     pub(crate) upload_metadata: HashMap<[u8; 16], ([u8; 16], Vec<u8>)>,
@@ -324,6 +385,10 @@ fn invalid(message: &str) -> CloudError {
     CloudError::Http(message.into())
 }
 
+fn inactive() -> CloudError {
+    CloudError::Rejected(409, "{\"code\":\"device_lease_not_active\"}".into())
+}
+
 pub(crate) fn busy(unuploaded: u64, written_at: Option<u64>, now: u64) -> bool {
     unuploaded > 0 || written_at.is_some_and(|at| now.saturating_sub(at) < 30 * 60 * 1000)
 }
@@ -335,7 +400,30 @@ impl DeviceLease {
     }
 
     fn live(&self) -> bool {
-        self.expires.is_some_and(|at| Instant::now() < at)
+        self.live_at(GrantTime::now())
+    }
+
+    fn live_at(&self, now: GrantTime) -> bool {
+        if let Some(grant) = &self.grant {
+            if self.renewed_at.is_some_and(|at| at.clock_stepped(now)) {
+                grant.invalidate();
+            }
+            grant.valid() && self.expires.is_some_and(|at| now.instant < at)
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(grant) = self.grant.take() {
+            grant.invalidate();
+        }
+        self.expires = None;
+        self.renew_at = None;
+        self.renewed_at = None;
+        self.bindings.clear();
+        self.upload_metadata.clear();
+        self.publish();
     }
 
     /// Whether the cloud row still names this device as holder at this
@@ -360,8 +448,9 @@ impl DeviceLease {
     /// request, so the cloud refuses the release if anyone has rebound the
     /// container since.
     pub(crate) fn can_release(&self, session: [u8; 16], term: u64) -> bool {
-        self.bindings.get(&session).is_some_and(|b| b.term == term)
-            || (self.live() && self.term == term)
+        (self.live() && self.term == term)
+            || (self.grant.as_ref().is_some_and(|grant| grant.valid())
+                && self.bindings.get(&session).is_some_and(|b| b.term == term))
     }
 
     fn publish(&self) {
@@ -374,12 +463,17 @@ impl DeviceLease {
                 .get_or_init(Default::default)
                 .lock()
                 .expect("admission cache");
+            let Some(grant) = &self.grant else {
+                cache.grants.remove(key);
+                return;
+            };
             if let Some(session) = rebound {
                 cache.clock_refusals.remove(&(key.1, key.2, key.3, session));
             }
             cache.grants.insert(
                 key.clone(),
                 Admission {
+                    grant: grant.clone(),
                     expires: self.expires,
                     bound: self
                         .bindings
@@ -392,13 +486,21 @@ impl DeviceLease {
         }
     }
 
-    fn observe(&mut self, reply: DeviceLeaseReply, started: Instant) -> Result<(), CloudError> {
+    fn observe(&mut self, reply: DeviceLeaseReply, started: GrantTime) -> Result<(), CloudError> {
         if reply.instance_id.0 != instance_id() {
             return Err(invalid("device lease reply names another instance"));
         }
-        if self.term != reply.term || !self.live() {
-            self.bindings.clear();
-            self.upload_metadata.clear();
+        if self.grant.is_none() {
+            self.grant = Some(Arc::new(DeviceGrant {
+                term: reply.term,
+                acquired: started.instant,
+                invalidated: AtomicBool::new(false),
+            }));
+        } else if self.term != reply.term {
+            return Err(invalid("renewal reply names another term"));
+        }
+        for binding in self.bindings.values_mut() {
+            binding.granted = started;
         }
         self.term = reply.term;
         let lifetime = Duration::from_millis(
@@ -407,8 +509,8 @@ impl DeviceLease {
                 .saturating_sub(reply.renewed_at)
                 .min(60_000),
         );
-        self.expires = Some(started + lifetime);
-        self.renew_at = Some(started + lifetime / 3);
+        self.expires = Some(started.instant + lifetime.saturating_sub(CLOCK_STEP_TOLERANCE));
+        self.renew_at = Some(started.instant + lifetime / 3);
         self.renewed_at = Some(started);
         self.publish();
         Ok(())
@@ -422,9 +524,8 @@ impl DeviceLease {
         if self.live() {
             return Ok(());
         }
-        self.bindings.clear();
-        self.publish();
-        let started = Instant::now();
+        self.clear();
+        let started = GrantTime::now();
         let reply = target.v3_session_request(
             account,
             &serde_json::json!({
@@ -441,61 +542,78 @@ impl DeviceLease {
         target: &CloudTarget,
         account: [u8; 16],
     ) -> Result<Duration, CloudError> {
-        if !self.live() {
-            self.bindings.clear();
-            return Err(CloudError::Rejected(
-                409,
-                "{\"code\":\"device_lease_not_active\"}".into(),
-            ));
+        let started = GrantTime::now();
+        if !self.live_at(started) {
+            self.clear();
+            return Err(inactive());
         }
-        if self.renew_at.is_none_or(|at| Instant::now() >= at) {
-            let started = Instant::now();
+        if self.renew_at.is_none_or(|at| started.instant >= at) {
             let reply = target.v3_session_request(account, &serde_json::json!({
                 "operation":"v3.device_lease_renew", "term":self.term, "instance_id":Hex(instance_id())
             }))?;
+            // Check the previous clock anchor before replacing it with the
+            // grant's timestamp. Another thread may also have refused it.
+            self.live();
             self.observe(
                 serde_json::from_value(reply).map_err(|_| invalid("invalid renewal reply"))?,
                 started,
             )?;
         }
-        Ok(self
-            .expires
-            .unwrap()
-            .saturating_duration_since(Instant::now()))
+        let now = GrantTime::now();
+        if !self.live_at(now) {
+            self.clear();
+            return Err(inactive());
+        }
+        Ok(self.expires.unwrap().saturating_duration_since(now.instant))
     }
 
     pub(crate) fn writer(&self) -> Result<(u64, [u8; 16]), CloudError> {
         if !self.live() {
-            return Err(CloudError::Rejected(
-                409,
-                "{\"code\":\"device_lease_not_active\"}".into(),
-            ));
+            return Err(inactive());
         }
         Ok((self.term, instance_id()))
     }
 
     pub(crate) fn next_renewal(&self) -> Duration {
         self.renew_at
-            .map(|at| at.saturating_duration_since(Instant::now()))
+            .map(|at| at.saturating_duration_since(GrantTime::now().instant))
             .unwrap_or_default()
     }
 
-    pub(crate) fn traffic(&mut self, started: Instant) {
-        self.traffic_with_bind(started, None);
+    pub(crate) fn renewal_deadline_unix_ms(&self) -> Option<u64> {
+        let renewed = self.renewed_at?;
+        let remaining = self.expires?.saturating_duration_since(renewed.instant);
+        Some(renewed.wall_ms.saturating_add(remaining.as_millis() as u64))
     }
 
-    fn traffic_with_bind(&mut self, started: Instant, rebound: Option<[u8; 16]>) {
-        if self
-            .renewed_at
-            .is_some_and(|at| started.saturating_duration_since(at) >= Duration::from_secs(20))
-        {
+    pub(crate) fn traffic(&mut self, term: u64, started: GrantTime) {
+        if self.grant.as_ref().is_some_and(|grant| {
+            grant.term == term && grant.acquired <= started.instant && grant.valid()
+        }) {
+            self.traffic_with_bind(started, None);
+        }
+    }
+
+    fn traffic_with_bind(&mut self, started: GrantTime, rebound: Option<[u8; 16]>) {
+        // Do not overwrite the clock anchor before checking for a step during
+        // the request. The next bind must first acquire fresh device authority.
+        self.live();
+        if !self.grant.as_ref().is_some_and(|grant| grant.valid()) {
+            return;
+        }
+        if self.renewed_at.is_some_and(|at| {
+            started.instant.saturating_duration_since(at.instant) >= Duration::from_secs(20)
+        }) {
             self.renewed_at = Some(started);
             // A mutation can leave an existing lease unchanged during its first
             // third. Its reply does not carry the renewal timestamp, so only
             // the remaining two thirds are guaranteed from this request's start.
-            self.expires = Some(started + Duration::from_secs(40));
+            self.expires = Some(started.instant + Duration::from_secs(40) - CLOCK_STEP_TOLERANCE);
+            for binding in self.bindings.values_mut() {
+                binding.granted = started;
+            }
         }
-        self.renew_at = Some(started + Duration::from_secs(20));
+        self.renew_at = Some(started.instant + Duration::from_secs(20));
         self.publish_grant(rebound);
     }
 
@@ -511,10 +629,12 @@ impl DeviceLease {
     }
 
     pub(crate) fn acquire_id(&self, session: [u8; 16]) -> Option<[u8; 16]> {
+        self.grant.as_ref().filter(|grant| grant.valid())?;
         self.bindings.get(&session).map(|b| b.acquire_id)
     }
 
     pub(crate) fn bind_generation(&self, session: [u8; 16]) -> Option<u64> {
+        self.grant.as_ref().filter(|grant| grant.valid())?;
         self.bindings.get(&session).map(|b| b.generation)
     }
 
@@ -532,7 +652,6 @@ impl DeviceLease {
         acquire_id: [u8; 16],
         mode: BindMode,
     ) -> Result<(u64, u64), CloudError> {
-        let granted = GrantTime::now();
         self.acquire(target, account)?;
         let (_, container) = read(target, account, session)?;
         let force = mode == BindMode::Forced;
@@ -586,7 +705,7 @@ impl DeviceLease {
                 expected_bind_gen: replay_gen.unwrap_or(generation),
             }
         };
-        let started = Instant::now();
+        let started = GrantTime::now();
         let response = send(target, account, request);
         let response = match response {
             Err(CloudError::Rejected(_, ref body))
@@ -620,15 +739,20 @@ impl DeviceLease {
                 generation,
                 term: self.term,
                 acquire_id,
-                granted,
+                granted: started,
             },
         );
         self.traffic_with_bind(started, Some(session));
+        let now = GrantTime::now();
+        if !self.live_at(now) {
+            self.clear();
+            return Err(inactive());
+        }
         Ok((
             self.term,
             self.expires
                 .unwrap()
-                .saturating_duration_since(Instant::now())
+                .saturating_duration_since(now.instant)
                 .as_millis() as u64,
         ))
     }
@@ -863,7 +987,7 @@ mod tests {
         let target = CloudTarget::new("http://bind-cache-test".into(), String::new(), None);
         let runtime = runtime(&target, [0xb1; 16], [0xb2; 16]);
         let mut driver = runtime.lock().unwrap();
-        driver.observe(reply(1), Instant::now()).unwrap();
+        driver.observe(reply(1), GrantTime::now()).unwrap();
         assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
         driver.bindings.insert(
             [0xb3; 16],
@@ -881,7 +1005,8 @@ mod tests {
         driver.expires = Some(Instant::now() - Duration::from_millis(1));
         driver.publish();
         assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
-        driver.observe(reply(2), Instant::now()).unwrap();
+        driver.clear();
+        driver.observe(reply(2), GrantTime::now()).unwrap();
         assert!(driver.bindings.is_empty());
         assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
         driver.bindings.insert(
@@ -900,24 +1025,266 @@ mod tests {
 
     #[test]
     fn f1_traffic_reply_keeps_only_guaranteed_remaining_lease() {
-        let started = Instant::now();
+        let started = GrantTime::now();
         let mut driver = DeviceLease::default();
         driver.observe(reply(1), started).unwrap();
-        driver.traffic(started + Duration::from_secs(30));
-        assert_eq!(driver.expires, Some(started + Duration::from_secs(70)));
+        driver.traffic(1, later(started, 30_000));
+        assert_eq!(driver.expires, Some(later(started, 65_000).instant));
     }
 
     #[test]
     fn f1_renew_after_third_lifetime_without_traffic() {
-        let started = Instant::now();
+        let started = GrantTime::now();
         let mut driver = DeviceLease::default();
         driver.observe(reply(1), started).unwrap();
-        assert_eq!(driver.renew_at, Some(started + Duration::from_secs(20)));
-        driver.traffic(started + Duration::from_secs(10));
-        assert_eq!(driver.renew_at, Some(started + Duration::from_secs(30)));
-        assert_eq!(driver.expires, Some(started + Duration::from_secs(60)));
-        driver.traffic(started + Duration::from_secs(30));
-        assert_eq!(driver.expires, Some(started + Duration::from_secs(70)));
-        assert_eq!(driver.renew_at, Some(started + Duration::from_secs(50)));
+        assert_eq!(driver.renew_at, Some(later(started, 20_000).instant));
+        driver.traffic(1, later(started, 10_000));
+        assert_eq!(driver.renew_at, Some(later(started, 30_000).instant));
+        assert_eq!(driver.expires, Some(later(started, 55_000).instant));
+        driver.traffic(1, later(started, 30_000));
+        assert_eq!(driver.expires, Some(later(started, 65_000).instant));
+        assert_eq!(driver.renew_at, Some(later(started, 50_000).instant));
+    }
+
+    fn later(started: GrantTime, elapsed_ms: u64) -> GrantTime {
+        GrantTime {
+            wall_ms: started.wall_ms + elapsed_ms,
+            instant: started.instant + Duration::from_millis(elapsed_ms),
+        }
+    }
+
+    struct Clock(GrantTime);
+
+    impl Clock {
+        fn start() -> Self {
+            let clock = Self(GrantTime::now());
+            clock.set(0, 0, 0);
+            clock
+        }
+
+        fn set(&self, wall_ms: u64, monotonic_ms: u64, worker_ms: u64) {
+            TEST_ADMISSION_CLOCK.set(Some((
+                self.0.wall_ms + wall_ms,
+                later(self.0, monotonic_ms).instant,
+            )));
+            crate::cloud::SESSION_TEST_NOW_MS.set(Some(self.0.wall_ms + worker_ms));
+        }
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            TEST_ADMISSION_CLOCK.set(None);
+            crate::cloud::SESSION_TEST_NOW_MS.set(None);
+        }
+    }
+
+    fn claim(key: [u8; 16]) -> engram_core::cloud::v3::session_wire::Request {
+        engram_core::cloud::v3::session_wire::Request::ClaimBatch {
+            client_key: Hex(key),
+            claims: vec![engram_core::client_ops::PublishClaim {
+                object_id: key,
+                object_type: engram_core::envelope::ObjectType::Chunk as u8,
+                wire_len: 128,
+                wire_b3: [1; 32],
+            }],
+        }
+    }
+
+    fn send_mutation(
+        target: &CloudTarget,
+        account: [u8; 16],
+        session: [u8; 16],
+        term: u64,
+        request: engram_core::cloud::v3::session_wire::Request,
+    ) -> Result<serde_json::Value, CloudError> {
+        use engram_core::cloud::v3::session_wire::Envelope;
+        let body = serde_json::to_value(Envelope {
+            session_ref: Hex(session),
+            term,
+            instance_id: Hex(instance_id()),
+            request,
+        })
+        .unwrap();
+        target.v3_session_request(account, &body)
+    }
+
+    fn with_bound_session(
+        session: [u8; 16],
+        test: impl FnOnce(&crate::EngramState, &CloudTarget, Clock),
+    ) {
+        use crate::test_support::{
+            kdf, session_fix_acquire, session_fix_worker, SESSION_FIX_TESTS,
+        };
+        let _kdf_slot = kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_worker, path, state, target, _) =
+            session_fix_worker(session).expect("Worker runtime");
+        let _path = super::super::TestDirectory(path);
+        let clock = Clock::start();
+        session_fix_acquire(&state, &target, session);
+        test(&state, &target, clock);
+    }
+
+    fn assert_inactive<T: std::fmt::Debug>(reply: Result<T, CloudError>) {
+        assert!(
+            matches!(&reply, Err(CloudError::Rejected(409, body))
+            if serde_json::from_str::<serde_json::Value>(body)
+                .is_ok_and(|v| v["code"] == "device_lease_not_active")),
+            "{reply:?}"
+        );
+    }
+
+    fn mutation_refusal_clears_term(
+        session: [u8; 16],
+        request: engram_core::cloud::v3::session_wire::Request,
+    ) {
+        with_bound_session(session, |state, target, clock| {
+            let keys = state.enrollment().unwrap();
+            let account = keys.account_id;
+            let runtime = target.session_runtime(account).unwrap();
+            clock.set(0, 0, 61_000);
+            let old = runtime.lock().unwrap().writer().unwrap().0;
+            assert_inactive(send_mutation(
+                target,
+                account,
+                session,
+                old,
+                request.clone(),
+            ));
+            assert_inactive(runtime.lock().unwrap().writer());
+            assert!(!admits(account, keys.device_pseudonym, session));
+            let (new, _) = runtime
+                .lock()
+                .unwrap()
+                .bind(target, account, session, [2; 16], BindMode::Ordinary)
+                .unwrap();
+            assert_eq!(new, old + 1);
+            assert_inactive(send_mutation(target, account, session, old, request));
+            assert_eq!(
+                runtime.lock().unwrap().writer().unwrap().0,
+                new,
+                "an old term's refusal must not clear the new lease"
+            );
+            send_mutation(target, account, session, new, claim([3; 16])).unwrap();
+        });
+    }
+
+    #[test]
+    fn claim_refusal_clears_cached_device_term() {
+        mutation_refusal_clears_term(*b"lease-claim-loss", claim([4; 16]));
+    }
+
+    #[test]
+    fn index_refusal_clears_cached_device_term() {
+        use engram_core::cloud::v3::session_wire::Request;
+        mutation_refusal_clears_term(
+            *b"lease-index-loss",
+            Request::IndexFinalize {
+                index_id: Hex([4; 16]),
+            },
+        );
+    }
+
+    fn clock_step_reacquires(session: [u8; 16], elapsed: u64, expired: bool) {
+        with_bound_session(session, |state, target, clock| {
+            let keys = state.enrollment().unwrap();
+            let account = keys.account_id;
+            let before = read(target, account, session).unwrap().1.unwrap();
+            let runtime = target.session_runtime(account).unwrap();
+            clock.set(elapsed, 0, elapsed);
+            if !expired {
+                // A step detected at the door must survive the wall clock
+                // correcting itself before the writer retries the bind.
+                assert!(matches!(
+                    check_door_grant(
+                        account,
+                        keys.device_pseudonym,
+                        session,
+                        Some(clock.0.wall_ms + 55_000)
+                    ),
+                    DoorGrant::ClockRefused
+                ));
+                clock.set(0, 0, elapsed);
+            }
+            let (term, _) = runtime
+                .lock()
+                .unwrap()
+                .bind(target, account, session, [2; 16], BindMode::Ordinary)
+                .unwrap();
+            assert_eq!(term, before.holder_term + u64::from(expired));
+            let after = read(target, account, session).unwrap().1.unwrap();
+            assert_eq!(
+                after.holder_lease_expires_at,
+                before.holder_lease_expires_at + elapsed
+            );
+            assert!(admits(account, keys.device_pseudonym, session));
+            send_mutation(target, account, session, term, claim([3; 16])).unwrap();
+        });
+    }
+
+    #[test]
+    fn sleep_past_worker_expiry_binds_at_a_new_term() {
+        clock_step_reacquires(*b"lease-clock-slep", 61_000, true);
+    }
+
+    #[test]
+    fn clock_step_reacquires_and_extends_a_still_live_term() {
+        clock_step_reacquires(*b"lease-clock-live", 10_000, false);
+    }
+
+    #[test]
+    fn local_and_persisted_deadlines_leave_five_second_margin() {
+        let session = *b"lease-clock-rnew";
+        with_bound_session(session, |state, target, clock| {
+            let keys = state.enrollment().unwrap();
+            let account = keys.account_id;
+            let runtime = target.session_runtime(account).unwrap();
+            let store = state.store.as_ref().unwrap();
+            let row = || store.get_lease_state(session).unwrap().unwrap();
+            assert_eq!(
+                runtime.lock().unwrap().expires,
+                Some(later(clock.0, 55_000).instant)
+            );
+            assert_eq!(
+                row().renewal_deadline_unix_ms,
+                Some(clock.0.wall_ms + 55_000)
+            );
+
+            clock.set(24_000, 20_000, 20_000);
+            let outcome = state.drive_session_scheduler_tick(store, vec![row()], target, &mut None);
+            assert!(matches!(
+                outcome,
+                crate::session::renewal::Outcome::Scheduled { .. }
+            ));
+            assert_eq!(
+                runtime.lock().unwrap().expires,
+                Some(later(clock.0, 75_000).instant)
+            );
+            let deadline = row().renewal_deadline_unix_ms;
+            assert_eq!(deadline, Some(clock.0.wall_ms + 79_000));
+        });
+    }
+
+    #[test]
+    fn renewal_reanchors_the_binding_clock_check() {
+        let clock = Clock::start();
+        let target = CloudTarget::new("http://renewal-clock-test".into(), String::new(), None);
+        let (account, device, session) = ([0xc1; 16], [0xc2; 16], [0xc3; 16]);
+        bind_fixture(&target, account, device, session);
+        clock.set(24_000, 20_000, 20_000);
+        let runtime = runtime(&target, account, device);
+        let mut lease = runtime.lock().unwrap();
+        lease.observe(reply(1), GrantTime::now()).unwrap();
+        let deadline = lease.renewal_deadline_unix_ms();
+
+        // The wall clock is now eight seconds ahead of the first grant
+        // but only four ahead of the renewal, so the renewed bind is live.
+        clock.set(29_000, 21_000, 21_000);
+        assert!(matches!(
+            check_door_grant(account, device, session, deadline),
+            DoorGrant::Live
+        ));
     }
 }

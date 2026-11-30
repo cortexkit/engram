@@ -1475,7 +1475,7 @@ impl CloudTokenCasPublisher<'_> {
             .iter()
             .filter_map(|id| held.get(id).cloned())
             .collect();
-        let started = std::time::Instant::now();
+        let started = super::device_lease::GrantTime::now();
         let reply = super::device_lease::send(
             &self.target,
             self.account_id,
@@ -1504,7 +1504,7 @@ impl CloudTokenCasPublisher<'_> {
                     .map_err(upload_cloud_error)?
                     .lock()
                     .expect("device lease")
-                    .traffic(started);
+                    .traffic(term, started);
                 let history =
                     self.writer_history_receipt(&request, previous.as_ref(), hash, closure_digest);
                 self.record_v3_cas(&request, history.as_ref())
