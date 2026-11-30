@@ -325,9 +325,16 @@ fn backup_wipe_then_first_publish_starts_at_rank_one_with_no_source() {
 
         proxy.take_requests();
         let prompts_before = support::prompt_events(&daemon.operator_events).len();
-        let wiped = call(&mut stream, route, "engram.backup_wipe", json!({"workerUrl":proxy.url(),"accountJwt":jwt}), true).await;
+        let wipe_params = json!({"workerUrl":proxy.url(),"accountJwt":jwt});
+        let started = call(&mut stream, route, "engram.backup_wipe", wipe_params.clone(), true).await;
+        // The first backup's upload receipts are still valid, so the cloud
+        // holds v3 closed until they expire; finishing is a resume of the
+        // same recorded wipe, which must not ask the person again.
+        assert_eq!(started["result"]["status"], "draining", "{started}");
+        drain_backup_wipe(&worker, account, started["result"]["readyAtMs"].as_u64().unwrap());
+        let wiped = call(&mut stream, route, "engram.backup_wipe", wipe_params, true).await;
         assert_eq!(wiped["result"]["wiped"], true, "{wiped}");
-        assert_eq!(wiped["result"]["resumed"], false, "{wiped}");
+        assert_eq!(wiped["result"]["resumed"], true, "{wiped}");
         let prompts = support::prompt_events(&daemon.operator_events);
         assert_eq!(prompts.len(), prompts_before + 1, "the wipe must ask the person first");
         assert!(prompts.last().unwrap().to_string().contains("conversation-stream"), "{:?}", prompts.last());
