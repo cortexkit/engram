@@ -77,6 +77,12 @@ pub struct EnrollmentIntentRow {
     pub expires_at: i64,
 }
 
+fn empty_root_set_bytes() -> Vec<u8> {
+    engram_core::roots::RootSet::default()
+        .canonical_bytes()
+        .expect("the empty root set is always canonical")
+}
+
 impl EngramStore {
     /// Replace only the exact witness that recovery has ruled out on the verified chain.
     pub fn replace_pending_recovery_rekey_record(
@@ -101,13 +107,32 @@ impl EngramStore {
         Ok(())
     }
 
-    /// A root set installed or advanced since promotion must not be replaced by an older transfer.
-    pub fn put_enrollment_roots_if_missing(&self, roots: &[u8]) -> Result<(), EngramStoreError> {
+    /// A read must not install an empty fallback while enrollment is pending,
+    /// or overwrite roots installed after the read.
+    pub fn cache_empty_root_set(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO root_store(id, roots_blob, updated_at)
+                 SELECT 1, ?1, unixepoch()
+                 WHERE NOT EXISTS (SELECT 1 FROM pending_enrollment WHERE id=1)
+                 ON CONFLICT(id) DO NOTHING",
+                params![empty_root_set_bytes()],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Replace a missing set or a legacy empty fallback, but preserve a
+    /// non-empty set installed or advanced since the keystore was promoted.
+    pub fn resume_enrollment_roots(&self, roots: &[u8]) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO root_store(id, roots_blob, updated_at) VALUES(1, ?1, unixepoch())
-                 ON CONFLICT(id) DO NOTHING",
-                params![roots],
+                 ON CONFLICT(id) DO UPDATE
+                   SET roots_blob=excluded.roots_blob, updated_at=excluded.updated_at
+                   WHERE root_store.roots_blob=?2 AND root_store.roots_blob<>excluded.roots_blob",
+                params![roots, empty_root_set_bytes()],
             )?;
             Ok(())
         })?;

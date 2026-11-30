@@ -1116,6 +1116,12 @@ impl EngramState {
                 "enrollment_rejected".into(),
                 "the cloud control chain does not contain this device at its head".into(),
             ))?;
+        if !engram_core::account::bmks_cover_epochs(&transfer.bmks, cloud_roster.key_epoch) {
+            return Err((
+                "approval_out_of_date".into(),
+                "the approval is missing committed keys; have the approver re-seal it".into(),
+            ));
+        }
         ks.device_pseudonym = device_pseudonym;
         ks.wrapper_locator = cloud_roster.wrapper_locator;
         ks.control_head = cloud_roster.head;

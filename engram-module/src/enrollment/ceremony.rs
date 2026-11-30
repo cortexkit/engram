@@ -40,9 +40,7 @@ pub(super) fn resume_promoted_request(
     roots: &[u8],
     digest: [u8; 32],
 ) -> Result<(), Refusal> {
-    store
-        .put_enrollment_roots_if_missing(roots)
-        .map_err(store_error)?;
+    store.resume_enrollment_roots(roots).map_err(store_error)?;
     finish_request(store, ceremonies, digest)
 }
 

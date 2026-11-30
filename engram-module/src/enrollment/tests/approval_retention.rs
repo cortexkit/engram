@@ -275,6 +275,24 @@ fn own_rotation_reseals_with_a_fresh_nonce_and_the_joiner_completes() {
             &json!({"confirm": true, "devicePseudonym": hex16(&victim), "workerUrl": f.cloud.url}),
         )
         .unwrap();
+    let join_cloud = TestCloud::start(
+        f.cloud.state.lock().unwrap().chain.clone(),
+        Some(f.request.key),
+    );
+    let joiner = f.request.device.state();
+    let complete = |reply: &Value| {
+        joiner.enroll_complete(&json!({
+            "challengeBlob": f.request.challenge["challengeBlob"],
+            "approveBlob": reply["approveBlob"],
+            "workerUrl": join_cloud.url,
+        }))
+    };
+    let store = joiner.store.as_ref().unwrap();
+    let pending = store.pending_enrollment().unwrap().unwrap();
+    assert_eq!(complete(&dropped).unwrap_err().0, "approval_out_of_date");
+    assert!(joiner.enrollment().is_none());
+    assert_eq!(store.pending_enrollment().unwrap(), Some(pending));
+
     let retry = f.approve(&f.request).unwrap();
     let wire = |reply: &Value| b64url_decode(reply["approveBlob"].as_str().unwrap()).unwrap();
     const NONCE: std::ops::Range<usize> = (8 + 1 + 16 + 5 * 32)..(8 + 1 + 16 + 5 * 32 + 24);
@@ -294,22 +312,11 @@ fn own_rotation_reseals_with_a_fresh_nonce_and_the_joiner_completes() {
         .enrollment_approval(f.request.id(), 0)
         .unwrap()
         .is_none());
-    let join_cloud = TestCloud::start(
-        f.cloud.state.lock().unwrap().chain.clone(),
-        Some(f.request.key),
-    );
-    f.request.device.state().enroll_complete(&json!({
-        "challengeBlob": f.request.challenge["challengeBlob"], "approveBlob": retry["approveBlob"], "workerUrl": join_cloud.url,
-    })).unwrap();
-    assert!(f
-        .request
-        .device
-        .state()
-        .enrollment()
-        .unwrap()
-        .bmks
-        .iter()
-        .any(|(epoch, _)| *epoch == 1));
+    let completed = complete(&retry).unwrap();
+    assert_eq!(completed["epochs"], json!([0, 1]));
+    let keys = joiner.enrollment().unwrap();
+    assert!(keys.bmks.iter().any(|(epoch, _)| *epoch == 1));
+    assert!(store.pending_enrollment().unwrap().is_none());
 }
 
 #[test]

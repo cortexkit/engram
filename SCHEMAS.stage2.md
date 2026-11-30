@@ -94,6 +94,17 @@ sends no new one. A fresh operation asks again. Long or unsafe summaries
 are refused with `invalid_request`, never truncated. Caller-provided values
 are quoted and control, invisible and non-ASCII characters are escaped.
 
+## Join completion
+
+`engram.enroll_complete` with an `approveBlob` verifies the approval against
+the live control chain before installing it. If the approval is out of date,
+the request stays pending. Ask the approver to run `engram.enroll_approve`
+again for the same challenge, then retry completion with the new `approveBlob`.
+
+| Refusal code | Meaning |
+| --- | --- |
+| `approval_out_of_date` | The approval does not provide a backup key for every committed epoch. No enrollment is installed. |
+
 ## Retired entry floors
 
 `engram.retained_entries {}` lists active cloud floors for entries that no

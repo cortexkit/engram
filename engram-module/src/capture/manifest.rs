@@ -824,7 +824,11 @@ impl EngramState {
         let encoded = roots
             .canonical_bytes()
             .map_err(|_| ("roots_invalid".into(), "root set exceeds its bound".into()))?;
-        store.put_root_set(&encoded).map_err(store_error)?;
+        if roots.live.is_empty() && roots.retired.is_empty() {
+            store.cache_empty_root_set().map_err(store_error)?;
+        } else {
+            store.put_root_set(&encoded).map_err(store_error)?;
+        }
         Ok(
             json!({ "version": engram_core::roots::ROOTS_VERSION, "encoded": hex_bytes(&encoded), "live": roots.live.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "tokenHash": hex32(&root.token_hash), "tokenSeq": root.token_seq })).collect::<Vec<_>>(), "retired": roots.retired.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "terminalHeaderHash": hex32(&root.terminal_header_hash), "terminalTokenSeq": root.terminal_token_seq })).collect::<Vec<_>>() }),
         )

@@ -2,21 +2,30 @@ use super::test_cloud::TestCloud;
 use crate::keystore::ceremony::{lock, ITEM};
 use crate::keystore::vault::VaultError;
 use crate::test_support::{ceremony_test_state, ceremony_test_state_at, enrolled_local_state};
-use crate::{decode_blob, decode_fixed_blob, hex16};
+use crate::{decode_blob, decode_fixed_blob, hex16, hex_bytes};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use engram_core::enrollment::EnrollmentRequest;
 use engram_core::{control, roots};
 use serde_json::json;
 
 enum InterruptedBefore {
-    InstallRoots,
+    InstallRoots { legacy_default: bool },
     DeleteRequest,
     EraseRequester,
 }
 
 #[test]
 fn promotion_retries_offline_after_keystore_write() {
-    retry_promotion(InterruptedBefore::InstallRoots);
+    retry_promotion(InterruptedBefore::InstallRoots {
+        legacy_default: false,
+    });
+}
+
+#[test]
+fn promotion_retries_over_a_legacy_default_root_row() {
+    retry_promotion(InterruptedBefore::InstallRoots {
+        legacy_default: true,
+    });
 }
 
 #[test]
@@ -80,7 +89,7 @@ fn retry_promotion(stop: InterruptedBefore) {
     let vault = kf.test_vault();
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
     let (trigger, error) = match stop {
-        InterruptedBefore::InstallRoots => (Some(("INSERT", "root_store")), "store_error"),
+        InterruptedBefore::InstallRoots { .. } => (Some(("INSERT", "root_store")), "store_error"),
         InterruptedBefore::DeleteRequest => (Some(("DELETE", "pending_enrollment")), "store_error"),
         InterruptedBefore::EraseRequester => {
             vault.state().fail_next.push_back((
@@ -102,7 +111,8 @@ fn retry_promotion(stop: InterruptedBefore) {
     assert!(requester.enrollment().is_some());
     assert_eq!(
         store.root_set().unwrap().as_deref(),
-        (!matches!(stop, InterruptedBefore::InstallRoots)).then_some(transfer_roots.as_slice())
+        (!matches!(stop, InterruptedBefore::InstallRoots { .. }))
+            .then_some(transfer_roots.as_slice())
     );
     assert_eq!(
         store.pending_enrollment().unwrap().is_none(),
@@ -113,9 +123,37 @@ fn retry_promotion(stop: InterruptedBefore) {
         db.execute_batch("DROP TRIGGER interrupt_promotion")
             .unwrap();
     }
+    let default_was_persisted = if let InterruptedBefore::InstallRoots { legacy_default } = stop {
+        let empty = roots::RootSet::default().canonical_bytes().unwrap();
+        if legacy_default {
+            store.put_root_set(&empty).unwrap();
+        }
+        let reply = requester.roots(&json!({})).unwrap();
+        assert_eq!(reply["encoded"], hex_bytes(&empty));
+        !legacy_default && store.root_set().unwrap().is_some()
+    } else {
+        false
+    };
     let expected_roots = if matches!(stop, InterruptedBefore::DeleteRequest) {
+        let session_ref = [7; 16];
+        requester
+            .session_register(&json!({"sessionRef": hex16(&session_ref)}))
+            .unwrap();
+        for token_seq in [1, 2] {
+            store
+                .put_session_root(&engram_store::SessionRootRow {
+                    session_ref,
+                    last_verified_token_hash: [token_seq as u8; 32],
+                    token_seq,
+                })
+                .unwrap();
+        }
         let newer = roots_at(2);
-        store.put_root_set(&newer).unwrap();
+        let reply = requester
+            .roots(&json!({"peerRoots": hex_bytes(&newer)}))
+            .unwrap();
+        assert_eq!(reply["encoded"], hex_bytes(&newer));
+        assert_eq!(store.root_set().unwrap().as_deref(), Some(newer.as_slice()));
         newer
     } else {
         transfer_roots
@@ -132,6 +170,7 @@ fn retry_promotion(stop: InterruptedBefore) {
     }
     let store = restarted.store.as_ref().unwrap();
     assert_eq!(store.root_set().unwrap().unwrap(), expected_roots);
+    assert!(!default_was_persisted, "a roots read installed the default");
     assert!(store.pending_enrollment().unwrap().is_none());
     assert!(!vault.state().items.contains_key(ITEM));
     let ks = restarted.enrollment().unwrap();
