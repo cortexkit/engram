@@ -1941,10 +1941,21 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
         sql: String,
     }
     let schema=store.query::<SchemaRow>("SELECT name,sql FROM sqlite_master WHERE type='table' AND name>='v3_' AND name<'v3`' ORDER BY name LIMIT 256",&[])?;
-    if schema.len() != SCHEMA.len()
-        || schema
-            .iter()
-            .any(|r| r.name == "v3_unknown" || !r.sql.contains("WITHOUT ROWID"))
+    let expected_tables = SCHEMA
+        .iter()
+        .chain(super::sessions::SCHEMA)
+        .map(|sql| {
+            sql.strip_prefix("CREATE TABLE IF NOT EXISTS ")
+                .and_then(|ddl| ddl.split_whitespace().next())
+                .ok_or(Refusal::SetCorrupt)
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    if schema
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect::<BTreeSet<_>>()
+        != expected_tables
+        || schema.iter().any(|r| !r.sql.contains("WITHOUT ROWID"))
     {
         return Err(Refusal::SetCorrupt);
     }
@@ -1960,7 +1971,11 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
         .iter()
         .map(|r| r.name.as_str())
         .collect::<BTreeSet<_>>()
-        != activation::INDEXES.iter().map(|(name, _)| *name).collect()
+        != activation::INDEXES
+            .iter()
+            .chain(activation::ALARM_INDEXES)
+            .map(|(name, _)| *name)
+            .collect()
     {
         return Err(Refusal::SetCorrupt);
     }

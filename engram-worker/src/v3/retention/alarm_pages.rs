@@ -459,6 +459,16 @@ pub(super) async fn force<B: SqlBackend + 'static>(
         }
         _ => {
             pin_page(rows, now)?;
+            if query::<_, serde::de::IgnoredAny>(
+                rows,
+                "SELECT 1 FROM v2_tasks WHERE kind=? AND task_key='' AND deadline<=?",
+                &[TASK.into(), number(now).map_err(worker_error)?],
+            )
+            .map_err(worker_error)?
+            .is_empty()
+            {
+                return Response::ok("retention complete");
+            }
             let retry = alarms::consume_for_test(rows, TASK, "", now).map_err(worker_error)?;
             let mut state = cursor(rows).map_err(worker_error)?;
             state.remove = false;

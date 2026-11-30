@@ -1210,12 +1210,12 @@ impl<B: SqlBackend> SqlRows<B> {
         // progress. Only kinds with an executor may re-arm the alarm.
         // Keep the deadline-index fast path: choosing the kind index for IN
         // would issue one seek per executor even on an otherwise idle account.
-        // A cleanup row with a nonempty key is malformed. Its executor only
-        // runs the empty key, so scheduling another key would spin the alarm.
+        // These singleton executors only run the empty key. Compare each
+        // kind directly so SQLite need not read a temporary NOT IN set.
         let rows = self
             .counting
             .query_typed::<V2CountSqlRow>(
-                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?) AND (kind NOT IN (?,?,?) OR task_key='')",
+                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?) AND (task_key='' OR (kind<>? AND kind<>? AND kind<>?))",
                 &[
                     SqlParam::Integer(MAX_SQL_INTEGER),
                     usage_rows::USAGE_DRAIN_TASK.into(),

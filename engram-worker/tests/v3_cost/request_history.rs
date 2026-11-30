@@ -7,6 +7,7 @@ const OTHER_DEVICE: [u8; 16] = [0x73; 16];
 const PUBLICATION: u8 = 0x74;
 const PUBLISH_EXPIRY: i64 = 101;
 const RESOLUTION: i64 = 102;
+const SWEEP: i64 = 110;
 const DAY: u64 = 86_400_000;
 
 fn expect_ok(response: Response) -> String {
@@ -320,7 +321,21 @@ fn measure_fixture(acct: &Acct, history: bool, now: u64) -> [u64; 4] {
 
     let commit_request = stage_commit(acct, pub_id, &ids, manifest);
     forbid_displaced_chunk_writes(acct);
+    // An alarm can arm the daily sweep before test alarms are paused. Clear
+    // that row so the baseline and history fixtures measure the same upsert path.
+    sql(
+        acct,
+        format!("DELETE FROM v2_tasks WHERE kind={SWEEP} AND task_key=''"),
+    );
     let (commit, reply) = measured_publish(acct, "commit", commit_request, now, minimum);
+    assert_eq!(
+        query(
+            acct,
+            format!("SELECT kind FROM v2_tasks WHERE kind={SWEEP} AND task_key=''")
+        ),
+        json!([{"kind": SWEEP}]),
+        "commit arms the daily sweep"
+    );
     assert_eq!(
         reply,
         Reply::HeadCasCommitted {

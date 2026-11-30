@@ -6658,9 +6658,12 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             200,
             "restore pin release",
         )?;
+        // The expired pin was created with a backdated clock. It can book in
+        // a different hour, so check all facts delivered for this account.
+        quiet_drain(&uploads, hour_of(now_ms()) + HOUR_MS + 60_000)?;
         assert_equal(
-            usage_state(&uploads)?["product"]["restore_ops"]["quantity"].as_str(),
-            Some("2"),
+            total(&received_events(&uploads)?, "restore_ops")?,
+            2,
             "two new pins, no renew/replay/release operations",
         )?;
 

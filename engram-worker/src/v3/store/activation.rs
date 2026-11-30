@@ -17,10 +17,19 @@ pub(super) const INDEXES: &[(&str, &str)] = &[
     ("v3_uncharged_first_id", "v3_uncharged(first_id)"),
 ];
 
-const ALARM_INDEXES: &[&str] = &[
-    "CREATE INDEX IF NOT EXISTS v3_generations_state_key ON v3_generations(state,device,rank)",
-    "CREATE INDEX IF NOT EXISTS v3_pin_events_generation ON v3_pin_events(device,rank,event_seq)",
-    "CREATE INDEX IF NOT EXISTS v3_pin_events_unscoped ON v3_pin_events(event_seq) WHERE device IS NULL OR rank IS NULL",
+pub(super) const ALARM_INDEXES: &[(&str, &str)] = &[
+    (
+        "v3_generations_state_key",
+        "v3_generations(state,device,rank)",
+    ),
+    (
+        "v3_pin_events_generation",
+        "v3_pin_events(device,rank,event_seq)",
+    ),
+    (
+        "v3_pin_events_unscoped",
+        "v3_pin_events(event_seq) WHERE device IS NULL OR rank IS NULL",
+    ),
 ];
 const ADD_MIN_DEADLINE: &str = "ALTER TABLE v3_uncharged ADD COLUMN min_deadline INTEGER";
 const ADD_FIRST_ID: &str = "ALTER TABLE v3_uncharged ADD COLUMN first_id BLOB";
@@ -87,7 +96,8 @@ pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> 
             &[],
         )
         .map_err(schema_error)?;
-    for sql in ALARM_INDEXES.iter().chain(super::super::sessions::SCHEMA) {
+    create_indexes(&store, ALARM_INDEXES).map_err(schema_error)?;
+    for sql in super::super::sessions::SCHEMA {
         store.exec(sql, &[]).map_err(schema_error)?;
     }
     Ok(())
@@ -131,12 +141,7 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
     {
         // The last index also marks the atomic installation on later activations.
         store
-            .transaction(|| {
-                for sql in ALARM_INDEXES {
-                    store.exec(sql, &[])?;
-                }
-                Ok(())
-            })
+            .transaction(|| create_indexes(&store, ALARM_INDEXES))
             .map_err(schema_error)?;
     }
     // Older accounts may not have opened a session yet. Prepare those tables
@@ -190,10 +195,19 @@ fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
 }
 
 fn create_deadline_indexes<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
-    for (name, target) in INDEXES
-        .iter()
-        .filter(|(name, _)| *name != "v3_uncharged_first_id")
-    {
+    create_indexes(
+        store,
+        INDEXES
+            .iter()
+            .filter(|(name, _)| *name != "v3_uncharged_first_id"),
+    )
+}
+
+fn create_indexes<'a, B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    indexes: impl IntoIterator<Item = &'a (&'static str, &'static str)>,
+) -> Result<()> {
+    for (name, target) in indexes {
         store.exec(
             &format!("CREATE INDEX IF NOT EXISTS {name} ON {target}"),
             &[],
