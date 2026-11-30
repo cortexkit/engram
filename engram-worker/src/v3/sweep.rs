@@ -153,6 +153,19 @@ fn next_start(now: u64) -> u64 {
         today.saturating_add(DAY)
     }
 }
+// Epoch records the actual mark time for expiry and deletion IDs. Daily
+// admission compares scheduled slots so alarm jitter cannot skip a day.
+fn scheduled_slot(at: u64) -> u64 {
+    let today = at / DAY * DAY + START_HOUR;
+    if today <= at {
+        today
+    } else {
+        today.saturating_sub(DAY)
+    }
+}
+fn next_epoch_start(now: u64, epoch: u64) -> u64 {
+    next_start(now.max(epoch))
+}
 pub(crate) fn arm<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     if allowed(rows)? {
         exec(
@@ -528,7 +541,7 @@ fn begin<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
     let store = SqlStore::new(rows).map_err(core)?;
     rows.atomic(|| {
         if let Some(p) = progress(rows)? {
-            if !p.finished || now < p.epoch.saturating_add(DAY) {
+            if !p.finished || scheduled_slot(now) <= scheduled_slot(p.epoch) {
                 return Ok(false);
             }
         }
@@ -588,7 +601,7 @@ pub(super) async fn page<B: SqlBackend + 'static>(
     } else {
         match progress(rows).map_err(error_to_worker)? {
             Some(p) if !p.finished => fresh(account, now),
-            Some(p) => next_start(now.max(p.epoch.saturating_add(DAY - 1))),
+            Some(p) => next_epoch_start(now, p.epoch),
             None => next_start(now),
         }
     };
@@ -1348,11 +1361,56 @@ async fn orphan_intent_step<B: SqlBackend + 'static>(
     p.finished = next.is_none();
     p.orphan_intent_cursor = next;
     let deadline = if p.finished {
-        next_start(now.max(p.epoch.saturating_add(DAY - 1)))
+        next_epoch_start(now, p.epoch)
     } else {
         now
     };
     save(rows, &p, deadline)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{
+        rows_sql::{CountingSql, InstanceGauge, RequestCounters},
+        test_sqlite::Sqlite,
+    };
+    use std::sync::Arc;
+
+    fn ready_rows() -> SqlRows<Sqlite> {
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("sweep".into()))),
+        ));
+        let store = SqlStore::new(&rows).unwrap();
+        store
+            .apply(&[Effect::Registers(store.registers().unwrap())])
+            .unwrap();
+        exec(&rows, "UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[]).unwrap();
+        rows
+    }
+
+    #[test]
+    fn decreasing_alarm_jitter_does_not_skip_the_next_daily_sweep() {
+        let rows = ready_rows();
+        let slot = 30 * DAY + START_HOUR;
+        let first = slot + 90_000;
+        assert!(begin(&rows, first).unwrap());
+        let mut p = progress(&rows).unwrap().unwrap();
+        assert_eq!(p.epoch, first);
+        p.finished = true;
+        let completed = first + 10_000;
+        let store = SqlStore::new(&rows).unwrap();
+        release_mark(&rows, &store).unwrap();
+        save(&rows, &p, completed).unwrap();
+
+        assert_eq!(next_epoch_start(completed, p.epoch), slot + DAY);
+        assert!(!begin(&rows, completed).unwrap());
+        assert!(!begin(&rows, slot + DAY - 1).unwrap());
+        let second = slot + DAY + 15_000;
+        assert!(begin(&rows, second).unwrap());
+        assert_eq!(progress(&rows).unwrap().unwrap().epoch, second);
+    }
 }
 
 #[cfg(feature = "test-hooks")]
