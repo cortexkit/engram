@@ -102,7 +102,7 @@ async fn sealed_abort_and_failed_abort_return_the_persisted_outcomes() {
 }
 
 #[tokio::test]
-async fn abandoned_sealed_release_aborts_and_leaves_the_source_writable() {
+async fn sealed_release_requires_handoff_or_abort_and_abort_leaves_the_source_writable() {
     let (_dir, _, state) = setup();
     let store = state.store.as_ref().unwrap();
     let access = FixtureHub::default();
@@ -114,7 +114,17 @@ async fn abandoned_sealed_release_aborts_and_leaves_the_source_writable() {
     assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, false)));
     assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
 
+    assert_eq!(
+        call(&state, "cut.release", ID).unwrap_err(),
+        json!({"error":"cut_handoff_required"})
+    );
+    assert_eq!(call(&state, "cut.status", ID).unwrap(), status);
+    assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, false)));
+    assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
+    assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
+
     let reply = json!({"outcome":"aborted","reservationDropped":true});
+    assert_eq!(call(&state, "cut.abort", ID).unwrap(), reply);
     assert_eq!(call(&state, "cut.release", ID).unwrap(), reply);
     assert_eq!(call(&state, "cut.release", ID).unwrap(), reply);
     assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());

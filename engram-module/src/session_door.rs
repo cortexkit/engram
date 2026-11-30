@@ -528,13 +528,19 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "hub_cut_step_unavailable",
         methods: &[CUT_HANDOFF, CUT_TAKEOVER, CUT_ABORT, CUT_ACCEPT, RELEASE],
-        meaning: "The call tried to use a legacy path on a hub row or used a receiver step on a source row. Use the hub request and call the correct computer.",
+        meaning: "The call tried to use a legacy path on a hub row, a receiver step on a source row, or a source step on a receiver row. Use the hub request and call the correct computer.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "cut_handoff_started",
         methods: &[CUT_HANDOFF, CUT_ABORT],
         meaning: "A handoff or takeover has already started, so the source cannot abandon it; a legacy handoff can also find an abort already requested.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_handoff_required",
+        methods: &[RELEASE],
+        meaning: "The hub source is sealed and has neither started handoff nor aborted. Call `cut.handoff` for an activated move or `cut.abort` for an abandoned move before releasing.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {

@@ -696,7 +696,8 @@ and keeps already imported data without making it writable. Source abort is avai
 before handoff; once latched, the source remains handed off.
 
 Source `cut.handoff` durably latches the containers before returning the
-`handoff` object. It releases only the recorded cloud lease, if any, without
+`handoff` object. On a hub receiver row it refuses `hub_cut_step_unavailable`.
+Handoff releases only the recorded cloud lease, if any, without
 a fold or coverage check. `handoff.state` is `not_started`, `in_progress`,
 `released`, `taken_over`, `expiring`, or `failed` with `sessionRef` and `code`.
 `taken_over` records another device holding the lease; it does not identify
@@ -709,12 +710,15 @@ receiver does not bypass a live lease and `session.admit` can refuse
 
 After activation Entorhinal calls `cut.release {cutId}` on both computers.
 For a hub cut it returns `{outcome, reservationDropped: true}` and records
-the result; there is no cloud receipt or reservation-dropping fold. Releasing
-a sealed source whose handoff never started aborts the cut and clears its
-write fence instead of latching its containers. If handoff has already
-started, the handoff job can continue after release. The source can clean up
-an unsealed cut as `aborted`; the receiver must accept before releasing a
-successful cut.
+the result locally without writing a cloud receipt or forcing a writer fold
+to remove the reservation from a signed commit. The receiver must accept
+before releasing a successful cut. On the sealed source, including a late
+source, Entorhinal starts `cut.handoff` after
+receiver accept and before release. For an abandoned move it instead calls
+`cut.abort` on the sealed source before release. Until handoff or abort
+succeeds, release refuses `cut_handoff_required` without lifting the fence
+or dropping the reservation. The handoff job can continue after release;
+the source can still release an unsealed cut as `aborted`.
 Release durably queues hub object deletes. Unenroll, purge and backup wipe
 leave hub cuts, their latches, transfer jobs and outstanding deletes intact.
 Hub `cut.abort` also replies `{outcome, reservationDropped: true}` on success:
@@ -759,8 +763,9 @@ for good only on `not_found`, not on `cut_not_published` or an outage.
 | `verify_failed` | `cut.takeover`, `cut.accept`, `cut.read`, `cut.status` | The legacy cloud manifest, its author or its historical roster could not be authenticated; do not use it. | Stop |
 | `not_member` | `cut.takeover`, `cut.accept`, `cut.read`, `cut.status` | The cloud denied the manifest read because this device is not a current account member. | Stop |
 | `key_unavailable` | `cut.takeover`, `cut.accept`, `cut.read` | A legacy cloud manifest read requires local enrollment keys; an unreadable keystore is `unavailable` instead. | Stop |
-| `hub_cut_step_unavailable` | `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release` | The call tried to use a legacy path on a hub row or used a receiver step on a source row. Use the hub request and call the correct computer. | Stop |
+| `hub_cut_step_unavailable` | `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release` | The call tried to use a legacy path on a hub row, a receiver step on a source row, or a source step on a receiver row. Use the hub request and call the correct computer. | Stop |
 | `cut_handoff_started` | `cut.handoff`, `cut.abort` | A handoff or takeover has already started, so the source cannot abandon it; a legacy handoff can also find an abort already requested. | Stop |
+| `cut_handoff_required` | `cut.release` | The hub source is sealed and has neither started handoff nor aborted. Call `cut.handoff` for an activated move or `cut.abort` for an abandoned move before releasing. | Stop |
 | `cut_takeover_incomplete` | `cut.accept`, `cut.release` | The receiver has not reached the phase this call requires, including after `receiver_disk_full`. Wait for `taken` before accepting, and accept before releasing. | Retry |
 | `cut_takeover_closed` | `cut.abort`, `cut.accept`, `cut.release` | The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release. | Stop |
 | `plane_version_unsupported` | `cut.release` | The legacy cloud route requires data-format capability 3 for retention; the operator has not switched it on. | NoOp |

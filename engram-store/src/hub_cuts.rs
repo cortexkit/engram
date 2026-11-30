@@ -1308,8 +1308,11 @@ impl EngramStore {
             if !is_hub_cut(conn, id)? {
                 return Ok(CutOutcome::refused("not_found"));
             }
-            // Only cut.handoff can commit the transfer of write authority.
-            if row.state != CutState::Published || !row.handoff_started {
+            // Releasing a reservation must not decide who can write after a seal.
+            if row.state == CutState::Published && !row.handoff_started {
+                return Ok(CutOutcome::refused("cut_handoff_required"));
+            }
+            if row.state != CutState::Published {
                 let held = upload_live && row.state == CutState::Pending;
                 abort_source(conn, &mut row, held)?;
             } else if conn.execute(

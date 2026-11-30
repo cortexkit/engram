@@ -281,7 +281,6 @@ pub(crate) fn execute_with_identity(
                 "cut.release" => takeover::release(state, store, id),
                 "cut.read" => takeover::manifest(job).map(|body| view(&body)),
                 "cut.status" => Ok(takeover::status(&job)),
-                "cut.handoff" => Err(refusal("not_found")),
                 _ => Err(hub_cut_jobs::step_unavailable()),
             };
         }
@@ -2357,6 +2356,37 @@ mod tests {
             assert_eq!(call("cut.release", hub_id).unwrap(), legacy);
             assert_eq!(call("cut.release", hub_id).unwrap(), legacy);
         }
+    }
+
+    #[test]
+    fn hub_receiver_handoff_refuses_as_an_unavailable_step() {
+        let (_dir, store, _) = fixture();
+        let receiver_cut = [217; 16];
+        store
+            .start_hub_takeover(
+                receiver_cut,
+                &engram_store::HubTakeoverRequest {
+                    author: [2; 16],
+                    manifest_sha256: [3; 32],
+                    sealed_key: [4; 80],
+                },
+                [5; 16],
+            )
+            .unwrap();
+        let state = EngramState {
+            store: Some(store),
+            ..Default::default()
+        };
+        assert_eq!(
+            execute(
+                &state,
+                "reserved:entorhinal",
+                "cut.handoff",
+                &json!({"cutId":crate::hex16(&receiver_cut)}),
+            )
+            .unwrap_err(),
+            json!({"error":"hub_cut_step_unavailable"})
+        );
     }
 
     #[test]
