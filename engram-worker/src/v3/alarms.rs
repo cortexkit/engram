@@ -129,6 +129,22 @@ fn select<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<(Work, [u8; 16
     })
 }
 
+fn defer_session_expiry<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
+    let retry = now.saturating_add(RETRY_MS);
+    rows.atomic(|| {
+        exec(
+            rows,
+            "UPDATE v2_tasks SET deadline=? WHERE kind IN (?,?) AND deadline<=?",
+            &[
+                number(retry)?,
+                task_kinds::SESSION_BATCH_EXPIRY.into(),
+                task_kinds::SESSION_INDEX_EXPIRY.into(),
+                number(now)?,
+            ],
+        )
+    })
+}
+
 fn current<B: SqlBackend>(rows: &SqlRows<B>, incarnation: [u8; 16]) -> R<bool> {
     Ok(rows.account_wipe_state()? == Some(false)
         && rows.registers()?.account_incarnation == incarnation)
@@ -188,10 +204,15 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
         return Ok(None);
     };
     let Work::Singleton { kind, key, retry } = work else {
-        // Session expiry is synchronous; no retry deadline is needed to cover
-        // an interrupted await. Throw on failure so the runtime backs off.
-        sessions::expiry_page(rows, now)
-            .map_err(|error| Error::RustError(format!("session expiry: {}", error.code())))?;
+        if let Err(error) = sessions::expiry_page(rows, now) {
+            // The page rolled back. Defer both due expiry kinds separately so
+            // the runtime's next wake can run other tasks even if expiry keeps failing.
+            let message = format!("session expiry: {}", error.code());
+            return Err(Error::RustError(match defer_session_expiry(rows, now) {
+                Ok(()) => message,
+                Err(error) => format!("{message}; retry not deferred: {error}"),
+            }));
+        }
         return Ok(Some(Completion {
             response: Response::from_json(&())?,
             incarnation: Some(incarnation),

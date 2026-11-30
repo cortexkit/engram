@@ -1907,6 +1907,49 @@ fn alarm_session_expiry_precedes_unfinished_sweep() {
 }
 
 #[test]
+fn alarm_failed_session_expiry_yields_to_due_retention() {
+    let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xa8; 16], [0xa8; 32]);
+    acct.fixture(json!({"action":"init"}));
+    let now = acct.fixture(json!({"action":"inspect"}))["now"]
+        .as_u64()
+        .unwrap();
+    freeze_alarm_clock(&acct, now);
+    acct.fixture(
+        json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 98 AND 129"}),
+    );
+    // A corrupt index payload makes expiry fail after processing its task rows.
+    acct.fixture(json!({"action":"sql","sql":"INSERT INTO v3_session_indexes(index_id,session_ref,declared_at,payload) VALUES(zeroblob(16),zeroblob(16),0,x'00')"}));
+    let cursor = json!({"session_ref":hex_of(&[1; 16]),"client_key":hex_of(&[2; 16])});
+    let future = now + 120_000;
+    acct.fixture(json!({"action":"sql","sql":format!(
+        "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES \
+         (100,'',NULL,{now}),(120,'due','{cursor}',{now}), \
+         (121,'due','null',{now}),(121,'future','null',{future})"
+    )}));
+
+    let failed = acct.post_json(
+        "test-v3?quiet_wipe=1",
+        &json!({"operation":"wipe_fixture","data":{"action":"alarm"}}),
+    );
+    let status = failed.status();
+    let body = failed.text().unwrap();
+    assert_eq!(status, 500, "{body}");
+    let failure: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(failure["fixture_error"], "session expiry: set_corrupt");
+    assert_eq!(wake_account_alarm(&acct), "retention complete");
+    let deadlines = acct.fixture(json!({"action":"query","sql":"SELECT kind,task_key,deadline FROM v2_tasks WHERE kind IN (120,121) ORDER BY kind,task_key"}));
+    assert_eq!(
+        deadlines,
+        json!([
+            {"kind":120,"task_key":"due","deadline":now + 60_000},
+            {"kind":121,"task_key":"due","deadline":now + 60_000},
+            {"kind":121,"task_key":"future","deadline":future}
+        ])
+    );
+}
+
+#[test]
 fn alarm_maintenance_records_usage_but_reporting_wake_does_not() {
     let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
     let acct = open(&h, [0xa6; 16], [0xa6; 32]);
