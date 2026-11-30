@@ -67,9 +67,7 @@ pub(crate) fn v3_tables() -> Vec<&'static str> {
         .filter_map(|sql| sql.strip_prefix("CREATE TABLE IF NOT EXISTS "))
         .filter_map(|sql| sql.split_whitespace().next())
         .collect::<Vec<_>>();
-    // Wipe checkpoints store a table position, not a name. Keep new tables
-    // after the old inventory so an interrupted wipe resumes at the same table.
-    tables.sort_unstable_by_key(|name| (*name == "v3_open_claims", *name));
+    tables.sort_unstable();
     tables.dedup();
     tables
 }

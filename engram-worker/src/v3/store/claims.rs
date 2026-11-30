@@ -1,38 +1,41 @@
-//! Indexed admission and the durable lifetime of claim membership.
+//! Claim batch directory updates and receipt expiry tracking.
 use super::*;
 
 impl<B: SqlBackend> SqlStore<'_, B> {
-    pub(super) fn check_open_claim_capacity(&self, key: BatchKey) -> Result<()> {
-        const ACCOUNT_SQL: &str = "SELECT COUNT(*) AS n FROM (
-            SELECT 1 FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_expires_at
-            WHERE state=0 LIMIT ?)";
-        const RESERVATION_SQL: &str = "SELECT COUNT(*) AS n FROM (
-            SELECT 1 FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_owner
-            WHERE state=0 AND domain=0 AND owner=? LIMIT ?)";
+    #[cfg(feature = "test-hooks")]
+    pub(in crate::v3) fn check_active_directory(&self) -> Result<usize> {
         #[derive(Deserialize)]
-        struct Count {
-            n: usize,
+        struct Key {
+            domain: i64,
+            #[serde(with = "serde_bytes")]
+            owner: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            seq_key: Vec<u8>,
         }
-        let count = |sql, args: &[SqlParam]| {
-            self.query::<Count>(sql, args)?
-                .pop()
-                .map(|row| row.n)
-                .ok_or(Refusal::SetCorrupt)
-        };
-        if (key.domain == Domain::Publish
-            && count(
-                RESERVATION_SQL,
-                &[
-                    blob(key.owner),
-                    ((OPEN_CLAIM_RESERVATION_CAP + 1) as i64).into(),
-                ],
-            )? >= OPEN_CLAIM_RESERVATION_CAP)
-            || count(ACCOUNT_SQL, &[((OPEN_CLAIM_ACCOUNT_CAP + 1) as i64).into()])?
-                >= OPEN_CLAIM_ACCOUNT_CAP
-        {
-            return Err(Refusal::TooManyOpenClaims);
+        let rows: BTreeSet<_> = self
+            .query::<Key>(
+                "SELECT domain,owner,seq_key FROM v3_claim_batches
+                 INDEXED BY v3_claim_batches_state_domain_expires_at WHERE state IN (0,2)",
+                &[],
+            )?
+            .into_iter()
+            .map(|row| (row.domain, row.owner, row.seq_key))
+            .collect();
+        let directory: BTreeSet<_> = self
+            .open_batches()?
+            .into_iter()
+            .map(|key| {
+                (
+                    i64::from(key.domain == Domain::Session),
+                    key.owner.to_vec(),
+                    seq_key(key.seq_key),
+                )
+            })
+            .collect();
+        if rows != directory {
+            return Err(Refusal::SetCorrupt);
         }
-        Ok(())
+        Ok(rows.len())
     }
 
     pub(super) fn apply_batches(
@@ -40,6 +43,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         put: &[Batch],
         remove: &[BatchKey],
         open: &BTreeSet<BatchKey>,
+        expiry_in_registers: bool,
     ) -> Result<()> {
         let mut expected = self.open_batches()?;
         let mut issued_until = 0;
@@ -56,12 +60,10 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             }
             match (was_active, active) {
                 (false, true) => {
-                    self.insert_open_claims(&b.claims)?;
                     expected.insert(b.key);
                     issued_until = issued_until.max(b.expires_at);
                 }
                 (true, false) => {
-                    self.remove_open_claims(&b.claims)?;
                     expected.remove(&b.key);
                 }
                 _ => {}
@@ -90,9 +92,8 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         }
         for keys in remove.chunks(SQL_BIND_PARAM_CAP / 3) {
             for key in keys {
-                if expected.remove(key) {
-                    let batch = self.batch_snapshot(*key)?.ok_or(Refusal::SetCorrupt)?;
-                    self.remove_open_claims(&batch.claims)?;
+                if expected.remove(key) && self.batch_snapshot(*key)?.is_none() {
+                    return Err(Refusal::SetCorrupt);
                 }
             }
             let params = keys
@@ -110,39 +111,11 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         if &expected != open {
             return Err(Refusal::SetCorrupt);
         }
-        if issued_until != 0 {
+        if issued_until != 0 && !expiry_in_registers {
             self.exec("UPDATE v2_registers SET claim_expiry_high_water=?1 WHERE id=1 AND claim_expiry_high_water<?1", &[number(issued_until)?])?;
         }
         let payload = self.encode_record(owner(20, [0; 16]), open, false)?;
         self.exec("INSERT INTO v3_open_batches(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", &[blob(payload)])
-    }
-
-    pub(super) fn insert_open_claims(&self, claims: &[PublishClaim]) -> Result<()> {
-        for claims in claims.chunks(SQL_BIND_PARAM_CAP) {
-            let params: Vec<_> = claims.iter().map(|claim| blob(claim.object_id)).collect();
-            self.exec(
-                &format!(
-                    "INSERT INTO v3_open_claims(object_id) VALUES {}",
-                    vec!["(?)"; params.len()].join(",")
-                ),
-                &params,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn remove_open_claims(&self, claims: &[PublishClaim]) -> Result<()> {
-        for claims in claims.chunks(SQL_BIND_PARAM_CAP) {
-            let params: Vec<_> = claims.iter().map(|claim| blob(claim.object_id)).collect();
-            self.exec(
-                &format!(
-                    "DELETE FROM v3_open_claims WHERE object_id IN ({})",
-                    vec!["?"; params.len()].join(",")
-                ),
-                &params,
-            )?;
-        }
-        Ok(())
     }
 
     pub(crate) fn latest_claim_expiry(&self) -> Result<Option<u64>> {
@@ -152,5 +125,55 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         }
         Ok(self.query::<Expiry>("SELECT NULLIF(MAX(claim_expiry_high_water, COALESCE((SELECT MAX(expires_at) FROM v3_claim_batches),0)),0) AS expires_at FROM v2_registers WHERE id=1", &[])?
             .pop().and_then(|row| row.expires_at))
+    }
+
+    pub(super) fn apply_registers(&self, r: &Registers, issued_until: u64) -> Result<()> {
+        let mut args = vec![
+            number(r.used_bytes)?,
+            number(r.quota_bytes)?,
+            number(r.wrapper_bytes)?,
+            number(r.event_seq)?,
+            number(r.watermark)?,
+            SqlParam::Integer(i64::from(r.halted)),
+            number(r.unspent_allotment)?,
+            number(r.claimed_bytes)?,
+            number(r.claimed_objects)?,
+            number(r.pending_claim_bytes)?,
+            number(r.pending_claim_objects)?,
+            number(r.abandoned_kept_bytes)?,
+            number(r.abandoned_kept_objects)?,
+            number(r.deleting_bytes)?,
+            number(r.deleting_objects)?,
+            number(r.uploaded_bytes)?,
+            number(r.pending_claim_objects)?,
+            number(r.deleting_objects)?,
+        ];
+        let (column, value, update) = if issued_until == 0 {
+            ("", "", "")
+        } else {
+            args.push(number(issued_until)?);
+            (
+                ",claim_expiry_high_water",
+                ",?",
+                ",claim_expiry_high_water=MAX(claim_expiry_high_water,excluded.claim_expiry_high_water)",
+            )
+        };
+        self.exec(
+            &format!("INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,
+                delete_episode_seq,purging,retention_keep_generations,retention_keep_days,wrapper_bytes,
+                event_seq,watermark,halted,unspent_allotment,claimed_bytes,claimed_objects,pending_claim_bytes,
+                pending_claim_objects,abandoned_kept_bytes,abandoned_kept_objects,deleting_bytes,
+                deleting_objects,uploaded_bytes,open_claim_count,in_flight_deletion_count{column})
+                VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?{value}) ON CONFLICT(id) DO UPDATE SET
+                used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,wrapper_bytes=excluded.wrapper_bytes,
+                event_seq=excluded.event_seq,watermark=excluded.watermark,halted=excluded.halted,
+                unspent_allotment=excluded.unspent_allotment,claimed_bytes=excluded.claimed_bytes,
+                claimed_objects=excluded.claimed_objects,pending_claim_bytes=excluded.pending_claim_bytes,
+                pending_claim_objects=excluded.pending_claim_objects,abandoned_kept_bytes=excluded.abandoned_kept_bytes,
+                abandoned_kept_objects=excluded.abandoned_kept_objects,deleting_bytes=excluded.deleting_bytes,
+                deleting_objects=excluded.deleting_objects,uploaded_bytes=excluded.uploaded_bytes,
+                open_claim_count=excluded.open_claim_count,in_flight_deletion_count=excluded.in_flight_deletion_count{update}"),
+            &args,
+        )
     }
 }

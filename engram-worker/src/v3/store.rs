@@ -56,7 +56,6 @@ pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v3_device_leases (device BLOB PRIMARY KEY, term INTEGER NOT NULL, instance_id BLOB NOT NULL, expires_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_index_sets (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, kind INTEGER NOT NULL, finalized INTEGER NOT NULL, declared_at INTEGER NOT NULL DEFAULT 0, expected_digest BLOB, expected_count INTEGER NOT NULL, last_named_at INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS v3_open_claims (object_id BLOB PRIMARY KEY) WITHOUT ROWID",
 ];
 
 /// Borrows the account's counting backend, including its transactionSync bridge.
@@ -71,6 +70,7 @@ struct DecisionSnapshot {
     active: Option<BTreeSet<Id>>,
     batches: BTreeMap<BatchKey, Option<std::sync::Arc<Batch>>>,
     uncharged_page: Option<Vec<(Id, u64)>>,
+    scan_uncharged: BTreeMap<Id, bool>,
 }
 
 impl<'a, B: SqlBackend> SqlStore<'a, B> {
@@ -732,17 +732,6 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
             .one("SELECT payload FROM v3_open_batches WHERE id=1", &[])?
             .unwrap_or_default())
     }
-    fn check_claim_capacity(&self, key: BatchKey) -> Result<()> {
-        self.check_open_claim_capacity(key)
-    }
-    fn open_claim(&self, id: Id) -> Result<bool> {
-        Ok(!self
-            .query::<serde::de::IgnoredAny>(
-                "SELECT 1 FROM v3_open_claims WHERE object_id=?",
-                &[blob(id)],
-            )?
-            .is_empty())
-    }
     fn batch(&self, key: BatchKey) -> Result<Option<Batch>> {
         self.batch_snapshot(key)
             .map(|batch| batch.map(|batch| (*batch).clone()))
@@ -1150,6 +1139,17 @@ impl<B: SqlBackend> SqlStore<'_, B> {
     pub fn apply(&self, effects: &[Effect]) -> Result<()> {
         self.transaction(|| {
             let uploaded_before = if effects.iter().any(|e|matches!(e,Effect::Registers(_))) { Some(self.registers()?.uploaded_bytes) } else { None };
+            // An active batch keeps the expiry of its original receipt. Fold
+            // that expiry into the register write regardless of effect order.
+            let issued_until = if uploaded_before.is_some() {
+                effects.iter().flat_map(|effect| match effect {
+                    Effect::Batches { put, .. } => put.as_slice(),
+                    _ => &[],
+                }).filter(|b| matches!(b.state, BatchState::Open | BatchState::Resolving))
+                    .map(|b| b.expires_at).max().unwrap_or(0)
+            } else {
+                0
+            };
             super::retention::generation_effect_floors(self.rows,effects)?;
             let mut uncharged = BTreeMap::new();
             for effect in effects {
@@ -1178,7 +1178,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                         chunks.write(&mut payload); len.write(&mut payload); digest.write(&mut payload);
                         self.exec("INSERT INTO v3_sweep(id,mark_time,mark_seq,payload) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET mark_time=excluded.mark_time,mark_seq=excluded.mark_seq,payload=excluded.payload", &[number(*at)?,number(*seq)?,blob(payload)])?;
                     }
-                    _=>self.apply_row(effect)?,
+                    _=>self.apply_row(effect, issued_until)?,
                 }
             }
             self.apply_candidates(effects)?;
@@ -1245,7 +1245,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         }
         self.exec(&format!("DELETE FROM {table} WHERE {predicate}"), params)
     }
-    fn apply_row(&self, effect: &Effect) -> Result<()> {
+    fn apply_row(&self, effect: &Effect, issued_until: u64) -> Result<()> {
         if let Effect::Registers(registers) = effect {
             // Fold the previous gauge before changing it, inside the register
             // transaction, so each completed storage hour has the right bytes.
@@ -1257,12 +1257,12 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             .map_err(storage_error)?;
         }
         match effect {
-            Effect::Registers(r)=>self.exec("INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days,wrapper_bytes,event_seq,watermark,halted,unspent_allotment,claimed_bytes,claimed_objects,pending_claim_bytes,pending_claim_objects,abandoned_kept_bytes,abandoned_kept_objects,deleting_bytes,deleting_objects,uploaded_bytes,open_claim_count,in_flight_deletion_count) VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,wrapper_bytes=excluded.wrapper_bytes,event_seq=excluded.event_seq,watermark=excluded.watermark,halted=excluded.halted,unspent_allotment=excluded.unspent_allotment,claimed_bytes=excluded.claimed_bytes,claimed_objects=excluded.claimed_objects,pending_claim_bytes=excluded.pending_claim_bytes,pending_claim_objects=excluded.pending_claim_objects,abandoned_kept_bytes=excluded.abandoned_kept_bytes,abandoned_kept_objects=excluded.abandoned_kept_objects,deleting_bytes=excluded.deleting_bytes,deleting_objects=excluded.deleting_objects,uploaded_bytes=excluded.uploaded_bytes,open_claim_count=excluded.open_claim_count,in_flight_deletion_count=excluded.in_flight_deletion_count",&[number(r.used_bytes)?,number(r.quota_bytes)?,number(r.wrapper_bytes)?,number(r.event_seq)?,number(r.watermark)?,SqlParam::Integer(i64::from(r.halted)),number(r.unspent_allotment)?,number(r.claimed_bytes)?,number(r.claimed_objects)?,number(r.pending_claim_bytes)?,number(r.pending_claim_objects)?,number(r.abandoned_kept_bytes)?,number(r.abandoned_kept_objects)?,number(r.deleting_bytes)?,number(r.deleting_objects)?,number(r.uploaded_bytes)?,number(r.pending_claim_objects)?,number(r.deleting_objects)?]),
+            Effect::Registers(r)=>self.apply_registers(r, issued_until),
             Effect::Reservation(r)=>{
                 let payload=self.encode_record(owner(15,r.pub_id),r,false)?;
                 self.exec("INSERT INTO v3_reservations(pub_id,device,state,bytes,unspent_allotment,expires_at,sources,payload) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pub_id) DO UPDATE SET device=excluded.device,state=excluded.state,bytes=excluded.bytes,unspent_allotment=excluded.unspent_allotment,expires_at=excluded.expires_at,sources=excluded.sources,payload=excluded.payload",&[blob(r.pub_id),blob(r.device),SqlParam::Integer(match r.state{ReservationState::Open=>0,ReservationState::Committed=>1,ReservationState::Expired=>2}),number(r.unspent)?,number(r.unspent)?,number(r.expires_at)?,blob(encode(&r.sources)),blob(payload)])
             }
-            Effect::Batches{put,remove,open}=>self.apply_batches(put,remove,open),
+            Effect::Batches{put,remove,open}=>self.apply_batches(put,remove,open,issued_until != 0),
             Effect::Generation(g)=>{
                 let mut key=OwnerKey::generation(g.key.device,g.key.rank,0);key.kind|=128;
                 let previous=self.generation(g.key)?;
@@ -1845,6 +1845,51 @@ mod snapshot_tests {
                 assert!(sql.uncharged(id(n))?);
                 assert!(!sql.uncharged(id(n + 1))?);
             }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn scan_uncharged_range_reads_predecessor_and_interior_pages() {
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("scan-uncharged-pages".into()))),
+        ));
+        let sql = SqlStore::new(&rows).unwrap();
+        for (chunk, ids) in [(0, [1, 2]), (7, [4, 6]), (3, [8, 9]), (9, [11, 12])] {
+            sql.exec(
+                "INSERT INTO v3_uncharged(chunk,first_id,bytes,min_deadline) VALUES(?,?,?,100)",
+                &[
+                    SqlParam::Integer(chunk),
+                    blob([ids[0]; 16]),
+                    blob(encode(&ids.map(|id| ([id; 16], 10u64)).to_vec())),
+                ],
+            )
+            .unwrap();
+        }
+        let objects = [2, 3, 5, 6, 8, 10].map(|id| Object {
+            id: [id; 16],
+            wire_len: 1,
+            uploaded_at: 1,
+        });
+        sql.transaction(|| {
+            sql.cache_scan_uncharged(&objects)?;
+            assert_eq!(
+                sql.decision.borrow().as_ref().unwrap().scan_uncharged,
+                BTreeMap::from([
+                    ([2; 16], true),
+                    ([3; 16], false),
+                    ([5; 16], false),
+                    ([6; 16], true),
+                    ([8; 16], true),
+                    ([10; 16], false),
+                ])
+            );
+            assert!(
+                sql.uncharged([11; 16])?,
+                "unlisted ids still use keyed lookup"
+            );
             Ok(())
         })
         .unwrap();

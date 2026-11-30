@@ -1223,6 +1223,13 @@ fn claim_admission_wipe_preserves_expiry_without_batch_rows() {
     let mut a = Account::new(&h);
     a.sql("UPDATE v2_registers SET v3_ready=1 WHERE id=1");
     let late = a.claim_only(80);
+    assert_eq!(
+        expect(
+            &a.hook(json!({"operation":"check_active_batch_directory"})),
+            200
+        ),
+        json!({"active":1})
+    );
     a.sql("DELETE FROM v3_claim_batches");
     a.start();
     a.finish();
@@ -1232,6 +1239,13 @@ fn claim_admission_wipe_preserves_expiry_without_batch_rows() {
         late.expiry + 180_000
     );
     a.drain();
+    assert_eq!(
+        expect(
+            &a.hook(json!({"operation":"check_active_batch_directory"})),
+            200
+        ),
+        json!({"active":0})
+    );
     assert_eq!(a.reg()["v3_ready"], 1);
     assert_eq!(
         a.query("SELECT claim_expiry_high_water FROM v2_registers")[0]["claim_expiry_high_water"],

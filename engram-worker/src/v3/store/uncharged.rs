@@ -16,6 +16,7 @@ struct Chunk {
 }
 
 type Entry = (Id, u64);
+const PREDECESSOR_SQL: &str = "SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id<=? ORDER BY first_id DESC LIMIT 1";
 
 fn expiry((_, at): &Entry) -> u64 {
     at.saturating_add(UNCHARGED_RETAIN_MS)
@@ -43,7 +44,45 @@ impl Chunk {
 }
 
 impl<B: SqlBackend> SqlStore<'_, B> {
+    pub(crate) fn cache_scan_uncharged(&self, objects: &[Object]) -> Result<()> {
+        let Some((first, last)) = objects.first().zip(objects.last()) else {
+            return Ok(());
+        };
+        if !objects.windows(2).all(|pair| pair[0].id < pair[1].id) {
+            return Err(Refusal::InvalidInput);
+        }
+        // A page that starts before the listing can still contain its first
+        // key. Seek that predecessor as well as pages starting in the range.
+        let chunks = self.query::<Chunk>(
+            "SELECT * FROM (SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id<=?1 ORDER BY first_id DESC LIMIT 1) UNION ALL SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id>?1 AND first_id<=?2",
+            &[blob(first.id), blob(last.id)],
+        )?;
+        let mut members: BTreeMap<_, _> = objects.iter().map(|o| (o.id, false)).collect();
+        for chunk in chunks {
+            let entries = chunk.entries()?;
+            let first = entries.first().ok_or(Refusal::SetCorrupt)?.0;
+            let last = entries.last().ok_or(Refusal::SetCorrupt)?.0;
+            for (id, uncharged) in members.range_mut(first..=last) {
+                *uncharged |= entries.binary_search_by_key(id, |entry| entry.0).is_ok();
+            }
+        }
+        self.decision
+            .borrow_mut()
+            .as_mut()
+            .ok_or(Refusal::SetCorrupt)?
+            .scan_uncharged = members;
+        Ok(())
+    }
+
     pub(super) fn uncharged_member(&self, id: Id) -> Result<bool> {
+        if let Some(member) = self
+            .decision
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.scan_uncharged.get(&id).copied())
+        {
+            return Ok(member);
+        }
         if let Some(page) = self
             .decision
             .borrow()
@@ -58,7 +97,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 return Ok(page.binary_search_by_key(&id, |entry| entry.0).is_ok());
             }
         }
-        let Some(chunk) = self.query::<Chunk>("SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id<=? ORDER BY first_id DESC LIMIT 1", &[blob(id)])?.pop() else {
+        let Some(chunk) = self.query::<Chunk>(PREDECESSOR_SQL, &[blob(id)])?.pop() else {
             return Ok(false);
         };
         let page = chunk.entries()?;
@@ -70,13 +109,22 @@ impl<B: SqlBackend> SqlStore<'_, B> {
     }
 
     pub(super) fn apply_uncharged(&self, changes: BTreeMap<Id, Option<u64>>) -> Result<()> {
+        if changes.values().all(Option::is_none) {
+            return self.remove_uncharged(changes);
+        }
         let mut changes = changes.into_iter().peekable();
         while let Some((id, _)) = changes.peek().copied() {
             // Before the first bound, extend the first page rather than making
             // one row for each insert at the low end of the set.
-            let chunk = self.query::<Chunk>("SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged
-                WHERE chunk=COALESCE((SELECT chunk FROM v3_uncharged WHERE first_id<=? ORDER BY first_id DESC LIMIT 1),
-                    (SELECT chunk FROM v3_uncharged WHERE first_id IS NOT NULL ORDER BY first_id LIMIT 1))", &[blob(id)])?.pop();
+            let chunk = match self.query::<Chunk>(PREDECESSOR_SQL, &[blob(id)])?.pop() {
+                found @ Some(_) => found,
+                None => self
+                    .query::<Chunk>(
+                        "SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id IS NOT NULL ORDER BY first_id LIMIT 1",
+                        &[],
+                    )?
+                    .pop(),
+            };
             let next = if let Some(chunk) = &chunk {
                 #[derive(Deserialize)]
                 struct Bound {
@@ -115,6 +163,25 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             let entries: Vec<_> = entries.into_iter().collect();
             if entries != before {
                 self.write_uncharged(chunk.as_ref(), &entries)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_uncharged(&self, mut changes: BTreeMap<Id, Option<u64>>) -> Result<()> {
+        // Start at the highest removal. A missing predecessor proves that
+        // none of the remaining IDs are present, without opening the first page.
+        while let Some((&id, _)) = changes.last_key_value() {
+            let Some(chunk) = self.query::<Chunk>(PREDECESSOR_SQL, &[blob(id)])?.pop() else {
+                break;
+            };
+            let mut entries = chunk.entries()?;
+            let first = entries.first().ok_or(Refusal::SetCorrupt)?.0;
+            let removals = changes.split_off(&first);
+            let before = entries.len();
+            entries.retain(|(id, _)| !removals.contains_key(id));
+            if entries.len() != before {
+                self.write_uncharged(Some(&chunk), &entries)?;
             }
         }
         Ok(())

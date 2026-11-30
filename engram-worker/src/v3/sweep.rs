@@ -745,11 +745,10 @@ fn next_batch(p: &mut Progress) -> R<Id> {
     id[8..].copy_from_slice(&p.seq.to_be_bytes());
     Ok(id)
 }
-/// Count one listing page's charged bytes and merge it. No write splits the
-/// two, so every key in the page reuses one read of the uncharged list's last
-/// chunk number and one cached chunk of that list, both taken from this
-/// transaction's consistent snapshot.
+/// Count one listing page's charged bytes and merge it from the same snapshot
+/// of uncharged membership, including when the merge cannot reserve a retry.
 fn merge_page<B: SqlBackend>(
+    rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
     objects: &[Object],
     listed: u64,
@@ -758,6 +757,7 @@ fn merge_page<B: SqlBackend>(
 ) -> R<(u64, decide::ScanMerge)> {
     store
         .transaction(|| {
+            store.cache_scan_uncharged(objects)?;
             let mut listed = listed;
             for object in objects {
                 if !store.uncharged(object.id)? {
@@ -766,10 +766,16 @@ fn merge_page<B: SqlBackend>(
                         .ok_or(Refusal::SetCorrupt)?;
                 }
             }
-            Ok((
-                listed,
-                decide::scan_merge(store, objects, now, retry_batch)?,
-            ))
+            let mut merged = decide::scan_merge(store, objects, now, retry_batch)?;
+            // Batches left pending by an abandoned sweep still protect their member object IDs.
+            // Keep those objects for a later scan rather than exceed the limit.
+            if !merged.retried.is_empty()
+                && pending_batches(rows).map_err(super::set_store::storage_error)?
+                    >= u64::from(MAX_BATCHES)
+            {
+                merged = decide::scan_merge(store, objects, now, None)?;
+            }
+            Ok((listed, merged))
         })
         .map_err(core)
 }
@@ -861,13 +867,7 @@ async fn scan_step<B: SqlBackend + 'static>(
             } else {
                 None
             };
-            let mut merged = merge_page(&store, &objects, p.listed, now, retry_batch)?;
-            // Batches left pending by an abandoned sweep also hold fences.
-            // Keep the objects for a later scan rather than exceed the limit.
-            if !merged.1.retried.is_empty() && pending_batches(rows)? >= u64::from(MAX_BATCHES) {
-                merged = merge_page(&store, &objects, p.listed, now, None)?;
-            }
-            let (listed, merged) = merged;
+            let (listed, merged) = merge_page(rows, &store, &objects, p.listed, now, retry_batch)?;
             if let Some(kind) = merged.halt {
                 return Ok(Some(kind));
             }

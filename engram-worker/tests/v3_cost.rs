@@ -438,8 +438,10 @@ fn measured_claim(
             claims: claims(&ids, manifest),
         })
     });
-    // Batch, open directory, reservation and quota register, plus three task writes.
-    cell.gate("claim batch", 7, Some(1), Some(1), None, None);
+    // Batch and reservation upserts each maintain a state/expiry index for
+    // bounded settlement. Directory, register and three task writes complete
+    // the admission transaction.
+    cell.gate("claim batch", 9, Some(1), Some(1), None, None);
     cell
 }
 
@@ -499,8 +501,9 @@ fn publish_shape(
             }],
         })
     });
-    // Reservation + quota register + four expiry/scheduler task writes.
-    reserve.gate("reserve", 6, Some(1), Some(1), None, None);
+    // The reservation upsert maintains its state/expiry index. The quota
+    // register and four expiry/scheduler task writes make up the rest.
+    reserve.gate("reserve", 7, Some(1), Some(1), None, None);
     let ids = (start + reused..start + total).collect::<Vec<_>>();
     let mut claim_writes = 0u64;
     for (index, chunk) in ids.chunks(4096).enumerate() {
@@ -622,13 +625,14 @@ fn publish_shape(
             pages
         })
         .sum();
-    // Fixed commit rows: floors 2, registers 2, reservation 1, generation 3,
-    // open directory 1, task changes 5, staging header delete 1. Add one batch
-    // transition per batch, one staging delete per page, and the two sets'
-    // ceil(encoded bytes / production BLOB_CHUNK) pages. Mirror PUT is Class A.
+    // The reservation and generation upserts each maintain a state index for
+    // bounded maintenance. The expiry task upsert now preserves pruning of
+    // terminal reservations instead of deleting the task (two extra writes).
+    // Each batch transition maintains its state/expiry index for settlement.
+    let commit_writes = 19 + 2 * batches + begin.page_count + set_pages;
     committed.gate(
         "commit+mirror",
-        15 + batches + begin.page_count + set_pages,
+        commit_writes,
         Some(1),
         Some(1),
         Some(1),
@@ -656,10 +660,7 @@ fn publish_shape(
     // The mirror's metadata update and PUT share commit's request and totals.
     assert_eq!(mirror_writes, 1, "one mirror-state metadata write");
     say(format!("COST_MIRROR {label} W={mirror_writes} R={mirror_reads} A={} Dq=shared Wq=shared (included in commit)",committed.class_a));
-    assert_eq!(
-        committed.rows_written,
-        15 + batches + begin.page_count + set_pages
-    );
+    assert_eq!(committed.rows_written, commit_writes);
     let chunks_after =
         acct.fixture(json!({"action": "query", "sql": "SELECT COUNT(*) AS n FROM v3_set_chunks"}));
     say(format!(
@@ -670,12 +671,13 @@ fn publish_shape(
         + begun.rows_written
         + page_writes
         + committed.rows_written;
-    // Fixed reserve/begin/commit cost is 22. Each claim adds seven rows at
-    // admission and one at commit; each declaration page is inserted/deleted.
-    // Only byte-sized SetStore pages, not per-object rows, vary with closure.
+    // Indexed reservation/batch/generation upserts and retention of the
+    // terminal expiry task contribute the fixed and per-batch costs above.
+    // Each declaration page is inserted and deleted; only byte-sized
+    // SetStore pages vary with the closure size.
     assert_eq!(
         total_writes,
-        22 + 8 * batches + 2 * begin.page_count + set_pages
+        27 + 11 * batches + 2 * begin.page_count + set_pages
     );
     say(format!(
         "COST_PUBLISH {label} closure={total} new={new_ids} pages={} W={total_writes} commit_body={}",
@@ -928,8 +930,10 @@ fn v3_cost_cells_and_closure_read_bound() {
     s1.fixture(json!({"action": "init"}));
     s1.fixture(json!({"action": "inflight_deletions", "start": 4_000_000_000u32, "batches": 2, "members": 1000}));
     let (s1_writes, _, _, _) = publish_shape(&s1, "s1", 3, 6, 1_000_000, 49_000, 8_000);
+    // Two 4,096-object batches pay the indexed upserts and terminal expiry
+    // task upsert budgeted by publish_shape; reused objects add only set pages.
     assert!(
-        s1_writes <= 50,
+        s1_writes <= 60,
         "S1 writes={s1_writes}, above the publish budget"
     );
     say(format!(
@@ -941,8 +945,9 @@ fn v3_cost_cells_and_closure_read_bound() {
             &json!({"operation": "run_alarm", "task": "Retention"}),
         )
     });
-    // No generation changes, but the complete pass still updates three tasks.
-    retention.gate("idle retention", 3, Some(1), None, None, None);
+    // No generation writes. The retry, cursor, and next-deadline updates
+    // bill 3 + 1 + 3 rows and keep interrupted passes scheduled.
+    retention.gate("idle retention", 7, Some(1), None, None, None);
     say(format!(
         "COST_DONE s1_W={s1_writes} retention_W={}",
         retention.rows_written
@@ -982,13 +987,13 @@ fn cleanup_cells(acct: &Acct, live: u32) -> Vec<Cell> {
     );
     let mark = measure(acct, &format!("mark {live}"), || acct.phase("Mark"));
     let scan = measure(acct, &format!("scan 1000/{live}"), || acct.phase("Scan"));
-    let endpoint_reads = scan.trace["reads_by_statement_calls_rows"]
-        .get("SELECT MAX(chunk) AS last FROM v3_uncharged")
+    let range_lookups = scan.trace["reads_by_statement_calls_rows"]
+        .get("SELECT * FROM (SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id<=?1 ORDER BY first_id DESC LIMIT 1) UNION ALL SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id>?1 AND first_id<=?2")
         .map(|count| count[0].as_u64().unwrap())
         .unwrap_or(0);
     assert_eq!(
-        endpoint_reads, 1,
-        "the uncharged endpoint is read once per complete R2 page, not per listed key"
+        range_lookups, 1,
+        "uncharged membership is read once per complete R2 page, not per listed key"
     );
     assert_eq!(
         acct.fixture(json!({"action":"inspect"}))["progress"]["phase"],
@@ -1014,7 +1019,7 @@ fn cleanup_cells(acct: &Acct, live: u32) -> Vec<Cell> {
     // Mark: sweep row twice, three task writes, and one BLOB row per page.
     mark.gate("mark", 5 + pages, Some(1), None, None, None);
     // Complete scan: sweep 2, tasks 11, register/directory 1 each, abandoned
-    // page replace 2, six first-use session-schema writes, and mark pages.
+    // page replace 2, and mark pages. The budget includes room for schema setup.
     scan.gate("scan1000", 23 + pages, None, None, Some(1), None);
     // Claim/intent/confirm: registers 2, deletion batch 3, abandoned page
     // delete 1 and task writes 3. Intent PUT plus the R2 batch delete cost A=2.
@@ -1023,12 +1028,17 @@ fn cleanup_cells(acct: &Acct, live: u32) -> Vec<Cell> {
         mark.rows_read <= 34 + 3 * pages,
         "mark reads grow only with BLOB pages"
     );
+    // The indexed uncharged range has two seeks: the predecessor and the
+    // first_id interval. MIN(deadline) also reads one more scheduling row
+    // with the retired agent-sync cleanup task in the runnable inventory.
     assert!(
-        scan.rows_read <= 83 + 6 * pages,
+        scan.rows_read <= 85 + 6 * pages,
         "one 1000-key page plus bounded set-page reads"
     );
+    // Each of the three delete requests runs the indexed MIN(deadline) rearm,
+    // which reads one additional row with retired agent-sync cleanup enabled.
     assert!(
-        deletion.rows_read <= 102 + 2 * pages,
+        deletion.rows_read <= 105 + 2 * pages,
         "deletion reads grow only with BLOB pages"
     );
     vec![mark, scan, deletion]
@@ -1060,8 +1070,10 @@ fn retention_cell(acct: &Acct, live: u32) -> Cell {
             .any(|hit| hit["table"] == "v3_set_chunks"),
         "state transitions leave immutable sets alone"
     );
-    // One generation state transition and three task writes, no set writes.
-    cell.gate("retention transition", 4, Some(1), None, None, None);
+    // The generation state update maintains the bounded-retention index (2
+    // writes). The cursor update costs 1; retry and next-deadline updates cost
+    // 3 each and keep a crash from stranding the task. No set writes.
+    cell.gate("retention transition", 9, Some(1), None, None, None);
     assert!(
         cell.rows_read <= 36,
         "retention reads metadata, not closure members"
@@ -1101,10 +1113,17 @@ fn resolution_cell(acct: &Acct, live: u32) -> Cell {
             ["state"],
         3
     );
-    // Register, batch, directory, uncharged page and three task writes.
-    cell.gate("ResolveAbandoned100", 7, Some(1), None, None, Some(100));
+    // The retry deadline UPDATE adds 3 writes; the finish UPDATE replaces
+    // the old rearm. The batch upsert's expiry index adds 1, the uncharged
+    // insert's two indexes add 2, and updating uncharged_deadline adds 1.
+    cell.gate("ResolveAbandoned100", 14, Some(1), None, None, Some(100));
+    // Account fences add five reads: backup_wiping (1), register (2), and
+    // incarnation (2). Indexed MIN(expires_at) and resolving-key lookup
+    // add 4 + 1; uncharged_deadline adds 2 and predecessor/first/next-chunk
+    // seeks add 3. MIN(deadline) rearm adds 1. These replace two directory
+    // reads, three uncharged chunk scans and one reservation MIN read.
     assert!(
-        cell.rows_read <= 29,
+        cell.rows_read <= 39,
         "resolution does not scan stored generations"
     );
     cell
@@ -1267,12 +1286,14 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
         acct.post_json("session", &request)
     }));
     let cycle = total(&format!("session flush/{live}"), &cells);
-    // First claim creates three session tables (six SQLite schema writes),
-    // then writes batch/directory/register and four tasks. CAS writes two
-    // set pages, container/register/batch/directory and the ancestry header.
+    // Claim writes the state-indexed batch, directory, registers and
+    // four tasks. CAS writes two set pages, the container, registers, indexed
+    // batch, directory, and ancestry header.
     cycle.gate("session flush", 20, Some(2), Some(4), Some(2), None);
+    // The indexed MIN(deadline) alarm rearm on claim and CAS each reads one
+    // more row with the retired agent-sync cleanup task in the runnable inventory.
     assert!(
-        cycle.rows_read <= 58,
+        cycle.rows_read <= 60,
         "session reads are independent of unrelated generations"
     );
     let released = acct.post_json(
@@ -1382,8 +1403,11 @@ fn idle_day(acct: &Acct) -> Cell {
         };
         let cell = measure(acct, &format!("idle-day alarm {name}"), || acct.run(name));
         if kind == 100 {
-            // An idle retention pass changes three task rows, not generations.
-            cell.gate("idle retention pass", 3, Some(1), None, None, None);
+            // The retry deadline (3 billed rows) prevents an interrupted pass
+            // from spinning. The cursor write (1) saves progress, and the next
+            // deadline (3) schedules the next pass. Four extra billed rows per
+            // hourly pass cost about 96 writes per idle day.
+            cell.gate("idle retention pass", 7, Some(1), None, None, None);
             assert!(
                 cell.rows_read <= 38,
                 "two generations' metadata, never their closure members"
@@ -1426,10 +1450,13 @@ fn idle_day(acct: &Acct) -> Cell {
         [24, 25].contains(&retention),
         "hourly retention plus a possible immediate pass after cleanup: {fired:?}"
     );
+    // The dispatcher runs one bounded sweep page per alarm: mark, listing,
+    // scan completion, delete check, and the orphan-intent listing.
+    assert_eq!(fired.get(&110), Some(&5), "five bounded sweep pages");
     assert_eq!(
-        fired.get(&110),
-        Some(&2),
-        "one mark and one scan/verify invocation"
+        fired.get(&101),
+        Some(&1),
+        "one terminal reservation expiry pass"
     );
     assert_eq!(
         fired.get(&120).copied().unwrap_or(0) + fired.get(&121).copied().unwrap_or(0),
@@ -1437,7 +1464,7 @@ fn idle_day(acct: &Acct) -> Cell {
     );
     assert_eq!(
         alarms.len(),
-        retention + 3,
+        retention + 7,
         "every idle-day alarm is explained by its cadence: {fired:?}"
     );
     say(format!(
@@ -1467,20 +1494,23 @@ fn v3_cost_session_flush_and_idle_day() {
         "unrelated stored objects do not add session reads"
     );
     let idle = idle_day(&large);
-    // One index-expiry task delete, two sweep invocations (31 rows), and
-    // 24 hourly retention firings plus at most one immediate pass after the
-    // cleanup (three task rows each). No container flush requests occur.
+    // Up to 25 retention passes update retry, cursor and next deadlines (175
+    // writes). Five bounded sweep pages update retry/next deadlines, cursor
+    // and mark state and remove temporary state (51). Terminal reservation
+    // pruning stays scheduled through two expiry deadline updates (6);
+    // index expiry deletes one task (1). At $1 per million writes, 233 per
+    // idle day is about $0.007 per month. No container flushes occur.
     idle.gate(
         "idle day including cleanup",
-        107,
+        233,
         None,
         None,
-        Some(1),
+        Some(2),
         Some(0),
     );
     assert!(
-        idle.do_requests <= 28,
-        "at most one expiry, two sweep and 25 retention firings"
+        idle.do_requests <= 32,
+        "at most two expiry, five sweep and 25 retention firings"
     );
     assert!(
         idle.rows_read <= 1185,
