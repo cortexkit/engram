@@ -72,6 +72,81 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Delete an owned retirement tree, making directories traversable and writable
+/// without following links. Live targets must use `remove` instead.
+pub(crate) fn retire(path: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    return remove(path);
+    #[cfg(unix)]
+    {
+        use rustix::fs::{open, Mode};
+
+        #[cfg(test)]
+        fault("remove", path, None)?;
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = open(
+            parent.unwrap_or_else(|| Path::new(".")),
+            directory_flags(),
+            Mode::empty(),
+        )?;
+        retire_at(&parent, name)
+    }
+}
+
+/// A cross-parent rename may need to update `..` in the moved directory.
+/// Only call this after proving the tree is disposable; never on live data.
+pub(crate) fn make_retiring_root_movable(path: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(unix)]
+    if fs::symlink_metadata(path)?.is_dir() {
+        use rustix::fs::{open, Mode};
+        let dir = open(path, directory_flags(), Mode::empty())?;
+        add_directory_access(&dir, Mode::WUSR)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn directory_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(unix)]
+fn add_directory_access(dir: impl rustix::fd::AsFd, access: rustix::fs::Mode) -> io::Result<()> {
+    use rustix::fs::{fchmod, fstat, Mode};
+    let mode = Mode::from_bits_truncate(fstat(&dir)?.st_mode);
+    if !mode.contains(access) {
+        fchmod(dir, mode | access)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn retire_at(parent: impl rustix::fd::AsFd, name: impl rustix::path::Arg + Copy) -> io::Result<()> {
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, FileType, Mode};
+
+    let stat = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Ok(unlinkat(parent, name, AtFlags::empty())?);
+    }
+
+    let dir = openat(&parent, name, directory_flags(), Mode::empty())?;
+    add_directory_access(&dir, Mode::RWXU)?;
+    // Each lookup is relative to an open directory, so replacing an ancestor
+    // with a link cannot redirect traversal or permission changes.
+    for child in Dir::read_from(&dir)? {
+        let child = child?;
+        let name = child.file_name();
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            retire_at(&dir, name)?;
+        }
+    }
+    Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+}
+
 #[cfg(test)]
 type Fault = Box<dyn FnMut(&str, &Path, Option<&Path>) -> io::Result<()>>;
 

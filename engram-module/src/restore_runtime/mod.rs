@@ -965,15 +965,10 @@ impl EngramState {
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
         for entry in &entries {
-            // Installing is the durable handoff: from its first journal
-            // transition, the work directory may hold the only pre-restore copy
-            // while recovery repairs an interrupted swap. The core invokes this
-            // handoff only after final revalidation and immediately before the
-            // Installing record, so every earlier refusal removes prepared plaintext.
-            // On any refusal, the entries that never reached the handoff (the
-            // refused entry when it was refused before Installing, and every
-            // later entry) keep their armed scratch guards, which remove their
-            // prepared temp trees when this call returns, before the reply.
+            // Final verification leaves the scratch guards armed to reclaim
+            // prepared plaintext on refusal. Once verification passes, the
+            // handoff preserves scratch: after the Installing record it can
+            // hold the only pre-restore copy.
             #[cfg(test)]
             RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -1033,10 +1028,7 @@ impl EngramState {
                 }));
             }
             if let Some(error) = outcome.cleanup_error {
-                eprintln!(
-                    "engram: restore {restore_hex} committed {}; undo retirement pending: {error}",
-                    entry.entry_id
-                );
+                self.record_restore_cleanup_pending(&restore_hex, &entry.entry_id, &error);
                 cleanup_pending.push(entry.entry_id.clone());
             }
             installed.push(entry.entry_id.clone());

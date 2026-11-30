@@ -214,6 +214,8 @@ pub(crate) struct EngramState {
     pub(crate) unrecovered_restore_runs: std::sync::atomic::AtomicUsize,
     /// Bounded diagnostic samples; the count above includes every unresolved run.
     pub(crate) restore_recovery_failures: std::sync::Mutex<Vec<(String, String)>>,
+    pub(crate) restore_cleanup_pending:
+        std::sync::Mutex<Vec<crate::restore_runtime::recovery::PendingRestoreCleanup>>,
     pub(crate) restore_recovery_ambiguities:
         std::sync::Mutex<Vec<crate::restore_runtime::recovery::RestoreRecoveryAmbiguity>>,
     #[cfg(test)]
@@ -333,6 +335,7 @@ impl Default for EngramState {
             active_run: std::sync::atomic::AtomicU8::new(0),
             unrecovered_restore_runs: Default::default(),
             restore_recovery_failures: Default::default(),
+            restore_cleanup_pending: Default::default(),
             restore_recovery_ambiguities: Default::default(),
             run_acquisitions: std::sync::Mutex::new(Vec::new()),
             capture_environment_derivations: std::sync::atomic::AtomicUsize::new(0),

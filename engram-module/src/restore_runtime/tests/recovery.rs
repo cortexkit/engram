@@ -1661,7 +1661,7 @@ fn unit_owner_start_refuses_to_replace_an_unresolved_handoff_path() {
 }
 
 #[test]
-fn boot_sweeps_only_resolved_nonpending_restore_unit_staging() {
+fn boot_sweeps_resolved_and_abandoned_restore_unit_staging() {
     let _kdf_slot = crate::test_support::kdf();
     let ambiguous = [0x50; 16];
     let resolved = [0x51; 16];
@@ -1681,8 +1681,10 @@ fn boot_sweeps_only_resolved_nonpending_restore_unit_staging() {
     }
     let kept = seed_restore_unit_staging(&path, &store, ambiguous, Some("completed"));
     let swept = seed_restore_unit_staging(&path, &store, resolved, Some("completed"));
-    let pending = seed_restore_unit_staging(&path, &store, [0x52; 16], Some("invoking"));
+    let invoking = seed_restore_unit_staging(&path, &store, [0x52; 16], Some("invoking"));
     let orphan = seed_restore_unit_staging(&path, &store, [0x53; 16], None);
+    let materializing = seed_restore_unit_staging(&path, &store, [0x54; 16], Some("materializing"));
+    let persisted = seed_restore_unit_staging(&path, &store, [0x55; 16], Some("persisted"));
     drop(store);
 
     let state = startup_restore_state(&path, &descriptor);
@@ -1694,7 +1696,12 @@ fn boot_sweeps_only_resolved_nonpending_restore_unit_staging() {
     assert!(!orphan.exists(), "unindexed unit staging must be removed");
     boot.unwrap();
     assert_single_file(&kept, "plaintext", b"participant data");
-    assert_single_file(&pending, "plaintext", b"participant data");
+    assert!(!invoking.exists(), "no owner is invoking after a restart");
+    assert!(
+        !materializing.exists(),
+        "no staging is materializing after a restart"
+    );
+    assert_single_file(&persisted, "plaintext", b"participant data");
     assert_single_file(&live, "data.bin", b"owner wrote here");
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
@@ -2903,6 +2910,189 @@ async fn startup_keeps_committed_restore_bytes_live() {
         "once the undo tree is retired, the committed run's work directory is removed"
     );
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_reports_committed_retirement_failure_and_retries_without_blocking() {
+    let _kdf_slot = crate::test_support::kdf();
+    let id = [0xCC; 16];
+    let (path, descriptor, live) = startup_restore_fixture(id, "committed", true, true);
+    let undo = path
+        .join("restore")
+        .join(hex16(&id))
+        .join("undo/configs_tree");
+    let backups = path.join("restore-backups");
+    std::fs::create_dir(&backups).unwrap();
+    let run_backup = backups.join(hex16(&id));
+    // A file at the run's backup path prevents the retirement rename.
+    std::fs::write(&run_backup, b"obstruction").unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+    let status_before = state.health_report().0;
+    let boot = boot_recovery(&state);
+    assert!(boot_recovery_allows_work(&state, boot).unwrap());
+    assert!(state.restore_recovery_refusal().is_none());
+    assert_single_file(&undo, "data.bin", b"pre-restore data");
+    assert_single_file(&live, "data.bin", b"restored data");
+    let (status, _, metrics) = state.health_report();
+    assert_eq!(status, status_before);
+    assert_eq!(metrics["restoreCleanupPending"][0]["restoreId"], hex16(&id));
+    assert_eq!(
+        metrics["restoreCleanupPending"][0]["entryId"],
+        "configs/tree"
+    );
+    drop(state);
+
+    std::fs::remove_file(&run_backup).unwrap();
+    let restarted = startup_restore_state(&path, &descriptor);
+    boot_recovery(&restarted).unwrap();
+    assert_eq!(
+        restarted.health_report().2["restoreCleanupPending"],
+        json!([])
+    );
+    assert!(!undo.exists());
+    assert_single_file(
+        &run_backup.join("configs_tree"),
+        "data.bin",
+        b"pre-restore data",
+    );
+    drop(restarted);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_retires_readonly_original_and_restored_trees() {
+    use engram_core::restore::{RestoreJournal, RestoreState};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _kdf_slot = crate::test_support::kdf();
+    for (index, phase) in ["committed", "installed"].into_iter().enumerate() {
+        let id = [0xC8 + index as u8; 16];
+        let (path, descriptor, live) = startup_restore_fixture(id, phase, true, true);
+        let work = path.join("restore").join(hex16(&id));
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let row = store.restore_rows(id).unwrap().remove(0);
+        let mut detail: RestoreJournalDetail =
+            serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+        detail.keep_backup = false;
+        let (_, mut preparation) = startup_restore_proofs(&row.entry_id);
+        let (retiring, journal_state) = if phase == "committed" {
+            (work.join("undo/configs_tree"), RestoreState::Committed)
+        } else {
+            let nested = live.join("readonly");
+            std::fs::create_dir(&nested).unwrap();
+            std::fs::rename(live.join("data.bin"), nested.join("data.bin")).unwrap();
+            let node = preparation.nodes.remove("data.bin").unwrap();
+            preparation.nodes.insert("readonly/data.bin".into(), node);
+            (nested, RestoreState::Installed)
+        };
+        store.delete_restore_run(id).unwrap();
+        let mut journal = StoreJournal {
+            store: &store,
+            restore_id: id,
+            detail,
+        };
+        journal
+            .record_preparation(&row.entry_id, RestoreState::Prepared, preparation)
+            .unwrap();
+        journal.record(&row.entry_id, journal_state).unwrap();
+        drop(store);
+        std::fs::set_permissions(retiring, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let state = startup_restore_state(&path, &descriptor);
+        let boot = boot_recovery(&state);
+        assert!(boot_recovery_allows_work(&state, boot).unwrap(), "{phase}");
+        assert!(
+            !work.exists(),
+            "{phase}: only proven disposable data should be retired"
+        );
+        let live_bytes: &[u8] = if phase == "committed" {
+            b"restored data"
+        } else {
+            b"pre-restore data"
+        };
+        assert_single_file(&live, "data.bin", live_bytes);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_retries_expired_readonly_copy_without_chmodding_outside_link_target() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let id = [0xCD; 16];
+    let (path, descriptor, _) = startup_restore_fixture(id, "committed", false, true);
+    let copy = path.join("restore-backups").join(hex16(&id));
+    let outside = path.join("outside");
+    for dir in [&copy, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("data"), b"must not touch outside").unwrap();
+    }
+    symlink(&outside, copy.join("link")).unwrap();
+    for dir in [&copy, &outside] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let state = startup_restore_state(&path, &descriptor);
+    let sweep =
+        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    assert_eq!(sweep.removed_pre_restore_copies, [copy]);
+    assert_eq!(
+        std::fs::symlink_metadata(&outside)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_single_file(&outside, "data", b"must not touch outside");
+    drop(state);
+    std::fs::set_permissions(outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn startup_finishes_partial_committed_undo_retirement_but_keeps_unverified_undo() {
+    let _kdf_slot = crate::test_support::kdf();
+    for in_retirement_slot in [true, false] {
+        let id = [0xCE + u8::from(in_retirement_slot); 16];
+        let (path, descriptor, live) = startup_restore_fixture(id, "committed", true, true);
+        let work = path.join("restore").join(hex16(&id));
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let mut detail = RestoreRunRows::load(&store, id)
+            .unwrap()
+            .recovery_detail()
+            .unwrap();
+        detail.keep_backup = false;
+        seed_shared_startup_restore(&store, id, "configs/tree", detail, "committed");
+        drop(store);
+        let undo = work.join("undo/configs_tree");
+        let retiring = work.join("undo-retiring/configs_tree");
+        // An interrupted delete leaves a partial tree that cannot verify as the
+        // original preimage. Only the retirement name proves deletion was authorized.
+        std::fs::remove_file(undo.join("data.bin")).unwrap();
+        if in_retirement_slot {
+            std::fs::create_dir(retiring.parent().unwrap()).unwrap();
+            std::fs::rename(&undo, &retiring).unwrap();
+        }
+        let restarted = startup_restore_state(&path, &descriptor);
+        boot_recovery(&restarted).unwrap();
+        assert_single_file(&live, "data.bin", b"restored data");
+        if in_retirement_slot {
+            assert!(!work.exists(), "boot should finish the proven retirement");
+        } else {
+            assert!(path
+                .join("restore-unconsented")
+                .join(hex16(&id))
+                .join("configs_tree")
+                .is_dir());
+        }
+        drop(restarted);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
 
 #[test]

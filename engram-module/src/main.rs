@@ -293,6 +293,7 @@ where
         active_run: Default::default(),
         unrecovered_restore_runs: Default::default(),
         restore_recovery_failures: Default::default(),
+        restore_cleanup_pending: Default::default(),
         restore_recovery_ambiguities: Default::default(),
         #[cfg(test)]
         run_acquisitions: Default::default(),

@@ -964,6 +964,7 @@ impl EngramState {
         }
         metrics["readinessRefused"] = json!(readiness_refusal);
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
+        metrics["restoreCleanupPending"] = self.restore_cleanup_pending_json();
         (status, detail, metrics)
     }
 

@@ -5,10 +5,9 @@ impl RestoreRun<'_> {
         &self,
         entry_id: &str,
         state: RestoreState,
-        _plan: &[PlannedChange],
         preparation: Option<&PreparedEntry>,
         just_rolled_back: bool,
-        abandon_temp: bool,
+        mut cleanup_pending: Option<&mut Vec<(String, String)>>,
     ) -> Result<Vec<PathBuf>, RestoreError> {
         use RestoreState::*;
         let mut retained = Vec::new();
@@ -27,7 +26,10 @@ impl RestoreRun<'_> {
         }
         let mut temp = None;
         let terminal = matches!(state, RolledBack | Committed);
-        if terminal && abandon_temp && readable_staging_dir(&scratch.join("tmp"), &mut retained)? {
+        if terminal
+            && cleanup_pending.is_some()
+            && readable_staging_dir(&scratch.join("tmp"), &mut retained)?
+        {
             let path = self.temp_root(entry_id)?;
             if metadata(&path)?.is_some() {
                 temp = Some(path);
@@ -46,10 +48,23 @@ impl RestoreRun<'_> {
                 && preparation
                     .is_some_and(|prep| verify_prepared_tree(entry_id, path, prep).is_ok())
         };
+        let mut retire = |result: Result<(), RestoreError>| match result {
+            Ok(()) => Ok(true),
+            Err(error) => match cleanup_pending.as_deref_mut() {
+                Some(pending) => {
+                    pending.push((entry_id.to_owned(), format!("{error:?}")));
+                    Ok(false)
+                }
+                None => Err(error),
+            },
+        };
         if let Some(temp) = temp {
             if retained.is_empty() && verified(&temp) {
-                discard_temp(scratch, entry_id, &temp)?;
-                inspect_discards = true;
+                let park = || -> Result<(), RestoreError> {
+                    crate::restore_fs::make_retiring_root_movable(&temp)?;
+                    discard_temp(scratch, entry_id, &temp)
+                };
+                inspect_discards |= retire(park())?;
             } else {
                 retained.push(temp);
             }
@@ -67,12 +82,12 @@ impl RestoreRun<'_> {
                     continue;
                 }
                 if readable_staging_dir(&path, &mut retained)? {
-                    reconcile_discard_slot(&path, terminal, &verified, &mut retained)?;
+                    reconcile_discard_slot(&path, terminal, &verified, &mut retained, &mut retire)?;
                 }
             }
             if terminal {
-                remove_empty_staging_dir(&entry)?;
-                remove_empty_staging_dir(&discarded)?;
+                retire(remove_empty_staging_dir(&entry))?;
+                retire(remove_empty_staging_dir(&discarded))?;
             }
         }
         Ok(retained)
@@ -95,6 +110,7 @@ fn reconcile_discard_slot(
     terminal: bool,
     verified: &impl Fn(&Path) -> bool,
     retained: &mut Vec<PathBuf>,
+    retire: &mut impl FnMut(Result<(), RestoreError>) -> Result<bool, RestoreError>,
 ) -> Result<(), RestoreError> {
     let temp = slot.join("temp");
     let retiring = slot.join("retiring");
@@ -104,16 +120,19 @@ fn reconcile_discard_slot(
                 && !target_is_link(&retiring, &meta)?
                 && (meta.is_dir() || meta.is_file()) =>
         {
-            remove_entry_path(&retiring)?;
-            sync_directory(slot)?;
+            retire(remove_retiring_staging(&retiring, slot))?;
         }
         (Some(_), None) if terminal && verified(&temp) => {
             // Publish proof by rename before deleting any bytes. An interruption
             // can leave a partial tree that no longer matches preparation, but
             // only a verified tree is ever moved to this name.
-            move_for_rollback(&temp, &retiring, "retire verified staging")?;
-            remove_entry_path(&retiring)?;
-            sync_directory(slot)?;
+            if retire(move_for_rollback(
+                &temp,
+                &retiring,
+                "retire verified staging",
+            ))? {
+                retire(remove_retiring_staging(&retiring, slot))?;
+            }
         }
         (temp_meta, retiring_meta) => {
             // A normal slot has only one of these names at a time.
@@ -128,8 +147,14 @@ fn reconcile_discard_slot(
         }
     }
     if terminal {
-        remove_empty_staging_dir(slot)?;
+        retire(remove_empty_staging_dir(slot))?;
     }
+    Ok(())
+}
+
+fn remove_retiring_staging(retiring: &Path, slot: &Path) -> Result<(), RestoreError> {
+    crate::restore_fs::retire(retiring)?;
+    sync_directory(slot)?;
     Ok(())
 }
 

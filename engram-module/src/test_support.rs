@@ -2284,6 +2284,7 @@ pub(crate) fn ceremony_test_state_at(
             active_run: Default::default(),
             unrecovered_restore_runs: Default::default(),
             restore_recovery_failures: Default::default(),
+            restore_cleanup_pending: Default::default(),
             restore_recovery_ambiguities: Default::default(),
             run_acquisitions: Default::default(),
             capture_environment_derivations: Default::default(),

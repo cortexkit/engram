@@ -1,5 +1,22 @@
 use crate::*;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingRestoreCleanup {
+    restore_id: String,
+    entry_id: Option<String>,
+    phase: CleanupPhase,
+    reason: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum CleanupPhase {
+    Entry,
+    UnitStaging,
+    ExpiredCopy,
+}
+
 #[derive(Clone)]
 pub(crate) struct RestoreRecoveryAmbiguity {
     restore_id: String,
@@ -80,7 +97,7 @@ fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
 
 fn restore_retirement_has_work(work: &Path) -> std::io::Result<bool> {
     // A committed absence marker can outlive the removal of its empty undo.
-    for name in ["undo", "absence", "tmp"] {
+    for name in ["undo", "undo-retiring", "absence", "tmp"] {
         if restore_undo_root_has_entries(&work.join(name))? {
             return Ok(true);
         }
@@ -132,6 +149,7 @@ impl EngramState {
             if !rows.is_empty()
                 && rows.iter().all(|row| row.state == "prepared")
                 && matches!(restore_undo_root_has_entries(&path.join("undo")), Ok(false))
+                && matches!(std::fs::symlink_metadata(path.join("undo-retiring")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                 && matches!(std::fs::symlink_metadata(path.join("discarded")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                 && std::fs::remove_dir_all(&path).is_ok()
             {
@@ -176,10 +194,10 @@ impl EngramState {
         removed
     }
 
-    /// Reclaim plaintext handoffs after boot recovery has finished reconciling
-    /// entries. A retryable unit row or a journal that still needs its trees
-    /// is not proof that the handoff directory can be discarded.
-    pub(crate) fn reclaim_finished_restore_unit_staging(&self) -> Vec<PathBuf> {
+    /// Reclaim plaintext handoffs after reconciling entry journals at boot.
+    /// No invocation using a handoff survives a daemon restart; a retry
+    /// rematerializes the handoff rather than reusing leftover plaintext.
+    pub(crate) fn reclaim_abandoned_restore_unit_staging(&self) -> Vec<PathBuf> {
         let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
             return Vec::new();
         };
@@ -207,10 +225,14 @@ impl EngramState {
             if name != std::ffi::OsStr::new(&hex16(&restore_id)) {
                 continue;
             }
-            if !store
-                .restore_unit_run(restore_id)
-                .is_ok_and(|row| row.is_none_or(|row| row.state == "completed"))
-            {
+            if !store.restore_unit_run(restore_id).is_ok_and(|row| {
+                row.is_none_or(|row| {
+                    matches!(
+                        row.state.as_str(),
+                        "completed" | "materializing" | "invoking"
+                    )
+                })
+            }) {
                 continue;
             }
             let Ok(rows) = RestoreRunRows::load(store, restore_id) else {
@@ -227,13 +249,64 @@ impl EngramState {
                 continue;
             }
             let path = entry.path();
-            if self.check_restore_recovery_staging(&path).is_ok()
-                && std::fs::remove_dir_all(&path).is_ok()
-            {
-                removed.push(path);
+            if self.check_restore_recovery_staging(&path).is_ok() {
+                match engram_core::restore::reclaim_restore_unit_staging(
+                    &data_dir,
+                    &hex16(&restore_id),
+                ) {
+                    Ok(Some(removed_path)) => removed.push(removed_path),
+                    Ok(None) => {}
+                    Err(error) => self.record_pending_cleanup(
+                        &hex16(&restore_id),
+                        None,
+                        CleanupPhase::UnitStaging,
+                        &format!("{error:?}"),
+                    ),
+                }
             }
         }
         removed
+    }
+
+    pub(crate) fn restore_cleanup_pending_json(&self) -> serde_json::Value {
+        let pending = self
+            .restore_cleanup_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        json!(*pending)
+    }
+
+    pub(super) fn record_restore_cleanup_pending(
+        &self,
+        restore_id: &str,
+        entry_id: &str,
+        reason: &str,
+    ) {
+        self.record_pending_cleanup(restore_id, Some(entry_id), CleanupPhase::Entry, reason);
+    }
+
+    fn record_pending_cleanup(
+        &self,
+        restore_id: &str,
+        entry_id: Option<&str>,
+        phase: CleanupPhase,
+        reason: &str,
+    ) {
+        eprintln!(
+            "engram: restore cleanup pending for {restore_id} (entry {entry_id:?}): {reason}"
+        );
+        let mut pending = self
+            .restore_cleanup_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if pending.iter().filter(|entry| entry.phase == phase).count() < 16 {
+            pending.push(PendingRestoreCleanup {
+                restore_id: restore_id.into(),
+                entry_id: entry_id.map(str::to_owned),
+                phase,
+                reason: reason.chars().take(512).collect(),
+            });
+        }
     }
 
     pub(crate) fn restore_recovery_failures_json(&self) -> serde_json::Value {
@@ -401,6 +474,10 @@ impl EngramState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
+        self.restore_cleanup_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.restore_recovery_ambiguities
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -530,6 +607,9 @@ impl EngramState {
                             hex16(&restore_id)
                         ))
                     })?;
+                for (entry_id, error) in &outcome.cleanup_pending {
+                    self.record_restore_cleanup_pending(&hex16(&restore_id), entry_id, error);
+                }
                 let needs_inspection: std::collections::BTreeSet<_> = outcome
                     .ambiguous_entries
                     .into_iter()
@@ -658,7 +738,7 @@ impl EngramState {
     /// - each journaled target-local scratch directory (or legacy `restore/<id>/`)
     ///   of a run whose every entry is
     ///   Committed or RolledBack, but only while it holds nothing but empty
-    ///   `tmp`, `undo` or `discarded` directories (anything else is refused and logged);
+    ///   `tmp`, `undo`, `undo-retiring` or `discarded` directories (anything else is refused and logged);
     /// - the pre-restore copy in each scratch directory's `restore-backups/`
     ///   (or legacy `restore-backups/<id>/`) of a run whose every entry
     ///   is Committed and whose journal positively records keepBackup consent,
@@ -680,6 +760,7 @@ impl EngramState {
             // A partial view of the journal cannot authorize deletion.
             return sweep;
         };
+        let mut pending_expirations = Vec::new();
         let restore_root = kf.data_dir().join("restore");
         let backup_root = kf.data_dir().join("restore-backups");
         let retained_runs: std::collections::BTreeSet<_> = self
@@ -717,9 +798,14 @@ impl EngramState {
                     match engram_core::restore::remove_pre_restore_copy(work, "restore-backups") {
                         Ok(Some(path)) => sweep.removed_pre_restore_copies.push(path),
                         Ok(None) => {}
-                        Err(error) => sweep
-                            .refused
-                            .push(format!("target-local pre-restore copy: {error:?}")),
+                        Err(error) => {
+                            let reason = format!(
+                                "target-local pre-restore copy at {}: {error:?}",
+                                work.display()
+                            );
+                            sweep.refused.push(reason.clone());
+                            pending_expirations.push((name.clone(), reason));
+                        }
                     }
                 }
                 if let (Some(parent), Some(component)) = (
@@ -755,9 +841,11 @@ impl EngramState {
                 match engram_core::restore::remove_pre_restore_copy(&backup_root, &name) {
                     Ok(Some(path)) => sweep.removed_pre_restore_copies.push(path),
                     Ok(None) => {}
-                    Err(error) => sweep
-                        .refused
-                        .push(format!("pre-restore copy of run {name}: {error:?}")),
+                    Err(error) => {
+                        let reason = format!("pre-restore copy of run {name}: {error:?}");
+                        sweep.refused.push(reason.clone());
+                        pending_expirations.push((name.clone(), reason));
+                    }
                 }
             }
             let nothing_on_disk = [&restore_root, &backup_root].into_iter().all(|root| {
@@ -771,6 +859,22 @@ impl EngramState {
                 sweep.pruned_runs.push(summary.restore_id);
             }
         }
+        let mut pending = self
+            .restore_cleanup_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pending.retain(|entry| entry.phase != CleanupPhase::ExpiredCopy);
+        pending.extend(
+            pending_expirations
+                .into_iter()
+                .take(16)
+                .map(|(restore_id, reason)| PendingRestoreCleanup {
+                    restore_id,
+                    entry_id: None,
+                    phase: CleanupPhase::ExpiredCopy,
+                    reason: reason.chars().take(512).collect(),
+                }),
+        );
         sweep
     }
 

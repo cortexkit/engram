@@ -21,6 +21,128 @@ enum Action {
 }
 
 impl RestoreRun<'_> {
+    /// Retire the undo tree for a committed entry. Configured backups retain it
+    /// unconditionally. Without normal retention, delete it only when every
+    /// displaced node still matches content covered by the consented plan.
+    ///
+    /// Idempotent, because it runs both at commit time and from recovery: an
+    /// already-retired undo tree is a no-op. If safety retention cannot use its
+    /// configured destination because it already exists, the undo tree remains
+    /// reachable in the work directory and that exact path is reported.
+    pub(super) fn finish_commit(
+        &self,
+        entry_id: &str,
+        consented_plan: &[PlannedChange],
+    ) -> Result<Option<RetainedUnconsentedData>, CommitCleanupError> {
+        let undo = self.undo_root(entry_id)?;
+        // Boot recovery has not passed the install guard. Check the parked
+        // tree's whole path before reading, retiring, or renaming anything.
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &undo)?;
+        let retiring =
+            entry_child_root(&self.scratch_dir(entry_id).join("undo-retiring"), entry_id)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &retiring)?;
+        if let Some(retiring_metadata) = metadata(&retiring)? {
+            if metadata(&undo)?.is_some()
+                || target_is_link(&retiring, &retiring_metadata)?
+                || !(retiring_metadata.is_dir() || retiring_metadata.is_file())
+            {
+                return Err(RestoreError::UnexpectedWorkContent { path: retiring }.into());
+            }
+            retire_committed_undo(&retiring).map_err(CommitCleanupError::retire)?;
+        }
+        let mut changed = ChangedDirectories::default();
+        if !undo.try_exists()? {
+            // A crash can retire undo before removing its separate absence
+            // marker. Committed recovery must finish that bookkeeping as well.
+            self.try_clear_absence_marker(entry_id)?;
+            return Ok(None);
+        }
+        if self.original_was_absent(entry_id)? {
+            if fs::read_dir(&undo)?.next().transpose()?.is_some() {
+                return Err(RestoreError::ValidationFailed("absence metadata contradicts a nonempty parked tree; preserved for operator inspection".into()).into());
+            }
+            retire_committed_undo(&undo).map_err(CommitCleanupError::retire)?;
+            self.try_clear_absence_marker(entry_id)?;
+            return Ok(None);
+        }
+        if let Some(dir) = &self.backup_dir(entry_id, false) {
+            let kept = entry_child_root(dir, entry_id)?;
+            // Install already checked this before Installing, but recovery
+            // reaches here without install. A refusal leaves the undo tree
+            // parked in the work directory, where it is never deleted.
+            refuse_symlinks_beneath(dir, &kept)?;
+            if let Some(parent) = kept.parent() {
+                changed
+                    .create_dir_all(parent)
+                    .map_err(CommitCleanupError::retire)?;
+            }
+            if kept.exists() {
+                return Ok(Some(RetainedUnconsentedData {
+                    entry_id: entry_id.into(),
+                    path: undo,
+                    unconsented_paths: Vec::new(),
+                }));
+            }
+            crate::restore_fs::rename(&undo, &kept).map_err(CommitCleanupError::retire)?;
+            changed.renamed(&undo, &kept);
+            changed.flush().map_err(CommitCleanupError::retire)?;
+            return Ok(None);
+        }
+
+        // Re-scan after offline validation so later writes to undo are
+        // retained rather than deleted without consent.
+        let unconsented_paths: Vec<_> = preimage_mismatches(entry_id, &undo, consented_plan)?
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+        if unconsented_paths.is_empty() {
+            // Publish the consent proof before deleting any bytes. A partial
+            // deletion no longer matches the original preimage on the next boot.
+            let mut publish_and_retire = || -> Result<(), RestoreError> {
+                changed.create_dir_all(retiring.parent().expect("retiring undo has a parent"))?;
+                changed.flush()?;
+                require_absent(&retiring)?;
+                // The consent proof covers the tree's contents, not the root
+                // directory's mode. The same proof works after interruption here.
+                crate::restore_fs::make_retiring_root_movable(&undo)?;
+                #[cfg(test)]
+                after_mutation("make committed undo root writable");
+                crate::restore_fs::rename(&undo, &retiring)?;
+                sync_rename_parents(&undo, &retiring)?;
+                retire_committed_undo(&retiring)
+            };
+            publish_and_retire().map_err(CommitCleanupError::retire)?;
+            return Ok(None);
+        }
+
+        let retained = if let Some(dir) = &self.backup_dir(entry_id, true) {
+            let kept = entry_child_root(dir, entry_id)?;
+            refuse_symlinks_beneath(dir, &kept)?;
+            if kept.exists() {
+                // Never make room by deleting one safety copy for another. The
+                // still-journaled undo path remains durable and reportable.
+                undo.clone()
+            } else {
+                if let Some(parent) = kept.parent() {
+                    changed
+                        .create_dir_all(parent)
+                        .map_err(CommitCleanupError::retire)?;
+                }
+                crate::restore_fs::rename(&undo, &kept).map_err(CommitCleanupError::retire)?;
+                changed.renamed(&undo, &kept);
+                changed.flush().map_err(CommitCleanupError::retire)?;
+                kept
+            }
+        } else {
+            undo
+        };
+        Ok(Some(RetainedUnconsentedData {
+            entry_id: entry_id.to_string(),
+            path: retained,
+            unconsented_paths,
+        }))
+    }
+
     /// Reconcile interrupted restores, preserving verified pre-swap staging for retry.
     pub fn recover(
         &self,
@@ -63,20 +185,24 @@ impl RestoreRun<'_> {
                             outcome.ambiguous_entries.push(entry_id.clone());
                         }
                     }
-                    Committed => {
-                        if let Some(retained) = self.finish_commit(&entry_id, Some(plan), None)? {
-                            outcome.retained_unconsented_data.push(retained);
+                    Committed => match self.finish_commit(&entry_id, plan) {
+                        Ok(Some(retained)) => outcome.retained_unconsented_data.push(retained),
+                        Ok(None) => {}
+                        Err(CommitCleanupError::Retire(error)) if abandon_temp => {
+                            outcome
+                                .cleanup_pending
+                                .push((entry_id.clone(), format!("{error:?}")));
                         }
-                    }
+                        Err(error) => return Err(error.into_error()),
+                    },
                     Prepared | RolledBack => {}
                 }
                 let retained = self.reconcile_recovery_staging(
                     &entry_id,
                     state,
-                    plan,
                     journal.preparation(&entry_id).as_ref(),
                     just_rolled_back,
-                    abandon_temp,
+                    abandon_temp.then_some(&mut outcome.cleanup_pending),
                 )?;
                 if !retained.is_empty() {
                     outcome.retained_staging.insert(entry_id, retained);
@@ -709,18 +835,123 @@ mod tests {
             let result = run.recover_at_startup(plan, journal);
             crate::restore_fs::set_fault(None);
 
-            assert!(
-                matches!(result, Err(RestoreError::Io(error)) if error.to_string() == "interrupted staging deletion")
-            );
+            let pending = result.unwrap().cleanup_pending;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, ENTRY);
+            assert!(pending[0].1.contains("interrupted staging deletion"));
             assert_eq!(journal.0[ENTRY], RestoreState::RolledBack);
             assert_original(run, false);
             assert!(retiring.is_dir() && !retiring.join("a.toml").exists());
 
             let outcome = run.recover_at_startup(plan, journal).unwrap();
             assert!(outcome.retained_staging.is_empty());
+            assert!(outcome.cleanup_pending.is_empty());
             assert!(!run.scratch_dir(ENTRY).join("discarded").exists());
             assert!(!run.temp_root(ENTRY).unwrap().exists());
             assert_original(run, false);
+        });
+    }
+
+    #[test]
+    fn boot_retries_authorized_committed_undo_after_partial_delete() {
+        with_entry(false, |run, journal, plan| {
+            set_row(run, Row::InstalledPreparedLive, false, false);
+            journal.record(ENTRY, RestoreState::Committed).unwrap();
+            let retiring = run.scratch_dir(ENTRY).join("undo-retiring/configs_tree");
+            let interrupted = retiring.clone();
+            crate::restore_fs::set_fault(Some(Box::new(move |operation, path, _| {
+                if operation == "remove" && path == interrupted {
+                    fs::remove_file(path.join("a.toml"))?;
+                    return Err(std::io::Error::other("interrupted undo deletion"));
+                }
+                Ok(())
+            })));
+            let first_boot = run.recover_at_startup(plan, journal);
+            crate::restore_fs::set_fault(None);
+
+            let pending = first_boot.unwrap().cleanup_pending;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, ENTRY);
+            assert!(pending[0].1.contains("interrupted undo deletion"));
+            assert!(!run.undo_root(ENTRY).unwrap().exists());
+            assert!(retiring.is_dir() && !retiring.join("a.toml").exists());
+
+            let second_boot = run.recover_at_startup(plan, journal).unwrap();
+            assert!(second_boot.cleanup_pending.is_empty());
+            assert!(second_boot.retained_unconsented_data.is_empty());
+            assert!(!retiring.exists());
+            assert_eq!(journal.0[ENTRY], RestoreState::Committed);
+            assert_eq!(
+                fs::read(run.targets[ENTRY].join("a.toml")).unwrap(),
+                PREPARED
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boot_retries_committed_undo_after_root_chmod_before_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_entry(false, |run, journal, _| {
+            let live = &run.targets[ENTRY];
+            let nested = live.join("readonly");
+            fs::create_dir(&nested).unwrap();
+            fs::write(nested.join("original"), b"nested preimage").unwrap();
+            let readonly = fs::Permissions::from_mode(0o555);
+            fs::set_permissions(&nested, readonly.clone()).unwrap();
+            let plan = run.plan_entry(ENTRY).unwrap();
+            set_row(run, Row::InstalledPreparedLive, false, false);
+            journal.record(ENTRY, RestoreState::Committed).unwrap();
+            let undo = run.undo_root(ENTRY).unwrap();
+            fs::set_permissions(&undo, readonly).unwrap();
+
+            interrupt("make committed undo root writable", || {
+                run.recover_at_startup(&plan, journal).unwrap();
+            });
+            assert_eq!(
+                fs::metadata(&undo).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            let nested = undo.join("readonly");
+            assert_eq!(
+                fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+                0o555
+            );
+            assert_eq!(
+                fs::read(nested.join("original")).unwrap(),
+                b"nested preimage"
+            );
+            assert!(!run
+                .scratch_dir(ENTRY)
+                .join("undo-retiring/configs_tree")
+                .exists());
+
+            let restarted = run.recover_at_startup(&plan, journal).unwrap();
+            assert!(restarted.cleanup_pending.is_empty());
+            assert!(restarted.retained_unconsented_data.is_empty());
+            assert!(!undo.exists());
+            assert_eq!(fs::read(live.join("a.toml")).unwrap(), PREPARED);
+        });
+    }
+
+    #[test]
+    fn rollback_never_uses_committed_retirement_as_undo() {
+        with_entry(false, |run, journal, plan| {
+            set_row(run, Row::InstalledPreparedLive, false, false);
+            let retiring = run.scratch_dir(ENTRY).join("undo-retiring/configs_tree");
+            fs::create_dir(retiring.parent().unwrap()).unwrap();
+            fs::rename(run.undo_root(ENTRY).unwrap(), &retiring).unwrap();
+            journal.record(ENTRY, RestoreState::Installed).unwrap();
+
+            let recovery = run.recover_at_startup(plan, journal).unwrap();
+            assert_eq!(recovery.ambiguous_entries, [ENTRY]);
+            assert_eq!(journal.0[ENTRY], RestoreState::Installed);
+            assert_eq!(fs::read(retiring.join("a.toml")).unwrap(), ORIGINAL);
+            assert_eq!(
+                fs::read(run.targets[ENTRY].join("a.toml")).unwrap(),
+                PREPARED
+            );
         });
     }
 

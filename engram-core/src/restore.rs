@@ -1007,7 +1007,7 @@ pub fn reclaim_prepared_temp_root(
         |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{error:?}"));
     let temp = entry_temp_root(work_dir, entry_id).map_err(invalid)?;
     refuse_symlinks_beneath(work_dir, &temp).map_err(invalid)?;
-    match remove_entry_path(&temp) {
+    match crate::restore_fs::retire(&temp) {
         Ok(()) => Ok(Some(temp)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -1037,7 +1037,7 @@ fn per_run_dir(root: &Path, name: &str) -> Result<Option<PathBuf>, RestoreError>
 /// are all finished (Committed or RolledBack) and whose undo trees have been
 /// retired. The caller owns that journal check; this function owns the
 /// filesystem check, which is independent of it: the directory is removed
-/// only when it contains nothing but empty `tmp`, `undo` or `discarded`
+/// only when it contains nothing but empty `tmp`, `undo`, `undo-retiring` or `discarded`
 /// directories. Anything else -- an undo tree kept because it held data the
 /// user did not consent to lose, a leftover temp tree, a link -- refuses with
 /// `UnexpectedWorkContent` and nothing is deleted. Each directory is removed
@@ -1058,7 +1058,7 @@ pub fn remove_finished_work_dir(
         let path = child.path();
         let expected_name = matches!(
             child.file_name().to_str(),
-            Some("tmp" | "undo" | "discarded")
+            Some("tmp" | "undo" | "undo-retiring" | "discarded")
         );
         let metadata = fs::symlink_metadata(&path)?;
         let real_dir = metadata.is_dir() && !target_is_link(&path, &metadata)?;
@@ -1078,8 +1078,7 @@ pub fn remove_finished_work_dir(
 /// its contents. The caller decides that the copy has expired and that its
 /// run is Committed; this function only enforces containment: `run_name` must
 /// be a single path component, and neither `backup_root` nor the run's
-/// directory may be a link. `remove_dir_all` does not follow links found
-/// inside the tree, so nothing outside it is touched.
+/// directory may be a link. Links inside the copy are unlinked, never followed.
 ///
 /// Returns the removed path, or `None` when there was no directory.
 pub fn remove_pre_restore_copy(
@@ -1089,8 +1088,23 @@ pub fn remove_pre_restore_copy(
     let Some(copy) = per_run_dir(backup_root, run_name)? else {
         return Ok(None);
     };
-    crate::restore_fs::remove(&copy)?;
+    crate::restore_fs::retire(&copy)?;
     Ok(Some(copy))
+}
+
+/// Delete an abandoned restore-unit handoff. The caller verifies that the
+/// run has no live owner and its journal no longer needs the staging tree.
+pub fn reclaim_restore_unit_staging(
+    data_dir: &Path,
+    run_name: &str,
+) -> Result<Option<PathBuf>, RestoreError> {
+    let root = data_dir.join("staging/restore-unit");
+    refuse_symlinks_beneath(data_dir, &root)?;
+    let Some(path) = per_run_dir(&root, run_name)? else {
+        return Ok(None);
+    };
+    crate::restore_fs::retire(&path)?;
+    Ok(Some(path))
 }
 
 /// One planned file action, dry-run output (nothing was written).
@@ -1141,6 +1155,37 @@ pub struct RecoveryOutcome {
     pub retained_staging: BTreeMap<String, Vec<PathBuf>>,
     pub rolled_back: Vec<String>,
     pub retained_unconsented_data: Vec<RetainedUnconsentedData>,
+    /// Entry ID and failure for authorized cleanup left for the next boot.
+    pub cleanup_pending: Vec<(String, String)>,
+}
+
+enum CommitCleanupError {
+    Inspect(RestoreError),
+    Retire(RestoreError),
+}
+
+impl CommitCleanupError {
+    fn retire(error: impl Into<RestoreError>) -> Self {
+        Self::Retire(error.into())
+    }
+
+    fn into_error(self) -> RestoreError {
+        match self {
+            Self::Inspect(error) | Self::Retire(error) => error,
+        }
+    }
+}
+
+impl From<RestoreError> for CommitCleanupError {
+    fn from(error: RestoreError) -> Self {
+        Self::Inspect(error)
+    }
+}
+
+impl From<std::io::Error> for CommitCleanupError {
+    fn from(error: std::io::Error) -> Self {
+        RestoreError::from(error).into()
+    }
 }
 
 fn new_destructive_consequences(
@@ -1592,6 +1637,12 @@ fn remove_entry_path(path: &Path) -> std::io::Result<()> {
     crate::restore_fs::remove(path)
 }
 
+fn retire_committed_undo(path: &Path) -> Result<(), RestoreError> {
+    crate::restore_fs::retire(path)?;
+    sync_directory(path.parent().expect("undo has a parent"))?;
+    Ok(())
+}
+
 fn preimage_mismatches(
     entry_id: &str,
     root: &Path,
@@ -1938,8 +1989,6 @@ impl RestoreRun<'_> {
                 RestoreError::TargetRead { path, source }
             });
         }
-        before_installing();
-
         // Hash the prepared bytes again only at the handoff boundary, using the
         // digest computed during materialization, never a later temp-tree scan.
         // A refusal precedes parking live and leaves Prepared available to retry.
@@ -1955,6 +2004,7 @@ impl RestoreRun<'_> {
         // window is observed and rolled back. Without this the window
         // sat at Prepared — which recover() skips — stranding the parked
         // prior state and leaving the live path empty (data loss).
+        before_installing();
         journal.record(entry_id, RestoreState::Installing)?;
 
         // If a swap fails, reconcile now while the owner is still stopped;
@@ -2143,18 +2193,16 @@ impl RestoreRun<'_> {
         // restore's correctness, so it runs after the commit record and is
         // finished by recovery if it is interrupted.
         record(RestoreState::Committed, journal)?;
-        Ok(
-            match self.finish_commit(entry_id, Some(consented_plan), Some(original_was_absent)) {
-                Ok(retained_unconsented_data) => InstallOutcome {
-                    retained_unconsented_data,
-                    cleanup_error: None,
-                },
-                Err(error) => InstallOutcome {
-                    retained_unconsented_data: None,
-                    cleanup_error: Some(format!("{error:?}")),
-                },
+        Ok(match self.finish_commit(entry_id, consented_plan) {
+            Ok(retained_unconsented_data) => InstallOutcome {
+                retained_unconsented_data,
+                cleanup_error: None,
             },
-        )
+            Err(error) => InstallOutcome {
+                retained_unconsented_data: None,
+                cleanup_error: Some(format!("{:?}", error.into_error())),
+            },
+        })
     }
 
     fn publish_absent_undo(
@@ -2199,114 +2247,6 @@ impl RestoreRun<'_> {
         fs::rename(&incomplete, &undo)?;
         sync_rename_parents(&incomplete, &undo)?;
         Ok(())
-    }
-
-    /// Retire the undo tree for a committed entry. Configured backups retain it
-    /// unconditionally. Without normal retention, delete it only when every
-    /// displaced node still matches content covered by the consented plan.
-    ///
-    /// Idempotent, because it runs both at commit time and from recovery: an
-    /// already-retired undo tree is a no-op. If safety retention cannot use its
-    /// configured destination because it already exists, the undo tree remains
-    /// reachable in the work directory and that exact path is reported.
-    fn finish_commit(
-        &self,
-        entry_id: &str,
-        consented_plan: Option<&[PlannedChange]>,
-        original_was_absent: Option<bool>,
-    ) -> Result<Option<RetainedUnconsentedData>, RestoreError> {
-        let undo = self.undo_root(entry_id)?;
-        // Boot recovery has not passed the install guard. Check the parked
-        // tree's whole path before reading, retiring, or renaming anything.
-        refuse_symlinks_beneath(self.scratch_dir(entry_id), &undo)?;
-        let mut changed = ChangedDirectories::default();
-        if !undo.try_exists()? {
-            // A crash can retire undo before removing its separate absence
-            // marker. Committed recovery must finish that bookkeeping as well.
-            self.clear_absence_marker(entry_id)?;
-            return Ok(None);
-        }
-        if self.original_was_absent(entry_id)? {
-            if fs::read_dir(&undo)?.next().transpose()?.is_some() {
-                return Err(RestoreError::ValidationFailed("absence metadata contradicts a nonempty parked tree; preserved for operator inspection".into()));
-            }
-            remove_entry_path(&undo)?;
-            sync_directory(undo.parent().expect("undo has a parent"))?;
-            self.clear_absence_marker(entry_id)?;
-            return Ok(None);
-        }
-        if let Some(dir) = &self.backup_dir(entry_id, false) {
-            let kept = entry_child_root(dir, entry_id)?;
-            // Install already checked this before Installing, but recovery
-            // reaches here without install. A refusal leaves the undo tree
-            // parked in the work directory, where it is never deleted.
-            refuse_symlinks_beneath(dir, &kept)?;
-            if let Some(parent) = kept.parent() {
-                changed.create_dir_all(parent)?;
-            }
-            if kept.exists() {
-                return Ok(Some(RetainedUnconsentedData {
-                    entry_id: entry_id.into(),
-                    path: undo,
-                    unconsented_paths: Vec::new(),
-                }));
-            }
-            crate::restore_fs::rename(&undo, &kept)?;
-            changed.renamed(&undo, &kept);
-            changed.flush()?;
-            return Ok(None);
-        }
-
-        let unconsented_paths =
-            self.unconsented_undo_paths(entry_id, consented_plan, original_was_absent)?;
-        if unconsented_paths.is_empty() {
-            remove_entry_path(&undo)?;
-            changed.parent(&undo);
-            changed.flush()?;
-            return Ok(None);
-        }
-
-        let retained = if let Some(dir) = &self.backup_dir(entry_id, true) {
-            let kept = entry_child_root(dir, entry_id)?;
-            refuse_symlinks_beneath(dir, &kept)?;
-            if kept.exists() {
-                // Never make room by deleting one safety copy for another. The
-                // still-journaled undo path remains durable and reportable.
-                undo.clone()
-            } else {
-                if let Some(parent) = kept.parent() {
-                    changed.create_dir_all(parent)?;
-                }
-                crate::restore_fs::rename(&undo, &kept)?;
-                changed.renamed(&undo, &kept);
-                changed.flush()?;
-                kept
-            }
-        } else {
-            undo
-        };
-        Ok(Some(RetainedUnconsentedData {
-            entry_id: entry_id.to_string(),
-            path: retained,
-            unconsented_paths,
-        }))
-    }
-
-    fn unconsented_undo_paths(
-        &self,
-        entry_id: &str,
-        consented_plan: Option<&[PlannedChange]>,
-        original_was_absent: Option<bool>,
-    ) -> Result<Vec<String>, RestoreError> {
-        if original_was_absent == Some(true) {
-            return Ok(Vec::new());
-        }
-        let undo = self.undo_root(entry_id)?;
-        // Offline validation is another mutation boundary. Re-scan before
-        // retiring undo so newly unconsented content receives safety retention
-        // (late_write_after_preimage_binding_is_retained_when_backups_disabled).
-        let mismatches = preimage_mismatches(entry_id, &undo, consented_plan.unwrap_or_default())?;
-        Ok(mismatches.into_iter().map(|change| change.path).collect())
     }
 
     /// Compare prepared and live leaf nodes without following directory links.
@@ -2494,6 +2434,11 @@ impl RestoreRun<'_> {
     }
 
     fn clear_absence_marker(&self, entry_id: &str) -> Result<(), RestoreError> {
+        self.try_clear_absence_marker(entry_id)
+            .map_err(CommitCleanupError::into_error)
+    }
+
+    fn try_clear_absence_marker(&self, entry_id: &str) -> Result<(), CommitCleanupError> {
         let marker = self.absence_marker(entry_id)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
         // Before undo publication the marker cannot describe parked user data.
@@ -2505,7 +2450,8 @@ impl RestoreRun<'_> {
                 Ok(_) => {
                     return Err(RestoreError::ValidationFailed(
                         "absence metadata is not a file".into(),
-                    ))
+                    )
+                    .into())
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.into()),
@@ -2514,18 +2460,22 @@ impl RestoreRun<'_> {
             self.original_was_absent(entry_id)?
         };
         if marker_present {
-            fs::remove_file(&marker)?;
-            #[cfg(test)]
-            recovery::after_mutation("remove absence marker");
-            let root = marker.parent().expect("absence marker has a parent");
-            if fs::read_dir(root)?.next().is_none() {
-                fs::remove_dir(root)?;
+            let remove_marker = || -> Result<(), RestoreError> {
+                fs::remove_file(&marker)?;
                 #[cfg(test)]
-                recovery::after_mutation("remove marker parent");
-                sync_directory(root.parent().expect("marker directory has a parent"))?;
-            } else {
-                sync_directory(root)?;
-            }
+                recovery::after_mutation("remove absence marker");
+                let root = marker.parent().expect("absence marker has a parent");
+                if fs::read_dir(root)?.next().is_none() {
+                    fs::remove_dir(root)?;
+                    #[cfg(test)]
+                    recovery::after_mutation("remove marker parent");
+                    sync_directory(root.parent().expect("marker directory has a parent"))?;
+                } else {
+                    sync_directory(root)?;
+                }
+                Ok(())
+            };
+            remove_marker().map_err(CommitCleanupError::retire)?;
         }
         Ok(())
     }
@@ -2903,10 +2853,21 @@ mod tests {
             )
             .unwrap();
             let plan = run.plan_entry("configs/tree").unwrap();
+            let handed_off = std::cell::Cell::new(false);
             let error = run
-                .install_entry("configs/tree", &plan, &mut journal, &|_| Ok(()))
+                .install_entry_with_handoff(
+                    "configs/tree",
+                    &plan,
+                    &mut journal,
+                    || handed_off.set(true),
+                    &|_| Ok(()),
+                )
                 .unwrap_err();
             assert!(format!("{error:?}").contains("PreparedContentChanged"));
+            assert!(
+                !handed_off.get(),
+                "failed verification must not hand off scratch"
+            );
             assert_eq!(journal.0["configs/tree"], RestoreState::Prepared);
             assert_eq!(fs::read(live.join("a.toml")).ok().as_deref(), original);
             assert!(run.temp_root("configs/tree").unwrap().exists());
