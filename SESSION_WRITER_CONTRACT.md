@@ -28,6 +28,7 @@ pub enum UploadError {
     ClosureDigestMismatch,
     AdditionWithoutClaim,
     ClaimBatchConflict,
+    TooManyOpenClaims,
     StaleControlHead,
     StaleAccountGeneration,
     IndexExpired,
@@ -142,6 +143,10 @@ set, closure and digests. The account validates the binding, expected head,
 claims and receipts, then commits the head, sets and claim settlement in one
 transaction. There is no session DO, cross-DO settlement outbox, asynchronous
 settlement acknowledgement or separate roots attestation.
+The account cap of 64 Open batches is shared by session and publish batches.
+Replaying an existing batch does not consume a slot. A batch that
+moves to Resolving no longer counts toward the cap, but its ids still block
+overlapping claims until settlement.
 
 A lost CAS reply is not a refusal. Read `container_read` and compare the exact
 candidate sequence, token object id, token digest and signed-header hash before
@@ -197,11 +202,11 @@ local error path. The matrix describes the v3 contract, not the removed v2
 | scenario | variants | required schedule/assertion |
 |---|---|---|
 | S1 — pacing | `BatchFloor` | A positive server delay preserves the pending claim and survives restart, with a 30-second cap before re-observation; malformed delays decode to `Rejected`. |
-| S2 — retryable/ceiling failure | `Rejected`, `StorageCeiling`, `BackupWipePending`, `StaleControlHead`, `StaleAccountGeneration`, `IndexExpired` | Unknown codes, wrong statuses and transport ambiguity preserve the immutable pending claim across restart. Keep local data while capacity or a pending backup wipe prevents publication. A stale CAS verifies the current account and cloud head before re-minting; expire an unfinished index and verify the writer replans with fresh ids. Stream-door failures remain `unavailable`. |
-| S3 — acquire and bind | `DeviceLeaseNotActive`, `DeviceLeaseOtherInstance`, `ContainerNotBound` | The first admit after restart or lease lapse answers `lease_acquiring` before any local write. Two daemons on one device cannot both write; a lost first-bind reply retries idempotently, and claim/CAS cannot create a container. |
-| S4 — ownership change | `TakenOver`, `ContainerHandedOff` | Run TakeoverVerify before making the local writer Active. A foreign holder answers `lease_held_elsewhere`; a handed-off container answers `container_handed_off`. A stale release cannot undo a newer `bind_gen`. |
+| S2 — retryable/ceiling failure | `Rejected`, `StorageCeiling`, `TooManyOpenClaims`, `BackupWipePending`, `StaleControlHead`, `StaleAccountGeneration`, `IndexExpired` | Unknown codes, wrong statuses and transport ambiguity preserve the immutable pending claim across restart. Keep pending work while capacity or a pending backup wipe prevents publication. A stale CAS verifies the current account and cloud head before re-minting; expire an unfinished index and verify the writer replans with fresh ids. Stream-door failures remain `unavailable`. |
+| S3 — acquire and bind | `DeviceLeaseNotActive`, `DeviceLeaseOtherInstance`, `ContainerNotBound` | The first admit after restart or lease lapse answers `lease_acquiring` before any local write. A missing or expired persisted deadline or a wall-clock step also refuses without appending and forces recovery on the next call. Two daemons on one device cannot both write; a lost first-bind reply retries idempotently, and claim/CAS cannot create a container. |
+| S4 — ownership change | `TakenOver`, `ContainerHandedOff` | Verify that the cloud head and history extend the local history before making the writer Active. A foreign holder answers `lease_held_elsewhere`; a pending handoff answers `container_handed_off`. Old cut id and sender fields alone are not a handoff. A stale release cannot undo a newer `bind_gen`. |
 | S5 — immutable-id collision | `ObjectExists`, `ObjectBeingDeleted` | Persist the consumed sequence, clear the refused pending claim and claim a fresh random id. Restart and fold recovery never reuse the refused identity or drop confirmed data. |
-| S6 — expired claim | `ClaimExpired` | Claim again without replaying expired receipts. Replan a refused tail from retained WAL and re-mint a refused checkpoint token before CAS; both use fresh object ids. CAS/fold recovery first checks the head and prepares fresh claims or a fresh publication. An account generation or key epoch change retires the old claim before the writer reseals the retained WAL records. |
+| S6 — expired claim | `ClaimExpired` | Claim again without replaying expired receipts. Replan a refused tail from retained WAL and re-mint a refused checkpoint token before CAS; both use fresh object ids. For an expired CAS or fold publication, first check whether the candidate became the cloud head; if not, prepare fresh claims or a fresh publication. An account generation or key epoch change retires the old claim before the writer reseals the retained WAL records. |
 | S7 — format preflight | `CloudPlaneVersionMismatch` | The typed `426` mismatch stops the attempt without advancing `claim_seq` and requires an upgrade. Plane-2 ordinary folds remain valid; the separate plane-3 retention opt-in and its no-op refusal remain unchanged. |
 | S8 — writer defects | `SetDigestMismatch`, `ClosureDigestMismatch`, `AdditionWithoutClaim`, `ClaimBatchConflict`, `InvalidInput` | Each defect persists the session's stopped/degraded state, retains all local data, answers `unavailable` and does not retry automatically. The digest and claim defects are `409`; `invalid_input` is `400`. |
 
@@ -310,6 +315,15 @@ arriving then waits for that one release step and is then refused, because
 the lease is no longer writable. An admit that lands before that read and is
 not yet in the cloud makes the handoff refuse `handoff_not_covered` instead of
 releasing.
+
+Cloud-backed admission requires a persisted renewal deadline strictly later
+than the current wall time, both before and inside the WAL append
+transaction. It also invalidates the in-process grant when wall-clock and
+monotonic elapsed time since the grant differ by more than five seconds in
+either direction. Both failures answer `lease_acquiring` and append nothing;
+an in-transaction refusal rolls back the append. The next call starts lease
+recovery, which re-verifies with the Worker before admitting. The refusal
+does not persist a new flag or set `restart_resume`.
 
 An idle session releases its cloud writer lease after its WAL end has stayed
 unchanged for at least the writer's 30-minute idle-fold window, and only once
@@ -547,7 +561,7 @@ carried in the protocol error's `detail` object.
 | `record_too_large` | `session.admit`, `session.read` | The payload or read limit exceeds `detail.cap`; send a smaller admission or page. | Stop |
 | `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
 | `offset_mismatch` | `session.admit` | The admission does not start at the current durable end; resend from `detail.expectedOffset`. | Stop |
-| `lease_acquiring` | `session.admit`, `session.cover` | Lease acquisition is ambiguous or takeover verification is pending; clears after acquisition and import finish. | Retry |
+| `lease_acquiring` | `session.admit`, `session.cover` | A valid lease grant is not yet available, or takeover verification is pending. For admission, an expired or missing persisted deadline or a clock step can also invalidate the grant; retry to start recovery. | Retry |
 | `lease_unavailable` | `session.admit`, `session.cover`, `session.read` | Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease). | Retry |
 | `lease_held_elsewhere` | `session.admit` | Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff. | Stop |
 | `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder. | Stop |
@@ -601,6 +615,8 @@ listed container. The source freezes each retained range in the local WAL,
 reserves the containers locally and uploads encrypted objects to the hub
 without a cloud flush or fold. An identical seal returns saved progress;
 changing its items, receiver or route under the same ID refuses `id_reused`.
+A terminal cut id cannot be used to start another seal; a matching replay
+reads the saved outcome rather than restarting upload.
 
 The hub source's `cut.seal` returns the current `cut.status` shape plus
 `cancelledFloors`, listing `{sessionRef, stream, cancelledFloor, committedFloor}`
@@ -621,11 +637,15 @@ sealed. The key is sealed for the named receiver.
 On the destination, Entorhinal first calls `cut.takeover {cutId, author,
 manifestSha256, sealedKey}` with the source's box ID as `author` and the pair
 from `sealed`. `sealedKey` selects the hub path; this call records the receiver
-row. Repeat the same four fields on a retry. The reply is `{takeover, index,
+row. Using `sealedKey` on this computer's own source cut refuses
+`hub_cut_step_unavailable` before any hub lookup. Repeat the same four fields
+on a retry. The reply is `{takeover, index,
 code, detail}`: `takeover` is `in_progress`, `taken`, `failed` or `aborted`;
 the other fields are null except when reporting a failure. The receiver
 verifies the manifest before installing reservations and admit fences. It
 then verifies and imports each stream's retained range from the hub.
+If installing the manifest is deferred, the running job keeps the verified
+manifest and opened key in memory across ticks rather than reopening them.
 
 Receiver `cut.status` has top-level `state: "pending"` before manifest
 verification and `state: "sealed"` after it. The `takeover` object always
@@ -645,8 +665,11 @@ Participant reads on the receiver use only imported streams, and even an
 empty stream waits for its imported mark. After staging and activation,
 `cut.accept` lifts the receiver's fence and any old handoff latches, returning
 `{lifted: [sessionRef]}`. Accept requires `taken`; it does not force-take a
-cloud lease. Before accept, receiver `cut.abort` clears the fence and keeps
-already imported data without making it writable. Source abort is available
+cloud lease. Entorhinal must complete receiver `cut.accept` before starting
+source `cut.handoff`; Engram does not coordinate that ordering between hosts.
+Accepting a later cut that lifts an old source latch settles that source
+handoff as `released`. Before accept, receiver `cut.abort` clears the fence
+and keeps already imported data without making it writable. Source abort is available
 before handoff; once latched, the source remains handed off.
 
 Source `cut.handoff` durably latches the containers before returning the
@@ -671,6 +694,12 @@ an unsealed cut as `aborted`; the receiver must accept before releasing a
 successful cut.
 Release durably queues hub object deletes. Unenroll, purge and backup wipe
 leave hub cuts, their latches, transfer jobs and outstanding deletes intact.
+Hub `cut.abort` also replies `{outcome, reservationDropped: true}` on success:
+`aborted`, or `failed` when cleaning up a failed source upload. The legacy
+cloud abort has a different reply. Old hub rows remain available for replay
+but only cuts with pending uploads or deletes are selected by those background
+loops. Deletes remain queued after an abort reply and across restart. Failed
+delete passes back off from one second to five minutes, resetting on success.
 
 ### Cut method refusals
 

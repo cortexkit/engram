@@ -53,9 +53,10 @@ writes its own `engram-catalog.json` at startup (its store is class `rebuild`,
 so engram does not back itself up).
 
 **engram-worker**: the cloud plane (wasm). The edge authenticates, classifies
-routes, enforces body caps, and serves object and wrapper PUT/GET itself.
-Everything else goes to the account Durable Object, which dispatches shared
-account services over `SqlRows` and backup/session operations through `v3/`.
+routes, enforces body caps, and serves object PUT/GET and wrapper GET itself.
+Wrapper PUT goes to the account Durable Object so it can check the roster and
+serialize admission with other wrapper writes. The account object dispatches
+shared services over `SqlRows` and backup/session operations through `v3/`.
 The account object owns generation sets, claims, sweep state, device leases and
 session containers. There is no session DO class or settlement outbox: session
 CAS and claim settlement share one account storage transaction.
@@ -77,10 +78,11 @@ Worker.
   state so another invocation can resume it.
 - **Sets replace per-object backup rows.** Generation closures, entry sections
   and container/index membership live in set chunks, not object, hold or support
-  rows. Metadata rows describe reservations, claim batches, generations,
-  containers, leases, pins, journal records and nonces. The account-wide scalars
-  (`account_generation`, `used_bytes`, `quota_bytes`, `current_rank`,
-  `purging`, retention) are fields of the single registers row. Writes are
+  rows. A separate keyed lookup tracks object ids in Open and Resolving claims,
+  not historical membership. Metadata rows describe reservations, claim batches,
+  generations, containers, leases, pins, journal records and nonces.
+  Account-wide scalars (`account_generation`, `used_bytes`, `quota_bytes`,
+  `current_rank`, `purging`, retention) are fields of the single registers row. Writes are
   `Effect` batches applied in one storage transaction.
 - **Object ids are 16 random bytes minted by the device**, never derived from
   content. On the wire and in R2 they are 32 lowercase hex characters, and the R2
@@ -128,10 +130,11 @@ Worker.
 - **Rebuilt requests copy headers only by allowlist.** The edge rebuilds every
   forwarded request, so any authorization header the Durable Object re-checks
   must be listed in `FORWARDED_AUTHZ_HEADERS`.
-- **Test controls cannot reach production.** The `/test-*` routes, fault
-  switches, test clock and row counters need both the `test-hooks` cargo
-  feature, which only the harness builds, and the `TEST_ROW_COUNTERS` binding
-  (`test_hooks_enabled`). The deploy build compiles them out.
+- **Test controls cannot reach production.** All require the `test-hooks`
+  Cargo feature, which the deploy build does not enable. The `/test-*` routes,
+  fault switches and row counters also require `TEST_ROW_COUNTERS`; the test
+  clock requires `TEST_CLOCK`. Setting the clock binding alone cannot enable a
+  request time override.
 - **Destructive management ops need the person.** Purge, unenroll, retention
    and quota changes, release of retired entry floors, revoke, recovery and its
    confirmation, enrollment approval and completion, export, restore
@@ -314,12 +317,18 @@ control-head fence; commit pages have a binary body.
 
 1. `v3.reserve` names a publication, byte allotment, expiry and Retained source
    generations. It charges the allotment against quota and refuses an expiry
-   beyond 48 hours (`reservation_too_long`).
+   beyond 48 hours (`reservation_too_long`). At 32 Open reservations, the Worker
+   refuses a new one with `too_many_open_reservations`; the publisher waits
+   rather than replanning.
 2. `v3.claim_batch` claims only new objects. Batches are keyed by domain, owner
-   and sequence key, with a separate random batch id. A singleton open-batch
-   directory bounds overlap checks without scanning historical batches.
-   Claimed bytes come from the reservation's allotment, not a second charge.
-   The daemon persists the exact claim replies for interruption recovery.
+   and sequence key, with a separate random batch id. Indexed counts cap Open
+   batches at 16 per reservation and 64 per account; a replay does not consume
+   another slot. `too_many_open_claims` preserves pending work for retry, and a
+   zero-length claim is `invalid_input`. 4,096-object batches still cover the
+   65,536-object publication limit. A key lookup checks overlap: Resolving
+   batches free cap room but still block overlapping ids until settlement.
+   Claimed bytes come from the reservation's allotment, not a second charge;
+   the daemon persists the exact claim replies for interruption recovery.
 3. `PUT /o/:id` carries `x-engram-claim-v3`. The edge checks the account
    incarnation, MAC, type, length and digest before the conditional R2 write,
    and returns an upload receipt only after storage succeeds or an identical
@@ -332,7 +341,9 @@ control-head fence; commit pages have a binary body.
 5. Before installing SQL state, the Worker writes an `EGM1` generation mirror
    to R2, then rechecks admission. Naming claims, installing the GenSet and
    generation, advancing the expected device head and refunding unused
-   allotment happen in one transaction. A refused commit may leave an orphan
+   allotment happen in one transaction. Commit displaces only intersecting
+   floors owned by the publishing device and does not read or rewrite those
+   older generations' closure chunks. A refused commit may leave an orphan
    mirror; orphan-mirror scanning and reconstruction are not implemented.
 
 Expiry refunds only unused allotment. Unnamed claims resolve after expiry plus
@@ -340,37 +351,50 @@ the 180-second upload window: R2 HEAD checks distinguish absent/foreign keys
 from own-bound abandoned uploads. Claimed bytes remain charged until proven
 absent/foreign or deleted. The quota ledger is
 `used_bytes = unspent_allotment + claimed_bytes + wrapper_bytes`.
+Settlement finds due work through indexed expiry minima and a stored earliest
+uncharged deadline maintained from affected chunk minima. It prunes terminal
+reservations in bounded pages once `expires_at + 7 days <= now`, even on idle
+accounts. Before serving an existing account after upgrade, the Worker installs
+the indexes and backfills claim membership, uncharged deadlines and the claim
+expiry high-water mark in one activation transaction.
 Details: [`CLOUD_PLANE_V3.md`](CLOUD_PLANE_V3.md#publish-and-quota).
 
 ## Restore and verify
 
 `restore.rs` plans a generation from its manifest: relative, collision-free
-paths under Unicode caseless folding, with optional subsets; on Windows it
-refuses names the filesystem cannot hold. `restore.run` authenticates the root and resolves its
-selectors against the entry table first, then loads only the pieces the
-selected entries' spans name, so an unselected entry's unavailable piece does
-not block it; with no selector it loads everything and checks `state_root`.
-`restore.unit` selects by item path and loads every piece. Restore fetches
-objects from staging or the cloud, verifies and decrypts them into a private
-temp tree under `<targetRoot>/<entry key>/`, then installs through the journaled
-states `Prepared → Installing → Installed → ValidatedOffline → Committed`, with
-rollback. The journal is in engram-store and boot recovery finishes or rolls
-back any unfinished run. A target held open refuses `target_in_use`. Cloud
-restores hold a generation pin (`/restore` `pin_set`, `pin_renew`,
-`pin_release`). Every restore reply names the generation's signing machine
-(`origin {author, thisMachine}`) and warns `restore_from_another_machine`.
+paths under Unicode caseless folding. If supplied to `restore.run` or
+`restore.unit`, `targetRoot` must be absolute. Both resolve selection against
+the entry table before loading pieces: `restore.run` does this for requested
+paths and `restore.unit` for its participants' entries. An unselected entry's
+unavailable piece does not block the restore. An all-entry load verifies the
+digest of the reconstructed entries against the manifest's `state_root`.
+Restore verifies and decrypts objects from staging or the cloud into a private
+temp tree. `restore.run` installs through `Prepared → Installing → Installed →
+ValidatedOffline → Committed`. Recovery rolls back only when the journal and
+filesystem prove the action is safe; an ambiguous entry is left intact and
+fences matching paths. See the [restore contract](RESTORE_CONTRACT.md#restore-install-and-recovery)
+for prepared-tree checks, directory permissions and manual recovery. A target
+held open refuses `target_in_use`. Cloud restores hold a generation pin
+(`/restore` `pin_set`, `pin_renew`, `pin_release`). Restore replies describe
+the generation's signing identity (`origin {author, thisMachine}`) and warn
+`restore_from_another_machine` when the signer is another enrolled device.
 A module entry is restored beside the live store, never over it: the owner
 module installs it, and `restore.unit` hands the restored tree to the owner's
 import (`restore_unit.rs`, `RESTORE_CONTRACT.md`). A repo entry may restore to
 its original checkout path, as described under Repos.
 
-`backup.verify` checks a published generation: manifest, every page map, and a
-sample of data objects, from staging or the cloud. The scheduler runs a sampled
-cloud verify of the newest published generation daily (8 objects per entry).
-Failures are classed `integrity` (missing or corrupt) or `cloud_read_error`
-(a server error); a run whose failures are all read errors is `inconclusive`,
-not failed. Object reads retry server errors, except a typed 503. `engram.export_generation` writes a generation's whole
-encrypted closure and the keystore to a private directory.
+`backup.verify` checks a published generation from staging or the cloud. Full
+verify also streams the ranges of every multi-reference item in manifest order
+and compares the combined length and digest with the item metadata. The
+scheduler runs a sampled cloud verify of the newest generation daily (8 data
+objects per entry). Missing or corrupt data is `integrity`; transport failures,
+including HTTP 401, 403 and 429, are `cloud_read_error`. A run whose failures are
+all read errors is `inconclusive`, not failed. Object reads retry server errors,
+except a typed 503. `engram.export_generation` writes the encrypted closure
+and secret-free enrollment state with its recovery wrapper to a private
+directory. If the local wrapper is too old, export can read the chain-named
+wrapper with the enrolled device's worker token when no account JWT is provided.
+Temporary recovery and export BMK collections wipe on drop, including on errors.
 
 ## Sync and token mint
 
@@ -402,10 +426,13 @@ makes no requests.
 **Cloud.** One 60-second lease per device is fenced by daemon `instance_id`
 and term, rather than one lease per session. A restart or lease lapse makes the
 door answer `lease_acquiring` until the daemon acquires a lease and binds the
-container. `container_bind` is the only creation path, and `bind_gen` prevents
-a delayed release from undoing a newer bind. Claim, CAS, bind, release and take
-all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session CAS checks
-upload receipts, raw-set and expanded-closure digests, names the claims and
+container. Admission also fences on the persisted wall-clock deadline and
+invalidates a grant when wall and monotonic time diverge by more than five
+seconds. The next admit call starts cloud lease recovery without treating the
+process as restarted. `container_bind` is the only creation path, and `bind_gen`
+prevents a delayed release from undoing a newer bind. Claim, CAS, bind, release
+and take all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session
+CAS checks upload receipts, raw-set and expanded-closure digests, names the claims and
 installs the new head/set atomically. There is no cross-DO outbox or later
 settlement step. Newly referenced token and index descendants need claims too;
 retained closure members are handovers, not new uploads.
@@ -458,6 +485,12 @@ an old hub latch, that container's old source handoff is settled as `released`.
 A successful hub `cut.abort` replies `{outcome, reservationDropped: true}`.
 The outcome is `aborted` except when cleaning up a failed source upload, which
 keeps `failed`. The legacy cloud abort reply has a different shape.
+Releasing a sealed hub cut before handoff also aborts and unlatches the source.
+A hub seal refuses containers that are already handed off or fenced by an
+incoming cut. Old hub cut rows remain the source of answers for their ids;
+the upload and delete loops select only rows with indexed outstanding work.
+Pending deletes survive restart and back off from one second to five minutes
+on failure, even after the cut has answered `aborted`.
 
 ## Reclamation and retention
 
@@ -466,6 +499,12 @@ advances generations through Retained, Quarantined, Retired and Removing.
 Entry floors and full/entry restore pins protect the relevant sets. Generation
 record and mirror removal are separate from object deletion: they remove
 contributors, not ciphertext directly.
+
+The account alarm dispatches one bounded v3 settlement, retention, pin-sweep
+or sweep page at a time by earliest deadline, in that order on ties. Arming a
+task can only bring its deadline forward. Dispatch first records a retry
+deadline one minute out so interrupted work resumes; an unfinished page
+re-arms for now without pushing back earlier work.
 
 The account alarm drives a daily mark-and-sweep (`v3/sweep.rs`). Mark unions
 Retained generation closures, protected entry sections, pins, container
@@ -502,6 +541,10 @@ route and no implemented server reconstruction from R2 mirrors. See
   verified, applied and appended in one transaction (`DESTRUCTIVE_AUTH.md`).
   The module sends them under the signing device's own worker token, so an
   enrolled machine needs no login; each operation asks the person once.
+- **Control-chain capacity.** At 4,088 records ordinary appends refuse with
+  `control_chain_full`. The last eight slots, up to 4,096 records, are reserved
+  for `KEY_ROTATE` signed by an active device with its own uncompleted revoke
+  on the chain. An exact replay of a committed record is not a new append.
 - **Backup wipe.** `engram.backup_wipe` runs the signed `BackupWipe` act and
   resumable server wipe, then migrates the daemon's backup/session state.
   Pre-v3 accounts refuse publish, claim and session operations with
@@ -515,19 +558,60 @@ route and no implemented server reconstruction from R2 mirrors. See
   slices. The persisted `purge_followup` checkpoint fences genesis and
   ownership creation from the row wipe through the final R2 sweep, and a paged
   wrapper-only pass removes unowned wrapper bytes before the checkpoint clears.
-   Purge wipes all Engram account rows, including any retired agent-sync rows
-   still present. Hub data is outside the Engram account.
+  Purge wipes the Engram account, including any retired agent-sync rows still
+  present. Hub data is outside the Engram account. Both backup wipe and purge
+  fence late uploads through the later of the issued claim-expiry high-water
+  mark and surviving batch expiries, plus the 180-second upload window.
+  Deleting batch rows does not lower that deadline.
 - **Second device.** Enrollment is the three-blob REQUEST, CHALLENGE, APPROVE
-  ceremony (`enrollment.rs`, SAS-confirmed). The approving device appends the
-  roster record with `ControlHeadCas` on `/roster`; the new device completes
-  with sealed sync and its own worker token, so it needs no account JWT.
+  ceremony, confirmed by comparing a short authentication string. The approving
+  device appends the roster record with `ControlHeadCas` on `/roster`; the new
+  device completes with sealed sync and its own worker token, not an account JWT.
+  Pending device seeds and ephemeral Diffie–Hellman secrets live in the
+  `engram.ceremony` vault item, not SQLite. Upgrade drops old pending rows
+  containing secrets and scrubs the database and WAL; a pending scrub
+  checkpoint is retried on open.
+  Completion writes operational keys, installs the roots, deletes the
+  request, then erases its ceremony entry. Retrying can finish any incomplete
+  step. Committed approvals retain their ciphertext and responder secret for
+  seven days after first verified observation, unless the recipient is revoked
+  or this device unenrolls. A same-epoch retry returns the same blob; a retry
+  after rotation re-seals only if the approver has the required keys. Boot and
+  the approval timer retire expired intents; boot also removes unreferenced
+  ceremony entries.
 - **Recovery.** The recovery code opens the Argon2id-keyed wrapper
-  (`wrapper.rs`, `PUT/GET /wrapper/:locator`). That yields the key material
-  for a recovery-reset control record, which the machine appends through
-  `/recovery` under the account JWT after reading `/chain`.
+  (`wrapper.rs`, `PUT/GET /wrapper/:locator`), which must contain every epoch
+  committed on the chain. It yields the key material for a recovery-reset
+  record, appended through `/recovery` under the account JWT after reading
+  `/chain`. Enrollment cannot clear a pending recovery confirmation. If a
+  different record takes the position reserved by confirmation's saved, signed
+  `ROSTER_REKEY`, confirmation can sign a replacement only after proving the
+  old record absent and its bootstrap device still active.
 - **Revoke.** `engram.revoke` removes a device and rotates the keyset; the new
-  BMK and recovery secret are derived from a journalled non-secret seed, so a
-  crash mid-rotation resumes to the same keys.
+  BMK and recovery secret are derived from a journalled non-secret input and
+  the device signing secret in the vault. The daemon journals the signed
+  revoke before sending it, then reconciles exact record bytes against the
+  verified chain. A retry re-signs at a moved head if the target is still active,
+  clears a superseded revoke as `already_revoked`, or keeps the journal when
+  the outcome is unknown. New revokes check capacity before journalling; a
+  journalled revoke refused in a capacity race remains blocked and visible in
+  health. Only an unfinished, non-declined local revoke uses the rotation reserve.
+  Rotation uploads its recovery wrapper before appending `KEY_ROTATE`. The
+  upload is signed by the worker token's active roster device, binding its
+  account, locator, ciphertext hash and next key epoch. A byte-identical
+  retry at the same locator is allowed; account-JWT bootstrap PUTs retain
+  their attestation path.
+- **Out-of-date keys.** Rotation, revoke, approval and capture sealing refuse
+  `keys_out_of_date` if the vault lacks any committed BMK, using the last
+  verified roster for offline capture. Publication syncs and checks before
+  uploading anything; only a known missing genesis allows bootstrap. A local
+  interrupted rotation can finish installing its committed BMK from its own
+  journal. Other devices cannot obtain that BMK by syncing and must re-enroll.
+- **Unenroll.** After its purge check, the daemon writes an erasure marker,
+  deletes the ceremony and operational vault items, unlinks the state file,
+  then removes the marker. While the marker remains, startup loads no keys
+  and enrollment refuses `keys_not_erased`. Repeating unenroll under the
+  lifecycle lock finishes erasure without loading or recreating keys.
 
 ## Metering
 

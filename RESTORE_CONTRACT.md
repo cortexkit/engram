@@ -95,7 +95,9 @@ and neither broca nor MC can see the other's data.
    engram.jsonc (`restore_kinds`) or the caller — never from content.
    A participant module `M` owns exactly the manifest entries whose ids start
    with `M/`: absent `paths`, restore selects all its entries and refuses if
-   none exist; explicit paths may select only items in its own entries.
+   none exist; explicit paths may select only items in its own entries. Engram
+   selects those entries before fetching their manifest pieces. Missing pieces
+   belonging only to nonparticipants do not stop the unit restore.
 
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 
@@ -223,15 +225,59 @@ connections that close after the writer cannot checkpoint or delete the WAL.
 THALAMUS reproduced this in its own install. Engram does not stop modules
 before a `restore.run` install; stopping the owner is the caller's job.
 
+## Restore install and recovery
+
+When supplied to `restore.run` or `restore.unit`, `targetRoot` must be an
+absolute path; a relative root is `invalid_request` and names `targetRoot`.
+Windows planning treats name-surrogate reparse points (such as symlinks and
+junctions) as links. Other reparse points, including cloud-file placeholders,
+refuse the plan with `target_unsupported_reparse_point` and the path; the
+planner does not read through them.
+
+On Unix, a restored directory inherits the mode of its counterpart in the
+parked original if there was one, otherwise it uses `0755` masked by the
+startup umask. Files keep their manifest modes. Windows keeps inherited
+permissions. After `restore.run` commits an entry, an undo cleanup failure
+does not undo the restore: the optional reply field `cleanupPending` lists its
+entry id alongside the ordinary `restored` list. Boot retries that cleanup.
+`restore.unit` hands private staged artifacts to owners and has no swap or
+undo of its own.
+
+A prepared tree matches the journal only when it has exactly the recorded
+files and links, with their kinds, lengths and digests. Link targets are
+checked without following them. Unexpected directories, even empty ones,
+and missing paths also prevent a match. If a post-swap journal write fails,
+Engram rolls back only while live still matches the prepared tree. It moves
+that tree back to temp before restoring the parked original or leaving a
+previously absent target absent. The call fails with `restore_journal_failed`.
+If live has changed or rollback cannot finish, the daemon stops recovery
+for that run and refuses further restore work, capture and owner use until
+recovery. It does not delete a changed live tree.
+
+At boot, a journaled entry is recovered only where its state and the live,
+undo and temp trees prove a safe action. An ambiguous entry in `Installing`,
+`Installed` or `ValidatedOffline` stays unresolved; unrelated entries can
+still recover. `restore_recovery_pending` fences install targets, capture
+sources and owner handoffs that overlap the unresolved path or name the
+affected entry. An all-entry restore also checks entries under its target
+root; unit restore checks its explicit target, handoff entries and staging
+path, not the owner's private destination. The global refusal for an in-run
+unrecovered run or a boot recovery error takes precedence. Boot only reclaims
+`staging/restore-unit/<run>` when the run is no longer pending and all its
+journal entries are `Prepared`, `RolledBack` or `Committed` with undo retired.
+
 **Ambiguous restore recovery.** If boot cannot prove which tree to restore, it
 leaves live, undo and temp unchanged. Health names the entry and all three
-paths. Keep the owner stopped, and move any content you want to keep out of
+paths, as does the scoped `restore_recovery_pending` refusal. Keep the owner
+stopped, and move any content you want to keep out of
 those paths into safe storage. Put the original, unchanged pre-restore tree
 back at the live path. If the path was absent before the restore, leave it
 absent rather than creating an empty directory. Remove the undo and temp roots
 once their contents are safe. Restart Engram. If it can verify the original at
 live, it records `RolledBack` and allows the owner to start. If health still
 reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.
+
+## Store placement notes
 
 **Fenced stores on another machine.** A module whose store uses
 cortexkit-store fenced writes must be built with cortexkit-store 0.2.5 or
@@ -248,7 +294,7 @@ write.
 
 | module    | placement                                              | import handler keeps                              | must never come back                                                                  |
 |-----------|--------------------------------------------------------|---------------------------------------------------|---------------------------------------------------------------------------------------|
-| engram | engram/store (own bookkeeping; declared out of capture, class rebuild) | NOT RESTORED FROM BACKUP: nothing in store.db is authoritative — the published head and control chain are; a fresh machine re-derives the ledger, dedup map, journals and walk cursors from the cloud. keystore.json is the one non-derivable file and cannot be captured inside a backup only its own key opens; the recovery code is its safety net by design. Removal decisions live server-side: v3 generation retention state and sweep deletion claims are outside the files a local restore replaces. The Worker writes generation mirrors at commit and batched deletion intents before R2 deletes; rebuilding cloud state from R2 storage alone is **not implemented**. Mirrors are produced and removed, not consumed by a server reconstruction path (checked against [mirror production](engram-worker/src/v3/publish.rs#L738-L769), [mirror removal](engram-worker/src/v3/retention.rs#L1085-L1138), the [closed route registry](engram-worker/src/v3/routes.rs#L106-L176), and [v3 implementation boundaries](CLOUD_PLANE_V3.md#implementation-boundaries)). Client restore still needs cloud generation metadata and restore pins; it is not reconstruction of the account DO. |
+| engram | engram/store (own bookkeeping; declared out of capture, class rebuild) | NOT RESTORED FROM BACKUP: nothing in store.db is authoritative — the published head and control chain are; a fresh machine re-derives the ledger, dedup map, journals and walk cursors from the cloud. Operational keys and pending ceremony secrets are vault items, not backup artifacts; the recovery code opens the recovery wrapper. Removal decisions live server-side: v3 generation retention state and sweep deletion claims are outside the files a local restore replaces. The Worker writes generation mirrors at commit and batched deletion intents before R2 deletes. After deletion is verified, it removes the intent before the batch row; the daily sweep pages through old orphan intents. See [reclamation](ARCHITECTURE.md#reclamation-and-retention). Rebuilding cloud state from R2 storage alone is **not implemented**; mirrors are not consumed by a server reconstruction path (see [v3 implementation boundaries](CLOUD_PLANE_V3.md#implementation-boundaries)). Client restore still needs cloud generation metadata and restore pins; it is not reconstruction of the account DO. |
 
 
 

@@ -231,7 +231,7 @@ pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[
 /// later inherits the omission by default.
 fn forward_authz_headers(source: &Request, forwarded: &mut Request, env: &Env) -> Result<()> {
     for name in FORWARDED_AUTHZ_HEADERS {
-        if *name == TEST_CLOCK_HEADER && env.var(TEST_CLOCK_BINDING).is_err() {
+        if *name == TEST_CLOCK_HEADER && !test_clock_enabled(env.var(TEST_CLOCK_BINDING).is_ok()) {
             continue;
         }
         if let Ok(Some(value)) = source.headers().get(name) {
@@ -1812,17 +1812,39 @@ where
     Ok(Some(body))
 }
 
+// A deployment's bindings alone must not let clients override time.
+fn test_clock_enabled(binding_present: bool) -> bool {
+    cfg!(feature = "test-hooks") && binding_present
+}
+
 fn test_clock_value(
     value: Option<&str>,
-    enabled: bool,
+    binding_present: bool,
 ) -> std::result::Result<Option<u64>, &'static str> {
     let Some(value) = value else {
         return Ok(None);
     };
-    if !enabled {
+    if !test_clock_enabled(binding_present) {
         return Err("test_clock_not_enabled");
     }
     value.parse().map(Some).map_err(|_| "invalid_test_clock")
+}
+
+#[test]
+fn test_clock_requires_feature_and_binding() {
+    let header = Some("42000");
+    assert_eq!(test_clock_value(None, true), Ok(None));
+    assert_eq!(
+        test_clock_value(header, false),
+        Err("test_clock_not_enabled")
+    );
+    #[cfg(not(feature = "test-hooks"))]
+    assert_eq!(
+        test_clock_value(header, true),
+        Err("test_clock_not_enabled")
+    );
+    #[cfg(feature = "test-hooks")]
+    assert_eq!(test_clock_value(header, true), Ok(Some(42_000)));
 }
 
 pub(crate) fn request_now(req: &Request, env: &Env) -> Result<u64> {

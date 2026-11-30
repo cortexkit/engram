@@ -27,13 +27,13 @@ content-shaped dimension exists.
 | `restore_ops` | product counted | Creation of a new cloud restore pin, inside its effect transaction. | Once per new pin; renewals, set replays and releases do not count. A restore that fails immediately after pinning still counts one operation. |
 | `restored_bytes` | product counted, **metered only, not billable** | Successful object GET bodies whose `x-engram-restore-pin` identifies an active pin of the authenticated account, validated by that account's DO on the edge egress report. | Lossy in the user's favour: failed reports are never retried; delayed reports after expiry/release undercount. |
 | `r2_storage_byte_hours` | derived | The transactional `used_bytes` register, folded over completed UTC hours. The fold runs inside the storage transaction of every effect that writes the register, so the gauge is constant between two fold calls. | Exact at the request clock's millisecond resolution (see "Decimal quantities"). |
-| `r2_class_a_ops` | counted | Object PUTs: one per new `Upload` claim a claim batch admits (see below). Wrapper PUTs: the edge's meter post. Delete-intent PUTs by the delete executor and purge LIST calls: counted in the account object. | Known undercount: retried object PUTs are not seen. |
-| `r2_class_b_ops` | counted | Object and wrapper GETs, hits and misses, and the wrapper PUT's existence HEAD: the edge's meter post. The existence HEAD before each object PUT: one per new `Upload` claim. The HEADs the publish route makes to verify uploads and the delete executor's HEADs: counted in the account object. | Undercount of the same retried PUTs (their HEADs), and the second HEAD the edge makes when a conditional PUT loses a race. |
-| `worker_requests` | counted | Client requests the edge forwards to the account object (the object sees the edge's marker header; unauthenticated sync is counted on its first hop), edge-only GETs and wrapper PUTs via the meter post, and one per new `Upload` claim for its PUT. | Undercount: retried PUTs, requests the edge refuses before forwarding (bad token, oversize body), and session-domain uploads. |
-| `do_requests` | counted | One per account-object fetch, the edge's meter posts included (each is a real billed request), and one per alarm invocation except the drain's own. | Exact except the drain's own wake. |
-| `do_sql_rows_read` | approximated in the contract | The SQLite cursor's `rows_read` for every statement the account object issues through `CountingSql`: route reads, reads made by write statements, and the usage buffer's own reads. | Exact for the account object's SQL (the same counters Cloudflare bills), except the one statement that records a request's totals. The session Durable Object is not metered. |
+| `r2_class_a_ops` | counted | Object PUTs: one per new `Upload` claim a claim batch admits (see below). Wrapper PUTs, delete-intent PUTs by the delete executor and purge LIST calls: counted in the account object. | Known undercount: retried object PUTs are not seen. |
+| `r2_class_b_ops` | counted | Object GETs carrying a restore pin and wrapper GETs, hits and misses: the edge's meter post. The existence HEAD before each object PUT: one per new `Upload` claim. The wrapper PUT's existence HEAD, the HEADs the publish route makes to verify uploads and the delete executor's HEADs: counted in the account object. | Excludes unpinned object GETs, HEADs on retried object PUTs, and the second HEAD the edge makes when a conditional PUT loses a race. |
+| `worker_requests` | counted | Client requests the edge forwards to the account object (including wrapper PUTs; unauthenticated sync is counted on its first hop), object GETs carrying a restore pin and wrapper GETs via the meter post, and one per new `Upload` claim for its PUT. | Excludes unpinned object GETs, retried object PUTs, requests the edge refuses before forwarding (bad token, oversize body), and session-domain uploads. |
+| `do_requests` | counted | One per account-object fetch, the edge's meter posts included (each is a real billed request), and one per maintenance alarm invocation. | Drain and snapshot-only wakes are reporting overhead and are not counted. |
+| `do_sql_rows_read` | approximated in the contract | The SQLite cursor's `rows_read` for every statement the account object issues through `CountingSql`: route reads (including session routes), reads made by write statements, and the usage buffer's own reads. | Uses the same cursor counters Cloudflare bills; excludes the statement that records a request's totals and the reporting overhead described below. |
 | `do_sql_rows_written` | approximated in the contract | The cursor's `rows_written`, likewise, including the usage buffer's own writes. | Exact likewise; the recording statement itself is added as one row. |
-| `egress_bytes` | counted | Bytes of object and wrapper GET bodies, from the edge's meter post. R2 egress costs us nothing, but the contract registry lists the resource. | Exact for those bodies; account-object JSON responses are not counted. |
+| `egress_bytes` | counted | Bytes of object GET bodies when the request carries a restore pin, and of wrapper GET bodies, from the edge's meter post. R2 egress costs us nothing, but the contract registry lists the resource. | Exact for those bodies when the report lands; unpinned object GETs and account-object JSON responses are not counted. |
 | `worker_cpu_ms` | approximated | Not emitted: workers-rs exposes no trustworthy per-account CPU clock, and no value is fabricated. | n/a |
 
 `do_storage_byte_hours` and `do_compute_gb_s` are in the contract registry
@@ -62,10 +62,14 @@ not counted yet.
 
 ### The edge's meter post
 
-For work it does without the account object (object and wrapper GETs,
-wrapper PUTs), the edge posts a `MeterDelta` to the account object's `/meter`
-route before answering. The post is fail-open: any failure is logged and the
-user's response is served anyway. A lost post undercounts that one request.
+For wrapper GETs and object GETs carrying a restore pin, the edge schedules a
+best-effort report to the account object's internal `/meter` route without
+waiting for it before answering. A lost report undercounts the request.
+Unpinned object GETs (including verify, publication readback and session reads)
+intentionally stay unmetered: request counts for that traffic come from
+Cloudflare analytics, not the per-account ledger. They generate no meter post
+and contribute no Class B operations, Worker requests, egress bytes or restored
+bytes to the ledger.
 
 ## Product activation and coverage
 
@@ -117,12 +121,11 @@ minutes in its future. Starts never overwrite each other.
 ### Restore read attribution
 
 Only a restore run sends `x-engram-restore-pin` (32 lowercase hex characters)
-on its manifest/chunk object GETs. Plain `get_object` is unchanged, so verify,
-publication readback and session reads carry no pin and never count. The edge
-associates successful body bytes with the pin in its existing, best-effort
-coalesced meter report, separately from cost egress. Its internal `/meter` hop
-checks the pin against the **authenticated account's** rows before attribution;
-an expired, released, malformed or other-account pin cannot count. This report
+on its manifest/chunk object GETs. The edge associates successful body bytes
+with the pin in its best-effort coalesced meter report, separately from cost
+egress. Its internal `/meter` hop checks the pin against the **authenticated
+account's** rows before attribution; an expired, released, malformed or
+other-account pin cannot count. This report
 is not a client route and is never retried. The pin is a report-body value, not
 an authorization header on a rebuilt client request: it is deliberately **not**
 added to `FORWARDED_AUTHZ_HEADERS`. Object GETs terminate at the edge, and the DO
@@ -253,8 +256,10 @@ are not emitted: below the watermark, a missing hour means zero.
 
 ## The drain
 
-Recording arms the drain for five minutes after the open hour closes. Each
-run, on the account alarm and at the lowest priority:
+Recording arms the drain for five minutes after the open hour closes. It runs
+on the account alarm after due storage work, including pages selected by the
+[v3 maintenance dispatcher](../ARCHITECTURE.md#reclamation-and-retention).
+Each drain run:
 
 1. Seals every open hour before the current one into pending facts and folds
    storage to now.
@@ -370,8 +375,9 @@ observed. Full hours and fractions that terminate are exact.
 
 ## Honest limits
 
-- A GET's meter post can be lost (a failure, or the edge evicted before the
-  post lands); that request is undercounted.
+- A metered GET's post can be lost (a failure, or the edge evicted before the
+  post lands); that request is undercounted. Unpinned object GETs are excluded
+  by design.
 - Retried object PUTs and session-domain uploads are undercounted, as above.
 - A purge deletes the account object's storage, usage buffer included, so
   facts not yet delivered when a purge completes are lost with it.
