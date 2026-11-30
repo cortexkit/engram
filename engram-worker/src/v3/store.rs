@@ -96,7 +96,7 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
             Ok(())
         })?;
         #[cfg(all(test, not(target_arch = "wasm32")))]
-        prepare_genesis_claim_schema(rows).map_err(storage_error)?;
+        activation::prepare_claim_schema(rows, 0, 0).map_err(storage_error)?;
         Ok(store)
     }
 

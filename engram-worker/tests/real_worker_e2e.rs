@@ -7,6 +7,8 @@ mod metering;
 
 #[path = "support/v3_fixture.rs"]
 mod v3_fixture;
+#[path = "support/wrapper_fences.rs"]
+mod wrapper_fences;
 
 use ed25519_dalek::SigningKey;
 use engram_core::client_ops::{PublicationDisposition, PublishClaim};
@@ -302,7 +304,7 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     ),
     (
         "wrapper_write_is_observed_by_get_and_has_bidirectional_fences",
-        wrapper_write_is_observed_by_get_and_has_bidirectional_fences,
+        wrapper_fences::wrapper_write_is_observed_by_get_and_has_bidirectional_fences,
         &["wrapper"],
     ),
     (
@@ -785,13 +787,13 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     });
     let created = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
     assert_response(&created, 200, "lifecycle genesis")?;
-    // Genesis also initializes the enrollment-incarnation row used to fence
-    // delayed settlement across purge. Its schema and row writes add fixed work,
-    // as does each schema index created on first use (one row apiece).
-    // Creating the v3 tables before the one-way ready flag adds 33 writes,
-    // paid once per account. Pin the measured count without headroom so future
-    // initialization growth remains visible.
-    assert_bounded(created.row_counters(), 32, 166, "lifecycle genesis")?;
+    // Genesis reads 17 rows, including two in the dispatcher deadline lookup.
+    // Beyond the base schema (including the incarnation fence) and genesis
+    // record, installation writes nine index rows (scoped pins, reservations,
+    // claim batches, uncharged deadlines/bounds, generations, and pin events),
+    // five claim-schema columns, and six rows for the three session tables.
+    // Pin the measured total so further initialization growth is visible.
+    assert_bounded(created.row_counters(), 17, 115, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;
@@ -2983,29 +2985,6 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
     let state = reenrolled.client.state(reenrolled.id)?;
     assert_response(&state, 200, "state read after re-enrolment")?;
     Ok(())
-}
-
-fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let account = Account::create(&harness, 0x5e, 1_000_000)?;
-    let locator = [0x98; 32];
-    let mut wire = vec![0x99; 96];
-    wire[..4].copy_from_slice(b"ENGW");
-    let denied = account
-        .client
-        .put_wrapper(&locator, &wire, V2Credential::WorkerToken)?;
-    assert_response(&denied, 403, "worker token wrapper denial")?;
-    let stored = account
-        .client
-        .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?;
-    assert_response(&stored, 200, "account wrapper PUT")?;
-    let observed = account
-        .client
-        .get_wrapper(&locator, V2Credential::AccountJwt)?;
-    assert_response(&observed, 200, "wrapper GET observes PUT")?;
-    assert_equal(observed.body, wire, "wrapper GET exact bytes")
 }
 
 fn perform_sync(account: &mut Account) -> Result<real_worker::HttpResponse, String> {

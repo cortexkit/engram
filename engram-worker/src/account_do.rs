@@ -329,7 +329,7 @@ impl EngramAccountDo {
                 }
                 return Ok(());
             }
-            self.prepare_alarm_tasks(rows, Date::now().as_millis())
+            self.prepare_alarm_tasks(rows, Date::now().as_millis(), admitted.is_some())
                 .map_err(|e| Error::RustError(e.to_string()))?;
         }
         let now = Date::now().as_millis();
@@ -422,13 +422,21 @@ impl EngramAccountDo {
         &self,
         rows: &rows_sql::SqlRows<B>,
         _now: u64,
+        after_request_flush: bool,
     ) -> rows_sql::R<()> {
         if self.alarm_tasks_ready.get() {
             return Ok(());
         }
         rows.prepare_publish_schema()?;
         self.prepare_retired_stream_cleanup(rows, _now)?;
-        crate::v3::retention::seed_pin_alarm(rows)?;
+        // Request usage has already been flushed. The pin-alarm backfill runs
+        // once per instance, not once per request. The DO invocation still
+        // logs its SQL, and an alarm doing the backfill meters it as before.
+        if after_request_flush {
+            crate::v3::retention::seed_pin_alarm(&rows.with_separate_counters())?;
+        } else {
+            crate::v3::retention::seed_pin_alarm(rows)?;
+        }
         self.alarm_tasks_ready.set(true);
         Ok(())
     }
@@ -1392,7 +1400,7 @@ impl EngramAccountDo {
             )
             .await;
         }
-        self.prepare_alarm_tasks(&rows, now)
+        self.prepare_alarm_tasks(&rows, now, false)
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
         if let Some(response) = crate::v3::wipe::drain(&rows, self, now).await? {

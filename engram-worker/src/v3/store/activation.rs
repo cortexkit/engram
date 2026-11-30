@@ -17,6 +17,24 @@ pub(super) const INDEXES: &[(&str, &str)] = &[
     ("v3_uncharged_first_id", "v3_uncharged(first_id)"),
 ];
 
+const ALARM_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS v3_generations_state_key ON v3_generations(state,device,rank)",
+    "CREATE INDEX IF NOT EXISTS v3_pin_events_generation ON v3_pin_events(device,rank,event_seq)",
+    "CREATE INDEX IF NOT EXISTS v3_pin_events_unscoped ON v3_pin_events(event_seq) WHERE device IS NULL OR rank IS NULL",
+];
+const ADD_MIN_DEADLINE: &str = "ALTER TABLE v3_uncharged ADD COLUMN min_deadline INTEGER";
+const ADD_FIRST_ID: &str = "ALTER TABLE v3_uncharged ADD COLUMN first_id BLOB";
+const ADD_UNCHARGED_DEADLINE: &str =
+    "ALTER TABLE v2_registers ADD COLUMN uncharged_deadline INTEGER";
+const ADD_CLAIM_HIGH_WATER: &str =
+    "ALTER TABLE v2_registers ADD COLUMN claim_expiry_high_water INTEGER NOT NULL DEFAULT 0";
+const ADD_PRUNE_SEED: &str =
+    "ALTER TABLE v2_registers ADD COLUMN reservation_prune_seeded INTEGER NOT NULL DEFAULT 1";
+
+fn schema_error(error: Refusal) -> RowsError {
+    RowsError::Storage(format!("claim schema: {}", error.code()))
+}
+
 /// Returns false for an unenrolled DO: a challenge or failed enrollment must
 /// not create account state. Signed genesis initializes the schema separately.
 pub(crate) fn activate_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
@@ -31,37 +49,76 @@ pub(crate) fn activate_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, now: u64) 
 /// A new incarnation cannot have outstanding receipts. On re-enrollment,
 /// the preceding purge must finish its late-upload drain before genesis.
 pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
-    prepare_claim_schema(rows, 0, 0)
+    let store = SqlStore::existing(rows);
+    for statement in SCHEMA {
+        store.exec(statement, &[]).map_err(schema_error)?;
+    }
+    // Purge empties tables but keeps their schemas. Resolve the column names
+    // without scanning the catalog, installing only those still missing.
+    for (table, column, alter) in [
+        ("v3_uncharged", "min_deadline", ADD_MIN_DEADLINE),
+        ("v3_uncharged", "first_id", ADD_FIRST_ID),
+        ("v2_registers", "uncharged_deadline", ADD_UNCHARGED_DEADLINE),
+        (
+            "v2_registers",
+            "claim_expiry_high_water",
+            ADD_CLAIM_HIGH_WATER,
+        ),
+        ("v2_registers", "reservation_prune_seeded", ADD_PRUNE_SEED),
+    ] {
+        match rows.counting().query_typed::<serde::de::IgnoredAny>(
+            &format!("SELECT {column} FROM {table} LIMIT 0"),
+            &[],
+        ) {
+            Ok(_) => {}
+            Err(error) if error.contains("no such column") => {
+                store.exec(alter, &[]).map_err(schema_error)?;
+            }
+            Err(error) => return Err(RowsError::Storage(error)),
+        }
+    }
+    // The column defaults already express the empty state: zero high-water,
+    // no uncharged cutoff, and no terminal reservations to schedule for pruning.
+    create_deadline_indexes(&store).map_err(schema_error)?;
+    let (name, target) = uncharged_first_id_index().map_err(schema_error)?;
+    store
+        .exec(
+            &format!("CREATE UNIQUE INDEX IF NOT EXISTS {name} ON {target}"),
+            &[],
+        )
+        .map_err(schema_error)?;
+    for sql in ALARM_INDEXES.iter().chain(super::super::sessions::SCHEMA) {
+        store.exec(sql, &[]).map_err(schema_error)?;
+    }
+    Ok(())
 }
 
-fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64, now: u64) -> R<()> {
+pub(super) fn prepare_claim_schema<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    floor: u64,
+    now: u64,
+) -> R<()> {
     let store = SqlStore::existing(rows);
-    let storage = |error: Refusal| RowsError::Storage(format!("claim schema: {}", error.code()));
     // The high-water column is installed with its seed in the same transaction
     // as the backfills, so it also marks a completed migration across restarts.
-    if !has_column(&store, "v2_registers", "claim_expiry_high_water").map_err(storage)? {
+    if !has_column(&store, "v2_registers", "claim_expiry_high_water").map_err(schema_error)? {
         store
             .transaction(|| migrate(&store, floor))
-            .map_err(storage)?;
+            .map_err(schema_error)?;
     }
     // Accounts can already have the deadline migration but still have dense
     // pages with no indexed bounds. Commit the bounds and their marker together.
-    if !has_column(&store, "v3_uncharged", "first_id").map_err(storage)? {
+    if !has_column(&store, "v3_uncharged", "first_id").map_err(schema_error)? {
         store
             .transaction(|| migrate_uncharged_bounds(&store))
-            .map_err(storage)?;
+            .map_err(schema_error)?;
     }
     // The previous scheduler could leave an idle account with terminal rows
     // but no expiry task. Commit its deadline and the migration marker together.
-    if !has_column(&store, "v2_registers", "reservation_prune_seeded").map_err(storage)? {
+    if !has_column(&store, "v2_registers", "reservation_prune_seeded").map_err(schema_error)? {
         rows.atomic(|| {
             settlement::seed_reservation_pruning(rows, now)?;
-            store
-                .exec(
-                    "ALTER TABLE v2_registers ADD COLUMN reservation_prune_seeded INTEGER NOT NULL DEFAULT 1",
-                    &[],
-                )
-                .map_err(storage)
+            store.exec(ADD_PRUNE_SEED, &[]).map_err(schema_error)
         })?;
     }
     if store
@@ -69,20 +126,18 @@ fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64, now: u64) 
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name='v3_pin_events_unscoped'",
             &[],
         )
-        .map_err(storage)?
+        .map_err(schema_error)?
         .is_empty()
     {
         // The last index also marks the atomic installation on later activations.
-        store.transaction(|| {
-            for sql in [
-                "CREATE INDEX IF NOT EXISTS v3_generations_state_key ON v3_generations(state,device,rank)",
-                "CREATE INDEX IF NOT EXISTS v3_pin_events_generation ON v3_pin_events(device,rank,event_seq)",
-                "CREATE INDEX IF NOT EXISTS v3_pin_events_unscoped ON v3_pin_events(event_seq) WHERE device IS NULL OR rank IS NULL",
-            ] {
-                store.exec(sql, &[])?;
-            }
-            Ok(())
-        }).map_err(storage)?;
+        store
+            .transaction(|| {
+                for sql in ALARM_INDEXES {
+                    store.exec(sql, &[])?;
+                }
+                Ok(())
+            })
+            .map_err(schema_error)?;
     }
     // Older accounts may not have opened a session yet. Prepare those tables
     // before dispatch so session requests and alarms don't repeat the DDL.
@@ -92,7 +147,7 @@ fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64, now: u64) 
              ('v3_session_headers','v3_session_indexes','v3_session_index_chunks')",
             &[],
         )
-        .map_err(storage)?;
+        .map_err(schema_error)?;
     if session_tables.len() != super::super::sessions::SCHEMA.len() {
         store
             .transaction(|| {
@@ -101,7 +156,7 @@ fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64, now: u64) 
                 }
                 Ok(())
             })
-            .map_err(storage)?;
+            .map_err(schema_error)?;
     }
     Ok(())
 }
@@ -120,17 +175,21 @@ fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
         store.exec(statement, &[])?;
     }
     if !has_column(store, "v3_uncharged", "min_deadline")? {
-        store.exec(
-            "ALTER TABLE v3_uncharged ADD COLUMN min_deadline INTEGER",
-            &[],
-        )?;
+        store.exec(ADD_MIN_DEADLINE, &[])?;
     }
     if !has_column(store, "v2_registers", "uncharged_deadline")? {
-        store.exec(
-            "ALTER TABLE v2_registers ADD COLUMN uncharged_deadline INTEGER",
-            &[],
-        )?;
+        store.exec(ADD_UNCHARGED_DEADLINE, &[])?;
     }
+    create_deadline_indexes(store)?;
+    backfill_uncharged(store)?;
+    store.exec(ADD_CLAIM_HIGH_WATER, &[])?;
+    store.exec(
+        "UPDATE v2_registers SET claim_expiry_high_water=MAX(?,COALESCE((SELECT MAX(expires_at) FROM v3_claim_batches),0)) WHERE id=1",
+        &[number(floor)?],
+    )
+}
+
+fn create_deadline_indexes<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
     for (name, target) in INDEXES
         .iter()
         .filter(|(name, _)| *name != "v3_uncharged_first_id")
@@ -140,15 +199,7 @@ fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
             &[],
         )?;
     }
-    backfill_uncharged(store)?;
-    store.exec(
-        "ALTER TABLE v2_registers ADD COLUMN claim_expiry_high_water INTEGER NOT NULL DEFAULT 0",
-        &[],
-    )?;
-    store.exec(
-        "UPDATE v2_registers SET claim_expiry_high_water=MAX(?,COALESCE((SELECT MAX(expires_at) FROM v3_claim_batches),0)) WHERE id=1",
-        &[number(floor)?],
-    )
+    Ok(())
 }
 
 fn backfill_uncharged<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
@@ -172,7 +223,7 @@ fn backfill_uncharged<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
 }
 
 fn migrate_uncharged_bounds<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
-    store.exec("ALTER TABLE v3_uncharged ADD COLUMN first_id BLOB", &[])?;
+    store.exec(ADD_FIRST_ID, &[])?;
     visit_uncharged_chunks(store, |chunk, bytes| {
         if let Some((first, _)) = uncharged::decode_page(bytes)?.first() {
             store.exec(
@@ -183,11 +234,16 @@ fn migrate_uncharged_bounds<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()
             store.exec("DELETE FROM v3_uncharged WHERE chunk=?", &[chunk.into()])
         }
     })?;
-    let (name, target) = INDEXES
+    let (name, target) = uncharged_first_id_index()?;
+    store.exec(&format!("CREATE UNIQUE INDEX {name} ON {target}"), &[])
+}
+
+fn uncharged_first_id_index() -> Result<(&'static str, &'static str)> {
+    INDEXES
         .iter()
         .find(|(name, _)| *name == "v3_uncharged_first_id")
-        .ok_or(Refusal::SetCorrupt)?;
-    store.exec(&format!("CREATE UNIQUE INDEX {name} ON {target}"), &[])
+        .copied()
+        .ok_or(Refusal::SetCorrupt)
 }
 
 fn visit_uncharged_chunks<B: SqlBackend>(
