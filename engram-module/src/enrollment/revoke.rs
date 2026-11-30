@@ -116,13 +116,16 @@ pub(super) fn prepare_revoke(
     Ok(journal)
 }
 
-fn committed_revoke<'a>(chain: &[ControlRecord], journal: &'a RevokeJournal) -> Option<&'a [u8]> {
+fn committed_revoke<'a>(
+    chain: &[ControlRecord],
+    journal: &'a RevokeJournal,
+) -> Option<(u64, &'a [u8])> {
     journal.attempts.iter().find_map(|wire| {
         let signed = control::record_from_bytes(wire)?;
         let committed = chain.get(usize::try_from(signed.seq).ok()?)?;
         (matches!(committed.body, RecordBody::RosterRevoke { .. })
             && control::record_to_bytes(committed) == *wire)
-            .then_some(wire.as_slice())
+            .then_some((committed.seq, wire.as_slice()))
     })
 }
 
@@ -181,7 +184,7 @@ pub(super) fn resume_revoke(
     let mut sent: Option<([u8; 32], Option<cloud::CloudError>)> = None;
     let mut retried_at_capacity = false;
     loop {
-        if let Some(wire) = committed_revoke(&chain, &journal) {
+        if let Some((revoke_seq, wire)) = committed_revoke(&chain, &journal) {
             if journal.decline_rotation {
                 require_verified_roster_bmks(ks, kf, &roster)?;
                 persist_verified_roster(kf, &roster)?;
@@ -198,7 +201,13 @@ pub(super) fn resume_revoke(
                 }));
             }
             return EngramState::rotate_after_revoke(
-                ks, kf, store, target, &chain, &roster, &journal,
+                ks,
+                kf,
+                store,
+                target,
+                (&chain, &roster),
+                &journal,
+                revoke_seq,
             );
         }
 

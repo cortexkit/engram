@@ -760,6 +760,15 @@ impl EngramState {
                     },
                 ));
             }
+            // The reset did not change the key epoch, but a surviving device
+            // could rotate it before this read. Keep the reset witness without
+            // installing an older wrapper's keys under the newer roster.
+            if !engram_core::account::bmks_cover_epochs(&recovered.bmks, roster.key_epoch) {
+                return Err((
+                    "recovery_epoch_advanced".into(),
+                    "Another computer changed the account keys during recovery. Add this computer from that computer through normal enrollment. The unfinished recovery entry can be removed from there.".into(),
+                ));
+            }
             recovered.roster_after = roster.clone();
             recovered.reset_already_landed = true;
         }

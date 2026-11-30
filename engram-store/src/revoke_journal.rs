@@ -21,6 +21,17 @@ pub(crate) const MIGRATION: Migration = Migration {
     "#,
 };
 
+pub(crate) const SUPERSEDED_MIGRATION: Migration = Migration {
+    version: 71,
+    statements: r#"
+    ALTER TABLE revoke_journal ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0
+        CHECK(superseded IN (0,1) AND (superseded = 0 OR decline_rotation = 0));
+    DROP INDEX one_pending_revoke;
+    CREATE UNIQUE INDEX one_pending_revoke ON revoke_journal((1))
+        WHERE completed_decline IS NULL AND superseded=0;
+    "#,
+};
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RevokeJournal {
     /// Digest of the first signed revoke, unchanged when its parent moves.
@@ -73,7 +84,7 @@ impl EngramStore {
         let raw = self.inner.with_conn(|conn| {
             conn.query_row(
                 "SELECT id,account_id,target,attempts,derivation_seed,decline_rotation,capacity_blocked
-                 FROM revoke_journal WHERE completed_decline IS NULL",
+                 FROM revoke_journal WHERE completed_decline IS NULL AND superseded=0",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, Vec<u8>>(3)?, row.get::<_, Option<Vec<u8>>>(4)?, row.get(5)?, row.get(6)?)),
             ).optional()
@@ -118,7 +129,7 @@ impl EngramStore {
         self.with_conn_fenced(|conn| {
             let changed = conn.execute(
                 "UPDATE revoke_journal SET attempts=CAST(attempts || ?2 AS BLOB)
-                 WHERE id=?1 AND completed_decline IS NULL",
+                 WHERE id=?1 AND completed_decline IS NULL AND superseded=0",
                 params![id, framed],
             )?;
             if changed != 1 {
@@ -130,7 +141,7 @@ impl EngramStore {
 
     pub fn block_revoke_at_capacity(&self, id: [u8; 32]) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
-            conn.execute("UPDATE revoke_journal SET capacity_blocked=1 WHERE id=?1 AND completed_decline IS NULL", [id])?;
+            conn.execute("UPDATE revoke_journal SET capacity_blocked=1 WHERE id=?1 AND completed_decline IS NULL AND superseded=0", [id])?;
             Ok(())
         })
     }
@@ -175,7 +186,7 @@ impl EngramStore {
     pub fn abandon_revoke(&self, id: [u8; 32]) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM revoke_journal WHERE id=?1 AND completed_decline IS NULL",
+                 "DELETE FROM revoke_journal WHERE id=?1 AND completed_decline IS NULL AND superseded=0",
                 [id],
             )?;
             Ok(())
@@ -200,6 +211,42 @@ impl EngramStore {
         })
     }
 
+    /// Retain the landed revoke, but retire its pending slot and the exact
+    /// prepared rotation together so a restart cannot retry the displaced key.
+    pub fn supersede_revoke_rotation(
+        &self,
+        id: [u8; 32],
+        derivation_seed: [u8; 32],
+        wal: Option<&RotationWalRow>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if let Some(wal) = wal {
+                let changed = conn.execute(
+                    "DELETE FROM rotation_wal WHERE id=1 AND state='PREPARED'
+                     AND derivation_seed=?1 AND new_epoch=?2 AND control_record=?3",
+                    params![derivation_seed, wal.new_epoch, wal.control_record],
+                )?;
+                if changed != 1 {
+                    return Err(store_conflict(
+                        "superseded rotation WAL changed or is absent",
+                    ));
+                }
+            }
+            let changed = conn.execute(
+                "UPDATE revoke_journal SET superseded=1
+                 WHERE id=?1 AND derivation_seed=?2 AND completed_decline IS NULL AND superseded=0
+                   AND NOT EXISTS (SELECT 1 FROM rotation_wal)",
+                params![id, derivation_seed],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict(
+                    "superseded revoke journals changed or are absent",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     pub fn finish_revoke_rotation(
         &self,
         id: [u8; 32],
@@ -211,7 +258,7 @@ impl EngramStore {
                 [derivation_seed],
             )?;
             let revoke = conn.execute(
-                "DELETE FROM revoke_journal WHERE id=?1 AND derivation_seed=?2 AND completed_decline IS NULL",
+                "DELETE FROM revoke_journal WHERE id=?1 AND derivation_seed=?2 AND completed_decline IS NULL AND superseded=0",
                 params![id, derivation_seed],
             )?;
             if rotation != 1 || revoke != 1 {

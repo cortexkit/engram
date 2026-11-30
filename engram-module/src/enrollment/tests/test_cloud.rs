@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 type ObserveControlSend = Box<dyn FnMut(&[u8]) + Send>;
+type CompetingRotation =
+    Box<dyn FnOnce(&[control::ControlRecord]) -> control::ControlRecord + Send>;
 
 pub(super) struct CloudState {
     pub chain: Vec<control::ControlRecord>,
@@ -15,6 +17,9 @@ pub(super) struct CloudState {
     pub refuse_rotation: bool,
     pub unreadable: bool,
     pub before_append: Option<control::ControlRecord>,
+    pub before_rotation: Option<CompetingRotation>,
+    pub after_reset: Option<control::ControlRecord>,
+    pub wrappers: std::collections::BTreeMap<String, Vec<u8>>,
     pub drop_append_and_readback: bool,
     pub enforce_capacity: bool,
     pub observe_send: Option<ObserveControlSend>,
@@ -41,8 +46,6 @@ pub(super) struct TestCloud {
 
 impl TestCloud {
     pub fn start(chain: Vec<control::ControlRecord>, joiner: Option<[u8; 32]>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(CloudState {
             chain,
             sent: Vec::new(),
@@ -50,12 +53,25 @@ impl TestCloud {
             refuse_rotation: false,
             unreadable: false,
             before_append: None,
+            before_rotation: None,
+            after_reset: None,
+            wrappers: Default::default(),
             drop_append_and_readback: false,
             enforce_capacity: false,
             observe_send: None,
             sync_fault: None,
             requests: Vec::new(),
         }));
+        Self::serve_device(state, joiner)
+    }
+
+    pub fn for_device(&self, device: [u8; 32]) -> Self {
+        Self::serve_device(self.state.clone(), Some(device))
+    }
+
+    fn serve_device(state: Arc<Mutex<CloudState>>, joiner: Option<[u8; 32]>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         let worker = state.clone();
         let (stop, stopping) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -125,6 +141,13 @@ fn serve(
     }
     if method == "PUT" && path.starts_with("/wrapper/") {
         mock_respond(stream, "application/json", br#"{"status":"created"}"#);
+        return;
+    }
+    if let Some(locator) = path.strip_prefix("/wrapper/").filter(|_| method == "GET") {
+        match state.wrappers.get(locator) {
+            Some(wire) => mock_respond(stream, "application/octet-stream", wire),
+            None => reject(stream, 404, "wrapper_missing"),
+        }
         return;
     }
     if method == "POST" && family == "lifecycle" {
@@ -208,7 +231,7 @@ fn serve(
             mock_respond(stream, "application/octet-stream", &bytes);
             return;
         }
-        ("POST", "roster") => {
+        ("POST", "roster" | "recovery") => {
             let body: Value = serde_json::from_slice(&body).unwrap();
             let wire: Vec<u8> = serde_json::from_value(body["record"].clone()).unwrap();
             if let Some(observe) = &mut state.observe_send {
@@ -218,6 +241,13 @@ fn serve(
             let record = control::record_from_bytes(&wire).unwrap();
             if let Some(other) = state.before_append.take() {
                 state.chain.push(other);
+            }
+            if matches!(record.body, control::RecordBody::KeyRotate { .. }) {
+                if let Some(compete) = state.before_rotation.take() {
+                    let other = compete(&state.chain);
+                    state.chain.push(other);
+                    control::verify_chain(&state.chain).unwrap();
+                }
             }
             if record.seq != state.chain.len() as u64 {
                 return reject(stream, 409, "control_head_mismatch");
@@ -241,6 +271,12 @@ fn serve(
             }
             state.chain.push(record);
             control::verify_chain(&state.chain).unwrap();
+            if family == "recovery" {
+                if let Some(rotation) = state.after_reset.take() {
+                    state.chain.push(rotation);
+                    control::verify_chain(&state.chain).unwrap();
+                }
+            }
             if state.drop_append_and_readback {
                 state.drop_append_and_readback = false;
                 state.unreadable = true;

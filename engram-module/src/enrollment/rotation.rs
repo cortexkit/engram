@@ -248,6 +248,29 @@ pub(crate) fn degraded_rotation_blocker(
     }))
 }
 
+fn settle_superseded_revoke(
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+    store: &engram_store::EngramStore,
+    roster: &engram_core::control::RosterState,
+    id: [u8; 32],
+    derivation_seed: [u8; 32],
+    wal: Option<&engram_store::RotationWalRow>,
+) -> Result<serde_json::Value, (String, String)> {
+    // Save the winning epoch before unblocking the journal. Even an offline
+    // retry must refuse to write with the losing computer's older keys.
+    persist_verified_roster(kf, roster)?;
+    let _ceremony = ceremony_lock();
+    store
+        .supersede_revoke_rotation(id, derivation_seed, wal)
+        .map_err(store_error)?;
+    ks.require_bmks_through(roster.key_epoch)?;
+    Err((
+        "rotation_conflict".into(),
+        "another device rotated the backup keys after this revoke landed".into(),
+    ))
+}
+
 impl EngramState {
     pub(crate) fn revoke(
         &self,
@@ -355,9 +378,12 @@ impl EngramState {
         kf: &keystore::KeystoreFile,
         store: &engram_store::EngramStore,
         target: &cloud::CloudTarget,
-        chain: &[engram_core::control::ControlRecord],
-        roster: &engram_core::control::RosterState,
+        (chain, roster): (
+            &[engram_core::control::ControlRecord],
+            &engram_core::control::RosterState,
+        ),
         journal: &engram_store::RevokeJournal,
+        revoke_seq: u64,
     ) -> Result<serde_json::Value, (String, String)> {
         let derivation_seed = journal.derivation_seed.ok_or((
             "revoke_journal_invalid".into(),
@@ -371,6 +397,30 @@ impl EngramState {
                 ));
             }
             return Self::resume_rotation(ks, kf, store, target, wal, None, Some(journal.id));
+        }
+        // The wrapper was prepared for the epoch after the revoke's parent.
+        // The first rotation after the revoke can take that epoch before we
+        // even create the rotation WAL.
+        if chain
+            .iter()
+            .rev()
+            .take_while(|record| record.seq > revoke_seq)
+            .any(|record| {
+                matches!(
+                    record.body,
+                    engram_core::control::RecordBody::KeyRotate { .. }
+                )
+            })
+        {
+            return settle_superseded_revoke(
+                ks,
+                kf,
+                store,
+                roster,
+                journal.id,
+                derivation_seed,
+                None,
+            );
         }
         require_verified_roster_bmks(ks, kf, roster)?;
         let new_epoch = roster
@@ -440,6 +490,21 @@ impl EngramState {
         let mut landed = chain
             .iter()
             .any(|record| engram_core::control::record_to_bytes(record) == wal.control_record);
+        if let Some(id) = revoke_id.filter(|_| {
+            wal.state == engram_store::RotationWalState::Prepared
+                && !landed
+                && roster.key_epoch >= wal.new_epoch
+        }) {
+            return settle_superseded_revoke(
+                ks,
+                kf,
+                store,
+                &roster,
+                id,
+                wal.derivation_seed,
+                Some(&wal),
+            );
+        }
         // Only the exact journaled record proves that this device can derive
         // the missing current key. Any earlier gap still refuses the resume.
         if landed && roster.key_epoch == wal.new_epoch {
@@ -533,6 +598,17 @@ impl EngramState {
             landed = chain.iter().any(|record| {
                 engram_core::control::record_to_bytes(record) == material.control_record
             });
+            if let Some(id) = revoke_id.filter(|_| !landed && roster.key_epoch >= wal.new_epoch) {
+                return settle_superseded_revoke(
+                    ks,
+                    kf,
+                    store,
+                    &roster,
+                    id,
+                    wal.derivation_seed,
+                    Some(&wal),
+                );
+            }
             if !landed || roster.key_epoch != wal.new_epoch {
                 require_verified_roster_bmks(ks, kf, &roster)?;
             }

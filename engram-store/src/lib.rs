@@ -18,8 +18,7 @@
 //!   ROLLED_BACK).
 //! - `lease_state` — the §16.2 durable lease-state row per session
 //!   (state, classification, token hash and acquire ID, persisted before network calls).
-//! - `rotation_wal` — a non-secret derivation seed plus the public signed
-//!   KEY_ROTATE intent; BMKs and recovery codes are never stored here.
+//! - `rotation_wal` — non-secret retry data for a signed key change; no backup keys or codes.
 //! - `generation_seq_watermark` — the durable high-water mark reserved before
 //!   signing a generation, independent of generation-ledger row retention.
 //! - `descriptor_rejection_latch` — the durable count of fleet captures that
@@ -1429,6 +1428,7 @@ const MIGRATIONS: &[Migration] = &[
     enrollment::APPROVAL_RETENTION_MIGRATION,
     hub_cuts::HUB_WORK_MIGRATION,
     hub_cuts::CHUNKED_IMPORT_MIGRATION,
+    revoke_journal::SUPERSEDED_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.

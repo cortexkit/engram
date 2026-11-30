@@ -158,6 +158,68 @@ impl Recovery {
 }
 
 #[test]
+fn recovery_refuses_a_rotation_between_reset_and_readback() {
+    let _slot = crate::test_support::kdf();
+    let recovery = Recovery::new(false);
+    let pending = recovery.pending().unwrap();
+    let signer = SigningKey::from_bytes(&recovery.original.device_seed);
+    let rotation = control::sign_record(
+        control::record_hash(recovery.chain.last().unwrap()),
+        2,
+        &signer,
+        RecordBody::KeyRotate {
+            new_key_epoch: 1,
+            new_wrapper_locator: [81; 32],
+            new_wrapper_ct_hash: [82; 32],
+            new_recovery_authority_pubkey: SigningKey::from_bytes(&[83; 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: control::bmk_commitment(&recovery.original.keyset_id, 1, &[84; 32]),
+            ts: 3,
+        },
+    );
+    let cloud = TestCloud::start(recovery.chain[..1].to_vec(), None);
+    {
+        let mut remote = cloud.state.lock().unwrap();
+        remote.wrappers.insert(
+            crate::hex32(&recovery.original.wrapper_locator),
+            recovery.original.wrapper_wire.clone(),
+        );
+        remote.after_reset = Some(rotation);
+    }
+    let result = recovery.state.recover(&json!({
+        "accountId": crate::hex16(&recovery.original.account_id),
+        "recoveryCode": recovery.code.as_str(),
+        "workerUrl": cloud.url,
+        "accountJwt": "fixture-account-jwt",
+    }));
+    assert_eq!(
+        result.as_ref().err().map(|error| error.0.as_str()),
+        Some("recovery_epoch_advanced"),
+        "{result:?}"
+    );
+    assert!(recovery.state.enrollment_checked().unwrap().is_none());
+    assert_eq!(recovery.pending(), Some(pending));
+    let remote = cloud.state.lock().unwrap();
+    let roster = control::verify_chain(&remote.chain).unwrap();
+    assert_eq!(roster.key_epoch, 1);
+    assert_eq!(remote.chain.len(), 3);
+    assert_eq!(
+        control::record_to_bytes(&remote.chain[1]),
+        control::record_to_bytes(&recovery.chain[1]),
+    );
+    let bootstrap_pubkey = SigningKey::from_bytes(&recovery.bootstrap.device_seed)
+        .verifying_key()
+        .to_bytes();
+    assert_eq!(
+        roster.devices.get(&bootstrap_pubkey),
+        Some(&recovery.bootstrap.device_pseudonym),
+    );
+    drop(remote);
+    recovery.clean();
+}
+
+#[test]
 fn enrollment_does_not_erase_epoch_zero_recovery_or_rekey_witness() {
     let _slot = crate::test_support::kdf();
     let recovery = Recovery::new(true);

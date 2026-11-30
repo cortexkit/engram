@@ -309,6 +309,198 @@ fn moved_rotation_head_reuses_derivation_and_commits_without_conflict() {
 }
 
 #[test]
+fn competing_device_rotation_supersedes_the_losers_journal() {
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    let (winner_path, winner) = crate::test_support::ceremony_test_state();
+    let winner_pubkey = f.other.verifying_key().to_bytes();
+    let winner_pseudonym = engram_core::cloud::sync::device_pseudonym(&winner_pubkey);
+    let winner_kf = winner.keystore.as_ref().unwrap();
+    let original = f.state.enrollment().unwrap();
+    let mut winner_keys = f.state.enrollment().unwrap();
+    winner_keys.device_seed = f.other.to_bytes();
+    winner_keys.device_pseudonym = winner_pseudonym;
+    winner_kf.store_recovered(&winner_keys).unwrap();
+    let winner_cloud = f.cloud.for_device(winner_pubkey);
+    let second_victim = SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes();
+    let second_pseudonym = engram_core::cloud::sync::device_pseudonym(&second_victim);
+    {
+        let mut cloud = f.cloud.state.lock().unwrap();
+        let add = signed(
+            &cloud.chain,
+            &f.signer,
+            RecordBody::RosterAdd {
+                new_pubkey: second_victim,
+                device_pseudonym: second_pseudonym,
+                ts: 1,
+            },
+        );
+        cloud.chain.push(add);
+        cloud.refuse_rotation = true;
+    }
+    assert_eq!(f.revoke().unwrap_err().0, "rotation_not_committed");
+    let journal = f.journal().unwrap();
+    let wal = f
+        .state
+        .store
+        .as_ref()
+        .unwrap()
+        .rotation_wal()
+        .unwrap()
+        .unwrap();
+    f.cloud.state.lock().unwrap().refuse_rotation = false;
+
+    let advanced = winner
+        .revoke(&json!({
+            "confirm": true,
+            "workerUrl": winner_cloud.url,
+            "devicePseudonym": hex16(&second_pseudonym),
+        }))
+        .unwrap();
+    assert_eq!(advanced["rotation"], "landed");
+    assert_eq!(advanced["keyEpoch"], wal.new_epoch);
+    let winner_keys = winner.enrollment().unwrap();
+    let (chain, roster) = {
+        let cloud = f.cloud.state.lock().unwrap();
+        assert_eq!(
+            control::record_to_bytes(&cloud.chain[4]),
+            journal.attempts[0]
+        );
+        assert_ne!(
+            control::record_to_bytes(cloud.chain.last().unwrap()),
+            wal.control_record
+        );
+        (
+            cloud.chain.clone(),
+            control::verify_chain(&cloud.chain).unwrap(),
+        )
+    };
+
+    let refusal = f.revoke().unwrap_err();
+    assert_eq!(refusal.0, "keys_out_of_date");
+    assert!(refusal.1.contains("enroll it again"));
+    assert!(
+        f.journal().is_none(),
+        "foreign rotation left a pending revoke"
+    );
+    assert!(f
+        .state
+        .store
+        .as_ref()
+        .unwrap()
+        .rotation_wal()
+        .unwrap()
+        .is_none());
+    f.restart();
+    let db = rusqlite::Connection::open(f.path.join("store.db")).unwrap();
+    let superseded: bool = db
+        .query_row(
+            "SELECT superseded FROM revoke_journal WHERE id=?1",
+            [journal.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(superseded);
+    drop(db);
+    let kf = f.state.keystore.as_ref().unwrap();
+    let target = f.state.cloud_target(&f.params).unwrap();
+    let synced = sync_cloud(&f.state, &target, kf).unwrap();
+    assert_eq!(synced.verified_key_epoch, Some(wal.new_epoch));
+    assert_eq!(synced.bmks, original.bmks);
+    assert_eq!(f.revoke().unwrap_err().0, "keys_out_of_date");
+    f.state.refresh_health_cache();
+    assert!(f.state.health_report().1.contains("enroll it again"));
+    assert_eq!(f.state.status(&f.params)["lifecycleBlockers"], json!([]));
+    assert_eq!(f.cloud.state.lock().unwrap().chain, chain);
+
+    // Re-enrollment replaces the device identity. Supply the verified winning
+    // key to this same store to isolate whether the old journal blocks new work.
+    engram_core::account::verify_transferred_bmks(&roster, &winner_keys.bmks).unwrap();
+    kf.update_after_rotation(
+        roster.key_epoch,
+        winner_keys.bmk_for_epoch(roster.key_epoch).unwrap(),
+        winner_keys.wrapper_locator,
+        winner_keys.wrapper_wire.clone(),
+        roster.head,
+        roster.head_seq,
+        roster.devices.into_iter().collect(),
+    )
+    .unwrap();
+    f.params["devicePseudonym"] = json!(hex16(&winner_pseudonym));
+    let later = f.revoke().unwrap();
+    assert_eq!(later["rotation"], "landed");
+    assert_eq!(later["keyEpoch"], wal.new_epoch + 1);
+    let cloud = f.cloud.state.lock().unwrap();
+    let roster = control::verify_chain(&cloud.chain).unwrap();
+    assert!(!roster.devices.contains_key(&winner_pubkey));
+    drop(cloud);
+    drop(winner);
+    std::fs::remove_dir_all(winner_path).unwrap();
+    f.finish();
+}
+
+#[test]
+fn competing_rotation_settles_on_revoke_and_rotation_readback() {
+    let _kdf = kdf();
+    for before_rotation_send in [false, true] {
+        let f = Fixture::new(3);
+        let other = f.other.clone();
+        let keyset_id = f.state.enrollment().unwrap().keyset_id;
+        let compete = move |chain: &[ControlRecord]| {
+            signed(
+                chain,
+                &other,
+                RecordBody::KeyRotate {
+                    new_key_epoch: 1,
+                    new_wrapper_locator: [81; 32],
+                    new_wrapper_ct_hash: [82; 32],
+                    new_recovery_authority_pubkey: SigningKey::from_bytes(&[83; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                    bmk_commitment: control::bmk_commitment(&keyset_id, 1, &[84; 32]),
+                    ts: 3,
+                },
+            )
+        };
+        if before_rotation_send {
+            f.cloud.state.lock().unwrap().before_rotation = Some(Box::new(compete));
+        } else {
+            f.cloud.state.lock().unwrap().drop_append_and_readback = true;
+            assert_eq!(f.revoke().unwrap_err().0, "revoke_reconcile_failed");
+            assert!(f
+                .state
+                .store
+                .as_ref()
+                .unwrap()
+                .rotation_wal()
+                .unwrap()
+                .is_none());
+            let mut cloud = f.cloud.state.lock().unwrap();
+            cloud.unreadable = false;
+            let rotation = compete(&cloud.chain);
+            cloud.chain.push(rotation);
+        }
+        assert_eq!(f.revoke().unwrap_err().0, "keys_out_of_date");
+        assert!(f.journal().is_none());
+        assert!(f
+            .state
+            .store
+            .as_ref()
+            .unwrap()
+            .rotation_wal()
+            .unwrap()
+            .is_none());
+        let cloud = f.cloud.state.lock().unwrap();
+        assert_eq!(cloud.sent.len(), if before_rotation_send { 2 } else { 1 });
+        assert_eq!(cloud.chain.len(), 5);
+        assert_eq!(control::record_to_bytes(&cloud.chain[3]), cloud.sent[0]);
+        assert_eq!(control::verify_chain(&cloud.chain).unwrap().key_epoch, 1);
+        drop(cloud);
+        f.finish();
+    }
+}
+
+#[test]
 fn revoke_capacity_refuses_before_writing_and_completes_at_last_ordinary_slot() {
     let _kdf = kdf();
     let f = Fixture::new(4_088);
