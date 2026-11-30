@@ -793,14 +793,14 @@ impl EngramStore {
         start: u64,
         state: &RunningSha256,
     ) -> Result<bool, EngramStoreError> {
-        self.inner.with_conn(|conn| {
+        self.with_visible_hub_history(session, |conn| {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_record_index WHERE session_ref=?1 AND seq=?2
                   AND stream=?3 AND start_offset=?4 AND end_offset=?5 AND sha_chaining=?6 AND sha_tail=?7)",
                 params![session, sql_u64(seq)?, stream, sql_u64(start)?, sql_u64(state.len())?, state.chaining_value(), state.tail()],
                 |row| row.get(0),
             )
-        }).map_err(Into::into)
+        })
     }
 
     /// Page held records using the WAL's sequence key, not the size of a gap.
@@ -810,7 +810,7 @@ impl EngramStore {
         first: u64,
         limit: u32,
     ) -> Result<Vec<(u64, Vec<u8>)>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
+        self.with_visible_hub_history(session, |conn| {
             let mut q = conn.prepare(
                 "SELECT seq,bytes FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 ORDER BY seq LIMIT ?3",
             )?;
@@ -818,7 +818,7 @@ impl EngramStore {
                 Ok((get_unsigned(row, 0)?, row.get(1)?))
             })?;
             rows.collect()
-        }).map_err(Into::into)
+        })
     }
 
     /// Import a visited cloud record at its original sequence, including gaps.
@@ -832,6 +832,7 @@ impl EngramStore {
         let frame = engram_core::session_index::parse_record_frame(bytes)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_session_change(Some(session), |conn| {
+            hub_cuts::check_hub_writer(conn, session)?;
             if seq==0 { return Err(store_conflict("invalid_import_sequence")); }
             conn.execute("DELETE FROM session_verified_heads WHERE session_ref=?1", params![session])?;
             let running = session_record_running_state(conn, session, seq, &frame)?;
@@ -891,6 +892,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             plane(plane_version)?;
+            hub_cuts::check_hub_writer(conn, session)?;
             let durable: Option<i64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",params![session,stream],|r|r.get(0)).optional()?;
             if start>=end || durable.is_none_or(|v|end>v as u64) { return Err(store_conflict("checkpoint_invalid_offsets")); }
             if start>0 && indexed_state(conn,session,stream,start)?.is_none() { return Err(store_conflict("checkpoint_unindexed")); }
@@ -1161,21 +1163,19 @@ impl EngramStore {
         session: [u8; 16],
         stream: &str,
     ) -> Result<Option<(u64, SessionStreamMidstate)>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                floor_state(conn, session, stream)?
-                    .map(|(floor, chaining, tail)| {
-                        Ok((
-                            floor,
-                            SessionStreamMidstate {
-                                sha_chaining: fixed_bytes::<32>(chaining, "bad chaining")?,
-                                sha_tail: tail,
-                            },
-                        ))
-                    })
-                    .transpose()
-            })
-            .map_err(Into::into)
+        self.with_visible_hub_history(session, |conn| {
+            floor_state(conn, session, stream)?
+                .map(|(floor, chaining, tail)| {
+                    Ok((
+                        floor,
+                        SessionStreamMidstate {
+                            sha_chaining: fixed_bytes::<32>(chaining, "bad chaining")?,
+                            sha_tail: tail,
+                        },
+                    ))
+                })
+                .transpose()
+        })
     }
 
     /// Retrieve the prefix state at an indexed record boundary or local floor.
@@ -1186,18 +1186,16 @@ impl EngramStore {
         stream: &str,
         offset: u64,
     ) -> Result<Option<SessionStreamMidstate>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                indexed_state(conn, session, stream, offset)?
-                    .map(|(_, chaining, tail)| {
-                        Ok(SessionStreamMidstate {
-                            sha_chaining: fixed_bytes::<32>(chaining, "bad chaining")?,
-                            sha_tail: tail,
-                        })
+        self.with_visible_hub_history(session, |conn| {
+            indexed_state(conn, session, stream, offset)?
+                .map(|(_, chaining, tail)| {
+                    Ok(SessionStreamMidstate {
+                        sha_chaining: fixed_bytes::<32>(chaining, "bad chaining")?,
+                        sha_tail: tail,
                     })
-                    .transpose()
-            })
-            .map_err(Into::into)
+                })
+                .transpose()
+        })
     }
 
     pub fn mark_writer_fold_cas_sent(

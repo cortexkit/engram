@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 
 use super::*;
 
+mod import;
+mod visibility;
+
 pub(crate) const MIGRATION_61: &str = r#"
     ALTER TABLE session_cuts ADD COLUMN route TEXT NOT NULL DEFAULT 'cloud'
         CHECK(route IN ('cloud','hub'));
@@ -151,6 +154,11 @@ pub(crate) const HUB_WORK_MIGRATION: Migration = Migration {
             AND NOT EXISTS (SELECT 1 FROM session_hub_outstanding_deletes WHERE cut_id=OLD.cut_id);
     END;
     "#,
+};
+
+pub(crate) const CHUNKED_IMPORT_MIGRATION: Migration = Migration {
+    version: 70,
+    statements: "ALTER TABLE session_hub_takeover_streams ADD COLUMN started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0,1));",
 };
 
 /// Local participant data and hub coordination are not owned by an enrollment.
@@ -456,17 +464,15 @@ impl EngramStore {
     }
 
     pub fn session_sequence_floor(&self, session: [u8; 16]) -> Result<u64, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT floor FROM session_sequence_floors WHERE session_ref=?1",
-                    params![session],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-            })
-            .map(|floor| floor.unwrap_or(0) as u64)
-            .map_err(Into::into)
+        self.with_visible_hub_history(session, |conn| {
+            conn.query_row(
+                "SELECT floor FROM session_sequence_floors WHERE session_ref=?1",
+                params![session],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+        })
+        .map(|floor| floor.unwrap_or(0) as u64)
     }
 
     pub fn mark_session_local_authority(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
@@ -957,44 +963,41 @@ impl EngramStore {
         {
             return Ok(None);
         }
-        self.inner
-            .with_conn(|conn| {
-                let mut q = conn.prepare(
-                    "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
-                )?;
-                let first = records.partition_point(|&(_, end)| end <= take.start);
-                let mut start = first.checked_sub(1).map_or(floor, |i| records[i].1);
-                let mut out = Vec::new();
-                for &(seq, end) in &records[first..] {
-                    if start >= take.end {
-                        break;
-                    }
-                    let raw: Option<Vec<u8>> = q
-                        .query_row(params![session_ref, sql_u64(seq)?], |r| r.get(0))
-                        .optional()?;
-                    let Some(raw) = raw else {
-                        return Ok(None);
-                    };
-                    let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
-                        return Ok(None);
-                    };
-                    if end <= start
-                        || record.stream != stream
-                        || record.offset != start
-                        || record.payload.len() as u64 != end - start
-                    {
-                        return Ok(None);
-                    }
-                    let from = start.max(take.start);
-                    let to = end.min(take.end);
-                    out.extend_from_slice(
-                        &record.payload[(from - start) as usize..(to - start) as usize],
-                    );
-                    start = end;
+        self.with_visible_hub_history(session_ref, |conn| {
+            let mut q = conn
+                .prepare("SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2")?;
+            let first = records.partition_point(|&(_, end)| end <= take.start);
+            let mut start = first.checked_sub(1).map_or(floor, |i| records[i].1);
+            let mut out = Vec::new();
+            for &(seq, end) in &records[first..] {
+                if start >= take.end {
+                    break;
                 }
-                Ok((out.len() as u64 == take.end - take.start).then_some(out))
-            })
-            .map_err(Into::into)
+                let raw: Option<Vec<u8>> = q
+                    .query_row(params![session_ref, sql_u64(seq)?], |r| r.get(0))
+                    .optional()?;
+                let Some(raw) = raw else {
+                    return Ok(None);
+                };
+                let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
+                    return Ok(None);
+                };
+                if end <= start
+                    || record.stream != stream
+                    || record.offset != start
+                    || record.payload.len() as u64 != end - start
+                {
+                    return Ok(None);
+                }
+                let from = start.max(take.start);
+                let to = end.min(take.end);
+                out.extend_from_slice(
+                    &record.payload[(from - start) as usize..(to - start) as usize],
+                );
+                start = end;
+            }
+            Ok((out.len() as u64 == take.end - take.start).then_some(out))
+        })
     }
 }
 
@@ -1955,20 +1958,16 @@ impl EngramStore {
                 }
                 HubTakeoverPhase::Importing | HubTakeoverPhase::Taken => {}
             }
-            let imported = job
-                .items
-                .iter()
-                .zip(job.imported)
-                .filter_map(|(item, imported)| imported.then_some(item.session_ref))
-                .collect::<BTreeSet<_>>();
-            for session in imported {
+            for session in import::abort_imported_sessions(conn, &job)? {
                 if conn.execute(
-                    "INSERT OR IGNORE INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)",
+                    "INSERT OR IGNORE INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)",
                     params![session, id],
                 )? != 0
                 {
+                    // A cloud-only latch does not survive a cloud lifecycle clear.
                     conn.execute(
-                        "INSERT INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)",
+                        "INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)
+                         ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
                         params![session, id],
                     )?;
                 }
@@ -2074,14 +2073,25 @@ impl EngramStore {
         self.inner
             .with_conn(|conn| {
                 let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
+                let Some(canonical_index) = cut_items(&row)?.iter().position(|stored| stored == item) else {
+                    return Ok(None);
+                };
+                // Earlier manifests used the canonical cut item order.
+                let index = row.hub_stream_indexes.get(&hub_floor_key(item)).copied().unwrap_or(canonical_index);
+                let imported = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2 AND state='imported')",
+                    params![id, sql_u64(index)?], |r| r.get::<_, bool>(0),
+                )?;
+                if !imported {
+                    return Ok(None);
+                }
                 let seq_head = row
                     .hub_seq_heads
                     .get(&cut_hex(&item.session_ref))
                     .copied()
                     .ok_or_else(|| index_error("missing takeover sequence head"))?;
-                // A receiver that held this history before the move may keep a
-                // local floor above the manifest's floor. That's allowed once its
-                // local history has been checked to agree with the manifest.
+                // A receiver can keep a local floor above the manifest's floor
+                // if its history has been checked to agree with the manifest.
                 read_source_range(conn, item, seq_head, None, take)
             })
             .map_err(Into::into)
@@ -2226,292 +2236,25 @@ fn io_import_error(error: std::io::Error) -> rusqlite::Error {
     }
 }
 
-/// Reads one bounded WAL record at a time. The reader authenticates the local
-/// spool frames; the running digest authenticates the stream and its floor.
-fn visit_takeover_records(
-    item: &HubImportItem<'_>,
-    mut stream: impl std::io::Read,
-    max_record_bytes: usize,
-    mut visit: impl FnMut(u64, u64, &[u8], &RunningSha256) -> rusqlite::Result<()>,
-) -> rusqlite::Result<()> {
-    let invalid = || store_conflict("verify_failed");
-    let mut running =
-        RunningSha256::from_parts(item.chaining, item.tail, item.floor).ok_or_else(invalid)?;
-    let mut raw = b"ESR1".to_vec();
-    raw.push(u8::try_from(item.stream.len()).map_err(|_| invalid())?);
-    raw.extend_from_slice(item.stream.as_bytes());
-    let header_prefix = raw.len();
-    let header_len = header_prefix + 12;
-    let mut start = item.floor;
-    for &(seq, end) in item.records {
-        let payload_len = end
-            .checked_sub(start)
-            .and_then(|len| u32::try_from(len).ok())
-            .ok_or_else(invalid)?;
-        let record_len = header_len
-            .checked_add(payload_len as usize)
-            .filter(|&len| len <= max_record_bytes)
-            .ok_or_else(invalid)?;
-        raw.truncate(header_prefix);
-        raw.extend_from_slice(&start.to_le_bytes());
-        raw.extend_from_slice(&payload_len.to_le_bytes());
-        raw.resize(record_len, 0);
-        stream
-            .read_exact(&mut raw[header_len..])
-            .map_err(io_import_error)?;
-        running.update(&raw[header_len..]);
-        visit(seq, start, &raw, &running)?;
-        start = end;
-    }
-    if stream.read(&mut [0]).map_err(io_import_error)? != 0 || running.finish() != item.digest {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-struct TakeoverOverlap {
-    local_floor: u64,
-    install_floor: bool,
-    discard_prefix: Option<BTreeSet<u64>>,
-}
-
-fn verify_takeover_overlap(
-    conn: &rusqlite::Connection,
-    item: &HubImportItem<'_>,
-    stream: impl std::io::Read,
-    max_record_bytes: usize,
-) -> rusqlite::Result<TakeoverOverlap> {
-    let conflict = || store_conflict("cut_import_conflict");
-    let session = item.session_ref;
-    let label = item.stream;
-    let recorded_end: Option<u64> = conn
-        .query_row(
-            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
-            params![session, label],
-            |r| get_unsigned(r, 0),
-        )
-        .optional()?;
-    let local_floor = retention::floor_state(conn, session, label)?;
-    let local_offset = local_floor.as_ref().map_or(0, |v| v.0);
-    let mut local_end = recorded_end.unwrap_or(0).max(local_offset);
-    let mut unindexed_prefix = BTreeSet::new();
-    let mut found_floor = local_offset <= item.floor;
-    visit_unindexed_wal(conn, session, |seq, frame| {
-        if frame.stream != label {
-            return Ok(());
-        }
-        let end = frame
-            .offset
-            .checked_add(frame.payload.len() as u64)
-            .ok_or_else(conflict)?;
-        local_end = local_end.max(end);
-        if end > item.floor {
-            let i = item
-                .records
-                .binary_search_by_key(&seq, |&(seq, _)| seq)
-                .map_err(|_| conflict())?;
-            let start = if i == 0 {
-                item.floor
-            } else {
-                item.records[i - 1].1
-            };
-            if frame.offset != start || end != item.records[i].1 {
-                return Err(conflict());
-            }
-        } else {
-            unindexed_prefix.insert(seq);
-        }
-        Ok(())
-    })?;
-    if local_end > item.end_offset {
-        return Err(conflict());
-    }
-    // A receiver can return after the source has already trimmed past the
-    // receiver's entire copy. Only compare a floor that the local history
-    // continues beyond; an older copy wholly below it is no longer readable.
-    let discard_prefix = local_end <= item.floor && item.floor > 0;
-    if local_end > item.floor && local_offset <= item.floor && item.floor > 0 {
-        let (_, chaining, tail) =
-            retention::indexed_state(conn, session, label, item.floor)?.ok_or_else(conflict)?;
-        if chaining.as_slice() != item.chaining || tail != item.tail {
-            return Err(conflict());
-        }
-    }
-    let expected_matches: u64 = conn.query_row(
-        "SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset>?3",
-        params![session, label, sql_u64(item.floor)?], |r| get_unsigned(r, 0),
-    )?;
-    let mut matches = 0;
-    let mut indexed = conn.prepare_cached(
-        "SELECT stream,start_offset,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND seq=?2",
-    )?;
-    let mut held = conn.prepare_cached(
-        "SELECT bytes=?3 FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
-    )?;
-    visit_takeover_records(
-        item,
-        stream,
-        max_record_bytes,
-        |seq, start, raw, running| {
-            let end = running.len();
-            let indexed_match = indexed
-                .query_row(params![session, sql_u64(seq)?], |r| {
-                    let same_stream = r.get::<_, String>(0)? == label;
-                    let local_record_end = get_unsigned::<u64>(r, 2)?;
-                    if discard_prefix && same_stream && local_record_end <= item.floor {
-                        return Ok(None);
-                    }
-                    Ok(Some(
-                        same_stream
-                            && get_unsigned::<u64>(r, 1)? == start
-                            && local_record_end == end
-                            && r.get::<_, Vec<u8>>(3)? == running.chaining_value()
-                            && r.get::<_, Vec<u8>>(4)? == running.tail(),
-                    ))
-                })
-                .optional()?;
-            match indexed_match {
-                // This sequence will be free once the obsolete prefix is removed.
-                Some(None) => return Ok(()),
-                None if discard_prefix && unindexed_prefix.contains(&seq) => return Ok(()),
-                Some(Some(false)) => return Err(conflict()),
-                Some(Some(true)) => matches += 1,
-                None => {}
-            }
-            if held
-                .query_row(params![session, sql_u64(seq)?, raw], |r| {
-                    r.get::<_, bool>(0)
-                })
-                .optional()?
-                == Some(false)
-            {
-                return Err(conflict());
-            }
-            if !found_floor && end == local_offset {
-                let (_, chaining, tail) = local_floor.as_ref().ok_or_else(conflict)?;
-                if chaining.as_slice() != running.chaining_value() || *tail != running.tail() {
-                    return Err(conflict());
-                }
-                found_floor = true;
-            }
-            Ok(())
-        },
-    )?;
-    if !found_floor || matches != expected_matches {
-        return Err(conflict());
-    }
-    let install_floor = item.floor > local_offset
-        || (discard_prefix
-            && local_floor.as_ref().is_some_and(|(_, chaining, tail)| {
-                chaining.as_slice() != item.chaining || tail != item.tail
-            }));
-    Ok(TakeoverOverlap {
-        local_floor: local_offset,
-        install_floor,
-        discard_prefix: discard_prefix.then_some(unindexed_prefix),
-    })
-}
-
-impl EngramStore {
-    /// The stream source is a local ciphertext spool, never a network reader.
-    /// Open it twice so the entire overlap is checked before the first write,
-    /// without retaining an owning copy of all plaintext or WAL records.
-    pub fn import_hub_takeover_stream<R: std::io::Read>(
-        &self,
-        id: [u8; 16],
-        item: &HubImportItem<'_>,
-        token: &str,
-        max_record_bytes: usize,
-        mut open_stream: impl FnMut() -> std::io::Result<R>,
-    ) -> Result<bool, EngramStoreError> {
-        let imported = self.with_conn_fenced(|conn| {
-            if !takeover_live(conn, id)? {
-                return Ok(false);
-            }
-            let pending = conn.query_row(
-                "SELECT state='pending' FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2",
-                params![id, sql_u64(item.index)?], |r| r.get::<_, bool>(0),
-            ).optional()?;
-            if pending != Some(true) || receiver_fence(conn, item.session_ref)? != Some(id) {
-                return Ok(false);
-            }
-            let overlap = verify_takeover_overlap(conn, item, open_stream().map_err(io_import_error)?, max_record_bytes)?;
-            let session = item.session_ref;
-            let label = item.stream;
-            if let Some(unindexed_prefix) = overlap.discard_prefix {
-                // A discarded WAL row might hold the highest local sequence.
-                // Keep the allocator from reusing it after a return move.
-                let head = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| get_unsigned(r, 0))?;
-                raise_sequence_floor(conn, session, head)?;
-                conn.execute(
-                    "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN (
-                         SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3)",
-                    params![session, label, sql_u64(item.floor)?],
-                )?;
-                conn.execute("DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3",
-                    params![session, label, sql_u64(item.floor)?])?;
-                let mut delete_wal = conn.prepare_cached("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=?2")?;
-                for seq in unindexed_prefix {
-                    delete_wal.execute(params![session, sql_u64(seq)?])?;
-                }
-            }
-            if overlap.install_floor {
-                conn.execute(
-                    "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)
-                     ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
-                     params![session, label, sql_u64(item.floor)?, item.chaining, item.tail],
-                )?;
-                conn.execute("INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)", params![session, label])?;
-            }
-            let mut wal = conn.prepare_cached("INSERT OR IGNORE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)")?;
-            let mut index = conn.prepare_cached(
-                "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_ref,seq) DO NOTHING",
-            )?;
-            visit_takeover_records(item, open_stream().map_err(io_import_error)?, max_record_bytes, |seq, start, raw, running| {
-                if running.len() > overlap.local_floor {
-                    wal.execute(params![session, sql_u64(seq)?, raw])?;
-                    index.execute(params![session, sql_u64(seq)?, label, sql_u64(start)?, sql_u64(running.len())?, running.chaining_value(), running.tail()])?;
-                }
-                Ok(())
-            })?;
-            conn.execute(
-                "INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3)
-                 ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset",
-                params![session, label, sql_u64(item.end_offset)?],
-            )?;
-            raise_sequence_floor(conn, session, item.seq_head)?;
-            record_receipt(conn, id, Some(item.index), token)?;
-            conn.execute("UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
-            conn.execute("UPDATE session_hub_takeover_jobs SET failure_index=NULL,failure_code=NULL,failure_detail=NULL
-                          WHERE cut_id=?1 AND failure_code='receiver_disk_full' AND failure_index=?2", params![id, sql_u64(item.index)?])?;
-            conn.execute("UPDATE session_hub_takeover_jobs SET phase='taken' WHERE cut_id=?1 AND NOT EXISTS (
-                          SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND state='pending')", params![id])?;
-            Ok(true)
-        })?;
-        if imported {
-            self.session_changes.notify(Some(item.session_ref));
-        }
-        Ok(imported)
-    }
-}
+#[cfg(test)]
+mod chunk_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::StatementStatus;
 
-    struct TestStore(std::path::PathBuf);
+    pub(super) struct TestStore(std::path::PathBuf);
 
     impl TestStore {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("engram-hub-work-{name}-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             Self(dir)
         }
 
-        fn descriptor(&self) -> StorageDescriptor {
+        pub(super) fn descriptor(&self) -> StorageDescriptor {
             StorageDescriptor {
                 module_id: "engram".into(),
                 storage_namespace: "default".into(),

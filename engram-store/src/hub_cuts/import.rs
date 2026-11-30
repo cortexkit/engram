@@ -1,0 +1,601 @@
+use std::io::Read;
+
+use super::*;
+
+const CHUNK_PAYLOAD: usize = 16 * 1024 * 1024;
+const LOCAL_WAL_PAGE: i64 = 256;
+
+type Floor = (u64, Vec<u8>, Vec<u8>);
+
+struct Record {
+    seq: u64,
+    start: u64,
+    end: u64,
+    raw: Vec<u8>,
+    chaining: [u8; 32],
+    tail: Vec<u8>,
+}
+
+struct SpoolRecords<'a, 'b, R> {
+    item: &'a HubImportItem<'b>,
+    reader: R,
+    running: RunningSha256,
+    header: Vec<u8>,
+    max_record_bytes: usize,
+    next: usize,
+}
+
+fn invalid_spool() -> rusqlite::Error {
+    store_conflict("verify_failed")
+}
+
+impl<'a, 'b, R: Read> SpoolRecords<'a, 'b, R> {
+    fn new(
+        item: &'a HubImportItem<'b>,
+        reader: R,
+        max_record_bytes: usize,
+    ) -> rusqlite::Result<Self> {
+        let running = RunningSha256::from_parts(item.chaining, item.tail, item.floor)
+            .ok_or_else(invalid_spool)?;
+        let mut header = b"ESR1".to_vec();
+        header.push(u8::try_from(item.stream.len()).map_err(|_| invalid_spool())?);
+        header.extend_from_slice(item.stream.as_bytes());
+        Ok(Self {
+            item,
+            reader,
+            running,
+            header,
+            max_record_bytes,
+            next: 0,
+        })
+    }
+
+    fn payload_len(&self, end: u64) -> rusqlite::Result<u32> {
+        end.checked_sub(self.running.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(invalid_spool)
+    }
+
+    fn read_record(&mut self, payload: u32, raw: &mut Vec<u8>) -> rusqlite::Result<()> {
+        let header_len = self.header.len() + 12;
+        let record_len = header_len
+            .checked_add(payload as usize)
+            .filter(|&len| len <= self.max_record_bytes)
+            .ok_or_else(invalid_spool)?;
+        raw.clear();
+        raw.extend_from_slice(&self.header);
+        raw.extend_from_slice(&self.running.len().to_le_bytes());
+        raw.extend_from_slice(&payload.to_le_bytes());
+        raw.resize(record_len, 0);
+        self.reader
+            .read_exact(&mut raw[header_len..])
+            .map_err(io_import_error)?;
+        self.running.update(&raw[header_len..]);
+        self.next += 1;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> rusqlite::Result<()> {
+        if self.reader.read(&mut [0]).map_err(io_import_error)? != 0
+            || self.running.len() != self.item.end_offset
+            || self.running.finish() != self.item.digest
+        {
+            return Err(invalid_spool());
+        }
+        Ok(())
+    }
+
+    fn authenticate(mut self) -> rusqlite::Result<()> {
+        let mut raw = Vec::new();
+        for &(_, end) in self.item.records {
+            self.read_record(self.payload_len(end)?, &mut raw)?;
+        }
+        self.finish()
+    }
+
+    fn chunk(&mut self) -> rusqlite::Result<(Vec<Record>, bool)> {
+        let mut records = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(&(seq, end)) = self.item.records.get(self.next) {
+            let start = self.running.len();
+            let payload = self.payload_len(end)?;
+            if !records.is_empty() && bytes.saturating_add(payload as usize) > CHUNK_PAYLOAD {
+                return Ok((records, false));
+            }
+            let mut raw = Vec::new();
+            self.read_record(payload, &mut raw)?;
+            bytes += payload as usize;
+            records.push(Record {
+                seq,
+                start,
+                end,
+                raw,
+                chaining: self.running.chaining_value(),
+                tail: self.running.tail().to_vec(),
+            });
+        }
+        self.finish()?;
+        Ok((records, true))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Fingerprint {
+    head: u64,
+    count: u64,
+    max_seq: Option<u64>,
+    floor: Option<Floor>,
+    end: Option<u64>,
+}
+
+impl Fingerprint {
+    fn read(conn: &rusqlite::Connection, item: &HubImportItem<'_>) -> rusqlite::Result<Self> {
+        let session = item.session_ref;
+        let label = item.stream;
+        let head = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| {
+            get_unsigned(r, 0)
+        })?;
+        let (count, max_seq) = conn.query_row(
+            "SELECT COUNT(*),MAX(seq) FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset>?3",
+            params![session, label, sql_u64(item.floor)?],
+            |r| Ok((get_unsigned(r, 0)?, get_optional_unsigned(r, 1)?)),
+        )?;
+        let floor = retention::floor_state(conn, session, label)?;
+        let end = conn
+            .query_row(
+                "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+                params![session, label],
+                |r| get_unsigned(r, 0),
+            )
+            .optional()?;
+        Ok(Self {
+            head,
+            count,
+            max_seq,
+            floor,
+            end,
+        })
+    }
+}
+
+fn is_pending(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    item: &HubImportItem<'_>,
+) -> rusqlite::Result<bool> {
+    if !takeover_live(conn, id)? || receiver_fence(conn, item.session_ref)? != Some(id) {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2 AND state='pending')",
+        params![id, sql_u64(item.index)?], |r| r.get(0),
+    )
+}
+
+fn overlap_conflict() -> rusqlite::Error {
+    store_conflict("cut_import_conflict")
+}
+
+fn history_changed() -> rusqlite::Error {
+    // Store errors (unlike an overlap refusal) leave the job running for retry.
+    index_error("local history changed during hub takeover import")
+}
+
+struct Overlap {
+    local_floor: u64,
+    local_end: u64,
+    unindexed_prefix: BTreeSet<u64>,
+    discard_prefix: bool,
+    found_floor: bool,
+    matches: u64,
+}
+
+impl Overlap {
+    fn new(item: &HubImportItem<'_>, before: &Fingerprint) -> Self {
+        let local_floor = before.floor.as_ref().map_or(0, |f| f.0);
+        Self {
+            local_floor,
+            local_end: before.end.unwrap_or(0).max(local_floor),
+            unindexed_prefix: BTreeSet::new(),
+            discard_prefix: false,
+            found_floor: local_floor <= item.floor,
+            matches: 0,
+        }
+    }
+
+    fn check_unindexed(
+        &mut self,
+        item: &HubImportItem<'_>,
+        seq: u64,
+        raw: &[u8],
+    ) -> rusqlite::Result<()> {
+        let frame =
+            engram_core::session_index::parse_record_frame(raw).map_err(|_| overlap_conflict())?;
+        if frame.stream != item.stream {
+            return Ok(());
+        }
+        let end = frame
+            .offset
+            .checked_add(frame.payload.len() as u64)
+            .ok_or_else(overlap_conflict)?;
+        self.local_end = self.local_end.max(end);
+        if end > item.floor {
+            let i = item
+                .records
+                .binary_search_by_key(&seq, |&(seq, _)| seq)
+                .map_err(|_| overlap_conflict())?;
+            let start = if i == 0 {
+                item.floor
+            } else {
+                item.records[i - 1].1
+            };
+            if frame.offset != start || end != item.records[i].1 {
+                return Err(overlap_conflict());
+            }
+        } else {
+            self.unindexed_prefix.insert(seq);
+        }
+        Ok(())
+    }
+
+    fn check_local_page(
+        &mut self,
+        conn: &rusqlite::Connection,
+        item: &HubImportItem<'_>,
+        mut after: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        // Old WAL rows may lack an index. Page through keys and sizes first so
+        // even verifying those rows never holds a long read snapshot.
+        let mut page = conn.prepare_cached(
+            "SELECT w.seq, CASE WHEN NOT EXISTS (
+                 SELECT 1 FROM session_record_index i WHERE i.session_ref=w.session_ref AND i.seq=w.seq
+             ) THEN length(w.bytes) END
+             FROM session_wal_records w WHERE w.session_ref=?1 AND w.seq>?2 ORDER BY w.seq LIMIT ?3",
+        )?;
+        let mut rows = page.query(params![item.session_ref, after, LOCAL_WAL_PAGE])?;
+        let mut wal = conn.prepare_cached(
+            "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+        )?;
+        let mut bytes = 0usize;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            if let Some(len) = get_optional_unsigned::<usize>(row, 1)? {
+                if bytes != 0 && bytes.saturating_add(len) > CHUNK_PAYLOAD {
+                    return Ok(Some(after));
+                }
+                let raw: Vec<u8> = wal.query_row(params![item.session_ref, seq], |r| r.get(0))?;
+                self.check_unindexed(item, get_unsigned(row, 0)?, &raw)?;
+                bytes += len;
+            }
+            after = seq;
+            count += 1;
+        }
+        Ok((count == LOCAL_WAL_PAGE).then_some(after))
+    }
+
+    fn check_local_end(
+        &mut self,
+        conn: &rusqlite::Connection,
+        item: &HubImportItem<'_>,
+    ) -> rusqlite::Result<()> {
+        if self.local_end > item.end_offset {
+            return Err(overlap_conflict());
+        }
+        // The sender can trim past the receiver's entire copy. Compare a
+        // nonzero sender floor only when local history continues beyond it.
+        self.discard_prefix = self.local_end <= item.floor && item.floor > 0;
+        if self.local_end > item.floor && self.local_floor <= item.floor && item.floor > 0 {
+            let (_, chaining, tail) =
+                retention::indexed_state(conn, item.session_ref, item.stream, item.floor)?
+                    .ok_or_else(overlap_conflict)?;
+            if chaining.as_slice() != item.chaining || tail != item.tail {
+                return Err(overlap_conflict());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_chunk(
+        &mut self,
+        conn: &rusqlite::Connection,
+        item: &HubImportItem<'_>,
+        floor: Option<&Floor>,
+        records: &[Record],
+    ) -> rusqlite::Result<()> {
+        let mut indexed = conn.prepare_cached(
+            "SELECT stream,start_offset,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND seq=?2",
+        )?;
+        let mut held = conn.prepare_cached(
+            "SELECT bytes=?3 FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+        )?;
+        for record in records {
+            let indexed_match = indexed
+                .query_row(params![item.session_ref, sql_u64(record.seq)?], |r| {
+                    let same_stream = r.get::<_, String>(0)? == item.stream;
+                    let local_record_end = get_unsigned::<u64>(r, 2)?;
+                    if self.discard_prefix && same_stream && local_record_end <= item.floor {
+                        return Ok(None);
+                    }
+                    Ok(Some(
+                        same_stream
+                            && get_unsigned::<u64>(r, 1)? == record.start
+                            && local_record_end == record.end
+                            && r.get::<_, Vec<u8>>(3)? == record.chaining
+                            && r.get::<_, Vec<u8>>(4)? == record.tail,
+                    ))
+                })
+                .optional()?;
+            match indexed_match {
+                // The sequence becomes free once the obsolete prefix is removed.
+                Some(None) => continue,
+                None if self.discard_prefix && self.unindexed_prefix.contains(&record.seq) => {
+                    continue
+                }
+                Some(Some(false)) => return Err(overlap_conflict()),
+                Some(Some(true)) => self.matches += 1,
+                None => {}
+            }
+            if held
+                .query_row(
+                    params![item.session_ref, sql_u64(record.seq)?, record.raw],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                == Some(false)
+            {
+                return Err(overlap_conflict());
+            }
+            if !self.found_floor && record.end == self.local_floor {
+                let (_, chaining, tail) = floor.ok_or_else(overlap_conflict)?;
+                if chaining.as_slice() != record.chaining || *tail != record.tail {
+                    return Err(overlap_conflict());
+                }
+                self.found_floor = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_prefix(
+        &self,
+        conn: &rusqlite::Connection,
+        item: &HubImportItem<'_>,
+        before: &Fingerprint,
+    ) -> rusqlite::Result<()> {
+        let session = item.session_ref;
+        let label = item.stream;
+        if self.discard_prefix {
+            // Keep the allocator from reusing a sequence held by a discarded row.
+            raise_sequence_floor(conn, session, before.head)?;
+            conn.execute(
+                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN (
+                     SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3)",
+                params![session, label, sql_u64(item.floor)?],
+            )?;
+            conn.execute("DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3",
+                params![session, label, sql_u64(item.floor)?])?;
+            let mut delete = conn.prepare_cached(
+                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+            )?;
+            for &seq in &self.unindexed_prefix {
+                delete.execute(params![session, sql_u64(seq)?])?;
+            }
+        }
+        let install_floor = item.floor > self.local_floor
+            || (self.discard_prefix
+                && before.floor.as_ref().is_some_and(|(_, chaining, tail)| {
+                    chaining.as_slice() != item.chaining || tail != item.tail
+                }));
+        if install_floor {
+            conn.execute(
+                "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                params![session, label, sql_u64(item.floor)?, item.chaining, item.tail],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)",
+                params![session, label],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn write_chunk(
+    conn: &rusqlite::Connection,
+    item: &HubImportItem<'_>,
+    local_floor: u64,
+    records: &[Record],
+) -> rusqlite::Result<()> {
+    let mut wal = conn.prepare_cached(
+        "INSERT OR IGNORE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+    )?;
+    let mut index = conn.prepare_cached(
+        "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
+         VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_ref,seq) DO NOTHING",
+    )?;
+    for r in records.iter().filter(|r| r.end > local_floor) {
+        let session = item.session_ref;
+        let seq = sql_u64(r.seq)?;
+        wal.execute(params![session, seq, r.raw])?;
+        index.execute(params![
+            session,
+            seq,
+            item.stream,
+            sql_u64(r.start)?,
+            sql_u64(r.end)?,
+            r.chaining,
+            r.tail
+        ])?;
+    }
+    Ok(())
+}
+
+fn publish_stream(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    item: &HubImportItem<'_>,
+    token: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3)
+         ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset",
+        params![item.session_ref, item.stream, sql_u64(item.end_offset)?],
+    )?;
+    raise_sequence_floor(conn, item.session_ref, item.seq_head)?;
+    record_receipt(conn, id, Some(item.index), token)?;
+    conn.execute("UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
+    conn.execute("UPDATE session_hub_takeover_jobs SET failure_index=NULL,failure_code=NULL,failure_detail=NULL
+                  WHERE cut_id=?1 AND failure_code='receiver_disk_full' AND failure_index=?2", params![id, sql_u64(item.index)?])?;
+    conn.execute(
+        "UPDATE session_hub_takeover_jobs SET phase='taken' WHERE cut_id=?1 AND NOT EXISTS (
+                  SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND state='pending')",
+        params![id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn abort_imported_sessions(
+    conn: &rusqlite::Connection,
+    job: &HubTakeover,
+) -> rusqlite::Result<BTreeSet<[u8; 16]>> {
+    let mut streams = conn.prepare(
+        "SELECT state='pending' AND started=1 FROM session_hub_takeover_streams WHERE cut_id=?1 ORDER BY object_index",
+    )?;
+    let partial = streams
+        .query_map(params![job.id], |r| r.get::<_, bool>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut sessions = BTreeSet::new();
+    for ((item, &imported), partial) in job.items.iter().zip(&job.imported).zip(partial) {
+        if partial {
+            // The receiver keeps a read-only copy on abort. Publish only the
+            // actual end, never the unreceived end from the manifest.
+            conn.execute(
+                "INSERT INTO session_stream_offsets(session_ref,stream,end_offset)
+                 SELECT ?1,?2,MAX(end_offset) FROM session_record_index WHERE session_ref=?1 AND stream=?2
+                 HAVING COUNT(*)>0
+                 ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset",
+                params![item.session_ref, item.stream],
+            )?;
+        }
+        if imported || partial {
+            sessions.insert(item.session_ref);
+        }
+    }
+    Ok(sessions)
+}
+
+impl EngramStore {
+    fn read_import<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, EngramStoreError> {
+        // Keep the typed refusal across the store's backend-error conversion.
+        Ok(self.inner.with_read(|conn| Ok(f(conn)))??)
+    }
+
+    fn verify_import_overlap(
+        &self,
+        item: &HubImportItem<'_>,
+        before: &Fingerprint,
+        mut spool: SpoolRecords<'_, '_, impl Read>,
+    ) -> Result<Overlap, EngramStoreError> {
+        let mut overlap = Overlap::new(item, before);
+        let mut after = Some(-1);
+        while let Some(cursor) = after {
+            after = self.read_import(|conn| overlap.check_local_page(conn, item, cursor))?;
+        }
+        self.read_import(|conn| overlap.check_local_end(conn, item))?;
+        loop {
+            let (records, last) = spool.chunk()?;
+            self.read_import(|conn| {
+                overlap.check_chunk(conn, item, before.floor.as_ref(), &records)
+            })?;
+            if last {
+                break;
+            }
+        }
+        if !overlap.found_floor || overlap.matches != before.count {
+            return Err(overlap_conflict().into());
+        }
+        Ok(overlap)
+    }
+
+    /// Authenticate a private, immutable ciphertext spool before any store
+    /// access. Reopen it for bounded preflight reads and then bounded writes.
+    pub fn import_hub_takeover_stream<R: Read>(
+        &self,
+        id: [u8; 16],
+        item: &HubImportItem<'_>,
+        token: &str,
+        max_record_bytes: usize,
+        mut open_stream: impl FnMut() -> std::io::Result<R>,
+    ) -> Result<bool, EngramStoreError> {
+        let mut open = || {
+            SpoolRecords::new(
+                item,
+                open_stream().map_err(io_import_error)?,
+                max_record_bytes,
+            )
+        };
+        open()?.authenticate()?;
+        let Some(mut expected) = self.read_import(|conn| {
+            is_pending(conn, id, item)?
+                .then(|| Fingerprint::read(conn, item))
+                .transpose()
+        })?
+        else {
+            return Ok(false);
+        };
+        let overlap = match self.verify_import_overlap(item, &expected, open()?) {
+            Err(EngramStoreError::Conflict(conflict))
+                if conflict.reason == "cut_import_conflict" =>
+            {
+                // A changed snapshot should cause a retry, not reject the move.
+                return self.read_import(|conn| {
+                    if !is_pending(conn, id, item)? {
+                        return Ok(false);
+                    }
+                    if Fingerprint::read(conn, item)? != expected {
+                        return Err(history_changed());
+                    }
+                    Err(overlap_conflict())
+                });
+            }
+            overlap => overlap?,
+        };
+        let mut spool = open()?;
+        let mut first = true;
+        loop {
+            let (records, last) = spool.chunk()?;
+            let committed = self.with_conn_fenced(|conn| {
+                if !is_pending(conn, id, item)? {
+                    return Ok(false);
+                }
+                if Fingerprint::read(conn, item)? != expected {
+                    return Err(history_changed());
+                }
+                if first {
+                    overlap.apply_prefix(conn, item, &expected)?;
+                    conn.execute("UPDATE session_hub_takeover_streams SET started=1 WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
+                }
+                write_chunk(conn, item, overlap.local_floor, &records)?;
+                if last {
+                    publish_stream(conn, id, item, token)?;
+                } else {
+                    expected = Fingerprint::read(conn, item)?;
+                }
+                Ok(true)
+            })?;
+            if !committed {
+                return Ok(false);
+            }
+            if last {
+                self.session_changes.notify(Some(item.session_ref));
+                return Ok(true);
+            }
+            first = false;
+        }
+    }
+}

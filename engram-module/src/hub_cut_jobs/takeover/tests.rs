@@ -129,6 +129,7 @@ async fn drive(state: &EngramState, hub: &impl TakeoverAccess, root: &Path) {
 }
 
 mod continuation;
+mod import_chunks;
 mod retry;
 
 #[tokio::test]

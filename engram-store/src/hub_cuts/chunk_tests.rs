@@ -1,0 +1,469 @@
+use std::io::{self, Read};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use super::{tests::TestStore, *};
+use engram_core::session_index::encode_record_frame;
+
+const ID: [u8; 16] = [8; 16];
+const LATER: [u8; 16] = [9; 16];
+const SESSION: [u8; 16] = [4; 16];
+const OTHER: [u8; 16] = [5; 16];
+const STREAM: &str = "reserved:a";
+const TOKEN: &str = "1111111111111111111111";
+const MIB: usize = 1024 * 1024;
+const RECORDS: usize = 33;
+
+struct Stream {
+    item_floor: RunningSha256,
+    records: Vec<(u64, u64)>,
+    digest: [u8; 32],
+    session: [u8; 16],
+    index: usize,
+    record_len: usize,
+}
+
+impl Stream {
+    fn new(
+        session: [u8; 16],
+        index: usize,
+        prefix: &[u8],
+        count: usize,
+        record_len: usize,
+    ) -> Self {
+        let mut item_floor = RunningSha256::new();
+        item_floor.update(prefix);
+        let mut running = item_floor.clone();
+        let bytes = vec![0x91; record_len];
+        let records = (1..=count)
+            .map(|seq| {
+                running.update(&bytes);
+                (seq as u64, running.len())
+            })
+            .collect();
+        Self {
+            item_floor,
+            records,
+            digest: running.finish(),
+            session,
+            index,
+            record_len,
+        }
+    }
+
+    fn item(&self) -> HubImportItem<'_> {
+        HubImportItem {
+            index: self.index,
+            session_ref: self.session,
+            stream: STREAM,
+            floor: self.item_floor.len(),
+            chaining: self.item_floor.chaining_value(),
+            tail: self.item_floor.tail(),
+            records: &self.records,
+            end_offset: self.records.last().unwrap().1,
+            digest: self.digest,
+            seq_head: self.records.len() as u64 + 10,
+        }
+    }
+
+    fn import(
+        &self,
+        store: &EngramStore,
+        id: [u8; 16],
+        before_read: impl Fn(usize, usize) -> io::Result<()>,
+    ) -> Result<bool, EngramStoreError> {
+        let mut pass = 0;
+        store.import_hub_takeover_stream(id, &self.item(), TOKEN, self.record_len + 64, || {
+            pass += 1;
+            Ok(Spool {
+                pass,
+                at: 0,
+                end: self.record_len * self.records.len(),
+                before_read: &before_read,
+            })
+        })
+    }
+}
+
+struct Spool<F> {
+    pass: usize,
+    at: usize,
+    end: usize,
+    before_read: F,
+}
+
+impl<F: Fn(usize, usize) -> io::Result<()>> Read for Spool<F> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        (self.before_read)(self.pass, self.at)?;
+        let len = out.len().min(self.end - self.at);
+        out[..len].fill(0x91);
+        self.at += len;
+        Ok(len)
+    }
+}
+
+fn fixture(name: &str) -> (TestStore, EngramStore, rusqlite::Connection) {
+    let dir = TestStore::new(name);
+    let descriptor = dir.descriptor();
+    let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend else {
+        unreachable!()
+    };
+    let store = EngramStore::open(&descriptor).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.busy_timeout(Duration::ZERO).unwrap();
+    (dir, store, db)
+}
+
+fn install(store: &EngramStore, id: [u8; 16], items: &[HubImportItem<'_>]) {
+    store
+        .start_hub_takeover(
+            id,
+            &HubTakeoverRequest {
+                author: [1; 16],
+                manifest_sha256: [2; 32],
+                sealed_key: [3; 80],
+            },
+            [6; 16],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.install_hub_manifest(id, items, TOKEN).unwrap(),
+        HubManifestInstall::Ready
+    ));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct State {
+    wal: usize,
+    index: usize,
+    max_end: Option<u64>,
+    durable: Option<u64>,
+    floor: Option<u64>,
+}
+
+fn state(db: &rusqlite::Connection, session: [u8; 16]) -> State {
+    db.query_row(
+        "SELECT
+            (SELECT COUNT(*) FROM session_wal_records WHERE session_ref=?1),
+            (SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1),
+            (SELECT MAX(end_offset) FROM session_record_index WHERE session_ref=?1 AND stream=?2),
+            (SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2),
+            (SELECT floor FROM session_stream_floors WHERE session_ref=?1 AND stream=?2)",
+        params![session, STREAM],
+        |r| {
+            Ok(State {
+                wal: get_unsigned(r, 0)?,
+                index: get_unsigned(r, 1)?,
+                max_end: get_optional_unsigned(r, 2)?,
+                durable: get_optional_unsigned(r, 3)?,
+                floor: get_optional_unsigned(r, 4)?,
+            })
+        },
+    )
+    .unwrap()
+}
+
+fn chunk_count(db: &rusqlite::Connection, session: [u8; 16]) -> usize {
+    state(db, session).wal
+}
+
+fn interrupt_after(
+    stream: &Stream,
+    store: &EngramStore,
+    db: &rusqlite::Connection,
+    id: [u8; 16],
+    chunks: usize,
+) {
+    let records = chunks * 16;
+    let error = stream
+        .import(store, id, |_, at| {
+            if at == records * MIB && chunk_count(db, stream.session) == records {
+                return Err(io::Error::other("simulated process loss after commit"));
+            }
+            Ok(())
+        })
+        .expect_err("a committed chunk must be visible to the fault injector");
+    assert!(
+        error
+            .to_string()
+            .contains("simulated process loss after commit"),
+        "{error}"
+    );
+    let job = store.hub_takeover(id).unwrap().unwrap();
+    assert_eq!(job.phase, HubTakeoverPhase::Importing);
+    assert!(!job.imported[stream.index]);
+    let partial = state(db, stream.session);
+    assert_eq!((partial.wal, partial.index), (records, records));
+    assert_eq!(
+        partial.max_end,
+        Some(stream.item_floor.len() + (records * MIB) as u64)
+    );
+}
+
+fn assert_complete(stream: &Stream, store: &EngramStore, db: &rusqlite::Connection, id: [u8; 16]) {
+    let item = stream.item();
+    let job = store.hub_takeover(id).unwrap().unwrap();
+    assert_eq!(job.phase, HubTakeoverPhase::Taken);
+    assert!(job.imported[stream.index]);
+    let final_state = state(db, stream.session);
+    assert_eq!(
+        (final_state.wal, final_state.index),
+        (stream.records.len(), stream.records.len())
+    );
+    assert_eq!(
+        (final_state.durable, final_state.max_end),
+        (Some(item.end_offset), Some(item.end_offset))
+    );
+    assert_eq!(
+        store
+            .session_stream_digest(stream.session, STREAM, item.end_offset)
+            .unwrap()
+            .unwrap()
+            .digest,
+        stream.digest
+    );
+}
+
+#[test]
+fn takeover_retry_after_second_chunk_has_exact_rows_and_digest() {
+    let (dir, store, db) = fixture("retry-after-chunk");
+    let stream = Stream::new(SESSION, 0, b"", RECORDS, MIB);
+    install(&store, ID, &[stream.item()]);
+    interrupt_after(&stream, &store, &db, ID, 2);
+    assert_eq!(state(&db, SESSION).durable, None);
+    drop(store);
+    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    assert!(stream.import(&store, ID, |_, _| Ok(())).unwrap());
+    assert_complete(&stream, &store, &db, ID);
+}
+
+#[test]
+fn takeover_move_back_retries_after_discarding_stale_prefix() {
+    let (_dir, store, db) = fixture("retry-stale-prefix");
+    store
+        .append_session_record(SESSION, STREAM, Some(0), 5, |at| {
+            Ok(encode_record_frame(STREAM, at, b"stale").unwrap())
+        })
+        .unwrap();
+    let stream = Stream::new(SESSION, 0, b"longer signed sender prefix", 17, MIB);
+    install(&store, ID, &[stream.item()]);
+    interrupt_after(&stream, &store, &db, ID, 1);
+    let partial = state(&db, SESSION);
+    assert_eq!(partial.durable, Some(5));
+    assert_eq!(partial.floor, Some(stream.item_floor.len()));
+    assert!(stream.import(&store, ID, |_, _| Ok(())).unwrap());
+    assert_complete(&stream, &store, &db, ID);
+    assert_eq!(state(&db, SESSION).floor, partial.floor);
+}
+
+fn seed_conflict(db: &rusqlite::Connection, seq: usize) {
+    let start = (seq - 1) * MIB;
+    let raw = encode_record_frame(STREAM, start as u64, &vec![0xa1; MIB]).unwrap();
+    let seq = seq as i64;
+    db.execute(
+        "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+        params![SESSION, seq, raw],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
+         VALUES(?1,?2,?3,?4,?5,zeroblob(32),X'')",
+        params![SESSION,seq,STREAM,start as i64,(start+MIB) as i64],
+    ).unwrap();
+}
+
+fn assert_refusal<T: std::fmt::Debug>(result: Result<T, EngramStoreError>, expected: &str) {
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, EngramStoreError::Conflict(conflict) if conflict.reason == expected),
+        "expected {expected}, got {err}"
+    );
+}
+
+#[test]
+fn takeover_last_chunk_conflict_checks_without_a_write_transaction_and_changes_no_rows() {
+    let (_dir, store, db) = fixture("last-conflict");
+    seed_conflict(&db, RECORDS);
+    let stream = Stream::new(SESSION, 0, b"", RECORDS, MIB);
+    install(&store, ID, &[stream.item()]);
+    let before = state(&db, SESSION);
+    let unblocked = std::cell::Cell::new(0);
+    assert_refusal(
+        stream.import(&store, ID, |_, at| {
+            if at == (RECORDS - 1) * MIB && db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok() {
+                unblocked.set(unblocked.get() + 1);
+            }
+            Ok(())
+        }),
+        "cut_import_conflict",
+    );
+    assert_eq!(state(&db, SESSION), before);
+    assert_eq!(store.hub_takeover(ID).unwrap().unwrap().imported, [false]);
+    assert_eq!(
+        unblocked.get(),
+        2,
+        "authentication and the last overlap chunk must not hold the write transaction"
+    );
+}
+
+#[test]
+fn takeover_spool_digest_mismatch_wins_over_overlap_conflict_without_changes() {
+    let (_dir, store, db) = fixture("digest-mismatch");
+    seed_conflict(&db, 1);
+    let mut stream = Stream::new(SESSION, 0, b"", 1, MIB);
+    stream.digest[0] ^= 1;
+    install(&store, ID, &[stream.item()]);
+    let before = state(&db, SESSION);
+    assert_refusal(stream.import(&store, ID, |_, _| Ok(())), "verify_failed");
+    assert_eq!(state(&db, SESSION), before);
+    assert_eq!(store.hub_takeover(ID).unwrap().unwrap().imported, [false]);
+}
+
+fn seed_latch(db: &rusqlite::Connection, session: [u8; 16], hub: bool) {
+    db.execute(
+        "INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)",
+        params![session, LATER],
+    )
+    .unwrap();
+    if hub {
+        db.execute(
+            "INSERT INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)",
+            params![session, LATER],
+        )
+        .unwrap();
+    }
+}
+
+fn assert_latched(store: &EngramStore, db: &rusqlite::Connection, session: [u8; 16], id: [u8; 16]) {
+    let latch: Option<[u8; 16]> = db
+        .query_row(
+            "SELECT cut_id FROM session_hub_latches WHERE session_ref=?1",
+            params![session],
+            |r| fixed_bytes(r.get(0)?, "bad latch"),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(latch, Some(id));
+    let DoorAppend::Fenced { cut_id, handed_off } = store
+        .append_session_local_record(session, STREAM, 0, 1, |at| {
+            Ok(encode_record_frame(STREAM, at, b"x").unwrap())
+        })
+        .unwrap()
+    else {
+        panic!("local admit must be fenced")
+    };
+    assert_eq!(cut_id, id);
+    assert!(handed_off);
+}
+
+#[test]
+fn takeover_full_abort_upgrades_cloud_latch_and_preserves_existing_hub_latch() {
+    let (_dir, store, db) = fixture("full-abort-latch");
+    seed_latch(&db, SESSION, false);
+    seed_latch(&db, OTHER, true);
+    let stream = Stream::new(SESSION, 0, b"", 1, 256);
+    let other = Stream::new(OTHER, 1, b"", 1, 256);
+    install(&store, ID, &[stream.item(), other.item()]);
+    assert!(stream.import(&store, ID, |_, _| Ok(())).unwrap());
+    assert!(other.import(&store, ID, |_, _| Ok(())).unwrap());
+    store.abort_hub_takeover(ID).unwrap();
+    assert_latched(&store, &db, SESSION, ID);
+    assert_latched(&store, &db, OTHER, LATER);
+    store.clear_for_unenroll().unwrap();
+    assert_latched(&store, &db, SESSION, ID);
+    assert_latched(&store, &db, OTHER, LATER);
+}
+
+#[test]
+fn takeover_abort_after_chunk_two_publishes_partial_end_and_upgrades_cloud_latch() {
+    let (_dir, store, db) = fixture("partial-abort-latch");
+    seed_latch(&db, SESSION, false);
+    let stream = Stream::new(SESSION, 0, b"", RECORDS, MIB);
+    install(&store, ID, &[stream.item()]);
+    interrupt_after(&stream, &store, &db, ID, 2);
+    assert_eq!(state(&db, SESSION).durable, None);
+    store.abort_hub_takeover(ID).unwrap();
+    let partial = state(&db, SESSION);
+    assert_eq!(partial.durable, Some((32 * MIB) as u64));
+    assert_eq!(partial.durable, partial.max_end);
+    assert_latched(&store, &db, SESSION, ID);
+    assert!(!stream.import(&store, ID, |_, _| Ok(())).unwrap());
+    assert_eq!(state(&db, SESSION), partial);
+    store.clear_for_unenroll().unwrap();
+    assert_latched(&store, &db, SESSION, ID);
+    assert_eq!(state(&db, SESSION), partial);
+}
+
+#[test]
+fn takeover_abort_races_next_chunk_without_late_writes() {
+    let (dir, store, db) = fixture("abort-race-chunk");
+    let stream = Stream::new(SESSION, 0, b"", 17, MIB);
+    install(&store, ID, &[stream.item()]);
+    std::thread::scope(|threads| {
+        let receiver = store.clone();
+        let descriptor = dir.descriptor();
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let task = threads.spawn(move || {
+            let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend else {
+                unreachable!()
+            };
+            let db = rusqlite::Connection::open(path).unwrap();
+            stream.import(&receiver, ID, |_, at| {
+                if at == 16 * MIB && chunk_count(&db, SESSION) == 16 {
+                    paused_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }
+                Ok(())
+            })
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(90))
+            .expect("a chunk must commit before the spool finishes");
+        store.abort_hub_takeover(ID).unwrap();
+        let partial = state(&db, SESSION);
+        resume_tx.send(()).unwrap();
+        assert!(!task.join().unwrap().unwrap());
+        assert_eq!(state(&db, SESSION), partial);
+        assert_eq!(partial.durable, Some((16 * MIB) as u64));
+        assert_latched(&store, &db, SESSION, ID);
+    });
+}
+
+#[test]
+fn takeover_later_move_completes_over_a_partial_aborted_copy() {
+    let (_dir, store, db) = fixture("later-move-over-abort");
+    let stream = Stream::new(SESSION, 0, b"", 17, MIB);
+    seed_latch(&db, SESSION, false);
+    install(&store, ID, &[stream.item()]);
+    interrupt_after(&stream, &store, &db, ID, 1);
+    store.abort_hub_takeover(ID).unwrap();
+    assert_latched(&store, &db, SESSION, ID);
+    install(&store, LATER, &[stream.item()]);
+    assert!(stream.import(&store, LATER, |_, _| Ok(())).unwrap());
+    assert_complete(&stream, &store, &db, LATER);
+    assert_eq!(store.accept_hub_takeover(LATER).unwrap(), [SESSION]);
+    assert!(store.session_cut_fence(SESSION).unwrap().is_none());
+}
+
+#[test]
+fn takeover_upgrade_defaults_started_to_zero_for_old_streams() {
+    let dir = TestStore::new("started-migration");
+    let descriptor = dir.descriptor();
+    let old_chain = &MIGRATIONS[..MIGRATIONS.iter().position(|m| m.version == 69).unwrap() + 1];
+    let old = EngramStore::open_with_chain(&descriptor, old_chain).unwrap();
+    let stream = Stream::new(SESSION, 0, b"", 1, 256);
+    let other = Stream::new(OTHER, 1, b"", 1, 256);
+    install(&old, ID, &[stream.item(), other.item()]);
+    old.with_conn_fenced(|conn| conn.execute(
+        "UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=0", params![ID],
+    )).unwrap();
+    drop(old);
+    let upgraded = EngramStore::open(&descriptor).unwrap();
+    let rows = upgraded.inner.with_conn(|conn| {
+        let mut q = conn.prepare("SELECT state,started FROM session_hub_takeover_streams WHERE cut_id=?1 ORDER BY object_index")?;
+        let rows = q.query_map(params![ID], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }).expect("the store must add the started column during open");
+    assert_eq!(rows, [("imported".into(), 0), ("pending".into(), 0)]);
+}
