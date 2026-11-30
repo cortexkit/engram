@@ -5,6 +5,7 @@
 pub(crate) const RETENTION: i64 = 100;
 pub(crate) const PUBLISH_EXPIRY: i64 = 101;
 pub(crate) const RESOLUTION: i64 = 102;
+pub(crate) const PIN_SWEEP: i64 = 103;
 pub(crate) const SWEEP: i64 = 110;
 pub(crate) const SESSION_BATCH_EXPIRY: i64 = 120;
 pub(crate) const SESSION_INDEX_EXPIRY: i64 = 121;

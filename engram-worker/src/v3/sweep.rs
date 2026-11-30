@@ -1,8 +1,4 @@
-use super::{
-    retention::SWEEP_TASK,
-    routes::{AlarmTask, SweepPhase},
-    store::SqlStore,
-};
+use super::{retention::SWEEP_TASK, routes::SweepPhase, store::SqlStore};
 use crate::account_do::{
     rows_sql::{AccountRows, RowsError, SqlBackend, SqlParam, SqlRows, R},
     EngramAccountDo,
@@ -84,6 +80,7 @@ struct Audit {
 #[derive(Deserialize)]
 struct Task {
     cursor: Option<String>,
+    #[cfg(feature = "test-hooks")]
     deadline: u64,
 }
 
@@ -143,8 +140,8 @@ fn progress<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Progress>> {
         .map(|s| serde_json::from_str(&s).map_err(error))
         .transpose()
 }
-fn save<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, deadline: u64) -> R<()> {
-    exec(rows,"INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',?,?) ON CONFLICT(kind,task_key) DO UPDATE SET cursor=excluded.cursor,deadline=excluded.deadline",&[SqlParam::Integer(SWEEP_TASK),SqlParam::Text(serde_json::to_string(p).map_err(error)?),integer(deadline)?])
+fn save<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, initial_deadline: u64) -> R<()> {
+    exec(rows,"INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',?,?) ON CONFLICT(kind,task_key) DO UPDATE SET cursor=excluded.cursor",&[SqlParam::Integer(SWEEP_TASK),SqlParam::Text(serde_json::to_string(p).map_err(error)?),integer(initial_deadline)?])
 }
 fn next_start(now: u64) -> u64 {
     let today = now / DAY * DAY + START_HOUR;
@@ -155,30 +152,16 @@ fn next_start(now: u64) -> u64 {
     }
 }
 pub(crate) fn arm<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
-    if super::retention::ready(rows)? {
+    if allowed(rows)? {
         exec(
             rows,
-            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',NULL,?)",
+            "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',NULL,?)
+             ON CONFLICT(kind,task_key) DO UPDATE SET deadline=MIN(deadline,excluded.deadline)
+             WHERE excluded.deadline<deadline",
             &[SqlParam::Integer(SWEEP_TASK), integer(next_start(now))?],
         )?;
     }
     Ok(())
-}
-pub(crate) fn due_task<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<AlarmTask>> {
-    if !allowed(rows)? {
-        // A paused task must not leave an overdue alarm spinning while the
-        // account waits for an operator or finishes a purge.
-        exec(
-            rows,
-            "UPDATE v2_tasks SET deadline=MAX(deadline,?) WHERE kind=? AND task_key=''",
-            &[integer(next_start(now))?, SqlParam::Integer(SWEEP_TASK)],
-        )?;
-        return Ok(None);
-    }
-    arm(rows, now)?;
-    Ok(task(rows)?
-        .filter(|t| t.deadline <= now)
-        .map(|_| AlarmTask::Sweep))
 }
 fn allowed<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     #[derive(Deserialize)]
@@ -563,13 +546,46 @@ fn begin<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
     })
 }
 
+#[cfg(feature = "test-hooks")]
 pub(crate) async fn alarm<B: SqlBackend + 'static>(
-    _task: AlarmTask,
+    _task: super::routes::AlarmTask,
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
     now: u64,
 ) -> Result<Response> {
-    run(rows, account, now, None).await
+    if task(rows)
+        .map_err(error_to_worker)?
+        .is_some_and(|t| t.deadline > now)
+    {
+        return Response::ok("sweep not due");
+    }
+    let retry =
+        super::alarms::consume_for_test(rows, SWEEP_TASK, "", now).map_err(error_to_worker)?;
+    let (response, next) = page(rows, account, now).await?;
+    super::alarms::finish(rows, SWEEP_TASK, "", retry, next).map_err(error_to_worker)?;
+    Ok(response)
+}
+
+fn error_to_worker(error: RowsError) -> worker::Error {
+    worker::Error::RustError(error.to_string())
+}
+
+pub(super) async fn page<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
+) -> Result<(Response, Option<u64>)> {
+    let response = run(rows, account, now, None).await?;
+    let next = if !allowed(rows).map_err(error_to_worker)? {
+        next_start(now)
+    } else {
+        match progress(rows).map_err(error_to_worker)? {
+            Some(p) if !p.finished => fresh(account, now),
+            Some(p) => next_start(now.max(p.epoch.saturating_add(DAY - 1))),
+            None => next_start(now),
+        }
+    };
+    Ok((response, Some(next)))
 }
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn run_phase<B: SqlBackend + 'static>(
@@ -639,13 +655,10 @@ async fn run_inner<B: SqlBackend + 'static>(
         }
     }
     if requested == Some(SweepPhase::Mark) || progress(rows)?.is_none_or(|p| p.finished) {
-        if requested.is_none() && task(rows)?.is_some_and(|t| t.deadline > now) {
-            return Ok("sweep not due");
-        }
         begin(rows, now)?;
         return Ok("sweep marked");
     }
-    let steps = STEPS;
+    let steps = if requested.is_some() { STEPS } else { 1 };
     #[cfg(feature = "test-hooks")]
     let steps = account
         .v3_hooks

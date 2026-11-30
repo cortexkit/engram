@@ -14,7 +14,12 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use worker::{Request, Response, Result};
 
+mod alarm_pages;
 mod entry_floors;
+#[cfg(feature = "test-hooks")]
+use alarm_pages::scan_number;
+pub(crate) use alarm_pages::seed_pin_alarm;
+pub(super) use alarm_pages::{page, pin_page};
 
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
@@ -379,26 +384,6 @@ pub(crate) fn lifecycle_effect<B: SqlBackend>(rows: &SqlRows<B>, effect: &Effect
 pub(crate) fn arm<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     exec(rows, "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',NULL,?) ON CONFLICT(kind,task_key) DO UPDATE SET deadline=MIN(deadline,excluded.deadline)", &[SqlParam::Integer(TASK),number(now)?])
 }
-#[derive(Deserialize)]
-struct Deadline {
-    deadline: u64,
-}
-pub(crate) fn due_task<B: SqlBackend>(
-    rows: &SqlRows<B>,
-    now: u64,
-) -> R<Option<super::routes::AlarmTask>> {
-    if !ready(rows)? {
-        return Ok(None);
-    }
-    Ok(query::<_, Deadline>(
-        rows,
-        "SELECT deadline FROM v2_tasks WHERE kind=? AND task_key=''",
-        &[SqlParam::Integer(TASK)],
-    )?
-    .first()
-    .filter(|t| t.deadline <= now)
-    .map(|_| super::routes::AlarmTask::Retention))
-}
 
 #[derive(Deserialize)]
 struct StateRow {
@@ -562,28 +547,9 @@ pub(crate) fn generation_effect_floors<B: SqlBackend>(
 struct Scan {
     cursor: Option<String>,
 }
-fn scan_number<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
-    query::<_, Scan>(
-        rows,
-        "SELECT cursor FROM v2_tasks WHERE kind=? AND task_key=''",
-        &[SqlParam::Integer(TASK)],
-    )?
-    .pop()
-    .and_then(|r| r.cursor)
-    .map(|s| s.parse().map_err(|_| corrupt()))
-    .unwrap_or(Ok(0))
-}
-/// The sweep calls this in its completed-scan transaction. A counter, rather
-/// than event_seq, distinguishes two scans with no intervening reference event.
-#[allow(dead_code)] // The sweep calls this shared completion boundary.
+/// A counter distinguishes completed scans even with no intervening reference event.
 pub(crate) fn scan_completed<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
-    let next = scan_number(rows)?.checked_add(1).ok_or_else(corrupt)?;
-    arm(rows, now)?;
-    exec(
-        rows,
-        "UPDATE v2_tasks SET cursor=? WHERE kind=? AND task_key=''",
-        &[SqlParam::Text(next.to_string()), SqlParam::Integer(TASK)],
-    )
+    alarm_pages::scan_completed(rows, now)
 }
 
 #[derive(Deserialize)]
@@ -598,15 +564,7 @@ struct Meta {
     quarantined_at: Option<u64>,
     set_version: u32,
 }
-#[derive(Deserialize)]
-struct PinMeta {
-    #[serde(with = "serde_bytes")]
-    pin_id: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    device: Vec<u8>,
-    rank: u64,
-    expires_at: u64,
-}
+#[cfg(feature = "test-hooks")]
 fn generations<B: SqlBackend>(rows: &SqlRows<B>) -> R<Vec<Meta>> {
     let mut all = vec![];
     let mut cursor: Option<(Vec<u8>, u64)> = None;
@@ -639,132 +597,6 @@ fn transition<B: SqlBackend>(rows: &SqlRows<B>, g: &Meta, state: u8, at: Option<
             at.map(number).transpose()?.unwrap_or(SqlParam::Null),
             blob(&g.device),
             number(g.rank)?,
-        ],
-    )
-}
-fn retention<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
-    let store = super::store::SqlStore::new(rows).map_err(core_error)?;
-    let policy = rows.registers()?;
-    let mut pins = Vec::new();
-    let mut pin_cursor = Vec::new();
-    loop {
-        let page = query::<_, PinMeta>(
-            rows,
-            &format!("SELECT pin_id,device,rank,expires_at FROM v2_pins WHERE length(scope)>0 AND pin_id>? ORDER BY pin_id LIMIT {PAGE}"),
-            &[blob(&pin_cursor)],
-        )?;
-        let complete = page.len() < PAGE;
-        if let Some(last) = page.last() {
-            pin_cursor.clone_from(&last.pin_id);
-        }
-        pins.extend(page);
-        if complete {
-            break;
-        }
-    }
-    for pin in &pins {
-        if pin.expires_at <= now {
-            delete_pin(
-                rows,
-                pin.pin_id.as_slice().try_into().map_err(|_| corrupt())?,
-            )?;
-        }
-    }
-    let scan = scan_number(rows)?;
-    let mut ranks = BTreeMap::<Id, Vec<u64>>::new();
-    let generations = generations(rows)?;
-    for g in &generations {
-        if g.state == 0 {
-            ranks
-                .entry(g.device.as_slice().try_into().map_err(|_| corrupt())?)
-                .or_default()
-                .push(g.rank);
-        }
-    }
-    // Reservations are bounded by their expiry, not by retained historical batches.
-    #[derive(Deserialize)]
-    struct ReservationId {
-        #[serde(with = "serde_bytes")]
-        pub_id: Vec<u8>,
-    }
-    let mut sources = BTreeSet::new();
-    let mut cursor = Vec::new();
-    loop {
-        let page=query::<_,ReservationId>(rows,&format!("SELECT pub_id FROM v3_reservations WHERE state=0 AND pub_id>? ORDER BY pub_id LIMIT {PAGE}"),&[blob(&cursor)])?;
-        let complete = page.len() < PAGE;
-        for r in page {
-            cursor = r.pub_id;
-            let id: Id = cursor.as_slice().try_into().map_err(|_| corrupt())?;
-            sources.extend(
-                store
-                    .reservation(id)
-                    .map_err(core_error)?
-                    .ok_or_else(corrupt)?
-                    .sources,
-            );
-        }
-        if complete {
-            break;
-        }
-    }
-    for g in &generations {
-        let device: Id = g.device.as_slice().try_into().map_err(|_| corrupt())?;
-        let key = GenerationKey {
-            device,
-            rank: g.rank,
-        };
-        let pinned = pins
-            .iter()
-            .any(|p| p.device == g.device && p.rank == g.rank && p.expires_at > now);
-        let head = store
-            .head(device)
-            .map_err(core_error)?
-            .is_some_and(|id| id.as_slice() == g.manifest_id);
-        match g.state {
-            0 if policy.retention_keep_generations > 0 && !head && !sources.contains(&key) => {
-                let retained = &ranks[&device];
-                let count =
-                    usize::try_from(policy.retention_keep_generations).unwrap_or(usize::MAX);
-                let floor = retained.get(count.saturating_sub(1)).copied().unwrap_or(0);
-                let age_ok = policy.retention_keep_days.is_none_or(|days| {
-                    now >= u64::from(days) * DAY && g.published_at <= now - u64::from(days) * DAY
-                });
-                if g.rank < floor && age_ok {
-                    transition(rows, g, 1, Some(now))?;
-                }
-            }
-            1 if !pinned
-                && !head
-                && now
-                    >= g.quarantined_at
-                        .ok_or_else(corrupt)?
-                        .saturating_add(GRACE_MS) =>
-            {
-                transition(rows, g, 2, None)?
-            }
-            2 if !pinned
-                && !head
-                && !floors(rows, device)?
-                    .values()
-                    .any(|f| f.captured == g.rank && f.released != f.captured) =>
-            {
-                transition(rows, g, 3, Some(scan))?;
-            }
-            _ => {}
-        }
-    }
-    let expiry = pins
-        .iter()
-        .filter(|p| p.expires_at > now)
-        .map(|p| p.expires_at)
-        .min()
-        .unwrap_or(u64::MAX);
-    exec(
-        rows,
-        "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=''",
-        &[
-            number(now.saturating_add(HOUR).min(expiry))?,
-            SqlParam::Integer(TASK),
         ],
     )
 }
@@ -933,7 +765,7 @@ fn pin_effects<B: SqlBackend>(
                     now,
                 )?;
             }
-            arm(rows, expires_at)?;
+            alarm_pages::arm_pin(rows, expires_at)?;
         }
         RestoreRequest::Renew { pin_id, expires_at } => {
             pin_deadline(now, expires_at)?;
@@ -985,7 +817,7 @@ fn set_pin_expiry<B: SqlBackend>(
         "UPDATE v2_pins SET scope=? WHERE pin_id=?",
         &[blob(wrapped), blob(pin_id)],
     )?;
-    arm(rows, expires_at)
+    alarm_pages::arm_pin(rows, expires_at)
 }
 fn delete_pin<B: SqlBackend>(rows: &SqlRows<B>, pin_id: Id) -> R<()> {
     super::set_store::SetStore::prepared(rows)
@@ -1179,37 +1011,14 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     }
 }
 
+#[cfg(feature = "test-hooks")]
 pub(crate) async fn alarm<B: SqlBackend + 'static>(
     task: super::routes::AlarmTask,
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
     now: u64,
 ) -> Result<Response> {
-    if !ready(rows).map_err(|e| worker::Error::RustError(e.to_string()))? {
-        return Response::ok("legacy retention unchanged");
-    }
-    let result = rows.atomic(|| {
-        if task == super::routes::AlarmTask::PinSweep {
-            let store = super::store::SqlStore::new(rows).map_err(core_error)?;
-            for p in store.pins().map_err(core_error)? {
-                if p.expires_at <= now {
-                    delete_pin(rows, p.pin_id)?;
-                    arm(rows, now)?;
-                }
-            }
-        }
-        if due_task(rows, now)?.is_some() {
-            retention(rows, now)?;
-        }
-        Ok(())
-    });
-    if let Err(error) = result {
-        return row_response(error);
-    }
-    if let Err(error) = remove_generations(rows, account).await {
-        return row_response(error);
-    }
-    Response::ok("retention complete")
+    alarm_pages::force(task, rows, account, now).await
 }
 
 fn row_response(error: RowsError) -> Result<Response> {
@@ -1219,65 +1028,6 @@ fn row_response(error: RowsError) -> Result<Response> {
         RowsError::NotFound(code) => crate::typed_error(404, &code),
         error => crate::internal_error("v3_retention", &error),
     }
-}
-
-async fn remove_generations<B: SqlBackend + 'static>(
-    rows: &SqlRows<B>,
-    account: &EngramAccountDo,
-) -> R<()> {
-    let incarnation = rows.registers()?.account_incarnation;
-    let scan = scan_number(rows)?;
-    let store = super::store::SqlStore::new(rows).map_err(core_error)?;
-    let watermark = store.registers().map_err(core_error)?.watermark;
-    #[derive(Deserialize)]
-    struct Count {
-        count: u64,
-    }
-    for g in generations(rows)?.into_iter().filter(|g| g.state == 3) {
-        if scan <= g.quarantined_at.ok_or_else(corrupt)? {
-            continue;
-        }
-        let pending=query::<_,Count>(rows,"SELECT COUNT(*) AS count FROM v3_pin_events WHERE event_seq>? AND ((device=? AND rank=?) OR device IS NULL OR rank IS NULL)",&[number(watermark)?,blob(&g.device),number(g.rank)?])?;
-        if pending[0].count > 0 {
-            continue;
-        }
-        let device: Id = g.device.as_slice().try_into().map_err(|_| corrupt())?;
-        let Some(key) = generation_metadata(rows, device, g.rank)?.map(|m| m.key) else {
-            worker::console_error!(
-                "generation removal refused: missing mirror key for rank {}",
-                g.rank
-            );
-            continue;
-        };
-        account
-            .env
-            .bucket("ENGRAM_OBJECTS")
-            .map_err(|e| RowsError::Storage(e.to_string()))?
-            .delete(&key)
-            .await
-            .map_err(|e| RowsError::Storage(e.to_string()))?;
-        #[cfg(feature = "test-hooks")]
-        super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete)
-            .map_err(|e| RowsError::Storage(e.to_string()))?;
-        rows.atomic(|| {
-            if rows.registers()?.account_incarnation != incarnation {
-                return Ok(());
-            }
-            let sets = super::set_store::SetStore::prepared(rows);
-            sets.delete_set(OwnerKey::generation(device, g.rank, g.set_version))
-                .map_err(core_error)?;
-            let mut payload = OwnerKey::generation(device, g.rank, 0);
-            payload.kind |= 128;
-            sets.delete_set(payload).map_err(core_error)?;
-            exec(
-                rows,
-                "DELETE FROM v3_generations WHERE device=? AND rank=? AND state=3",
-                &[blob(device), number(g.rank)?],
-            )?;
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1315,6 +1065,11 @@ enum Fixture {
         device: Id,
         rank: u64,
         open: bool,
+    },
+    LegacySources {
+        device: Id,
+        rank: u64,
+        expires_at: u64,
     },
     Deletion {
         id: Id,
@@ -1600,6 +1355,26 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     sources: vec![GenerationKey { device, rank }],
                 })])
                 .map_err(core_error)?,
+            Fixture::LegacySources {
+                device,
+                rank,
+                expires_at,
+            } => {
+                let reservations: Vec<_> = (1..=40)
+                    .map(|id| {
+                        V3::Reservation(Reservation {
+                            pub_id: [id; 16],
+                            device,
+                            state: ReservationState::Open,
+                            unspent: 0,
+                            expires_at,
+                            sources: vec![GenerationKey { device, rank }],
+                        })
+                    })
+                    .collect();
+                store.apply(&reservations).map_err(core_error)?;
+                super::settlement::arm(rows, expires_at)?;
+            }
             Fixture::Deletion { id, state } => store
                 .apply(&[V3::Deletion(Deletion {
                     batch_id: [98; 16],
@@ -1688,17 +1463,19 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                         sections: BTreeMap::new(),
                         floors: BTreeSet::new(),
                     }));
-                    effects.push(V3::Reservation(Reservation {
-                        pub_id: id,
-                        device,
-                        state: ReservationState::Open,
-                        unspent: 0,
-                        expires_at: rows.request_time() + DAY,
-                        sources: vec![GenerationKey {
+                    if rank <= super::settlement::OPEN_RESERVATION_CAP as u64 {
+                        effects.push(V3::Reservation(Reservation {
+                            pub_id: id,
                             device,
-                            rank: if rank == 257 { 3 } else { 2 },
-                        }],
-                    }));
+                            state: ReservationState::Open,
+                            unspent: 0,
+                            expires_at: rows.request_time() + DAY,
+                            sources: vec![GenerationKey {
+                                device,
+                                rank: if rank == 32 { 3 } else { 2 },
+                            }],
+                        }));
+                    }
                     if rank == 257 {
                         effects.push(V3::Head(device, id));
                     }

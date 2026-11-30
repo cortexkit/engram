@@ -364,7 +364,13 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                     .collect(),
                 state: ReservationState::Open,
             };
-            store.apply(&decide::reserve(&store, reservation, now)?)?;
+            let effects = decide::reserve(&store, reservation, now)?;
+            if !effects.is_empty()
+                && !super::settlement::reservation_capacity_available(rows).map_err(corrupt)?
+            {
+                return Err(Refusal::TooManyOpenReservations);
+            }
+            store.apply(&effects)?;
             super::settlement::arm(rows, now).map_err(corrupt)?;
             Ok(Reply::Reserved { pub_id })
         })),
@@ -460,15 +466,6 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             .await
         }
     }
-}
-
-pub(crate) async fn alarm<B: SqlBackend + 'static>(
-    task: super::routes::AlarmTask,
-    rows: &SqlRows<B>,
-    account: &EngramAccountDo,
-    now: u64,
-) -> Result<Response> {
-    super::settlement::alarm(task, rows, account, now).await
 }
 
 struct Prepared {

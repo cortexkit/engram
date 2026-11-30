@@ -78,6 +78,13 @@ fn expect(response: &HttpResponse, status: u16) -> Value {
     assert_eq!(response.status, status, "{}", response.text());
     response.json().unwrap_or(Value::Null)
 }
+fn alarm_reads(response: &HttpResponse) -> u64 {
+    response.headers["x-engram-test-maintenance-reads"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
 impl Test {
     fn hook(&self, body: Value) -> HttpResponse {
         self.client
@@ -178,6 +185,172 @@ impl Test {
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         self.fixture(json!({"action":"mirror","key":format!("{}/gen/{}/{rank:016}/{}",hex(&self.account),hex(&DEVICE),hex(&[rank as u8;16]))}))["exists"].as_bool().unwrap()
     }
+    fn sweep_fixture(&self, data: Value) -> Value {
+        expect(
+            &self.hook(json!({"operation":"sweep_fixture","data":data})),
+            200,
+        )
+    }
+    fn sql(&self, sql: impl Into<String>) {
+        self.sweep_fixture(json!({"action":"sql","sql":sql.into()}));
+    }
+    fn query(&self, sql: &str) -> Value {
+        self.sweep_fixture(json!({"action":"query","sql":sql}))
+    }
+    fn pause_at(&self, now: u64) {
+        expect(
+            &self.hook(json!({"operation":"manual_alarms","paused":true})),
+            200,
+        );
+        expect(
+            &self.hook(json!({"operation":"freeze_clock","now":now})),
+            200,
+        );
+    }
+    fn alarm(&self) -> HttpResponse {
+        self.hook(json!({"operation":"wipe_fixture","data":{"action":"alarm"}}))
+    }
+}
+
+#[test]
+fn dispatcher_retention_reads_only_one_page_of_retired_generations() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    t.sweep_fixture(json!({"action":"init"}));
+    t.sql("WITH RECURSIVE n(r) AS (SELECT 1 UNION ALL SELECT r+1 FROM n WHERE r<769) INSERT INTO v3_generations(device,rank,manifest_id,state,object_count,payload) SELECT x'01010101010101010101010101010101',r,zeroblob(16),2,0,x'' FROM n");
+    t.sql("DELETE FROM v2_tasks");
+    t.sql(format!(
+        "INSERT INTO v2_tasks(kind,task_key,deadline) VALUES(100,'',{now})"
+    ));
+    for total in [256, 512, 768, 769] {
+        let response = t.alarm();
+        expect(&response, 200);
+        let reads = alarm_reads(&response);
+        assert!(
+            reads <= 256 * 8 + 128,
+            "one generation page read {reads} rows"
+        );
+        assert_eq!(
+            t.query("SELECT COUNT(*) AS n FROM v3_generations WHERE state=3")[0]["n"],
+            total
+        );
+    }
+}
+
+#[test]
+fn dispatcher_pin_sweep_visits_at_most_sixty_four_expired_pins() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    t.sweep_fixture(json!({"action":"init"}));
+    t.sql(format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<193) INSERT INTO v2_pins(pin_id,device,rank,created_at,expires_at,scope) SELECT CAST(printf('%016d',i) AS BLOB),zeroblob(16),1,0,{now},x'01' FROM n"));
+    t.sql("DELETE FROM v2_tasks");
+    t.sql(format!(
+        "INSERT INTO v2_tasks(kind,task_key,deadline) VALUES(103,'',{now})"
+    ));
+    for (index, remaining) in [129, 65, 1, 0].into_iter().enumerate() {
+        if index > 0 {
+            let retention = t.alarm();
+            expect(&retention, 200);
+            assert_eq!(retention.text(), "retention complete");
+        }
+        let pins = t.alarm();
+        expect(&pins, 200);
+        assert_eq!(pins.text(), "pin sweep complete");
+        let reads = alarm_reads(&pins);
+        assert!(reads <= 64 * 5 + 128, "one pin page read {reads} rows");
+        assert_eq!(
+            t.query("SELECT COUNT(*) AS n FROM v2_pins")[0]["n"],
+            remaining
+        );
+    }
+}
+
+#[test]
+fn dispatcher_retention_checks_sources_admitted_between_pages() {
+    use engram_core::cloud::v3::{
+        publish_wire::{Envelope, Request},
+        session::Hex,
+    };
+    let (_h, t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    t.sweep_fixture(json!({"action":"init"}));
+    t.sql("WITH RECURSIVE n(r) AS (SELECT 1 UNION ALL SELECT r+1 FROM n WHERE r<256) INSERT INTO v3_generations(device,rank,manifest_id,state,object_count,payload) SELECT x'01010101010101010101010101010101',r,zeroblob(16),2,0,x'' FROM n");
+    t.seed(DEVICE, 257, 0, None, 0, false, false);
+    t.seed(DEVICE, 258, 0, None, 0, false, false);
+    t.seed(DEVICE, 259, 0, None, 0, true, false);
+    t.policy(1, None);
+    t.sql("DELETE FROM v2_tasks");
+    t.sql(format!(
+        "INSERT INTO v2_tasks(kind,task_key,deadline) VALUES(100,'',{now})"
+    ));
+    expect(&t.alarm(), 200);
+    assert_eq!(t.state(DEVICE, 257), Some(0));
+    let reserve = t
+        .client
+        .post_v2_with_header(
+            t.account,
+            "publish",
+            &serde_json::to_value(Envelope {
+                control_head: Hex(t.head),
+                request: Request::Reserve {
+                    pub_id: Hex([71; 16]),
+                    bytes: 0,
+                    expires_at: now + HOUR,
+                    sources: vec![engram_core::cloud::v3::publish_wire::Source {
+                        device: Hex(DEVICE),
+                        rank: 257,
+                    }],
+                },
+            })
+            .unwrap(),
+            V2Credential::WorkerToken,
+            "x-engram-test-now-ms",
+            &now.to_string(),
+        )
+        .unwrap();
+    expect(&reserve, 200);
+    expect(&t.alarm(), 200);
+    assert_eq!(t.state(DEVICE, 257), Some(0));
+    assert_eq!(
+        t.state(DEVICE, 258),
+        Some(1),
+        "the same page processed an unprotected candidate"
+    );
+}
+
+#[test]
+fn dispatcher_legacy_open_reservation_overflow_fails_safe_until_expiry() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    t.seed(DEVICE, 1, 0, None, 0, false, false);
+    t.seed(DEVICE, 2, 0, None, 0, false, false);
+    t.seed(DEVICE, 3, 0, None, 0, true, false);
+    t.policy(1, None);
+    t.sql("DELETE FROM v2_tasks");
+    let expiry = now + 1_000;
+    t.fixture(json!({"action":"legacy_sources","device":DEVICE,"rank":1,"expires_at":expiry}));
+    t.sql(format!(
+        "INSERT INTO v2_tasks(kind,task_key,deadline) VALUES(100,'',{now})"
+    ));
+    expect(&t.alarm(), 200);
+    assert_eq!(
+        t.state(DEVICE, 2),
+        Some(0),
+        "do not transition on a partial source view"
+    );
+    t.pause_at(expiry);
+    expect(&t.alarm(), 200);
+    assert_eq!(
+        t.query("SELECT COUNT(*) AS n FROM v3_reservations WHERE state=0")[0]["n"],
+        0
+    );
+    t.pause_at(now + HOUR);
+    expect(&t.alarm(), 200);
+    assert_eq!(t.state(DEVICE, 2), Some(1));
 }
 
 #[test]
@@ -465,6 +638,12 @@ fn c1_pin_renew_keeps_scope_past_grace() {
     t.offset(5 * HOUR);
     expect(&t.run("PinSweep"), 200);
     assert!(t.inspect()["pins"].as_array().unwrap().is_empty());
+    assert_eq!(
+        t.state(DEVICE, 1),
+        Some(1),
+        "pin expiry does not also run retention"
+    );
+    t.retain();
     assert_eq!(t.state(DEVICE, 1), Some(2));
     assert_eq!(
         expect(
@@ -691,12 +870,12 @@ fn c1_retention_reads_all_metadata_pages() {
     assert_eq!(
         t.state(DEVICE, 1),
         Some(1),
-        "the oldest generation is on the second generation page"
+        "the oldest generation is reached despite multiple metadata pages"
     );
     assert_eq!(
         t.state(DEVICE, 3),
         Some(0),
-        "the protecting reservation is on the second Open-source page"
+        "a protecting reservation counts even at the admission cap"
     );
     assert_eq!(t.state(DEVICE, 4), Some(1));
     assert_eq!(t.state(DEVICE, 257), Some(0));

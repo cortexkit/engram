@@ -302,6 +302,14 @@ pub(crate) fn classify_publish_recovery(
             detail: "the cloud has too many open claim batches; resume the staged publication after settlement".into(),
         };
     }
+    if refusal.status == 409
+        && serde_json::from_str::<serde_json::Value>(&refusal.detail)
+            .is_ok_and(|body| body["code"].as_str() == Some("too_many_open_reservations"))
+    {
+        return PublishRecoveryAction::TransientUpload {
+            detail: "the cloud has too many open reservations; resume the staged publication after settlement".into(),
+        };
+    }
     match refusal.kind {
         cloud::PublishRefusalKind::ReservationExpired if reservation_refreshes == 0 => {
             PublishRecoveryAction::RefreshReservation
@@ -364,6 +372,25 @@ fn open_claim_cap_defers_publication_without_refresh_or_replan() {
         cloud::CloudError::PublishRefusal(cloud::classify_publish_refusal(400, body.into()));
     assert!(matches!(
         classify_publish_recovery(&wrong_status, 0),
+        PublishRecoveryAction::Terminal { .. }
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn open_reservation_cap_defers_publication_without_refresh_or_replan() {
+    let body = r#"{"code":"too_many_open_reservations"}"#;
+    let classify = |status| {
+        let error =
+            cloud::CloudError::PublishRefusal(cloud::classify_publish_refusal(status, body.into()));
+        classify_publish_recovery(&error, 0)
+    };
+    assert!(matches!(
+        classify(409),
+        PublishRecoveryAction::TransientUpload { .. }
+    ));
+    assert!(matches!(
+        classify(400),
         PublishRecoveryAction::Terminal { .. }
     ));
 }

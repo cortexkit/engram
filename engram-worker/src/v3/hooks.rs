@@ -33,6 +33,7 @@ impl CrashPoint {
 #[derive(Default)]
 pub struct Controls {
     offset_ms: i64,
+    frozen_clock: Option<u64>,
     crash: Option<CrashPoint>,
     pub(crate) sweep_c7: Vec<engram_core::cloud::v3::Id>,
     pub(crate) sweep_list_limit: Option<u32>,
@@ -65,7 +66,11 @@ impl Controls {
         }
     }
     pub fn clock(&self, env: &Env, now: u64) -> u64 {
-        self.offset_clock(crate::test_hooks_enabled(env), now)
+        let enabled = crate::test_hooks_enabled(env);
+        if let Some(frozen) = self.frozen_clock.filter(|_| enabled) {
+            return frozen;
+        }
+        self.offset_clock(enabled, now)
     }
 
     fn offset_clock(&self, enabled: bool, now: u64) -> u64 {
@@ -112,6 +117,12 @@ pub fn after_await(account: &EngramAccountDo, point: CrashPoint) -> Result<()> {
 enum Command {
     ClockOffset {
         offset_ms: i64,
+    },
+    FreezeClock {
+        now: u64,
+    },
+    ResolutionPause {
+        armed: Option<bool>,
     },
     /// Arm or release the pause after a session or lease request's body
     /// await; `None` only reports whether a request has entered it.
@@ -170,7 +181,17 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
             let command = req.json::<Command>().await?;
             match command {
                 Command::ClockOffset { offset_ms } => {
-                    account.v3_hooks.borrow_mut().offset_ms = offset_ms
+                    let mut controls = account.v3_hooks.borrow_mut();
+                    controls.frozen_clock = None;
+                    controls.offset_ms = offset_ms;
+                }
+                Command::FreezeClock { now } => {
+                    account.v3_hooks.borrow_mut().frozen_clock = Some(now)
+                }
+                Command::ResolutionPause { armed } => {
+                    return Response::from_json(&serde_json::json!({
+                        "entered": account.test_resolution_pause.control(armed),
+                    }));
                 }
                 Command::BodyPause { armed } => {
                     return Response::from_json(

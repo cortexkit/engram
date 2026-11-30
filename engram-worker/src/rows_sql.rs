@@ -1215,7 +1215,7 @@ impl<B: SqlBackend> SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2CountSqlRow>(
-                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?) AND (kind NOT IN (?,?) OR task_key='')",
+                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?) AND (kind NOT IN (?,?,?) OR task_key='')",
                 &[
                     SqlParam::Integer(MAX_SQL_INTEGER),
                     usage_rows::USAGE_DRAIN_TASK.into(),
@@ -1224,11 +1224,13 @@ impl<B: SqlBackend> SqlRows<B> {
                     task_kinds::SWEEP.into(),
                     task_kinds::PUBLISH_EXPIRY.into(),
                     task_kinds::RESOLUTION.into(),
+                    task_kinds::PIN_SWEEP.into(),
                     task_kinds::SESSION_BATCH_EXPIRY.into(),
                     task_kinds::SESSION_INDEX_EXPIRY.into(),
                     task_kinds::BACKUP_WIPE_DRAIN.into(),
                     task_kinds::RETIRED_STREAM_CLEANUP.into(),
                     task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
+                    task_kinds::PIN_SWEEP.into(),
                     task_kinds::RETIRED_STREAM_CLEANUP.into(),
                     task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
                 ],
@@ -1550,6 +1552,12 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map_err(RowsError::Storage)?;
         }
         self.ensure_v3_columns()?;
+        for sql in [
+            "CREATE INDEX IF NOT EXISTS v2_pins_v3_expiry ON v2_pins(expires_at,pin_id) WHERE length(scope)>0",
+            "CREATE INDEX IF NOT EXISTS v2_pins_v3_generation ON v2_pins(device,rank,expires_at) WHERE length(scope)>0",
+        ] {
+            self.counting.exec_direct(sql, &[]).map_err(RowsError::Storage)?;
+        }
         // The usage buffer's schema is metering bookkeeping: metered, but
         // kept out of the per-route row budgets like the buffer's other rows.
         for statement in usage_rows::USAGE_SCHEMA {

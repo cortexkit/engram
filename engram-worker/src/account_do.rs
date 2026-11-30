@@ -159,6 +159,8 @@ pub struct EngramAccountDo {
     test_followup_drain_pause: TestPause,
     test_request_dispatch_pause: TestPause,
     test_v3_body_pause: TestPause,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) test_resolution_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
     alarm_tasks_ready: Cell<bool>,
@@ -177,13 +179,13 @@ pub struct EngramAccountDo {
 }
 
 #[derive(Default)]
-struct TestPause {
+pub(crate) struct TestPause {
     armed: Cell<bool>,
     entered: Cell<bool>,
 }
 
 impl TestPause {
-    async fn wait(&self) -> Result<()> {
+    pub(crate) async fn wait(&self) -> Result<()> {
         if !self.armed.get() {
             return Ok(());
         }
@@ -197,6 +199,17 @@ impl TestPause {
             worker::Delay::from(std::time::Duration::from_millis(5)).await;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn control(&self, armed: Option<bool>) -> bool {
+        if let Some(armed) = armed {
+            self.armed.set(armed);
+            if armed {
+                self.entered.set(false);
+            }
+        }
+        self.entered.get()
     }
 }
 
@@ -215,13 +228,7 @@ impl EngramAccountDo {
     /// has entered the pause since it was last armed.
     #[cfg(feature = "test-hooks")]
     pub(crate) fn test_v3_body_pause_control(&self, armed: Option<bool>) -> bool {
-        if let Some(armed) = armed {
-            self.test_v3_body_pause.armed.set(armed);
-            if armed {
-                self.test_v3_body_pause.entered.set(false);
-            }
-        }
-        self.test_v3_body_pause.entered.get()
+        self.test_v3_body_pause.control(armed)
     }
 
     /// Stage the operator's `metered_since` override (and fold re-seat, if
@@ -258,7 +265,7 @@ impl EngramAccountDo {
         }
     }
 
-    async fn rearm_publish_alarm<B: rows_sql::SqlBackend>(
+    pub(crate) async fn rearm_publish_alarm<B: rows_sql::SqlBackend>(
         &self,
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<()> {
@@ -421,6 +428,7 @@ impl EngramAccountDo {
         }
         rows.prepare_publish_schema()?;
         self.prepare_retired_stream_cleanup(rows, _now)?;
+        crate::v3::retention::seed_pin_alarm(rows)?;
         self.alarm_tasks_ready.set(true);
         Ok(())
     }
@@ -463,6 +471,8 @@ impl DurableObject for EngramAccountDo {
             test_followup_drain_pause: TestPause::default(),
             test_request_dispatch_pause: TestPause::default(),
             test_v3_body_pause: TestPause::default(),
+            #[cfg(feature = "test-hooks")]
+            test_resolution_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
             alarm_tasks_ready: Cell::new(false),
@@ -1241,6 +1251,13 @@ impl EngramAccountDo {
         }))
     }
 
+    pub(crate) fn maintenance_now(&self) -> u64 {
+        let now = Date::now().as_millis();
+        #[cfg(feature = "test-hooks")]
+        let now = self.v3_hooks.borrow().clock(&self.env, now);
+        now
+    }
+
     async fn alarm_inner(&self) -> Result<Response> {
         self.ensure_claim_schema()?;
         #[cfg(feature = "test-hooks")]
@@ -1292,9 +1309,7 @@ impl EngramAccountDo {
                 .await?;
             return Response::ok("alarm retry completed");
         }
-        let now = Date::now().as_millis();
-        #[cfg(feature = "test-hooks")]
-        let now = self.v3_hooks.borrow().clock(&self.env, now);
+        let now = self.maintenance_now();
         if let (Some(followup), _) = self.purge_runtime_state().await? {
             if !followup.ready || followup.deadline <= now {
                 crate::do_rows::route("purge-followup");
@@ -1358,33 +1373,37 @@ impl EngramAccountDo {
             }
         }
         if account_state == Some(true) {
-            return self
-                .run_v3_alarm(crate::v3::routes::AlarmTask::BackupWipe, &rows, now)
-                .await;
+            return crate::v3::wipe::alarm(
+                crate::v3::routes::AlarmTask::BackupWipe,
+                &rows,
+                self,
+                now,
+            )
+            .await;
         }
-        rows.prepare_publish_schema()
+        self.prepare_alarm_tasks(&rows, now)
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
         if let Some(response) = crate::v3::wipe::drain(&rows, self, now).await? {
             self.rearm_publish_alarm(&rows).await?;
             return Ok(response);
         }
-        if let Some(response) = crate::v3::settlement::run_due(&rows, self, now).await? {
-            self.rearm_publish_alarm(&rows).await?;
+        if let Some(response) = crate::v3::alarms::run_due(&rows, self, now).await? {
+            #[cfg(feature = "test-hooks")]
+            let response = if crate::test_hooks_enabled(&self.env) {
+                let mut response = response;
+                response.headers_mut().set(
+                    "x-engram-test-maintenance-reads",
+                    &rows.counting().counters().snapshot().rows_read.to_string(),
+                )?;
+                response
+            } else {
+                response
+            };
             return Ok(response);
         }
         if let Some(response) = crate::v3::sessions::run_due(&rows, self, now).await {
             return response;
-        }
-        if let Some(task) =
-            crate::v3::sweep::due_task(&rows, now).map_err(|e| Error::RustError(e.to_string()))?
-        {
-            return self.run_v3_alarm(task, &rows, now).await;
-        }
-        if let Some(task) = crate::v3::retention::due_task(&rows, now)
-            .map_err(|e| Error::RustError(e.to_string()))?
-        {
-            return self.run_v3_alarm(task, &rows, now).await;
         }
         if crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
@@ -1433,6 +1452,7 @@ impl EngramAccountDo {
         Response::ok(message)
     }
 
+    #[cfg(feature = "test-hooks")]
     pub(crate) async fn run_v3_alarm<B: rows_sql::SqlBackend + 'static>(
         &self,
         task: crate::v3::routes::AlarmTask,
@@ -1446,8 +1466,9 @@ impl EngramAccountDo {
             return Response::ok("backup wipe in progress");
         }
         match task {
-            AlarmTask::PublishExpiry => v3::publish::alarm(task, rows, self, now).await,
-            AlarmTask::ResolveAbandoned => v3::settlement::alarm(task, rows, self, now).await,
+            AlarmTask::PublishExpiry | AlarmTask::ResolveAbandoned => {
+                v3::settlement::alarm(task, rows, self, now).await
+            }
             AlarmTask::Retention | AlarmTask::PinSweep | AlarmTask::GenerationRemoval => {
                 let response = v3::retention::alarm(task, rows, self, now).await;
                 self.rearm_publish_alarm(rows).await?;

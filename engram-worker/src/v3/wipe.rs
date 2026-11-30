@@ -226,6 +226,7 @@ fn delete_raw_task(kind: i64) -> R<bool> {
         kind if LEGACY_TASK_KINDS.contains(&kind) => Ok(true),
         retention::TASK
         | retention::SWEEP_TASK
+        | crate::rows_sql::task_kinds::PIN_SWEEP
         | settlement::EXPIRY_TASK
         | settlement::RESOLUTION_TASK
         | sessions::SESSION_BATCH_EXPIRY

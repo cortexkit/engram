@@ -114,6 +114,7 @@ issued to a session writer.
 | `500` | `set_corrupt` | Keep local data and report the cloud set failure; do not infer an accepted head or discard pending bytes. | `unavailable` |
 | `403` | `receipt_invalid` | Preserve pending state and diagnose the receipt/authentication failure; no typed claim recovery. | `unavailable` |
 | `400` | `reservation_too_long` | Repair the backup reservation expiry; no session claim-consumption action. | `unavailable` |
+| `409` | `too_many_open_reservations` | Keep the staged backup publication and retry after settlement frees a reservation slot; no session claim-consumption action. | `unavailable` |
 | `409` | `floor_rank_stale` | Reconcile the retention operation's rank; no session claim-consumption action. | `unavailable` |
 | `409` | `generation_not_restorable` | Select a restorable generation for the pin operation; no session claim-consumption action. | `unavailable` |
 | `409` | `source_not_retained` | Replan the backup publication with an admissible source; no session claim-consumption action. | `unavailable` |

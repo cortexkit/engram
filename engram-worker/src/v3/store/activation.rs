@@ -68,6 +68,26 @@ fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64, now: u64) 
                 .map_err(storage)
         })?;
     }
+    if store
+        .query::<serde::de::IgnoredAny>(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='v3_pin_events_unscoped'",
+            &[],
+        )
+        .map_err(storage)?
+        .is_empty()
+    {
+        // The last index also marks the atomic installation on later activations.
+        store.transaction(|| {
+            for sql in [
+                "CREATE INDEX IF NOT EXISTS v3_generations_state_key ON v3_generations(state,device,rank)",
+                "CREATE INDEX IF NOT EXISTS v3_pin_events_generation ON v3_pin_events(device,rank,event_seq)",
+                "CREATE INDEX IF NOT EXISTS v3_pin_events_unscoped ON v3_pin_events(event_seq) WHERE device IS NULL OR rank IS NULL",
+            ] {
+                store.exec(sql, &[])?;
+            }
+            Ok(())
+        }).map_err(storage)?;
+    }
     Ok(())
 }
 

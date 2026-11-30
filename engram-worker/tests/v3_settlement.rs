@@ -252,6 +252,23 @@ impl Account {
     fn registers(&mut self) -> Vec<u64> {
         self.sql("SELECT used_bytes,unspent_allotment,claimed_bytes,pending_claim_bytes,abandoned_kept_bytes,deleting_bytes,uploaded_bytes,wrapper_bytes FROM v2_registers")[0].iter().map(|s|s.parse().unwrap()).collect()
     }
+    fn sweep_fixture(&self, data: Value) -> Value {
+        self.hook(json!({"operation":"sweep_fixture","data":data}))
+    }
+    fn write_sql(&self, sql: impl Into<String>) {
+        self.sweep_fixture(json!({"action":"sql","sql":sql.into()}));
+    }
+    fn pause_alarms(&self) {
+        self.hook(json!({"operation":"manual_alarms","paused":true}));
+        self.hook(json!({"operation":"freeze_clock","now":self.at}));
+    }
+    fn alarm(&self) -> Response {
+        self.hook_response(json!({"operation":"wipe_fixture","data":{"action":"alarm"}}))
+    }
+    fn clock(&mut self, at: u64) {
+        self.at = at;
+        self.hook(json!({"operation":"freeze_clock","now":at}));
+    }
 }
 fn success(response: Response) -> Value {
     let status = response.status();
@@ -264,6 +281,185 @@ fn refusal(response: Response, code: &str) {
     let body = response.text().unwrap();
     assert!(!status.is_success(), "expected {code}, got {body}");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], code);
+}
+
+#[test]
+fn dispatcher_sweep_advances_one_page_at_a_time() {
+    let a = Account::new();
+    a.pause_alarms();
+    a.sweep_fixture(json!({"action":"init"}));
+    a.sweep_fixture(json!({"action":"objects","count":3}));
+    a.sweep_fixture(json!({"action":"list_limit","limit":1}));
+    a.write_sql("UPDATE v2_registers SET used_bytes=21 WHERE id=1");
+    a.write_sql("DELETE FROM v2_tasks");
+    a.write_sql(format!(
+        "INSERT INTO v2_tasks(kind,task_key,deadline) VALUES(110,'',{})",
+        a.at
+    ));
+    assert_eq!(success(a.alarm()), "sweep marked");
+    for n in 1..=3 {
+        success(a.alarm());
+        let p = &a.sweep_fixture(json!({"action":"inspect"}))["progress"];
+        assert_eq!(p["list_steps"], n, "one list page per alarm");
+        assert_eq!(p["listed"], n * 7);
+    }
+}
+
+#[test]
+fn dispatcher_overdue_settlement_gets_second_alarm_despite_requests() {
+    let mut a = Account::new();
+    a.pause_alarms();
+    a.sweep_fixture(json!({"action":"init"}));
+    a.sweep_fixture(json!({"action":"objects","count":5}));
+    a.sweep_fixture(json!({"action":"list_limit","limit":1}));
+    a.write_sql("UPDATE v2_registers SET used_bytes=35 WHERE id=1");
+    a.write_sql("DELETE FROM v2_tasks");
+    let start = a.at;
+    a.write_sql(format!(
+        "INSERT INTO v2_tasks(kind,task_key,deadline) VALUES(110,'',{start})"
+    ));
+    assert_eq!(success(a.alarm()), "sweep marked");
+    let expiry = start + 1_000;
+    a.reserve(1, 0, expiry);
+    a.clock(expiry + 1_000);
+    a.reserve(2, 0, a.at + 20_000);
+    assert_eq!(success(a.alarm()), "sweep advanced");
+    a.clock(a.at + 1);
+    a.reserve(3, 0, a.at + 20_000);
+    assert_eq!(
+        success(a.alarm()),
+        "publication expiry and reservation pruning"
+    );
+    assert_eq!(
+        a.sql("SELECT state FROM v3_reservations ORDER BY pub_id"),
+        [["2"], ["0"], ["0"]]
+    );
+    assert_eq!(
+        a.sweep_fixture(json!({"action":"inspect"}))["progress"]["list_steps"],
+        1
+    );
+}
+
+#[test]
+fn dispatcher_breaks_equal_deadlines_by_task_order() {
+    let a = Account::new();
+    a.pause_alarms();
+    a.sweep_fixture(json!({"action":"init"}));
+    a.write_sql("DELETE FROM v2_tasks");
+    let at = a.at;
+    a.write_sql(format!("INSERT INTO v2_tasks(kind,task_key,deadline) VALUES(110,'',{at}),(103,'',{at}),(100,'',{at}),(101,'v3',{at})"));
+    assert_eq!(
+        success(a.alarm()),
+        "publication expiry and reservation pruning"
+    );
+    assert_eq!(success(a.alarm()), "retention complete");
+    assert_eq!(success(a.alarm()), "pin sweep complete");
+    assert_eq!(success(a.alarm()), "sweep marked");
+}
+
+#[test]
+fn dispatcher_open_reservation_cap_allows_exact_replay() {
+    let a = Account::new();
+    a.pause_alarms();
+    let expiry = a.at + 20_000;
+    for p in 1..=32 {
+        a.reserve(p, 0, expiry);
+    }
+    a.reserve(1, 0, expiry);
+    let response = a.post(Request::Reserve {
+        pub_id: Hex([33; 16]),
+        bytes: 0,
+        expires_at: expiry,
+        sources: vec![],
+    });
+    assert_eq!(response.status().as_u16(), 409);
+    refusal(response, "too_many_open_reservations");
+}
+
+fn due_resolution() -> Account {
+    let mut a = Account::new();
+    a.pause_alarms();
+    let expiry = a.at + 20_000;
+    a.reserve(1, 10_000, expiry);
+    let claim = object(&a, 0x51, ObjectType::Chunk).0;
+    a.claim(1, vec![claim]);
+    a.clock(expiry);
+    a.run("PublishExpiry");
+    a.clock(expiry + MAX_EDGE_UPLOAD_MS);
+    a
+}
+
+#[test]
+fn dispatcher_interrupted_task_retries_at_its_durable_deadline() {
+    let mut a = due_resolution();
+    let retry = a.at + 60_000;
+    a.hook(json!({"operation":"crash_after","point":"ResolutionHead"}));
+    assert!(a.alarm().status().is_server_error());
+    assert_eq!(
+        a.sql("SELECT deadline FROM v2_tasks WHERE kind=102"),
+        [[retry.to_string()]]
+    );
+    a.clock(retry - 1);
+    success(a.alarm());
+    assert_eq!(a.sql("SELECT state FROM v3_claim_batches"), [["2"]]);
+    a.clock(retry);
+    assert_eq!(success(a.alarm())["heads"], 1);
+    assert_eq!(a.sql("SELECT state FROM v3_claim_batches"), [["3"]]);
+}
+
+#[test]
+fn dispatcher_keeps_the_arm_from_a_request_during_task_io() {
+    let mut a = due_resolution();
+    let armed_at = a.at + 1_000;
+    a.hook(json!({"operation":"resolution_pause","armed":true}));
+    std::thread::scope(|scope| {
+        let alarm = scope.spawn(|| a.alarm());
+        let mut entered = false;
+        for _ in 0..200 {
+            entered =
+                a.hook(json!({"operation":"resolution_pause","armed":null}))["entered"] == true;
+            if entered {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        a.hook(json!({"operation":"freeze_clock","now":armed_at}));
+        let request = a
+            .http()
+            .post(a.url("publish"))
+            .bearer_auth(a.client.worker_token().unwrap())
+            .header("x-engram-test-now-ms", armed_at)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&Envelope {
+                    control_head: Hex(a.head),
+                    request: Request::Reserve {
+                        pub_id: Hex([2; 16]),
+                        bytes: 0,
+                        expires_at: armed_at + 60_000,
+                        sources: vec![],
+                    },
+                })
+                .unwrap(),
+            )
+            .send();
+        let lowered = a.sweep_fixture(
+            json!({"action":"query","sql":"SELECT deadline FROM v2_tasks WHERE kind=102"}),
+        );
+        a.hook(json!({"operation":"resolution_pause","armed":false}));
+        assert!(entered, "alarm did not pause after R2 HEAD");
+        success(request.unwrap());
+        assert_eq!(lowered[0]["deadline"], armed_at);
+        assert_eq!(success(alarm.join().unwrap())["heads"], 1);
+    });
+    assert_eq!(
+        a.sql("SELECT deadline FROM v2_tasks WHERE kind=102"),
+        [[armed_at.to_string()]]
+    );
+    a.clock(armed_at - 1);
+    assert!(success(a.alarm())["heads"].is_null());
+    a.clock(armed_at);
+    assert_eq!(success(a.alarm())["heads"], 0);
 }
 fn object(a: &Account, id: u8, kind: ObjectType) -> (PublishClaim, Vec<u8>) {
     let wire = envelope::seal(

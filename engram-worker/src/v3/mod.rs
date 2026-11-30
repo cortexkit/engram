@@ -1,5 +1,6 @@
 //! Route lookup and per-operation handlers for account-local v3 backups.
 
+pub(crate) mod alarms;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
 pub(crate) mod leases;
