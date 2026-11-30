@@ -808,6 +808,27 @@ pub fn chain_bindings(projection: &engram_core::control::RosterState) -> Vec<Ros
 }
 
 pub(crate) const CONTROL_CHAIN_CAPACITY: usize = 4_096;
+const WRAPPER_CLEANUP_PAGE: usize = 64;
+
+fn chain_wrapper(body: engram_core::control::RecordBody) -> Option<[u8; 32]> {
+    use engram_core::control::RecordBody;
+    match body {
+        RecordBody::Genesis {
+            wrapper_locator, ..
+        } => Some(wrapper_locator),
+        RecordBody::KeyRotate {
+            new_wrapper_locator,
+            ..
+        } => Some(new_wrapper_locator),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct WrapperLocatorSql {
+    #[serde(with = "serde_bytes")]
+    locator: Vec<u8>,
+}
 
 /// Every stored control record in sequence order, decoded but not verified.
 pub fn stored_control_chain<S: AccountRows>(
@@ -986,6 +1007,13 @@ pub struct SqlRows<B: SqlBackend> {
     counting: CountingSql<B>,
     schema_ready: Arc<std::sync::atomic::AtomicBool>,
     fence_registers: Arc<Mutex<Option<(u64, V2RegistersSqlRow)>>>,
+    wrapper_refund_mismatch: Mutex<Option<WrapperRefundMismatch>>,
+}
+
+pub struct WrapperRefundMismatch {
+    pub retired_bytes: u64,
+    pub used_bytes: u64,
+    pub wrapper_bytes: u64,
 }
 
 /// One register snapshot shared by the numeric counts and detailed v3 state.
@@ -1061,6 +1089,7 @@ impl<B: SqlBackend> SqlRows<B> {
             product_test_clock: false,
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_registers: Arc::new(Mutex::new(None)),
+            wrapper_refund_mismatch: Mutex::new(None),
         }
     }
 
@@ -1322,6 +1351,7 @@ impl<B: SqlBackend> SqlRows<B> {
             product_meters: self.product_meters,
             product_test_clock: self.product_test_clock,
             fence_registers: Arc::new(Mutex::new(None)),
+            wrapper_refund_mismatch: Mutex::new(None),
             // Forks can be rolled back by an outer storage transaction; do not
             // publish their schema-readiness guesses to the parent instance.
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -1541,6 +1571,10 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_control_meta (id INTEGER PRIMARY KEY CHECK(id = 1), control_head BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_account_incarnation (id INTEGER PRIMARY KEY CHECK(id = 1), incarnation BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_wrappers (locator BLOB PRIMARY KEY, wire_b3 BLOB NOT NULL, wire_len INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_wrapper_deletes (locator BLOB PRIMARY KEY, rotation_seq INTEGER)",
+            "CREATE INDEX IF NOT EXISTS v2_wrapper_deletes_rotation ON v2_wrapper_deletes(rotation_seq,locator)",
+            "CREATE TABLE IF NOT EXISTS v2_wrapper_backfill (id INTEGER PRIMARY KEY CHECK(id=1), next_seq INTEGER NOT NULL, current_locator BLOB)",
+            "CREATE INDEX IF NOT EXISTS v2_wrapper_backfill_incomplete ON v2_wrapper_backfill(next_seq) WHERE next_seq>0",
             "CREATE TABLE IF NOT EXISTS v2_control_chain (seq INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
             // Which device key the control chain binds to each roster
@@ -1742,6 +1776,254 @@ impl<B: SqlBackend> SqlRows<B> {
         self.counting
             .exec_direct(sql, &params)
             .map_err(RowsError::Storage)?;
+        if let Effect::InsertChain(row) = effect {
+            // The roster route has verified the record before applying it.
+            // Retire ownership in the append transaction, never in the R2 step.
+            if let Some(engram_core::control::ControlRecord {
+                body:
+                    engram_core::control::RecordBody::KeyRotate {
+                        new_wrapper_locator,
+                        ..
+                    },
+                ..
+            }) = engram_core::control::record_from_bytes(&row.wire)
+            {
+                self.retire_rotated_wrappers(row.seq, new_wrapper_locator)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_rotated_wrappers(&self, seq: u64, current: [u8; 32]) -> R<()> {
+        self.ack_wrapper_deletes(&[current])?;
+        let owned = self
+            .counting
+            .query_typed::<WrapperLocatorSql>(
+                "SELECT locator FROM v2_wrappers ORDER BY locator LIMIT ?",
+                &[SqlParam::Integer(WRAPPER_CLEANUP_PAGE as i64)],
+            )
+            .map_err(RowsError::Storage)?;
+        let mut older = std::collections::BTreeSet::new();
+        for row in owned {
+            let locator = fixed(row.locator.clone(), "wrapper locator")?;
+            if locator != current {
+                older.insert(locator);
+            }
+        }
+        if !older.is_empty() {
+            // A live rotation must retire even the old locators that the
+            // background scan has not reached yet. The chain and owned set
+            // are both capped; ordinary roster appends never replay here.
+            let named = stored_control_chain(self)?
+                .into_iter()
+                .filter_map(|record| chain_wrapper(record.body))
+                .filter(|locator| older.remove(locator));
+            self.retire_wrapper_rows(named.collect(), Some(seq))?;
+        }
+        // The live append covered the whole history, so it also completes the
+        // migration even if the alarm was midway through it.
+        self.save_wrapper_backfill(0, Some(current))
+    }
+
+    fn retire_wrapper_rows(&self, locators: Vec<[u8; 32]>, rotation: Option<u64>) -> R<()> {
+        if locators.is_empty() {
+            return Ok(());
+        }
+        #[derive(Deserialize)]
+        struct Retired {
+            #[serde(with = "serde_bytes")]
+            locator: Vec<u8>,
+            wire_len: u64,
+        }
+        let marks = vec!["?"; locators.len()].join(",");
+        let args = locators.into_iter().map(SqlParam::from).collect::<Vec<_>>();
+        let retired = self
+            .counting
+            .query_typed::<Retired>(
+                &format!("SELECT locator,wire_len FROM v2_wrappers WHERE locator IN ({marks})"),
+                &args,
+            )
+            .map_err(RowsError::Storage)?;
+        if retired.is_empty() {
+            return Ok(());
+        }
+        let seq = rotation
+            .map(sql_i64)
+            .transpose()?
+            .map_or(SqlParam::Null, SqlParam::Integer);
+        let mut bytes = 0u64;
+        let mut deletes = Vec::with_capacity(retired.len());
+        for row in retired {
+            bytes = bytes
+                .checked_add(row.wire_len)
+                .ok_or_else(|| RowsError::Storage("retired wrapper length overflow".into()))?;
+            deletes.push(vec![SqlParam::Blob(row.locator.clone()), seq.clone()]);
+        }
+        self.counting
+            .exec_direct(
+                &format!("DELETE FROM v2_wrappers WHERE locator IN ({marks})"),
+                &args,
+            )
+            .map_err(RowsError::Storage)?;
+        self.write_values(
+            "INSERT OR IGNORE INTO v2_wrapper_deletes(locator,rotation_seq) VALUES",
+            &deletes,
+            "",
+            false,
+        )?;
+        let mut registers = self.registers()?;
+        let mismatch = (bytes > registers.used_bytes || bytes > registers.wrapper_bytes).then_some(
+            WrapperRefundMismatch {
+                retired_bytes: bytes,
+                used_bytes: registers.used_bytes,
+                wrapper_bytes: registers.wrapper_bytes,
+            },
+        );
+        // Drift in either counter must not veto a rotation. The caller reports
+        // the original values only if the transaction that fixes them commits.
+        registers.used_bytes = registers.used_bytes.saturating_sub(bytes);
+        registers.wrapper_bytes = registers.wrapper_bytes.saturating_sub(bytes);
+        self.apply_account_effect(&Effect::UpdateRegisters(registers))?;
+        if let Some(mismatch) = mismatch {
+            *self.wrapper_refund_mismatch.lock().unwrap() = Some(mismatch);
+        }
+        Ok(())
+    }
+
+    pub fn take_wrapper_refund_mismatch(&self) -> Option<WrapperRefundMismatch> {
+        self.wrapper_refund_mismatch.lock().unwrap().take()
+    }
+
+    fn save_wrapper_backfill(&self, next_seq: i64, current: Option<[u8; 32]>) -> R<()> {
+        self.counting.exec_direct(
+            "INSERT OR REPLACE INTO v2_wrapper_backfill(id,next_seq,current_locator) VALUES(1,?,?)",
+            &[next_seq.into(), current.map_or(SqlParam::Null, SqlParam::from)],
+        ).map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
+    /// Start at the newest record so the current locator is known before
+    /// touching any historical one, including a locator reused across epochs.
+    pub fn backfill_wrappers(&self) -> R<bool> {
+        #[derive(Deserialize)]
+        struct Progress {
+            next_seq: i64,
+            current_locator: Option<serde_bytes::ByteBuf>,
+        }
+        #[derive(Deserialize)]
+        struct Record {
+            seq: i64,
+            #[serde(with = "serde_bytes")]
+            wire: Vec<u8>,
+        }
+        let progress = self
+            .counting
+            .query_typed::<Progress>(
+                "SELECT next_seq,current_locator FROM v2_wrapper_backfill WHERE id=1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        let before = progress
+            .first()
+            .map_or(CONTROL_CHAIN_CAPACITY as i64, |p| p.next_seq);
+        if before == 0 {
+            return Ok(false);
+        }
+        let mut current = progress
+            .first()
+            .and_then(|p| p.current_locator.clone())
+            .map(|blob| fixed(blob.into_vec(), "current wrapper locator"))
+            .transpose()?;
+        let page = self.counting.query_typed::<Record>(
+            "SELECT seq,substr(wire,1,1048577) AS wire FROM v2_control_chain WHERE seq<? ORDER BY seq DESC LIMIT ?",
+            &[before.into(), SqlParam::Integer(WRAPPER_CLEANUP_PAGE as i64)],
+        ).map_err(RowsError::Storage)?;
+        let mut older = Vec::new();
+        for row in &page {
+            let record = engram_core::control::record_from_bytes(&row.wire)
+                .ok_or_else(|| RowsError::Storage("malformed stored control record".into()))?;
+            if let Some(locator) = chain_wrapper(record.body) {
+                match current {
+                    None => current = Some(locator),
+                    Some(latest) if latest != locator => older.push(locator),
+                    Some(_) => {}
+                }
+            }
+        }
+        self.retire_wrapper_rows(older, None)?;
+        let next = if page.len() == WRAPPER_CLEANUP_PAGE {
+            page.last().expect("full page").seq
+        } else {
+            0
+        };
+        self.save_wrapper_backfill(next, current)?;
+        Ok(next > 0)
+    }
+
+    pub fn wrapper_delete_page(&self, just_rotated: bool) -> R<Vec<[u8; 32]>> {
+        let sql = if just_rotated {
+            "SELECT locator FROM v2_wrapper_deletes WHERE rotation_seq=(SELECT MAX(seq) FROM v2_control_chain) ORDER BY locator LIMIT ?"
+        } else {
+            "SELECT locator FROM v2_wrapper_deletes ORDER BY locator LIMIT ?"
+        };
+        self.counting
+            .query_typed::<WrapperLocatorSql>(
+                sql,
+                &[SqlParam::Integer(WRAPPER_CLEANUP_PAGE as i64)],
+            )
+            .map_err(RowsError::Storage)?
+            .into_iter()
+            .map(|row| fixed(row.locator.clone(), "wrapper delete locator"))
+            .collect()
+    }
+
+    pub fn wrapper_work_pending(&self) -> R<bool> {
+        let rows = self.counting.query_typed::<V2CountSqlRow>(
+            "SELECT 1 AS count WHERE EXISTS(SELECT 1 FROM v2_wrapper_deletes) OR EXISTS(SELECT 1 FROM v2_wrapper_backfill WHERE next_seq>0)", &[],
+        ).map_err(RowsError::Storage)?;
+        Ok(!rows.is_empty())
+    }
+
+    pub fn wrapper_genesis_account(&self) -> R<[u8; 16]> {
+        #[derive(Deserialize)]
+        struct Genesis {
+            #[serde(with = "serde_bytes")]
+            wire: Vec<u8>,
+        }
+        let rows = self
+            .counting
+            .query_typed::<Genesis>(
+                "SELECT substr(wire,1,1048577) AS wire FROM v2_control_chain WHERE seq=0",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        if let Some(engram_core::control::ControlRecord {
+            body: engram_core::control::RecordBody::Genesis { account_id, .. },
+            ..
+        }) = rows
+            .first()
+            .and_then(|row| engram_core::control::record_from_bytes(&row.wire))
+        {
+            Ok(account_id)
+        } else {
+            Err(RowsError::Storage("wrapper account missing genesis".into()))
+        }
+    }
+
+    pub(super) fn ack_wrapper_deletes(&self, locators: &[[u8; 32]]) -> R<()> {
+        if !locators.is_empty() {
+            let marks = vec!["?"; locators.len()].join(",");
+            self.counting
+                .exec_direct(
+                    &format!("DELETE FROM v2_wrapper_deletes WHERE locator IN ({marks})"),
+                    &locators
+                        .iter()
+                        .copied()
+                        .map(SqlParam::from)
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(RowsError::Storage)?;
+        }
         Ok(())
     }
 

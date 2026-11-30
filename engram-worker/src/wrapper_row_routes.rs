@@ -239,7 +239,10 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
                 None
             };
             let effects = wrapper_effects(&*page, &account, &row, epochs)?;
-            page.apply(&effects)
+            page.apply(&effects)?;
+            // A new binding can reuse a locator whose old ownership was
+            // retired. The writer lock keeps an R2 delete from racing it.
+            page.ack_wrapper_deletes(&[row.locator])
         })
         .await;
     if let Err(error) = committed {
