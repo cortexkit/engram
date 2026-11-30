@@ -1,6 +1,7 @@
 //! The claim index and deadline migration runs before account dispatch.
 use super::*;
 use crate::rows_sql::{RowsError, R};
+use crate::v3::settlement;
 use engram_core::cloud::v3::decide::{MAX_RESERVATION_MS, SESSION_CLAIM_TTL_MS};
 
 pub(super) const INDEXES: &[(&str, &str)] = &[
@@ -27,17 +28,17 @@ pub(crate) fn activate_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, now: u64) 
         return Ok(false);
     }
     let floor = now.saturating_add(MAX_RESERVATION_MS.max(SESSION_CLAIM_TTL_MS));
-    prepare_claim_schema(rows, floor)?;
+    prepare_claim_schema(rows, floor, now)?;
     Ok(true)
 }
 
 /// A new incarnation cannot have outstanding receipts. On re-enrollment,
 /// the preceding purge must finish its late-upload drain before genesis.
 pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
-    prepare_claim_schema(rows, 0)
+    prepare_claim_schema(rows, 0, 0)
 }
 
-fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64) -> R<()> {
+fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64, now: u64) -> R<()> {
     let store = SqlStore::existing(rows);
     let storage = |error: Refusal| RowsError::Storage(format!("claim schema: {}", error.code()));
     // The high-water column is installed with its seed in the same transaction
@@ -53,6 +54,19 @@ fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64) -> R<()> {
         store
             .transaction(|| migrate_uncharged_bounds(&store))
             .map_err(storage)?;
+    }
+    // The previous scheduler could leave an idle account with terminal rows
+    // but no expiry task. Commit its deadline and the migration marker together.
+    if !has_column(&store, "v2_registers", "reservation_prune_seeded").map_err(storage)? {
+        rows.atomic(|| {
+            settlement::seed_reservation_pruning(rows, now)?;
+            store
+                .exec(
+                    "ALTER TABLE v2_registers ADD COLUMN reservation_prune_seeded INTEGER NOT NULL DEFAULT 1",
+                    &[],
+                )
+                .map_err(storage)
+        })?;
     }
     Ok(())
 }
@@ -199,6 +213,55 @@ mod tests {
     use super::*;
     use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
     use std::sync::Arc;
+
+    #[test]
+    fn legacy_terminal_reservation_arms_pruning_on_first_activation_only() {
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("claim schema test".into()))),
+        ));
+        rows.prepare_publish_schema().unwrap();
+        let store = SqlStore::existing(&rows);
+        for statement in SCHEMA {
+            store.exec(statement, &[]).unwrap();
+        }
+        let pub_id = [1; 16];
+        let expires_at = 100;
+        let prune_at = expires_at + 7 * 24 * 60 * 60 * 1_000;
+        store
+            .apply(&[
+                Effect::Registers(Registers::default()),
+                Effect::Reservation(Reservation {
+                    pub_id,
+                    device: [2; 16],
+                    state: ReservationState::Expired,
+                    expires_at,
+                    unspent: 0,
+                    sources: vec![],
+                }),
+            ])
+            .unwrap();
+        // The claim indexes and derived values are already upgraded, but the
+        // old scheduler dropped its task when the last reservation expired.
+        store.transaction(|| migrate(&store, 0)).unwrap();
+        store
+            .transaction(|| migrate_uncharged_bounds(&store))
+            .unwrap();
+        assert_eq!(rows.earliest_alarm_deadline().unwrap(), None);
+
+        assert!(activate_claim_schema(&rows, expires_at + 1).unwrap());
+        assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(prune_at));
+        let writes_after_upgrade = rows.counting().counters().snapshot().rows_written;
+        assert!(activate_claim_schema(&rows, expires_at + 2).unwrap());
+        assert_eq!(
+            rows.counting().counters().snapshot().rows_written,
+            writes_after_upgrade
+        );
+
+        settlement::expire_due(&rows, prune_at).unwrap();
+        assert!(store.reservation(pub_id).unwrap().is_none());
+        assert_eq!(rows.earliest_alarm_deadline().unwrap(), None);
+    }
 
     #[test]
     fn claim_schema_rolls_back_and_seeds_the_time_floor_only_once() {

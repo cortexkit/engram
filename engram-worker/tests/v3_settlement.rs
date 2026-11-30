@@ -600,6 +600,48 @@ fn cold_account_upgrades_claims_and_uncharged_before_its_first_request() {
 }
 
 #[test]
+fn idle_settlement_prunes_reservation_at_seven_day_boundary() {
+    const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+    const RESERVATIONS: &str = "SELECT state FROM v3_reservations";
+    const SETTLEMENT_DEADLINES: &str =
+        "SELECT deadline FROM v2_tasks WHERE kind IN (101, 102) ORDER BY deadline";
+
+    let mut a = Account::new();
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+    let expires_at = a.at + 60_000;
+    a.reserve(1, 10_000, expires_at);
+
+    // No publish traffic follows admission. Only alarm invocations advance the reservation.
+    a.at = expires_at;
+    a.run("PublishExpiry");
+    let prune_at = expires_at + SEVEN_DAYS_MS;
+    assert_eq!(a.sql(RESERVATIONS), vec![vec!["2"]]);
+    assert_eq!(
+        a.sql(SETTLEMENT_DEADLINES),
+        vec![vec![prune_at.to_string()]],
+        "the idle account must schedule its future prune"
+    );
+
+    a.at = prune_at - 1;
+    a.run("PublishExpiry");
+    assert_eq!(a.sql(RESERVATIONS), vec![vec!["2"]]);
+    assert_eq!(
+        a.sql(SETTLEMENT_DEADLINES),
+        vec![vec![prune_at.to_string()]]
+    );
+
+    a.at = prune_at;
+    a.run("PublishExpiry");
+    assert!(a.sql(RESERVATIONS).is_empty());
+    assert!(a.sql(SETTLEMENT_DEADLINES).is_empty());
+
+    a.at = prune_at + 1;
+    a.run("PublishExpiry");
+    assert!(a.sql(RESERVATIONS).is_empty());
+    assert!(a.sql(SETTLEMENT_DEADLINES).is_empty());
+}
+
+#[test]
 fn expiry_refunds_allotment_and_resolution_crash_retries_each_outcome_once() {
     let mut a = Account::new();
     let own = object(&a, 0x50, ObjectType::Manifest);
