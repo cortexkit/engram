@@ -1022,21 +1022,23 @@ fn cleanup_cells(acct: &Acct, live: u32) -> Vec<Cell> {
     // page replace 2, and mark pages. The budget includes room for schema setup.
     scan.gate("scan1000", 23 + pages, None, None, Some(1), None);
     // Claim/intent/confirm: registers 2, deletion batch 3, abandoned page
-    // delete 1 and task writes 3. Intent PUT plus the R2 batch delete cost A=2.
+    // delete 1 and task writes 3. The intent PUT and the R2 batch delete are
+    // two R2 Class A operations (A=2).
     deletion.gate("delete1000", 9, Some(3), None, Some(2), None);
     assert!(
         mark.rows_read <= 34 + 3 * pages,
         "mark reads grow only with BLOB pages"
     );
     // The indexed uncharged range has two seeks: the predecessor and the
-    // first_id interval. MIN(deadline) also reads one more scheduling row
-    // with the retired agent-sync cleanup task in the runnable inventory.
+    // first_id interval. The alarm rearm's indexed MIN(deadline) also reads the
+    // row of the background task that drops the tables of the removed
+    // agent-move record service; it stays scheduled until they are gone.
     assert!(
         scan.rows_read <= 85 + 6 * pages,
         "one 1000-key page plus bounded set-page reads"
     );
     // Each of the three delete requests runs the indexed MIN(deadline) rearm,
-    // which reads one additional row with retired agent-sync cleanup enabled.
+    // which also reads the scheduled row of the retired-table cleanup task.
     assert!(
         deletion.rows_read <= 105 + 2 * pages,
         "deletion reads grow only with BLOB pages"
@@ -1291,7 +1293,8 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
     // batch, directory, and ancestry header.
     cycle.gate("session flush", 20, Some(2), Some(4), Some(2), None);
     // The indexed MIN(deadline) alarm rearm on claim and CAS each reads one
-    // more row with the retired agent-sync cleanup task in the runnable inventory.
+    // more row: the scheduled task that drops the removed agent-move record
+    // service's tables.
     assert!(
         cycle.rows_read <= 60,
         "session reads are independent of unrelated generations"
