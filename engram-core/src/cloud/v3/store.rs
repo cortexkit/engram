@@ -79,6 +79,14 @@ pub struct Generation {
     pub floors: BTreeSet<Id>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationFloorOwner {
+    pub key: GenerationKey,
+    pub state: GenerationState,
+    pub manifest: Id,
+    pub floors: BTreeSet<Id>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReservationState {
     Open,
@@ -264,6 +272,13 @@ pub trait Store {
     fn owner_batches(&self, domain: Domain, owner: Id) -> Result<Vec<Batch>>;
     fn event_batches(&self) -> Result<Vec<Batch>>;
     fn generation(&self, key: GenerationKey) -> Result<Option<Generation>>;
+    /// Active floors (including non-overlapping entries) of the generations on
+    /// `device` that own at least one entry in `entries`. Does not load closures.
+    fn generation_floor_owners(
+        &self,
+        device: Id,
+        entries: &BTreeSet<Id>,
+    ) -> Result<Vec<GenerationFloorOwner>>;
     fn generations(&self) -> Result<Vec<Generation>>;
     fn head(&self, device: Id) -> Result<Option<Id>>;
     fn lease(&self, device: Id) -> Result<Option<Lease>>;
@@ -373,6 +388,11 @@ pub enum Effect {
         open: BTreeSet<BatchKey>,
     },
     Generation(Generation),
+    /// Displace these entries without changing the generation's closure or metadata.
+    RemoveGenerationFloors {
+        key: GenerationKey,
+        entries: BTreeSet<Id>,
+    },
     Head(Id, Id),
     Container(Container),
     Index(Id, Index),
@@ -445,6 +465,14 @@ impl MemStore {
                 }
                 Effect::Generation(g) => {
                     next.generations.insert(g.key, g);
+                }
+                Effect::RemoveGenerationFloors { key, entries } => {
+                    let g = next.generations.get_mut(&key).ok_or(Refusal::SetCorrupt)?;
+                    for entry in entries {
+                        if !g.floors.remove(&entry) {
+                            return Err(Refusal::SetCorrupt);
+                        }
+                    }
                 }
                 Effect::Head(d, id) => {
                     next.heads.insert(d, id);
@@ -566,6 +594,32 @@ impl Store for MemStore {
     }
     fn generation(&self, key: GenerationKey) -> Result<Option<Generation>> {
         Ok(self.generations.get(&key).cloned())
+    }
+    fn generation_floor_owners(
+        &self,
+        device: Id,
+        entries: &BTreeSet<Id>,
+    ) -> Result<Vec<GenerationFloorOwner>> {
+        if entries.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(self
+            .generations
+            .range(
+                GenerationKey { device, rank: 0 }..=GenerationKey {
+                    device,
+                    rank: u64::MAX,
+                },
+            )
+            .map(|(_, g)| g)
+            .filter(|g| !g.floors.is_disjoint(entries))
+            .map(|g| GenerationFloorOwner {
+                key: g.key,
+                state: g.state,
+                manifest: g.manifest,
+                floors: g.floors.clone(),
+            })
+            .collect())
     }
     fn generations(&self) -> Result<Vec<Generation>> {
         Ok(self.generations.values().cloned().collect())

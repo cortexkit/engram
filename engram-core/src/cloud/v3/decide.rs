@@ -462,14 +462,11 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
     p.unspent = 0;
     p.state = ReservationState::Committed;
     let mut effects = vec![];
-    for mut old in s.generations()? {
-        if old.key.device == g.key.device {
-            let before = old.floors.len();
-            old.floors.retain(|entry| !g.floors.contains(entry));
-            if old.floors.len() != before {
-                effects.push(Effect::Generation(old));
-            }
-        }
+    for old in s.generation_floor_owners(g.key.device, &g.floors)? {
+        effects.push(Effect::RemoveGenerationFloors {
+            key: old.key,
+            entries: old.floors.intersection(&g.floors).copied().collect(),
+        });
     }
     effects.extend([
         Effect::Registers(r),

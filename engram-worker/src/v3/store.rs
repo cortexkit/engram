@@ -27,6 +27,8 @@ mod cleanup;
 #[cfg(test)]
 mod cleanup_tests;
 #[cfg(test)]
+mod commit_floors_tests;
+#[cfg(test)]
 mod memory_tests;
 mod stream;
 #[cfg(test)]
@@ -780,6 +782,13 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         .map(|g| super::retention::overlay_generation(self.rows, g))
         .transpose()
     }
+    fn generation_floor_owners(
+        &self,
+        device: Id,
+        entries: &BTreeSet<Id>,
+    ) -> Result<Vec<GenerationFloorOwner>> {
+        super::retention::generation_floor_owners(self.rows, device, entries)
+    }
     fn generations(&self) -> Result<Vec<Generation>> {
         self.pages(
             "v3_generations",
@@ -1144,6 +1153,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             for effect in effects {
                 match effect {
                     Effect::Candidate(_)|Effect::RemoveCandidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates=>{}
+                    Effect::RemoveGenerationFloors { .. } => {} // Already coalesced into v3_floors.
                     Effect::Uncharged(id, at) => { uncharged.insert(*id, Some(*at)); }
                     Effect::RemoveUncharged(id) => { uncharged.insert(*id, None); }
                     Effect::Mark(mark)=>{
@@ -1290,7 +1300,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 self.exec("INSERT INTO v3_deletion_batches(epoch,seq,batch_id,state,members,bytes,decremented,deleted_at) VALUES(?,0,?,?,?,?,?,?) ON CONFLICT(epoch,seq) DO UPDATE SET batch_id=excluded.batch_id,state=excluded.state,members=excluded.members,bytes=excluded.bytes,decremented=excluded.decremented,deleted_at=excluded.deleted_at",&[blob(d.batch_id),blob(d.batch_id),SqlParam::Integer(match d.state{DeleteState::Claimed=>0,DeleteState::IntentWritten=>1,DeleteState::Deleted=>2}),blob(payload),number(bytes)?,SqlParam::Integer(i64::from(d.decremented)),d.deleted_at.map_or(Ok(SqlParam::Null),number)?])
             }
             Effect::RemoveDeletion(id)=>self.delete_records("v3_deletion_batches","members","epoch=? AND seq=0",&[blob(id)]),
-            Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)|Effect::MarkReset|Effect::MarkChunk {..}|Effect::MarkStored {..}=>unreachable!("chunk effects are coalesced by apply"),
+            Effect::RemoveGenerationFloors {..}|Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)|Effect::MarkReset|Effect::MarkChunk {..}|Effect::MarkStored {..}=>unreachable!("coalesced effects are handled by apply"),
         }
     }
 }

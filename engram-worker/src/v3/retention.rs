@@ -405,6 +405,74 @@ struct StateRow {
     state: u8,
     quarantined_at: Option<u64>,
 }
+
+fn generation_state(
+    state: u8,
+    quarantined_at: Option<u64>,
+) -> std::result::Result<GenerationState, Refusal> {
+    Ok(match state {
+        0 => GenerationState::Retained,
+        1 => GenerationState::Quarantined(quarantined_at.ok_or(Refusal::SetCorrupt)?),
+        2 => GenerationState::Retired,
+        3 => GenerationState::Removing,
+        _ => return Err(Refusal::SetCorrupt),
+    })
+}
+
+pub(crate) fn generation_floor_owners<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    entries: &BTreeSet<Id>,
+) -> std::result::Result<Vec<GenerationFloorOwner>, Refusal> {
+    if entries.is_empty() {
+        return Ok(vec![]);
+    }
+    let current = floors(rows, device).map_err(|_| Refusal::SetCorrupt)?;
+    let mut owners: BTreeMap<u64, BTreeSet<Id>> = entries
+        .iter()
+        .filter_map(|entry| current.get(entry))
+        .filter(|floor| floor.captured != floor.released)
+        .map(|floor| (floor.captured, BTreeSet::new()))
+        .collect();
+    if owners.is_empty() {
+        return Ok(vec![]);
+    }
+    // Keep the full active floor projection of just the ranks being displaced.
+    for (entry, floor) in current {
+        if floor.captured != floor.released {
+            if let Some(entries) = owners.get_mut(&floor.captured) {
+                entries.insert(entry);
+            }
+        }
+    }
+    #[derive(Deserialize)]
+    struct OwnerRow {
+        #[serde(with = "serde_bytes")]
+        manifest_id: Vec<u8>,
+        state: u8,
+        quarantined_at: Option<u64>,
+    }
+    owners
+        .into_iter()
+        .map(|(rank, floors)| {
+            let row = query::<_, OwnerRow>(
+                rows,
+                "SELECT manifest_id,state,quarantined_at FROM v3_generations WHERE device=? AND rank=?",
+                &[blob(device), number(rank).map_err(|_| Refusal::SetCorrupt)?],
+            )
+            .map_err(|_| Refusal::SetCorrupt)?
+            .pop()
+            .ok_or(Refusal::SetCorrupt)?;
+            Ok(GenerationFloorOwner {
+                key: GenerationKey { device, rank },
+                state: generation_state(row.state, row.quarantined_at)?,
+                manifest: row.manifest_id.try_into().map_err(|_| Refusal::SetCorrupt)?,
+                floors,
+            })
+        })
+        .collect()
+}
+
 /// Mutable retention metadata is outside the immutable set BLOB, so transitions
 /// change one row instead of rewriting all the generation's chunks.
 pub(crate) fn overlay_generation<B: SqlBackend>(
@@ -422,13 +490,7 @@ pub(crate) fn overlay_generation<B: SqlBackend>(
     .map_err(|_| Refusal::SetCorrupt)?
     .pop()
     .ok_or(Refusal::SetCorrupt)?;
-    generation.state = match state.state {
-        0 => GenerationState::Retained,
-        1 => GenerationState::Quarantined(state.quarantined_at.ok_or(Refusal::SetCorrupt)?),
-        2 => GenerationState::Retired,
-        3 => GenerationState::Removing,
-        _ => return Err(Refusal::SetCorrupt),
-    };
+    generation.state = generation_state(state.state, state.quarantined_at)?;
     generation.floors = floors(rows, generation.key.device)
         .map_err(|_| Refusal::SetCorrupt)?
         .into_iter()
@@ -438,35 +500,54 @@ pub(crate) fn overlay_generation<B: SqlBackend>(
     Ok(generation)
 }
 
-/// Generation effects carry the current floor projection, but immutable set
-/// payloads do not. Coalesce the projections into one row write per device.
+/// Coalesce floor removals and generation projections into one row write per device.
 pub(crate) fn generation_effect_floors<B: SqlBackend>(
     rows: &SqlRows<B>,
     effects: &[engram_core::cloud::v3::store::Effect],
 ) -> std::result::Result<(), Refusal> {
+    use engram_core::cloud::v3::store::Effect as StoreEffect;
     let mut devices = BTreeMap::<Id, (Floors, Floors)>::new();
     for effect in effects {
-        if let engram_core::cloud::v3::store::Effect::Generation(g) = effect {
-            if let std::collections::btree_map::Entry::Vacant(entry) = devices.entry(g.key.device) {
-                let current = floors(rows, g.key.device).map_err(|_| Refusal::SetCorrupt)?;
-                entry.insert((current.clone(), current));
+        let key = match effect {
+            StoreEffect::Generation(g) => g.key,
+            StoreEffect::RemoveGenerationFloors { key, .. } => *key,
+            _ => continue,
+        };
+        let (_, current) = match devices.entry(key.device) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let current = floors(rows, key.device).map_err(|_| Refusal::SetCorrupt)?;
+                entry.insert((current.clone(), current))
             }
-            let (_, current) = devices.get_mut(&g.key.device).ok_or(Refusal::SetCorrupt)?;
-            for (entry, floor) in current.iter_mut() {
-                if floor.captured == g.key.rank && !g.floors.contains(entry) {
-                    floor.released = g.key.rank;
+        };
+        match effect {
+            StoreEffect::RemoveGenerationFloors { entries, .. } => {
+                for entry in entries {
+                    let floor = current
+                        .get_mut(entry)
+                        .filter(|f| f.captured == key.rank && f.released != f.captured)
+                        .ok_or(Refusal::SetCorrupt)?;
+                    floor.released = key.rank;
                 }
             }
-            for entry in &g.floors {
-                let floor = current.entry(*entry).or_default();
-                if floor.captured > g.key.rank {
-                    return Err(Refusal::SetCorrupt);
+            StoreEffect::Generation(g) => {
+                for (entry, floor) in current.iter_mut() {
+                    if floor.captured == key.rank && !g.floors.contains(entry) {
+                        floor.released = key.rank;
+                    }
                 }
-                floor.captured = g.key.rank;
-                if floor.released == g.key.rank {
-                    floor.released = 0;
+                for entry in &g.floors {
+                    let floor = current.entry(*entry).or_default();
+                    if floor.captured > key.rank {
+                        return Err(Refusal::SetCorrupt);
+                    }
+                    floor.captured = key.rank;
+                    if floor.released == key.rank {
+                        floor.released = 0;
+                    }
                 }
             }
+            _ => unreachable!("only generation floor effects were selected"),
         }
     }
     for (device, (before, current)) in devices {
