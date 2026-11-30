@@ -209,8 +209,9 @@ impl Overlap {
         seq: u64,
         raw: &[u8],
     ) -> rusqlite::Result<()> {
-        let frame =
-            engram_core::session_index::parse_record_frame(raw).map_err(|_| overlap_conflict())?;
+        let Some(frame) = parse_unindexed_wal_frame(raw)? else {
+            return Ok(());
+        };
         if frame.stream != item.stream {
             return Ok(());
         }

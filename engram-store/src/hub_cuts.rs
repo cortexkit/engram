@@ -1847,12 +1847,27 @@ fn drop_receiver_protections(conn: &rusqlite::Connection, id: [u8; 16]) -> rusql
     Ok(())
 }
 
+fn parse_unindexed_wal_frame(
+    raw: &[u8],
+) -> rusqlite::Result<Option<engram_core::session_index::RecordFrame<'_>>> {
+    use engram_core::session_index::{parse_record_frame, RECORD_MAGIC};
+
+    // Older WAL rows can hold unframed bytes that are not part of a stream.
+    // Once the magic is present, a malformed frame is conflicting history.
+    if !raw.starts_with(RECORD_MAGIC) {
+        return Ok(None);
+    }
+    parse_record_frame(raw)
+        .map(Some)
+        .map_err(|_| store_conflict("cut_import_conflict"))
+}
+
 fn visit_unindexed_wal(
     conn: &rusqlite::Connection,
     session: [u8; 16],
     mut visit: impl FnMut(u64, engram_core::session_index::RecordFrame<'_>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    // Unindexed WAL rows still count as local history and must be compared.
+    // Unindexed record frames still count as local stream history.
     let mut q = conn.prepare_cached(
         "SELECT w.seq,w.bytes FROM session_wal_records w WHERE w.session_ref=?1
          AND NOT EXISTS (SELECT 1 FROM session_record_index i WHERE i.session_ref=w.session_ref AND i.seq=w.seq)",
@@ -1860,9 +1875,9 @@ fn visit_unindexed_wal(
     let mut rows = q.query(params![session])?;
     while let Some(row) = rows.next()? {
         let raw: Vec<u8> = row.get(1)?;
-        let frame = engram_core::session_index::parse_record_frame(&raw)
-            .map_err(|_| store_conflict("cut_import_conflict"))?;
-        visit(get_unsigned(row, 0)?, frame)?;
+        if let Some(frame) = parse_unindexed_wal_frame(&raw)? {
+            visit(get_unsigned(row, 0)?, frame)?;
+        }
     }
     Ok(())
 }
@@ -2273,6 +2288,118 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    const MOVE_BACK_CUT: [u8; 16] = [9; 16];
+    const MOVE_BACK_SESSION: [u8; 16] = [7; 16];
+    const MOVE_BACK_TOKEN: &str = "1111111111111111111111";
+    const MOVE_BACK_PAYLOAD: &[u8] = b"returned";
+    const MOVE_BACK_RECORDS: &[(u64, u64)] = &[(2, MOVE_BACK_PAYLOAD.len() as u64)];
+    const LEGACY_WAL: &[u8] = b"unframed local history";
+
+    fn move_back_fixture(name: &str) -> (TestStore, EngramStore, HubImportItem<'static>) {
+        let dir = TestStore::new(name);
+        let store = EngramStore::open(&dir.descriptor()).unwrap();
+        store
+            .start_hub_takeover(
+                MOVE_BACK_CUT,
+                &HubTakeoverRequest {
+                    author: [1; 16],
+                    manifest_sha256: [2; 32],
+                    sealed_key: [3; 80],
+                },
+                [6; 16],
+            )
+            .unwrap();
+        let mut digest = RunningSha256::new();
+        digest.update(MOVE_BACK_PAYLOAD);
+        let item = HubImportItem {
+            index: 0,
+            session_ref: MOVE_BACK_SESSION,
+            stream: "stdout",
+            end_offset: MOVE_BACK_PAYLOAD.len() as u64,
+            digest: digest.finish(),
+            floor: 0,
+            chaining: RunningSha256::new().chaining_value(),
+            tail: &[],
+            records: MOVE_BACK_RECORDS,
+            seq_head: 2,
+        };
+        (dir, store, item)
+    }
+
+    fn seed_move_back_wal(store: &EngramStore, raw: &[u8]) {
+        store
+            .inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,1,?2)",
+                    params![MOVE_BACK_SESSION, raw],
+                )
+            })
+            .unwrap();
+    }
+
+    fn corrupt_move_back_record(item: &HubImportItem<'_>) -> Vec<u8> {
+        let mut raw =
+            engram_core::session_index::encode_record_frame(item.stream, 0, b"lost").unwrap();
+        raw.truncate(raw.len() - 1);
+        raw
+    }
+
+    fn assert_move_back_conflict(error: EngramStoreError) {
+        assert!(
+            matches!(&error, EngramStoreError::Conflict(conflict) if conflict.reason == "cut_import_conflict"),
+            "expected cut_import_conflict, got {error}"
+        );
+    }
+
+    #[test]
+    fn move_back_manifest_ignores_only_unframed_wal() {
+        let (_dir, store, item) = move_back_fixture("manifest-move-back-wal");
+        let install = || {
+            store.install_hub_manifest(MOVE_BACK_CUT, std::slice::from_ref(&item), MOVE_BACK_TOKEN)
+        };
+
+        seed_move_back_wal(&store, &corrupt_move_back_record(&item));
+        assert_move_back_conflict(install().expect_err("corrupt frame must refuse the manifest"));
+
+        seed_move_back_wal(&store, LEGACY_WAL);
+        assert_eq!(
+            install().expect("unframed WAL must not block manifest installation"),
+            HubManifestInstall::Ready
+        );
+    }
+
+    #[test]
+    fn move_back_import_ignores_only_unframed_wal() {
+        let (_dir, store, item) = move_back_fixture("import-move-back-wal");
+        assert_eq!(
+            store
+                .install_hub_manifest(MOVE_BACK_CUT, std::slice::from_ref(&item), MOVE_BACK_TOKEN)
+                .unwrap(),
+            HubManifestInstall::Ready
+        );
+
+        // Seed after installing the manifest to exercise the separate import check.
+        let import = || {
+            store.import_hub_takeover_stream(MOVE_BACK_CUT, &item, MOVE_BACK_TOKEN, 128, || {
+                Ok(MOVE_BACK_PAYLOAD)
+            })
+        };
+        seed_move_back_wal(&store, &corrupt_move_back_record(&item));
+        assert_move_back_conflict(import().expect_err("corrupt frame must refuse stream import"));
+
+        seed_move_back_wal(&store, LEGACY_WAL);
+        assert!(import().expect("unframed WAL must not block stream import"));
+        assert_eq!(
+            store.hub_takeover(MOVE_BACK_CUT).unwrap().unwrap().imported,
+            [true]
+        );
+        assert_eq!(
+            store.read_session_wal(MOVE_BACK_SESSION, 1, 1).unwrap(),
+            LEGACY_WAL
+        );
     }
 
     fn assert_hub_work(store: &EngramStore) {
