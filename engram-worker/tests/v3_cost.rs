@@ -397,6 +397,45 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
 }
 
 #[test]
+fn wrapper_retirement_clamps_underfunded_refund_and_logs_once() {
+    let Some(runtime) = runtime_or_skip() else {
+        return;
+    };
+    let mut harness = WorkerHarness::start(runtime, &[]).unwrap();
+    let mut acct = open(&harness, [0x83; 16], [0x53; 32]);
+    let genesis = [0x24; 32];
+    let current = [0x64; 32];
+    for (locator, len) in [(genesis, 81), (current, 110)] {
+        let response = wrapper_put(&acct, locator, &wrapper_wire(len));
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    }
+
+    harness
+        .with_worker_stopped(|persist| {
+            let (db, _) = engram_worker_harness::open_account_do(persist, acct.id)?;
+            db.execute(
+                "UPDATE v2_registers SET used_bytes=23,wrapper_bytes=13 WHERE id=1",
+                [],
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let rotation = wrapper_rotate(&acct, acct.head, 1, 1, current);
+    append_wrapper_rotation(&mut acct, &rotation);
+    assert_eq!(wrapper_get(&acct, genesis).status(), 404);
+    assert_eq!(wrapper_get(&acct, current).status(), 200);
+    wrapper_alarm(&acct);
+
+    let logs = harness.logs();
+    assert_eq!(logs.matches("engram_wrapper_refund_mismatch").count(), 1);
+    assert!(logs.contains(
+        r#"{"engram_wrapper_refund_mismatch":1,"retired_bytes":81,"used_bytes":23,"wrapper_bytes":13}"#
+    ));
+    assert_eq!(wrapper_sql(&mut harness, &acct), (0, 0, 1, 0));
+}
+
+#[test]
 fn wrapper_retirement_backfills_fenced_pages_and_keeps_a_reused_current_locator() {
     let Some(runtime) = runtime_or_skip() else {
         return;

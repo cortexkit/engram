@@ -1007,6 +1007,13 @@ pub struct SqlRows<B: SqlBackend> {
     counting: CountingSql<B>,
     schema_ready: Arc<std::sync::atomic::AtomicBool>,
     fence_registers: Arc<Mutex<Option<(u64, V2RegistersSqlRow)>>>,
+    wrapper_refund_mismatch: Mutex<Option<WrapperRefundMismatch>>,
+}
+
+pub struct WrapperRefundMismatch {
+    pub retired_bytes: u64,
+    pub used_bytes: u64,
+    pub wrapper_bytes: u64,
 }
 
 /// One register snapshot shared by the numeric counts and detailed v3 state.
@@ -1082,6 +1089,7 @@ impl<B: SqlBackend> SqlRows<B> {
             product_test_clock: false,
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_registers: Arc::new(Mutex::new(None)),
+            wrapper_refund_mismatch: Mutex::new(None),
         }
     }
 
@@ -1343,6 +1351,7 @@ impl<B: SqlBackend> SqlRows<B> {
             product_meters: self.product_meters,
             product_test_clock: self.product_test_clock,
             fence_registers: Arc::new(Mutex::new(None)),
+            wrapper_refund_mismatch: Mutex::new(None),
             // Forks can be rolled back by an outer storage transaction; do not
             // publish their schema-readiness guesses to the parent instance.
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -1863,14 +1872,26 @@ impl<B: SqlBackend> SqlRows<B> {
             false,
         )?;
         let mut registers = self.registers()?;
-        let refund = |total: u64| {
-            total
-                .checked_sub(bytes)
-                .ok_or_else(|| RowsError::Storage("retired wrapper exceeds accounted bytes".into()))
-        };
-        registers.used_bytes = refund(registers.used_bytes)?;
-        registers.wrapper_bytes = refund(registers.wrapper_bytes)?;
-        self.apply_account_effect(&Effect::UpdateRegisters(registers))
+        let mismatch = (bytes > registers.used_bytes || bytes > registers.wrapper_bytes).then_some(
+            WrapperRefundMismatch {
+                retired_bytes: bytes,
+                used_bytes: registers.used_bytes,
+                wrapper_bytes: registers.wrapper_bytes,
+            },
+        );
+        // Drift in either counter must not veto a rotation. The caller reports
+        // the original values only if the transaction that fixes them commits.
+        registers.used_bytes = registers.used_bytes.saturating_sub(bytes);
+        registers.wrapper_bytes = registers.wrapper_bytes.saturating_sub(bytes);
+        self.apply_account_effect(&Effect::UpdateRegisters(registers))?;
+        if let Some(mismatch) = mismatch {
+            *self.wrapper_refund_mismatch.lock().unwrap() = Some(mismatch);
+        }
+        Ok(())
+    }
+
+    pub fn take_wrapper_refund_mismatch(&self) -> Option<WrapperRefundMismatch> {
+        self.wrapper_refund_mismatch.lock().unwrap().take()
     }
 
     fn save_wrapper_backfill(&self, next_seq: i64, current: Option<[u8; 32]>) -> R<()> {

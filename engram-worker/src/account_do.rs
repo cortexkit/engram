@@ -2040,8 +2040,11 @@ impl EngramAccountDo {
         T: 'static,
         F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
     {
+        let work = move |page: &mut rows_sql::SqlRows<B>| -> rows_sql::R<_> {
+            Ok((work(page)?, page.take_wrapper_refund_mismatch()))
+        };
         #[cfg(target_arch = "wasm32")]
-        {
+        let (value, mismatch) = {
             let outcome = std::rc::Rc::new(RefCell::new(None));
             let captured = std::rc::Rc::clone(&outcome);
             let mut write_rows = rows.fork();
@@ -2075,18 +2078,25 @@ impl EngramAccountDo {
                 })
                 .await;
             let result = outcome.borrow_mut().take();
-            rows_sql::transaction_outcome(transaction.map_err(|error| error.to_string()), result)
-        }
+            rows_sql::transaction_outcome(transaction.map_err(|error| error.to_string()), result)?
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        let (value, mismatch) = {
             let _ = ownership;
             let mut write_rows = rows.fork();
             if wipe_fence {
                 write_rows.with_backup_wipe_fence(work)
             } else {
                 work(&mut write_rows)
-            }
+            }?
+        };
+        if let Some(mismatch) = mismatch {
+            crate::do_rows::log_line(&format!(
+                "{{\"engram_wrapper_refund_mismatch\":1,\"retired_bytes\":{},\"used_bytes\":{},\"wrapper_bytes\":{}}}",
+                mismatch.retired_bytes, mismatch.used_bytes, mismatch.wrapper_bytes
+            ));
         }
+        Ok(value)
     }
 }
 
