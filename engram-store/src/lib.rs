@@ -4845,7 +4845,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
         stream: &str,
-        from_offset: u64,
+        from_offset: impl Into<Option<u64>>,
         payload_len: u64,
         authorized: impl FnOnce(Option<u64>) -> bool,
         frame: impl Fn(u64) -> Result<Vec<u8>, String>,
@@ -4871,7 +4871,7 @@ impl EngramStore {
                 conn,
                 session_ref,
                 stream,
-                Some(from_offset),
+                from_offset.into(),
                 payload_len,
                 &frame,
             )

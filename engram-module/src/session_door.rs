@@ -1148,26 +1148,31 @@ fn lease_admits(lease: LeaseState) -> Result<bool> {
 
 #[cfg(test)]
 thread_local! {
-    /// Runs in `admit_locally` after its own checks and before the store
+    /// Runs in `append_admitted_record` after its own checks and before the store
     /// append, to model a caller paused between the two.
     pub(crate) static ADMIT_BEFORE_APPEND: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
 }
 
-/// Admit one record using local store work only, under the session's handoff
-/// fence and without the upload lane, so an admit never waits for a writer
-/// pass. The cut fence, the stream offset and the writable lease are checked
-/// first for the error a caller sees, then again inside the append
-/// transaction, which is what makes them binding. Returns `None`, having
-/// appended nothing, when the lease must first be acquired or resumed from
-/// the cloud.
-fn admit_locally(
+pub(crate) struct AdmittedRecord {
+    pub(crate) seq: u64,
+    pub(crate) end_offset: u64,
+    cloud_backup: bool,
+}
+
+/// Admit one record under the session's handoff fence without taking the upload
+/// lane, so participants with a live grant need not wait for a writer pass.
+/// Recheck the cut fence, the requested offset (if any) and lease authority in
+/// the append transaction. Return `None` without appending if the lease must
+/// first be acquired or resumed from the cloud.
+pub(crate) fn append_admitted_record<T>(
     state: &EngramState,
     session_ref: [u8; 16],
     stream: &str,
-    from: u64,
+    from: Option<u64>,
     bytes: &[u8],
-) -> Result<Option<Value>> {
+    on_append: impl FnOnce(AdmittedRecord) -> Result<T>,
+) -> Result<Option<T>> {
     let fence = state.session_handoff_fence_for(session_ref);
     let _fence = fence.lock().unwrap_or_else(|error| {
         eprintln!("engram: recovering poisoned session handoff fence");
@@ -1180,14 +1185,16 @@ fn admit_locally(
             json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&id)}),
         );
     }
-    let end = store
-        .session_stream_offsets(session_ref)
-        .map_err(storage)?
-        .get(stream)
-        .copied()
-        .unwrap_or(0);
-    if from != end {
-        return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
+    if let Some(from) = from {
+        let end = store
+            .session_stream_offsets(session_ref)
+            .map_err(storage)?
+            .get(stream)
+            .copied()
+            .unwrap_or(0);
+        if from != end {
+            return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
+        }
     }
     // A cold enrollment read can consult the vault. Read first, then under
     // the shared fence prove that the enrollment has not changed since the
@@ -1239,10 +1246,14 @@ fn admit_locally(
     };
     drop(enrollment_fence);
     match append.map_err(storage)? {
-        DoorAppend::Record(SessionRecordAppend::Appended { .. }) => {
-            let (end, cloud) = stream_offsets(state, session_ref, stream, cloud_backup)?;
-            Ok(Some(json!({"durableOffset":end,"cloudOffset":cloud})))
-        }
+        DoorAppend::Record(SessionRecordAppend::Appended {
+            seq, end_offset, ..
+        }) => on_append(AdmittedRecord {
+            seq,
+            end_offset,
+            cloud_backup,
+        })
+        .map(Some),
         DoorAppend::Record(SessionRecordAppend::OffsetMismatch { expected_offset }) => {
             Err(json!({"error":"offset_mismatch","expectedOffset":expected_offset}))
         }
@@ -1258,6 +1269,19 @@ fn admit_locally(
         // Leave recovery to the next call; the failed append changed no state.
         DoorAppend::AuthorityLapsed => Err(refusal("lease_acquiring")),
     }
+}
+
+fn admit_locally(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    from: u64,
+    bytes: &[u8],
+) -> Result<Option<Value>> {
+    append_admitted_record(state, session_ref, stream, Some(from), bytes, |record| {
+        let (end, cloud) = stream_offsets(state, session_ref, stream, record.cloud_backup)?;
+        Ok(json!({"durableOffset":end,"cloudOffset":cloud}))
+    })
 }
 
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {

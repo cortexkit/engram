@@ -1,5 +1,17 @@
 use crate::*;
 
+fn operator_admit_error(error: serde_json::Value) -> (String, String) {
+    let code = error["error"].as_str().unwrap_or("unavailable").to_owned();
+    (code, error.to_string())
+}
+
+fn operator_offset_mismatch(stream: &str, offset: impl serde::Serialize) -> (String, String) {
+    (
+        "offset_mismatch".into(),
+        json!({"expectedOffset": offset, "stream": stream}).to_string(),
+    )
+}
+
 impl EngramState {
     pub(crate) fn session_ref(params: &serde_json::Value) -> Result<[u8; 16], (String, String)> {
         params
@@ -25,24 +37,24 @@ impl EngramState {
         // under its own code: reading it as "not enrolled" would skip the
         // device-lease check below, admitting bytes to a session another
         // device may hold, and would mark the session `cloud_unconfigured`.
-        match (self.enrollment_checked()?, self.cloud_target(params)) {
+        let enrollment = self.enrollment_checked()?;
+        let target = self.cloud_target(params);
+        let wal_bytes = params.get("walBytes").and_then(serde_json::Value::as_str);
+        match (&enrollment, &target) {
             (Some(ks), Some(target)) => {
-                target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
-                session_door::require_admit_lease(self, session_ref, Some(target)).map_err(
-                    |error| {
-                        (
-                            error["error"].as_str().unwrap_or("unavailable").into(),
-                            error.to_string(),
-                        )
-                    },
-                )?;
+                target.ensure_worker_token(ks).map_err(cloud_route_error)?;
+                if wal_bytes.is_none() {
+                    session_door::require_admit_lease(self, session_ref, Some(target.clone()))
+                        .map_err(operator_admit_error)?;
+                }
             }
             (Some(ks), None)
-                if !session::device_lease::admits(
-                    ks.account_id,
-                    ks.device_pseudonym,
-                    session_ref,
-                ) =>
+                if wal_bytes.is_none()
+                    && !session::device_lease::admits(
+                        ks.account_id,
+                        ks.device_pseudonym,
+                        session_ref,
+                    ) =>
             {
                 return Err((
                     "lease_acquiring".into(),
@@ -51,6 +63,100 @@ impl EngramState {
             }
             _ => {}
         }
+        let stream = params.get("stream").map_or(Ok("host"), |value| {
+            value
+                .as_str()
+                .ok_or(("invalid_request".into(), "stream must be a string".into()))
+        })?;
+        if stream.starts_with("reserved:") {
+            return Err((
+                "invalid_request".into(),
+                format!("operator admission refuses stream label {stream}"),
+            ));
+        }
+        let local_end = store
+            .session_wal_watermark(session_ref)
+            .map_err(store_error)?;
+        let offset = store
+            .session_stream_offsets(session_ref)
+            .map_err(store_error)?
+            .get(stream)
+            .copied()
+            .unwrap_or(0);
+        let from = params.get("fromOffset").and_then(serde_json::Value::as_u64);
+        if params.get("fromOffset").is_some()
+            && (from.is_none() || (wal_bytes.is_none() && from != Some(offset)))
+        {
+            return Err(operator_offset_mismatch(stream, offset));
+        }
+        let (admitted_wal_seq, durable_offset) = if let Some(encoded) = wal_bytes {
+            let bytes = hex_decode(encoded).ok_or((
+                "invalid_request".into(),
+                "walBytes must be hexadecimal".into(),
+            ))?;
+            // Producer records are length-framed by engram; opaque payloads
+            // need not be self-delimiting for another device to replay them.
+            let record = session::records::Record {
+                stream: stream.into(),
+                offset,
+                bytes,
+            };
+            let encoded = session::records::encode(&record)
+                .map_err(|error| ("invalid_request".into(), error))?;
+            if encoded.len() > session::writer::MAX_RECORD_BYTES {
+                return Err((
+                    "record_too_large".into(),
+                    "record exceeds the slab plaintext ceiling".into(),
+                ));
+            }
+            let acquiring = || {
+                (
+                    "lease_acquiring".into(),
+                    "a current-term cloud bind is required before admission".into(),
+                )
+            };
+            if self.session_verification_pending(session_ref) {
+                return Err(acquiring());
+            }
+            let append = || {
+                session_door::append_admitted_record(
+                    self,
+                    session_ref,
+                    stream,
+                    from,
+                    &record.bytes,
+                    Ok,
+                )
+                .map_err(|error| {
+                    if error["error"] == "offset_mismatch" {
+                        operator_offset_mismatch(stream, &error["expectedOffset"])
+                    } else {
+                        operator_admit_error(error)
+                    }
+                })
+            };
+            let admitted = match append()? {
+                Some(admitted) => admitted,
+                None => {
+                    let target = target.ok_or_else(acquiring)?;
+                    // Leave an earlier takeover's verification to the scheduler
+                    // rather than importing history during this record append.
+                    if store
+                        .get_lease_state(session_ref)
+                        .map_err(store_error)?
+                        .is_some_and(|row| row.state == engram_store::LeaseState::TakeoverVerify)
+                    {
+                        return Err(acquiring());
+                    }
+                    session_door::require_admit_lease(self, session_ref, Some(target))
+                        .map_err(operator_admit_error)?;
+                    append()?.ok_or_else(acquiring)?
+                }
+            };
+            (Some(admitted.seq), admitted.end_offset)
+        } else {
+            (None, offset)
+        };
         let row = store.get_lease_state(session_ref).map_err(store_error)?;
         let mut row = match row {
             Some(row) => row,
@@ -71,7 +177,9 @@ impl EngramState {
                 row
             }
         };
-        if idle_released(store, &row).map_err(|error| ("writer_fold_failed".into(), error))? {
+        if wal_bytes.is_none()
+            && idle_released(store, &row).map_err(|error| ("writer_fold_failed".into(), error))?
+        {
             let (ks, target) = self
                 .enrollment_checked()?
                 .zip(self.cloud_target(params))
@@ -109,84 +217,6 @@ impl EngramState {
                     "session lease missing after acquisition".into(),
                 ))?;
         }
-        // Producer records are length-framed by engram; opaque payloads need
-        // not be self-delimiting for another device to replay them exactly.
-        let stream = params.get("stream").map_or(Ok("host"), |value| {
-            value
-                .as_str()
-                .ok_or(("invalid_request".into(), "stream must be a string".into()))
-        })?;
-        if stream.starts_with("reserved:") {
-            return Err((
-                "invalid_request".into(),
-                format!("operator admission refuses stream label {stream}"),
-            ));
-        }
-        let local_end = store
-            .session_wal_watermark(session_ref)
-            .map_err(store_error)?;
-        let ends = store
-            .session_stream_offsets(session_ref)
-            .map_err(store_error)?;
-        let offset = ends.get(stream).copied().unwrap_or(0);
-        if let Some(from) = params.get("fromOffset") {
-            if from.as_u64() != Some(offset) {
-                return Err((
-                    "offset_mismatch".into(),
-                    json!({"expectedOffset": offset, "stream": stream}).to_string(),
-                ));
-            }
-        }
-        let mut durable_offset = offset;
-        let admitted_wal_seq = params
-            .get("walBytes")
-            .and_then(serde_json::Value::as_str)
-            .map(|encoded| {
-                let bytes = hex_decode(encoded).ok_or((
-                    "invalid_request".to_string(),
-                    "walBytes must be hexadecimal".to_string(),
-                ))?;
-                let record = session::records::Record {
-                    stream: stream.into(),
-                    offset,
-                    bytes,
-                };
-                let encoded = session::records::encode(&record)
-                    .map_err(|error| ("invalid_request".into(), error))?;
-                if encoded.len() > session::writer::MAX_RECORD_BYTES {
-                    return Err((
-                        "record_too_large".into(),
-                        "record exceeds the slab plaintext ceiling".into(),
-                    ));
-                }
-                match store
-                    .append_session_record(
-                        session_ref,
-                        stream,
-                        params.get("fromOffset").and_then(serde_json::Value::as_u64),
-                        record.bytes.len() as u64,
-                        |offset| {
-                            session::records::encode(&session::records::Record {
-                                offset,
-                                ..record.clone()
-                            })
-                        },
-                    )
-                    .map_err(store_error)?
-                {
-                    engram_store::SessionRecordAppend::Appended {
-                        seq, end_offset, ..
-                    } => {
-                        durable_offset = end_offset;
-                        Ok(seq)
-                    }
-                    engram_store::SessionRecordAppend::OffsetMismatch { expected_offset } => Err((
-                        "offset_mismatch".into(),
-                        json!({"expectedOffset": expected_offset, "stream": stream}).to_string(),
-                    )),
-                }
-            })
-            .transpose()?;
         let token_seq = store
             .session_root(session_ref)
             .map_err(store_error)?

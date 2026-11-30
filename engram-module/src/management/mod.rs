@@ -509,3 +509,113 @@ pub(crate) fn dispatch_management_op(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod operator_admit_tests {
+    use super::*;
+    use crate::test_support::{
+        activate_session_lease, ceremony_test_state, door_admit, door_seal, enroll_local_only, kdf,
+    };
+
+    const SESSION: [u8; 16] = [0x9a; 16];
+
+    fn assert_refuses_without_append(setup: impl FnOnce(&EngramState), code: &str) {
+        let _kdf_slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        activate_session_lease(&state, SESSION);
+        setup(&state);
+        let store = state.store.as_ref().unwrap();
+        let before_seq = store.session_wal_watermark(SESSION).unwrap();
+        let before_offsets = store.session_stream_offsets(SESSION).unwrap();
+        let reply = dispatch_management_op(
+            &state,
+            SESSION_ADMIT_OP,
+            &json!({"sessionRef": hex16(&SESSION), "fromOffset": 0, "walBytes": "ff"}),
+        );
+        assert!(
+            matches!(&reply, Err((actual, _)) if actual == code),
+            "expected {code}, got {reply:?}"
+        );
+        assert_eq!(store.session_wal_watermark(SESSION).unwrap(), before_seq);
+        assert_eq!(
+            store.session_stream_offsets(SESSION).unwrap(),
+            before_offsets
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn operator_admit_refuses_a_pending_cut() {
+        assert_refuses_without_append(
+            |state| {
+                door_admit(state, SESSION, 0, b"sealed").unwrap();
+                assert_eq!(
+                    door_seal(state, [0xca; 16], SESSION, b"sealed").unwrap()["state"],
+                    "pending"
+                );
+            },
+            "cut_pending_handoff",
+        );
+    }
+
+    #[test]
+    fn operator_admit_refuses_a_lapsed_lease_deadline() {
+        assert_refuses_without_append(
+            |state| {
+                let store = state.store.as_ref().unwrap();
+                let mut row = store.get_lease_state(SESSION).unwrap().unwrap();
+                row.renewal_deadline_unix_ms = Some(session_wall_now_ms() - 1);
+                store.put_lease_state(&row).unwrap();
+            },
+            "lease_acquiring",
+        );
+    }
+
+    #[test]
+    fn operator_admit_refuses_takeover_verification() {
+        assert_refuses_without_append(
+            |state| {
+                let store = state.store.as_ref().unwrap();
+                let mut row = store.get_lease_state(SESSION).unwrap().unwrap();
+                row.state = engram_store::LeaseState::TakeoverVerify;
+                store.put_lease_state(&row).unwrap();
+            },
+            "lease_acquiring",
+        );
+    }
+
+    #[test]
+    fn operator_admit_without_from_offset_uses_the_transaction_end() {
+        let _kdf_slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        activate_session_lease(&state, SESSION);
+        let store = state.store.as_ref().unwrap().clone();
+        session_door::ADMIT_BEFORE_APPEND.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                store
+                    .append_session_record(SESSION, "host", Some(0), 1, |offset| {
+                        session::records::encode(&session::records::Record {
+                            stream: "host".into(),
+                            offset,
+                            bytes: vec![0xaa],
+                        })
+                    })
+                    .unwrap();
+            }));
+        });
+        let reply = dispatch_management_op(
+            &state,
+            SESSION_ADMIT_OP,
+            &json!({"sessionRef": hex16(&SESSION), "walBytes": "ff"}),
+        );
+        session_door::ADMIT_BEFORE_APPEND.with(|hook| hook.borrow_mut().take());
+        let reply = reply.unwrap();
+        assert_eq!(reply["admittedWalSeq"], 2);
+        assert_eq!(reply["durableOffset"], 2);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

@@ -255,12 +255,21 @@ Engram length-frames the label, stream byte offset, and payload; neither packing
 nor folding relies on a producer's bytes being self-delimiting. `durableOffset`
 is the stream's locally durable byte end. An optional `fromOffset` must equal
 that end; `offset_mismatch` returns `expectedOffset` and `stream` without appending.
+If omitted, the append transaction chooses the current end.
 A record is oversized when, with engram's framing, it exceeds the 3 MiB slab
 plaintext ceiling (which leaves room under the 4 MiB sealed-wire cap); it is
 refused before claim allocation or network I/O. A `stream` label beginning with
 `reserved:` is refused `invalid_request`, naming the label; nothing is appended
 and the stream's end is unchanged. The operator surface keeps its own labels
 (`host`, `mc`) for this contract's tests.
+
+The operator and participant surfaces check the same conditions when appending a
+record. The append transaction checks whether a session move blocks writes and,
+for an enrolled writer, checks the lease state, persisted renewal deadline and
+live device grant. A move still awaiting handoff or receiver acceptance refuses
+with `cut_pending_handoff`. A lapsed deadline or a lease awaiting takeover
+verification refuses with `lease_acquiring`. These refusals append nothing and
+do not advance the stream end. A call without `walBytes` remains a writer poll.
 
 The operator surface's `session.read` reads the authenticated cloud copy, not
 local admission state. It returns ordered `{stream, offset, walBytes}` records
@@ -561,6 +570,10 @@ clears. `Stop` means stop that request or writer as directed, rather than
 retrying unchanged while the condition holds. Extra refusal fields such as
 `expectedOffset`, `streamEnd`, `floor`, `cap`, `cutId` and lease `state` are
 carried in the protocol error's `detail` object.
+
+The `session.admit` rows for `lease_acquiring`, `lease_not_writable`,
+`container_handed_off` and `cut_pending_handoff` apply to record admission on
+both surfaces.
 
 | code | methods | meaning | next |
 | --- | --- | --- | --- |

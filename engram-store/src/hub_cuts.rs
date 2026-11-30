@@ -485,7 +485,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
         stream: &str,
-        from_offset: u64,
+        from_offset: impl Into<Option<u64>>,
         payload_len: u64,
         frame: impl Fn(u64) -> Result<Vec<u8>, String>,
     ) -> Result<DoorAppend, EngramStoreError> {
@@ -503,7 +503,7 @@ impl EngramStore {
                 conn,
                 session,
                 stream,
-                Some(from_offset),
+                from_offset.into(),
                 payload_len,
                 &frame,
             )?;
