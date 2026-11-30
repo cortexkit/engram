@@ -251,6 +251,259 @@ impl Acct {
     }
 }
 
+fn wrapper_wire(len: usize) -> Vec<u8> {
+    let mut wire = vec![0x7a; len];
+    wire[..4].copy_from_slice(b"ENGW");
+    wire
+}
+
+fn wrapper_request(
+    acct: &Acct,
+    method: reqwest::Method,
+    locator: [u8; 32],
+) -> reqwest::blocking::RequestBuilder {
+    acct.http
+        .request(
+            method,
+            format!("{}/wrapper/{}", acct.base, hex_of(&locator)),
+        )
+        .bearer_auth(acct.client.account_jwt())
+}
+
+fn wrapper_put(acct: &Acct, locator: [u8; 32], wire: &[u8]) -> Response {
+    wrapper_request(acct, reqwest::Method::PUT, locator)
+        .body(wire.to_vec())
+        .send()
+        .unwrap()
+}
+
+fn wrapper_get(acct: &Acct, locator: [u8; 32]) -> Response {
+    wrapper_request(acct, reqwest::Method::GET, locator)
+        .send()
+        .unwrap()
+}
+
+fn wrapper_rotate(
+    acct: &Acct,
+    head: [u8; 32],
+    seq: u64,
+    epoch: u32,
+    locator: [u8; 32],
+) -> control::ControlRecord {
+    control::sign_record(
+        head,
+        seq,
+        &acct.key,
+        RecordBody::KeyRotate {
+            new_key_epoch: epoch,
+            new_wrapper_locator: locator,
+            new_wrapper_ct_hash: [0x55; 32],
+            new_recovery_authority_pubkey: SigningKey::from_bytes(&[0x25; 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: [0x56; 32],
+            ts: seq + 1,
+        },
+    )
+}
+
+fn append_wrapper_rotation(acct: &mut Acct, record: &control::ControlRecord) {
+    let head = control::record_hash(record);
+    let response = acct.post_json(
+        "roster",
+        &json!({
+            "operation": "control_head_cas", "expected_head": record.parent,
+            "new_head": head, "seq": record.seq,
+            "record": control::record_to_bytes(record), "devices": [acct.device],
+        }),
+    );
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    acct.head = head;
+    acct.client
+        .mint_worker_token(acct.id, &acct.key, head, 0)
+        .unwrap();
+}
+
+fn wrapper_alarm(acct: &Acct) {
+    let response = acct.post_json("test-usage", &json!({"op":"wrapper_retirement_alarm"}));
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+}
+
+fn wrapper_sql(harness: &mut WorkerHarness, acct: &Acct) -> (i64, i64, i64, i64) {
+    harness.with_worker_stopped(|persist| {
+        let (db, _) = engram_worker_harness::open_account_do(persist, acct.id)?;
+        db.query_row(
+            "SELECT used_bytes,wrapper_bytes,(SELECT COUNT(*) FROM v2_wrappers),(SELECT COUNT(*) FROM v2_wrapper_deletes) FROM v2_registers WHERE id=1",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).map_err(|error| error.to_string())
+    }).unwrap()
+}
+
+#[test]
+fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
+    let Some(runtime) = runtime_or_skip() else {
+        return;
+    };
+    let mut harness = WorkerHarness::start(runtime, &[]).unwrap();
+    let mut acct = open(&harness, [0x81; 16], [0x51; 32]);
+    let genesis = [0x24; 32];
+    let first = [0x61; 32];
+    let current = [0x62; 32];
+    let unnamed = [0x63; 32];
+    let current_wire = wrapper_wire(110);
+    let unnamed_wire = wrapper_wire(96);
+    for (locator, wire) in [
+        (genesis, wrapper_wire(81)),
+        (first, wrapper_wire(103)),
+        (current, current_wire.clone()),
+        (unnamed, unnamed_wire.clone()),
+    ] {
+        let response = wrapper_put(&acct, locator, &wire);
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    }
+    let rotate = wrapper_rotate(&acct, acct.head, 1, 1, first);
+    append_wrapper_rotation(&mut acct, &rotate);
+    assert_eq!(
+        wrapper_get(&acct, genesis).status(),
+        404,
+        "the completed rotation must delete genesis from R2"
+    );
+    assert_eq!(wrapper_get(&acct, first).status(), 200);
+    assert_eq!(wrapper_sql(&mut harness, &acct), (309, 309, 3, 0));
+
+    let armed = acct.post_json("test-usage", &json!({"op":"wrapper_delete_fail_once"}));
+    assert_eq!(armed.status(), 200, "{}", armed.text().unwrap());
+    let rotate = wrapper_rotate(&acct, acct.head, 2, 2, current);
+    append_wrapper_rotation(&mut acct, &rotate);
+    assert_eq!(
+        wrapper_get(&acct, first).status(),
+        200,
+        "the injected R2 failure must leave the object until retry"
+    );
+    // Inspect the committed rows and restart the instance before the retry.
+    assert_eq!(wrapper_sql(&mut harness, &acct), (206, 206, 2, 1));
+    wrapper_alarm(&acct);
+    assert_eq!(wrapper_get(&acct, first).status(), 404);
+    assert_eq!(
+        wrapper_get(&acct, current).bytes().unwrap().as_ref(),
+        current_wire
+    );
+    assert_eq!(
+        wrapper_get(&acct, unnamed).bytes().unwrap().as_ref(),
+        unnamed_wire
+    );
+    wrapper_alarm(&acct);
+    assert_eq!(wrapper_sql(&mut harness, &acct), (206, 206, 2, 0));
+}
+
+#[test]
+fn wrapper_retirement_backfills_fenced_pages_and_keeps_a_reused_current_locator() {
+    let Some(runtime) = runtime_or_skip() else {
+        return;
+    };
+    let mut harness = WorkerHarness::start(runtime, &[]).unwrap();
+    let mut acct = open(&harness, [0x82; 16], [0x52; 32]);
+    let current = [0x24; 32];
+    let unnamed = [0x50; 32];
+    let next = [0x51; 32];
+    let wire = wrapper_wire(96);
+    let old = (1..=62u8)
+        .map(|epoch| [0x80 + epoch; 32])
+        .collect::<Vec<_>>();
+    for locator in old.iter().copied().chain([current, unnamed]) {
+        let response = wrapper_put(&acct, locator, &wire);
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    }
+    let full = wrapper_put(&acct, next, &wire);
+    assert_eq!(full.status(), 409);
+    assert_eq!(
+        serde_json::from_str::<Value>(&full.text().unwrap()).unwrap()["code"],
+        "wrapper_count_limit"
+    );
+
+    // Seed a pre-deploy chain with more than one page of records. The latest
+    // epoch deliberately points back to the locator already named by genesis.
+    let mut history = Vec::new();
+    let mut head = acct.head;
+    for (index, locator) in old.iter().copied().enumerate() {
+        let epoch = index as u32 + 1;
+        let record = wrapper_rotate(&acct, head, u64::from(epoch), epoch, locator);
+        head = control::record_hash(&record);
+        history.push(record);
+    }
+    for seq in 63..=68 {
+        let record = control::sign_record(
+            head,
+            seq,
+            &acct.key,
+            RecordBody::GcPlan {
+                plan_digest: [0x29; 32],
+                sweep_epoch: seq,
+                ts: seq + 1,
+            },
+        );
+        head = control::record_hash(&record);
+        history.push(record);
+    }
+    let latest = wrapper_rotate(&acct, head, 69, 63, current);
+    let head = control::record_hash(&latest);
+    history.push(latest);
+    harness
+        .with_worker_stopped(|persist| {
+            let (mut db, _) = engram_worker_harness::open_account_do(persist, acct.id)?;
+            let seed = || -> rusqlite::Result<()> {
+                let tx = db.transaction()?;
+                for record in history {
+                    tx.execute(
+                        "INSERT INTO v2_control_chain(seq,wire) VALUES(?,?)",
+                        rusqlite::params![
+                            i64::try_from(record.seq).unwrap(),
+                            control::record_to_bytes(&record)
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE v2_control_meta SET control_head=? WHERE id=1",
+                    [head],
+                )?;
+                tx.execute("DELETE FROM v2_wrapper_backfill", [])?;
+                tx.commit()
+            };
+            seed().map_err(|error| error.to_string())
+        })
+        .unwrap();
+    acct.head = head;
+    acct.client
+        .mint_worker_token(acct.id, &acct.key, head, 0)
+        .unwrap();
+
+    wrapper_alarm(&acct);
+    assert_eq!(wrapper_get(&acct, old[61]).status(), 404);
+    assert_eq!(
+        wrapper_get(&acct, old[0]).status(),
+        200,
+        "the first alarm may read only one history page"
+    );
+    // The next invocation must resume the durable cursor after eviction.
+    assert_eq!(wrapper_sql(&mut harness, &acct), (672, 672, 7, 0));
+    wrapper_alarm(&acct);
+    assert_eq!(wrapper_sql(&mut harness, &acct), (192, 192, 2, 0));
+    assert_eq!(wrapper_get(&acct, old[0]).status(), 404);
+    assert_eq!(wrapper_get(&acct, current).bytes().unwrap().as_ref(), wire);
+    assert_eq!(wrapper_get(&acct, unnamed).bytes().unwrap().as_ref(), wire);
+
+    assert_eq!(
+        wrapper_put(&acct, next, &wire).status(),
+        200,
+        "the full account can now stage a wrapper"
+    );
+    // A later append can also name the same wrapper as the previous epoch.
+    let repeated = wrapper_rotate(&acct, acct.head, 70, 64, current);
+    append_wrapper_rotation(&mut acct, &repeated);
+    assert_eq!(wrapper_get(&acct, current).bytes().unwrap().as_ref(), wire);
+    assert_eq!(wrapper_sql(&mut harness, &acct), (288, 288, 3, 0));
+}
+
 fn total(name: &str, cells: &[Cell]) -> Cell {
     let cell = Cell {
         rows_read: cells.iter().map(|c| c.rows_read).sum(),

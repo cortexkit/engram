@@ -163,6 +163,7 @@ pub struct EngramAccountDo {
     pub(crate) test_resolution_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
+    test_wrapper_delete_failure: Cell<bool>,
     alarm_tasks_ready: Cell<bool>,
     retired_stream_cleanup_armed: Cell<bool>,
     retired_stream_cleanup_complete: Cell<bool>,
@@ -171,6 +172,7 @@ pub struct EngramAccountDo {
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
+    wrapper_wake: Cell<Option<bool>>,
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
     pub(super) sync_window: Cell<(u64, u32, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
@@ -334,12 +336,20 @@ impl EngramAccountDo {
         }
         let now = Date::now().as_millis();
         self.prepare_retired_agent_sync_cleanup(rows, now);
+        // Recover interrupted wrapper work once after eviction. Rotation and
+        // alarm pages update this flag; unrelated requests keep the existing
+        // deadline-index path without adding a SQL probe per rearm.
+        let wrapper_wake = match self.wrapper_wake.get() {
+            Some(pending) => pending,
+            None => self.refresh_wrapper_wake(rows)?,
+        };
         // Effects arm new obligations; compatibility backfills run once per object instance.
         let deadline = rows
             .earliest_alarm_deadline()
             .map_err(|e| Error::RustError(e.to_string()))?
             .into_iter()
             .chain(followup_deadline)
+            .chain(wrapper_wake.then_some(now))
             .chain(
                 (!self.retired_agent_sync_cleanup_armed.get())
                     .then(|| crate::v3::retired_agent_sync::retry_at(now)),
@@ -483,6 +493,7 @@ impl DurableObject for EngramAccountDo {
             test_resolution_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
+            test_wrapper_delete_failure: Cell::new(false),
             alarm_tasks_ready: Cell::new(false),
             retired_stream_cleanup_armed: Cell::new(false),
             retired_stream_cleanup_complete: Cell::new(false),
@@ -491,6 +502,7 @@ impl DurableObject for EngramAccountDo {
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
+            wrapper_wake: Cell::new(None),
             purge_finish_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
@@ -914,6 +926,13 @@ impl EngramAccountDo {
         // activation or the DO's request bookkeeping on either side.
         #[cfg(feature = "test-hooks")]
         let route_reads_before = _trace.as_ref().map(|_| crate::v3::store::read_count(&rows));
+        // A rotation can name a locator again. Serialize its commit and
+        // immediate delete with wrapper uploads and the background executor.
+        let wrapper_writer = if req.method() == Method::Post && req.path().ends_with("/roster") {
+            Some(self.wrapper_writer.lock().await)
+        } else {
+            None
+        };
         let mut response = match test_response {
             Some(response) => response,
             None => match routes_v2::dispatch(&mut req, &rows, self).await {
@@ -921,6 +940,15 @@ impl EngramAccountDo {
                 None => Response::error("not found", 404),
             },
         };
+        if wrapper_writer.is_some() && response.as_ref().is_ok_and(|r| r.status_code() == 200) {
+            if let Err(error) = self.delete_rotated_wrappers(&rows, &req).await {
+                // The control head and refund are already committed. Leave
+                // the durable batch for the alarm rather than reporting a
+                // refused append the client cannot retry.
+                console_error!("wrapper retirement after rotation: {error}");
+            }
+        }
+        drop(wrapper_writer);
         #[cfg(feature = "test-hooks")]
         if let (Some(before), Ok(response)) = (route_reads_before, &mut response) {
             let delta = crate::v3::store::read_count(&rows) - before;
@@ -1025,6 +1053,11 @@ impl EngramAccountDo {
                     &serde_json::json!({"failures":self.test_wrapper_rollback_failures.get()}),
                 )
             }
+            Some("wrapper_delete_fail_once") => {
+                self.test_wrapper_delete_failure.set(true);
+                Response::ok("armed")
+            }
+            Some("wrapper_retirement_alarm") => self.alarm_inner().await,
             Some("seed_followup_wrapper") => {
                 rows.prepare_unenrolled_schema()
                     .map_err(|e| Error::RustError(e.to_string()))?;
@@ -1277,6 +1310,143 @@ impl EngramAccountDo {
         now
     }
 
+    /// Caller holds the wrapper writer lock from selection through acknowledgement.
+    async fn delete_wrapper_page<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        account: &str,
+        locators: Vec<[u8; 32]>,
+    ) -> Result<()> {
+        if locators.is_empty() {
+            return Ok(());
+        }
+        if crate::test_hooks_enabled(&self.env) && self.test_wrapper_delete_failure.replace(false) {
+            return Err(Error::RustError(
+                "injected wrapper R2 delete failure".into(),
+            ));
+        }
+        let keys = locators
+            .iter()
+            .map(|locator| crate::wrapper_routes::key(account, &crate::hex(locator)))
+            .collect();
+        self.env
+            .bucket("ENGRAM_OBJECTS")?
+            .delete_multiple(keys)
+            .await?;
+        rows.counting()
+            .counters()
+            .add_usage(rows_sql::metering::MeterDelta {
+                r2_class_a_ops: 1,
+                ..Default::default()
+            });
+        // A failed delete or an interrupted acknowledgement leaves the exact
+        // same keys for retry. No quota change is made by this executor.
+        self.in_ownership_transaction(rows, move |page| page.ack_wrapper_deletes(&locators))
+            .await
+            .map_err(|error| Error::RustError(error.to_string()))
+    }
+
+    async fn delete_rotated_wrappers<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        req: &Request,
+    ) -> Result<()> {
+        let path = req.path();
+        let Some(account) = path.split('/').nth(2).and_then(hex_to_array::<16>) else {
+            return Ok(());
+        };
+        let locators = rows
+            .wrapper_delete_page(true)
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        if locators.is_empty() {
+            return Ok(());
+        }
+        self.wrapper_wake.set(Some(true));
+        // Arrange a retry before awaiting R2. An existing account alarm also
+        // discovers pending deletes if this request stops here.
+        if let Err(error) = self.rearm_publish_alarm(rows).await {
+            console_error!("arming wrapper delete retry: {error}");
+        }
+        self.delete_wrapper_page(rows, &hex(&account), locators)
+            .await?;
+        self.refresh_wrapper_wake(rows)?;
+        Ok(())
+    }
+
+    fn refresh_wrapper_wake<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<bool> {
+        let pending = rows
+            .wrapper_work_pending()
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        self.wrapper_wake.set(Some(pending));
+        Ok(pending)
+    }
+
+    async fn run_wrapper_retirement<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<bool> {
+        let _writer = self.wrapper_writer.lock().await;
+        let planned = self
+            .in_ownership_transaction(rows, |page| {
+                let registers = page.registers()?;
+                if registers.purging
+                    || (registers.account_incarnation == [0; 16] && !page.account_exists()?)
+                {
+                    return Ok(None);
+                }
+                page.prepare_publish_schema()?;
+                let more_history = page.backfill_wrappers()?;
+                let locators = page.wrapper_delete_page(false)?;
+                if !more_history && locators.is_empty() {
+                    return Ok(None);
+                }
+                let account = if locators.is_empty() {
+                    None
+                } else {
+                    // Older enrollments may not have stored the R2 prefix separately.
+                    Some(match page.account_identity()? {
+                        Some(account) => account,
+                        None => hex(&page.wrapper_genesis_account()?),
+                    })
+                };
+                Ok(Some((registers.account_incarnation, account, locators)))
+            })
+            .await;
+        let (incarnation, account, locators) = match planned {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                self.wrapper_wake.set(Some(false));
+                return Ok(false);
+            }
+            Err(rows_sql::RowsError::Conflict(_)) => return Ok(false),
+            Err(error) => return Err(Error::RustError(error.to_string())),
+        };
+        self.wrapper_wake.set(Some(true));
+        if let Some(account) = account {
+            self.delete_wrapper_page(rows, &account, locators).await?;
+        }
+        self.refresh_wrapper_wake(rows)?;
+        if let Some((_, Some(error))) = self
+            .finish_request(
+                rows,
+                Some(incarnation),
+                false,
+                None,
+                Some(rows_sql::metering::MeterDelta {
+                    do_requests: 1,
+                    ..Default::default()
+                }),
+            )
+            .await?
+        {
+            console_error!("wrapper retirement usage not recorded: {error}");
+        }
+        Ok(true)
+    }
+
     async fn alarm_inner(&self) -> Result<Response> {
         self.ensure_claim_schema()?;
         #[cfg(feature = "test-hooks")]
@@ -1365,6 +1535,12 @@ impl EngramAccountDo {
                 crate::do_rows::storage(&self.state).delete_alarm().await?;
             }
             return Response::ok("account not found");
+        }
+        if account_state == Some(false) && self.run_wrapper_retirement(&rows).await? {
+            crate::do_rows::route("wrapper-retirement");
+            crate::do_rows::page(false);
+            self.rearm_publish_alarm(&rows).await?;
+            return Response::ok("wrapper retirement page");
         }
         if account_state.is_some() {
             // Retired agent data is independent of live account work. Even a
