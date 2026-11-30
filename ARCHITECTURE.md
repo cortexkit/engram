@@ -321,12 +321,14 @@ control-head fence; commit pages have a binary body.
    refuses a new one with `too_many_open_reservations`; the publisher waits
    rather than replanning.
 2. `v3.claim_batch` claims only new objects. Batches are keyed by domain, owner
-   and sequence key, with a separate random batch id. Indexed counts cap Open
-   batches at 16 per reservation and 64 per account; a replay does not consume
-   another slot. `too_many_open_claims` preserves pending work for retry, and a
+   and sequence key, with a separate random batch id. The singleton active
+   directory lists every Open and Resolving batch; it caps them at 16 per
+   reservation and 64 per account, and a replay does not consume another
+   slot. `too_many_open_claims` preserves pending work for retry, and a
    zero-length claim is `invalid_input`. 4,096-object batches still cover the
-   65,536-object publication limit. A key lookup checks overlap: Resolving
-   batches free cap room but still block overlapping ids until settlement.
+   65,536-object publication limit. Overlap is checked against the batches the
+   directory names, so a Resolving batch keeps blocking its ids until
+   settlement and the check reads at most the capped number of batch rows.
    Claimed bytes come from the reservation's allotment, not a second charge;
    the daemon persists the exact claim replies for interruption recovery.
 3. `PUT /o/:id` carries `x-engram-claim-v3`. The edge checks the account
