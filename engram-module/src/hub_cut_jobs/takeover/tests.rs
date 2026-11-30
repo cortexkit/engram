@@ -129,6 +129,7 @@ async fn drive(state: &EngramState, hub: &impl TakeoverAccess, root: &Path) {
 }
 
 mod continuation;
+mod disk_full;
 mod import_chunks;
 mod retry;
 
@@ -1186,7 +1187,7 @@ async fn receiver_release_after_restart_queues_exact_receipts_once_and_drops_res
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transient_store_failure_rolls_back_the_stream_and_retries_on_the_next_tick() {
     let (dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
@@ -1225,6 +1226,7 @@ async fn transient_store_failure_rolls_back_the_stream_and_retries_on_the_next_t
     assert_eq!(store.hub_takeover(ID).unwrap().unwrap().imported, [false]);
     assert!(!dir.0.join(crate::hex16(&ID)).exists());
     db.execute("DROP TRIGGER reject_second_record", []).unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
     drive(&state, &hub, &dir.0).await;
     assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
     assert_eq!(count(&db, "session_hub_object_receipts"), 2);

@@ -407,7 +407,7 @@ fn write_chunk(
     item: &HubImportItem<'_>,
     local_floor: u64,
     records: &[Record],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let mut wal = conn.prepare_cached(
         "INSERT OR IGNORE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
     )?;
@@ -415,11 +415,12 @@ fn write_chunk(
         "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
          VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_ref,seq) DO NOTHING",
     )?;
+    let mut wrote = false;
     for r in records.iter().filter(|r| r.end > local_floor) {
         let session = item.session_ref;
         let seq = sql_u64(r.seq)?;
-        wal.execute(params![session, seq, r.raw])?;
-        index.execute(params![
+        wrote |= wal.execute(params![session, seq, r.raw])? != 0;
+        wrote |= index.execute(params![
             session,
             seq,
             item.stream,
@@ -427,9 +428,9 @@ fn write_chunk(
             sql_u64(r.end)?,
             r.chaining,
             r.tail
-        ])?;
+        ])? != 0;
     }
-    Ok(())
+    Ok(wrote)
 }
 
 fn publish_stream(
@@ -486,6 +487,12 @@ pub(super) fn abort_imported_sessions(
     Ok(sessions)
 }
 
+impl EngramStoreError {
+    pub fn is_sqlite_disk_full(&self) -> bool {
+        matches!(self, Self::Db(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+    }
+}
+
 impl EngramStore {
     fn read_import<T>(
         &self,
@@ -493,6 +500,25 @@ impl EngramStore {
     ) -> Result<T, EngramStoreError> {
         // Keep the typed refusal across the store's backend-error conversion.
         Ok(self.inner.with_read(|conn| Ok(f(conn)))??)
+    }
+
+    fn write_import<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, EngramStoreError> {
+        // Keep SQLITE_FULL from statements typed while letting the transaction
+        // roll back. The backend still stringifies errors from BEGIN and COMMIT.
+        let mut disk_full = None;
+        let result = self.with_conn_fenced(|conn| {
+            let result = f(conn);
+            if let Err(rusqlite::Error::SqliteFailure(code, message)) = &result {
+                if code.code == rusqlite::ErrorCode::DiskFull {
+                    disk_full = Some(rusqlite::Error::SqliteFailure(*code, message.clone()));
+                }
+            }
+            result
+        });
+        result.map_err(|error| disk_full.map_or(error, Into::into))
     }
 
     fn verify_import_overlap(
@@ -530,7 +556,29 @@ impl EngramStore {
         item: &HubImportItem<'_>,
         token: &str,
         max_record_bytes: usize,
+        open_stream: impl FnMut() -> std::io::Result<R>,
+    ) -> Result<bool, EngramStoreError> {
+        self.import_hub_takeover_stream_with_progress(
+            id,
+            item,
+            token,
+            max_record_bytes,
+            open_stream,
+            || {},
+        )
+    }
+
+    /// Like `import_hub_takeover_stream`, with a notification after a chunk
+    /// durably adds records or publishes the stream. Replayed chunks with no
+    /// new rows do not count as progress.
+    pub fn import_hub_takeover_stream_with_progress<R: Read>(
+        &self,
+        id: [u8; 16],
+        item: &HubImportItem<'_>,
+        token: &str,
+        max_record_bytes: usize,
         mut open_stream: impl FnMut() -> std::io::Result<R>,
+        mut on_progress: impl FnMut(),
     ) -> Result<bool, EngramStoreError> {
         let mut open = || {
             SpoolRecords::new(
@@ -569,9 +617,9 @@ impl EngramStore {
         let mut first = true;
         loop {
             let (records, last) = spool.chunk()?;
-            let committed = self.with_conn_fenced(|conn| {
+            let committed = self.write_import(|conn| {
                 if !is_pending(conn, id, item)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if Fingerprint::read(conn, item)? != expected {
                     return Err(history_changed());
@@ -580,16 +628,19 @@ impl EngramStore {
                     overlap.apply_prefix(conn, item, &expected)?;
                     conn.execute("UPDATE session_hub_takeover_streams SET started=1 WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
                 }
-                write_chunk(conn, item, overlap.local_floor, &records)?;
+                let wrote = write_chunk(conn, item, overlap.local_floor, &records)?;
                 if last {
                     publish_stream(conn, id, item, token)?;
                 } else {
                     expected = Fingerprint::read(conn, item)?;
                 }
-                Ok(true)
+                Ok(Some(wrote || last))
             })?;
-            if !committed {
+            let Some(progressed) = committed else {
                 return Ok(false);
+            };
+            if progressed {
+                on_progress();
             }
             if last {
                 self.session_changes.notify(Some(item.session_ref));

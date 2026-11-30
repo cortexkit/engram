@@ -82,7 +82,9 @@ impl Spool {
         if !metadata.is_dir() || engram_core::native_paths::is_link(&metadata) {
             return Err(Stop::defer("spool", "root is not a plain directory"));
         }
-        if free_space(root).map_err(disk_error)? < bytes.saturating_add(DISK_MARGIN) {
+        // The spool and the growing database coexist until the import finishes.
+        let needed = bytes.saturating_mul(2).saturating_add(DISK_MARGIN);
+        if free_space(root).map_err(disk_error)? < needed {
             return Err(Stop::code("receiver_disk_full"));
         }
         let dir = root.join(crate::hex16(&id));
