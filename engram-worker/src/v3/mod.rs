@@ -17,15 +17,7 @@ pub(crate) mod sweep;
 pub(crate) mod wipe;
 mod wipe_limits;
 
-use worker::{Response, Result};
-
-fn unimplemented(operation: &str) -> Result<Response> {
-    Response::from_json(&serde_json::json!({
-        "code": "v3_not_implemented",
-        "operation": operation,
-    }))
-    .map(|response| response.with_status(501))
-}
+use worker::Result;
 
 pub(crate) fn route_in_body(endpoint: &str, body: &serde_json::Value) -> Option<routes::Route> {
     if endpoint == "lifecycle" {

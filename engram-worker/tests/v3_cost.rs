@@ -1794,6 +1794,163 @@ fn v3_cost_background_cells() {
     assert_eq!(a.rows_read, b.rows_read);
 }
 
+fn quiet_alarm_hook(acct: &Acct, command: Value) -> String {
+    let response = acct.post_json("test-v3?quiet_wipe=1", &command);
+    let status = response.status();
+    let body = response.text().unwrap();
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+fn wake_account_alarm(acct: &Acct) -> String {
+    quiet_alarm_hook(
+        acct,
+        json!({"operation":"wipe_fixture","data":{"action":"alarm"}}),
+    )
+}
+
+fn freeze_alarm_clock(acct: &Acct, now: u64) {
+    quiet_alarm_hook(acct, json!({"operation":"freeze_clock","now":now}));
+}
+
+fn query_alarm_usage(acct: &Acct) -> Value {
+    let body = quiet_alarm_hook(
+        acct,
+        json!({"operation":"sweep_fixture","data":{
+            "action":"query", "sql":"SELECT COUNT(*) AS open_hours,COALESCE(SUM(do_requests),0) AS requests,COALESCE(SUM(r2_class_a_ops),0) AS class_a FROM v2_usage_open"
+        }}),
+    );
+    serde_json::from_str::<Vec<Value>>(&body).unwrap().remove(0)
+}
+
+#[test]
+fn alarm_session_expiry_precedes_unfinished_sweep() {
+    let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    for (id, batch, index, expiry_offset) in [
+        (0xa1, true, false, -1),
+        (0xa2, false, true, -1),
+        (0xa3, true, false, 0),
+        (0xa4, false, true, 0),
+        (0xa5, true, true, 0),
+        (0xa7, true, false, 1),
+    ] {
+        let acct = open(&h, [id; 16], [id; 32]);
+        acct.fixture(json!({"action":"init"}));
+        if batch {
+            let _ = session_candidate(&acct, 1);
+        }
+        if index {
+            acct.fixture(json!({"action":"session_index","live":false}));
+        }
+        let now = acct.fixture(json!({"action":"inspect"}))["now"]
+            .as_u64()
+            .unwrap()
+            + 86_400_000;
+        freeze_alarm_clock(&acct, now);
+        acct.fixture(json!({"action":"sql","sql":format!(
+            "UPDATE v2_tasks SET deadline={now} WHERE kind=110"
+        )}));
+        let response = acct.run("Sweep");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.text().unwrap(), "sweep marked");
+        let mark = acct.fixture(json!({"action":"inspect"}))["progress"].clone();
+        assert_eq!(mark["finished"], false);
+        let sweep = acct.fixture(
+            json!({"action":"query","sql":"SELECT deadline FROM v2_tasks WHERE kind=110"}),
+        )[0]["deadline"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(sweep, now, "unfinished sweep uses its last page time");
+
+        let expiry = sweep.saturating_add_signed(expiry_offset);
+        acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind NOT IN (110,120)"}));
+        if batch {
+            acct.fixture(json!({"action":"sql","sql":format!(
+                "UPDATE v2_tasks SET deadline={expiry} WHERE kind=120"
+            )}));
+        }
+        if index {
+            let declared = expiry - 86_400_000;
+            acct.fixture(json!({"action":"sql","sql":format!(
+                "UPDATE v3_session_indexes SET declared_at={declared}, \
+                 payload=CAST(json_set(CAST(payload AS TEXT),'$.finalized',json('false')) AS BLOB)"
+            )}));
+            acct.fixture(json!({"action":"sql","sql":format!(
+                "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) \
+                 SELECT 121,lower(hex(index_id)),'null',{expiry} FROM v3_session_indexes"
+            )}));
+        }
+
+        if expiry_offset > 0 {
+            freeze_alarm_clock(&acct, expiry);
+            assert_eq!(wake_account_alarm(&acct), "sweep advanced");
+            assert_eq!(acct.fixture(json!({"action":"query","sql":"SELECT state FROM v3_claim_batches WHERE domain=1"}))[0]["state"], 0,
+                "the earlier sweep must go first even when session expiry is also due");
+            continue;
+        }
+        let body = wake_account_alarm(&acct);
+        if batch {
+            assert_eq!(acct.fixture(json!({"action":"query","sql":"SELECT state FROM v3_claim_batches WHERE domain=1"}))[0]["state"], 2,
+                "expired session batch must enter Resolving on the next alarm: {body}");
+        }
+        if index {
+            assert_eq!(
+                acct.fixture(
+                    json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v3_session_indexes"})
+                )[0]["n"],
+                0,
+                "expired session index must be removed on the next alarm: {body}"
+            );
+        }
+        assert_eq!(acct.fixture(json!({"action":"inspect"}))["progress"], mark);
+    }
+}
+
+#[test]
+fn alarm_maintenance_records_usage_but_reporting_wake_does_not() {
+    let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xa6; 16], [0xa6; 32]);
+    acct.fixture(json!({"action":"init"}));
+    let sweep = acct
+        .fixture(json!({"action":"query","sql":"SELECT deadline FROM v2_tasks WHERE kind=110"}))[0]
+        ["deadline"]
+        .as_u64()
+        .unwrap();
+    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind<>110"}));
+    freeze_alarm_clock(&acct, sweep);
+    let before = query_alarm_usage(&acct);
+    assert_eq!(wake_account_alarm(&acct), "sweep marked");
+    let marked = query_alarm_usage(&acct);
+    assert_eq!(
+        marked["requests"],
+        before["requests"].as_i64().unwrap() + 1,
+        "mark page must meter its DO request"
+    );
+    wake_account_alarm(&acct);
+    let scanned = query_alarm_usage(&acct);
+    assert_eq!(
+        scanned["requests"],
+        marked["requests"].as_i64().unwrap() + 1,
+        "scan page must meter its DO request"
+    );
+    assert_eq!(
+        scanned["class_a"],
+        marked["class_a"].as_i64().unwrap() + 1,
+        "scan page must meter its R2 list"
+    );
+
+    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind<>20"}));
+    // Close the usage hours opened during setup and the sweep, leaving only reporting due.
+    freeze_alarm_clock(&acct, sweep + 2 * 3_600_000);
+    let body = wake_account_alarm(&acct);
+    assert!(body.starts_with("usage drain:"), "{body}");
+    assert_eq!(
+        query_alarm_usage(&acct)["open_hours"],
+        0,
+        "reporting-only alarm must not open another usage row"
+    );
+}
+
 const CANDIDATE_INSTANCE: [u8; 16] = [0x44; 16];
 const CANDIDATE_SESSION: [u8; 16] = [0x33; 16];
 

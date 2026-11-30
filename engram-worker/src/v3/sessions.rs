@@ -4,7 +4,7 @@
 
 use super::{
     leases,
-    routes::{AlarmTask, Route},
+    routes::Route,
     set_store::{storage_error, SetStore},
     store::SqlStore,
 };
@@ -895,16 +895,13 @@ pub(crate) fn index_cleanup<B: SqlBackend>(
     })
 }
 
+#[cfg(feature = "test-hooks")]
 pub(crate) async fn alarm<B: SqlBackend + 'static>(
-    task: AlarmTask,
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
     now: u64,
 ) -> Result<Response> {
-    if task != AlarmTask::IndexExpiry {
-        return super::unimplemented(&format!("{task:?}"));
-    }
-    let result = expire_tasks(rows, now).and_then(|_| index_cleanup(rows, now, false));
+    let result = expiry_page(rows, now);
     if result.is_ok() {
         if let Some(deadline) = rows
             .earliest_alarm_deadline()
@@ -931,7 +928,7 @@ struct ExpiryTask {
 fn expire_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
     let store = SqlStore::new(rows)?;
     store.transaction(|| {
-        let tasks = query::<_,ExpiryTask>(rows,"SELECT kind,task_key,cursor FROM v2_tasks WHERE kind BETWEEN 120 AND 129 AND deadline<=? ORDER BY deadline,kind,task_key LIMIT 256", &[number(now)?])?;
+        let tasks = query::<_,ExpiryTask>(rows,"SELECT kind,task_key,cursor FROM v2_tasks WHERE kind IN (?,?) AND deadline<=? ORDER BY deadline,kind,task_key LIMIT 256", &[SESSION_BATCH_EXPIRY.into(),SESSION_INDEX_EXPIRY.into(),number(now)?])?;
         for task in tasks {
             match task.kind {
                 SESSION_BATCH_EXPIRY => {
@@ -959,30 +956,14 @@ fn expire_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
     })
 }
 
-pub(crate) async fn run_due<B: SqlBackend + 'static>(
-    rows: &SqlRows<B>,
-    account: &EngramAccountDo,
-    now: u64,
-) -> Option<Result<Response>> {
-    #[derive(Deserialize)]
-    struct Due {
-        deadline: u64,
-    }
-    match query::<_, Due>(
-        rows,
-        "SELECT deadline FROM v2_tasks WHERE kind BETWEEN 120 AND 129 AND deadline<=? LIMIT 1",
-        &[match number(now) {
-            Ok(n) => n,
-            Err(e) => return Some(response::<()>(Err(e))),
-        }],
-    ) {
-        Ok(tasks) if tasks.is_empty() => None,
-        Ok(tasks) => {
-            let _ = tasks[0].deadline;
-            Some(alarm(AlarmTask::IndexExpiry, rows, account, now).await)
-        }
-        Err(e) => Some(response::<()>(Err(e))),
-    }
+pub(super) fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
+    // Keep the index deadlines available for retry if declaration cleanup fails.
+    rows.counting()
+        .atomic(|| {
+            expire_tasks(rows, now)?;
+            index_cleanup(rows, now, false)
+        })
+        .map_err(storage_error)?
 }
 
 #[cfg(test)]
@@ -1910,7 +1891,16 @@ mod tests {
             serde_json::json!({"session_ref":Hex(OWNER),"client_key":Hex(CHILD)}),
         )
         .unwrap();
-        expire_tasks(&rows, expiry).unwrap();
+        exec(
+            &rows,
+            "INSERT INTO v3_session_indexes(index_id,session_ref,declared_at,payload) VALUES(?,?,0,x'00')",
+            &[blob(INDEX), blob(OWNER)],
+        )
+        .unwrap();
+        assert!(expiry_page(&rows, expiry).is_err());
+        assert_eq!(s.batch(b.key).unwrap().unwrap().state, BatchState::Open);
+        exec(&rows, "DELETE FROM v3_session_indexes", &[]).unwrap();
+        expiry_page(&rows, expiry).unwrap();
         assert_eq!(
             s.batch(b.key).unwrap().unwrap().state,
             BatchState::Resolving

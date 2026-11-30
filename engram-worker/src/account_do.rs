@@ -1583,7 +1583,31 @@ impl EngramAccountDo {
             self.rearm_publish_alarm(&rows).await?;
             return Ok(response);
         }
-        if let Some(response) = crate::v3::alarms::run_due(&rows, self, now).await? {
+        if let Some(crate::v3::alarms::Completion {
+            response,
+            incarnation,
+        }) = crate::v3::alarms::run_due(&rows, self, now).await?
+        {
+            if let Some(incarnation) =
+                incarnation.filter(|_| (200..300).contains(&response.status_code()))
+            {
+                let extra = rows_sql::metering::MeterDelta {
+                    do_requests: 1,
+                    ..Default::default()
+                };
+                match self
+                    .finish_request(&rows, Some(incarnation), false, None, Some(extra))
+                    .await
+                {
+                    Ok(Some((_, Some(error)))) => {
+                        console_error!("maintenance usage not recorded: {error}");
+                    }
+                    Err(error) => console_error!("maintenance usage not recorded: {error}"),
+                    _ => {}
+                }
+            }
+            // A maintenance page can open a usage hour and arm its drain.
+            self.rearm_publish_alarm(&rows).await?;
             #[cfg(feature = "test-hooks")]
             let response = if crate::test_hooks_enabled(&self.env) {
                 let mut response = response;
@@ -1596,9 +1620,6 @@ impl EngramAccountDo {
                 response
             };
             return Ok(response);
-        }
-        if let Some(response) = crate::v3::sessions::run_due(&rows, self, now).await {
-            return response;
         }
         if crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
@@ -1627,12 +1648,8 @@ impl EngramAccountDo {
             crate::do_rows::route(if drained { "account-state" } else { "idle" });
             "no row task due".to_owned()
         };
-        // An alarm invocation is a billed Durable Object request, so every
-        // page records its usage like a request does. The drain's own wake
-        // does not: recording it would open a counter row for the new hour,
-        // arm the next drain an hour later, and keep an idle account waking
-        // hourly forever. That wake (about one per active hour) and the
-        // drain's own rows are the metering overhead left unmetered.
+        // Reporting-only wakes are not billed. Metering the drain would open
+        // a new usage hour and keep an idle account waking hourly forever.
         if !drained {
             let extra = rows_sql::metering::MeterDelta {
                 do_requests: 1,
@@ -1674,7 +1691,7 @@ impl EngramAccountDo {
                 self.rearm_publish_alarm(rows).await?;
                 Ok(response)
             }
-            AlarmTask::IndexExpiry => v3::sessions::alarm(task, rows, self, now).await,
+            AlarmTask::IndexExpiry => v3::sessions::alarm(rows, self, now).await,
             AlarmTask::BackupWipe | AlarmTask::Purge => {
                 v3::wipe::alarm(task, rows, self, now).await
             }

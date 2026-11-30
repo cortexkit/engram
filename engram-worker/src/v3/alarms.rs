@@ -1,5 +1,5 @@
 //! Dispatch the account's bounded maintenance pages from their durable deadlines.
-use super::{retention, routes::AlarmTask, settlement, sweep};
+use super::{retention, routes::AlarmTask, sessions, settlement, sweep};
 use crate::{
     account_do::EngramAccountDo,
     rows_sql::{task_kinds, AccountRows, RowsError, SqlBackend, SqlParam, SqlRows, R},
@@ -34,11 +34,18 @@ struct Task {
     deadline: u64,
 }
 
-struct Selection {
-    kind: i64,
-    key: &'static str,
-    retry: u64,
-    incarnation: [u8; 16],
+enum Work {
+    SessionExpiry,
+    Singleton {
+        kind: i64,
+        key: &'static str,
+        retry: u64,
+    },
+}
+
+pub(crate) struct Completion {
+    pub(crate) response: Response,
+    pub(crate) incarnation: Option<[u8; 16]>,
 }
 
 // Iteration order is the tie break. Only canonical singleton task rows count.
@@ -50,8 +57,9 @@ const TASKS: [(i64, &str); 5] = [
     (task_kinds::SWEEP, ""),
 ];
 
-fn select<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<Selection>> {
+fn select<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<(Work, [u8; 16])>> {
     rows.atomic(|| {
+        let now_param = number(now)?;
         let due = rows
             .counting()
             .query_typed::<Task>(
@@ -63,33 +71,61 @@ fn select<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<Selection>> {
                     TASKS[2].0.into(),
                     TASKS[3].0.into(),
                     TASKS[4].0.into(),
-                    number(now)?,
+                    now_param.clone(),
                 ],
             )
             .map_err(RowsError::Storage)?;
-        let Some((task, key)) = TASKS
+        let singleton = TASKS
             .iter()
             .filter_map(|(kind, key)| {
                 due.iter()
                     .find(|row| row.kind == *kind)
                     .map(|row| (row, *key))
             })
-            .min_by_key(|(row, _)| row.deadline)
-        else {
-            return Ok(None);
-        };
-        let retry = now.saturating_add(RETRY_MS);
-        exec(
-            rows,
-            "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=?",
-            &[number(retry)?, task.kind.into(), key.into()],
-        )?;
-        Ok(Some(Selection {
-            kind: task.kind,
-            key,
-            retry,
-            incarnation: rows.registers()?.account_incarnation,
-        }))
+            .min_by_key(|(row, _)| row.deadline);
+
+        #[derive(Deserialize)]
+        struct Deadline {
+            deadline: Option<u64>,
+        }
+        // One indexed minimum per expiry kind, even when many sessions are due.
+        let session = rows
+            .counting()
+            .query_typed::<Deadline>(
+                "SELECT MIN(deadline) AS deadline FROM v2_tasks WHERE kind=?1 AND deadline<=?3
+                 UNION ALL
+                 SELECT MIN(deadline) AS deadline FROM v2_tasks WHERE kind=?2 AND deadline<=?3",
+                &[
+                    task_kinds::SESSION_BATCH_EXPIRY.into(),
+                    task_kinds::SESSION_INDEX_EXPIRY.into(),
+                    now_param,
+                ],
+            )
+            .map_err(RowsError::Storage)?
+            .iter()
+            .filter_map(|row| row.deadline)
+            .min();
+        let work =
+            if session.is_some_and(|at| singleton.is_none_or(|(task, _)| at <= task.deadline)) {
+                // A sweep continuation is scheduled at its last page's completion
+                // time. On a tie let the session expiry page go first.
+                Work::SessionExpiry
+            } else if let Some((task, key)) = singleton {
+                let retry = now.saturating_add(RETRY_MS);
+                exec(
+                    rows,
+                    "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=?",
+                    &[number(retry)?, task.kind.into(), key.into()],
+                )?;
+                Work::Singleton {
+                    kind: task.kind,
+                    key,
+                    retry,
+                }
+            } else {
+                return Ok(None);
+            };
+        Ok(Some((work, rows.registers()?.account_incarnation)))
     })
 }
 
@@ -144,24 +180,31 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
     now: u64,
-) -> Result<Option<Response>> {
+) -> Result<Option<Completion>> {
     // A session-only account may never publish a backup to arm the daily sweep.
     // Seed it on an alarm wake too, without changing any earlier deadline.
     sweep::arm(rows, now).map_err(worker_error)?;
-    let Some(Selection {
-        kind,
-        key,
-        retry,
-        incarnation,
-    }) = select(rows, now).map_err(worker_error)?
-    else {
+    let Some((work, incarnation)) = select(rows, now).map_err(worker_error)? else {
         return Ok(None);
+    };
+    let Work::Singleton { kind, key, retry } = work else {
+        // Session expiry is synchronous; no retry deadline is needed to cover
+        // an interrupted await. Throw on failure so the runtime backs off.
+        sessions::expiry_page(rows, now)
+            .map_err(|error| Error::RustError(format!("session expiry: {}", error.code())))?;
+        return Ok(Some(Completion {
+            response: Response::from_json(&())?,
+            incarnation: Some(incarnation),
+        }));
     };
     // Do not rely on a successful return to schedule the retry: the isolate
     // can disappear after consuming the deadline and before the task's I/O.
     account.rearm_publish_alarm(rows).await?;
     if !current(rows, incarnation).map_err(worker_error)? {
-        return Response::ok("maintenance superseded").map(Some);
+        return Ok(Some(Completion {
+            response: Response::ok("maintenance superseded")?,
+            incarnation: None,
+        }));
     }
     let (response, next) = match kind {
         task_kinds::PUBLISH_EXPIRY | task_kinds::RESOLUTION => {
@@ -197,6 +240,8 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
         Ok(())
     })
     .map_err(worker_error)?;
-    account.rearm_publish_alarm(rows).await?;
-    Ok(Some(response))
+    Ok(Some(Completion {
+        response,
+        incarnation: Some(incarnation),
+    }))
 }
