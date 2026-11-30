@@ -244,6 +244,36 @@ pub(super) fn resume_revoke(
 
         let (wire, parent) =
             next_revoke_attempt(store, &mut journal, &roster, &signer, revoked_pubkey)?;
+        if let Some(seed) = journal.derivation_seed {
+            // Claim the wrapper slot before removing the device. Rotation
+            // derives the same locator and bytes, so its later PUT is a retry.
+            let epoch = roster
+                .key_epoch
+                .checked_add(1)
+                .ok_or(("rotation_failed".into(), "key epoch is exhausted".into()))?;
+            let payload = super::rotation::derive_rotation_payload(ks, &chain, &seed, epoch)?;
+            match target.put_rotation_wrapper(
+                &ks.account_id,
+                &signer,
+                &payload.wrapper_locator,
+                &payload.wrapper_wire,
+                u64::from(epoch),
+            ) {
+                Err(cloud::CloudError::WrapperRefusal {
+                    code: "wrapper_count_limit",
+                    ..
+                }) => {
+                    let _ceremony = ceremony_lock();
+                    store.abandon_revoke(journal.id).map_err(store_error)?;
+                    return Err((
+                        "recovery_copy_limit".into(),
+                        "the account has no free recovery copy slot; the revoke was not appended"
+                            .into(),
+                    ));
+                }
+                result => result.map_err(cloud_route_error)?,
+            }
+        }
         let error = target
             .control_append(ks.account_id, &signer, parent, wire)
             .err();

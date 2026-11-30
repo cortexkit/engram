@@ -3,23 +3,26 @@ use crate::*;
 use engram_core::control::{record_from_bytes, verify_chain, RecordBody};
 use engram_worker_harness::proxy::{ProxiedRequest, RecordingProxy};
 use engram_worker_harness::{RuntimeAvailability, V2Credential, WorkerHarness};
+use std::path::PathBuf;
 
 fn is_wrapper_put(request: &ProxiedRequest) -> bool {
     request.method == "PUT" && request.path.starts_with("/wrapper/")
 }
 
-fn is_rotation_append(request: &ProxiedRequest) -> bool {
-    request.path.ends_with("/roster")
-        && request.json_body.as_ref().is_some_and(|body| {
-            serde_json::from_value::<Vec<u8>>(body["record"].clone())
-                .ok()
-                .and_then(|wire| record_from_bytes(&wire))
-                .is_some_and(|record| matches!(record.body, RecordBody::KeyRotate { .. }))
-        })
+fn append_body(request: &ProxiedRequest) -> Option<RecordBody> {
+    request.path.ends_with("/roster").then_some(())?;
+    let body = request.json_body.as_ref()?;
+    let wire: Vec<u8> = serde_json::from_value(body["record"].clone()).ok()?;
+    record_from_bytes(&wire).map(|record| record.body)
 }
 
-fn revoke_under_attestation(crash_after_append: bool) {
-    let _kdf = kdf();
+fn is_rotation_append(request: &ProxiedRequest) -> bool {
+    matches!(append_body(request), Some(RecordBody::KeyRotate { .. }))
+}
+
+pub(super) fn enrolled_worker(
+    account: [u8; 16],
+) -> Option<(WorkerHarness, PathBuf, EngramState, String)> {
     let runtime = match engram_worker_harness::runtime_availability() {
         RuntimeAvailability::Available(path) => path,
         RuntimeAvailability::Missing(reason) => {
@@ -27,12 +30,11 @@ fn revoke_under_attestation(crash_after_append: bool) {
                 !engram_worker_harness::worker_runtime_required(),
                 "{reason}"
             );
-            eprintln!("SKIP attested wrapper rotation: {reason}");
-            return;
+            eprintln!("SKIP wrapper rotation: {reason}");
+            return None;
         }
     };
-    let mut worker = WorkerHarness::start(runtime, &[]).unwrap();
-    let account = [if crash_after_append { 0x9b } else { 0x9a }; 16];
+    let worker = WorkerHarness::start(runtime, &[]).unwrap();
     let reader = worker.client_for_account(account).unwrap();
     let jwt = reader.account_jwt();
     let (path, state) = ceremony_test_state();
@@ -55,6 +57,25 @@ fn revoke_under_attestation(crash_after_append: bool) {
         1_000_000,
     )
     .unwrap();
+    Some((
+        worker,
+        path,
+        state,
+        enrolled["recoveryCode"].as_str().unwrap().to_owned(),
+    ))
+}
+
+fn revoke_under_attestation(crash_after_append: bool) {
+    let _kdf = kdf();
+    let account = [if crash_after_append { 0x9b } else { 0x9a }; 16];
+    let Some((mut worker, path, state, genesis_code)) = enrolled_worker(account) else {
+        return;
+    };
+    let reader = worker.client_for_account(account).unwrap();
+    let jwt = reader.account_jwt();
+    let ks = state.enrollment().unwrap();
+    let genesis_locator = ks.wrapper_locator;
+    let bootstrap = cloud::CloudTarget::new(worker.base_url(), jwt.into(), None);
     let lost = fold_scale_worker::second_device(&worker, &state);
 
     std::fs::write(worker.persist_dir().join("attestation-enforced"), []).unwrap();
@@ -99,8 +120,15 @@ fn revoke_under_attestation(crash_after_append: bool) {
         .iter()
         .position(|request| is_wrapper_put(request) && !request.refused)
         .unwrap();
+    let revoke = interrupted
+        .iter()
+        .position(|request| matches!(append_body(request), Some(RecordBody::RosterRevoke { .. })))
+        .unwrap();
     let append = interrupted.iter().position(is_rotation_append).unwrap();
-    assert!(put < append);
+    assert!(
+        put < revoke && revoke < append,
+        "wrapper PUT must precede the revoke"
+    );
     assert_eq!(interrupted[append].refused, !crash_after_append);
 
     let store = state.store.as_ref().unwrap();
@@ -114,6 +142,16 @@ fn revoke_under_attestation(crash_after_append: bool) {
     else {
         panic!("rotation WAL does not hold a KEY_ROTATE");
     };
+    let wrapper_path = format!("/wrapper/{}", hex32(&new_wrapper_locator));
+    assert_eq!(interrupted[put].path, wrapper_path);
+    assert_eq!(
+        interrupted
+            .iter()
+            .filter(|request| is_wrapper_put(request))
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>(),
+        [wrapper_path.as_str(), wrapper_path.as_str()]
+    );
     let uploaded = reader
         .get_wrapper(&new_wrapper_locator, V2Credential::AccountJwt)
         .unwrap();
@@ -169,6 +207,18 @@ fn revoke_under_attestation(crash_after_append: bool) {
         &uploaded.body,
     )
     .unwrap();
+    assert!(bootstrap.get_wrapper(&genesis_locator).unwrap().is_none());
+    let (recovery_path, fresh) = ceremony_test_state();
+    let old_code = fresh.recover(&json!({
+        "accountId": hex16(&account),
+        "accountJwt": jwt,
+        "workerUrl": worker.base_url(),
+        "recoveryCode": genesis_code,
+    }));
+    assert_eq!(old_code.unwrap_err().0, "recovery_rejected");
+    assert!(fresh.enrollment().is_none());
+    drop(fresh);
+    std::fs::remove_dir_all(recovery_path).unwrap();
     assert!(state
         .store
         .as_ref()
@@ -192,4 +242,48 @@ fn wrapper_signed_resume_after_wrapper_upload_under_attestation() {
 #[test]
 fn wrapper_signed_resume_after_rotation_append_under_attestation() {
     revoke_under_attestation(true);
+}
+
+#[test]
+fn rotating_revoke_at_wrapper_limit_does_not_append_or_leave_a_journal() {
+    let _kdf = kdf();
+    let account = [0x9c; 16];
+    let Some((worker, path, state, _)) = enrolled_worker(account) else {
+        return;
+    };
+    let lost = fold_scale_worker::second_device(&worker, &state);
+    let ks = state.enrollment().unwrap();
+    let client = worker.client_for_account(account).unwrap();
+    for i in 1..=63 {
+        let locator = [i; 32];
+        assert_ne!(locator, ks.wrapper_locator);
+        let reply = client
+            .put_wrapper(&locator, &ks.wrapper_wire, V2Credential::AccountJwt)
+            .unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let params = json!({"confirm": true, "devicePseudonym": hex16(&lost.device_pseudonym),
+                        "workerUrl": proxy.url(), "accountJwt": client.account_jwt()});
+    let refusal = state.revoke(&params).unwrap_err();
+    assert_eq!(refusal.0, "recovery_copy_limit", "{refusal:?}");
+    let requests = proxy.take_requests();
+    assert!(requests.iter().any(is_wrapper_put));
+    assert!(requests
+        .iter()
+        .all(|request| append_body(request).is_none()));
+    let store = state.store.as_ref().unwrap();
+    assert!(store.revoke_journal().unwrap().is_none());
+    assert!(store.rotation_wal().unwrap().is_none());
+    let target = cloud::CloudTarget::new(worker.base_url(), client.account_jwt().into(), None);
+    let chain = target.get_chain_with_account_jwt(&account, 0).unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(
+        engram_core::control::record_hash(&record_from_bytes(&chain[1]).unwrap()),
+        ks.control_head,
+    );
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }

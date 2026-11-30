@@ -126,6 +126,7 @@ fn wrapper_refusal(status: u16, detail: String) -> CloudError {
         (403, Some("wrapper_signer_inactive")) => "wrapper_signer_inactive",
         (403, Some("wrapper_signature_invalid")) => "wrapper_signature_invalid",
         (409, Some("wrapper_epoch_mismatch")) => "wrapper_epoch_mismatch",
+        (409, Some("wrapper_count_limit")) => "wrapper_count_limit",
         _ => return CloudError::Rejected(status, detail),
     };
     CloudError::WrapperRefusal {
@@ -192,6 +193,7 @@ mod tests {
             (403, "wrapper_signer_inactive"),
             (403, "wrapper_signature_invalid"),
             (409, "wrapper_epoch_mismatch"),
+            (409, "wrapper_count_limit"),
         ] {
             let body = serde_json::json!({"code": code}).to_string();
             let error = wrapper_refusal(status, body.clone());
