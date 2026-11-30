@@ -464,15 +464,16 @@ fn mutate<B: SqlBackend>(
                 .map_err(storage_error)?;
             }
             let b = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
-            if b.state == BatchState::Open {
-                schedule(
-                    rows,
-                    SESSION_BATCH_EXPIRY,
-                    format!("{}:{}", crate::hex(&owner), crate::hex(&client_key.0)),
-                    b.expires_at,
-                    serde_json::json!({"session_ref":Hex(owner),"client_key":client_key}),
-                )?;
+            if b.state != BatchState::Open || b.expires_at <= now {
+                return Err(Refusal::ClaimExpired);
             }
+            schedule(
+                rows,
+                SESSION_BATCH_EXPIRY,
+                format!("{}:{}", crate::hex(&owner), crate::hex(&client_key.0)),
+                b.expires_at,
+                serde_json::json!({"session_ref":Hex(owner),"client_key":client_key}),
+            )?;
             Ok(Reply::Claimed {
                 batch_id: Hex(b.batch_id),
                 expires_at: b.expires_at,
@@ -1153,6 +1154,68 @@ mod tests {
             state: BatchState::Open,
             named_seq: 0,
         }
+    }
+    #[test]
+    fn same_key_session_claim_refuses_closed_or_expired_batch() {
+        let rows = rows();
+        let store = SqlStore::new(&rows).unwrap();
+        let writer = writer();
+        let account = [7; 16];
+        let keys = ReceiptKeys::derive(&[8; 32]);
+        let mut batch = batch(CHILD, Settlement::Pending);
+        let request = wire::Envelope {
+            session_ref: Hex(OWNER),
+            term: writer.term,
+            instance_id: Hex(writer.instance),
+            request: wire::Request::ClaimBatch {
+                client_key: Hex(CHILD),
+                claims: batch.claims.clone(),
+            },
+        };
+        let replay = |now| {
+            store.transaction(|| {
+                mutate(
+                    &rows,
+                    &store,
+                    request.clone(),
+                    writer,
+                    Receipts {
+                        account,
+                        keys: &keys,
+                    },
+                    ReceiptContext::from_verified_account(account, 1),
+                    now,
+                )
+            })
+        };
+        let put_batch = |batch: Batch| {
+            // Resolving batches still belong to the settlement set.
+            let open = [batch.key].into_iter().collect();
+            store
+                .apply(&[Effect::Batches {
+                    put: vec![batch],
+                    remove: vec![],
+                    open,
+                }])
+                .unwrap();
+        };
+        let expires_at = batch.expires_at;
+        put_batch(batch.clone());
+        let live = replay(expires_at - 1).unwrap();
+        assert!(matches!(live, Reply::Claimed { batch_id, .. } if batch_id == Hex(CHILD)));
+        assert_eq!(
+            replay(expires_at),
+            Err(Refusal::ClaimExpired),
+            "Open at expiry"
+        );
+
+        batch.state = BatchState::Resolving;
+        put_batch(batch);
+        assert_eq!(
+            replay(expires_at - 1),
+            Err(Refusal::ClaimExpired),
+            "non-Open before expiry"
+        );
     }
     fn index(
         rows: &SqlRows<Sqlite>,
