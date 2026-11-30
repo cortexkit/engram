@@ -105,6 +105,19 @@ again for the same challenge, then retry completion with the new `approveBlob`.
 | --- | --- |
 | `approval_out_of_date` | The approval does not provide a backup key for every committed epoch. No enrollment is installed. |
 
+## Worker roster and recovery appends
+
+`POST /a/:id/roster` takes an enrolled device's worker token and appends only
+`RosterAdd`, `RosterRevoke`, `KeyRotate` and `RosterRekey`. A recovery-authority
+signature does not authorize a `RecoveryReset` on this route. Send the reset
+to `POST /a/:id/recovery` with the account JWT, then use `/roster` with the
+bootstrap device's worker token to confirm with a `RosterRekey`.
+
+| HTTP | Refusal code | Meaning |
+| --- | --- | --- |
+| 403 | `record_kind_not_allowed` | `/roster` does not accept `RecoveryReset` or `GcPlan`; recovery resets require the account JWT on `/recovery`. |
+| 409 | `control_chain_full` | The append has no eligible slot. The last eight of 4,096 slots are reserved for resets, rekeys, and rotations finishing a revoke by the same active signer. A reset needs two free slots; if a reset awaits confirmation, only a rekey of a pending bootstrap key can take the final slot. The refused append does not change the chain or roster. |
+
 ## Retired entry floors
 
 `engram.retained_entries {}` lists active cloud floors for entries that no

@@ -232,9 +232,20 @@ fn control_chain_reserves_eight_slots_for_active_revokers_and_remains_readable()
     chain.push(record);
     assert_eq!(chain.len(), 4088);
 
-    let ordinary = next(&chain, &key(1), gc_plan());
+    let new_device = key(30);
+    let ordinary = next(
+        &chain,
+        &key(1),
+        RecordBody::RosterAdd {
+            new_pubkey: new_device.verifying_key().to_bytes(),
+            device_pseudonym: pseudonym(&new_device),
+            ts: 3,
+        },
+    );
+    let mut expanded = devices.clone();
+    expanded.push(pseudonym(&new_device));
     full(
-        roster_append(&other, &ordinary, &devices),
+        roster_append(&other, &ordinary, &expanded),
         "another device's ordinary append at 4,088",
     );
     let not_a_revoker = next(&chain, &key(1), rotate(1));
@@ -266,29 +277,8 @@ fn control_chain_reserves_eight_slots_for_active_revokers_and_remains_readable()
             .unwrap(),
         "lifecycle append at 4,088",
     );
-    let recovered = key(30);
-    let recovery = next(
-        &chain,
-        &key(0),
-        RecordBody::RecoveryReset {
-            new_device_pubkey: recovered.verifying_key().to_bytes(),
-            device_pseudonym: pseudonym(&recovered),
-            recovery_authority_pubkey: key(0).verifying_key().to_bytes(),
-            wrapper_epoch: 0,
-            ts: 3,
-        },
-    );
-    full(
-        owner
-            .post_v2(
-                ACCOUNT,
-                "recovery",
-                &json!({ "record": record_to_bytes(&recovery) }),
-                V2Credential::AccountJwt,
-            )
-            .unwrap(),
-        "recovery append at 4,088",
-    );
+    // Recovery at 4,088 now succeeds and is covered by v3_control_capacity.
+    // Leave these slots free to check that all eight revokers can rotate.
     assert_chain_bytes(&owner, &chain);
 
     for (epoch, seed) in (1..=8).zip(2..=9) {
