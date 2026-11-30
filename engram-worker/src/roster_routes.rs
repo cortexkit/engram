@@ -4,6 +4,8 @@ use rows_sql::{AccountRows, Effect, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, Response, Result};
 
+const RECORD_KIND_NOT_ALLOWED: &str = "record_kind_not_allowed";
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum RosterRequest {
@@ -56,6 +58,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             .await
         {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Err(RowsError::Conflict(code)) if code == RECORD_KIND_NOT_ALLOWED => {
+                typed_error(403, &code)
+            }
             Err(RowsError::Conflict(code)) => typed_error(409, &code),
             Err(RowsError::InvalidInput(code)) => typed_error(400, &code),
             Err(error) => crate::internal_error("roster", &error),
@@ -91,17 +96,26 @@ fn roster_effects_cached(
                 .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
             crate::bounded_sql_integer(candidate.seq)
                 .map_err(|code| RowsError::InvalidInput(code.into()))?;
-            // A lifecycle record enters the chain only through the lifecycle
-            // route, which applies its effect in the same transaction. Taking
-            // one here would put a signed "purge" or "retention" on the chain
-            // that was never carried out.
-            if matches!(
-                candidate.body,
-                engram_core::control::RecordBody::Lifecycle(_)
-            ) {
-                return Err(RowsError::Conflict(
-                    "lifecycle_record_requires_lifecycle_route".into(),
-                ));
+            match candidate.body {
+                RecordBody::RosterAdd { .. }
+                | RecordBody::RosterRevoke { .. }
+                | RecordBody::KeyRotate { .. }
+                | RecordBody::RosterRekey { .. } => {}
+                // Genesis cannot extend an enrolled roster. Keep the existing
+                // sequence and fold checks for its refusal.
+                RecordBody::Genesis { .. } => {}
+                // A valid recovery signature does not replace the account JWT
+                // required by /recovery.
+                RecordBody::RecoveryReset { .. } | RecordBody::GcPlan { .. } => {
+                    return Err(RowsError::Conflict(RECORD_KIND_NOT_ALLOWED.into()));
+                }
+                // The lifecycle route applies the signed effect atomically
+                // with its append; a roster append cannot carry out that effect.
+                RecordBody::Lifecycle(_) => {
+                    return Err(RowsError::Conflict(
+                        "lifecycle_record_requires_lifecycle_route".into(),
+                    ));
+                }
             }
             if candidate.parent != expected_head
                 || candidate.seq != seq

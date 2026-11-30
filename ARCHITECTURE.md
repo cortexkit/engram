@@ -545,8 +545,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   enrolled machine needs no login; each operation asks the person once.
 - **Control-chain capacity.** At 4,088 records ordinary appends refuse with
   `control_chain_full`. The last eight slots, up to 4,096 records, are reserved
-  for `KEY_ROTATE` signed by an active device with its own uncompleted revoke
-  on the chain. An exact replay of a committed record is not a new append.
+  for `RECOVERY_RESET`, `ROSTER_REKEY`, and `KEY_ROTATE` signed by an active
+  device with its own uncompleted revoke on the chain. A reset needs at least
+  two free slots. If a bootstrap key still awaits confirmation after a reset,
+  only a rekey of a pending bootstrap key may take the last slot. An exact
+  replay of a committed record is not a new append.
 - **Backup wipe.** `engram.backup_wipe` runs the signed `BackupWipe` act and
   resumable server wipe, then migrates the daemon's backup/session state.
   Pre-v3 accounts refuse publish, claim and session operations with

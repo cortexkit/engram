@@ -12,13 +12,14 @@ use rows_sql::AccountRows;
 use std::collections::BTreeSet;
 use worker::{Method, Request, Response, Result};
 
-const CONTROL_CHAIN_ROTATION_RESERVE: usize = 8;
+const CONTROL_CHAIN_RESERVE: usize = 8;
 const CONTROL_CHAIN_FULL: &str = "control_chain_full";
 
 #[derive(Clone, Default)]
 struct VerifiedControlFold {
     roster: RosterFold,
     pending_rotations: BTreeSet<[u8; 32]>,
+    pending_rekeys: BTreeSet<[u8; 32]>,
 }
 
 impl VerifiedControlFold {
@@ -26,13 +27,22 @@ impl VerifiedControlFold {
         self.roster.state()
     }
 
-    fn track_rotation(&mut self, record: &ControlRecord) {
+    fn track_pending(&mut self, record: &ControlRecord) {
         match record.body {
-            RecordBody::RosterRevoke { .. } => {
+            RecordBody::RosterRevoke { revoked_pubkey, .. } => {
                 self.pending_rotations.insert(record.signer_pubkey);
+                self.pending_rekeys.remove(&revoked_pubkey);
             }
             RecordBody::KeyRotate { .. } => {
                 self.pending_rotations.remove(&record.signer_pubkey);
+            }
+            RecordBody::RecoveryReset {
+                new_device_pubkey, ..
+            } => {
+                self.pending_rekeys.insert(new_device_pubkey);
+            }
+            RecordBody::RosterRekey { old_pubkey, .. } => {
+                self.pending_rekeys.remove(&old_pubkey);
             }
             _ => {}
         }
@@ -40,19 +50,34 @@ impl VerifiedControlFold {
 
     fn push_new(&mut self, record: &ControlRecord) -> std::result::Result<(), ChainError> {
         self.roster.push_new(record)?;
-        self.track_rotation(record);
+        self.track_pending(record);
         Ok(())
     }
 
     // Call after checking the parent and sequence: the next sequence equals
     // the number of records already committed (genesis is sequence zero).
     fn has_room_for(&self, record: &ControlRecord) -> bool {
-        let ordinary_capacity = rows_sql::CONTROL_CHAIN_CAPACITY - CONTROL_CHAIN_ROTATION_RESERVE;
-        record.seq < ordinary_capacity as u64
-            || (record.seq < rows_sql::CONTROL_CHAIN_CAPACITY as u64
-                && matches!(record.body, RecordBody::KeyRotate { .. })
-                && self.state().devices.contains_key(&record.signer_pubkey)
-                && self.pending_rotations.contains(&record.signer_pubkey))
+        let capacity = rows_sql::CONTROL_CHAIN_CAPACITY as u64;
+        if record.seq >= capacity {
+            return false;
+        }
+        let last_slot = record.seq == capacity - 1;
+        // A reset appends a bootstrap key. Leave its confirmation a slot even
+        // if another device still has a revoke to finish rotating for.
+        if last_slot && !self.pending_rekeys.is_empty() {
+            return matches!(record.body, RecordBody::RosterRekey { old_pubkey, .. }
+                if self.pending_rekeys.contains(&old_pubkey));
+        }
+        record.seq < capacity - CONTROL_CHAIN_RESERVE as u64
+            || match record.body {
+                RecordBody::RecoveryReset { .. } => !last_slot,
+                RecordBody::RosterRekey { .. } => true,
+                RecordBody::KeyRotate { .. } => {
+                    self.state().devices.contains_key(&record.signer_pubkey)
+                        && self.pending_rotations.contains(&record.signer_pubkey)
+                }
+                _ => false,
+            }
     }
 }
 
@@ -77,7 +102,7 @@ impl VerifiedFoldCache {
             fold.roster.push(&record).map_err(|_| {
                 rows_sql::RowsError::InvalidInput("stored_control_chain_invalid".into())
             })?;
-            fold.track_rotation(&record);
+            fold.track_pending(&record);
         }
         if fold.state().head != head {
             return Err(rows_sql::RowsError::InvalidInput(
