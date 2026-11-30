@@ -310,6 +310,169 @@ fn header(claim: &PublishClaim, batch_id: Hex<16>, expires_at: u64, mac: Hex<16>
 }
 
 #[test]
+fn claim_admission_caps_reservation_and_account_and_drains_across_restart() {
+    let mut a = Account::new();
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+    let at = a.at;
+    let claim = |a: &Account, owner: u8, seq, id| {
+        a.post(Request::ClaimBatch {
+            pub_id: Hex([owner; 16]),
+            batch_seq: seq,
+            claims: vec![object(a, id, ObjectType::Chunk).0],
+        })
+    };
+    for owner in 1..=5 {
+        a.reserve(owner, 100_000, at + if owner == 1 { 100 } else { 600_000 });
+    }
+    for owner in 1..=4u8 {
+        for seq in 0..16u8 {
+            success(claim(&a, owner, seq.into(), 16 * owner + seq));
+        }
+        if owner == 1 {
+            let reply = success(claim(&a, owner, 0, 16));
+            assert_eq!(reply, success(claim(&a, owner, 0, 16)));
+            let denied = claim(&a, owner, 16, 100);
+            assert_eq!(denied.status(), 409);
+            refusal(denied, "too_many_open_claims");
+        }
+    }
+    let denied = claim(&a, 5, 0, 101);
+    assert_eq!(denied.status(), 409);
+    refusal(denied, "too_many_open_claims");
+    a.harness.with_worker_stopped(|root| {
+        let (db, _) = runtime::open_account_do(root, a.id)?;
+        db.execute_batch("DROP TABLE v3_open_claims; ALTER TABLE v2_registers DROP COLUMN claim_expiry_high_water").unwrap();
+        Ok(())
+    }).unwrap();
+    let denied = claim(&a, 5, 0, 101);
+    assert_eq!(denied.status(), 409);
+    refusal(denied, "too_many_open_claims");
+    a.at = at + 100;
+    a.run("PublishExpiry");
+    assert_eq!(
+        a.sql("SELECT count(*) FROM v3_claim_batches WHERE state=2")[0][0],
+        "16"
+    );
+    a.harness.with_worker_stopped(|_| Ok(())).unwrap();
+    refusal(claim(&a, 5, 0, 16), "object_exists");
+    success(claim(&a, 5, 0, 101));
+    a.at += MAX_EDGE_UPLOAD_MS;
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 16);
+    assert_eq!(a.sql("SELECT count(*) FROM v3_open_claims")[0][0], "49");
+    // An absent upload now belongs to the uncharged set, not the claim index.
+    refusal(claim(&a, 5, 1, 16), "object_exists");
+}
+
+#[test]
+fn claim_admission_rejects_zero_wire_length() {
+    let a = Account::new();
+    a.reserve(1, 10_000, a.at + 60_000);
+    let mut c = object(&a, 60, ObjectType::Chunk).0;
+    c.wire_len = 0;
+    let denied = a.post(Request::ClaimBatch {
+        pub_id: Hex([1; 16]),
+        batch_seq: 0,
+        claims: vec![c],
+    });
+    assert_eq!(denied.status(), 400);
+    refusal(denied, "invalid_input");
+}
+
+#[test]
+fn claim_admission_raises_publish_expiry_high_water() {
+    let mut a = Account::new();
+    let expiry = a.at + 60_000;
+    for (owner, expires) in [(1, expiry), (2, expiry - 10_000)] {
+        let c = object(&a, owner, ObjectType::Chunk).0;
+        a.reserve(owner, c.wire_len, expires);
+        assert_eq!(a.claim(owner, vec![c]).1, expires);
+        assert_eq!(
+            a.sql("SELECT claim_expiry_high_water FROM v2_registers")[0][0],
+            expiry.to_string()
+        );
+    }
+}
+
+#[test]
+fn claim_admission_uncharged_minimum_removal_arms_successor_without_repacking() {
+    const RETAIN: u64 = 30 * 24 * 60 * 60 * 1000;
+    let mut a = Account::new();
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+    let recorded = a.at;
+    a.harness
+        .with_worker_stopped(|root| {
+            let (db, _) = runtime::open_account_do(root, a.id)?;
+            db.execute_batch("DROP INDEX IF EXISTS v3_uncharged_first_id")
+                .unwrap();
+            if db
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('v3_uncharged') WHERE name='first_id'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+            {
+                db.execute_batch("ALTER TABLE v3_uncharged DROP COLUMN first_id")
+                    .unwrap();
+            }
+            // The schema from before indexed chunk bounds, with the sole minimum
+            // in the middle chunk. Neither neighbour should be rewritten.
+            for (chunk, (id, at)) in [
+                (0x60u8, recorded + 200),
+                (0x61, recorded),
+                (0x62, recorded + 100),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut bytes = vec![1];
+                bytes.extend(1u64.to_le_bytes());
+                bytes.extend([id; 16]);
+                bytes.extend(at.to_le_bytes());
+                db.execute(
+                    "INSERT INTO v3_uncharged(chunk,bytes,min_deadline) VALUES(?,?,?)",
+                    rusqlite::params![chunk as i64, bytes, (at + RETAIN) as i64],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "UPDATE v2_registers SET uncharged_deadline=?",
+                [(recorded + RETAIN) as i64],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    a.at = recorded + RETAIN;
+    a.run("ResolveAbandoned");
+    let successor = a.at + 100;
+    assert_eq!(
+        a.sql("SELECT deadline FROM v2_tasks WHERE kind=102")[0][0],
+        successor.to_string()
+    );
+    assert_eq!(
+        a.sql("SELECT chunk FROM v3_uncharged ORDER BY chunk")
+            .concat(),
+        ["0", "2"]
+    );
+    assert_eq!(
+        a.sql("SELECT uncharged_deadline FROM v2_registers")[0][0],
+        successor.to_string()
+    );
+    a.reserve(1, 10_000, a.at + 60_000);
+    refusal(
+        a.post(Request::ClaimBatch {
+            pub_id: Hex([1; 16]),
+            batch_seq: 0,
+            claims: vec![object(&a, 0x62, ObjectType::Chunk).0],
+        }),
+        "object_exists",
+    );
+    a.claim(1, vec![object(&a, 0x61, ObjectType::Chunk).0]);
+}
+
+#[test]
 fn cold_account_upgrades_claims_and_uncharged_before_its_first_request() {
     let mut a = Account::new();
     a.hook(json!({"operation":"manual_alarms","paused":true}));
@@ -342,6 +505,7 @@ fn cold_account_upgrades_claims_and_uncharged_before_its_first_request() {
                  DROP INDEX IF EXISTS v3_claim_batches_state_domain_expires_at;
                  DROP INDEX IF EXISTS v3_claim_batches_state_domain_owner;
                  DROP INDEX IF EXISTS v3_uncharged_min_deadline;
+                 DROP INDEX IF EXISTS v3_uncharged_first_id;
                  DROP TABLE IF EXISTS v3_open_claims;
                  DELETE FROM v3_uncharged;",
             )
@@ -350,6 +514,7 @@ fn cold_account_upgrades_claims_and_uncharged_before_its_first_request() {
                 ("v2_registers", "claim_expiry_high_water"),
                 ("v2_registers", "uncharged_deadline"),
                 ("v3_uncharged", "min_deadline"),
+                ("v3_uncharged", "first_id"),
             ] {
                 let count: i64 = db
                     .query_row(
@@ -402,6 +567,7 @@ fn cold_account_upgrades_claims_and_uncharged_before_its_first_request() {
             vec!["state", "domain", "owner"],
         ),
         ("v3_uncharged_min_deadline", vec!["min_deadline"]),
+        ("v3_uncharged_first_id", vec!["first_id"]),
     ] {
         let actual = a.sql(&format!(
             "SELECT name FROM pragma_index_info('{index}') ORDER BY seqno"

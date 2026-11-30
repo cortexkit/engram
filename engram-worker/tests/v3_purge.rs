@@ -839,6 +839,22 @@ fn g1b_purge_fences_new_ownership_until_final_sweep() {
 }
 
 #[test]
+fn claim_admission_purge_preserves_expiry_without_batch_rows() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xc7);
+    a.publish(20);
+    let expiry = a.query("SELECT MAX(expires_at) AS expiry FROM v3_claim_batches")[0]["expiry"]
+        .as_u64()
+        .unwrap();
+    a.query("DELETE FROM v3_claim_batches RETURNING expires_at");
+    a.sign_purge();
+    a.wipe();
+    let deadline = expiry + 180_000;
+    assert_eq!(a.followup_at(deadline - 1)["cleanupUntilMs"], deadline);
+    assert_eq!(expect(&a.delete(), 200)["cleanupUntilMs"], deadline);
+}
+
+#[test]
 fn genesis_after_old_claim_purge_starts_with_no_claim_expiry() {
     use engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
     use publish_wire::{Reply, Request};

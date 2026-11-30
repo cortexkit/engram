@@ -291,6 +291,17 @@ pub(crate) fn classify_publish_recovery(
             detail: format!("{error:?}"),
         };
     };
+    // Claim admission hasn't changed this publication's reservation or plan.
+    // Wait for a slot instead of treating the refusal as terminal or replanning.
+    use crate::session::writer::UploadError;
+    if matches!(
+        UploadError::from_status_body(refusal.status, &refusal.detail),
+        UploadError::TooManyOpenClaims
+    ) {
+        return PublishRecoveryAction::TransientUpload {
+            detail: "the cloud has too many open claim batches; resume the staged publication after settlement".into(),
+        };
+    }
     match refusal.kind {
         cloud::PublishRefusalKind::ReservationExpired if reservation_refreshes == 0 => {
             PublishRecoveryAction::RefreshReservation
@@ -337,6 +348,24 @@ pub(crate) fn classify_publish_recovery(
             ),
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn open_claim_cap_defers_publication_without_refresh_or_replan() {
+    let body = r#"{"code":"too_many_open_claims"}"#;
+    let error =
+        cloud::CloudError::PublishRefusal(cloud::classify_publish_refusal(409, body.into()));
+    assert!(matches!(
+        classify_publish_recovery(&error, 0),
+        PublishRecoveryAction::TransientUpload { .. }
+    ));
+    let wrong_status =
+        cloud::CloudError::PublishRefusal(cloud::classify_publish_refusal(400, body.into()));
+    assert!(matches!(
+        classify_publish_recovery(&wrong_status, 0),
+        PublishRecoveryAction::Terminal { .. }
+    ));
 }
 
 pub(crate) fn finish_staged_plan_retirement(

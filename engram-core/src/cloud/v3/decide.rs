@@ -201,6 +201,9 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         claims,
         writer,
     } = request;
+    if claims.iter().any(|claim| claim.wire_len == 0) {
+        return invalid();
+    }
     if key.domain == Domain::Publish && matches!(key.seq_key, SeqKey::BatchSeq(_)) {
         if let Some(old) = s.batch(key)? {
             return if old.device == device && old.claims == claims {
@@ -244,13 +247,8 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
     {
         return invalid();
     }
+    s.check_claim_capacity(key)?;
     let mut bytes = 0;
-    let mut open = Vec::new();
-    // Only the v3_open_batches singleton row and the batch rows it names
-    // participate in overlap; retained historical batches are never scanned.
-    for k in s.open_batches()? {
-        open.push(s.batch(k)?.ok_or(Refusal::SetCorrupt)?);
-    }
     for c in &claims {
         if key.domain == Domain::Publish
             && !crate::cloud::gateway::is_publication_object_type(c.object_type)
@@ -260,11 +258,7 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         if active_deletion(s, c.object_id)? {
             return Err(Refusal::ObjectBeingDeleted);
         }
-        if s.uncharged(c.object_id)?
-            || open
-                .iter()
-                .any(|b| b.claims.iter().any(|x| x.object_id == c.object_id))
-        {
+        if s.uncharged(c.object_id)? || s.open_claim(c.object_id)? {
             return Err(Refusal::ObjectExists);
         }
         bytes = add(bytes, c.wire_len)?;

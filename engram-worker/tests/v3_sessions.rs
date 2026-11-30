@@ -856,6 +856,70 @@ fn d2_nonempty_bind_release_take_each_write_one_row() {
 }
 
 #[test]
+fn claim_admission_session_only_cap_drains_and_preserves_membership() {
+    let mut f = Fixture::new();
+    f.setup();
+    let claim = |f: &Fixture, key, id| f.send(f.claim(key, vec![f.object(id, ObjectType::Slab).0]));
+    let first = ok(claim(&f, 1, 1));
+    for id in 2..=64 {
+        ok(claim(&f, id, id));
+    }
+    assert_eq!(ok(claim(&f, 1, 1)), first);
+    let denied = claim(&f, 65, 65);
+    assert_eq!(denied.status, 409, "{}", denied.text());
+    assert_eq!(denied.json().unwrap()["code"], "too_many_open_claims");
+    let rows = |f: &mut Fixture, sql| f.harness.account_rows(ACCOUNT, sql).unwrap();
+    let expiry: u64 = first["expires_at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        rows(&mut f, "SELECT claim_expiry_high_water FROM v2_registers"),
+        [[Some(expiry.to_string())]]
+    );
+    ok(f.client
+        .post_v2_with_header(
+            ACCOUNT,
+            "test-v3",
+            &json!({"operation":"run_alarm","task":"IndexExpiry"}),
+            V2Credential::WorkerToken,
+            "x-engram-test-now-ms",
+            &expiry.to_string(),
+        )
+        .unwrap());
+    assert_eq!(
+        rows(
+            &mut f,
+            "SELECT count(*) FROM v3_claim_batches WHERE state=2"
+        ),
+        [[Some("64".into())]]
+    );
+    assert!(rows(&mut f, "SELECT kind FROM v2_tasks WHERE kind=120").is_empty());
+    let overlap = claim(&f, 65, 1);
+    assert_eq!(overlap.json().unwrap()["code"], "object_exists");
+    ok(claim(&f, 65, 65));
+    ok(f.client
+        .post_v2_with_header(
+            ACCOUNT,
+            "test-v3",
+            &json!({"operation":"run_alarm","task":"ResolveAbandoned"}),
+            V2Credential::WorkerToken,
+            "x-engram-test-now-ms",
+            &(expiry + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS).to_string(),
+        )
+        .unwrap());
+    assert_eq!(
+        rows(
+            &mut f,
+            "SELECT count(*) FROM v3_claim_batches WHERE state=3"
+        ),
+        [[Some("64".into())]]
+    );
+    assert_eq!(
+        rows(&mut f, "SELECT object_id FROM v3_open_claims"),
+        [[Some(hex(&[65; 16]))]]
+    );
+    assert_eq!(claim(&f, 66, 1).json().unwrap()["code"], "object_exists");
+}
+
+#[test]
 fn d2_session_claim_expires_to_resolving_by_alarm_alone() {
     let mut f = Fixture::new();
     f.setup();

@@ -244,14 +244,17 @@ pub struct Mark {
 pub const CLEANUP_WINDOW: usize = 32_768;
 pub type DeletionFacts = BTreeMap<Id, DeletionFact>;
 
-/// Overlap admission has deliberately no all-batches operation: it must use the
-/// open-batch directory exposed by `open_batches()` (the v3_open_batches
-/// singleton row) and keyed lookups. Historical batches are read only by
-/// their owner at settlement, or by the sweep's event enumeration.
+pub const OPEN_CLAIM_RESERVATION_CAP: usize = 16;
+pub const OPEN_CLAIM_ACCOUNT_CAP: usize = 64;
+
 pub trait Store {
     fn registers(&self) -> Result<Registers>;
     fn reservation(&self, id: Id) -> Result<Option<Reservation>>;
     fn open_batches(&self) -> Result<BTreeSet<BatchKey>>;
+    /// Admission capacity counts only Open batches; Resolving batches still
+    /// hold object membership but don't consume a slot.
+    fn check_claim_capacity(&self, key: BatchKey) -> Result<()>;
+    fn open_claim(&self, id: Id) -> Result<bool>;
     fn batch(&self, key: BatchKey) -> Result<Option<Batch>>;
     /// Shared immutable batch facts let one decision validate many receipts
     /// without repeatedly loading or copying the same claim list.
@@ -506,6 +509,33 @@ impl MemStore {
 }
 
 impl Store for MemStore {
+    fn check_claim_capacity(&self, key: BatchKey) -> Result<()> {
+        let open = self
+            .batches
+            .values()
+            .filter(|batch| batch.state == BatchState::Open);
+        if open.clone().take(OPEN_CLAIM_ACCOUNT_CAP).count() == OPEN_CLAIM_ACCOUNT_CAP
+            || (key.domain == Domain::Publish
+                && open
+                    .filter(|batch| {
+                        batch.key.domain == Domain::Publish && batch.key.owner == key.owner
+                    })
+                    .take(OPEN_CLAIM_RESERVATION_CAP)
+                    .count()
+                    == OPEN_CLAIM_RESERVATION_CAP)
+        {
+            return Err(Refusal::TooManyOpenClaims);
+        }
+        Ok(())
+    }
+
+    fn open_claim(&self, id: Id) -> Result<bool> {
+        Ok(self.batches.values().any(|batch| {
+            matches!(batch.state, BatchState::Open | BatchState::Resolving)
+                && batch.claims.iter().any(|claim| claim.object_id == id)
+        }))
+    }
+
     fn registers(&self) -> Result<Registers> {
         Ok(self.registers.clone())
     }

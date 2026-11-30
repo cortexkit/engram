@@ -81,6 +81,7 @@ internal code, such as `storage_ceiling_exceeded` or `batch_floor`.
 | `409` | `closure_digest_mismatch` | `ClosureDigestMismatch` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `addition_without_claim` | `AdditionWithoutClaim` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `claim_batch_conflict` | `ClaimBatchConflict` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
+| `409` | `too_many_open_claims` | `TooManyOpenClaims` | Preserve pending claims and records. Retry on a later tick, after the cloud's claim expiry task frees a slot. | `unavailable` |
 | `409` | `stale_control_head` | `StaleControlHead` | Verify current account context and reconcile the refused CAS against the cloud head before preparing a fresh token. | `unavailable` |
 | `409` | `stale_account_generation` | `StaleAccountGeneration` | Verify current account context and reconcile the refused CAS against the cloud head before re-minting the token with the current generation. | `unavailable` |
 | `409` | `index_expired` | `IndexExpired` | An unfinished index declaration is missing. Retire the unsent publication and replan with fresh object ids from retained input. | `unavailable` |

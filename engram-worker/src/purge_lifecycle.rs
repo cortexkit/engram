@@ -40,39 +40,17 @@ pub(super) fn refuse_ownership(pending: bool) -> rows_sql::R<()> {
 /// Runs in the signed PurgeRequest's chain-append transaction, before any
 /// purge page can list or delete an object. From that commit on, every v3
 /// admission refuses with `account_purging` (`v3::routes::admission_fence`),
-/// so no receipt is issued after it and the latest v3 receipt deadline is
-/// final here. Edge PUTs never consult the account, so a receipt issued before
-/// the request can still land bytes until that deadline plus the upload
-/// window. Record the deadline in the row `finish_purge_locked` reads for the
-/// late-upload follow-up, so the follow-up waits for those uploads even if
-/// claim batches are settled or pruned before the purge pages finish.
+/// so the claim-expiry high-water mark is final here. Edge PUTs are stateless:
+/// receipts can still land bytes through their expiry plus the upload window,
+/// even after their batches are pruned. Persist the latest expiry separately
+/// so the purge follow-up can carry it through erasure of the account rows.
 pub(crate) fn preserve_receipt_deadline<B: rows_sql::SqlBackend>(
     rows: &rows_sql::SqlRows<B>,
 ) -> rows_sql::R<()> {
-    #[derive(Deserialize)]
-    struct Expiry {
-        expires_at: Option<u64>,
-    }
     let storage = rows_sql::RowsError::Storage;
-    let has_batches = rows
-        .counting()
-        .query_typed::<serde_json::Value>(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='v3_claim_batches'",
-            &[],
-        )
-        .map_err(storage)?;
-    if has_batches.is_empty() {
-        return Ok(());
-    }
-    let latest = rows
-        .counting()
-        .query_typed::<Expiry>(
-            "SELECT MAX(expires_at) AS expires_at FROM v3_claim_batches",
-            &[],
-        )
-        .map_err(storage)?
-        .first()
-        .and_then(|row| row.expires_at);
+    let latest = crate::v3::store::SqlStore::existing(rows)
+        .latest_claim_expiry()
+        .map_err(|error| storage(error.code().into()))?;
     let Some(latest) = latest else {
         return Ok(());
     };
@@ -307,30 +285,11 @@ impl EngramAccountDo {
         let mut expiry = deadline.first().map_or(0, |row| {
             row.expires_at.saturating_add(crate::MAX_EDGE_UPLOAD_MS)
         });
-        // V3 receipts are stateless at the edge too. Preserve their latest
-        // upload deadline before erasing the batches that authorized them.
-        #[derive(Deserialize)]
-        struct Expiry {
-            expires_at: Option<u64>,
-        }
-        let has_batches = rows
-            .counting()
-            .query_typed::<serde_json::Value>(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='v3_claim_batches'",
-                &[],
-            )
-            .map_err(Error::RustError)?;
-        if !has_batches.is_empty() {
-            let batches = rows
-                .counting()
-                .query_typed::<Expiry>(
-                    "SELECT MAX(expires_at) AS expires_at FROM v3_claim_batches",
-                    &[],
-                )
-                .map_err(Error::RustError)?;
-            if let Some(deadline) = batches.first().and_then(|row| row.expires_at) {
-                expiry = expiry.max(deadline.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
-            }
+        if let Some(deadline) = crate::v3::store::SqlStore::existing(rows)
+            .latest_claim_expiry()
+            .map_err(|error| Error::RustError(error.code().into()))?
+        {
+            expiry = expiry.max(deadline.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
         }
         let deadline = expiry
             .max(prior.as_ref().map_or(0, |f| f.deadline))

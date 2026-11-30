@@ -1218,6 +1218,28 @@ fn g1a_wipe_gates_routes_fences_writes_and_freezes_due_sweep() {
 }
 
 #[test]
+fn claim_admission_wipe_preserves_expiry_without_batch_rows() {
+    let h = harness();
+    let mut a = Account::new(&h);
+    a.sql("UPDATE v2_registers SET v3_ready=1 WHERE id=1");
+    let late = a.claim_only(80);
+    a.sql("DELETE FROM v3_claim_batches");
+    a.start();
+    a.finish();
+    let state = expect(&a.client.state(a.id).unwrap(), 200);
+    assert_eq!(
+        state["backup_wipe_draining"]["ready_at_ms"],
+        late.expiry + 180_000
+    );
+    a.drain();
+    assert_eq!(a.reg()["v3_ready"], 1);
+    assert_eq!(
+        a.query("SELECT claim_expiry_high_water FROM v2_registers")[0]["claim_expiry_high_water"],
+        late.expiry
+    );
+}
+
+#[test]
 fn g1a_repeat_wipe_drains_late_receipt_uploads_before_v3_is_ready() {
     use engram_core::cloud::v3::{publish_wire::Request, session::Hex};
     let h = harness();

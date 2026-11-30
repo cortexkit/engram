@@ -22,6 +22,7 @@ const MEMBERS_PER_CHUNK: usize = 8192;
 const UNCHARGED_RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 mod activation;
+mod claims;
 mod cleanup;
 #[cfg(test)]
 mod cleanup_tests;
@@ -30,6 +31,7 @@ mod memory_tests;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+mod uncharged;
 
 pub(crate) use activation::{activate_claim_schema, prepare_genesis_claim_schema};
 
@@ -64,8 +66,7 @@ pub struct SqlStore<'a, B: SqlBackend> {
 struct DecisionSnapshot {
     active: Option<BTreeSet<Id>>,
     batches: BTreeMap<BatchKey, Option<std::sync::Arc<Batch>>>,
-    uncharged_last: Option<Option<u64>>,
-    uncharged_page: Option<(u64, Vec<(Id, u64)>)>,
+    uncharged_page: Option<Vec<(Id, u64)>>,
 }
 
 impl<'a, B: SqlBackend> SqlStore<'a, B> {
@@ -90,6 +91,8 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
             }
             Ok(())
         })?;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        prepare_genesis_claim_schema(rows).map_err(storage_error)?;
         Ok(store)
     }
 
@@ -725,6 +728,17 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
             .one("SELECT payload FROM v3_open_batches WHERE id=1", &[])?
             .unwrap_or_default())
     }
+    fn check_claim_capacity(&self, key: BatchKey) -> Result<()> {
+        self.check_open_claim_capacity(key)
+    }
+    fn open_claim(&self, id: Id) -> Result<bool> {
+        Ok(!self
+            .query::<serde::de::IgnoredAny>(
+                "SELECT 1 FROM v3_open_claims WHERE object_id=?",
+                &[blob(id)],
+            )?
+            .is_empty())
+    }
     fn batch(&self, key: BatchKey) -> Result<Option<Batch>> {
         self.batch_snapshot(key)
             .map(|batch| batch.map(|batch| (*batch).clone()))
@@ -859,83 +873,7 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         )
     }
     fn uncharged(&self, id: Id) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct Last {
-            last: Option<u64>,
-        }
-        let cached = self
-            .decision
-            .borrow()
-            .as_ref()
-            .and_then(|s| s.uncharged_last);
-        let last = match cached {
-            Some(last) => last,
-            None => {
-                let last = self
-                    .query::<Last>("SELECT MAX(chunk) AS last FROM v3_uncharged", &[])?
-                    .pop()
-                    .ok_or(Refusal::SetCorrupt)?
-                    .last;
-                if let Some(s) = self.decision.borrow_mut().as_mut() {
-                    s.uncharged_last = Some(last);
-                }
-                last
-            }
-        };
-        let Some(last) = last else {
-            return Ok(false);
-        };
-        // write_chunks stores dense chunk keys in id order. Binary-search the
-        // page keys, retaining at most one MEMBERS_PER_CHUNK page, not the
-        // unbounded uncharged history. No schema or per-object row is needed.
-        let (mut low, mut high) = (0, last);
-        while low <= high {
-            let chunk = low + (high - low) / 2;
-            #[derive(Deserialize)]
-            struct Row {
-                #[serde(with = "serde_bytes")]
-                bytes: Vec<u8>,
-            }
-            let mut cached = self
-                .decision
-                .borrow_mut()
-                .as_mut()
-                .and_then(|s| s.uncharged_page.take())
-                .filter(|(key, _)| *key == chunk);
-            if cached.is_none() {
-                let row = self
-                    .query::<Row>(
-                        "SELECT bytes FROM v3_uncharged WHERE chunk=?",
-                        &[number(chunk)?],
-                    )?
-                    .pop()
-                    .ok_or(Refusal::SetCorrupt)?;
-                let page = decode::<Vec<(Id, u64)>>(&row.bytes)?;
-                if page.is_empty() || page.len() > MEMBERS_PER_CHUNK {
-                    return Err(Refusal::SetCorrupt);
-                }
-                cached = Some((chunk, page));
-            }
-            let (_, page) = cached.as_ref().ok_or(Refusal::SetCorrupt)?;
-            let first = page.first().ok_or(Refusal::SetCorrupt)?.0;
-            let end = page.last().ok_or(Refusal::SetCorrupt)?.0;
-            let found = page.binary_search_by_key(&id, |(id, _)| *id).is_ok();
-            if let Some(s) = self.decision.borrow_mut().as_mut() {
-                s.uncharged_page = cached;
-            }
-            if id >= first && id <= end {
-                return Ok(found);
-            }
-            if id < first {
-                if chunk == 0 {
-                    return Ok(false);
-                }
-                high = chunk - 1;
-            } else {
-                low = chunk + 1;
-            }
-        }
-        Ok(false)
+        self.uncharged_member(id)
     }
     fn active_deletion(&self, id: Id) -> Result<bool> {
         if let Some(active) = self
@@ -1044,27 +982,6 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
 }
 
 impl<B: SqlBackend> SqlStore<'_, B> {
-    pub fn prune_uncharged(&self, now: u64) -> Result<()> {
-        let values = self.read_chunks::<(Id, u64)>("v3_uncharged", None)?;
-        let effects = values
-            .into_iter()
-            .filter(|(_, at)| now.saturating_sub(*at) >= UNCHARGED_RETAIN_MS)
-            .map(|(id, _)| Effect::RemoveUncharged(id))
-            .collect::<Vec<_>>();
-        if !effects.is_empty() {
-            self.apply(&effects)?;
-        }
-        Ok(())
-    }
-
-    pub fn uncharged_deadline(&self) -> Result<Option<u64>> {
-        Ok(self
-            .read_chunks::<(Id, u64)>("v3_uncharged", None)?
-            .into_iter()
-            .map(|(_, at)| at.saturating_add(UNCHARGED_RETAIN_MS))
-            .min())
-    }
-
     fn put_index(&self, id: Id, index: &Index) -> Result<()> {
         if let Some(old) = self.index(id)? {
             if old.finalized {
@@ -1223,14 +1140,12 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         self.transaction(|| {
             let uploaded_before = if effects.iter().any(|e|matches!(e,Effect::Registers(_))) { Some(self.registers()?.uploaded_bytes) } else { None };
             super::retention::generation_effect_floors(self.rows,effects)?;
-            let mut uncharged:Option<BTreeMap<Id,u64>>=None;
+            let mut uncharged = BTreeMap::new();
             for effect in effects {
                 match effect {
                     Effect::Candidate(_)|Effect::RemoveCandidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates=>{}
-                    Effect::Uncharged(id,_)|Effect::RemoveUncharged(id)=>{
-                        if uncharged.is_none(){uncharged=Some(self.read_chunks::<(Id,u64)>("v3_uncharged",None)?.into_iter().collect());}
-                        let set=uncharged.as_mut().unwrap();if let Effect::Uncharged(_,at)=effect{set.insert(*id,*at);}else{set.remove(id);}
-                    }
+                    Effect::Uncharged(id, at) => { uncharged.insert(*id, Some(*at)); }
+                    Effect::RemoveUncharged(id) => { uncharged.insert(*id, None); }
                     Effect::Mark(mark)=>{
                         self.drop_previous("v3_sweep", "id=1", &[])?;
                         let mut epoch=[0;16];epoch[..8].copy_from_slice(&mark.seq.to_be_bytes());
@@ -1255,7 +1170,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 }
             }
             self.apply_candidates(effects)?;
-            if let Some(values)=uncharged{self.write_chunks("v3_uncharged",None,&values.into_iter().collect::<Vec<_>>())?;}
+            self.apply_uncharged(uncharged)?;
             if let Some(before) = uploaded_before {
                 crate::rows_sql::usage_rows::product::v3_changed(self.rows, before).map_err(storage_error)?;
             }
@@ -1335,26 +1250,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 let payload=self.encode_record(owner(15,r.pub_id),r,false)?;
                 self.exec("INSERT INTO v3_reservations(pub_id,device,state,bytes,unspent_allotment,expires_at,sources,payload) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pub_id) DO UPDATE SET device=excluded.device,state=excluded.state,bytes=excluded.bytes,unspent_allotment=excluded.unspent_allotment,expires_at=excluded.expires_at,sources=excluded.sources,payload=excluded.payload",&[blob(r.pub_id),blob(r.device),SqlParam::Integer(match r.state{ReservationState::Open=>0,ReservationState::Committed=>1,ReservationState::Expired=>2}),number(r.unspent)?,number(r.unspent)?,number(r.expires_at)?,blob(encode(&r.sources)),blob(payload)])
             }
-            Effect::Batches{put,remove,open}=>{
-                let previous=self.open_batches()?;
-                for b in put {
-                    let mut params=batch_params(b.key);
-                    let bytes=b.claims.iter().try_fold(0u64,|n,c|n.checked_add(c.wire_len).ok_or(Refusal::SetCorrupt))?;
-                    params.extend([blob(b.batch_id),blob(b.device),number(b.named_seq)?,number(b.expires_at)?,SqlParam::Integer(match b.state{BatchState::Open=>0,BatchState::Committed=>1,BatchState::Resolving=>2,BatchState::Resolved=>3}),blob(self.encode_record(owner(17,b.batch_id),b,false)?),blob(encode(&b.settlements)),number(bytes)?]);
-                    self.exec("INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,owner,seq_key) DO UPDATE SET batch_id=excluded.batch_id,device=excluded.device,named_seq=excluded.named_seq,expires_at=excluded.expires_at,state=excluded.state,claims=excluded.claims,states=excluded.states,bytes=excluded.bytes",&params)?;
-                }
-                for keys in remove.chunks(SQL_BIND_PARAM_CAP/3) {
-                    let params=keys.iter().flat_map(|key|batch_params(*key)).collect::<Vec<_>>();
-                    if !keys.is_empty(){self.exec(&format!("DELETE FROM v3_claim_batches WHERE {}",vec!["(domain=? AND owner=? AND seq_key=?)";keys.len()].join(" OR ")),&params)?;}
-                }
-                let keys=previous.into_iter().chain(open.iter().copied()).chain(put.iter().map(|b|b.key)).chain(remove.iter().copied()).collect::<BTreeSet<_>>();
-                for key in keys {
-                    let active=self.batch(key)?.is_some_and(|b|matches!(b.state,BatchState::Open|BatchState::Resolving));
-                    if active!=open.contains(&key){return Err(Refusal::SetCorrupt)}
-                }
-                let payload=self.encode_record(owner(20,[0;16]),open,false)?;
-                self.exec("INSERT INTO v3_open_batches(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",&[blob(payload)])
-            }
+            Effect::Batches{put,remove,open}=>self.apply_batches(put,remove,open),
             Effect::Generation(g)=>{
                 let mut key=OwnerKey::generation(g.key.device,g.key.rank,0);key.kind|=128;
                 let previous=self.generation(g.key)?;
@@ -1832,6 +1728,82 @@ mod snapshot_tests {
                 sql.batch_snapshot(key)?.is_none(),
                 "writes invalidate the decision snapshot"
             );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn uncharged_split_at_the_chunk_ceiling_matches_dense_membership() {
+        let backend = Arc::new(crate::test_sqlite::Sqlite::new());
+        let rows = SqlRows::new(CountingSql::new(
+            backend,
+            RequestCounters::new(Arc::new(InstanceGauge::new("uncharged-split".into()))),
+        ));
+        let sql = SqlStore::new(&rows).unwrap();
+        let mut mem = MemStore::default();
+        let id = |n: u32| {
+            let mut id = [0; 16];
+            id[12..].copy_from_slice(&n.to_be_bytes());
+            id
+        };
+        let initial = (0..32_768)
+            .map(|n| Effect::Uncharged(id(n * 2), 100))
+            .collect::<Vec<_>>();
+        sql.apply(&initial).unwrap();
+        mem.apply(&initial).unwrap();
+        let middle = Effect::Uncharged(id(32_767), 101);
+        sql.apply(std::slice::from_ref(&middle)).unwrap();
+        mem.apply(&[middle]).unwrap();
+        let chunks = sql
+            .query::<serde_json::Value>("SELECT length(bytes) AS size FROM v3_uncharged", &[])
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks
+            .iter()
+            .all(|row| row["size"].as_u64().unwrap() <= 9 + 24 * 32_768));
+
+        let mut rng = 12345u32;
+        for i in 0..128 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let object = id(rng % 70_000);
+            let effect = if rng & 8 == 0 {
+                Effect::RemoveUncharged(object)
+            } else {
+                Effect::Uncharged(object, 200 + i)
+            };
+            sql.apply(std::slice::from_ref(&effect)).unwrap();
+            mem.apply(&[effect]).unwrap();
+            assert_eq!(sql.uncharged(object), mem.uncharged(object));
+        }
+        // Materialize the same final set with the former dense writer and
+        // compare its decoded members independently of the new page bounds.
+        sql.exec(
+            "CREATE TABLE dense_uncharged (chunk INTEGER PRIMARY KEY, bytes BLOB NOT NULL)",
+            &[],
+        )
+        .unwrap();
+        sql.write_chunks(
+            "dense_uncharged",
+            None,
+            &mem.uncharged
+                .iter()
+                .copied()
+                .map(|id| (id, 100u64))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let dense = sql
+            .read_chunks::<(Id, u64)>("dense_uncharged", None)
+            .unwrap();
+        sql.transaction(|| {
+            for n in (0..70_000).step_by(101) {
+                let id = id(n);
+                assert_eq!(
+                    sql.uncharged(id)?,
+                    dense.binary_search_by_key(&id, |entry| entry.0).is_ok()
+                );
+            }
             Ok(())
         })
         .unwrap();

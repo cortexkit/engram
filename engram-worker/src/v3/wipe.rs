@@ -89,13 +89,6 @@ fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
         .map(|rs| rs.into_iter().map(|r| r.into_inner()).collect())
         .map_err(RowsError::Storage)
 }
-fn exists<B: SqlBackend>(rows: &SqlRows<B>, table: &str) -> R<bool> {
-    match query::<_, serde_json::Value>(rows, &format!("SELECT 1 FROM \"{table}\" LIMIT 0"), &[]) {
-        Ok(_) => Ok(true),
-        Err(RowsError::Storage(error)) if error.contains("no such table") => Ok(false),
-        Err(error) => Err(error),
-    }
-}
 pub(crate) fn active<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     Ok(rows.account_wipe_state()? == Some(true))
 }
@@ -117,7 +110,7 @@ struct Progress {
     r2_cursor: Option<String>,
     r2_done: bool,
     /// The last instant an upload capability issued before the wipe can still
-    /// land bytes: the latest claim batch expiry plus the edge upload window,
+    /// land bytes: the latest issued claim expiry plus the edge upload window,
     /// or a drain deadline inherited from an earlier wipe. Zero when the
     /// account never issued a v3 receipt.
     #[serde(default)]
@@ -152,27 +145,14 @@ pub(crate) fn begin_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     }
     // The claim MAC binds only the account and its generation, and edge PUTs
     // never consult the account, so clearing claim rows does not revoke a
-    // receipt. Take the latest deadline before the tables are emptied.
-    #[derive(Deserialize)]
-    struct Expiry {
-        expires_at: Option<u64>,
-    }
-    // Only a ready account can have issued a receipt since its last wipe:
-    // claim routes refuse otherwise. An account still draining an earlier
-    // wipe carries that deadline instead; its claim rows are already gone.
+    // receipt. Keep the high-water mark even when claim rows are already gone.
     let mut upload_deadline = draining(rows)?.unwrap_or(0);
-    if super::retention::ready(rows)? && exists(rows, "v3_claim_batches")? {
-        if let Some(latest) = query::<_, Expiry>(
-            rows,
-            "SELECT MAX(expires_at) AS expires_at FROM v3_claim_batches",
-            &[],
-        )?
-        .first()
-        .and_then(|row| row.expires_at)
-        {
-            upload_deadline = upload_deadline
-                .max(latest.saturating_add(engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS));
-        }
+    if let Some(latest) = super::store::SqlStore::existing(rows)
+        .latest_claim_expiry()
+        .map_err(|error| crate::rows_sql::RowsError::Storage(error.code().into()))?
+    {
+        upload_deadline = upload_deadline
+            .max(latest.saturating_add(engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS));
     }
     let progress = Progress {
         upload_deadline,

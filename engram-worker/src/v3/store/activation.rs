@@ -17,6 +17,7 @@ pub(super) const INDEXES: &[(&str, &str)] = &[
         "v3_claim_batches(state,domain,owner)",
     ),
     ("v3_uncharged_min_deadline", "v3_uncharged(min_deadline)"),
+    ("v3_uncharged_first_id", "v3_uncharged(first_id)"),
 ];
 
 /// Returns false for an unenrolled DO: a challenge or failed enrollment must
@@ -41,12 +42,19 @@ fn prepare_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, floor: u64) -> R<()> {
     let storage = |error: Refusal| RowsError::Storage(format!("claim schema: {}", error.code()));
     // The high-water column is installed with its seed in the same transaction
     // as the backfills, so it also marks a completed migration across restarts.
-    if has_column(&store, "v2_registers", "claim_expiry_high_water").map_err(storage)? {
-        return Ok(());
+    if !has_column(&store, "v2_registers", "claim_expiry_high_water").map_err(storage)? {
+        store
+            .transaction(|| migrate(&store, floor))
+            .map_err(storage)?;
     }
-    store
-        .transaction(|| migrate(&store, floor))
-        .map_err(storage)
+    // Accounts can already have the deadline migration but still have dense
+    // pages with no indexed bounds. Commit the bounds and their marker together.
+    if !has_column(&store, "v3_uncharged", "first_id").map_err(storage)? {
+        store
+            .transaction(|| migrate_uncharged_bounds(&store))
+            .map_err(storage)?;
+    }
+    Ok(())
 }
 
 fn has_column<B: SqlBackend>(store: &SqlStore<'_, B>, table: &str, column: &str) -> Result<bool> {
@@ -76,7 +84,10 @@ fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
             &[],
         )?;
     }
-    for (name, target) in INDEXES {
+    for (name, target) in INDEXES
+        .iter()
+        .filter(|(name, _)| *name != "v3_uncharged_first_id")
+    {
         store.exec(
             &format!("CREATE INDEX IF NOT EXISTS {name} ON {target}"),
             &[],
@@ -121,6 +132,48 @@ fn backfill_open_claims<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
 }
 
 fn backfill_uncharged<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
+    visit_uncharged_chunks(store, |chunk, bytes| {
+        let min = uncharged::decode_page(bytes)?
+            .into_iter()
+            .map(|(_, at)| at.saturating_add(UNCHARGED_RETAIN_MS))
+            .min()
+            .map(number)
+            .transpose()?
+            .unwrap_or(SqlParam::Null);
+        store.exec(
+            "UPDATE v3_uncharged SET min_deadline=? WHERE chunk=?",
+            &[min, chunk.into()],
+        )
+    })?;
+    store.exec(
+        "UPDATE v2_registers SET uncharged_deadline=(SELECT MIN(min_deadline) FROM v3_uncharged) WHERE id=1",
+        &[],
+    )
+}
+
+fn migrate_uncharged_bounds<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
+    store.exec("ALTER TABLE v3_uncharged ADD COLUMN first_id BLOB", &[])?;
+    visit_uncharged_chunks(store, |chunk, bytes| {
+        if let Some((first, _)) = uncharged::decode_page(bytes)?.first() {
+            store.exec(
+                "UPDATE v3_uncharged SET first_id=? WHERE chunk=?",
+                &[blob(*first), chunk.into()],
+            )
+        } else {
+            store.exec("DELETE FROM v3_uncharged WHERE chunk=?", &[chunk.into()])
+        }
+    })?;
+    let (name, target) = INDEXES
+        .iter()
+        .find(|(name, _)| *name == "v3_uncharged_first_id")
+        .ok_or(Refusal::SetCorrupt)?;
+    store.exec(&format!("CREATE UNIQUE INDEX {name} ON {target}"), &[])
+}
+
+fn visit_uncharged_chunks<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    mut visit: impl FnMut(i64, &[u8]) -> Result<()>,
+) -> Result<()> {
     #[derive(Deserialize)]
     struct Chunk {
         chunk: i64,
@@ -135,23 +188,10 @@ fn backfill_uncharged<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
         )?
         .pop()
     {
-        let min = decode::<Vec<(Id, u64)>>(&chunk.bytes)?
-            .into_iter()
-            .map(|(_, at)| at.saturating_add(UNCHARGED_RETAIN_MS))
-            .min()
-            .map(number)
-            .transpose()?
-            .unwrap_or(SqlParam::Null);
-        store.exec(
-            "UPDATE v3_uncharged SET min_deadline=? WHERE chunk=?",
-            &[min, chunk.chunk.into()],
-        )?;
+        visit(chunk.chunk, &chunk.bytes)?;
         after = chunk.chunk;
     }
-    store.exec(
-        "UPDATE v2_registers SET uncharged_deadline=(SELECT MIN(min_deadline) FROM v3_uncharged) WHERE id=1",
-        &[],
-    )
+    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -167,7 +207,11 @@ mod tests {
             RequestCounters::new(Arc::new(InstanceGauge::new("claim schema test".into()))),
         ));
         assert!(!activate_claim_schema(&rows, 100).unwrap());
-        let store = SqlStore::new(&rows).unwrap();
+        rows.prepare_publish_schema().unwrap();
+        let store = SqlStore::existing(&rows);
+        for statement in SCHEMA {
+            store.exec(statement, &[]).unwrap();
+        }
         store
             .apply(&[Effect::Registers(Registers::default())])
             .unwrap();
@@ -201,6 +245,29 @@ mod tests {
         assert_eq!(actual[0]["uncharged_deadline"], 16 + UNCHARGED_RETAIN_MS);
         assert_eq!(
             actual[0]["claim_expiry_high_water"],
+            200 + MAX_RESERVATION_MS
+        );
+
+        // An already upgraded account may still need the bounds migration.
+        store.exec("DROP INDEX v3_uncharged_first_id", &[]).unwrap();
+        store
+            .exec("ALTER TABLE v3_uncharged DROP COLUMN first_id", &[])
+            .unwrap();
+        store
+            .exec("INSERT INTO v3_uncharged(chunk,bytes) VALUES(1,x'00')", &[])
+            .unwrap();
+        assert!(activate_claim_schema(&rows, 400).is_err());
+        assert!(!has_column(&store, "v3_uncharged", "first_id").unwrap());
+        store
+            .exec("DELETE FROM v3_uncharged WHERE chunk=1", &[])
+            .unwrap();
+        assert!(activate_claim_schema(&rows, 500).unwrap());
+        assert!(activate_claim_schema(&rows, 600).unwrap());
+        assert!(store.uncharged([1; 16]).unwrap());
+        assert_eq!(
+            store
+                .query::<serde_json::Value>("SELECT claim_expiry_high_water FROM v2_registers", &[])
+                .unwrap()[0]["claim_expiry_high_water"],
             200 + MAX_RESERVATION_MS
         );
     }

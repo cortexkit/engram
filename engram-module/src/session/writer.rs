@@ -152,6 +152,7 @@ pub enum UploadError {
     ClosureDigestMismatch,
     AdditionWithoutClaim,
     ClaimBatchConflict,
+    TooManyOpenClaims,
     StaleControlHead,
     StaleAccountGeneration,
     IndexExpired,
@@ -194,6 +195,7 @@ impl UploadError {
             (409, Some("closure_digest_mismatch")) => Self::ClosureDigestMismatch,
             (409, Some("addition_without_claim")) => Self::AdditionWithoutClaim,
             (409, Some("claim_batch_conflict")) => Self::ClaimBatchConflict,
+            (409, Some("too_many_open_claims")) => Self::TooManyOpenClaims,
             (409, Some("stale_control_head")) => Self::StaleControlHead,
             (409, Some("stale_account_generation")) => Self::StaleAccountGeneration,
             (409, Some("index_expired")) => Self::IndexExpired,
@@ -1833,6 +1835,42 @@ mod tests {
         ));
         assert_eq!(store.writer_claim_seq(session_ref).unwrap(), Some(1));
         assert!(store.pending_tail_claim(session_ref).unwrap().is_none());
+    }
+
+    #[test]
+    fn open_claim_cap_waits_with_the_same_pending_tail() {
+        #[derive(Default)]
+        struct WaitOnce(Vec<[u8; 16]>);
+        impl TailUploader for WaitOnce {
+            fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+                self.0.push(upload.object_id);
+                if self.0.len() == 1 {
+                    Err(UploadError::from_status_body(
+                        409,
+                        r#"{"code":"too_many_open_claims"}"#,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let (_dir, store) = test_store();
+        let now = Instant::now();
+        let session = [0x70; 16];
+        let mut writer = WriterLoop::new(session, Wal { watermark: 1 }, WaitOnce::default(), now);
+        writer.barrier().unwrap();
+        let Err(WriterError::Upload(error)) = writer.upload_after_barrier(&store, now) else {
+            panic!("the first claim should be refused");
+        };
+        let pending = store.pending_tail_claim(session).unwrap().unwrap();
+        assert_eq!((pending.first_seq, pending.last_seq), (1, 1));
+        assert_eq!(store.writer_uploaded_through(session).unwrap(), None);
+        writer
+            .upload_after_barrier(&store, now + Duration::from_secs(1))
+            .unwrap();
+        let (_, uploader) = writer.into_parts();
+        assert_eq!(uploader.0, [pending.object_id; 2]);
+        assert_eq!(format!("{error:?}"), "TooManyOpenClaims");
     }
 
     #[test]
