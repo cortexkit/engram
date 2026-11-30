@@ -388,9 +388,9 @@ fn unenroll_fences_inflight_cut_lease_writes_before_fresh_enrolment() {
             "a stale cut driver recreated a lease after unenroll"
         );
         assert!(store.session_cuts().unwrap().is_empty());
-        // A fresh lease can have exactly the same snapshot as the old one.
-        // Row CAS alone cannot reject a delayed authenticated observation.
-        activate_session_lease(&state, [2; 16]);
+        // Reuse the entire row, including its deadline, so the generation
+        // fence alone rejects an otherwise matching stale lease mutation.
+        store.put_lease_state(&old_lease).unwrap();
         assert!(
             old_scope
                 .record_cut_lease_loss(&old_lease, 2, [3; 32], true)

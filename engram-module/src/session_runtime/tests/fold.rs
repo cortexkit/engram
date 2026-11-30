@@ -1114,13 +1114,15 @@ pub(crate) mod fold_scale_worker {
             let mut writer = WriterLoop::new_with_fold_state(
                 id,
                 StoreWalSource::new(store, id),
-                session::lease_driver::CloudTailUploader {
-                    target: target.clone(),
-                    account_id: ks.account_id,
-                    account_generation: ks.account_generation,
-                    keyset_id: ks.keyset_id,
-                    key_epoch: epoch,
-                    bmk,
+                session::lease_driver::CycleTailUploader {
+                    inner: session::lease_driver::CloudTailUploader {
+                        target: target.clone(),
+                        account_id: ks.account_id,
+                        account_generation: ks.account_generation,
+                        keyset_id: ks.keyset_id,
+                        key_epoch: epoch,
+                        bmk,
+                    },
                 },
                 std::time::Instant::now(),
                 store.writer_claim_seq(id).unwrap().unwrap(),
@@ -1150,14 +1152,18 @@ pub(crate) mod fold_scale_worker {
             let mut body = token.body.clone();
             writer.extend_checkpoint(&mut body, &completed, epoch);
             assert!(body.tails.len() <= 256);
+            // Claim the prepared tails together, as the checkpoint writer does.
+            // One claim batch per tail would exhaust the open-batch limit before CAS.
+            upload_prepared_tails_v3(store, &target, &ks, id, token.body.last_seq).unwrap();
             let claims = proxy.take_requests();
+            let batches: Vec<_> = claims
+                .iter()
+                .filter_map(|r| r.json_body.as_ref())
+                .filter(|b| b["operation"] == "v3.session_claim_batch")
+                .collect();
+            assert_eq!(batches.len(), 1, "all tails share one claim batch");
             assert_eq!(
-                claims
-                    .iter()
-                    .filter_map(|r| r.json_body.as_ref())
-                    .filter(|b| b["operation"] == "v3.session_claim_batch")
-                    .flat_map(|b| b["claims"].as_array().unwrap())
-                    .count(),
+                batches[0]["claims"].as_array().unwrap().len(),
                 expected_count
             );
             checkpoint(

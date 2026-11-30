@@ -137,6 +137,7 @@ fn hub_cut_job_outcomes_match_their_table_and_caller_actions() {
         "cut_import_conflict",
         "hub_not_granted",
         "hub_unavailable",
+        "receiver_disk_full",
         "receiver_key_unavailable",
         "unavailable",
         "verify_failed",
@@ -146,10 +147,13 @@ fn hub_cut_job_outcomes_match_their_table_and_caller_actions() {
             code: code.into(),
             detail: None,
         };
-        let (class, action) = if failure.retryable() {
-            ("Retry", "Repeat the identical `cut.takeover` request.")
-        } else {
-            ("Stop", "Call `cut.abort` on both computers.")
+        let (class, action) = match (failure.retryable(), code) {
+            (true, "receiver_disk_full") => (
+                "Retry",
+                "Free space on the receiver and repeat the identical `cut.takeover` request.",
+            ),
+            (true, _) => ("Retry", "Repeat the identical `cut.takeover` request."),
+            (false, _) => ("Stop", "Call `cut.abort` on both computers."),
         };
         row("Receiver takeover", code, class, action);
     }
