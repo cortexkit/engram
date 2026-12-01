@@ -508,6 +508,7 @@ fn archive_secrets_stay_out_of_durable_artifacts_and_diagnostics() {
             .unwrap()
     };
     let status = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
         .args([
             "--exact",
             concat!(
