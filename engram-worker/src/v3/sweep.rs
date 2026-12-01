@@ -1,6 +1,6 @@
 use super::{retention::SWEEP_TASK, routes::SweepPhase, store::SqlStore};
 use crate::account_do::{
-    rows_sql::{AccountRows, RowsError, SqlBackend, SqlParam, SqlRows, R},
+    rows_sql::{wall_clock_ms, AccountRows, RowsError, SqlBackend, SqlParam, SqlRows, R},
     EngramAccountDo,
 };
 use engram_core::cloud::v3::{
@@ -18,6 +18,10 @@ const DAY: u64 = 24 * HOUR;
 // UTC 11:00 is outside the overnight capture window.
 const START_HOUR: u64 = 11 * HOUR;
 const STEPS: usize = 30;
+// Warn well below the Durable Object's time and memory limits. The one-pass
+// check stays correct at any size; this only signals when to revisit it.
+const ORPHAN_LIVE_OWNER_WARNING: usize = 100_000;
+const ORPHAN_WALL_TIME_WARNING_MS: u64 = 10_000;
 pub(crate) const MAX_BATCHES: u32 = 20;
 // Low kinds are IdSets; the high kinds are SqlStore's chunked record payloads.
 // Every collected kind must have its referencing table represented below.
@@ -68,8 +72,17 @@ struct Progress {
     health_reason: Option<String>,
     halted_at: Option<u64>,
     last_completed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orphan_set_counts: Option<OrphanSetCounts>,
     audit: Option<Audit>,
     finished: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OrphanSetCounts {
+    live_owner_keys: usize,
+    chunk_owner_keys_scanned: usize,
+    wall_time_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +307,7 @@ fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<
         health_reason: None,
         halted_at: None,
         last_completed_at: None,
+        orphan_set_counts: None,
         audit: None,
         finished: false,
     })
@@ -348,6 +362,13 @@ pub(crate) fn state_fields<B: SqlBackend>(rows: &SqlRows<B>) -> R<StateFields> {
             SweepPhase::Delete | SweepPhase::Verify => "delete",
         },
     };
+    let orphan_set_warning = p
+        .as_ref()
+        .and_then(|p| p.orphan_set_counts)
+        .is_some_and(|counts| {
+            counts.live_owner_keys > ORPHAN_LIVE_OWNER_WARNING
+                || counts.wall_time_ms > ORPHAN_WALL_TIME_WARNING_MS
+        });
     let v3 = serde_json::json!({
         "registers":{
             "used_bytes":r.used_bytes.to_string(),"unspent_allotment":r.unspent_allotment.to_string(),
@@ -358,7 +379,7 @@ pub(crate) fn state_fields<B: SqlBackend>(rows: &SqlRows<B>) -> R<StateFields> {
             "live_bytes":live_bytes.to_string(),"live_objects":live_objects.to_string(),
             "wrapper_bytes":r.wrapper_bytes.to_string(),"uploaded_bytes":r.uploaded_bytes.to_string()
         },
-        "sweep":{"phase":phase,"epoch":p.as_ref().map(|p|p.epoch).unwrap_or(0).to_string(),"last_completed_at_ms":p.and_then(|p|p.last_completed_at).map(|n|n.to_string())}
+        "sweep":{"phase":phase,"epoch":p.as_ref().map(|p|p.epoch).unwrap_or(0).to_string(),"last_completed_at_ms":p.and_then(|p|p.last_completed_at).map(|n|n.to_string()),"orphan_set_warning":orphan_set_warning}
     });
     Ok((sweep_halted, v3, counts, drain))
 }
@@ -377,7 +398,10 @@ fn release_mark<B: SqlBackend>(rows: &SqlRows<B>, store: &SqlStore<'_, B>) -> R<
     )
 }
 
-fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts> {
+    // The Worker clock may report zero for synchronous work; the live-key
+    // count still warns when the pass's working set grows.
+    let started_at = wall_clock_ms();
     #[derive(Deserialize)]
     struct Record {
         key: String,
@@ -502,8 +526,10 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     }
     let mut cursor = Vec::new();
     let mut unknown = std::collections::BTreeSet::new();
+    let mut chunk_owner_keys_scanned = 0;
     loop {
         let page=query::<_,Owner>(rows,"SELECT DISTINCT owner_key FROM v3_set_chunks WHERE owner_key>? ORDER BY owner_key LIMIT 256",&[blob(&cursor)])?;
+        chunk_owner_keys_scanned += page.len();
         for owner in &page {
             // Only kinds whose lifetime is mapped above may be collected.
             // Future owner kinds must remain safe until their table is added.
@@ -532,7 +558,11 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
             .owner_key
             .clone();
     }
-    Ok(())
+    Ok(OrphanSetCounts {
+        live_owner_keys: live.len(),
+        chunk_owner_keys_scanned,
+        wall_time_ms: wall_clock_ms().saturating_sub(started_at),
+    })
 }
 fn begin<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
     if !allowed(rows)? {
@@ -540,14 +570,18 @@ fn begin<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
     }
     let store = SqlStore::new(rows).map_err(core)?;
     rows.atomic(|| {
-        if let Some(p) = progress(rows)? {
+        let previous = progress(rows)?;
+        if let Some(p) = previous.as_ref() {
             if !p.finished || scheduled_slot(now) <= scheduled_slot(p.epoch) {
                 return Ok(false);
             }
         }
         let f = fence(rows)?;
         let mut p = new_progress(rows, now, f)?;
-        p.last_completed_at = progress(rows)?.and_then(|p| p.last_completed_at);
+        if let Some(previous) = previous {
+            p.last_completed_at = previous.last_completed_at;
+            p.orphan_set_counts = previous.orphan_set_counts;
+        }
         save(rows, &p, now)?;
         let seq = match store.stream_mark(now) {
             Ok((_, seq)) => seq,
@@ -994,7 +1028,7 @@ async fn scan_step<B: SqlBackend + 'static>(
         })?;
         return Ok(());
     }
-    rows.atomic(|| {
+    let orphan_set_counts = rows.atomic(|| {
         audit_observe(rows, &mut p)?;
         if p.audit_ok {
             let r = store.registers().map_err(core)?;
@@ -1050,13 +1084,25 @@ async fn scan_step<B: SqlBackend + 'static>(
             .map_err(core)?;
         }
         release_mark(rows, &store)?;
-        release_orphaned_sets(rows)?;
+        let orphan_set_counts = release_orphaned_sets(rows)?;
+        p.orphan_set_counts = Some(orphan_set_counts);
         p.reconciled = true;
         p.last_completed_at = Some(now);
         p.phase = SweepPhase::Delete;
         p.cursor.clear();
-        save(rows, &p, now)
-    })
+        save(rows, &p, now)?;
+        Ok(orphan_set_counts)
+    })?;
+    worker::console_log!(
+        "{}",
+        serde_json::json!({
+            "event": "engram_sweep_orphan_sets",
+            "live_owner_keys": orphan_set_counts.live_owner_keys,
+            "chunk_owner_keys_scanned": orphan_set_counts.chunk_owner_keys_scanned,
+            "wall_time_ms": orphan_set_counts.wall_time_ms,
+        })
+    );
+    Ok(())
 }
 
 fn intent(d: &Deletion) -> Vec<u8> {
@@ -1410,6 +1456,77 @@ mod tests {
         let second = slot + DAY + 15_000;
         assert!(begin(&rows, second).unwrap());
         assert_eq!(progress(&rows).unwrap().unwrap().epoch, second);
+    }
+
+    #[test]
+    fn orphan_set_pass_counts_keys_across_live_and_orphan_pages() {
+        use engram_core::cloud::v3::closure::{Index, IndexKind};
+
+        let rows = ready_rows();
+        let store = SqlStore::new(&rows).unwrap();
+        for n in 0..256_u128 {
+            store
+                .apply(&[Effect::Index(
+                    n.to_be_bytes(),
+                    Index {
+                        session_ref: [1; 16],
+                        kind: IndexKind::Leaf,
+                        finalized: true,
+                        members: vec![],
+                    },
+                )])
+                .unwrap();
+        }
+        let sets = super::super::set_store::SetStore::new(&rows).unwrap();
+        let orphan = OwnerKey::index([2; 16]);
+        sets.put_chunks(orphan, &[b"orphan", b"second"]).unwrap();
+
+        let counts = rows.atomic(|| release_orphaned_sets(&rows)).unwrap();
+        assert_eq!(counts.live_owner_keys, 256);
+        assert_eq!(counts.chunk_owner_keys_scanned, 257);
+        assert!(sets.get_chunk(orphan, 0).unwrap().is_none());
+        assert!(sets.get_chunk(orphan, 1).unwrap().is_none());
+        for n in 0..256_u128 {
+            assert!(sets
+                .get_chunk(OwnerKey::index(n.to_be_bytes()), 0)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn orphan_set_warning_uses_the_last_completed_pass_without_halting() {
+        let rows = ready_rows();
+        let slot = 30 * DAY + START_HOUR;
+        let mut p = new_progress(&rows, slot, AuditFence::default()).unwrap();
+        p.finished = true;
+        let warning = || {
+            let (halted, state, _, _) = state_fields(&rows).unwrap();
+            assert!(halted.is_null());
+            state["sweep"]["orphan_set_warning"].as_bool().unwrap()
+        };
+        save(&rows, &p, slot + DAY).unwrap();
+        assert!(!warning());
+
+        p.orphan_set_counts = Some(OrphanSetCounts {
+            live_owner_keys: 100_000,
+            chunk_owner_keys_scanned: 100_001,
+            wall_time_ms: 10_000,
+        });
+        save(&rows, &p, slot + DAY).unwrap();
+        assert!(!warning());
+
+        p.orphan_set_counts.as_mut().unwrap().live_owner_keys += 1;
+        save(&rows, &p, slot + DAY).unwrap();
+        assert!(warning());
+
+        let counts = p.orphan_set_counts.as_mut().unwrap();
+        counts.live_owner_keys = 100_000;
+        counts.wall_time_ms = 10_001;
+        save(&rows, &p, slot + DAY).unwrap();
+        assert!(warning());
+        assert!(begin(&rows, slot + DAY).unwrap());
+        assert!(warning());
     }
 }
 
