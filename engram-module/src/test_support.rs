@@ -2298,6 +2298,7 @@ pub(crate) fn ceremony_test_state_at(
             session_background: Default::default(),
             session_door_stale_head: Default::default(),
             hub_cuts: Default::default(),
+            archive_tickets: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
             offsets_watches: Default::default(),

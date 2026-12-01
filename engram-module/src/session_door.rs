@@ -509,6 +509,71 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
         meaning: "The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release.",
         next: RefusalNext::Stop,
     },
+    RetentionRefusal {
+        code: "archive_not_found",
+        methods: &[CUT_TAKEOVER],
+        meaning: "The archive has no published record or file, or its local writing cut has not released.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "archive_unreadable",
+        methods: &[CUT_TAKEOVER],
+        meaning: "The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "archive_protection_unavailable",
+        methods: &[CUT_SEAL, CUT_TAKEOVER],
+        meaning: "The archive operation requires a protection kind this computer cannot use for the request.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "archive_ticket_unknown",
+        methods: &[CUT_SEAL, CUT_TAKEOVER, CUT_ACCEPT, CUT_READ],
+        meaning: "The password ticket is missing, expired, dropped or does not match the operation or archive. A restart loses all tickets.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "archive_not_written",
+        methods: &[RELEASE],
+        meaning: "The archive has not been written. Wait for `written`; if writing failed, abort the cut instead.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "receiver_disk_full",
+        methods: &[CUT_TAKEOVER],
+        meaning: "The receiver has insufficient disk space. Free space and retry the same request.",
+        next: RefusalNext::Retry,
+    },
+];
+
+/// Archive-specific refusals of the management surface, not cut methods.
+#[allow(dead_code)]
+pub const ARCHIVE_MANAGEMENT_REFUSALS: &[RetentionRefusal] = &[
+    RetentionRefusal {
+        code: "archive_not_found",
+        methods: &[crate::archive::tickets::TICKET_OP, "archive.read", "archive.delete"],
+        meaning: "The archive is absent or not yet available to the requested operation.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "archive_unreadable",
+        methods: &[crate::archive::tickets::TICKET_OP, "archive.import_commit"],
+        meaning: "The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "archive_protection_unavailable",
+        methods: &[crate::archive::tickets::TICKET_OP],
+        meaning: "A computer with backup cannot request a password archive ticket; a computer without backup cannot open an account-key archive.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "archive_in_use",
+        methods: &["archive.delete"],
+        meaning: "A live writing or restore cut references the archive. Retry after the cut releases or aborts.",
+        next: RefusalNext::Retry,
+    },
 ];
 
 fn documented(method: &str, code: &str) -> bool {

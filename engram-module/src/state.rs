@@ -293,6 +293,7 @@ pub(crate) struct EngramState {
     pub(crate) session_background: crate::session_runtime::background::SessionBackground,
     pub(crate) session_door_stale_head: std::sync::Mutex<Option<[u8; 32]>>,
     pub(crate) hub_cuts: hub_cut_jobs::Runtime,
+    pub(crate) archive_tickets: crate::archive::tickets::Tickets,
     pub(crate) session_routes:
         std::sync::Mutex<std::collections::HashMap<u16, session_door::Binding>>,
     pub(crate) management_routes:
@@ -351,6 +352,7 @@ impl Default for EngramState {
             session_background: Default::default(),
             session_door_stale_head: Default::default(),
             hub_cuts: Default::default(),
+            archive_tickets: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
             offsets_watches: Default::default(),

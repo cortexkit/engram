@@ -87,7 +87,12 @@ fn cut_refusals_match_their_table_and_cover_every_cut_method() {
 }
 
 #[test]
-fn hub_cut_job_outcomes_match_their_table_and_caller_actions() {
+fn archive_management_refusals_match_their_table() {
+    assert_refusal_table("Archive management refusals", ARCHIVE_MANAGEMENT_REFUSALS);
+}
+
+#[test]
+fn cut_job_outcomes_match_their_table_and_caller_actions() {
     use engram_store::HubTakeoverFailure;
 
     let mut expected = BTreeSet::new();
@@ -133,6 +138,7 @@ fn hub_cut_job_outcomes_match_their_table_and_caller_actions() {
         "No action required; the job retries. Resend `cut.handoff` to retry at once.",
     );
     for code in [
+        "archive_ticket_unknown",
         "cut_object_missing",
         "cut_import_conflict",
         "hub_not_granted",
@@ -153,6 +159,10 @@ fn hub_cut_job_outcomes_match_their_table_and_caller_actions() {
                 "Free space on the receiver and repeat the identical `cut.takeover` request.",
             ),
             (true, _) => ("Retry", "Repeat the identical `cut.takeover` request."),
+            (false, "archive_ticket_unknown") => (
+                "Stop",
+                "Call `cut.abort`, then obtain a new password ticket to restore with a new cut ID.",
+            ),
             (false, _) => ("Stop", "Call `cut.abort` on both computers."),
         };
         row("Receiver takeover", code, class, action);

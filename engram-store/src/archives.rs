@@ -287,6 +287,14 @@ fn restore_record_available(conn: &Connection, id: [u8; 16]) -> rusqlite::Result
 }
 
 impl EngramStore {
+    /// Check for a published archive record. A locally written archive is
+    /// eligible only after its writing cut releases; callers also check the file.
+    pub fn archive_available_for_restore(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        Ok(self
+            .inner
+            .with_conn(|conn| restore_record_available(conn, id))?)
+    }
+
     /// Classify a cut before dispatching to route-specific code. Unlike
     /// `session_cut_is_hub`, this distinguishes ordinary hub cuts from archives
     /// and restores even though all three share the SQL `hub` route.

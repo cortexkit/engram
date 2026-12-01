@@ -19,6 +19,7 @@
 //! typed not-implemented errors — never fabricated results.
 
 mod approval;
+mod archive;
 mod backup_wipe;
 mod capture_hold;
 mod capture_manifest;
@@ -309,6 +310,7 @@ where
         session_background: Default::default(),
         session_door_stale_head: Default::default(),
         hub_cuts: Default::default(),
+        archive_tickets: Default::default(),
         session_routes: Default::default(),
         management_routes: Default::default(),
         offsets_watches: Default::default(),
@@ -783,6 +785,10 @@ pub(crate) async fn send_route_error(
 ) -> Result<(), ModuleError> {
     let mut error =
         serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
+    if code == "archive_unreadable" && matches!(message, "password" | "account" | "damaged") {
+        error["message"] = json!("archive could not be opened");
+        error["detail"] = json!({ "reason": message });
+    }
     if matches!(
         code,
         "operator_declined" | "operator_presence_unavailable" | "operator_confirm_failed"
@@ -873,6 +879,11 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: session_door::OFFSETS_WATCH.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("Watch the daemon-attested module's durable and cloud offsets without polling.".to_string()),
+                },
+                ManagementOperation {
+                    name: archive::tickets::TICKET_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Issue an in-memory ticket for a local password archive or restore.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_STATUS_OP.to_string(),

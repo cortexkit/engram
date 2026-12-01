@@ -757,10 +757,27 @@ A takeover of an unknown cut without `sealedKey` likewise names `sealedKey`.
 | `cut_handoff_required` | `cut.release` | The hub source is sealed and has neither started handoff nor aborted. Call `cut.handoff` for an activated move or `cut.abort` for an abandoned move before releasing. | Stop |
 | `cut_takeover_incomplete` | `cut.accept`, `cut.release` | The receiver has not reached the phase this call requires, including after `receiver_disk_full`. Wait for `taken` before accepting, and accept before releasing. | Retry |
 | `cut_takeover_closed` | `cut.abort`, `cut.accept`, `cut.release` | The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release. | Stop |
+| `archive_not_found` | `cut.takeover` | The archive has no published record or file, or its local writing cut has not released. | Stop |
+| `archive_unreadable` | `cut.takeover` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. | Stop |
+| `archive_protection_unavailable` | `cut.seal`, `cut.takeover` | The archive operation requires a protection kind this computer cannot use for the request. | Stop |
+| `archive_ticket_unknown` | `cut.seal`, `cut.takeover`, `cut.accept`, `cut.read` | The password ticket is missing, expired, dropped or does not match the operation or archive. A restart loses all tickets. | Stop |
+| `archive_not_written` | `cut.release` | The archive has not been written. Wait for `written`; if writing failed, abort the cut instead. | Retry |
+| `receiver_disk_full` | `cut.takeover` | The receiver has insufficient disk space. Free space and retry the same request. | Retry |
+
+### Archive management refusals
+
+These archive-specific refusals belong to management operations, not the cut methods.
+
+| Code | Methods | Meaning | Caller action |
+| --- | --- | --- | --- |
+| `archive_not_found` | `archive.ticket`, `archive.read`, `archive.delete` | The archive is absent or not yet available to the requested operation. | Stop |
+| `archive_unreadable` | `archive.ticket`, `archive.import_commit` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. | Stop |
+| `archive_protection_unavailable` | `archive.ticket` | A computer with backup cannot request a password archive ticket; a computer without backup cannot open an account-key archive. | Stop |
+| `archive_in_use` | `archive.delete` | A live writing or restore cut references the archive. Retry after the cut releases or aborts. | Retry |
 
 ### Cut job outcomes
 
-These are **hub job outcomes**, not refusals of the call that started the job.
+These are **job outcomes**, not refusals of the call that started the job.
 In `cut.status`, an upload with `upload.state: "failed"` has a top-level
 `failure: {code}`; a failed handoff has `handoff: {state, sessionRef, code}`;
 a failed receiver import has `takeover: {state, manifestVerified, index, code, detail}`.
@@ -786,6 +803,7 @@ can include its original code as `detail.vaultCode`.
 | Receiver takeover | `cut_object_missing` | Stop | The manifest or an object it names is absent, including after hub expiry. | Call `cut.abort` on both computers. |
 | Receiver takeover | `verify_failed` | Stop | Key open, decryption, hash, length, object metadata or manifest validation failed. | Call `cut.abort` on both computers. |
 | Receiver takeover | `cut_import_conflict` | Stop | The cut conflicts with receiver data or a container fenced by another takeover. | Call `cut.abort` on both computers. |
+| Receiver takeover | `archive_ticket_unknown` | Stop | A restart interrupted a password restore and discarded its ticket. | Call `cut.abort`, then obtain a new password ticket to restore with a new cut ID. |
 
 When the receiver's history for a stream ends at or before the manifest floor,
 the import drops that stream's obsolete local records and installs the source

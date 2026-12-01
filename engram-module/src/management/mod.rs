@@ -252,7 +252,7 @@ impl Drop for InFlightOp<'_> {
 }
 
 pub(crate) async fn handle_management_request(
-    frame: Frame,
+    mut frame: Frame,
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
 ) -> Result<(), ModuleError> {
@@ -279,6 +279,10 @@ pub(crate) async fn handle_management_request(
         }
     };
 
+    let archive_ticket = request.method == archive::tickets::TICKET_OP;
+    if archive_ticket {
+        zeroize::Zeroize::zeroize(&mut frame.body);
+    }
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
@@ -318,7 +322,9 @@ pub(crate) async fn handle_management_request(
     // guard drops on every return path (including early errors).
     let _in_flight = InFlightOp::track(state, corr, &request.method);
 
-    let result = if MANAGEMENT_OPS.contains(&request.method.as_str()) {
+    let result = if archive_ticket {
+        archive::tickets::handle(Arc::clone(state), request.params).await
+    } else if MANAGEMENT_OPS.contains(&request.method.as_str()) {
         // Validation reads the keystore, SQLite and credential files. Keep it
         // off the async workers just like execution, so slow local I/O cannot
         // prevent the module connection from answering health probes.
@@ -377,6 +383,7 @@ pub(crate) async fn handle_management_request(
 /// refusal lists them.
 pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     session_door::OFFSETS_WATCH,
+    archive::tickets::TICKET_OP,
     BACKUP_STATUS_OP,
     BACKUP_RUN_OP,
     BACKUP_PUBLISH_OP,

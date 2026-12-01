@@ -1,6 +1,6 @@
 //! Management-surface delivery of the participant door's local offsets.
 
-use crate::{session_door, EngramState, ManagementRequest, ModuleError};
+use crate::{session_door, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -86,7 +86,17 @@ impl Watches {
 }
 
 pub(crate) fn is_request(frame: &Frame) -> bool {
-    serde_json::from_slice::<ManagementRequest>(&frame.body)
+    #[derive(serde::Deserialize)]
+    struct MethodOnly<'a> {
+        #[serde(borrow)]
+        method: std::borrow::Cow<'a, str>,
+        // The handler parses the parameters. This probe need not copy secrets
+        // from unrelated requests, such as a password for archive.ticket.
+        #[serde(rename = "params")]
+        _params: Option<serde::de::IgnoredAny>,
+    }
+
+    serde_json::from_slice::<MethodOnly<'_>>(&frame.body)
         .is_ok_and(|request| request.method == session_door::OFFSETS_WATCH)
 }
 
