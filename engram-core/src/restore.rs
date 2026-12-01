@@ -114,6 +114,8 @@ pub trait ChunkSource {
 #[path = "restore/read_ahead.rs"]
 mod read_ahead;
 use read_ahead::{data_requests, ReadAhead};
+#[path = "restore/install_handoff.rs"]
+mod install_handoff;
 #[path = "restore/rollback.rs"]
 mod rollback;
 use rollback::{plan_preimage_matches, record_post_swap_state};
@@ -1639,6 +1641,8 @@ fn remove_entry_path(path: &Path) -> std::io::Result<()> {
 
 fn retire_committed_undo(path: &Path) -> Result<(), RestoreError> {
     crate::restore_fs::retire(path)?;
+    // Keep retired contents gone even after the retention sweep prunes the
+    // journal that would otherwise let startup retry the deletion.
     sync_directory(path.parent().expect("undo has a parent"))?;
     Ok(())
 }
@@ -1915,29 +1919,12 @@ impl RestoreRun<'_> {
         Ok(report)
     }
 
-    /// Phase 2 — INSTALL + VALIDATE + COMMIT for one entry, driving
-    /// the journal through the §9 states. `offline_validate` runs
-    /// against the INSTALLED tree with the module stopped (the caller
-    /// guarantees stoppedness; the hook must not observe lease state).
-    pub fn install_entry(
+    fn install_entry_inner(
         &self,
         entry_id: &str,
         consented_plan: &[PlannedChange],
         journal: &mut dyn RestoreJournal,
-        offline_validate: &dyn Fn(&Path) -> Result<(), String>,
-    ) -> Result<InstallOutcome, RestoreError> {
-        self.install_entry_with_handoff(entry_id, consented_plan, journal, || {}, offline_validate)
-    }
-
-    /// The handoff runs after final plan validation and the Windows entry probe,
-    /// but before durable Installing intent. A refusal keeps private prepared
-    /// trees available for retry; only successfully installed trees leave temp.
-    pub fn install_entry_with_handoff(
-        &self,
-        entry_id: &str,
-        consented_plan: &[PlannedChange],
-        journal: &mut dyn RestoreJournal,
-        before_installing: impl FnOnce(),
+        before_installing: Option<impl FnOnce()>,
         offline_validate: &dyn Fn(&Path) -> Result<(), String>,
     ) -> Result<InstallOutcome, RestoreError> {
         let tmp = self.temp_root(entry_id)?;
@@ -1989,22 +1976,25 @@ impl RestoreRun<'_> {
                 RestoreError::TargetRead { path, source }
             });
         }
-        // Hash the prepared bytes again only at the handoff boundary, using the
-        // digest computed during materialization, never a later temp-tree scan.
-        // A refusal precedes parking live and leaves Prepared available to retry.
+        // Check against the digest from materialization, never a later scan of
+        // the temp tree. A refusal leaves live untouched and the entry Prepared.
         let preparation = journal.preparation(entry_id).ok_or_else(|| {
             RestoreError::PreparedExpectationMissing {
                 entry_id: entry_id.to_string(),
             }
         })?;
         self.verify_prepared_entry(entry_id, &preparation)?;
+        if let Some(handoff) = before_installing {
+            handoff();
+            // The caller can change or remove the tree during the handoff.
+            self.verify_prepared_entry(entry_id, &preparation)?;
+        }
 
         // INTENT BEFORE MUTATION (§9): record Installing while the
         // live tree is still untouched, so a crash ANYWHERE in the swap
         // window is observed and rolled back. Without this the window
         // sat at Prepared — which recover() skips — stranding the parked
         // prior state and leaving the live path empty (data loss).
-        before_installing();
         journal.record(entry_id, RestoreState::Installing)?;
 
         // If a swap fails, reconcile now while the owner is still stopped;

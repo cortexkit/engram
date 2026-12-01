@@ -51,12 +51,12 @@ impl RestoreRun<'_> {
             retire_committed_undo(&retiring).map_err(CommitCleanupError::retire)?;
         }
         let mut changed = ChangedDirectories::default();
-        if !undo.try_exists()? {
+        let Some(undo_metadata) = metadata(&undo)? else {
             // A crash can retire undo before removing its separate absence
             // marker. Committed recovery must finish that bookkeeping as well.
             self.try_clear_absence_marker(entry_id)?;
             return Ok(None);
-        }
+        };
         if self.original_was_absent(entry_id)? {
             if fs::read_dir(&undo)?.next().transpose()?.is_some() {
                 return Err(RestoreError::ValidationFailed("absence metadata contradicts a nonempty parked tree; preserved for operator inspection".into()).into());
@@ -87,6 +87,24 @@ impl RestoreRun<'_> {
             changed.renamed(&undo, &kept);
             changed.flush().map_err(CommitCleanupError::retire)?;
             return Ok(None);
+        }
+
+        // If the plan recorded no displaced nodes, try removing an empty undo
+        // directory without publishing a retirement marker. A lost removal is
+        // safe to retry, and rmdir preserves any contents added since consent.
+        // On Windows, leave read-only roots to retirement's permission handling.
+        if undo_metadata.is_dir()
+            && (!cfg!(windows) || !undo_metadata.permissions().readonly())
+            && crate::repo_backup::file_basename(entry_id).is_none()
+            && !consented_plan
+                .iter()
+                .any(|change| change.entry_id == entry_id && change.target_fingerprint.is_some())
+        {
+            match fs::remove_dir(&undo) {
+                Ok(()) => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(CommitCleanupError::retire(error)),
+            }
         }
 
         // Re-scan after offline validation so later writes to undo are
