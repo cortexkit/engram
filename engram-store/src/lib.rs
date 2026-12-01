@@ -31,7 +31,6 @@ use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
 use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
-
 mod retention;
 mod revoke_journal;
 pub use retention::*;
@@ -43,13 +42,13 @@ mod enrollment;
 pub use enrollment::*;
 mod generation_skip;
 pub use generation_skip::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
+pub mod archives;
 pub mod hub_cuts;
 use hub_cuts::cut_fence;
 pub use hub_cuts::{
     HubImportItem, HubManifestInstall, HubOutstandingDelete, HubSourceCut, HubSourceRange,
     HubTakeover, HubTakeoverFailure, HubTakeoverPhase, HubTakeoverRequest,
 };
-
 const NS: &str = "engram";
 // Published generation manifests use the v1 whole-object encoding on the wire.
 const GENERATION_ENCODING_ID: u8 = 1;
@@ -1396,6 +1395,7 @@ const MIGRATIONS: &[Migration] = &[
     enrollment::INTENT_RECONCILIATION_MIGRATION,
     retention::DISCARD_MIGRATION,
     hub_cuts::RETIRE_CLOUD_CUTS,
+    archives::MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.

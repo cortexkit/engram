@@ -6,7 +6,10 @@
 
 use std::collections::BTreeSet;
 
-use super::*;
+use super::{
+    archives::{self, ArchiveSealRequest, SessionCutKind},
+    *,
+};
 
 mod import;
 mod visibility;
@@ -186,6 +189,10 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_hub_payload_pins",
     "session_accepted_hub_imports",
     "session_hub_outstanding_deletes",
+    "session_archive_jobs",
+    "session_archive_records",
+    "session_archive_restore_links",
+    "session_archive_import_uploads",
 ];
 
 /// These tables contain both cloud and hub rows, so deleting the whole table
@@ -660,6 +667,29 @@ fn seal_replay(
     }))
 }
 
+fn archive_seal_replay(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    digest: [u8; 32],
+    label_json: &str,
+    ticket_fingerprint: Option<[u8; 32]>,
+) -> rusqlite::Result<Option<CutOutcome>> {
+    let Some(row) = cut_load(conn, id)? else {
+        return Ok(None);
+    };
+    let matches = row.local
+        && row.digest == digest
+        && archives::archive_job(conn, id)?.is_some_and(|job| {
+            job.label_json == label_json
+                && job.protection.ticket_fingerprint() == ticket_fingerprint
+        });
+    Ok(Some(if matches {
+        CutOutcome::Row(row)
+    } else {
+        CutOutcome::refused("id_reused")
+    }))
+}
+
 fn sealed_reply(
     conn: &rusqlite::Connection,
     id: [u8; 16],
@@ -793,7 +823,15 @@ fn whole_containers(
     Ok(true)
 }
 
+enum SealDestination<'a> {
+    Cloud,
+    Hub([u8; 16]),
+    Archive(&'a ArchiveSealRequest<'a>),
+}
+
 impl EngramStore {
+    /// Check the persisted route, not the cut kind. Archive and restore cuts
+    /// also use the `hub` route; use `session_cut_kind` to dispatch cut methods.
     pub fn session_cut_is_hub(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
         self.inner
             .with_conn(|conn| is_hub_cut(conn, id))
@@ -834,22 +872,83 @@ impl EngramStore {
         author: [u8; 16],
         receiver: Option<[u8; 16]>,
     ) -> Result<SealSessionCut, EngramStoreError> {
+        self.seal_cut(
+            id,
+            items,
+            author,
+            receiver.map_or(SealDestination::Cloud, SealDestination::Hub),
+        )
+    }
+
+    /// Check an archive request against an existing cut before ticket lookup.
+    /// An exact replay needs no live ticket; changes to the items, pinned label
+    /// JSON or ticket fingerprint, or a different cut kind, return `id_reused`.
+    pub fn replay_archive_seal(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+        label_json: &str,
+        ticket_fingerprint: Option<[u8; 32]>,
+    ) -> Result<Option<SealSessionCut>, EngramStoreError> {
+        let digest = engram_core::cut::items_digest(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.inner
+            .with_conn(|conn| {
+                archive_seal_replay(conn, id, digest, label_json, ticket_fingerprint)?
+                    .map(|outcome| sealed_reply(conn, id, outcome))
+                    .transpose()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Apply hub seal checks and create a receiverless archive cut and writing
+    /// job atomically. The caller validates protection and the pinned label
+    /// JSON; no ticket handle enters the store. A replay returns the original
+    /// cut, and a new cut cannot reserve another owner's archive ID.
+    pub fn seal_archive_session_cut(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+        author: [u8; 16],
+        request: &ArchiveSealRequest<'_>,
+    ) -> Result<SealSessionCut, EngramStoreError> {
+        self.seal_cut(id, items, author, SealDestination::Archive(request))
+    }
+
+    fn seal_cut(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+        author: [u8; 16],
+        destination: SealDestination<'_>,
+    ) -> Result<SealSessionCut, EngramStoreError> {
         let encoded = engram_core::cut::encode_items(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         let digest = engram_core::cut::items_digest(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        let hub_route = !matches!(destination, SealDestination::Cloud);
         self.with_conn_fenced(|conn| {
             let refused = |outcome| Ok(SealSessionCut { outcome, cancelled_floors: Vec::new() });
-            if receiver == Some(author) {
-                return refused(CutOutcome::refused("invalid_request"));
-            }
-            if let Some(outcome) = seal_replay(conn, id, digest, receiver)? {
+            let replay = match destination {
+                SealDestination::Cloud => seal_replay(conn, id, digest, None)?,
+                SealDestination::Hub(receiver) => {
+                    if receiver == author {
+                        return refused(CutOutcome::refused("invalid_request"));
+                    }
+                    seal_replay(conn, id, digest, Some(receiver))?
+                }
+                SealDestination::Archive(request) => archive_seal_replay(conn, id, digest, request.label_json, request.protection.ticket_fingerprint())?,
+            };
+            if let Some(outcome) = replay {
                 return sealed_reply(conn, id, outcome);
+            }
+            if matches!(destination, SealDestination::Archive(_)) && archives::archive_id_owner(conn, id)?.is_some() {
+                return refused(CutOutcome::refused("id_reused"));
             }
             let sessions: std::collections::BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
             let mut hub_seq_heads = BTreeMap::new();
             let mut hub_floors = BTreeMap::new();
-            if receiver.is_some() {
+            if hub_route {
                 for &session in &sessions {
                     if let Some(code) = hub_writer_refusal(conn, session)? {
                         return refused(CutOutcome::refused(code));
@@ -870,7 +969,7 @@ impl EngramStore {
                 if retention::reserving_cuts(conn, session)?.len() >= 16 {
                     return refused(CutOutcome::refused("cut_reservations_full"));
                 }
-                if receiver.is_some() {
+                if hub_route {
                     let seq: u64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| get_unsigned(r, 0))?;
                     hub_seq_heads.insert(cut_hex(&session), seq);
                 }
@@ -878,13 +977,13 @@ impl EngramStore {
             for item in items {
                 let end: Option<u64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| get_unsigned(r, 0)).optional()?;
                 let fail = |code: &str| refused(CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end });
-                if end.is_none() && (receiver.is_none() || item.end_offset != 0) {
+                if end.is_none() && (!hub_route || item.end_offset != 0) {
                     return fail("cut_item_unknown");
                 }
                 if end.unwrap_or(0) != item.end_offset {
                     return fail("cut_end_mismatch");
                 }
-                if receiver.is_some() {
+                if hub_route {
                     if let Some((_, chaining, tail)) = retention::indexed_state(conn, item.session_ref, &item.stream, item.end_offset)? {
                         let indexed = RunningSha256::from_parts(fixed_bytes(chaining, "bad chaining")?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
                         if indexed.finish() != item.digest {
@@ -906,10 +1005,17 @@ impl EngramStore {
             }
             let row = CutRow { cut_id: id, items: encoded, digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false, hub_seq_heads, hub_floors, hub_stream_indexes: BTreeMap::new() };
             cut_save(conn, &row)?;
-            if let Some(receiver) = receiver {
-                conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
-                conn.execute("INSERT INTO session_hub_upload_jobs(cut_id,state,object_count) VALUES(?1,'queued',?2)", params![id, sql_u64(items.len() + 1)?])?;
-                set_hub_upload_pending(conn, id, true)?;
+            match destination {
+                SealDestination::Cloud => (),
+                SealDestination::Hub(receiver) => {
+                    conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
+                    conn.execute("INSERT INTO session_hub_upload_jobs(cut_id,state,object_count) VALUES(?1,'queued',?2)", params![id, sql_u64(items.len() + 1)?])?;
+                    set_hub_upload_pending(conn, id, true)?;
+                }
+                SealDestination::Archive(request) => {
+                    conn.execute("UPDATE session_cuts SET route='hub' WHERE cut_id=?1", params![id])?;
+                    archives::insert_archive_job(conn, id, request)?;
+                }
             }
             for session in sessions {
                 conn.execute("INSERT INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,session])?;
@@ -1738,16 +1844,22 @@ fn takeover_live(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<
     Ok(running && cut_load(conn, id)?.is_some_and(|row| !row.abort_requested))
 }
 
-fn receiver_cut(
+/// Read takeover progress and the plaintext manifest hash. Only ordinary hub
+/// callers request the stored author and sealed key; progress-only callers
+/// receive zero placeholders without reading either field.
+pub(crate) fn receiver_cut(
     conn: &rusqlite::Connection,
     id: [u8; 16],
+    read_hub_identity: bool,
 ) -> rusqlite::Result<Option<HubTakeover>> {
     let mut job = conn
         .query_row(
-            "SELECT j.author,j.manifest_sha256,j.sealed_key,c.receiver,j.phase,j.manifest_verified,
+            "SELECT CASE WHEN ?2 THEN j.author ELSE zeroblob(16) END,
+                j.manifest_sha256,CASE WHEN ?2 THEN j.sealed_key ELSE zeroblob(80) END,
+                c.receiver,j.phase,j.manifest_verified,
                 j.failure_index,j.failure_code,j.failure_detail
          FROM session_hub_takeover_jobs j JOIN session_cuts c USING(cut_id) WHERE j.cut_id=?1",
-            params![id],
+            params![id, read_hub_identity],
             |r| {
                 let failure = if let Some(code) = r.get::<_, Option<String>>(7)? {
                     let detail = r
@@ -1878,6 +1990,72 @@ fn visit_unindexed_wal(
     Ok(())
 }
 
+/// Re-arm an importing takeover's retryable failure within the replay transaction.
+pub(crate) fn resume_takeover(
+    conn: &rusqlite::Connection,
+    previous: HubTakeover,
+) -> rusqlite::Result<HubTakeover> {
+    let Some(failure) = previous
+        .failure
+        .as_ref()
+        .filter(|failure| failure.retryable())
+    else {
+        return Ok(previous);
+    };
+    if previous.phase != HubTakeoverPhase::Importing {
+        return Ok(previous);
+    }
+    if failure.code == "receiver_disk_full" {
+        // Queue one retry without hiding the failure while space is still short.
+        conn.execute(
+            "UPDATE session_hub_takeover_jobs SET job_state='running' WHERE cut_id=?1",
+            params![previous.id],
+        )?;
+        return Ok(previous);
+    }
+    conn.execute("UPDATE session_hub_takeover_jobs SET job_state='running',failure_index=NULL,failure_code=NULL,failure_detail=NULL WHERE cut_id=?1", params![previous.id])?;
+    Ok(HubTakeover {
+        failure: None,
+        ..previous
+    })
+}
+
+/// Insert a new receiver cut and importing job in the caller's transaction.
+/// The caller checks collisions and chooses the hub identity or restore sentinels.
+pub(crate) fn insert_takeover(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    request: &HubTakeoverRequest,
+    receiver: [u8; 16],
+) -> rusqlite::Result<()> {
+    let row = CutRow {
+        cut_id: id,
+        items: engram_core::cut::encode_items(&[]).map_err(|e| index_error(&e.to_string()))?,
+        digest: engram_core::cut::items_digest(&[]).map_err(|e| index_error(&e.to_string()))?,
+        author: request.author,
+        local: false,
+        state: CutState::Pending,
+        publish_sent: false,
+        fenced: false,
+        abort_requested: false,
+        failure: None,
+        handoff: BTreeMap::new(),
+        takeover: BTreeMap::new(),
+        handoff_started: false,
+        hub_seq_heads: BTreeMap::new(),
+        hub_floors: BTreeMap::new(),
+        hub_stream_indexes: BTreeMap::new(),
+    };
+    cut_save(conn, &row)?;
+    conn.execute(
+        "UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1",
+        params![id, receiver],
+    )?;
+    conn.execute("INSERT INTO session_hub_takeover_jobs(cut_id,author,manifest_sha256,sealed_key,phase,job_state)
+                  VALUES(?1,?2,?3,?4,'importing','running')", params![id, request.author, request.manifest_sha256, request.sealed_key])?;
+    Ok(())
+}
+
 impl EngramStore {
     pub fn start_hub_takeover(
         &self,
@@ -1886,57 +2064,34 @@ impl EngramStore {
         receiver: [u8; 16],
     ) -> Result<HubTakeover, EngramStoreError> {
         self.with_conn_fenced(|conn| {
-            if let Some(previous) = receiver_cut(conn, id)? {
+            if cut_load(conn, id)?.is_some() {
+                if archives::session_cut_kind(conn, id)? != Some(SessionCutKind::Hub) {
+                    return Err(store_conflict("id_reused"));
+                }
+                let previous =
+                    receiver_cut(conn, id, true)?.ok_or_else(|| store_conflict("id_reused"))?;
                 if previous.request != *request {
                     return Err(store_conflict("id_reused"));
                 }
-                if previous.phase == HubTakeoverPhase::Importing
-                    && previous.failure.as_ref().is_some_and(HubTakeoverFailure::retryable) {
-                    if previous.failure.as_ref().is_some_and(|f| f.code == "receiver_disk_full") {
-                        // Queue one retry without hiding the failure while space is still short.
-                        conn.execute("UPDATE session_hub_takeover_jobs SET job_state='running' WHERE cut_id=?1", params![id])?;
-                        return Ok(previous);
-                    }
-                    conn.execute("UPDATE session_hub_takeover_jobs SET job_state='running',failure_index=NULL,failure_code=NULL,failure_detail=NULL WHERE cut_id=?1", params![id])?;
-                    return Ok(HubTakeover { failure: None, ..previous });
-                }
-                return Ok(previous);
-            }
-            if cut_load(conn, id)?.is_some() {
-                return Err(store_conflict("id_reused"));
+                return resume_takeover(conn, previous);
             }
             if request.author == receiver {
                 return Err(store_conflict("invalid_request"));
             }
-            let row = CutRow {
-                cut_id: id,
-                items: engram_core::cut::encode_items(&[]).map_err(|e| index_error(&e.to_string()))?,
-                digest: engram_core::cut::items_digest(&[]).map_err(|e| index_error(&e.to_string()))?,
-                author: request.author,
-                local: false,
-                state: CutState::Pending,
-                publish_sent: false,
-                fenced: false,
-                abort_requested: false,
-                failure: None,
-                handoff: BTreeMap::new(),
-                takeover: BTreeMap::new(),
-                handoff_started: false,
-                hub_seq_heads: BTreeMap::new(),
-                hub_floors: BTreeMap::new(),
-                hub_stream_indexes: BTreeMap::new(),
-            };
-            cut_save(conn, &row)?;
-            conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
-            conn.execute("INSERT INTO session_hub_takeover_jobs(cut_id,author,manifest_sha256,sealed_key,phase,job_state)
-                          VALUES(?1,?2,?3,?4,'importing','running')", params![id, request.author, request.manifest_sha256, request.sealed_key])?;
-            receiver_cut(conn, id)?.ok_or_else(|| index_error("missing new takeover"))
+            insert_takeover(conn, id, request, receiver)?;
+            receiver_cut(conn, id, true)?.ok_or_else(|| index_error("missing new takeover"))
         })
     }
 
+    /// Read shared takeover state. A restore's hub-only identity fields are
+    /// placeholders; classify the cut before using them to access the hub.
     pub fn hub_takeover(&self, id: [u8; 16]) -> Result<Option<HubTakeover>, EngramStoreError> {
         self.inner
-            .with_conn(|conn| receiver_cut(conn, id))
+            .with_conn(|conn| {
+                let read_identity =
+                    archives::session_cut_kind(conn, id)? == Some(SessionCutKind::Hub);
+                receiver_cut(conn, id, read_identity)
+            })
             .map_err(Into::into)
     }
 
@@ -1964,7 +2119,7 @@ impl EngramStore {
 
     pub fn abort_hub_takeover(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
         self.with_session_change(None, |conn| {
-            let job = receiver_cut(conn, id)?.ok_or_else(|| store_conflict("not_found"))?;
+            let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
             match job.phase {
                 HubTakeoverPhase::Aborted => return Ok(()),
                 HubTakeoverPhase::Accepted | HubTakeoverPhase::Released => {
@@ -1998,7 +2153,7 @@ impl EngramStore {
     /// latch written by a later handoff of the same container.
     pub fn accept_hub_takeover(&self, id: [u8; 16]) -> Result<Vec<[u8; 16]>, EngramStoreError> {
         self.with_session_change(None, |conn| {
-            let job = receiver_cut(conn, id)?.ok_or_else(|| store_conflict("not_found"))?;
+            let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
             match job.phase {
                 HubTakeoverPhase::Accepted | HubTakeoverPhase::Released => {
                     let saved: String = conn.query_row(
@@ -2055,7 +2210,7 @@ impl EngramStore {
         id: [u8; 16],
     ) -> Result<ReleasedCutOutcome, EngramStoreError> {
         self.with_session_change(None, |conn| {
-            let job = receiver_cut(conn, id)?.ok_or_else(|| store_conflict("not_found"))?;
+            let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
             match job.phase {
                 HubTakeoverPhase::Aborted => return Ok(ReleasedCutOutcome::Aborted),
                 HubTakeoverPhase::Released => return Ok(ReleasedCutOutcome::Published),
@@ -2186,7 +2341,7 @@ impl EngramStore {
             if !takeover_live(conn, id)? {
                 return Ok(HubManifestInstall::Closed);
             }
-            let job = receiver_cut(conn, id)?.ok_or_else(|| index_error("missing takeover"))?;
+            let job = receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing takeover"))?;
             if job.manifest_verified {
                 record_receipt(conn, id, None, token)?;
                 return Ok(HubManifestInstall::Ready);

@@ -1,0 +1,368 @@
+//! Local archive metadata and the archive variants of cut admission.
+
+use super::{
+    cut_load, fixed_bytes, get_unsigned,
+    hub_cuts::{insert_takeover, receiver_cut, resume_takeover, HubTakeover, HubTakeoverRequest},
+    index_error, sql_u64, store_conflict, CutState, EngramStore, EngramStoreError,
+};
+use cortexkit_store::Migration;
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub(crate) const MIGRATION: Migration = Migration {
+    version: 75,
+    statements: r#"
+    CREATE TABLE session_archive_jobs (
+        cut_id BLOB PRIMARY KEY REFERENCES session_cuts(cut_id) CHECK(length(cut_id)=16),
+        protection TEXT NOT NULL CHECK(protection IN ('account_keys','password')),
+        account_id BLOB CHECK(length(account_id)=16),
+        ticket_fingerprint BLOB CHECK(length(ticket_fingerprint)=32),
+        label_json TEXT NOT NULL CHECK(json_valid(label_json)),
+        created_at INTEGER NOT NULL CHECK(created_at>=0),
+        state TEXT NOT NULL CHECK(state IN ('writing','written','failed','aborted')),
+        failure_code TEXT,
+        failure_detail TEXT,
+        CHECK((protection='account_keys')=(account_id IS NOT NULL)),
+        CHECK((protection='password')=(ticket_fingerprint IS NOT NULL))
+    ) STRICT;
+
+    CREATE TABLE session_archive_records (
+        archive_id BLOB PRIMARY KEY CHECK(length(archive_id)=16),
+        size INTEGER NOT NULL CHECK(size>=0),
+        sha256 BLOB NOT NULL CHECK(length(sha256)=32),
+        created_at INTEGER NOT NULL CHECK(created_at>=0),
+        protection TEXT NOT NULL CHECK(protection IN ('account_keys','password')),
+        spent INTEGER NOT NULL DEFAULT 0 CHECK(spent IN (0,1)),
+        writing_cut_id BLOB REFERENCES session_archive_jobs(cut_id)
+    ) STRICT;
+
+    CREATE TABLE session_archive_restore_links (
+        cut_id BLOB PRIMARY KEY REFERENCES session_hub_takeover_jobs(cut_id) CHECK(length(cut_id)=16),
+        archive_id BLOB NOT NULL CHECK(length(archive_id)=16),
+        protection TEXT NOT NULL CHECK(protection IN ('account_keys','password')),
+        ticket_fingerprint BLOB CHECK(length(ticket_fingerprint)=32),
+        agent_id TEXT NOT NULL,
+        participants_json TEXT NOT NULL CHECK(json_valid(participants_json)),
+        CHECK((protection='password')=(ticket_fingerprint IS NOT NULL))
+    ) STRICT;
+    CREATE INDEX session_archive_restore_by_archive ON session_archive_restore_links(archive_id);
+
+    CREATE TABLE session_archive_import_uploads (
+        upload_id BLOB PRIMARY KEY CHECK(length(upload_id)=16),
+        caller_key TEXT NOT NULL UNIQUE,
+        size INTEGER NOT NULL CHECK(size>=0),
+        landed INTEGER NOT NULL CHECK(landed BETWEEN 0 AND size),
+        state TEXT NOT NULL CHECK(state IN ('open','publishing','committed')),
+        last_activity INTEGER NOT NULL CHECK(last_activity>=0),
+        sha256 BLOB CHECK(length(sha256)=32),
+        archive_id BLOB CHECK(length(archive_id)=16),
+        CHECK((state='open')=(sha256 IS NULL)),
+        CHECK((state='open')=(archive_id IS NULL)),
+        CHECK(state='open' OR landed=size)
+    ) STRICT;
+    CREATE UNIQUE INDEX session_archive_publishing_id ON session_archive_import_uploads(archive_id)
+        WHERE state='publishing';
+    "#,
+};
+
+/// A kind of cut, distinct from the SQL route used by lifecycle clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCutKind {
+    Cloud,
+    Hub,
+    Archive,
+    Restore,
+}
+
+/// The metadata row that currently owns an archive's final filename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveIdOwner {
+    Record,
+    WritingJob,
+    PublishingUpload { upload_id: [u8; 16] },
+}
+
+/// Protection recorded at source admission. A fingerprint is the SHA-256 of
+/// the ticket handle, never the handle or a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveSealProtection {
+    AccountKeys { account_id: [u8; 16] },
+    Password { ticket_fingerprint: [u8; 32] },
+}
+
+impl ArchiveSealProtection {
+    pub(crate) fn ticket_fingerprint(self) -> Option<[u8; 32]> {
+        match self {
+            Self::AccountKeys { .. } => None,
+            Self::Password { ticket_fingerprint } => Some(ticket_fingerprint),
+        }
+    }
+}
+
+/// A new archive source job's metadata, after protection and label validation.
+pub struct ArchiveSealRequest<'a> {
+    pub protection: ArchiveSealProtection,
+    pub label_json: &'a str,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveJobState {
+    Writing,
+    Written,
+    Failed,
+    Aborted,
+}
+
+/// Stored source metadata. The archive ID is the cut ID used to read the job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveJob {
+    pub protection: ArchiveSealProtection,
+    pub label_json: String,
+    pub created_at: u64,
+    pub state: ArchiveJobState,
+    pub failure_code: Option<String>,
+    pub failure_detail: Option<String>,
+}
+
+/// Verified file identity and the two label fields needed to replay admission.
+/// A missing fingerprint means account-key protection; otherwise it is the
+/// SHA-256 of a password ticket's handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveRestoreLink {
+    pub archive_id: [u8; 16],
+    pub ticket_fingerprint: Option<[u8; 32]>,
+    pub agent_id: String,
+    pub participants_json: String,
+}
+
+/// Classify an existing cut using its route and archive-specific child rows.
+pub(crate) fn session_cut_kind(
+    conn: &Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<Option<SessionCutKind>> {
+    conn.query_row(
+        "SELECT CASE
+            WHEN route='cloud' THEN 'cloud'
+            WHEN EXISTS(SELECT 1 FROM session_archive_jobs WHERE cut_id=?1) THEN 'archive'
+            WHEN EXISTS(SELECT 1 FROM session_archive_restore_links WHERE cut_id=?1) THEN 'restore'
+            ELSE 'hub' END
+         FROM session_cuts WHERE cut_id=?1",
+        params![id],
+        |r| match r.get::<_, String>(0)?.as_str() {
+            "cloud" => Ok(SessionCutKind::Cloud),
+            "hub" => Ok(SessionCutKind::Hub),
+            "archive" => Ok(SessionCutKind::Archive),
+            "restore" => Ok(SessionCutKind::Restore),
+            _ => Err(index_error("invalid cut kind")),
+        },
+    )
+    .optional()
+}
+
+/// Read the owner using the caller's transaction. Publication must do the
+/// check and ownership change under the archive ID's file lock, not use a
+/// detached snapshot. Multiple matching rows are an invariant error.
+pub(crate) fn archive_id_owner(
+    conn: &Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<Option<ArchiveIdOwner>> {
+    let mut query = conn.prepare_cached(
+        "SELECT 1,NULL FROM session_archive_records WHERE archive_id=?1
+         UNION ALL SELECT 2,NULL FROM session_archive_jobs WHERE cut_id=?1 AND state='writing'
+         UNION ALL SELECT 3,upload_id FROM session_archive_import_uploads WHERE archive_id=?1 AND state='publishing'",
+    )?;
+    let mut rows = query.query(params![id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let owner = match row.get::<_, i64>(0)? {
+        1 => ArchiveIdOwner::Record,
+        2 => ArchiveIdOwner::WritingJob,
+        3 => ArchiveIdOwner::PublishingUpload {
+            upload_id: fixed_bytes(row.get(1)?, "invalid archive upload ID")?,
+        },
+        _ => return Err(index_error("invalid archive owner")),
+    };
+    if rows.next()?.is_some() {
+        return Err(index_error("multiple owners for archive ID"));
+    }
+    Ok(Some(owner))
+}
+
+/// Insert a writing job after the cut has been saved and its archive ID checked
+/// for ownership, within the same fenced transaction.
+pub(crate) fn insert_archive_job(
+    conn: &Connection,
+    id: [u8; 16],
+    request: &ArchiveSealRequest<'_>,
+) -> rusqlite::Result<()> {
+    let (protection, account_id) = match request.protection {
+        ArchiveSealProtection::AccountKeys { account_id } => ("account_keys", Some(account_id)),
+        ArchiveSealProtection::Password { .. } => ("password", None),
+    };
+    conn.execute(
+        "INSERT INTO session_archive_jobs(cut_id,protection,account_id,ticket_fingerprint,label_json,created_at,state)
+         VALUES(?1,?2,?3,?4,?5,?6,'writing')",
+        params![id, protection, account_id, request.protection.ticket_fingerprint(), request.label_json, sql_u64(request.created_at)?],
+    )?;
+    Ok(())
+}
+
+/// Read a source job by its cut ID within an existing transaction.
+pub(crate) fn archive_job(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveJob>> {
+    conn.query_row(
+        "SELECT protection,account_id,ticket_fingerprint,label_json,created_at,state,failure_code,failure_detail
+         FROM session_archive_jobs WHERE cut_id=?1",
+        params![id],
+        |r| {
+            let protection = match r.get::<_, String>(0)?.as_str() {
+                "account_keys" => ArchiveSealProtection::AccountKeys { account_id: fixed_bytes(r.get(1)?, "invalid archive account ID")? },
+                "password" => ArchiveSealProtection::Password { ticket_fingerprint: fixed_bytes(r.get(2)?, "invalid archive ticket fingerprint")? },
+                _ => return Err(index_error("invalid archive job protection")),
+            };
+            let state = match r.get::<_, String>(5)?.as_str() {
+                "writing" => ArchiveJobState::Writing,
+                "written" => ArchiveJobState::Written,
+                "failed" => ArchiveJobState::Failed,
+                "aborted" => ArchiveJobState::Aborted,
+                _ => return Err(index_error("invalid archive job state")),
+            };
+            Ok(ArchiveJob { protection, label_json: r.get(3)?, created_at: get_unsigned(r, 4)?, state, failure_code: r.get(6)?, failure_detail: r.get(7)? })
+        },
+    ).optional()
+}
+
+fn restore_link(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveRestoreLink>> {
+    conn.query_row(
+        "SELECT archive_id,ticket_fingerprint,agent_id,participants_json FROM session_archive_restore_links WHERE cut_id=?1",
+        params![id],
+        |r| Ok(ArchiveRestoreLink {
+            archive_id: fixed_bytes(r.get(0)?, "invalid restore archive ID")?,
+            ticket_fingerprint: r.get::<_, Option<Vec<u8>>>(1)?.map(|bytes| fixed_bytes(bytes, "invalid restore ticket fingerprint")).transpose()?,
+            agent_id: r.get(2)?,
+            participants_json: r.get(3)?,
+        }),
+    ).optional()
+}
+
+fn replay_restore(
+    conn: &Connection,
+    id: [u8; 16],
+    archive_id: [u8; 16],
+    ticket_fingerprint: Option<[u8; 32]>,
+) -> rusqlite::Result<Option<(HubTakeover, ArchiveRestoreLink)>> {
+    let Some(link) = restore_link(conn, id)? else {
+        return if cut_load(conn, id)?.is_some() {
+            Err(store_conflict("id_reused"))
+        } else {
+            Ok(None)
+        };
+    };
+    if link.archive_id != archive_id || link.ticket_fingerprint != ticket_fingerprint {
+        return Err(store_conflict("id_reused"));
+    }
+    let job =
+        receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing restore takeover"))?;
+    Ok(Some((resume_takeover(conn, job)?, link)))
+}
+
+fn restore_record_available(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<bool> {
+    let writing_cut_id: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT writing_cut_id FROM session_archive_records WHERE archive_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match writing_cut_id {
+        None => Ok(false),
+        Some(None) => Ok(true),
+        Some(Some(id)) => {
+            // An archive source has no separate handoff step. Its release
+            // transaction latches the containers and drops the reservation.
+            let cut = cut_load(conn, fixed_bytes(id, "invalid archive writing cut ID")?)?;
+            Ok(cut.is_some_and(|cut| cut.state == CutState::Published && cut.handoff_started))
+        }
+    }
+}
+
+impl EngramStore {
+    /// Classify a cut before dispatching to route-specific code. Unlike
+    /// `session_cut_is_hub`, this distinguishes ordinary hub cuts from archives
+    /// and restores even though all three share the SQL `hub` route.
+    pub fn session_cut_kind(
+        &self,
+        id: [u8; 16],
+    ) -> Result<Option<SessionCutKind>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| session_cut_kind(conn, id))?)
+    }
+
+    /// Read the current owner for inspection. Use the transaction-local query
+    /// instead when deciding whether to publish or unlink the final file.
+    pub fn archive_id_owner(
+        &self,
+        id: [u8; 16],
+    ) -> Result<Option<ArchiveIdOwner>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| archive_id_owner(conn, id))?)
+    }
+
+    /// Read a source job in any state, including terminal rows retained for replay.
+    pub fn archive_job(&self, id: [u8; 16]) -> Result<Option<ArchiveJob>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| archive_job(conn, id))?)
+    }
+
+    /// Read the verified archive ID and replay label for a restore cut.
+    pub fn archive_restore_link(
+        &self,
+        id: [u8; 16],
+    ) -> Result<Option<ArchiveRestoreLink>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| restore_link(conn, id))?)
+    }
+
+    /// Check restore replay before file or ticket lookup. A matching link returns
+    /// the saved label and current takeover, re-arming retryable failures just as
+    /// for hub replay. A different request or cut kind returns `id_reused`.
+    pub fn replay_archive_restore(
+        &self,
+        id: [u8; 16],
+        archive_id: [u8; 16],
+        ticket_fingerprint: Option<[u8; 32]>,
+    ) -> Result<Option<(HubTakeover, ArchiveRestoreLink)>, EngramStoreError> {
+        self.with_conn_fenced(|conn| replay_restore(conn, id, archive_id, ticket_fingerprint))
+    }
+
+    /// Insert the receiver cut, takeover job and restore link atomically, or
+    /// return the matching existing takeover. The caller verifies the file,
+    /// checks disk and serializes against removal or replacement of the file.
+    /// The transaction rechecks that a published record is available for restore.
+    /// `manifest_sha256` must hash the pinned manifest plaintext at admission.
+    pub fn start_archive_restore(
+        &self,
+        id: [u8; 16],
+        receiver: [u8; 16],
+        link: &ArchiveRestoreLink,
+        manifest_sha256: [u8; 32],
+    ) -> Result<(HubTakeover, ArchiveRestoreLink), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if let Some(replay) = replay_restore(conn, id, link.archive_id, link.ticket_fingerprint)? {
+                return Ok(replay);
+            }
+            if !restore_record_available(conn, link.archive_id)? {
+                return Err(store_conflict("archive_not_found"));
+            }
+            let request = HubTakeoverRequest { author: [0; 16], sealed_key: [0; 80], manifest_sha256 };
+            insert_takeover(conn, id, &request, receiver)?;
+            let protection = if link.ticket_fingerprint.is_some() { "password" } else { "account_keys" };
+            conn.execute(
+                "INSERT INTO session_archive_restore_links(cut_id,archive_id,protection,ticket_fingerprint,agent_id,participants_json)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, link.archive_id, protection, link.ticket_fingerprint, link.agent_id, link.participants_json],
+            )?;
+            let job = receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing new restore takeover"))?;
+            Ok((job, link.clone()))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
