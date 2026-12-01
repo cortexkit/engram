@@ -7,7 +7,7 @@
     "workerUrl": {
       "title": "Cloud backup address",
       "type": "string",
-      "description": "Backup worker URL. Empty disables cloud backup. HTTPS is required except for an exact HTTP loopback host.",
+      "description": "Address of the cloud backup service. Leave empty to turn cloud backup off.",
       "default": "",
       "x-ck-apply": "live",
       "x-ck-layers": ["user"]
