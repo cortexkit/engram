@@ -50,6 +50,9 @@ pub(crate) fn activate_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, now: u64) 
     if rows.account_wipe_state()?.is_none() {
         return Ok(false);
     }
+    // Install the cursor with the floor tables, before claim migration can
+    // create those tables through the shared schema without a cursor.
+    super::install_legacy_floor_schema(rows)?;
     let floor = now.saturating_add(MAX_RESERVATION_MS.max(SESSION_CLAIM_TTL_MS));
     prepare_claim_schema(rows, floor, now)?;
     Ok(true)
@@ -289,6 +292,38 @@ mod tests {
     use super::*;
     use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
     use std::sync::Arc;
+
+    #[test]
+    fn legacy_floor_schema_and_initial_cursor_roll_back_together() {
+        let backend = Arc::new(crate::test_sqlite::Sqlite::new());
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::clone(&backend),
+            RequestCounters::new(Arc::new(InstanceGauge::new("legacy floors".into()))),
+        ));
+        rows.prepare_publish_schema().unwrap();
+        let store = SqlStore::existing(&rows);
+        store
+            .apply(&[Effect::Registers(Registers::default())])
+            .unwrap();
+
+        *backend.fail_matching.lock().unwrap() = Some("INSERT INTO v3_floor_migration".into());
+        assert!(activate_claim_schema(&rows, 100).is_err());
+        let floor_tables = || {
+            store
+                .query::<serde::de::IgnoredAny>(
+                    "SELECT name FROM sqlite_master WHERE name IN ('v3_entry_floors','v3_floor_migration')",
+                    &[],
+                )
+                .unwrap()
+                .len()
+        };
+        assert_eq!(floor_tables(), 0);
+
+        *backend.fail_matching.lock().unwrap() = None;
+        assert!(activate_claim_schema(&rows, 200).unwrap());
+        assert_eq!(floor_tables(), 2);
+        assert!(super::super::super::retention::floor_migration_pending(&rows).unwrap());
+    }
 
     #[test]
     fn legacy_terminal_reservation_arms_pruning_on_first_activation_only() {

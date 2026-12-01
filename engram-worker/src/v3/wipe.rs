@@ -845,6 +845,7 @@ mod tests {
             &[],
         )
         .unwrap();
+        super::super::retention::begin_floor_migration(&rows).unwrap();
         let mut checkpoint = Progress {
             // Before entry floors existed, v3_floors was index 6.
             table: BACKUP_TABLES.len() + EMPTIED.len() + 6,
@@ -865,5 +866,11 @@ mod tests {
                 .len(),
             1
         );
+        while !rows
+            .atomic(|| sql_page(&rows, &mut checkpoint, 1))
+            .unwrap()
+            .0
+        {}
+        assert!(!super::super::retention::floor_migration_pending(&rows).unwrap());
     }
 }

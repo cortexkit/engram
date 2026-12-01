@@ -272,8 +272,9 @@ fn active_rank_entries<B: SqlBackend>(rows: &SqlRows<B>, device: Id, rank: u64) 
 
 #[derive(Deserialize)]
 struct FloorMigrationCursor {
-    // No row starts the backfill. A NULL device finishes it. A device with
-    // no entry has been drained, so the next page seeks the following device.
+    // No row means there was never legacy data to migrate. An empty device
+    // starts the scan, and NULL means a legacy backfill has finished. A real
+    // device with no entry has been drained, so the next page seeks past it.
     device: Option<serde_bytes::ByteBuf>,
     entry: Option<serde_bytes::ByteBuf>,
 }
@@ -296,17 +297,27 @@ fn save_floor_migration_cursor<B: SqlBackend>(
         &[device.map_or(SqlParam::Null, blob), entry.map_or(SqlParam::Null, blob)])
 }
 
-pub(super) fn mark_floor_migration_complete<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
-    save_floor_migration_cursor(rows, None, None)
+pub(super) fn begin_floor_migration<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+    exec(
+        rows,
+        "INSERT INTO v3_floor_migration(id,device,entry) VALUES(1,x'',NULL)",
+        &[],
+    )
+}
+
+pub(super) fn floor_migration_pending<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
+    Ok(floor_migration_cursor(rows)?.is_some_and(|cursor| cursor.device.is_some()))
 }
 
 fn migrate_floor_page<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
-    let cursor = floor_migration_cursor(rows)?;
-    if cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.device.is_none())
-        || !ready(rows)?
-    {
+    let Some(FloorMigrationCursor {
+        device: Some(device),
+        entry: after_entry,
+    }) = floor_migration_cursor(rows)?
+    else {
+        return Ok(false);
+    };
+    if !ready(rows)? {
         return Ok(false);
     }
     rows.atomic(|| {
@@ -315,15 +326,14 @@ fn migrate_floor_page<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
             device: serde_bytes::ByteBuf,
             floors: serde_bytes::ByteBuf,
         }
-        let (after_device, after_entry) = cursor.map_or((None, None), |c| (c.device, c.entry));
-        let bound = after_device.as_ref().map_or_else(|| blob([]), blob);
+        let bound = blob(device);
         let sql = if after_entry.is_some() {
             "SELECT device,floors FROM v3_floors WHERE device=?"
         } else {
             "SELECT device,floors FROM v3_floors WHERE device>? ORDER BY device LIMIT 1"
         };
         let Some(row) = query::<_, DeviceFloors>(rows, sql, &[bound])?.pop() else {
-            mark_floor_migration_complete(rows)?;
+            save_floor_migration_cursor(rows, None, None)?;
             return Ok(false);
         };
         let device = row.device.as_ref().try_into().map_err(|_| corrupt())?;
@@ -347,9 +357,65 @@ fn migrate_floor_page<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn floor_migration_skips_genesis_and_drains_legacy_blobs() {
+    use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
+    use engram_core::cloud::v3::store::Effect;
+    use std::sync::Arc;
+
+    let rows = SqlRows::new(CountingSql::new(
+        Arc::new(crate::test_sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("floor migration".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    super::store::SqlStore::new(&rows)
+        .unwrap()
+        .apply(&[Effect::Registers(Default::default())])
+        .unwrap();
+    super::store::prepare_genesis_claim_schema(&rows).unwrap();
+    exec(&rows, "UPDATE v2_registers SET v3_ready=1", &[]).unwrap();
+    assert!(floor_migration_cursor(&rows).unwrap().is_none());
+    assert!(!migrate_floor_page(&rows).unwrap());
+
+    // Reconstruct the legacy layout, with more than one page and device.
+    exec(&rows, "DROP TABLE v3_floor_migration", &[]).unwrap();
+    exec(&rows, "DROP TABLE v3_entry_floors", &[]).unwrap();
+    let floors: Floors = (0..=FLOOR_MIGRATION_PAGE)
+        .map(|n| {
+            let entry = [n as u8; 16];
+            let floor = Floor {
+                captured: 3,
+                released: if n % 2 == 0 { 0 } else { 3 },
+            };
+            (entry, floor)
+        })
+        .collect();
+    let entries: Vec<_> = floors.keys().copied().collect();
+    for device in [[0; 16], [1; 16]] {
+        exec(
+            &rows,
+            "INSERT INTO v3_floors(device,floors) VALUES(?,?)",
+            &[blob(device), blob(encode_floors(&floors))],
+        )
+        .unwrap();
+    }
+    assert!(super::store::activate_claim_schema(&rows, 100).unwrap());
+    assert!(floor_migration_pending(&rows).unwrap());
+    for _ in 0..4 {
+        assert!(migrate_floor_page(&rows).unwrap());
+    }
+    assert!(!migrate_floor_page(&rows).unwrap());
+    assert!(!floor_migration_pending(&rows).unwrap());
+    for device in [[0; 16], [1; 16]] {
+        assert!(legacy_floors(&rows, device).unwrap().is_empty());
+        assert!(named_floor_rows(&rows, device, &entries).unwrap() == floors);
+    }
+}
+
 pub(crate) fn seed_pin_alarm<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     alarm_pages::seed_pin_alarm(rows)?;
-    if ready(rows)? && floor_migration_cursor(rows)?.is_none_or(|cursor| cursor.device.is_some()) {
+    if ready(rows)? && floor_migration_pending(rows)? {
         arm(rows, rows.request_time())?;
     }
     Ok(())

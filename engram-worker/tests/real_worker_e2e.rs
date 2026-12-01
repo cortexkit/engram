@@ -787,13 +787,12 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     });
     let created = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
     assert_response(&created, 200, "lifecycle genesis")?;
-    // Genesis reads 17 rows, including two in the dispatcher deadline lookup.
-    // Beyond the base schema (including the incarnation fence) and genesis
-    // record, installation writes nine index rows (scoped pins, reservations,
-    // claim batches, uncharged deadlines/bounds, generations, and pin events),
-    // five claim-schema columns, and six rows for the three session tables.
-    // Pin the measured total so further initialization growth is visible.
-    assert_bounded(created.row_counters(), 17, 115, "lifecycle genesis")?;
+    // Genesis used to read 17 and write 115 rows. Wrapper retirement adds
+    // v2_wrapper_deletes (3), v2_wrapper_backfill (2), and their indexes (1 each).
+    // Keyed floors add v3_entry_floors and v3_floor_migration (2 each), and
+    // the active-rank and active-entry indexes (1 each). The cold wrapper
+    // recovery probes also change the read count. Pin the measured totals.
+    assert_bounded(created.row_counters(), 18, 128, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;
@@ -6106,26 +6105,27 @@ fn account_request_row_reads_are_invariant_across_restart(
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
     let mut account = Account::create(&harness, 0x02, 2_000_000)?;
-    populate_history(&mut account, 5_000)?;
-    let warm = account.client.state(account.id)?;
-    assert_response(&warm, 200, "warm account state")?;
-    let warm = require_counters(&warm, "warm account state")?;
-
-    // Restart preserves SQL but drops instance-local alarm preparation, just
-    // like idle eviction while another account is being populated.
-    harness.restart()?;
-    let cold = account.client.state(account.id)?;
-    assert_response(&cold, 200, "cold account state")?;
-    let cold = require_counters(&cold, "cold account state")?;
-    if warm.instance_nonce == cold.instance_nonce {
-        return Err("cold account state did not reach a new object instance".into());
+    for history in [0, 5_000] {
+        populate_history(&mut account, history)?;
+        let state = |label| {
+            let response = account.client.state(account.id)?;
+            assert_response(&response, 200, label)?;
+            require_counters(&response, label)
+        };
+        let warm = state("warm account state")?;
+        harness.restart()?;
+        let cold = state("cold account state")?;
+        if warm.instance_nonce == cold.instance_nonce {
+            return Err("cold account state did not reach a new object instance".into());
+        }
+        // Only cold instances must check pending wrapper deletes and unfinished wrapper
+        // backfills before caching the alarm decision. Each empty queue costs one read.
+        assert_equal(
+            (cold.rows_read, cold.rows_written),
+            (warm.rows_read + 2, warm.rows_written),
+            &format!("cold/warm state (reads, writes) with {history} history entries"),
+        )?;
     }
-    assert_equal(cold.rows_read, warm.rows_read, "cold/warm state row reads")?;
-    assert_equal(
-        cold.rows_written,
-        warm.rows_written,
-        "cold/warm state row writes",
-    )?;
     Ok(())
 }
 

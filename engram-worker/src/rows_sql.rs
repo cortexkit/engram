@@ -1978,8 +1978,10 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub fn wrapper_work_pending(&self) -> R<bool> {
+        // EXISTS stops at the first pending delete. Use the partial index for
+        // backfills so a completed cursor never needs to be read.
         let rows = self.counting.query_typed::<V2CountSqlRow>(
-            "SELECT 1 AS count WHERE EXISTS(SELECT 1 FROM v2_wrapper_deletes) OR EXISTS(SELECT 1 FROM v2_wrapper_backfill WHERE next_seq>0)", &[],
+            "SELECT 1 AS count WHERE EXISTS(SELECT 1 FROM v2_wrapper_deletes) OR EXISTS(SELECT 1 FROM v2_wrapper_backfill INDEXED BY v2_wrapper_backfill_incomplete WHERE next_seq>0)", &[],
         ).map_err(RowsError::Storage)?;
         Ok(!rows.is_empty())
     }

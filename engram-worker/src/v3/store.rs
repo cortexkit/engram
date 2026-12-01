@@ -44,20 +44,9 @@ const ENTRY_FLOOR_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS v3_entry_floors_active_entry ON v3_entry_floors(device,entry) WHERE rank>released",
 ];
 
-pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(
-    rows: &SqlRows<B>,
-) -> crate::rows_sql::R<()> {
-    activation::prepare_genesis_claim_schema(rows)?;
-    super::retention::mark_floor_migration_complete(rows)
-}
+pub(crate) use activation::{activate_claim_schema, prepare_genesis_claim_schema};
 
-pub(crate) fn activate_claim_schema<B: SqlBackend>(
-    rows: &SqlRows<B>,
-    now: u64,
-) -> crate::rows_sql::R<bool> {
-    if !activation::activate_claim_schema(rows, now)? {
-        return Ok(false);
-    }
+fn install_legacy_floor_schema<B: SqlBackend>(rows: &SqlRows<B>) -> crate::rows_sql::R<()> {
     if let Err(error) = rows
         .counting()
         .query_typed::<serde::de::IgnoredAny>("SELECT id FROM v3_floor_migration LIMIT 0", &[])
@@ -72,10 +61,10 @@ pub(crate) fn activate_claim_schema<B: SqlBackend>(
                     .exec(ddl, &[])
                     .map_err(|error| crate::rows_sql::RowsError::Storage(error.code().into()))?;
             }
-            Ok(())
+            super::retention::begin_floor_migration(rows)
         })?;
     }
-    Ok(true)
+    Ok(())
 }
 
 pub const SCHEMA: &[&str] = &[
@@ -2006,9 +1995,14 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
         sql: String,
     }
     let schema=store.query::<SchemaRow>("SELECT name,sql FROM sqlite_master WHERE type='table' AND name>='v3_' AND name<'v3`' ORDER BY name LIMIT 256",&[])?;
-    let expected_tables = SCHEMA
+    const CREATE_INDEX: &str = "CREATE INDEX IF NOT EXISTS ";
+    let (inline_indexes, tables): (Vec<_>, Vec<_>) = SCHEMA
         .iter()
         .chain(super::sessions::SCHEMA)
+        .copied()
+        .partition(|sql| sql.starts_with(CREATE_INDEX));
+    let expected_tables = tables
+        .into_iter()
         .map(|sql| {
             sql.strip_prefix("CREATE TABLE IF NOT EXISTS ")
                 .and_then(|ddl| ddl.split_whitespace().next())
@@ -2032,15 +2026,23 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name>='v3_' AND tbl_name<'v3`'",
         &[],
     )?;
+    let mut expected_indexes = activation::INDEXES
+        .iter()
+        .chain(activation::ALARM_INDEXES)
+        .map(|(name, _)| *name)
+        .collect::<BTreeSet<_>>();
+    for sql in inline_indexes {
+        let name = sql
+            .strip_prefix(CREATE_INDEX)
+            .and_then(|ddl| ddl.split_whitespace().next())
+            .ok_or(Refusal::SetCorrupt)?;
+        expected_indexes.insert(name);
+    }
     if indexes
         .iter()
         .map(|r| r.name.as_str())
         .collect::<BTreeSet<_>>()
-        != activation::INDEXES
-            .iter()
-            .chain(activation::ALARM_INDEXES)
-            .map(|(name, _)| *name)
-            .collect()
+        != expected_indexes
     {
         return Err(Refusal::SetCorrupt);
     }
