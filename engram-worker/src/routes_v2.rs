@@ -149,11 +149,6 @@ pub(super) async fn dispatch_sync<B: rows_sql::SqlBackend + 'static>(
 
 #[path = "auth_routes.rs"]
 mod auth_routes;
-#[path = "cut_routes.rs"]
-mod cut_routes;
-#[cfg(test)]
-#[path = "cut_tests.rs"]
-mod cut_tests;
 #[path = "lifecycle_routes.rs"]
 mod lifecycle_routes;
 #[path = "purge_routes.rs"]
@@ -273,7 +268,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);
     }
-    if matches!(req.method(), Method::Post | Method::Delete) && !crate::is_cut_path(&path) {
+    if matches!(req.method(), Method::Post | Method::Delete) {
         if let Some(device) = req
             .headers()
             .get(crate::DEVICE_PSEUDONYM_HEADER)
@@ -302,9 +297,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(crate::typed_error(400, "invalid_request"))
         }
         Err(error) => return Some(Err(error)),
-    }
-    if let Some(response) = cut_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
     }
     if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {
         return Some(named("auth", response));

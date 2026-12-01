@@ -533,10 +533,6 @@ impl DurableObject for EngramAccountDo {
         .await;
         match result {
             Ok(response) => Ok(response),
-            Err(error) if crate::is_cut_path(&route) => {
-                console_error!("cut account request unavailable: {error}");
-                crate::cut_unavailable()
-            }
             Err(error) => crate::internal_error(&format!("account {route}"), &error),
         }
     }
@@ -764,9 +760,6 @@ impl EngramAccountDo {
         let test_usage =
             req.path().ends_with("/test-usage") && crate::test_hooks_enabled(&self.env);
         if frozen && !purge_request && !test_usage {
-            if crate::is_cut_path(&req.path()) {
-                return crate::cut_unavailable();
-            }
             return if req.path().ends_with("/meter") {
                 Response::ok("purging")
             } else {

@@ -65,7 +65,7 @@ pub(crate) fn test_hooks_enabled(env: &Env) -> bool {
 
 /// One deployment-wide operator switch, never account or device state. Set
 /// ENGRAM_CLOUD_PLANE_VERSION=3 only after every roster device reads the new
-/// formats and no unfinished move still depends on a cut sealed at plane 2.
+/// formats.
 /// An absent switch keeps the existing plane; invalid settings fail closed.
 fn cloud_plane_version(setting: Option<&str>) -> std::result::Result<u64, &'static str> {
     match setting {
@@ -266,26 +266,9 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
     matches!(declared, Some(n) if n > limit)
 }
 
-pub(crate) fn is_cut_path(path: &str) -> bool {
-    matches!(path.trim_matches('/').split('/').nth(2), Some("cut"))
-}
-/// Routes whose oversize bodies get a typed 413
-/// `{"error":"too_large","field":"body"}` that the module maps to its own
-/// refusal, rather than a plain-text 413.
-fn account_route_typed_too_large(route: &str) -> bool {
-    route == "cut"
-}
-
-pub(crate) fn cut_unavailable() -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"error":"unavailable"}))?.with_status(503))
-}
-
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
     if route == "session-index" {
         return Some(510);
-    }
-    if route == "cut" {
-        return Some(engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP as u64);
     }
     matches!(
         route,
@@ -306,125 +289,9 @@ mod guard_tests {
     use worker::Method;
 
     #[test]
-    fn cut_route_requires_worker_token() {
-        assert_eq!(
-            account_route_credential_denial(CredentialProfile::AccountJwt, "cut"),
-            Some("device_token_required"),
-            "cut route must reject account JWTs"
-        );
-        assert_eq!(
-            account_route_credential_denial(CredentialProfile::WorkerToken, "cut"),
-            None
-        );
-    }
-
-    #[test]
-    fn cut_route_classifies_only_keyed_put_and_get() {
-        let cut = "07".repeat(16);
-        for method in [Method::Put, Method::Get] {
-            assert_eq!(
-                classify_edge_route(&method, &["a", "id", "cut", &cut]),
-                EdgeRoute::AccountDo {
-                    account_id: "id",
-                    route: "cut",
-                    trailing_segment: Some(&cut)
-                },
-                "cut manifest PUT and GET must reach the account DO"
-            );
-        }
-        for method in [Method::Post, Method::Delete] {
-            assert_eq!(
-                classify_edge_route(&method, &["a", "id", "cut", &cut]),
-                EdgeRoute::NotFound
-            );
-        }
-        assert_eq!(
-            classify_edge_route(&Method::Put, &["a", "id", "cut", "invalid"]),
-            EdgeRoute::NotFound
-        );
-        assert_eq!(
-            classify_edge_route(&Method::Put, &["a", "id", "cut", &cut, "extra"]),
-            EdgeRoute::NotFound
-        );
-        assert!(super::is_cut_path(&format!("/a/id/cut/{cut}")));
-    }
-
-    #[test]
-    fn cut_route_bounds_a_full_1024_item_manifest() {
-        use engram_core::agent_sync::{
-            seal_cut, CommonHeader, CutBody, CutKind, CutRequest, Header, KeyId,
-        };
-        use engram_core::cut::{items_digest, CutItem};
-        let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
-        let items: Vec<_> = (0u128..1024)
-            .map(|n| CutItem {
-                session_ref: n.to_be_bytes(),
-                stream: format!("reserved:{}", "a".repeat(55)),
-                end_offset: 1,
-                digest: [9; 32],
-            })
-            .collect();
-        let digest = items_digest(&items).unwrap();
-        let envelope = seal_cut(
-            Header::Cut {
-                common: CommonHeader {
-                    envelope_version: 1,
-                    account_id: [1; 16],
-                    signer: key.verifying_key().to_bytes(),
-                    control_head: [2; 32],
-                    control_seq: 0,
-                    key_id: KeyId { epoch: 0 },
-                    nonce: [7; 24],
-                },
-                cut_id: [7; 16],
-                kind: CutKind::Manifest,
-            },
-            &CutBody {
-                author: [1; 16],
-                items,
-            },
-            &[5; 32],
-            &key,
-        )
-        .unwrap();
-        let wire = CutRequest { digest, envelope }.encode();
-        let cap =
-            account_route_content_length_limit("cut").expect("cut body cap must be registered");
-        assert_eq!(
-            wire.len() as u64,
-            cap,
-            "full manifest must fit the cut-specific body cap exactly"
-        );
-        assert!(!content_length_exceeds(Some(wire.len() as u64), cap));
-        assert!(CutRequest::decode(&wire).is_ok());
-        assert!(
-            content_length_exceeds(Some(wire.len() as u64 + 120), cap),
-            "1025 items must exceed the edge cap"
-        );
-        assert!(matches!(
-            CutRequest::decode(&vec![0; wire.len() + 120]),
-            Err(engram_core::agent_sync::Error::TooLarge { field: "body", .. })
-        ));
-        let stream = futures_util::stream::iter(vec![Ok(wire.clone()), Ok(vec![0; 120])]);
-        assert!(
-            futures_executor::block_on(super::collect_limited_body(stream, cap))
-                .unwrap()
-                .is_none()
-        );
-        let stream = futures_util::stream::iter(vec![Ok(wire)]);
-        assert_eq!(
-            futures_executor::block_on(super::collect_limited_body(stream, cap))
-                .unwrap()
-                .unwrap()
-                .len() as u64,
-            cap
-        );
-    }
-
-    #[test]
-    fn streamed_cut_body_stops_at_cap_plus_one() {
+    fn streamed_body_stops_at_cap_plus_one() {
         use futures_util::{stream, StreamExt};
-        let cap = engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP;
+        let cap = 16;
         let consumed = std::cell::Cell::new(0);
         let stream = stream::iter(vec![Ok(vec![0; cap]), Ok(vec![0; 1]), Ok(vec![0; cap * 2])])
             .inspect(|_| consumed.set(consumed.get() + 1));
@@ -978,15 +845,6 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         };
     }
     match (method, segments) {
-        (Method::Get | Method::Put, ["a", account_id, "cut", cut_id])
-            if canonical_account_id(cut_id) =>
-        {
-            EdgeRoute::AccountDo {
-                account_id,
-                route: "cut",
-                trailing_segment: Some(cut_id),
-            }
-        }
         (
             Method::Post,
             ["a", account_id, "session-index", session, index, operation @ ("declare" | "chunk" | "finalize")],
@@ -1052,10 +910,6 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let path = req.path();
     match fetch_inner(req, env, ctx).await {
         Ok(response) => Ok(response),
-        Err(error) if is_cut_path(&path) => {
-            console_error!("cut edge request unavailable: {error}");
-            cut_unavailable()
-        }
         Err(error) => internal_error(&format!("edge {method} {path}"), &error),
     }
 }
@@ -1133,6 +987,10 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             forward_to_account_do(req, &env, account_id, "session-index", Some(&suffix)).await
         }
         EdgeRoute::DeviceAuth { account_id } => forward_device_auth(req, &env, account_id).await,
+        // Answer older daemons that still call this URL without forwarding it.
+        EdgeRoute::NotFound if matches!(segments.as_slice(), ["a", _, "cut", ..]) => {
+            Ok(Response::from_json(&serde_json::json!({"error":"not_found"}))?.with_status(404))
+        }
         EdgeRoute::NotFound => Response::error("not found", 404),
     }
 }
@@ -1163,7 +1021,7 @@ pub(crate) fn account_route_credential_denial(
         (
             auth::CredentialProfile::AccountJwt,
             "publish" | "roster" | "restore" | "session" | "generations" | "purge"
-            | "session-index" | "cut",
+            | "session-index",
         ) => Some("device_token_required"),
         _ => None,
     }
@@ -1468,12 +1326,6 @@ async fn forward_to_account_do(
         .or_else(|| account_route_content_length_limit(route))
     {
         if let Some(response) = precheck_content_length(&req, limit) {
-            if account_route_typed_too_large(route) {
-                return Ok(Response::from_json(
-                    &serde_json::json!({"error":"too_large","field":"body"}),
-                )?
-                .with_status(413));
-            }
             return response;
         }
     }
@@ -1500,12 +1352,6 @@ async fn forward_to_account_do(
             .or_else(|| account_route_content_length_limit(route))
             .unwrap_or(MAX_SIGNED_OP_BYTES);
         let Some(body) = read_limited_body(&mut req, limit).await? else {
-            if account_route_typed_too_large(route) {
-                return Ok(Response::from_json(
-                    &serde_json::json!({"error":"too_large","field":"body"}),
-                )?
-                .with_status(413));
-            }
             return Response::error("body exceeds maximum request size", 413);
         };
         let parsed = binary_route

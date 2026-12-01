@@ -1,4 +1,4 @@
-//! Remove the former identity log, records and claims a page at a time.
+//! Remove retired agent data and former cloud move manifests and abort records in pages.
 use crate::rows_sql::{RowsError, SqlBackend, SqlParam, SqlRows, R};
 use serde::Deserialize;
 
@@ -22,6 +22,7 @@ const TABLES: &[&str] = &[
     "v2_agent_records",
     "v2_identity_entries",
     "v2_identity_head",
+    "v2_cut_receipts",
 ];
 
 fn next_table<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<&'static str>> {
@@ -163,13 +164,6 @@ mod tests {
             .unwrap();
         }
         exec(&first, "WITH RECURSIVE seq(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM seq WHERE i<520) INSERT INTO v2_agent_claims SELECT i,zeroblob(4096) FROM seq", &[]).unwrap();
-        first.prepare_cut_schema().unwrap();
-        exec(
-            &first,
-            "INSERT INTO v2_cut_receipts VALUES(zeroblob(16),0,zeroblob(32),x'12')",
-            &[],
-        )
-        .unwrap();
         assert!(arm(&first, 4_000).unwrap());
         assert_eq!(first.earliest_alarm_deadline().unwrap(), Some(4_000));
         assert!(!run_due(&first, 4_000).unwrap());
@@ -194,12 +188,41 @@ mod tests {
         assert_eq!(restarted.earliest_alarm_deadline().unwrap(), None);
         assert_eq!(query(&restarted, "SELECT * FROM v2_registers"), registers);
         assert_eq!(query(&restarted, "SELECT * FROM v2_usage_meta"), usage);
-        assert_eq!(
-            query(&restarted, "SELECT COUNT(*) AS n FROM v2_cut_receipts")[0]["n"],
-            1
-        );
         assert!(!arm(&rows(&backend), 4_004).unwrap());
         assert!(run_due(&restarted, 4_005).unwrap());
+    }
+
+    #[test]
+    fn retired_cut_receipts_are_removed_in_bounded_pages() {
+        let backend = Arc::new(Sqlite::new());
+        let first = rows(&backend);
+        first.prepare_publish_schema().unwrap();
+        exec(&first, "CREATE TABLE v2_cut_receipts (cut_id BLOB PRIMARY KEY, kind INTEGER NOT NULL CHECK(kind IN (0,1)), digest BLOB NOT NULL, wire BLOB NOT NULL)", &[]).unwrap();
+        exec(&first, "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<513) INSERT INTO v2_cut_receipts SELECT CAST(printf('%016x',i) AS BLOB),0,zeroblob(32),x'12' FROM seq", &[]).unwrap();
+        let count = |rows: &SqlRows<Sqlite>| {
+            query(rows, "SELECT COUNT(*) AS n FROM v2_cut_receipts")[0]["n"].clone()
+        };
+
+        assert!(
+            arm(&first, 4_000).unwrap(),
+            "cut receipts must schedule cleanup"
+        );
+        assert!(!run_due(&first, 4_000).unwrap());
+        assert_eq!(count(&first), 257);
+        drop(first);
+
+        let restarted = rows(&backend);
+        assert_eq!(restarted.earliest_alarm_deadline().unwrap(), Some(4_000));
+        assert!(!run_due(&restarted, 4_001).unwrap());
+        assert_eq!(count(&restarted), 1);
+        assert!(run_due(&restarted, 4_002).unwrap());
+        assert!(query(
+            &restarted,
+            "SELECT name FROM sqlite_master WHERE name='v2_cut_receipts'"
+        )
+        .is_empty());
+        assert_eq!(restarted.earliest_alarm_deadline().unwrap(), None);
+        assert!(!arm(&rows(&backend), 4_003).unwrap());
     }
 
     #[test]
