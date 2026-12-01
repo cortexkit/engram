@@ -14,7 +14,7 @@ use engram_core::{
     },
     wire_hex,
 };
-use engram_store::{CutOutcome, CutState, EngramStore, HubSourceCut};
+use engram_store::{CutOutcome, CutRow, CutState, EngramStore, HubSourceCut};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::SubcConsumer;
@@ -30,6 +30,7 @@ const STEP_UNAVAILABLE: &str = "hub_cut_step_unavailable";
 type DoorResult<T> = Result<T, Value>;
 type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
 
+pub(crate) mod archive;
 mod handoff;
 
 #[cfg(test)]
@@ -48,6 +49,8 @@ pub(crate) struct Runtime {
     importing: takeover::ActiveImport,
     handoff_defects: Mutex<HandoffDefects>,
     handoff_retries: Mutex<handoff::RetrySchedule>,
+    archive_writer: archive::Writer,
+    pub(crate) archive_locks: crate::archive::cleanup::Locks,
 }
 
 impl Runtime {
@@ -386,9 +389,12 @@ fn read_manifest(
     source: &HubSourceCut,
     identity: CutIdentity,
 ) -> UploadResult<Manifest> {
-    let items =
-        cut::decode_items(&source.row.items).map_err(|_| UploadStop::Failed("unavailable"))?;
-    let manifest_items = items
+    Ok(Manifest::new(identity, manifest_items(store, &source.row)?))
+}
+
+fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<ManifestItem>> {
+    let items = cut::decode_items(&row.items).map_err(|_| UploadStop::Failed("unavailable"))?;
+    items
         .iter()
         .enumerate()
         .map(|(index, item)| {
@@ -399,7 +405,7 @@ fn read_manifest(
                 stream,
             } = item;
             let range = store
-                .read_hub_source_range(&source.row, item, 0..0)?
+                .read_hub_source_range(row, item, 0..0)?
                 .ok_or(UploadStop::Failed("cut_range_not_local"))?;
             Ok(ManifestItem {
                 digest: *digest,
@@ -417,8 +423,7 @@ fn read_manifest(
                 stream: stream.clone(),
             })
         })
-        .collect::<UploadResult<_>>()?;
-    Ok(Manifest::new(identity, manifest_items))
+        .collect()
 }
 
 async fn write_object(
@@ -667,8 +672,8 @@ pub(crate) async fn run(state: Arc<EngramState>, data_dir: Option<std::path::Pat
             run_deletes(&state, store),
             handoff::run(Arc::clone(&state)),
             async {
-                if let Some(dir) = data_dir {
-                    takeover::run(&state, store, &dir).await;
+                if let Some(dir) = &data_dir {
+                    tokio::join!(takeover::run(&state, store, dir), archive::run(&state, dir));
                 }
             },
         );

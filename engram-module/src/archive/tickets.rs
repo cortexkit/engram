@@ -92,6 +92,11 @@ pub(crate) struct Tickets {
 }
 
 impl Tickets {
+    #[cfg(test)]
+    pub(crate) fn issue_for_test(&self, purpose: Purpose, key: TicketKey) -> Value {
+        self.issue(purpose, key).unwrap()
+    }
+
     fn issue(&self, purpose: Purpose, key: TicketKey) -> Result<Value> {
         let mut entries = self.entries.lock().map_err(|_| Refusal::Unavailable)?;
         let mut raw = Zeroizing::new([0; 32]);
@@ -289,9 +294,8 @@ pub(crate) async fn handle(
             let (key, label) = prepare(
                 request,
                 || {
-                    state
-                        .reporting_enrollment(false)
-                        .map(|enrollment| enrollment.is_some())
+                    super::cloud_backup_account(&state)
+                        .map(|account| account.is_some())
                         .map_err(|_| Refusal::Unavailable)
                 },
                 |id| open_restore_file(&state, id),
@@ -574,6 +578,13 @@ mod tests {
         assert_eq!(reply["code"], "archive_protection_unavailable");
 
         crate::test_support::enroll_local_only(&state);
+        let account_id = state.enrollment_checked().unwrap().unwrap().account_id;
+        state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .mark_cloud_account(account_id)
+            .unwrap();
         let (_, reply) = local_ticket(&state, request.clone()).await;
         assert_eq!(reply["code"], "invalid_request");
         let (_, reply) = local_ticket(&state, json!({"purpose": "archive"})).await;
@@ -584,6 +595,21 @@ mod tests {
         assert_eq!(reply["code"], "archive_unreadable");
         assert_eq!(reply["detail"]["reason"], "damaged");
         assert!(state.archive_tickets.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_only_enrollment_can_request_an_archive_password_ticket() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (_dir, state) = fixture();
+        crate::test_support::enroll_local_only(&state);
+        let (ty, reply) = local_ticket(
+            &state,
+            json!({"purpose":"archive", "password": TEST_PASSWORD}),
+        )
+        .await;
+        assert_eq!(ty, FrameType::Response);
+        let id = fingerprint(reply["result"]["ticket"].as_str().unwrap()).unwrap();
+        assert!(state.archive_tickets.entries.lock().unwrap()[&id].purpose == Purpose::Archive);
     }
 
     fn test_key() -> TicketKey {

@@ -1,12 +1,15 @@
 //! Local archive metadata and the archive variants of cut admission.
 
 use super::{
-    cut_load, fixed_bytes, get_unsigned,
+    cut_load, cut_save, fixed_bytes, get_unsigned,
     hub_cuts::{insert_takeover, receiver_cut, resume_takeover, HubTakeover, HubTakeoverRequest},
-    index_error, sql_u64, store_conflict, CutState, EngramStore, EngramStoreError,
+    index_error, sql_u64, store_conflict, CutRow, CutState, EngramStore, EngramStoreError,
 };
 use cortexkit_store::Migration;
 use rusqlite::{params, Connection, OptionalExtension};
+
+/// A file has no sending bus box (the device identity a hub cut uses as its author).
+pub const ARCHIVE_NO_SENDING_BOX: [u8; 16] = [0; 16];
 
 pub(crate) const MIGRATION: Migration = Migration {
     version: 75,
@@ -124,6 +127,20 @@ pub struct ArchiveJob {
     pub failure_detail: Option<String>,
 }
 
+pub struct ArchiveSource {
+    pub row: CutRow,
+    pub job: ArchiveJob,
+}
+
+impl ArchiveSource {
+    fn is_writing(&self) -> bool {
+        self.job.state == ArchiveJobState::Writing
+            && self.row.state == CutState::Pending
+            && self.row.fenced
+            && !self.row.abort_requested
+    }
+}
+
 /// Verified file identity and the two label fields needed to replay admission.
 /// A missing fingerprint means account-key protection; otherwise it is the
 /// SHA-256 of a password ticket's handle.
@@ -232,6 +249,27 @@ pub(crate) fn archive_job(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<O
     ).optional()
 }
 
+fn archive_source(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveSource>> {
+    let Some(job) = archive_job(conn, id)? else {
+        return Ok(None);
+    };
+    let row = cut_load(conn, id)?
+        .filter(|row| row.local)
+        .ok_or_else(|| index_error("missing archive source cut"))?;
+    Ok(Some(ArchiveSource { row, job }))
+}
+
+fn writing_archive_source(
+    conn: &Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<Option<ArchiveSource>> {
+    let source = archive_source(conn, id)?.filter(ArchiveSource::is_writing);
+    if source.is_some() && archive_id_owner(conn, id)? != Some(ArchiveIdOwner::WritingJob) {
+        return Err(index_error("live archive source does not own its ID"));
+    }
+    Ok(source)
+}
+
 fn restore_link(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveRestoreLink>> {
     conn.query_row(
         "SELECT archive_id,ticket_fingerprint,agent_id,participants_json FROM session_archive_restore_links WHERE cut_id=?1",
@@ -319,6 +357,69 @@ impl EngramStore {
         Ok(self.inner.with_conn(|conn| archive_job(conn, id))?)
     }
 
+    /// Read the source cut and archive job together, without hub upload metadata.
+    pub fn archive_source(&self, id: [u8; 16]) -> Result<Option<ArchiveSource>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| archive_source(conn, id))?)
+    }
+
+    /// Check that the cut still owns its ID. Publication holds the file lock
+    /// from this check through the no-replace link.
+    pub fn writing_archive_source(
+        &self,
+        id: [u8; 16],
+    ) -> Result<Option<ArchiveSource>, EngramStoreError> {
+        Ok(self
+            .inner
+            .with_conn(|conn| writing_archive_source(conn, id))?)
+    }
+
+    /// Make the verified file visible and complete the writing job together.
+    /// A closed cut cannot acquire a record, even if its file verified.
+    pub fn finish_archive_write(
+        &self,
+        id: [u8; 16],
+        size: u64,
+        sha256: [u8; 32],
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut source) = writing_archive_source(conn, id)? else {
+                return Ok(false);
+            };
+            conn.execute(
+                "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection,writing_cut_id)
+                 SELECT cut_id,?2,?3,created_at,protection,cut_id FROM session_archive_jobs WHERE cut_id=?1",
+                params![id, sql_u64(size)?, sha256],
+            )?;
+            conn.execute(
+                "UPDATE session_archive_jobs SET state='written' WHERE cut_id=?1",
+                params![id],
+            )?;
+            source.row.state = CutState::Published;
+            cut_save(conn, &source.row)?;
+            Ok(true)
+        })
+    }
+
+    /// Drop the writing job's ownership while keeping the cut reserved until
+    /// abort. The caller holds the file lock until it has removed its files.
+    pub fn fail_archive_write(
+        &self,
+        id: [u8; 16],
+        code: &str,
+        detail: Option<&str>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if writing_archive_source(conn, id)?.is_some() {
+                conn.execute(
+                    "UPDATE session_archive_jobs SET state='failed',failure_code=?2,failure_detail=?3
+                     WHERE cut_id=?1",
+                    params![id, code, detail],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Read the verified archive ID and replay label for a restore cut.
     pub fn archive_restore_link(
         &self,
@@ -358,7 +459,7 @@ impl EngramStore {
             if !restore_record_available(conn, link.archive_id)? {
                 return Err(store_conflict("archive_not_found"));
             }
-            let request = HubTakeoverRequest { author: [0; 16], sealed_key: [0; 80], manifest_sha256 };
+            let request = HubTakeoverRequest { author: ARCHIVE_NO_SENDING_BOX, sealed_key: [0; 80], manifest_sha256 };
             insert_takeover(conn, id, &request, receiver)?;
             let protection = if link.ticket_fingerprint.is_some() { "password" } else { "account_keys" };
             conn.execute(

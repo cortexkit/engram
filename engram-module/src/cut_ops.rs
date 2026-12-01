@@ -3,7 +3,7 @@
 use crate::session_door::{invalid_field, unknown_method};
 use crate::{hub_cut_jobs, EngramState};
 use engram_core::cut::{self, CutItem};
-use engram_store::{CutOutcome, CutRow, EngramStore};
+use engram_store::{archives::SessionCutKind, CutOutcome, CutRow, EngramStore};
 use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, Value>;
@@ -16,7 +16,7 @@ fn storage(e: impl std::fmt::Display) -> Value {
 fn store(state: &EngramState) -> Result<&EngramStore> {
     state.store.as_ref().ok_or_else(|| refusal("unavailable"))
 }
-fn row(outcome: CutOutcome) -> Result<CutRow> {
+pub(crate) fn row(outcome: CutOutcome) -> Result<CutRow> {
     match outcome {
         CutOutcome::Row(row) => Ok(row),
         CutOutcome::Refused {
@@ -109,7 +109,7 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
     })
 }
 
-fn with_cut_lanes<T>(
+pub(crate) fn with_cut_lanes<T>(
     state: &EngramState,
     items: &[engram_core::cut::CutItem],
     action: impl FnOnce() -> Result<T>,
@@ -138,6 +138,52 @@ pub(crate) fn execute_with_identity(
         return Err(refusal("caller_forbidden"));
     }
     let id = id(params)?;
+    let kind = state
+        .store
+        .as_ref()
+        .map(|store| store.session_cut_kind(id))
+        .transpose()
+        .map_err(storage)?
+        .flatten();
+    use hub_cut_jobs::archive;
+    if method == "cut.seal" && params.get("archive").is_some() {
+        if params.get("receiver").is_some() {
+            return Err(invalid_field("receiver"));
+        }
+        return archive::seal(
+            state,
+            store(state)?,
+            id,
+            &parse_items(params)?,
+            &params["archive"],
+        );
+    }
+    if matches!(
+        kind,
+        Some(SessionCutKind::Archive | SessionCutKind::Restore)
+    ) && matches!(method, "cut.seal" | "cut.takeover")
+        && params.get("archive").is_none()
+    {
+        return Err(refusal("id_reused"));
+    }
+    if method == "cut.takeover" && params.get("archive").is_some() {
+        // Restore admission will verify the file and reserve its import.
+        return Err(archive::unavailable_step(method));
+    }
+    match kind {
+        Some(SessionCutKind::Archive) => {
+            return match method {
+                "cut.status" => archive::status(store(state)?, id),
+                // Release will stop local writes to the cut's containers; abort will remove the file.
+                _ => Err(archive::unavailable_step(method)),
+            };
+        }
+        Some(SessionCutKind::Restore) => {
+            // Restore methods will use the linked file rather than hub objects.
+            return Err(archive::unavailable_step(method));
+        }
+        _ => {}
+    }
     if method == "cut.seal" {
         return seal(state, id, params, own_box_id);
     }
@@ -154,7 +200,7 @@ pub(crate) fn execute_with_identity(
             | "cut.accept"
             | "cut.read"
             | "cut.status"
-    ) && store.session_cut_is_hub(id).map_err(storage)?
+    ) && kind == Some(SessionCutKind::Hub)
     {
         use crate::hub_cut_jobs::takeover;
         if let Some(job) = store.hub_takeover(id).map_err(storage)? {
@@ -241,8 +287,12 @@ fn seal(
 fn seal_reply(store: &EngramStore, sealed: engram_store::SealSessionCut) -> Result<Value> {
     let row = row(sealed.outcome)?;
     let mut reply = hub_cut_jobs::source_status(store, row.cut_id)?;
-    reply["cancelledFloors"] = sealed
-        .cancelled_floors
+    reply["cancelledFloors"] = cancelled_floors(&sealed.cancelled_floors);
+    Ok(reply)
+}
+
+pub(crate) fn cancelled_floors(floors: &[engram_store::CancelledSessionFloor]) -> Value {
+    floors
         .iter()
         .map(|floor| {
             json!({
@@ -252,8 +302,7 @@ fn seal_reply(store: &EngramStore, sealed: engram_store::SealSessionCut) -> Resu
                 "committedFloor": floor.committed_floor,
             })
         })
-        .collect();
-    Ok(reply)
+        .collect()
 }
 
 #[cfg(test)]
