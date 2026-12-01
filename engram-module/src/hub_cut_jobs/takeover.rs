@@ -15,6 +15,7 @@ use engram_store::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::hub_objects::{HubImportSource, ImportObjectSource};
 use crate::session_door::invalid_field;
 
 mod retry;
@@ -22,8 +23,8 @@ mod spool;
 
 struct PreparedManifest {
     key: zeroize::Zeroizing<[u8; 32]>,
-    manifest: Arc<Manifest>,
-    token: ChunkToken,
+    items: Arc<[ManifestItem]>,
+    token: Option<ChunkToken>,
 }
 
 #[derive(Default)]
@@ -412,34 +413,40 @@ async fn cancellable<T>(cancel: &CancellationToken, io: impl Future<Output = T>)
     cancel.run_until_cancelled(io).await.ok_or(Stop::Closed)
 }
 
+#[derive(Clone, Copy)]
+struct ImportIds {
+    job_id: [u8; 16],
+    // Archive frames are bound to the archive, not the cut restoring it.
+    frame_id: [u8; 16],
+}
+
 async fn receive_manifest(
     store: &EngramStore,
-    hub: &dyn HubObjects,
-    identity: &CutIdentity,
+    source: &dyn ImportObjectSource,
+    ids: ImportIds,
     key: &[u8; 32],
-    hash: &[u8; 32],
     cancel: &CancellationToken,
-) -> Result<(Manifest, ChunkToken)> {
-    let name = format!("{}/manifest", crate::hex16(&identity.cut_id));
-    let mut download = spool::Download::new(cancellable(cancel, hub.get(&name)).await??)?;
-    let mut opener = FrameOpener::new(key, &identity.cut_id, ObjectIndex::Manifest);
+) -> Result<(Vec<u8>, Option<ChunkToken>)> {
+    let object = cancellable(cancel, source.get(ObjectIndex::Manifest)).await??;
+    let mut download = spool::Download::new(object)?;
+    let mut opener = FrameOpener::new(key, &ids.frame_id, ObjectIndex::Manifest);
     let mut bytes = Vec::new();
     while let Some((wire, last)) = cancellable(cancel, download.next()).await?? {
-        live(store, identity.cut_id)?;
+        live(store, ids.job_id)?;
         bytes.extend(opener.open_frame(&wire, last)?);
     }
     opener.finish()?;
-    Ok((Manifest::decode(&bytes, identity, hash)?, download.token()))
+    Ok((bytes, download.token()))
 }
 
 async fn verify_manifest(
     state: &EngramState,
     store: &EngramStore,
     id: [u8; 16],
-    manifest: Arc<Manifest>,
-    token: ChunkToken,
+    manifest_items: Arc<[ManifestItem]>,
+    token: Option<ChunkToken>,
 ) -> Result<()> {
-    let sessions: BTreeSet<_> = manifest.items.iter().map(|i| i.session_ref).collect();
+    let sessions: BTreeSet<_> = manifest_items.iter().map(|i| i.session_ref).collect();
     let lanes: Vec<_> = sessions
         .iter()
         .map(|id| state.session_lane_for(*id))
@@ -457,8 +464,8 @@ async fn verify_manifest(
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let items: Vec<_> = manifest.items.iter().map(import_item).collect();
-        match store.install_hub_manifest(id, &items, token.as_str())? {
+        let items: Vec<_> = manifest_items.iter().map(import_item).collect();
+        match store.install_hub_manifest(id, &items, token.as_ref().map(ChunkToken::as_str))? {
             HubManifestInstall::Ready => Ok(()),
             HubManifestInstall::CompactionInFlight => Err(Stop::Deferred),
             HubManifestInstall::Closed => Err(Stop::Closed),
@@ -476,25 +483,26 @@ struct ImportContext<'a, F> {
 
 async fn import_stream(
     store: &EngramStore,
-    hub: &dyn HubObjects,
-    job: &HubTakeover,
-    manifest: Arc<Manifest>,
+    source: &dyn ImportObjectSource,
+    ids: ImportIds,
+    items: Arc<[ManifestItem]>,
     index: usize,
     key: &zeroize::Zeroizing<[u8; 32]>,
     context: &ImportContext<'_, impl Fn(&Path) -> std::io::Result<u64>>,
 ) -> Result<()> {
+    let ImportIds { job_id, frame_id } = ids;
     let cancel = &context.guard.cancel;
-    let item = &manifest.items[index];
-    let name = format!("{}/{index}", crate::hex16(&job.id));
-    let mut download = spool::Download::new(cancellable(cancel, hub.get(&name)).await??)?;
-    live(store, job.id)?;
+    let item = &items[index];
+    let object = cancellable(cancel, source.get(ObjectIndex::Stream(index))).await??;
+    let mut download = spool::Download::new(object)?;
+    live(store, job_id)?;
     download.check_stream_length(item.plain_length)?;
     let (spool, mut file) =
-        spool::Spool::create(context.root, job.id, download.size(), &context.free_space)?;
-    let mut opener = FrameOpener::new(key, &job.id, ObjectIndex::Stream(index));
+        spool::Spool::create(context.root, job_id, download.size(), &context.free_space)?;
+    let mut opener = FrameOpener::new(key, &frame_id, ObjectIndex::Stream(index));
     let mut running = item.running_at_floor()?;
     while let Some((wire, last)) = cancellable(cancel, download.next()).await?? {
-        live(store, job.id)?;
+        live(store, job_id)?;
         running.update(&opener.open_frame(&wire, last)?);
         spool::write_frame(&mut file, &wire).await?;
     }
@@ -505,20 +513,19 @@ async fn import_stream(
     spool::finish(file).await?;
 
     let store = store.clone();
-    let id = job.id;
     let key = key.clone();
     let token = download.token();
     let size = download.size();
     let retries = Arc::clone(&context.guard.active.retries);
     tokio::task::spawn_blocking(move || {
-        let item = &manifest.items[index];
+        let item = &items[index];
         let imported = store.import_hub_takeover_stream_with_progress(
-            id,
+            job_id,
             &import_item(item),
-            token.as_str(),
+            token.as_ref().map(ChunkToken::as_str),
             crate::session::writer::MAX_RECORD_BYTES,
-            || spool.reader(&key, id, index, size),
-            || retries.lock().unwrap().progress(id, index),
+            || spool.reader(&key, frame_id, index, size),
+            || retries.lock().unwrap().progress(job_id, index),
         )?;
         if imported {
             Ok(())
@@ -538,6 +545,10 @@ async fn takeover(
     context: &ImportContext<'_, impl Fn(&Path) -> std::io::Result<u64>>,
 ) -> Result<()> {
     live(store, job.id)?;
+    let ids = ImportIds {
+        job_id: job.id,
+        frame_id: job.id,
+    };
     let cancel = &context.guard.cancel;
     let connect = || async { Ok(cancellable(cancel, access.objects()).await??) };
     let active = context.guard.active;
@@ -555,20 +566,21 @@ async fn takeover(
             let key = cancellable(cancel, access.open_key(&sealed, &identity)).await??;
             let objects = retry_hub(store, job.id, cancel, connect).await?;
             hub = Some(objects);
-            let (manifest, token) = retry_hub(store, job.id, cancel, || {
-                receive_manifest(
-                    store,
-                    objects,
-                    &identity,
-                    &key,
-                    &job.request.manifest_sha256,
-                    cancel,
-                )
+            let source = HubImportSource {
+                hub: objects,
+                cut_id: job.id,
+            };
+            let (manifest, token) = retry_hub(store, job.id, cancel, || async {
+                let (bytes, token) = receive_manifest(store, &source, ids, &key, cancel).await?;
+                Ok((
+                    Manifest::decode(&bytes, &identity, &job.request.manifest_sha256)?,
+                    token,
+                ))
             })
             .await?;
             PreparedManifest {
                 key,
-                manifest: Arc::new(manifest),
+                items: manifest.items.into(),
                 token,
             }
         }
@@ -577,7 +589,7 @@ async fn takeover(
         state,
         store,
         job.id,
-        Arc::clone(&prepared.manifest),
+        Arc::clone(&prepared.items),
         prepared.token.clone(),
     )
     .await;
@@ -586,8 +598,8 @@ async fn takeover(
         return result;
     }
     result?;
-    let PreparedManifest { manifest, key, .. } = prepared;
-    for index in 0..manifest.items.len() {
+    let PreparedManifest { items, key, .. } = prepared;
+    for index in 0..items.len() {
         if job.imported.get(index) == Some(&true)
             || !active.retries.lock().unwrap().due(job.id, index)
         {
@@ -601,12 +613,16 @@ async fn takeover(
                 objects
             }
         };
+        let source = HubImportSource {
+            hub: objects,
+            cut_id: job.id,
+        };
         let result = retry_hub(store, job.id, cancel, || {
             import_stream(
                 store,
-                objects,
-                job,
-                Arc::clone(&manifest),
+                &source,
+                ids,
+                Arc::clone(&items),
                 index,
                 &key,
                 context,
@@ -689,3 +705,125 @@ pub(super) async fn run(state: &EngramState, store: &EngramStore, data_dir: &Pat
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use crate::hub_cut_jobs::tests::{setup, A, SESSION};
+    use crate::hub_objects::ImportObject;
+    use cortexkit_store_types::StorageBackend;
+
+    struct TokenlessSource {
+        manifest: Vec<u8>,
+        stream: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl ImportObjectSource for TokenlessSource {
+        async fn get(&self, index: ObjectIndex) -> std::result::Result<ImportObject, HubError> {
+            let frame = match index {
+                ObjectIndex::Manifest => self.manifest.clone(),
+                ObjectIndex::Stream(0) => self.stream.clone(),
+                ObjectIndex::Stream(_) => return Err(HubError::NotFound),
+            };
+            Ok(ImportObject {
+                wire_len: frame.len() as u64,
+                frame_count: 1,
+                token: None,
+                chunks: Box::pin(futures_util::stream::iter([Ok(frame)])),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenless_source_uses_frame_id_but_imports_under_job_id() {
+        let (dir, descriptor, state) = setup();
+        let store = state.store.as_ref().unwrap();
+        let ids = ImportIds {
+            job_id: [4; 16],
+            frame_id: [5; 16],
+        };
+        let key = zeroize::Zeroizing::new([6; 32]);
+        let identity = CutIdentity {
+            cut_id: ids.frame_id,
+            author_box: [1; 16],
+            receiver_box: [2; 16],
+        };
+        let payload = b"local stream";
+        let manifest = Manifest::new(
+            identity,
+            vec![ManifestItem {
+                digest: Sha256::digest(payload).into(),
+                end_offset: payload.len() as u64,
+                floor: 0,
+                index: 0,
+                midstate: Midstate {
+                    chaining: RunningSha256::new().chaining_value(),
+                    tail: vec![],
+                },
+                plain_length: payload.len() as u64,
+                records: vec![(1, payload.len() as u64)],
+                seq_head: 1,
+                session_ref: SESSION,
+                stream: A.into(),
+            }],
+        )
+        .encode()
+        .unwrap();
+        let request = HubTakeoverRequest {
+            author: identity.author_box,
+            manifest_sha256: Sha256::digest(&manifest).into(),
+            sealed_key: [0; 80],
+        };
+        store
+            .start_hub_takeover(ids.job_id, &request, identity.receiver_box)
+            .unwrap();
+        let frame = |index, plain: &[u8]| {
+            hub_cut::seal_frames(&key, &ids.frame_id, index, plain)
+                .next()
+                .unwrap()
+                .unwrap()
+        };
+        let source = TokenlessSource {
+            manifest: frame(ObjectIndex::Manifest, &manifest),
+            stream: frame(ObjectIndex::Stream(0), payload),
+        };
+        let guard = state.hub_cuts.importing.start(ids.job_id);
+        let (bytes, token) = receive_manifest(store, &source, ids, &key, &guard.cancel)
+            .await
+            .unwrap();
+        let items: Arc<[_]> = Manifest::decode(&bytes, &identity, &request.manifest_sha256)
+            .unwrap()
+            .items
+            .into();
+        for _ in 0..2 {
+            verify_manifest(&state, store, ids.job_id, Arc::clone(&items), token.clone())
+                .await
+                .unwrap();
+        }
+        let free_space = |_: &Path| Ok(u64::MAX);
+        let context = ImportContext {
+            root: &dir.0,
+            free_space: &free_space,
+            guard: &guard,
+        };
+        import_stream(store, &source, ids, items, 0, &key, &context)
+            .await
+            .unwrap();
+        let job = store.hub_takeover(ids.job_id).unwrap().unwrap();
+        assert_eq!(job.phase, HubTakeoverPhase::Taken);
+        assert_eq!(job.imported, [true]);
+        let StorageBackend::Sqlite { path } = descriptor.backend else {
+            unreachable!()
+        };
+        let db = rusqlite::Connection::open(path).unwrap();
+        let receipts: i64 = db
+            .query_row(
+                "SELECT count(*) FROM session_hub_object_receipts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 0);
+    }
+}
