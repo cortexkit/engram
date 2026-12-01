@@ -80,7 +80,7 @@ pub(crate) fn cloud_plane_version_mismatch_message(found: Option<u64>) -> String
 }
 
 mod sweep_health;
-pub(crate) use sweep_health::{observe_sweep_health, sweep_halted};
+pub(crate) use sweep_health::{cached_sweep_health, observe_sweep_health};
 
 #[derive(Clone)]
 struct TokenState {

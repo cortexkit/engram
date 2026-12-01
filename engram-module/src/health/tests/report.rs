@@ -67,6 +67,36 @@ async fn health_check_returns_store_backed_state() {
 }
 
 #[test]
+fn orphan_set_warning_is_nonfatal_and_an_older_worker_clears_it() {
+    let state = EngramState::default();
+    let account = [0x4f; 16];
+    *state.health_cache.write().unwrap() = HealthSnapshot {
+        account_id: Some(account),
+        computed_at: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+
+    cloud::observe_sweep_health(
+        account,
+        &json!({"sweep_halted": null, "v3": {"sweep": {"orphan_set_warning": true}}}),
+    )
+    .unwrap();
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    let warning = "The cloud's daily cleanup check is getting large; tell the engram maintainers.";
+    assert!(detail.contains(warning), "{detail}");
+
+    cloud::observe_sweep_health(
+        account,
+        &json!({"sweep_halted": null, "v3": {"sweep": {"phase": "idle"}}}),
+    )
+    .unwrap();
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert!(!detail.contains(warning), "{detail}");
+}
+
+#[test]
 fn health_settles_an_unevaluated_gate_from_the_failure_streak() {
     let _kdf_slot = crate::test_support::kdf();
     // The scheduler measures the gate only on a tick where a capture is

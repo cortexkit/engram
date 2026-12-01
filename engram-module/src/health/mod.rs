@@ -815,7 +815,8 @@ impl EngramState {
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
         let (cloud_configured, config_error) = self.settings.health_state();
-        let sweep_halted = cloud::sweep_halted(snap.account_id);
+        let sweep_health = cloud::cached_sweep_health(snap.account_id);
+        let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();
         let ambiguities = self.restore_recovery_ambiguity_detail();
         let status = if recovery_pending.is_none()
@@ -870,6 +871,11 @@ impl EngramState {
         }
         if !ambiguities.is_empty() {
             detail = format!("{ambiguities} {detail}");
+        }
+        if sweep_health.orphan_set_warning {
+            detail = format!(
+                "The cloud's daily cleanup check is getting large; tell the engram maintainers. {detail}"
+            );
         }
         if let Some(halt) = &sweep_halted {
             detail = format!(

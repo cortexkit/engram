@@ -272,6 +272,10 @@ clock with the epoch together with the ready, purge, halt, account-incarnation
 and progress fences. A step that finds itself stale writes nothing; the next
 step abandons the sweep.
 
+The daemon warns without degrading health if the last one-pass orphaned-set
+cleanup saw more than 100,000 live owner keys or took more than 10 seconds on
+the Worker clock.
+
 1. **Mark:** stream the contributor union through fixed-size sorted windows
    ([`sorted_windows_in`](engram-core/src/cloud/v3/decide.rs#L1020-L1059)) and
    store it with the event sequence, in one transaction. Missing or invalid
