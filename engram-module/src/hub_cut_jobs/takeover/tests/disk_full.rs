@@ -44,6 +44,56 @@ async fn sqlite_full_during_import_surfaces_disk_full_and_rolls_back() {
 }
 
 #[tokio::test]
+async fn sqlite_full_at_import_commit_reports_receiver_disk_full() {
+    let (dir, descriptor, state) = setup();
+    let mut db = db(&descriptor);
+    let hub = Hub::default();
+    let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[(1, b"record")], 1)]).await;
+    publish(&hub, ID, ObjectIndex::Stream(0), b"record").await;
+    command(&state, "cut.takeover", &params).unwrap();
+
+    // Contentless FTS5 with no column sizes buffers the index write until
+    // COMMIT. Writing the index then hits an exhausted AUTOINCREMENT table.
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE import_terms USING fts5(body, content='', columnsize=0);
+         CREATE TABLE exhausted_ids (id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO exhausted_ids VALUES (9223372036854775807);
+         CREATE TRIGGER reject_index_flush BEFORE INSERT ON import_terms_data
+         BEGIN INSERT INTO exhausted_ids VALUES (NULL); END;
+         CREATE TRIGGER index_import AFTER INSERT ON session_record_index
+         BEGIN INSERT INTO import_terms (rowid, body) VALUES (NEW.seq, 'record'); END;",
+    )
+    .unwrap();
+
+    let probe = db.transaction().unwrap();
+    probe
+        .execute(
+            "INSERT INTO import_terms (rowid, body) VALUES (1, 'record')",
+            [],
+        )
+        .expect("the insert itself must succeed");
+    assert_eq!(
+        probe.commit().unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull),
+    );
+
+    drive(&state, &hub, &dir.0).await;
+
+    assert_eq!(
+        cut_status(&state, &params),
+        failure(true, Some(0), "receiver_disk_full")
+    );
+    assert_eq!(count(&db, "session_wal_records"), 0);
+    assert_eq!(count(&db, "session_record_index"), 0);
+    assert_eq!(count(&db, "session_hub_object_receipts"), 1);
+
+    db.execute("DROP TRIGGER reject_index_flush", []).unwrap();
+    command(&state, "cut.takeover", &params).unwrap();
+    drive(&state, &hub, &dir.0).await;
+    assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
+}
+
+#[tokio::test]
 async fn free_space_covers_the_spool_and_database_growth() {
     let (dir, _, state) = setup();
     let store = state.store.as_ref().unwrap();

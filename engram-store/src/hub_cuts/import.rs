@@ -490,7 +490,11 @@ pub(super) fn abort_imported_sessions(
 
 impl EngramStoreError {
     pub fn is_sqlite_disk_full(&self) -> bool {
-        matches!(self, Self::Db(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+        match self {
+            Self::Db(error) => error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            Self::Store(StoreError::StorageFull(_)) => true,
+            _ => false,
+        }
     }
 }
 
@@ -501,25 +505,6 @@ impl EngramStore {
     ) -> Result<T, EngramStoreError> {
         // Keep the typed refusal across the store's backend-error conversion.
         Ok(self.inner.with_read(|conn| Ok(f(conn)))??)
-    }
-
-    fn write_import<T>(
-        &self,
-        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, EngramStoreError> {
-        // Keep SQLITE_FULL from statements typed while letting the transaction
-        // roll back. The backend still stringifies errors from BEGIN and COMMIT.
-        let mut disk_full = None;
-        let result = self.with_conn_fenced(|conn| {
-            let result = f(conn);
-            if let Err(rusqlite::Error::SqliteFailure(code, message)) = &result {
-                if code.code == rusqlite::ErrorCode::DiskFull {
-                    disk_full = Some(rusqlite::Error::SqliteFailure(*code, message.clone()));
-                }
-            }
-            result
-        });
-        result.map_err(|error| disk_full.map_or(error, Into::into))
     }
 
     fn verify_import_overlap(
@@ -618,7 +603,8 @@ impl EngramStore {
         let mut first = true;
         loop {
             let (records, last) = spool.chunk()?;
-            let committed = self.write_import(|conn| {
+            // The store keeps SQLITE_FULL typed through BEGIN, statements, and COMMIT.
+            let committed = self.with_conn_fenced(|conn| {
                 if !is_pending(conn, id, item)? {
                     return Ok(None);
                 }
