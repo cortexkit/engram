@@ -98,7 +98,11 @@ if "--exact" in args:
 ''')
             cargo.chmod(0o755)
             calls = root / "calls.jsonl"
-            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], CALLS=str(calls))
+            # A named nats-server keeps the hub-test branch hermetic: without it the
+            # script downloads nats-server on GitHub's Linux runners and skips the
+            # hub tests elsewhere, so the result would depend on where it runs.
+            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], CALLS=str(calls),
+                       ENGRAM_NATS_SERVER=str(root / "nats-server"))
 
             def run(suite, mode):
                 calls.write_text("")
