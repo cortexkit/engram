@@ -1,0 +1,33 @@
+[
+  {
+    "file": "account_keys.ckagent",
+    "created_at": 1796000123457,
+    "account_id": "000102030405060708090a0b0c0d0e0f",
+    "epoch": 305419896,
+    "master_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "content_key": "7171717171717171717171717171717171717171717171717171717171717171",
+    "wrap_nonce": "818181818181818181818181818181818181818181818181",
+    "manifest": "{\"archive_id\":\"41414141414141414141414141414141\",\"items\":[{\"digest\":\"6f01b5595b7c52d45aeb3f19bbe1067a089d447a0a50431b94403048bb6e2ef5\",\"endOffset\":24,\"floor\":0,\"index\":0,\"midstate\":{\"chaining\":\"6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19\",\"tail\":\"\"},\"plainLength\":24,\"records\":[[1,24]],\"seqHead\":1,\"sessionRef\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"stream\":\"reserved:prefrontal\"},{\"digest\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"endOffset\":0,\"floor\":0,\"index\":1,\"midstate\":{\"chaining\":\"6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19\",\"tail\":\"\"},\"plainLength\":0,\"records\":[],\"seqHead\":0,\"sessionRef\":\"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\",\"stream\":\"reserved:prefrontal\"}],\"label\":{\"agentId\":\"fixture-agent-1\",\"name\":\"Fixture Agent\",\"computerName\":\"Fixture Computer\",\"avatarFingerprint\":\"fixture-fingerprint\",\"participants\":[{\"module\":\"prefrontal\",\"format\":\"prefrontal-agent/1\"}]},\"v\":1}",
+    "manifest_sha256": "88148f3d3b8f50535c30c43f4267c9fed02b0a96d7354fc19130faf9539283b0",
+    "streams": [
+      "61726368697665206163636f756e7420766563746f7200ff",
+      ""
+    ]
+  },
+  {
+    "file": "password.ckagent",
+    "created_at": 1796000123458,
+    "password": "ckagent-v1-fixture-password",
+    "salt": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "m_kib": 262148,
+    "t": 3,
+    "p": 1,
+    "content_key": "7272727272727272727272727272727272727272727272727272727272727272",
+    "wrap_nonce": "828282828282828282828282828282828282828282828282",
+    "manifest": "{\"archive_id\":\"42424242424242424242424242424242\",\"items\":[{\"digest\":\"e8526d5ec0adc46bf44b3319a4097a77a6f9f0b619ad97f333bfe4f56e3ccc45\",\"endOffset\":43,\"floor\":19,\"index\":0,\"midstate\":{\"chaining\":\"6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19\",\"tail\":\"686973746f726963616c207072656669783a20\"},\"plainLength\":24,\"records\":[[1,43]],\"seqHead\":1,\"sessionRef\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"stream\":\"reserved:prefrontal\"}],\"label\":{\"agentId\":\"fixture-agent-2\",\"name\":\"Fixture Agent\",\"computerName\":\"Fixture Computer\",\"participants\":[{\"module\":\"prefrontal\",\"format\":\"prefrontal-agent/1\"}]},\"v\":1}",
+    "manifest_sha256": "7603c20b63210b2fec1f4a05e4834aa82672c0ff66814bba3dd74c21a956bac4",
+    "streams": [
+      "617263686976652070617373776f726420766563746f720a"
+    ]
+  }
+]
