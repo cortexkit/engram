@@ -9283,7 +9283,18 @@ mod tests {
     fn seed_every_table(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
         conn.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
         let mut tables = module_tables(conn)?;
-        tables.sort_by_key(|table| table != "session_cuts");
+        // Parents first, so every foreign key in the seeded rows resolves.
+        const PARENTS: [&str; 3] = [
+            "session_cuts",
+            "session_hub_takeover_jobs",
+            "session_archive_jobs",
+        ];
+        tables.sort_by_key(|table| {
+            PARENTS
+                .iter()
+                .position(|parent| parent == table)
+                .unwrap_or(PARENTS.len())
+        });
         for table in &tables {
             if table == "lease_state" {
                 // Adding a column to a STRICT table revalidates existing rows.
@@ -13045,6 +13056,10 @@ mod tests {
                 "session_hub_payload_pins",
                 "session_accepted_hub_imports",
                 "session_hub_outstanding_deletes",
+                "session_archive_jobs",
+                "session_archive_records",
+                "session_archive_restore_links",
+                "session_archive_import_uploads",
             ]
         );
 
