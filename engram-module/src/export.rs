@@ -1130,7 +1130,6 @@ mod transport_tests {
             session_background: Default::default(),
             session_door_stale_head: Default::default(),
             hub_cuts: Default::default(),
-            cut_chain: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
             offsets_watches: Default::default(),

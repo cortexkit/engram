@@ -436,10 +436,9 @@ the daemon is not itself a network request. See
   [`session_door.rs`](engram-module/src/session_door.rs#L877-L898).
 - `session.handoff` drives final fold/coverage before releasing an active
   container. See [`main.rs`](engram-module/src/main.rs#L9822-L9921).
-- `cut.seal`, checkpoint and trim persist a flush request and wake the writer;
-  they do not upload inline merely because the API returned. See
-  [`cut_ops.rs`](engram-module/src/cut_ops.rs#L211-L233) and
-  [`session_door.rs`](engram-module/src/session_door.rs#L545-L597).
+- Checkpoint and trim persist a flush request and wake the writer; they do not
+  upload inline merely because the API returned. A hub seal does not request
+  a cloud flush.
 - A successful bounded pass with remaining WAL or trim work records backlog
   and wakes another pass without another five-minute wait. Normal retry/CAS
   spacing still applies. See
@@ -550,13 +549,15 @@ Its inventories, not a `v2_*` prefix match, decide backup-only erasure:
 
 - The retired device-stream cleanup commits each deletion page, quota refund
   and cursor together. Independently, the retired agent-sync cleanup empties
-  and drops the former identity-log, record and claims tables without touching
-  quota or usage history; those rows were not charged. A failure on that page
-  is logged and retried without stopping the wipe or other alarm work.
+   and drops the former identity-log, record, claims and cut receipt tables
+   without touching quota or usage history; those rows were not charged. A
+   failure on that page is logged and retried without stopping the wipe or
+   other alarm work.
 - Clear the named legacy backup/session table inventory and all current v3
   tables derived from production DDL. The paged helper empties existing tables;
-  it does not migrate their rows into new structures. Separately empty the
-  still-used `v2_journal`, `v2_pins` and `v2_cut_receipts`.
+   it does not migrate their rows into new structures. Separately empty the
+   still-used `v2_journal` and `v2_pins`. The wipe also retains its checkpoint
+   slot for the retired cut receipt table so an interrupted wipe can resume.
 - Delete obsolete and current backup/pin/session task kinds, retain usage
   drain/seal tasks and the two cleanup tasks, and refuse unknown task kinds
   before committing the act or deleting anything. Retired task-kind IDs are

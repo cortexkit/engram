@@ -2,9 +2,6 @@
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const RECOVERY_NOTES: &[u8] = b"native session recovery fixture\n";
-const ABORT_WIRE_LEN: u64 = (engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP
-    - engram_core::cut::MAX_ITEMS * engram_core::cut::ITEM_LEN) as u64;
-
 use crate::support;
 
 use ed25519_dalek::SigningKey;
@@ -659,164 +656,9 @@ fn read_bytes(reply: &Value) -> Vec<u8> {
         .collect()
 }
 
-fn cut_item(session: [u8; 16], stream: &str, payload: &[u8]) -> Value {
-    use sha2::{Digest, Sha256};
-    json!({"sessionRef":hex(&session),"stream":stream,"endOffset":payload.len(),"digest":hex(&Sha256::digest(payload))})
-}
-async fn await_cut(
-    stream: &mut tokio::net::TcpStream,
-    route: (u16, u32),
-    id: [u8; 16],
-    field: &str,
-    wanted: &str,
-) -> Value {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
-    let mut corr = 900;
-    loop {
-        let reply = rpc(stream, route, corr, "cut.status", json!({"cutId":hex(&id)})).await;
-        corr += 1;
-        let actual = if field == "state" {
-            &reply["result"]["state"]
-        } else {
-            &reply["result"][field]["state"]
-        };
-        if actual == wanted {
-            return reply["result"].clone();
-        }
-        assert!(
-            actual != "failed" && reply["result"]["state"] != "failed",
-            "cut failed instead of {wanted}: {reply}"
-        );
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "cut never reached {field}={wanted}: {reply}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-async fn stop_supervised_door(
-    daemon: &support::TestDaemon,
-    module: &subc_daemon::SupervisedModule,
-) {
-    let pid = module.status().unwrap().pid.unwrap();
-    assert!(std::process::Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap()
-        .success());
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    while daemon.registry.get_module(MODULE_ID).unwrap().is_some() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "source registration did not clear"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
-
-fn cut_wire(keys: &Value, id: [u8; 16], item: Value) -> Vec<u8> {
-    use engram_core::agent_sync::{
-        self as wire, CommonHeader, CutBody, CutKind, CutRequest, Header, KeyId, ENVELOPE_VERSION,
-    };
-    let item = engram_core::cut::CutItem {
-        session_ref: fixed_hex(item["sessionRef"].as_str().unwrap()),
-        stream: item["stream"].as_str().unwrap().into(),
-        end_offset: item["endOffset"].as_u64().unwrap(),
-        digest: fixed_hex(item["digest"].as_str().unwrap()),
-    };
-    let signer = SigningKey::from_bytes(&bytes::<32>(keys, "device_seed"));
-    let mut nonce = [0; 24];
-    getrandom::getrandom(&mut nonce).unwrap();
-    let body = CutBody {
-        author: bytes(keys, "device_pseudonym"),
-        items: vec![item],
-    };
-    let epoch = keys["bmks"].as_array().unwrap().last().unwrap()[0]
-        .as_u64()
-        .unwrap() as u32;
-    let bmk = bytes::<32>(
-        &json!({"bmk":keys["bmks"].as_array().unwrap().last().unwrap()[1]}),
-        "bmk",
-    );
-    let envelope = wire::seal_cut(
-        Header::Cut {
-            common: CommonHeader {
-                envelope_version: ENVELOPE_VERSION,
-                account_id: bytes(keys, "account_id"),
-                signer: signer.verifying_key().to_bytes(),
-                control_head: bytes(keys, "control_head"),
-                control_seq: keys["control_seq"].as_u64().unwrap(),
-                key_id: KeyId { epoch },
-                nonce,
-            },
-            cut_id: id,
-            kind: CutKind::Manifest,
-        },
-        &body,
-        &bmk,
-        &signer,
-    )
-    .unwrap();
-    CutRequest {
-        digest: engram_core::cut::items_digest(&body.items).unwrap(),
-        envelope,
-    }
-    .encode()
-}
-async fn existing_participant(
-    daemon: &support::TestDaemon,
-    id: &str,
-) -> (tokio::net::TcpStream, (u16, u32)) {
-    let identity: Value = serde_json::from_slice(
-        &std::fs::read(
-            daemon
-                .connection_file_path
-                .with_extension(format!("{id}.identity")),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
-    let route = open_door_route(&mut stream, Some(identity)).await;
-    (stream, route)
-}
-
-struct CutModuleDiagnostics(Vec<subc_daemon::SupervisedModule>);
-impl Drop for CutModuleDiagnostics {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            for module in &self.0 {
-                eprintln!(
-                    "cut module status: {:?}\nstderr: {:?}",
-                    module.status(),
-                    module.stderr_tail(Some(40), Some(12000))
-                );
-            }
-        }
-    }
-}
-async fn wait_manifest_attempt(proxy: &RecordingProxy, id: [u8; 16]) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        if proxy.take_requests().iter().any(|r| {
-            r.method == "PUT"
-                && r.path.ends_with(&format!("/cut/{}", hex(&id)))
-                && r.request_body_bytes > ABORT_WIRE_LEN
-        }) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "coverage never reserved its manifest PUT"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
 /// The session's holder reads its own stream back after a completed fold has
 /// deleted the oldest WAL seqs from its local store. Bytes in the pruned seqs
-/// come from the cloud, bytes in seqs still held come from the local WAL, and
-/// a cut-bound read still checks what it serves against the manifest digest.
+/// come from the cloud and bytes in seqs still held come from the local WAL.
 #[test]
 fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
     if crate::support::run_as_ckdev_test() {
@@ -829,7 +671,7 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
     };
     let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
     let account = [0xE6; 16];
-    let mut client = worker.client_for_account(account).unwrap();
+    let client = worker.client_for_account(account).unwrap();
     let jwt = client.account_jwt().to_owned();
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let url = proxy.url();
@@ -837,7 +679,6 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
         let (a,a_module,mut operator,a_route,a_handle) = open_supervised_engram_for_door(Some(&url)).await;
         enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
         let (mc,mut mc_stream,mc_route) = open_door_participant(&a,&a_handle,"mc").await;
-        let (ent,mut cut_stream,cut_route) = open_door_participant(&a,&a_handle,"entorhinal").await;
         let session = [0x6a;16]; let id = hex(&session);
         // Eight 1 MiB admissions, one WAL seq each, pass the writer's 4 MiB
         // tail-byte fold trigger. The fold packs them into 3 MiB slabs and keeps
@@ -864,16 +705,12 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
         assert!(floor<=8,"the open slab's seqs stay local: first held seq {floor}");
         // Seq n holds offsets [(n-1) MiB, n MiB), so the local WAL starts here.
         let held_from = (floor as usize-1)*CHUNK;
-        let read = |from: usize, limit: usize, cut: Option<[u8;16]>| {
-            let mut params = json!({"sessionRef":id,"fromOffset":from,"limit":limit});
-            if let Some(cut) = cut { params["cutId"] = json!(hex(&cut)); }
-            params
-        };
+        let read = |from: usize, limit: usize| json!({"sessionRef":id,"fromOffset":from,"limit":limit});
         // Unbound, from offset 0 to the end, in chunks that cross every seq
         // boundary including the pruned one.
         let mut replay = Vec::new();
         while replay.len()<payload.len() {
-            let reply = rpc(&mut mc_stream,mc_route,40,"session.read",read(replay.len(),777777,None)).await;
+            let reply = rpc(&mut mc_stream,mc_route,40,"session.read",read(replay.len(),777777)).await;
             assert_eq!(reply["result"]["streamEnd"],payload.len());
             replay.extend(read_bytes(&reply));
         }
@@ -881,42 +718,11 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
         // Partial local hold: a range inside the held seqs, and ranges that
         // straddle the pruned/held boundary, each return exactly their bytes.
         for (from,limit) in [(held_from,1000),(held_from-100,1000),(held_from-CHUNK/2,CHUNK),(0,CHUNK)] {
-            let reply = rpc(&mut mc_stream,mc_route,41,"session.read",read(from,limit,None)).await;
+            let reply = rpc(&mut mc_stream,mc_route,41,"session.read",read(from,limit)).await;
             assert!(read_bytes(&reply)==payload[from..from+limit],"unbound read [{from}, +{limit}) after pruning below {held_from}");
             assert_eq!(reply["result"]["endOffset"],from+limit);
         }
-        // A cut over the whole stream, sealed after pruning.
-        let cut_id = [0x6b;16];
-        let item = cut_item(session,"reserved:mc",&payload);
-        rpc(&mut cut_stream,cut_route,50,"cut.seal",json!({"cutId":hex(&cut_id),"items":[item.clone()]})).await;
-        await_cut(&mut cut_stream,cut_route,cut_id,"state","published").await;
-        let mut replay = Vec::new();
-        while replay.len()<payload.len() {
-            let reply = rpc(&mut mc_stream,mc_route,51,"session.read",read(replay.len(),777777,Some(cut_id))).await;
-            assert_eq!(reply["result"]["streamEnd"],payload.len());
-            assert_eq!(reply["result"]["digest"],item["digest"],"cut-bound reads carry the sealed stream digest");
-            replay.extend(read_bytes(&reply));
-        }
-        assert!(replay==payload,"a cut-bound read from offset 0 after pruning returns the exact prefix");
-        let reply = rpc(&mut mc_stream,mc_route,52,"session.read",read(held_from-100,1000,Some(cut_id))).await;
-        assert!(read_bytes(&reply)==payload[held_from-100..held_from+900]);
-        // A validly signed manifest naming the wrong digest for the same stream:
-        // whatever part of the range is still held locally, the read is refused.
-        let wrong_cut = [0x6c;16];
-        let mut wrong_item = item.clone(); wrong_item["digest"] = json!("00".repeat(32));
-        let a_keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(&a.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
-        tokio::task::block_in_place(|| {
-            client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&a_keys,"device_seed")),bytes::<32>(&a_keys,"control_head"),a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
-            let reply = reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build().unwrap()
-                .put(format!("{}/a/{}/cut/{}",worker.base_url(),hex(&account),hex(&wrong_cut)))
-                .bearer_auth(client.worker_token().unwrap()).body(cut_wire(&a_keys,wrong_cut,wrong_item)).send().unwrap();
-            assert_eq!(reply.status(),200);
-        });
-        for (from,limit) in [(0,1000),(held_from,1000),(held_from-100,1000)] {
-            let error = rpc_error(&mut mc_stream,mc_route,53,"session.read",read(from,limit,Some(wrong_cut))).await;
-            assert_eq!(error["code"],"unavailable","a cut-bound read must match the manifest digest after pruning: [{from}, +{limit}): {error}");
-        }
-        drop((mc,ent,a_module));
+        drop((mc,a_module));
     });
 }
 
@@ -1543,555 +1349,6 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
     });
 }
 
-#[test]
-fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
-    if crate::support::run_as_ckdev_test() {
-        return;
-    }
-    let _kdf_slot = support::kdf();
-    let _serial = serial();
-    let Some(wrangler) = required_runtime() else {
-        return;
-    };
-    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
-    let account = [0xE3; 16];
-    let mut client = worker.client_for_account(account).unwrap();
-    let jwt = client.account_jwt().to_owned();
-    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    let url = proxy.url();
-    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
-        let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door(Some(&url)).await;
-        let (code,a_keys)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
-        let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
-        let (a_ent,mut a_cut,a_cut_route)=open_door_participant(&a,&a_handle,"entorhinal").await;
-        let session=[0x71;16];let cut_id=[0x72;16];let mut payload=Vec::new();
-        for turn in 0..3u8 {
-            let mut record=vec![b'a'+turn;2*1024*1024];record[17]=b'\n';
-            // Preserve the full cut prefix using frame-sized admission chunks.
-            for chunk in record.chunks(1_048_576) {
-                rpc(&mut a_stream,a_stream_route,10+turn as u64,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":hex(chunk)})).await;
-                payload.extend_from_slice(chunk);
-            }
-        }
-        let seal=json!({"cutId":hex(&cut_id),"items":[cut_item(session,"reserved:mc",&payload)]});
-        proxy.take_requests();
-        assert_eq!(rpc(&mut a_cut,a_cut_route,20,"cut.seal",seal.clone()).await["result"]["state"],"pending");
-        assert!(proxy.take_requests().iter().all(|r| !(r.method=="GET" && r.path.starts_with("/o/"))),"seal must finish index digests without object reads");
-        assert_eq!(rpc_error(&mut a_stream,a_stream_route,21,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"ff"})).await["code"],"cut_pending_handoff");
-        await_cut(&mut a_cut,a_cut_route,cut_id,"state","published").await;
-        assert_eq!(rpc(&mut a_cut,a_cut_route,22,"cut.seal",seal.clone()).await["result"]["state"],"published");
-        let mut changed=seal.clone();changed["items"][0]["digest"]=json!("00".repeat(32));
-        assert_eq!(rpc_error(&mut a_cut,a_cut_route,23,"cut.seal",changed).await["code"],"id_reused");
-        assert_eq!(rpc_error(&mut a_cut,a_cut_route,24,"cut.takeover",json!({"cutId":hex(&cut_id)})).await["code"],"invalid_request");
-        let b_proxy=tokio::task::block_in_place(||RecordingProxy::start(worker.base_url()).unwrap());let b_url=b_proxy.url();
-        let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door(Some(&b_url)).await;
-        let _diagnostics=CutModuleDiagnostics(vec![a_module.clone(),b_module.clone()]);
-        recover_on_fresh_machine(&mut b_operator,b_route,&b_url,&jwt,account,&code).await;
-        let (b_mc,mut b_stream,b_stream_route)=open_door_participant(&b,&b_handle,"mc").await;
-        let (b_ent,mut b_cut,b_cut_route)=open_door_participant(&b,&b_handle,"entorhinal").await;
-        let read=rpc(&mut b_cut,b_cut_route,30,"cut.read",json!({"cutId":hex(&cut_id)})).await;
-        assert_eq!(read["result"]["items"],seal["items"]);assert_eq!(read["result"]["author"],hex(&bytes::<16>(&a_keys,"device_pseudonym")));
-        assert_eq!(rpc(&mut b_cut,b_cut_route,31,"cut.status",json!({"cutId":hex(&cut_id)})).await["result"]["state"],"published");
-        let mut replay=Vec::new();
-        while replay.len()<payload.len() {
-            let reply=rpc(&mut b_stream,b_stream_route,32,"session.read",json!({"sessionRef":hex(&session),"fromOffset":replay.len(),"limit":777777,"cutId":hex(&cut_id)})).await;
-            let encoded=reply["result"]["bytes"].as_str().unwrap();replay.extend((0..encoded.len()).step_by(2).map(|at|u8::from_str_radix(&encoded[at..at+2],16).unwrap()));
-            assert_eq!(reply["result"]["streamEnd"],payload.len());
-        }
-        assert_eq!(replay,payload,"cut-bound cloud reads preserve the exact prefix");
-        // Killing the source preserves its unreleased lease and durable cut row.
-        // The receiver must make progress without any release from the source.
-        drop((operator,a_stream,a_cut));stop_supervised_door(&a,&a_module).await;
-        assert_eq!(rpc(&mut b_cut,b_cut_route,40,"cut.takeover",json!({"cutId":hex(&cut_id)})).await["result"]["takeover"],"in_progress");
-        await_cut(&mut b_cut,b_cut_route,cut_id,"takeover","taken").await;
-        rpc(&mut b_stream,b_stream_route,41,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"00ff"})).await;
-        a_module.restart(Some(0)).await.unwrap();
-        support::wait_for_registration(&a.registry,MODULE_ID,std::time::Duration::from_secs(60)).await;
-        let mut operator=support::connect_consumer(&a.connection_file_path).await;
-        let a_route=support::route_open(&mut operator,1).await;
-        let identity:Value=serde_json::from_slice(&std::fs::read(a.connection_file_path.with_extension("entorhinal.identity")).unwrap()).unwrap();
-        let mut a_cut=support::connect_consumer(&a.connection_file_path).await;let a_cut_route=open_door_route(&mut a_cut, Some(identity)).await;
-        proxy.take_requests();
-        let handoff=rpc(&mut a_cut,a_cut_route,42,"cut.handoff",json!({"cutId":hex(&cut_id)})).await;
-        assert!(matches!(handoff["result"]["state"].as_str(),Some("in_progress"|"taken_over")));
-        await_cut(&mut a_cut,a_cut_route,cut_id,"handoff","taken_over").await;
-        let identity:Value=serde_json::from_slice(&std::fs::read(a.connection_file_path.with_extension("mc.identity")).unwrap()).unwrap();
-        let mut a_stream=support::connect_consumer(&a.connection_file_path).await;let a_stream_route=open_door_route(&mut a_stream, Some(identity)).await;
-        assert_eq!(rpc_error(&mut a_stream,a_stream_route,43,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"ff"})).await["code"],"container_handed_off");
-        assert_eq!(rpc_error(&mut a_cut,a_cut_route,44,"cut.abort",json!({"cutId":hex(&cut_id)})).await["code"],"cut_handoff_started");
-        assert!(proxy.take_requests().iter().all(|r|r.method!="PUT" || r.path.contains("/cut/")),"waking source must not upload container objects after takeover");
-        payload.extend([0,255]);let back=[0x73;16];
-        rpc(&mut b_cut,b_cut_route,50,"cut.seal",json!({"cutId":hex(&back),"items":[cut_item(session,"reserved:mc",&payload)]})).await;
-        await_cut(&mut b_cut,b_cut_route,back,"state","published").await;
-        assert_eq!(rpc(&mut b_cut,b_cut_route,51,"cut.handoff",json!({"cutId":hex(&back)})).await["result"]["state"],"in_progress");
-        await_cut(&mut b_cut,b_cut_route,back,"handoff","released").await;
-        rpc(&mut b_operator,b_route,511,"engram.retention_set",json!({"keepGenerations":1,"workerUrl":b_url,"accountJwt":jwt})).await;
-        let b_keys:Value=serde_json::from_slice(&crate::support::keystore_bytes(&b.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
-        tokio::task::block_in_place(|| {
-            client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&b_keys,"device_seed")),bytes::<32>(&b_keys,"control_head"),b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
-            let (token,commit,indexes)=session_fixture_state(&client,&b_keys,session);
-            let mut slabs:BTreeSet<_>=token.tails.iter().map(|r|r.object_id).collect();
-            slabs.extend(commit.open_slab.iter().map(|r|r.object_id));
-            for (_,index) in indexes {slabs.extend(index.entries.into_iter().filter(|e|e.kind==engram_core::commit::SessionIndexChildKind::Slab).map(|e|e.obj.object_id));}
-            assert!(!slabs.is_empty(),"deletion safety must inspect real record-bearing objects");
-            let before:Vec<_>=slabs.iter().map(|id|{let reply=client.get_object(&hex(id)).unwrap();assert_eq!(reply.status,200);(*id,reply.body)}).collect();
-            // Run full retention sweeps after upload reservations have expired.
-            // Published objects must stay readable because the current session
-            // still names them, without uploading the bytes again.
-            for days in [22,30,38] {
-                v3_test_hook(&client,account,json!({"operation":"clock_offset","offset_ms":days*24*60*60*1000u64}));
-                v3_test_hook(&client,account,json!({"operation":"run_alarm","task":"Retention"}));
-                for phase in ["Mark","Scan","Delete","Verify"] {
-                    v3_test_hook(&client,account,json!({"operation":"run_sweep_phase","phase":phase}));
-                }
-                for (id,wire) in &before {
-                    let after=client.get_object(&hex(id)).unwrap();assert_eq!(after.status,200);assert_eq!(&after.body,wire,"published cut bytes survive retention and reclamation passes");
-                }
-            }
-            v3_test_hook(&client,account,json!({"operation":"clock_offset","offset_ms":0}));
-        });
-        assert_eq!(rpc(&mut a_cut,a_cut_route,52,"cut.accept",json!({"cutId":hex(&back)})).await["result"]["lifted"],json!([hex(&session)]));
-        assert_eq!(rpc(&mut a_cut,a_cut_route,53,"cut.accept",json!({"cutId":hex(&back)})).await["result"]["lifted"],json!([]));
-        // Acquisition imports the receiver's new prefix in the background.
-        let acquire=rpc_error(&mut a_stream,a_stream_route,54,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len()-2,"bytes":"aa"})).await;
-        assert_eq!(acquire["code"],"lease_acquiring");
-        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
-        loop {
-            let status=rpc(&mut operator,a_route,55,"session.status",json!({"sessionRef":hex(&session)})).await;
-            if status["result"]["sessions"].as_array().unwrap().iter().any(|r|r["sessionRef"]==hex(&session) && r["leaseState"]=="active") {break}
-            assert!(tokio::time::Instant::now()<deadline,"move-back acquisition did not finish: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert_eq!(rpc(&mut a_stream,a_stream_route,56,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"aa"})).await["result"]["durableOffset"],payload.len()+1);
-        // B imports and advances stale_session's reserved:mc stream by one
-        // byte, while A retains its earlier three-byte local end. A's later
-        // seal must fail verification rather than publish that stale end.
-        let stale_session=[0x74;16];let stale_cut=[0x75;16];let old=b"old";
-        rpc(&mut a_stream,a_stream_route,60,"session.admit",json!({"sessionRef":hex(&stale_session),"fromOffset":0,"bytes":hex(old)})).await;
-        rpc(&mut operator,a_route,61,"session.handoff",json!({"sessionRef":hex(&stale_session),"workerUrl":url,"accountJwt":jwt})).await;
-        rpc(&mut b_cut,b_cut_route,62,"cut.read",json!({"cutId":hex(&cut_id)})).await;
-        // A plain admission on B must download and verify A's cloud prefix
-        // before its next record can continue at the imported stream end.
-        assert_eq!(rpc_error(&mut b_stream,b_stream_route,63,"session.admit",json!({"sessionRef":hex(&stale_session),"fromOffset":0,"bytes":"ff"})).await["code"],"lease_acquiring");
-        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
-        loop {
-            let status=rpc(&mut b_operator,b_route,64,"session.status",json!({"sessionRef":hex(&stale_session)})).await;
-            if status["result"]["sessions"].as_array().unwrap().iter().any(|r|r["sessionRef"]==hex(&stale_session) && r["leaseState"]=="active") {break}
-            assert!(tokio::time::Instant::now()<deadline,"stale-end fixture acquisition did not finish: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        rpc(&mut b_stream,b_stream_route,65,"session.admit",json!({"sessionRef":hex(&stale_session),"fromOffset":old.len(),"bytes":"ff"})).await;
-        rpc(&mut b_operator,b_route,66,"session.handoff",json!({"sessionRef":hex(&stale_session),"workerUrl":b_url,"accountJwt":jwt})).await;
-        rpc(&mut a_cut,a_cut_route,67,"cut.seal",json!({"cutId":hex(&stale_cut),"items":[cut_item(stale_session,"reserved:mc",old)]})).await;
-        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
-        loop {
-            let status=rpc(&mut a_cut,a_cut_route,68,"cut.status",json!({"cutId":hex(&stale_cut)})).await;
-            if status["result"]["state"]=="failed" {assert_eq!(status["result"]["failure"]["code"],"cut_end_stale");break}
-            assert!(tokio::time::Instant::now()<deadline,"seal failed to detect stale imported end: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert_eq!(rpc_error(&mut b_cut,b_cut_route,69,"cut.read",json!({"cutId":hex(&stale_cut)})).await["code"],"not_found");
-        // Cut reads verify the author against the identity-log roster at the
-        // cut's signed control head, not today's roster. Revoking A later does
-        // not change that historical roster or invalidate the sealed cut.
-        let current:Value=serde_json::from_slice(&crate::support::keystore_bytes(&a.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
-        rpc(&mut b_operator,b_route,70,"engram.revoke",json!({"devicePseudonym":hex(&bytes::<16>(&current,"device_pseudonym")),"confirm":true,"workerUrl":b_url,"accountJwt":jwt})).await;
-        assert_eq!(rpc(&mut b_cut,b_cut_route,71,"cut.read",json!({"cutId":hex(&cut_id)})).await["result"]["author"],hex(&bytes::<16>(&a_keys,"device_pseudonym")));
-        drop((a_module,b_module,a_mc,a_ent,b_mc,b_ent));
-    });
-}
-
-#[test]
-fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
-    if crate::support::run_as_ckdev_test() {
-        return;
-    }
-    let _kdf_slot = support::kdf();
-    let _serial = serial();
-    let Some(wrangler) = required_runtime() else {
-        return;
-    };
-    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
-    let account = [0xE4; 16];
-    let mut client = worker.client_for_account(account).unwrap();
-    let jwt = client.account_jwt().to_owned();
-    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    let url = proxy.url();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(2)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let (a, a_module, mut operator, a_route, a_handle) =
-                open_supervised_engram_for_door(Some(&url)).await;
-            let (code, _) =
-                enroll_and_publish_for_recovery(&mut operator, a_route, &a.temp_dir, &url, &jwt)
-                    .await;
-            let (a_mc, _, _) = open_door_participant(&a, &a_handle, "mc").await;
-            let (a_ent, mut a_cut, mut a_cut_route) =
-                open_door_participant(&a, &a_handle, "entorhinal").await;
-            let (b, b_module, mut b_operator, b_route, b_handle) =
-                open_supervised_engram_for_door(Some(&worker.base_url())).await;
-            let _diagnostics = CutModuleDiagnostics(vec![a_module.clone(), b_module.clone()]);
-            recover_on_fresh_machine(
-                &mut b_operator,
-                b_route,
-                &worker.base_url(),
-                &jwt,
-                account,
-                &code,
-            )
-            .await;
-            let (b_ent, _, _) = open_door_participant(&b, &b_handle, "entorhinal").await;
-            for scenario in 0..4u8 {
-                let session = [0x80 + scenario; 16];
-                let id = [0x90 + scenario; 16];
-                let payload = vec![b'p' + scenario; 128 * 1024];
-                let (mut stream, stream_route) = existing_participant(&a, "mc").await;
-                rpc(
-                    &mut stream,
-                    stream_route,
-                    100 + scenario as u64,
-                    "session.admit",
-                    json!({"sessionRef":hex(&session),"fromOffset":0,"bytes":hex(&payload)}),
-                )
-                .await;
-                let item = cut_item(session, "reserved:mc", &payload);
-                let seal = json!({"cutId":hex(&id),"items":[item.clone()]});
-                let suffix = format!("/cut/{}", hex(&id));
-                let fault_suffix = suffix.clone();
-                proxy.set_fault(Some(Box::new(move |request| {
-                    if request.method == "PUT"
-                        && request.path.ends_with(&fault_suffix)
-                        && request.request_body_bytes > ABORT_WIRE_LEN
-                    {
-                        Some(if scenario == 2 {
-                            ProxyFault::DropResponse
-                        } else {
-                            ProxyFault::DropRequest
-                        })
-                    } else if scenario == 1
-                        && request.method == "PUT"
-                        && request.path.ends_with(&fault_suffix)
-                    {
-                        Some(ProxyFault::DropResponse)
-                    } else {
-                        None
-                    }
-                })));
-                assert_eq!(
-                    rpc(
-                        &mut a_cut,
-                        a_cut_route,
-                        200 + scenario as u64,
-                        "cut.seal",
-                        seal.clone()
-                    )
-                    .await["result"]["state"],
-                    "pending"
-                );
-                wait_manifest_attempt(&proxy, id).await;
-                let keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(
-                    &a.temp_dir.join("data/cortexkit/engram/keystore.json"),
-                ))
-                .unwrap();
-                let wire = cut_wire(&keys, id, item.clone());
-                if scenario == 3 {
-                    let mut conflicting = item.clone();
-                    conflicting["digest"] = json!("00".repeat(32));
-                    let conflicting_wire = cut_wire(&keys, id, conflicting);
-                    tokio::task::block_in_place(|| {
-                        client
-                            .mint_worker_token(
-                                account,
-                                &SigningKey::from_bytes(&bytes::<32>(&keys, "device_seed")),
-                                bytes::<32>(&keys, "control_head"),
-                                keys["account_generation"].as_u64().unwrap() as u32,
-                            )
-                            .unwrap();
-                        let reply = reqwest::blocking::Client::builder()
-                            .pool_max_idle_per_host(0)
-                            .build()
-                            .unwrap()
-                            .put(format!(
-                                "{}/a/{}/cut/{}",
-                                worker.base_url(),
-                                hex(&account),
-                                hex(&id)
-                            ))
-                            .bearer_auth(client.worker_token().unwrap())
-                            .body(conflicting_wire)
-                            .send()
-                            .unwrap();
-                        assert_eq!(reply.status().as_u16(), 200);
-                    });
-                }
-                let (mut b_cut, b_cut_route) = existing_participant(&b, "entorhinal").await;
-                if scenario == 2 {
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
-                    let mut corr = 280;
-                    loop {
-                        let frame = route_request_with(
-                            &mut b_cut,
-                            b_cut_route,
-                            corr,
-                            json!({"method":"cut.read","params":{"cutId":hex(&id)}}),
-                            CLOUD_WORK_TIMEOUT,
-                        )
-                        .await;
-                        corr += 1;
-                        if frame.header.ty == FrameType::Response {
-                            break;
-                        }
-                        let refusal: Value = serde_json::from_slice(&frame.body).unwrap();
-                        assert_eq!(refusal["code"], "not_found");
-                        assert!(
-                            tokio::time::Instant::now() < deadline,
-                            "manifest did not commit before crash"
-                        );
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                }
-                if scenario == 1 {
-                    assert_eq!(
-                        rpc_error(
-                            &mut a_cut,
-                            a_cut_route,
-                            300,
-                            "cut.abort",
-                            json!({"cutId":hex(&id)})
-                        )
-                        .await["code"],
-                        "unavailable",
-                        "lost abort response must preserve pending for restart reconciliation"
-                    );
-                }
-                if matches!(scenario, 1 | 2) {
-                    drop(operator);
-                    drop(a_cut);
-                    stop_supervised_door(&a, &a_module).await;
-                    a_module.restart(Some(0)).await.unwrap();
-                    support::wait_for_registration(
-                        &a.registry,
-                        MODULE_ID,
-                        std::time::Duration::from_secs(60),
-                    )
-                    .await;
-                    operator = support::connect_consumer(&a.connection_file_path).await;
-                    let reconnected = existing_participant(&a, "entorhinal").await;
-                    a_cut = reconnected.0;
-                    a_cut_route = reconnected.1;
-                    if scenario == 1 {
-                        proxy.set_fault(None);
-                    }
-                }
-                let abort = rpc(
-                    &mut a_cut,
-                    a_cut_route,
-                    301 + scenario as u64,
-                    "cut.abort",
-                    json!({"cutId":hex(&id)}),
-                )
-                .await;
-                let expected = match scenario {
-                    2 => "published",
-                    3 => "failed",
-                    _ => "aborted",
-                };
-                assert_eq!(abort["result"]["handoff"], "aborted");
-                assert_eq!(
-                    abort["result"]["state"], expected,
-                    "abort must reconcile the immutable receipt: {abort}"
-                );
-                assert_eq!(
-                    rpc(
-                        &mut a_cut,
-                        a_cut_route,
-                        310 + scenario as u64,
-                        "cut.abort",
-                        json!({"cutId":hex(&id)})
-                    )
-                    .await["result"],
-                    abort["result"]
-                );
-                assert_eq!(
-                    rpc(
-                        &mut a_cut,
-                        a_cut_route,
-                        320 + scenario as u64,
-                        "cut.seal",
-                        seal
-                    )
-                    .await["result"]["state"],
-                    expected
-                );
-                assert_eq!(
-                    rpc(
-                        &mut a_cut,
-                        a_cut_route,
-                        330 + scenario as u64,
-                        "cut.status",
-                        json!({"cutId":hex(&id)})
-                    )
-                    .await["result"]["state"],
-                    expected
-                );
-                if scenario == 0 {
-                    // `wire` was prepared before cut.abort but not yet sent. Send
-                    // it only after the abort receipt is acknowledged: the stored
-                    // abort must prevent this manifest from becoming readable.
-                    tokio::task::block_in_place(|| {
-                        client
-                            .mint_worker_token(
-                                account,
-                                &SigningKey::from_bytes(&bytes::<32>(&keys, "device_seed")),
-                                bytes::<32>(&keys, "control_head"),
-                                keys["account_generation"].as_u64().unwrap() as u32,
-                            )
-                            .unwrap();
-                        let reply = reqwest::blocking::Client::builder()
-                            .pool_max_idle_per_host(0)
-                            .build()
-                            .unwrap()
-                            .put(format!(
-                                "{}/a/{}/cut/{}",
-                                worker.base_url(),
-                                hex(&account),
-                                hex(&id)
-                            ))
-                            .bearer_auth(client.worker_token().unwrap())
-                            .body(wire)
-                            .send()
-                            .unwrap();
-                        assert_eq!(reply.status().as_u16(), 409);
-                        let refusal: Value =
-                            serde_json::from_slice(&reply.bytes().unwrap()).unwrap();
-                        assert_eq!(refusal["error"], "id_reused");
-                        assert_eq!(refusal["kind"], "abort");
-                    });
-                    proxy.set_fault(None);
-                }
-                if scenario < 2 {
-                    assert_eq!(
-                        rpc_error(
-                            &mut b_cut,
-                            b_cut_route,
-                            340 + scenario as u64,
-                            "cut.read",
-                            json!({"cutId":hex(&id)})
-                        )
-                        .await["code"],
-                        "not_found"
-                    );
-                }
-                if scenario == 3 {
-                    assert_eq!(
-                        rpc(
-                            &mut a_cut,
-                            a_cut_route,
-                            350,
-                            "cut.status",
-                            json!({"cutId":hex(&id)})
-                        )
-                        .await["result"]["failure"]["code"],
-                        "id_reused"
-                    );
-                }
-            }
-            drop((a_module, b_module, a_mc, a_ent, b_ent));
-        });
-}
-
-#[test]
-fn cut_reads_use_published_bytes_after_two_device_divergence_real_worker() {
-    if crate::support::run_as_ckdev_test() {
-        return;
-    }
-    let _kdf_slot = support::kdf();
-    let _serial = serial();
-    let Some(wrangler) = required_runtime() else {
-        return;
-    };
-    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
-    let account = [0xE5; 16];
-    let mut client = worker.client_for_account(account).unwrap();
-    let jwt = client.account_jwt().to_owned();
-    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    let url = proxy.url();
-    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
-        let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door(Some(&url)).await;
-        let (code,_)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
-        let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
-        let b_url=worker.base_url().to_owned();
-        let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door(Some(&b_url)).await;
-        recover_on_fresh_machine(&mut b_operator,b_route,&b_url,&jwt,account,&code).await;
-        let (b_mc,mut b_stream,b_stream_route)=open_door_participant(&b,&b_handle,"mc").await;
-        let (b_ent,mut b_cut,b_cut_route)=open_door_participant(&b,&b_handle,"entorhinal").await;
-        let _diagnostics=CutModuleDiagnostics(vec![a_module.clone(),b_module.clone()]);
-        let session=[0x81;16];let cut=[0x82;16];
-        rpc(&mut a_stream,a_stream_route,10,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":0,"bytes":hex(b"abc")})).await;
-        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
-        loop {
-            let covered=rpc(&mut a_stream,a_stream_route,11,"session.cover",json!({"sessionRef":hex(&session)})).await;
-            if covered["result"]["cloudOffset"]==3 {break;}
-            assert!(tokio::time::Instant::now()<deadline,"prefix not covered: {covered}");
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        // With no upload running, session.offsets reports what session.cover
-        // reports, through the same participant route.
-        let covered=rpc(&mut a_stream,a_stream_route,110,"session.cover",json!({"sessionRef":hex(&session)})).await;
-        let offsets=rpc(&mut a_stream,a_stream_route,111,"session.offsets",json!({"sessionRef":hex(&session)})).await;
-        assert_eq!(offsets["result"],covered["result"]);
-        assert_eq!(offsets["result"],json!({"durableOffset":3,"cloudOffset":3,"cloudBackup":true}));
-        // A keeps an offline suffix while B replaces the writer from the shared prefix.
-        proxy.set_refusal(Some(Box::new(|_|true)));
-        rpc(&mut a_stream,a_stream_route,12,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":3,"bytes":hex(b"XXXX")})).await;
-        let cloud=json!({"sessionRef":hex(&session),"workerUrl":b_url,"accountJwt":jwt,"confirm":true});
-        rpc(&mut b_operator,b_route,13,"session.register",cloud.clone()).await;
-        assert_eq!(rpc(&mut b_operator,b_route,14,"session.force_take",cloud).await["result"]["leaseState"],"active");
-        rpc(&mut b_stream,b_stream_route,15,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":3,"bytes":hex(b"YYYY")})).await;
-        rpc(&mut b_cut,b_cut_route,16,"cut.seal",json!({"cutId":hex(&cut),"items":[cut_item(session,"reserved:mc",b"abcYYYY")]})).await;
-        await_cut(&mut b_cut,b_cut_route,cut,"state","published").await;
-        proxy.set_refusal(None);
-        let params=json!({"sessionRef":hex(&session),"fromOffset":3,"limit":4,"cutId":hex(&cut)});
-        let read=rpc(&mut a_stream,a_stream_route,17,"session.read",params).await;
-        assert_eq!(read["result"]["bytes"],hex(b"YYYY"),"a cut read must not relabel A's divergent offline suffix as B's bytes");
-        assert_eq!(read["result"]["digest"],cut_item(session,"reserved:mc",b"abcYYYY")["digest"],"cut-bound reads must carry the sealed stream digest");
-        // Release the seal fence, then extend B's live end without extending the cut.
-        rpc(&mut b_cut,b_cut_route,18,"cut.abort",json!({"cutId":hex(&cut)})).await;
-        rpc(&mut b_stream,b_stream_route,19,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":7,"bytes":hex(b"ZZ")})).await;
-        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
-        loop {
-            let covered=rpc(&mut b_stream,b_stream_route,191,"session.cover",json!({"sessionRef":hex(&session)})).await;
-            if covered["result"]["cloudOffset"]==9 {break;}
-            assert!(tokio::time::Instant::now()<deadline,"live suffix not covered: {covered}");
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        let live=rpc(&mut b_stream,b_stream_route,192,"session.read",json!({"sessionRef":hex(&session),"fromOffset":1,"limit":8})).await;
-        assert_eq!(live["result"]["bytes"],hex(b"bcYYYYZZ"));
-        assert!(live["result"].get("digest").is_none());
-        for (stream,route) in [(&mut a_stream,a_stream_route),(&mut b_stream,b_stream_route)] {
-            let read=rpc(stream,route,20,"session.read",json!({"sessionRef":hex(&session),"fromOffset":1,"limit":8,"cutId":hex(&cut)})).await;
-            assert_eq!(read["result"]["bytes"],hex(b"bcYYYY"),"cut-bound reads must stop at the manifest end");
-            assert_eq!(read["result"]["streamEnd"],7);
-            assert_eq!(rpc_error(stream,route,21,"session.read",json!({"sessionRef":hex(&session),"fromOffset":8,"limit":1,"cutId":hex(&cut)})).await["code"],"offset_out_of_range");
-        }
-        // A valid signature authenticates the claim, not the stream bytes it names.
-        let wrong_cut=[0x83;16];
-        let b_keys:Value=serde_json::from_slice(&crate::support::keystore_bytes(&b.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
-        let mut wrong_item=cut_item(session,"reserved:mc",b"abcYYYY");wrong_item["digest"]=json!("00".repeat(32));
-        tokio::task::block_in_place(|| {
-            client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&b_keys,"device_seed")),bytes::<32>(&b_keys,"control_head"),b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
-            let reply=reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build().unwrap()
-                .put(format!("{}/a/{}/cut/{}",worker.base_url(),hex(&account),hex(&wrong_cut)))
-                .bearer_auth(client.worker_token().unwrap()).body(cut_wire(&b_keys,wrong_cut,wrong_item)).send().unwrap();
-            assert_eq!(reply.status(),200);
-        });
-        for (from,limit) in [(3,4),(7,0)] {
-            assert_eq!(rpc_error(&mut a_stream,a_stream_route,22,"session.read",json!({"sessionRef":hex(&session),"fromOffset":from,"limit":limit,"cutId":hex(&wrong_cut)})).await["code"],"unavailable","cloud bytes must match the cut even for an empty range");
-        }
-        drop((a_module,b_module,a_mc,b_mc,b_ent));
-    });
-}
-
 use engram_core::{
     cloud::token::SignedToken,
     commit::{DecodedSessionCommit, SignedSessionCommitV2},
@@ -2111,11 +1368,7 @@ struct RetentionDevice<'a> {
     _mc: subc_daemon::SupervisedModule,
     stream: tokio::net::TcpStream,
     stream_route: (u16, u32),
-    _entorhinal: subc_daemon::SupervisedModule,
-    cuts: tokio::net::TcpStream,
-    cut_route: (u16, u32),
     keys: Value,
-    recovery_code: String,
 }
 
 impl<'a> RetentionDevice<'a> {
@@ -2130,7 +1383,7 @@ impl<'a> RetentionDevice<'a> {
     async fn enroll_at(worker: &'a WorkerHarness, url: &str, jwt: &str) -> Self {
         let (daemon, module, mut operator, operator_route, handle) =
             open_supervised_engram_for_door(Some(url)).await;
-        let (recovery_code, keys) = enroll_and_publish_for_recovery(
+        let (_, keys) = enroll_and_publish_for_recovery(
             &mut operator,
             operator_route,
             &daemon.temp_dir,
@@ -2139,8 +1392,6 @@ impl<'a> RetentionDevice<'a> {
         )
         .await;
         let (mc, stream, stream_route) = open_door_participant(&daemon, &handle, "mc").await;
-        let (entorhinal, cuts, cut_route) =
-            open_door_participant(&daemon, &handle, "entorhinal").await;
         Self {
             worker,
             _session_proxy: None,
@@ -2151,50 +1402,12 @@ impl<'a> RetentionDevice<'a> {
             _mc: mc,
             stream,
             stream_route,
-            _entorhinal: entorhinal,
-            cuts,
-            cut_route,
             keys,
-            recovery_code,
-        }
-    }
-
-    async fn recover(worker: &'a WorkerHarness, jwt: &str, account: [u8; 16], code: &str) -> Self {
-        let (daemon, module, mut operator, operator_route, handle) =
-            open_supervised_engram_for_door(Some(&worker.base_url())).await;
-        recover_on_fresh_machine(
-            &mut operator,
-            operator_route,
-            &worker.base_url(),
-            jwt,
-            account,
-            code,
-        )
-        .await;
-        let (mc, stream, stream_route) = open_door_participant(&daemon, &handle, "mc").await;
-        let (entorhinal, cuts, cut_route) =
-            open_door_participant(&daemon, &handle, "entorhinal").await;
-        let keys = read_keystore(&daemon.temp_dir);
-        Self {
-            worker,
-            _session_proxy: None,
-            daemon,
-            _module: module,
-            _operator: operator,
-            _operator_route: operator_route,
-            _mc: mc,
-            stream,
-            stream_route,
-            _entorhinal: entorhinal,
-            cuts,
-            cut_route,
-            keys,
-            recovery_code: code.into(),
         }
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
-        self.door_rpc(false, 100, method, params).await["result"].clone()
+        self.door_rpc(100, method, params).await["result"].clone()
     }
 
     fn lease_snapshot(&self) -> Value {
@@ -2232,17 +1445,13 @@ impl<'a> RetentionDevice<'a> {
         json!({"local":local,"cloud":cloud})
     }
 
-    async fn door_rpc(&mut self, cuts: bool, corr: u64, method: &str, params: Value) -> Value {
+    async fn door_rpc(&mut self, corr: u64, method: &str, params: Value) -> Value {
         let started = tokio::time::Instant::now();
         let deadline = started + std::time::Duration::from_secs(60);
         let mut attempts = 0;
         let mut last_refusal = None;
         loop {
-            let (stream, route) = if cuts {
-                (&mut self.cuts, self.cut_route)
-            } else {
-                (&mut self.stream, self.stream_route)
-            };
+            let (stream, route) = (&mut self.stream, self.stream_route);
             let frame = route_request_with(
                 stream,
                 route,
@@ -2303,36 +1512,6 @@ impl<'a> RetentionDevice<'a> {
                 "{method} failed after {attempts} retries: {reply}; lease={snapshot}"
             );
             attempts += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn cut_rpc(&mut self, corr: u64, method: &str, params: Value) -> Value {
-        self.door_rpc(true, corr, method, params).await
-    }
-
-    async fn wait_cut(&mut self, id: [u8; 16], field: &str, wanted: &str) -> Value {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
-        loop {
-            let reply = self
-                .cut_rpc(900, "cut.status", json!({"cutId":hex(&id)}))
-                .await;
-            let actual = if field == "state" {
-                &reply["result"]["state"]
-            } else {
-                &reply["result"][field]["state"]
-            };
-            if actual == wanted {
-                return reply["result"].clone();
-            }
-            assert!(
-                actual != "failed" && reply["result"]["state"] != "failed",
-                "cut failed instead of {wanted}: {reply}"
-            );
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "cut never reached {field}={wanted}: {reply}"
-            );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -2480,24 +1659,16 @@ impl<'a> RetentionDevice<'a> {
 fn door_retryable(method: &str, code: &str) -> bool {
     matches!(
         (method, code),
-        (
-            "session.checkpoint" | "session.trim" | "cut.release",
-            "unavailable"
-        ) | (
-            "session.trim",
-            "trim_cut_reserved" | "trim_checkpoint_uncovered" | "cut_pending_handoff"
-        ) | ("session.trim" | "cut.release", "lease_not_active")
+        ("session.checkpoint" | "session.trim", "unavailable")
+            | (
+                "session.trim",
+                "trim_cut_reserved"
+                    | "trim_checkpoint_uncovered"
+                    | "cut_pending_handoff"
+                    | "lease_not_active"
+            )
             | ("session.admit", "lease_acquiring" | "unavailable")
             | ("session.read" | "session.cover", "unavailable")
-            | (
-                "cut.seal"
-                    | "cut.abort"
-                    | "cut.handoff"
-                    | "cut.takeover"
-                    | "cut.read"
-                    | "cut.status",
-                "unavailable"
-            )
     )
 }
 
@@ -2517,7 +1688,7 @@ fn retention_worker(plane: u64) -> Option<WorkerHarness> {
 }
 
 #[test]
-fn session_trim_checkpoint_floor_and_cut_digest_real_worker() {
+fn session_trim_checkpoint_floor_and_digest_real_worker() {
     if support::run_as_ckdev_test() {
         return;
     }
@@ -2550,62 +1721,73 @@ fn session_trim_checkpoint_floor_and_cut_digest_real_worker() {
             device.admit(0, &payload[..floor]).await;
             device.admit(floor, &payload[floor..]).await;
             device.cover(payload.len()).await;
-            let checkpoint = device.call("session.checkpoint", json!({"sessionRef":hex(&SESSION),"start":floor,"end":payload.len()})).await;
+            let checkpoint = device
+                .call(
+                    "session.checkpoint",
+                    json!({"sessionRef":hex(&SESSION),"start":floor,"end":payload.len()}),
+                )
+                .await;
             assert_eq!(checkpoint, json!({"start":floor,"end":payload.len()}));
-            let requested = device.call("session.trim", json!({"sessionRef":hex(&SESSION),"floor":floor})).await;
+            let requested = device
+                .call(
+                    "session.trim",
+                    json!({"sessionRef":hex(&SESSION),"floor":floor}),
+                )
+                .await;
             assert_eq!(requested["requestedFloor"], floor);
             device.fold(&worker, &jwt).await;
             device.trim(floor).await;
             let head = tokio::task::block_in_place(|| device.signed_head(&worker, account));
-            let signed_stream = head.body.streams.iter().find(|stream| stream.label == "reserved:mc").unwrap();
+            let signed_stream = head
+                .body
+                .streams
+                .iter()
+                .find(|stream| stream.label == "reserved:mc")
+                .unwrap();
             assert_eq!(signed_stream.floor, floor as u64);
-            let below = rpc_error(&mut device.stream, device.stream_route, 101, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":floor-1,"limit":1})).await;
+            let below = rpc_error(
+                &mut device.stream,
+                device.stream_route,
+                101,
+                "session.read",
+                json!({"sessionRef":hex(&SESSION),"fromOffset":floor-1,"limit":1}),
+            )
+            .await;
             assert_eq!(below["code"], "below_floor");
             assert_eq!(below["detail"]["floor"], floor);
-            let summary = device.call("session.digest", json!({"sessionRef":hex(&SESSION)})).await;
+            let summary = device
+                .call("session.digest", json!({"sessionRef":hex(&SESSION)}))
+                .await;
             assert_eq!(summary["end"], payload.len());
             assert_eq!(summary["floor"], floor);
             let chaining = fixed_hex::<32>(summary["midstate"]["chaining"].as_str().unwrap());
             let tail = decode_hex(summary["midstate"]["tail"].as_str().unwrap());
-            let mut verifier = RunningSha256::from_parts(chaining, &tail, floor as u64).expect("digest midstate must resume at the committed floor");
+            let mut verifier = RunningSha256::from_parts(chaining, &tail, floor as u64)
+                .expect("digest midstate must resume at the committed floor");
             let mut from = floor;
             while from < payload.len() {
-                let reply = rpc(&mut device.stream, device.stream_route, 104, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":from,"limit":777777})).await;
+                let reply = rpc(
+                    &mut device.stream,
+                    device.stream_route,
+                    104,
+                    "session.read",
+                    json!({"sessionRef":hex(&SESSION),"fromOffset":from,"limit":777777}),
+                )
+                .await;
                 let chunk = read_bytes(&reply);
                 assert!(!chunk.is_empty(), "retained digest read must make progress");
                 from += chunk.len();
                 verifier.update(&chunk);
             }
-            assert_eq!(summary["digest"], hex(&verifier.finish()), "digest midstate verifies the retained suffix without a cut");
+            assert_eq!(
+                summary["digest"],
+                hex(&verifier.finish()),
+                "digest midstate verifies the retained suffix without a cut"
+            );
             use sha2::{Digest, Sha256};
             assert_eq!(summary["digest"], hex(&Sha256::digest(&payload)));
-            let cut = [0xa2; 16];
-            device.cut_rpc(102, "cut.seal", json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]})).await;
-            device.wait_cut(cut, "state", "published").await;
-            let mut suffix = Vec::new();
-            let mut digest = None;
-            while floor + suffix.len() < payload.len() {
-                let reply = device.door_rpc(false, 103, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":floor+suffix.len(),"limit":777777,"cutId":hex(&cut)})).await;
-                let result = &reply["result"];
-                assert_eq!(result["floor"], floor);
-                assert_eq!(result["streamEnd"], payload.len());
-                assert_eq!(result["midstate"], summary["midstate"]);
-                if digest.is_none() {
-                    let chaining = fixed_hex::<32>(result["midstate"]["chaining"].as_str().unwrap());
-                    let tail = decode_hex(result["midstate"]["tail"].as_str().unwrap());
-                    assert_eq!(chaining, signed_stream.sha_chaining);
-                    assert_eq!(tail, signed_stream.sha_tail);
-                    digest = Some(RunningSha256::from_parts(chaining, &tail, floor as u64).unwrap());
-                }
-                let chunk = read_bytes(&reply);
-                assert!(!chunk.is_empty(), "floor read must make progress");
-                digest.as_mut().unwrap().update(&chunk);
-                suffix.extend(chunk);
-                use sha2::{Digest, Sha256};
-                assert_eq!(result["digest"], hex(&Sha256::digest(&payload)));
-            }
-            assert_eq!(suffix, payload[floor..], "reading from the committed floor returns exact bytes");
-            assert_eq!(digest.unwrap().finish().as_slice(), Sha256::digest(&payload).as_slice(), "midstate plus floor suffix reconstructs the cut digest");
+            assert_eq!(chaining, signed_stream.sha_chaining);
+            assert_eq!(tail, signed_stream.sha_tail);
         });
 }
 
@@ -2689,218 +1871,6 @@ fn session_trim_prunes_local_wal_and_index_only_below_floor_real_worker() {
     });
 }
 
-#[test]
-fn session_trim_cut_reservation_blocks_until_release_real_worker() {
-    if support::run_as_ckdev_test() {
-        return;
-    }
-    let _kdf = support::kdf();
-    let _serial = serial();
-    let Some(worker) = retention_worker(3) else {
-        return;
-    };
-    let account = [0xf4; 16];
-    let jwt = worker
-        .client_for_account(account)
-        .unwrap()
-        .account_jwt()
-        .to_owned();
-    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(2)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut device = RetentionDevice::enroll_at(&worker, &proxy.url(), &jwt).await;
-            let payload = packed_fixture_bytes(8 * 1_048_576, 72);
-            let floor = 1_048_576;
-            device.admit(0, &payload).await;
-            device.cover(payload.len()).await;
-            device
-                .call(
-                    "session.checkpoint",
-                    json!({"sessionRef":hex(&SESSION),"start":floor,"end":payload.len()}),
-                )
-                .await;
-            let cut = [0xa3; 16];
-            let suffix = format!("/cut/{}", hex(&cut));
-            // Keep the manifest upload blocked so aborting the cut
-            // deterministically
-            // writes the first receipt. Abort receipts must still reach the Worker.
-            proxy.set_fault(Some(Box::new(move |request| {
-                (request.method == "PUT"
-                    && request.path.ends_with(&suffix)
-                    && request.request_body_bytes > ABORT_WIRE_LEN)
-                    .then_some(ProxyFault::DropRequest)
-            })));
-            device
-                .cut_rpc(
-                    120,
-                    "cut.seal",
-                    json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]}),
-                )
-                .await;
-            wait_manifest_attempt(&proxy, cut).await;
-            let head = tokio::task::block_in_place(|| device.signed_head(&worker, account));
-            assert!(
-                head.body.reservations.iter().any(|r| r.cut_id == cut),
-                "pending cut must reserve the signed session history"
-            );
-            let refused = rpc_error(
-                &mut device.stream,
-                device.stream_route,
-                121,
-                "session.trim",
-                json!({"sessionRef":hex(&SESSION),"floor":floor}),
-            )
-            .await;
-            assert_eq!(
-                refused["code"], "trim_cut_reserved",
-                "reservation blocks trim before release"
-            );
-            let aborted = device
-                .cut_rpc(125, "cut.abort", json!({"cutId":hex(&cut)}))
-                .await;
-            assert_eq!(aborted["result"]["state"], "aborted");
-            proxy.set_fault(None);
-            let released = device
-                .cut_rpc(122, "cut.release", json!({"cutId":hex(&cut)}))
-                .await;
-            assert_eq!(released["result"]["outcome"], "aborted");
-            assert_eq!(
-                released["result"]["reservationDropped"], true,
-                "release must fold away the signed reservation"
-            );
-            let head = tokio::task::block_in_place(|| device.signed_head(&worker, account));
-            assert!(head.body.reservations.iter().all(|r| r.cut_id != cut));
-            device.trim(floor).await;
-            let head = tokio::task::block_in_place(|| device.signed_head(&worker, account));
-            assert_eq!(
-                head.body.streams[0].floor, floor as u64,
-                "trim proceeds after cut release"
-            );
-        });
-}
-
-#[test]
-fn session_trim_moved_cut_release_unblocks_receiver_real_worker() {
-    if support::run_as_ckdev_test() {
-        return;
-    }
-    let _kdf = support::kdf();
-    let _serial = serial();
-    let Some(worker) = retention_worker(3) else {
-        return;
-    };
-    let account = [0xf7; 16];
-    let jwt = worker
-        .client_for_account(account)
-        .unwrap()
-        .account_jwt()
-        .to_owned();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(2)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut a = RetentionDevice::enroll(&worker, &jwt).await;
-            let payload = packed_fixture_bytes(8 * 1_048_576, 73);
-            let floor = 1_048_576;
-            a.admit(0, &payload).await;
-            a.cover(payload.len()).await;
-            a.call(
-                "session.checkpoint",
-                json!({"sessionRef":hex(&SESSION),"start":floor,"end":payload.len()}),
-            )
-            .await;
-            let cut = [0xa4; 16];
-            a.cut_rpc(
-                130,
-                "cut.seal",
-                json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]}),
-            )
-            .await;
-            a.wait_cut(cut, "state", "published").await;
-            let refused = rpc_error(
-                &mut a.stream,
-                a.stream_route,
-                131,
-                "session.trim",
-                json!({"sessionRef":hex(&SESSION),"floor":floor}),
-            )
-            .await;
-            assert_eq!(
-                refused["code"], "trim_cut_reserved",
-                "reservation blocks trim before release"
-            );
-            let mut b = RetentionDevice::recover(&worker, &jwt, account, &a.recovery_code).await;
-            let _diagnostics = CutModuleDiagnostics(vec![a._module.clone(), b._module.clone()]);
-            b.cut_rpc(138, "cut.read", json!({"cutId":hex(&cut)})).await;
-            a.cut_rpc(132, "cut.handoff", json!({"cutId":hex(&cut)}))
-                .await;
-            a.wait_cut(cut, "handoff", "released").await;
-            b.cut_rpc(133, "cut.takeover", json!({"cutId":hex(&cut)}))
-                .await;
-            b.wait_cut(cut, "takeover", "taken").await;
-            b.cover(payload.len()).await;
-            b.call(
-                "session.checkpoint",
-                json!({"sessionRef":hex(&SESSION),"start":floor,"end":payload.len()}),
-            )
-            .await;
-            let refused = rpc_error(
-                &mut b.stream,
-                b.stream_route,
-                135,
-                "session.trim",
-                json!({"sessionRef":hex(&SESSION),"floor":floor}),
-            )
-            .await;
-            assert_eq!(
-                refused["code"], "trim_cut_reserved",
-                "the receiver inherits the signed reservation"
-            );
-            let release = b
-                .cut_rpc(136, "cut.release", json!({"cutId":hex(&cut)}))
-                .await;
-            assert_eq!(release["result"]["outcome"], "published");
-            assert_eq!(
-                release["result"]["reservationDropped"], true,
-                "receiver release folds away the reservation"
-            );
-            b.trim(floor).await;
-            let head = tokio::task::block_in_place(|| b.signed_head(&worker, account));
-            assert!(head.body.reservations.iter().all(|r| r.cut_id != cut));
-            assert_eq!(head.body.streams[0].floor, floor as u64);
-            let refused = rpc_error(
-                &mut a.stream,
-                a.stream_route,
-                137,
-                "session.trim",
-                json!({"sessionRef":hex(&SESSION),"floor":floor}),
-            )
-            .await;
-            assert_eq!(
-                refused["code"], "container_handed_off",
-                "the source may not trim after handing off its container"
-            );
-            let refused = rpc_error(
-                &mut a.stream,
-                a.stream_route,
-                139,
-                "session.admit",
-                json!({"sessionRef":hex(&SESSION),"fromOffset":payload.len(),"bytes":"ff"}),
-            )
-            .await;
-            assert_eq!(
-                refused["code"], "container_handed_off",
-                "the source may not append after handing off its container"
-            );
-        });
-}
-
 fn operation(request: &ProxiedRequest, name: &str) -> bool {
     request
         .json_body
@@ -2962,18 +1932,6 @@ fn session_token_if_published(
         status["container"]["head"]["seq"].as_u64().unwrap()
     );
     Some(token.body)
-}
-
-fn v3_test_hook(
-    client: &engram_worker_harness::WorkerClient,
-    account: [u8; 16],
-    body: Value,
-) -> Value {
-    let reply = client
-        .post_v2(account, "test-v3", &body, V2Credential::AccountJwt)
-        .unwrap();
-    assert_eq!(reply.status, 200, "{body}: {}", reply.text());
-    reply.json().unwrap_or(Value::Null)
 }
 
 #[test]

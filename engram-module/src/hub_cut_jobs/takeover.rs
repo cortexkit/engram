@@ -5,7 +5,6 @@ use std::{
 };
 
 use engram_core::{
-    agent_sync::CutBody,
     hub_cut::{FrameOpener, SealedKey},
     session_index::RunningSha256,
 };
@@ -16,7 +15,7 @@ use engram_store::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::cloud_cut::invalid_field;
+use crate::session_door::invalid_field;
 
 mod retry;
 mod spool;
@@ -236,14 +235,11 @@ fn readable(job: &HubTakeover) -> bool {
     )
 }
 
-pub(crate) fn manifest(job: HubTakeover) -> DoorResult<CutBody> {
-    if !readable(&job) || !job.manifest_verified {
+pub(crate) fn manifest(job: &HubTakeover) -> DoorResult<Value> {
+    if !readable(job) || !job.manifest_verified {
         return Err(json!({"error":"cut_not_published"}));
     }
-    Ok(CutBody {
-        author: job.request.author,
-        items: job.items,
-    })
+    Ok(crate::cut_ops::view(job.request.author, &job.items))
 }
 
 pub(crate) fn read(

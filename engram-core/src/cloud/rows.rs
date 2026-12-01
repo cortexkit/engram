@@ -345,7 +345,6 @@ pub struct WrapperRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     AccountStateAttempt(u64),
-    InsertCutReceipt(CutReceiptRow),
     SetFloorRelease {
         dev: Pseudonym,
         entry: EntryPseudonym,
@@ -372,16 +371,6 @@ pub enum Effect {
     UpsertWrapper(WrapperRow),
 }
 
-/// One immutable first-write receipt and its signed envelope per cut id.
-/// Abort receipts retain their envelope but are not readable as manifests.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CutReceiptRow {
-    pub cut_id: [u8; 16],
-    pub kind: crate::agent_sync::CutKind,
-    pub digest: [u8; 32],
-    pub wire: Vec<u8>,
-}
-
 /// Shared account storage; v3 backup decisions use `v3::store::Store`.
 pub trait AccountRows {
     /// Published heads for the current roster only, ordered by device; at most 64.
@@ -394,9 +383,6 @@ pub trait AccountRows {
     }
     fn account_state_attempt_hour(&self) -> R<Option<u64>> {
         Err(RowsError::Unimplemented("account_state_attempt_hour"))
-    }
-    fn cut_receipt(&self, _cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
-        Err(RowsError::Unimplemented("cut_receipt"))
     }
     fn set_request_time(&mut self, now: u64);
     fn request_time(&self) -> u64;
@@ -439,7 +425,6 @@ pub struct MemRows {
     pub account_state_attempt_hour: Option<u64>,
     /// Test/storage-adapter fault hook: reject the next batch before any effects.
     pub fail_next_batch: bool,
-    pub cut_receipts: BTreeMap<[u8; 16], CutReceiptRow>,
     pub request_now: u64,
     pub control_chain: BTreeMap<u64, Vec<u8>>,
     pub floor_releases: BTreeMap<(Pseudonym, EntryPseudonym), FloorRelease>,
@@ -472,9 +457,6 @@ impl AccountRows for MemRows {
     }
     fn account_state_attempt_hour(&self) -> R<Option<u64>> {
         Ok(self.account_state_attempt_hour)
-    }
-    fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
-        Ok(self.cut_receipts.get(cut_id).cloned())
     }
     fn set_request_time(&mut self, now: u64) {
         self.request_now = now;
@@ -583,11 +565,6 @@ impl MemRows {
                 Effect::AccountStateAttempt(hour) => {
                     self.account_state_attempt_hour =
                         Some(self.account_state_attempt_hour.unwrap_or(0).max(*hour));
-                }
-                Effect::InsertCutReceipt(row) => {
-                    self.cut_receipts
-                        .entry(row.cut_id)
-                        .or_insert_with(|| row.clone());
                 }
                 Effect::SetFloorRelease {
                     dev,

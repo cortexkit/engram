@@ -112,10 +112,12 @@ async fn catalog_write_failure_degrades_health_without_aborting_startup() {
 
 #[test]
 fn startup_removes_retired_claim_cache() {
+    let mut nonce = [0; 16];
+    getrandom::getrandom(&mut nonce).unwrap();
     let root = std::env::temp_dir().join(format!(
         "engram-retired-claims-{}-{}",
         std::process::id(),
-        hex_bytes(&engram_core::agent_sync::fresh_nonce().unwrap())
+        hex_bytes(&nonce)
     ));
     let cache = root.join("claims");
     std::fs::create_dir_all(&cache).unwrap();

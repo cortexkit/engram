@@ -92,10 +92,9 @@ Worker.
   4 MiB `MAX_CHUNK`, plus a 1 MiB guard bucket, plus the 43-byte header. Page-map
   objects and index pieces are emitted at about 1.25 MiB of ciphertext. No PUT
   or signed-operation body may exceed `MAX_PUT_BYTES` (16 MiB + 64 bytes),
-  which also caps `/publish`. `/sync` is capped at 64 KiB, `/auth` at 4 KiB,
-   and `/cut/:cutId` has its own cap (`account_route_content_length_limit`).
-   Declared lengths are checked before
-  buffering, and an object PUT without `Content-Length` is refused with 411.
+  which also caps `/publish`. `/sync` is capped at 64 KiB and `/auth` at
+  4 KiB. Declared lengths are checked before buffering, and an object PUT
+  without `Content-Length` is refused with 411.
   The production edge drops request bodies of 6 MiB and more, so no object
   class may grow toward the 16 MiB read caps.
 - **Capability is the route** (`account_route_credential_denial`). Worker
@@ -106,11 +105,11 @@ Worker.
   `genesis_create` and the unsigned `quota_set` stay account-JWT only, so an
   enrolled machine never needs a login for its own signed acts. Account JWTs
    are refused on publish, roster, restore, session, generations, purge,
-   session-index and cut, which need a device worker token. `/chain` admits
+   and session-index, which need a device worker token. `/chain` admits
    both, because a machine recovering after losing every device has only the
    account JWT. The edge forwards the device pseudonym only from a verified
    worker token. The account object checks that device’s roster membership on
-   POST and DELETE; cut routes do their own check.
+   POST and DELETE.
   The daemon-managed cloud connection setting is `workerUrl`, not an account
   credential or token-file path. Session renewal and uploads mint short-lived
   worker tokens from the enrolled device key. Human-present enrollment, unsigned quota
@@ -421,7 +420,7 @@ tails into packed slabs: a fold is a signed commit (ESC1 for ordinary
 format-2 folds, ESC2 for retention-format writes) stored in a `Slab` envelope.
 A first copy with at least 4 MiB of unbacked WAL and nothing uploaded folds
 directly from the WAL, without uploading tails. Pending bytes normally flush
-on a five-minute cadence; cover, handoff, `cut.seal`, trim and checkpoint bypass
+on a five-minute cadence; cover, session handoff, trim and checkpoint bypass
 the cadence. A backlog permits back-to-back cycles; an idle released container
 makes no requests.
 
@@ -451,14 +450,6 @@ was folded away; `session.digest` answers the stream's SHA-256 from the local
 index. Refusals are a closed, classified set (`STREAM_REFUSALS`,
 `RETENTION_REFUSALS`).
 
-**Cuts and moves.** Entorhinal moves an agent by sealing a cut: a signed cut
-manifest naming each stream's end, published at `/a/:id/cut/:cutId`
-(first-write-wins). `cut.seal`, `status`, `read`, `handoff`, `takeover`,
-`accept`, `abort` and `release` drive it (`cut_ops.rs`). A cut-bound
-`session.read` stops at the cut and returns the stream's SHA-256 from the
-verified manifest, with `floor` and `midstate` once the stream is trimmed. An
-empty cut (an agent with no sessions) is valid.
-
 **Session retention format.** A session's `plane_version` is its data format,
 not the cloud bookkeeping version. Format 2 remains valid for ordinary folds;
 format 3 enables checkpoints, trims and compaction. With
@@ -466,27 +457,29 @@ format 3 enables checkpoints, trims and compaction. With
 checkpoints (`session.checkpoint`) and raise a stream's floor (`session.trim`);
 retention writes use ESC2 commits and ESI2 indexes that sign each stream's
 floor and SHA-256 midstate. History below the floor is pruned locally and
-released in the cloud. Unreleased cuts hold their history until `cut.release`.
+released in the cloud. Unreleased hub cuts protect their local history until `cut.release`.
 A client that cannot decode the retention format must refuse it, not downgrade
 it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 
 ## Agent moves after the hub transition
 
 Entorhinal keeps its identity log, checkout claims and move records in the
-shared hub. Engram no longer offers the `agent-sync` service or the
-`/a/:id/identity-log` and `/a/:id/record` route families. It still serves
-`cut.*`, cut-bound `session.read` and the cloud cut routes for existing moves.
-Startup removes the retired `records/` cache. The account alarm drops the
-unused cloud tables in bounded pages without changing quota or usage history.
+shared hub. All agent moves use encrypted objects in the shared hub's
+`OBJ_cuts` bucket, whether or not either computer uses cloud backup. Engram
+freezes the source WAL ranges and seals the manifest for the named receiver.
+The receiver verifies and imports those ranges before accepting the cut.
+Cut-bound `session.read` serves only local cut data, returning the frozen
+stream end and digest, floor and SHA-256 midstate. An agent with no sessions
+can move with a manifest that names no items.
 
-For hub moves, Engram relies on Entorhinal calling `cut.accept` successfully
+Engram relies on Entorhinal calling `cut.accept` successfully
 on the receiver before calling `cut.handoff` on the source. The two computers
 do not coordinate that ordering themselves. If accepting a later cut removes
 an old hub latch, that container's old source handoff is settled as `released`.
 
 A successful hub `cut.abort` replies `{outcome, reservationDropped: true}`.
 The outcome is `aborted` except when cleaning up a failed source upload, which
-keeps `failed`. The legacy cloud abort reply has a different shape.
+keeps `failed`.
 Releasing a sealed hub cut that was neither handed off nor aborted refuses
 `cut_handoff_required` and keeps the source fenced; abort it first.
 A hub seal refuses containers that are already handed off or fenced by an
@@ -667,7 +660,7 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | Operator confirmation | module `operator_confirm.rs`, `approval.rs` |
 | Cloud client, publish driver | module `cloud.rs` |
 | Session writer, lease driver, door, cuts | module `session/`, `session_door.rs`, `cut_ops.rs` |
-| Cloud cut receipts | module `cloud_cut.rs`, worker `cut_routes.rs` |
+| Hub agent moves | module `cut_ops.rs`, `hub_cut_jobs/`, `hub_objects.rs` |
 | Retired agent-sync data removal | module `startup/mod.rs`, worker `v3/retired_agent_sync.rs` |
 | Unit restore, export, keystore | module `restore_unit.rs`, `export.rs`, `keystore.rs` |
 | Edge routing, credentials, size caps | worker `lib.rs`, `auth.rs` |

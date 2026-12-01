@@ -1,8 +1,4 @@
 //! The closed inventory of v3 operations, including operations sharing a URL.
-//!
-//! Signed cut publish and read remain on `/a/:id/cut/:cutId`: its existing
-//! first-write-wins manifest/abort receipts are account rows, not object rows,
-//! so the cut contract does not need a second v3 session operation.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReferenceKind {

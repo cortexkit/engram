@@ -5,6 +5,8 @@ use engram_worker_harness as real_worker;
 #[allow(dead_code, unused_imports)]
 mod metering;
 
+#[path = "support/retired_routes.rs"]
+mod retired_routes;
 #[path = "support/v3_fixture.rs"]
 mod v3_fixture;
 #[path = "support/wrapper_fences.rs"]
@@ -194,7 +196,12 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     ),
     (
         "retired_agent_sync_paths_are_not_served",
-        retired_agent_sync_paths_are_not_served,
+        retired_routes::retired_agent_sync_paths_are_not_served,
+        &[],
+    ),
+    (
+        "retired_cut_paths_return_typed_not_found",
+        retired_routes::retired_cut_paths_return_typed_not_found,
         &[],
     ),
     (
@@ -4929,38 +4936,6 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
     )
 }
 
-fn retired_agent_sync_paths_are_not_served(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let account = Account::create(&harness, 0xb7, 1_000_000)?;
-    let token = account
-        .client
-        .worker_token()
-        .ok_or("missing device token")?;
-    let http = engram_worker_harness::local_http_client()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let key = "81".repeat(32);
-    for (method, route) in [
-        (reqwest::Method::GET, "identity-log?after=0&limit=128"),
-        (reqwest::Method::POST, "identity-log/append"),
-        (reqwest::Method::GET, &format!("record/{key}")),
-        (reqwest::Method::POST, "record/read_many"),
-        (reqwest::Method::POST, "record/cas"),
-        (reqwest::Method::GET, &format!("claim/{key}")),
-        (reqwest::Method::POST, "claim/change"),
-    ] {
-        let url = format!("{}/a/{}/{route}", harness.base_url(), hex(&account.id));
-        let reply = http
-            .request(method, url)
-            .bearer_auth(token)
-            .send()
-            .map_err(|error| error.to_string())?;
-        assert_equal(reply.status().as_u16(), 404, route)?;
-    }
-    Ok(())
-}
 fn deliberate_scenario_error(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
     let client = harness.client_for_account([0xfd; 16])?;

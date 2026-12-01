@@ -585,43 +585,6 @@ mod session_v3_f2 {
     }
 
     #[test]
-    fn f2_seal_wakes_after_reservation_without_inline_upload_real_worker() {
-        use sha2::Digest;
-        let _serial = SESSION_FIX_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = [0x95; 16];
-        let Some((worker, _path, state, _, params)) = session_v3_worker(id) else {
-            return;
-        };
-        let (proxy, target) = observe(&worker, &params);
-        session_fix_acquire(&state, &target, id);
-        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
-        door_admit(&state, id, 0, b"aa").unwrap();
-        while take_wake() {}
-        proxy.take_requests();
-        cut_ops::execute(&state, "reserved:entorhinal", "cut.seal", &json!({"cutId":hex16(&[0x96;16]),
-            "items":[{"sessionRef":hex16(&id),"stream":"reserved:mc","endOffset":2,"digest":hex_bytes(&sha2::Sha256::digest(b"aa"))}]})).unwrap();
-        assert!(take_wake());
-        assert!(!state
-            .store
-            .as_ref()
-            .unwrap()
-            .session_reserving_cuts(id)
-            .unwrap()
-            .is_empty());
-        assert!(
-            proxy.take_requests().is_empty(),
-            "seal latency must not include an upload"
-        );
-        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
-        assert!(proxy
-            .take_requests()
-            .iter()
-            .any(|r| operation(r, "v3.session_claim_batch")));
-    }
-
-    #[test]
     fn f2_backlog_runs_back_to_back_without_the_cadence_wait_real_worker() {
         let _serial = SESSION_FIX_TESTS
             .lock()

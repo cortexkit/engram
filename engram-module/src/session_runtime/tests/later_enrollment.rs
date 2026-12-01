@@ -1161,15 +1161,15 @@ fn hub_move_back_releases_both_hosts_and_accept_drops_any_earlier_source_reserva
 }
 
 #[test]
-fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch() {
-    use engram_core::{agent_sync::CutKind, cut::CutItem};
+fn hub_and_unknown_cut_reads_do_not_contact_the_worker() {
+    use engram_core::cut::CutItem;
     use engram_worker_harness::proxy::RecordingProxy;
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [0xa1; 16];
-    let Some((worker, source_path, mut source, _, _)) = held_fixture(3, session) else {
+    let Some((worker, source_path, source, _, _)) = held_fixture(3, session) else {
         return;
     };
     let (path, mut receiver) = ceremony_test_state();
@@ -1180,9 +1180,7 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
         worker_url: Some(proxy.url()),
         ..Default::default()
     };
-    source.settings = settings::Current::for_test(config.clone());
     receiver.settings = settings::Current::for_test(config.clone());
-    let cut = [0xa2; 16];
     let mut sha = RunningSha256::new();
     sha.update(b"data");
     let item = CutItem {
@@ -1191,14 +1189,6 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
         end_offset: 4,
         digest: sha.finish(),
     };
-    cloud_cut::cut_write(
-        &source,
-        cut,
-        CutKind::Manifest,
-        std::slice::from_ref(&item),
-        source.enrollment().unwrap().device_pseudonym,
-    )
-    .unwrap();
     let command = cut_command;
     let session_read = |state: &EngramState, id| {
         session_door::execute(
@@ -1210,16 +1200,8 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
             }),
         )
     };
-    assert_eq!(
-        command(&receiver, "cut.accept", cut).unwrap(),
-        json!({"lifted":[]})
-    );
     let hub_in = [0xa3; 16];
     take_verified_hub_stream(&receiver, hub_in, session, &[b"data"], ([1; 16], [4; 16]));
-    assert!(
-        !proxy.take_requests().is_empty(),
-        "cloud accept contacted the Worker"
-    );
     assert_eq!(
         command(&receiver, "cut.status", hub_in).unwrap()["takeover"]["state"],
         "taken"
@@ -1263,7 +1245,14 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
     command(&receiver, "cut.handoff", hub_out).unwrap();
 
     let miss = [0xa5; 16];
-    for method in ["cut.read", "cut.status", "cut.abort"] {
+    for method in [
+        "cut.read",
+        "cut.status",
+        "cut.abort",
+        "cut.accept",
+        "cut.handoff",
+        "cut.release",
+    ] {
         assert_eq!(
             command(&receiver, method, miss).unwrap_err()["error"],
             "not_found"
@@ -1273,14 +1262,7 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
         session_read(&receiver, miss).unwrap_err()["error"],
         "cut_not_published"
     );
-    assert_eq!(
-        proxy
-            .take_requests()
-            .iter()
-            .filter(|r| r.method == "GET" && r.path.ends_with(&format!("/cut/{}", hex16(&miss))))
-            .count(),
-        3
-    );
+    assert!(proxy.take_requests().is_empty(), "unknown cuts stay local");
     for restart in [false, true] {
         if restart {
             drop(receiver);
@@ -1288,22 +1270,15 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
             receiver.settings = settings::Current::for_test(config.clone());
         }
         assert_eq!(
-            command(&receiver, "cut.accept", cut).unwrap(),
-            json!({"lifted":[]})
+            command(&receiver, "cut.accept", miss).unwrap_err()["error"],
+            "not_found"
         );
         assert_eq!(
             admit(&receiver, session, A, 4, b"!").unwrap_err()["error"],
             "container_handed_off"
         );
     }
-    assert_eq!(
-        proxy
-            .take_requests()
-            .iter()
-            .filter(|r| r.method == "GET" && r.path.ends_with(&format!("/cut/{}", hex16(&cut))))
-            .count(),
-        2
-    );
+    assert!(proxy.take_requests().is_empty());
     drop(receiver);
     drop(source);
     std::fs::remove_dir_all(path).unwrap();

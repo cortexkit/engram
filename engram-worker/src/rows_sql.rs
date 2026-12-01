@@ -19,14 +19,6 @@ pub(crate) mod task_kinds;
 pub mod usage_rows;
 
 #[derive(Deserialize)]
-struct CutReceiptSql {
-    kind: i64,
-    #[serde(with = "serde_bytes")]
-    digest: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    wire: Vec<u8>,
-}
-#[derive(Deserialize)]
 struct RosterBackfillSqlRow {
     #[serde(with = "serde_bytes")]
     control_head: Vec<u8>,
@@ -1137,24 +1129,6 @@ impl<B: SqlBackend> SqlRows<B> {
         self
     }
 
-    /// Create the manifest/abort receipt table only when cuts are used, so
-    /// initial account enrollment and other routes pay no extra schema writes.
-    pub fn prepare_cut_schema(&self) -> R<()> {
-        match self
-            .counting
-            .query_typed::<serde_json::Value>("SELECT cut_id FROM v2_cut_receipts LIMIT 0", &[])
-        {
-            Ok(_) => return Ok(()),
-            Err(error) if error.contains("no such table") => {}
-            Err(error) => return Err(RowsError::Storage(error)),
-        }
-        self.counting.exec_direct(
-            "CREATE TABLE IF NOT EXISTS v2_cut_receipts (cut_id BLOB PRIMARY KEY, kind INTEGER NOT NULL CHECK(kind IN (0,1)), digest BLOB NOT NULL, wire BLOB NOT NULL)",
-            &[],
-        ).map_err(RowsError::Storage)?;
-        Ok(())
-    }
-
     pub fn with_request_time(mut self, now: u64) -> Self {
         self.request_now = now;
         self
@@ -1754,7 +1728,6 @@ impl<B: SqlBackend> SqlRows<B> {
         }
         let (sql, params) = match effect {
             Effect::AccountStateAttempt(hour) => ("INSERT INTO v2_account_state(id,attempt_hour) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET attempt_hour=MAX(attempt_hour,excluded.attempt_hour)", vec![SqlParam::Integer(sql_i64(*hour)?)]),
-            Effect::InsertCutReceipt(r) => ("INSERT OR IGNORE INTO v2_cut_receipts (cut_id,kind,digest,wire) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.cut_id.to_vec()),SqlParam::Integer(r.kind as i64),SqlParam::Blob(r.digest.to_vec()),SqlParam::Blob(r.wire.clone())]),
             Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(sql_i64(row.seq)?), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.kind)?), SqlParam::Blob(row.body_hash.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(sql_i64(*seen_at)?)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(sql_i64(*timestamp)?)]),
@@ -2130,31 +2103,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .first()
             .map(|row| row.attempt_hour))
     }
-    fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
-        self.prepare_cut_schema()?;
-        let rows = self
-            .counting
-            .query_typed::<CutReceiptSql>(
-                "SELECT kind,digest,wire FROM v2_cut_receipts WHERE cut_id=?",
-                &[SqlParam::Blob(cut_id.to_vec())],
-            )
-            .map_err(RowsError::Storage)?;
-        rows.first()
-            .map(|r| {
-                let kind = match r.kind {
-                    0 => engram_core::agent_sync::CutKind::Manifest,
-                    1 => engram_core::agent_sync::CutKind::Abort,
-                    _ => return Err(RowsError::Storage("invalid cut receipt kind".into())),
-                };
-                Ok(CutReceiptRow {
-                    cut_id: *cut_id,
-                    kind,
-                    digest: fixed(r.digest.clone(), "digest")?,
-                    wire: r.wire.clone(),
-                })
-            })
-            .transpose()
-    }
     fn set_request_time(&mut self, now: u64) {
         self.request_now = now;
     }
@@ -2441,12 +2389,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
-        if effects
-            .iter()
-            .any(|e| matches!(e, Effect::InsertCutReceipt(_)))
-        {
-            self.prepare_cut_schema()?;
-        }
         let started = wall_clock_ms();
         self.prepare_publish_schema()?;
         let result = self.apply_effects_atomically(effects);

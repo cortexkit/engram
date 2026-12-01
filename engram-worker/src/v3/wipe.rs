@@ -42,6 +42,7 @@ pub(crate) const BACKUP_TABLES: &[&str] = &[
     "v2_session_candidate_generations",
     "v2_session_attested_seq",
 ];
+// Keep the former move manifest and abort table's slot so wipe checkpoints retain their index.
 const EMPTIED: &[&str] = &["v2_journal", "v2_pins", "v2_cut_receipts"];
 
 // Wipe checkpoints store a table index. Keep the original sorted order as

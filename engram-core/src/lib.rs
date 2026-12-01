@@ -12,7 +12,6 @@
 //! comments (REQ-*) refer to `.cortexkit/internal-docs/designs/requirements.tsv` rows.
 
 pub mod account;
-pub mod agent_sync;
 #[cfg(feature = "capture-db")]
 pub mod capture_db;
 #[cfg(feature = "client")]
