@@ -67,6 +67,21 @@ fn record(dir: &TestDirectory, id: Id) -> Option<(i64, Vec<u8>, Option<Id>)> {
     .unwrap()
 }
 
+fn assert_no_sealed_key(dir: &TestDirectory, id: Id) {
+    let sql = Connection::open(dir.0.join("store.db")).unwrap();
+    let count: i64 = sql
+        .query_row(
+            "SELECT count(*) FROM (
+                SELECT sealed_key FROM session_hub_upload_jobs WHERE cut_id=?1
+                UNION ALL SELECT sealed_key FROM session_hub_takeover_jobs WHERE cut_id=?1
+            ) WHERE sealed_key IS NOT NULL",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
 fn run_once(
     state: &EngramState,
     dir: &TestDirectory,
@@ -80,10 +95,7 @@ fn run_once(
         store,
         &dir.0,
         Work::Write(id),
-        WriteHooks {
-            sync_temp,
-            before_read_back,
-        },
+        WriteHooks::new(sync_temp, before_read_back),
     )
     .unwrap()
     .unwrap()
@@ -452,6 +464,7 @@ async fn cloud_backup_requires_account_keys_and_the_worker_writes_with_the_admit
 #[tokio::test]
 async fn fsync_failures_report_the_step_and_remove_the_temporary() {
     let (dir, state) = setup();
+    let store = state.store.as_ref().unwrap();
     for (id, kind, expected) in [
         (
             ID,
@@ -465,7 +478,8 @@ async fn fsync_failures_report_the_step_and_remove_the_temporary() {
         ),
     ] {
         let ticket = issue(&state, Purpose::Archive);
-        let params = request(id, &[], Some(&ticket));
+        let item = super::super::tests::append_to(store, id, "reserved:prefrontal", BYTES);
+        let params = request(id, &[item], Some(&ticket));
         call(&state, "cut.seal", &params).unwrap();
         let paths = Paths::new(&dir.0, id);
         run_once(
@@ -490,6 +504,30 @@ async fn fsync_failures_report_the_step_and_remove_the_temporary() {
         assert!(!paths.published.exists());
         assert!(!paths.temp.exists());
         assert_eq!(record(&dir, id), None);
+
+        let queued = state.hub_cuts.archive_writer.ready.lock().unwrap().len();
+        state.archive_tickets.drop_cut(id);
+        assert_eq!(
+            call(&state, "cut.seal", &params).unwrap()["archive"],
+            expected
+        );
+        assert_eq!(
+            state.hub_cuts.archive_writer.ready.lock().unwrap().len(),
+            queued
+        );
+        assert!(store.session_cut_fence(id).unwrap().is_some());
+        assert_eq!(
+            call(&state, "cut.abort", &params).unwrap(),
+            json!({
+                "outcome":"aborted", "reservationDropped":true
+            })
+        );
+        assert_eq!(
+            call(&state, "cut.status", &params).unwrap()["state"],
+            "aborted"
+        );
+        assert!(store.session_reserving_cuts(id).unwrap().is_empty());
+        assert!(store.session_cut_fence(id).unwrap().is_none());
     }
 }
 
@@ -644,28 +682,32 @@ async fn writer_losing_the_race_removes_its_file_but_not_a_new_owners_file() {
 
 fn interrupt_after_link(state: &EngramState, dir: &TestDirectory, id: Id) {
     let store = state.store.as_ref().unwrap();
-    let attempt = Attempt::start(
-        state,
-        store,
-        &dir.0,
-        Work::Write(id),
-        WriteHooks {
-            sync_temp: File::sync_all,
-            before_read_back: |_: &Path| {},
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert!(matches!(attempt.result, Ok(Some(_))));
+    let mut hooks = WriteHooks::new(File::sync_all, |_: &Path| {
+        panic!("the writer stopped before read-back")
+    });
+    hooks.sync_folder = |_| Err(io::Error::other("stopped after link"));
+    let attempt = Attempt::start(state, store, &dir.0, Work::Write(id), hooks)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(attempt.result, Err(Failure::Verify("fsync"))));
     assert!(attempt.paths.published.is_file());
+    assert!(!attempt.paths.temp.exists());
     assert_eq!(record(dir, id), None);
-    // Drop the attempt before it can record success, like a process exit.
+    // Drop the attempt without settling to leave the on-disk state of a crash after the link.
 }
 
 fn run_next_recovery(
     state: &EngramState,
     dir: &TestDirectory,
     sync_temp: impl FnOnce(&File) -> io::Result<()>,
+) {
+    run_recovery(state, dir, WriteHooks::new(sync_temp, |_: &Path| {}));
+}
+
+fn run_recovery(
+    state: &EngramState,
+    dir: &TestDirectory,
+    hooks: WriteHooks<impl FnOnce(&File) -> io::Result<()>, impl FnOnce(&Path)>,
 ) {
     let store = state.store.as_ref().unwrap();
     let work = state
@@ -676,20 +718,70 @@ fn run_next_recovery(
         .unwrap()
         .pop_front()
         .unwrap();
-    Attempt::start(
-        state,
-        store,
-        &dir.0,
-        work,
-        WriteHooks {
-            sync_temp,
-            before_read_back: |_: &Path| {},
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .settle(state, store)
-    .unwrap();
+    Attempt::start(state, store, &dir.0, work, hooks)
+        .unwrap()
+        .unwrap()
+        .settle(state, store)
+        .unwrap();
+}
+
+#[test]
+fn restart_does_not_record_an_account_publication_when_its_directory_sync_fails() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    let params = request(ID, &[], None);
+    call(&state, "cut.seal", &params).unwrap();
+    interrupt_after_link(&state, &dir, ID);
+    drop(state);
+
+    let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
+    recover_startup(&state, state.store.as_ref().unwrap(), &dir.0).unwrap();
+    let mut hooks = WriteHooks::new(
+        |_: &File| panic!("the linked file must not be rewritten"),
+        |_: &Path| {},
+    );
+    hooks.sync_folder = |_| Err(io::Error::other("injected directory sync failure"));
+    run_recovery(&state, &dir, hooks);
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["archive"],
+        json!({"state":"failed","code":"verify_failed","detail":"fsync"})
+    );
+    assert_eq!(record(&dir, ID), None);
+    assert!(!Paths::new(&dir.0, ID).published.exists());
+}
+
+#[test]
+fn restart_reads_stream_frames_again_before_recording_an_account_publication() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    let item =
+        super::super::tests::append(state.store.as_ref().unwrap(), "reserved:prefrontal", BYTES);
+    let params = request(ID, &[item], None);
+    call(&state, "cut.seal", &params).unwrap();
+    interrupt_after_link(&state, &dir, ID);
+    drop(state);
+
+    let paths = Paths::new(&dir.0, ID);
+    let mut bytes = fs::read(&paths.published).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&paths.published, bytes).unwrap();
+    let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
+    recover_startup(&state, state.store.as_ref().unwrap(), &dir.0).unwrap();
+    run_next_recovery(&state, &dir, |_| {
+        panic!("a linked file must not be rewritten")
+    });
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["archive"],
+        json!({"state":"failed","code":"verify_failed","detail":"read_back"})
+    );
+    assert_eq!(record(&dir, ID), None);
+    assert!(!paths.published.exists());
 }
 
 #[tokio::test]
@@ -705,14 +797,30 @@ async fn restart_verifies_an_account_publication_at_its_original_epoch_and_rewri
 
     let store = state.store.as_ref().unwrap();
     let item = super::super::tests::append(store, "reserved:prefrontal", BYTES);
+    let other_item = super::super::tests::append_to(store, OTHER, "reserved:prefrontal", BYTES);
     call(&state, "cut.seal", &request(ID, &[item], None)).unwrap();
-    call(&state, "cut.seal", &request(OTHER, &[], None)).unwrap();
+    let mut other_request = request(OTHER, &[other_item], None);
+    other_request["archive"]["label"]["name"] = json!("Name at admission");
+    call(&state, "cut.seal", &other_request).unwrap();
     let original_times = [ID, OTHER].map(|id| store.archive_job(id).unwrap().unwrap().created_at);
     interrupt_after_link(&state, &dir, ID);
     let paths = Paths::new(&dir.0, ID);
     let other = Paths::new(&dir.0, OTHER);
     let published = fs::read(&paths.published).unwrap();
-    fs::write(&other.temp, b"unfinished temporary").unwrap();
+    let attempt = Attempt::start(
+        &state,
+        store,
+        &dir.0,
+        Work::Write(OTHER),
+        WriteHooks::new(
+            |_: &File| Err(io::Error::other("stopped before publish")),
+            |_: &Path| panic!("the writer stopped before publication"),
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(attempt.result, Err(Failure::Verify("fsync"))));
+    let before_restart = fs::read(&other.temp).unwrap();
 
     accounts
         .update_after_rotation(
@@ -738,15 +846,22 @@ async fn restart_verifies_an_account_publication_at_its_original_epoch_and_rewri
     run_next_recovery(&state, &dir, File::sync_all);
 
     assert_eq!(fs::read(&paths.published).unwrap(), published);
-    for (id, created_at, epoch, master_key) in [
-        (ID, original_times[0], old_epoch, [0x42; 32]),
-        (OTHER, original_times[1], new_epoch, [0x43; 32]),
+    for (id, created_at, epoch, master_key, expected_label) in [
+        (ID, original_times[0], old_epoch, [0x42; 32], label()),
+        (
+            OTHER,
+            original_times[1],
+            new_epoch,
+            [0x43; 32],
+            other_request["archive"]["label"].clone(),
+        ),
     ] {
         assert_eq!(
             store.archive_job(id).unwrap().unwrap().state,
             ArchiveJobState::Written
         );
         assert_eq!(record(&dir, id).unwrap().2, Some(id));
+        assert_no_sealed_key(&dir, id);
         let reader = ArchiveReader::read_header(
             File::open(Paths::new(&dir.0, id).published).unwrap(),
             Some(id),
@@ -764,45 +879,117 @@ async fn restart_verifies_an_account_publication_at_its_original_epoch_and_rewri
                 master_key: &master_key,
             })))
             .unwrap();
-        assert_eq!(json!(opened.manifest().label), label());
         opened.verify_all().unwrap();
+        assert_eq!(json!(opened.manifest().label), expected_label);
+        let mut plaintext = Vec::new();
+        opened
+            .open_stream(0, |bytes| plaintext.extend_from_slice(bytes))
+            .unwrap();
+        assert_eq!(plaintext, BYTES);
     }
+
+    let rewritten = fs::read(other.published).unwrap();
+    let mut cursor = io::Cursor::new(&rewritten);
+    ArchiveReader::read_header(&mut cursor, Some(OTHER)).unwrap();
+    let header_len = cursor.position() as usize;
+    // The 24-byte wrapping nonce precedes the 48-byte wrapped key and 32-byte digest.
+    let nonce_end = header_len - 48 - 32;
+    let nonce = nonce_end - 24..nonce_end;
+    assert_ne!(before_restart[nonce.clone()], rewritten[nonce]);
+
+    // Frames bind to the same archive ID and object index. Old frames under
+    // the new header would authenticate if the content key had been reused.
+    let mixed = [&rewritten[..header_len], &before_restart[header_len..]].concat();
+    let reader = ArchiveReader::read_header(io::Cursor::new(mixed), Some(OTHER)).unwrap();
+    assert_eq!(
+        reader
+            .open(OpenKey::AccountKeys(Some(AccountKey {
+                account_id,
+                epoch: new_epoch,
+                master_key: &[0x43; 32],
+            })))
+            .err(),
+        Some(archive_file::OpenError::Damaged)
+    );
 }
 
 #[tokio::test]
 async fn restart_fails_password_writes_and_sweeps_a_file_left_after_abort() {
-    let (dir, state) = setup();
+    const CHILD_DIR: &str = "ENGRAM_TEST_ARCHIVE_CRASH_DIR";
+    const PARKED: &str = "archive-writer-parked";
     let aborted = [0x75; 16];
+    if let Some(path) = std::env::var_os(CHILD_DIR) {
+        let (path, state) = test_support::ceremony_test_state_at(path.into());
+        let dir = std::mem::ManuallyDrop::new(TestDirectory(path));
+        let store = state.store.as_ref().unwrap();
+        let item = super::super::tests::append(store, "reserved:prefrontal", BYTES);
+        for (id, items) in [(ID, &[][..]), (OTHER, &[item][..]), (aborted, &[][..])] {
+            let ticket = issue(&state, Purpose::Archive);
+            call(&state, "cut.seal", &request(id, items, Some(&ticket))).unwrap();
+        }
+        interrupt_after_link(&state, &dir, ID);
+        run_once(&state, &dir, aborted, File::sync_all, |_| {});
+        {
+            // Commit the abort without unlinking, as if the process died
+            // immediately after the abort transaction.
+            let lock = state.hub_cuts.archive_locks.for_id(aborted);
+            let _guard = lock.lock().unwrap();
+            source_row(store.abort_archive_source(aborted).unwrap()).unwrap();
+        }
+        let mut hooks = WriteHooks::new(File::sync_all, |_: &Path| {});
+        hooks.before_stream_frame = || {
+            let path = PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            fs::write(path.join(PARKED), b"").unwrap();
+            loop {
+                std::thread::park();
+            }
+        };
+        let _ = Attempt::start(&state, store, &dir.0, Work::Write(OTHER), hooks).unwrap();
+        panic!("the writer should have been killed while writing a stream");
+    }
+
+    let (dir, state) = setup();
     let imported = [0x76; 16];
-    for id in [ID, OTHER, aborted] {
-        let ticket = issue(&state, Purpose::Archive);
-        call(&state, "cut.seal", &request(id, &[], Some(&ticket))).unwrap();
-    }
-    interrupt_after_link(&state, &dir, ID);
-    fs::write(Paths::new(&dir.0, OTHER).temp, b"unfinished temporary").unwrap();
-    run_once(&state, &dir, aborted, File::sync_all, |_| {});
-    {
-        let lock = state.hub_cuts.archive_locks.for_id(aborted);
-        let _guard = lock.lock().unwrap();
-        source_row(
-            state
-                .store
-                .as_ref()
-                .unwrap()
-                .abort_archive_source(aborted)
-                .unwrap(),
-        )
-        .unwrap();
-    }
-    assert!(Paths::new(&dir.0, aborted).published.exists());
-    assert_eq!(record(&dir, aborted), None);
     import_fixture(&dir, imported);
     let imported_record = record(&dir, imported).unwrap();
     let import_part = dir.0.join("archives/.imports/upload.part");
     fs::create_dir_all(import_part.parent().unwrap()).unwrap();
     fs::write(&import_part, b"upload in progress").unwrap();
+    let import_temp = import_part.with_extension("tmp");
+    fs::write(&import_temp, b"not an archive writer temp").unwrap();
 
     drop(state);
+    let test = concat!(
+        module_path!(),
+        "::restart_fails_password_writes_and_sweeps_a_file_left_after_abort"
+    );
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test.split_once("::").unwrap().1])
+        .env(CHILD_DIR, &dir.0)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let parked = loop {
+        if dir.0.join(PARKED).exists() {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let kill = child.kill();
+    let result = child.wait().unwrap();
+    assert!(parked, "child did not reach the streaming write: {result}");
+    kill.unwrap();
+    assert!(!result.success());
+    assert!(Paths::new(&dir.0, ID).published.exists());
+    let partial = Paths::new(&dir.0, OTHER);
+    assert!(fs::metadata(&partial.temp).unwrap().len() > 0);
+    assert!(!partial.published.exists());
+    assert!(Paths::new(&dir.0, aborted).published.exists());
+    assert_eq!(record(&dir, aborted), None);
+
     let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
     let store = state.store.as_ref().unwrap();
     recover_startup(&state, store, &dir.0).unwrap();
@@ -820,6 +1007,7 @@ async fn restart_fails_password_writes_and_sweeps_a_file_left_after_abort() {
             json!({"state":"failed","code":"interrupted"})
         );
         assert_eq!(record(&dir, id), None);
+        assert_no_sealed_key(&dir, id);
         let paths = Paths::new(&dir.0, id);
         assert!(!paths.temp.exists());
         assert!(!paths.published.exists());
@@ -831,31 +1019,53 @@ async fn restart_fails_password_writes_and_sweeps_a_file_left_after_abort() {
         b"imported file"
     );
     assert_eq!(fs::read(import_part).unwrap(), b"upload in progress");
+    assert_eq!(
+        fs::read(import_temp).unwrap(),
+        b"not an archive writer temp"
+    );
 }
 
 #[tokio::test]
-async fn restart_without_the_admitting_backup_account_drops_the_publication() {
+async fn restart_without_the_admitting_backup_account_neither_recovers_nor_rewrites() {
     let _kdf_slot = test_support::kdf();
-    let (dir, state) = setup();
-    let accounts = state.keystore.as_ref().unwrap();
-    accounts.enroll_for_test();
-    accounts.mark_cloud_account([0xaa; 16]).unwrap();
-    let params = request(ID, &[], None);
-    call(&state, "cut.seal", &params).unwrap();
-    interrupt_after_link(&state, &dir, ID);
-    drop(state);
-    fs::remove_file(dir.0.join("keystore.json")).unwrap();
+    let admitting_account = [0xaa; 16];
+    for changed_account in [false, true] {
+        let (dir, state) = setup();
+        let accounts = state.keystore.as_ref().unwrap();
+        accounts.enroll_for_test();
+        accounts.mark_cloud_account(admitting_account).unwrap();
+        call(&state, "cut.seal", &request(ID, &[], None)).unwrap();
+        call(&state, "cut.seal", &request(OTHER, &[], None)).unwrap();
+        interrupt_after_link(&state, &dir, ID);
+        drop(state);
+        fs::remove_file(dir.0.join("keystore.json")).unwrap();
 
-    let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
-    let store = state.store.as_ref().unwrap();
-    recover_startup(&state, store, &dir.0).unwrap();
-    run_next_recovery(&state, &dir, |_| {
-        panic!("a missing account must not write a file")
-    });
-    assert_eq!(
-        call(&state, "cut.status", &params).unwrap()["archive"],
-        json!({"state":"failed","code":"interrupted","detail":"account"})
-    );
-    assert_eq!(store.archive_id_owner(ID).unwrap(), None);
-    assert!(!Paths::new(&dir.0, ID).published.exists());
+        let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
+        if changed_account {
+            state.enroll(&json!({"localOnly":true})).unwrap();
+            let account = state.enrollment_checked().unwrap().unwrap().account_id;
+            assert_ne!(account, admitting_account);
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .mark_cloud_account(account)
+                .unwrap();
+        }
+        let store = state.store.as_ref().unwrap();
+        recover_startup(&state, store, &dir.0).unwrap();
+        for id in [ID, OTHER] {
+            run_next_recovery(&state, &dir, |_| {
+                panic!("a missing or different account must not write a file")
+            });
+            assert_eq!(
+                call(&state, "cut.status", &request(id, &[], None)).unwrap()["archive"],
+                json!({"state":"failed","code":"interrupted","detail":"account"})
+            );
+            assert_eq!(store.archive_id_owner(id).unwrap(), None);
+            let paths = Paths::new(&dir.0, id);
+            assert!(!paths.published.exists());
+            assert!(!paths.temp.exists());
+        }
+    }
 }

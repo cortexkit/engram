@@ -259,6 +259,7 @@ pub(crate) fn recover_startup(
 ) -> Result<(), CleanupError> {
     let locks = &state.hub_cuts.archive_locks;
     cleanup::sweep_temps(data_dir, locks)?;
+    // Archive import-upload recovery belongs here, before scanning for unowned final names.
     cleanup::sweep_orphans(data_dir, locks, store)?;
     for id in store.writing_archive_ids()? {
         let lock = locks.for_id(id);
@@ -414,7 +415,22 @@ struct Attempt {
 
 struct WriteHooks<S, P> {
     sync_temp: S,
+    sync_folder: fn(&Path) -> io::Result<()>,
     before_read_back: P,
+    #[cfg(test)]
+    before_stream_frame: fn(),
+}
+
+impl<S, P> WriteHooks<S, P> {
+    fn new(sync_temp: S, before_read_back: P) -> Self {
+        Self {
+            sync_temp,
+            sync_folder: directory_barrier,
+            before_read_back,
+            #[cfg(test)]
+            before_stream_frame: || {},
+        }
+    }
 }
 
 impl Attempt {
@@ -475,6 +491,8 @@ impl Attempt {
             return self.write(state, store, source, hooks);
         };
         let ks = archive_enrollment(state, account_id, "read_back")?;
+        // A crash can leave the link visible without having synced its directory.
+        (hooks.sync_folder)(&self.paths.folder).map_err(Failure::io("fsync"))?;
         verify_file(file, self.id, |protection| {
             let Protection::AccountKeys {
                 account_id: header_account,
@@ -528,6 +546,8 @@ impl Attempt {
             source.job.created_at,
             keys.seal(),
             |item, range| {
+                #[cfg(test)]
+                (hooks.before_stream_frame)();
                 store
                     .read_hub_source_frame(
                         item.session_ref,
@@ -557,7 +577,7 @@ impl Attempt {
             self.published = true;
             cleanup::unlink(&self.paths.temp).map_err(Failure::io("publish"))?;
             self.temp_created = false;
-            directory_barrier(&self.paths.folder).map_err(Failure::io("fsync"))?;
+            (hooks.sync_folder)(&self.paths.folder).map_err(Failure::io("fsync"))?;
             // Open the published name before releasing the lock. A later
             // unlink cannot redirect verification to another owner's file.
             File::open(&self.paths.published).map_err(Failure::io("read_back"))?
@@ -612,10 +632,7 @@ pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
                     state.store.as_ref().unwrap(),
                     &data_dir,
                     work,
-                    WriteHooks {
-                        sync_temp: flush_writer,
-                        before_read_back: |_: &Path| {},
-                    },
+                    WriteHooks::new(flush_writer, |_: &Path| {}),
                 )
             })
             .await
