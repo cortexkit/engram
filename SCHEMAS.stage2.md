@@ -118,6 +118,21 @@ bootstrap device's worker token to confirm with a `RosterRekey`.
 | 403 | `record_kind_not_allowed` | `/roster` does not accept `RecoveryReset` or `GcPlan`; recovery resets require the account JWT on `/recovery`. |
 | 409 | `control_chain_full` | The append has no eligible slot. The last eight of 4,096 slots are reserved for resets, rekeys, and rotations finishing a revoke by the same active signer. A reset needs two free slots; if a reset awaits confirmation, only a rekey of a pending bootstrap key can take the final slot. The refused append does not change the chain or roster. |
 
+## Removing a computer and recovery
+
+`engram.revoke` uploads the next epoch's recovery copy before it appends the
+revoke, so the key rotation that follows never waits for a free copy slot.
+The rotation's own upload is then a byte-identical retry. When the rotation
+commits, the Worker deletes recovery copies that no current control record
+names and refunds their bytes, clamping at zero and logging any mismatch.
+After a computer is removed, older recovery codes stop working.
+
+| Refusal code | Operation | Meaning |
+| --- | --- | --- |
+| `recovery_copy_limit` | `engram.revoke` | The account has no free recovery copy slot (the Worker answered `wrapper_count_limit`). The revoke was not appended and its journal entry is dropped, so nothing is left half done. |
+| `wrapper_count_limit` | recovery copy upload | The Worker's typed refusal for a recovery copy PUT when the account already holds the maximum number of copies. |
+| `recovery_epoch_advanced` | `engram.recover` | Another computer changed the account keys while recovery ran. Recovery stops before it installs older keys under the newer roster. Add this computer from that computer through normal enrollment; the unfinished recovery entry can be removed from there. |
+
 ## Retired entry floors
 
 `engram.retained_entries {}` lists active cloud floors for entries that no

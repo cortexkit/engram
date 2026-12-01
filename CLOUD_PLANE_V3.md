@@ -163,7 +163,10 @@ plus the upload window is shorter than the seven-day deletion grace
 
 Wrapper bytes are a separate register, not backup-object rows. The value
 survives a backup wipe by recomputation from kept rows; metering derives object
-Live totals from registers rather than walking objects.
+Live totals from registers rather than walking objects. When a `KEY_ROTATE`
+commits, the account deletes every wrapper that no current control record
+names and refunds its bytes. A refund clamps at zero and logs a counter
+mismatch rather than refusing the key change.
 
 ## Retention, entry floors and restore pins
 

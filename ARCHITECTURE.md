@@ -487,7 +487,8 @@ an old hub latch, that container's old source handoff is settled as `released`.
 A successful hub `cut.abort` replies `{outcome, reservationDropped: true}`.
 The outcome is `aborted` except when cleaning up a failed source upload, which
 keeps `failed`. The legacy cloud abort reply has a different shape.
-Releasing a sealed hub cut before handoff also aborts and unlatches the source.
+Releasing a sealed hub cut that was neither handed off nor aborted refuses
+`cut_handoff_required` and keeps the source fenced; abort it first.
 A hub seal refuses containers that are already handed off or fenced by an
 incoming cut. Old hub cut rows remain the source of answers for their ids;
 the upload and delete loops select only rows with indexed outstanding work.
@@ -591,7 +592,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   `/chain`. Enrollment cannot clear a pending recovery confirmation. If a
   different record takes the position reserved by confirmation's saved, signed
   `ROSTER_REKEY`, confirmation can sign a replacement only after proving the
-  old record absent and its bootstrap device still active.
+  old record absent and its bootstrap device still active. A reset needs two
+  free history slots so the confirming `ROSTER_REKEY` always fits. If another
+  computer rotates keys while recovery runs, recovery stops with
+  `recovery_epoch_advanced` before installing older keys; that computer adds
+  this one through normal enrollment.
 - **Revoke.** `engram.revoke` removes a device and rotates the keyset; the new
   BMK and recovery secret are derived from a journalled non-secret input and
   the device signing secret in the vault. The daemon journals the signed
@@ -601,7 +606,14 @@ route and no implemented server reconstruction from R2 mirrors. See
   the outcome is unknown. New revokes check capacity before journalling; a
   journalled revoke refused in a capacity race remains blocked and visible in
   health. Only an unfinished, non-declined local revoke uses the rotation reserve.
-  Rotation uploads its recovery wrapper before appending `KEY_ROTATE`. The
+  Before appending the revoke, the daemon uploads the next epoch's recovery
+  wrapper; a full wrapper table refuses the revoke as `recovery_copy_limit`
+  with nothing appended. Rotation's own upload of the same bytes is then a
+  retry. When `KEY_ROTATE` commits, the Worker deletes wrappers no current
+  record names and refunds their bytes (clamped at zero, mismatches logged), so
+  older recovery codes stop working. A computer that loses a key-change race
+  is told to enroll again. Rotation uploads its recovery wrapper before
+  appending `KEY_ROTATE`. The
   upload is signed by the worker token's active roster device, binding its
   account, locator, ciphertext hash and next key epoch. A byte-identical
   retry at the same locator is allowed; account-JWT bootstrap PUTs retain
