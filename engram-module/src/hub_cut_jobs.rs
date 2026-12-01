@@ -97,32 +97,6 @@ pub(crate) fn own_box_id(state: &EngramState) -> DoorResult<[u8; 16]> {
         })
 }
 
-fn handoff(cut: &HubSourceCut) -> Value {
-    if let Some((session, code)) = cut
-        .handoff
-        .iter()
-        .find_map(|(session, state)| state.strip_prefix("failed:").map(|code| (session, code)))
-    {
-        return json!({"state":"failed","sessionRef":session,"code":code});
-    }
-    let state = if cut.handoff.is_empty() && !cut.row.handoff_started {
-        "not_started"
-    } else if cut
-        .handoff
-        .values()
-        .any(|state| !matches!(state.as_str(), "released" | "taken_over" | "expiring"))
-    {
-        "in_progress"
-    } else if cut.handoff.values().any(|state| state == "expiring") {
-        "expiring"
-    } else if cut.handoff.values().any(|state| state == "taken_over") {
-        "taken_over"
-    } else {
-        "released"
-    };
-    json!({"state":state})
-}
-
 fn source_row(outcome: CutOutcome) -> DoorResult<engram_store::CutRow> {
     match outcome {
         CutOutcome::Row(row) => Ok(row),
@@ -167,7 +141,7 @@ pub(crate) fn handoff_source(
         .hub_source_cut(id)
         .map_err(door_store)?
         .ok_or_else(|| json!({"error":"not_found"}))?;
-    let reply = handoff(&cut);
+    let reply = handoff::status(cut.row.handoff_started, &cut.handoff);
     state.hub_cuts.retry_handoff_now(id);
     Ok(reply)
 }
@@ -198,7 +172,7 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
         .hub_source_cut(id)
         .map_err(door_store)?
         .ok_or_else(|| json!({"error":"not_found"}))?;
-    let handoff = handoff(&cut);
+    let handoff = handoff::status(cut.row.handoff_started, &cut.handoff);
     if cut.release_outcome.is_some() {
         return Ok(json!({"state":"released","handoff":handoff}));
     }

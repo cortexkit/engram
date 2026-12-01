@@ -9,12 +9,37 @@ use engram_store::{
     hub_cuts::{HubHandoffResult as Outcome, HubHandoffStep},
     EngramStore,
 };
+use serde_json::{json, Value};
 
 use crate::{cloud::CloudTarget, session::device_lease, EngramState};
 
 type StepKey = ([u8; 16], [u8; 16]);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
+
+pub(super) fn status(started: bool, progress: &BTreeMap<String, String>) -> Value {
+    if let Some((session, code)) = progress
+        .iter()
+        .find_map(|(session, state)| state.strip_prefix("failed:").map(|code| (session, code)))
+    {
+        return json!({"state":"failed","sessionRef":session,"code":code});
+    }
+    let state = if progress.is_empty() && !started {
+        "not_started"
+    } else if progress
+        .values()
+        .any(|state| !matches!(state.as_str(), "released" | "taken_over" | "expiring"))
+    {
+        "in_progress"
+    } else if progress.values().any(|state| state == "expiring") {
+        "expiring"
+    } else if progress.values().any(|state| state == "taken_over") {
+        "taken_over"
+    } else {
+        "released"
+    };
+    json!({"state":state})
+}
 
 struct Retry {
     delay: Duration,

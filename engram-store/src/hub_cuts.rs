@@ -1124,16 +1124,13 @@ fn cut_rows(conn: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<CutR
     rows
 }
 
-fn source_cut(conn: &rusqlite::Connection, row: CutRow) -> rusqlite::Result<Option<HubSourceCut>> {
-    if !row.local {
-        return Ok(None);
-    }
-    let Some(receiver) = cut_receiver(conn, row.cut_id)? else {
-        return Ok(None);
-    };
+pub(crate) fn source_handoff_progress(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<BTreeMap<String, String>> {
     let mut handoff_q = conn.prepare("SELECT session_ref,state,failure_code FROM session_hub_handoff_progress WHERE cut_id=?1 ORDER BY session_ref")?;
     let handoff = handoff_q
-        .query_map(params![row.cut_id], |r| {
+        .query_map(params![id], |r| {
             let session = r.get::<_, Vec<u8>>(0)?;
             let state: String = r.get(1)?;
             let code: Option<String> = r.get(2)?;
@@ -1143,8 +1140,19 @@ fn source_cut(conn: &rusqlite::Connection, row: CutRow) -> rusqlite::Result<Opti
                     .map_or(state, |v| format!("failed:{v}")),
             ))
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect();
+    handoff
+}
+
+fn source_cut(conn: &rusqlite::Connection, row: CutRow) -> rusqlite::Result<Option<HubSourceCut>> {
+    if !row.local {
+        return Ok(None);
+    }
+    let Some(receiver) = cut_receiver(conn, row.cut_id)? else {
+        return Ok(None);
+    };
     let id = row.cut_id;
+    let handoff = source_handoff_progress(conn, id)?;
     conn.query_row("SELECT state,objects,object_count,bytes,manifest_sha256,sealed_key,failure_code,release_outcome FROM session_hub_upload_jobs WHERE cut_id=?1", params![id], |r| {
         let hash = r.get::<_, Option<Vec<u8>>>(4)?;
         let key = r.get::<_, Option<Vec<u8>>>(5)?;
