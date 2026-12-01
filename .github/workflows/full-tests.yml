@@ -25,11 +25,13 @@ jobs:
         # GitHub-hosted: Latchkey (latchkey-large) started no engram job for 14 h
         # on 2026-10-17. Put latchkey-large back here once it runs jobs again.
         runner: [ubuntu-24.04]
-        suite: [core, store, module-unit, module-it, worker-unit, worker-real, harness]
+        suite: [core, store, module-unit, module-it, module-targets, worker-unit, worker-real, harness]
         include:
           - suite: module-unit
             runtime: 'true'
           - suite: module-it
+            runtime: 'true'
+          - suite: module-targets
             runtime: 'true'
           # The worker `it` suite includes tests that start the real Worker
           # runtime (session, publish and index-piece routes), so it needs it.

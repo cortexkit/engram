@@ -155,6 +155,13 @@ case "$suite" in
       done
     fi
     ;;
+  module-targets)
+    # The daemon's integration targets outside `it`: archive wire samples,
+    # backup wipe and publish. Each is its own test binary, so `module-it`
+    # never runs them.
+    cargo test -p engram-module --locked --test archive_contract_samples \
+      --test v3_backup_wipe --test v3_publish -- --test-threads=1
+    ;;
   worker-unit)
     cargo test -p engram-worker --lib --test it --locked
     ;;

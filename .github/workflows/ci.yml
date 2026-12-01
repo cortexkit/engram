@@ -105,6 +105,8 @@ jobs:
             runtime: 'true'
           - suite: module-it
             runtime: 'true'
+          - suite: module-targets
+            runtime: 'true'
           # The worker `it` suite includes tests that start the real Worker
           # runtime (session, publish and index-piece routes), so it needs it.
           - suite: worker-unit
