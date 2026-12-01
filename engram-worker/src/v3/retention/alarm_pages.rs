@@ -8,6 +8,16 @@ struct Cursor {
     scan: u64,
     remove: bool,
     after: Option<(Id, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_floor: Option<KeepFloor>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct KeepFloor {
+    device: Id,
+    keep_generations: u64,
+    keep_days: Option<u32>,
+    rank: u64,
 }
 
 fn cursor<B: SqlBackend>(rows: &SqlRows<B>) -> R<Cursor> {
@@ -129,6 +139,21 @@ fn key(g: &Meta) -> R<GenerationKey> {
     })
 }
 
+fn keep_floor<B: SqlBackend>(rows: &SqlRows<B>, device: Id, keep_generations: u64) -> R<u64> {
+    #[derive(Deserialize)]
+    struct Rank {
+        rank: u64,
+    }
+    Ok(query::<_, Rank>(
+        rows,
+        "SELECT rank FROM v3_generations INDEXED BY v3_generations_state_key
+         WHERE state=0 AND device=? ORDER BY rank DESC LIMIT 1 OFFSET ?",
+        &[blob(device), number(keep_generations - 1)?],
+    )?
+    .pop()
+    .map_or(0, |row| row.rank))
+}
+
 fn advance<B: SqlBackend>(rows: &SqlRows<B>, now: u64, state: &mut Cursor) -> R<u64> {
     let Some(sources) = sources(rows)? else {
         return Ok(now.saturating_add(HOUR));
@@ -136,9 +161,25 @@ fn advance<B: SqlBackend>(rows: &SqlRows<B>, now: u64, state: &mut Cursor) -> R<
     let store = super::super::store::SqlStore::existing(rows);
     let policy = rows.registers()?;
     let page = generation_page(rows, state)?;
-    let mut keep_floors = BTreeMap::new();
+    if state.keep_floor.as_ref().is_some_and(|floor| {
+        floor.keep_generations != policy.retention_keep_generations
+            || floor.keep_days != policy.retention_keep_days
+    }) {
+        state.keep_floor = None;
+    }
     for g in &page {
         let key = key(g)?;
+        // Pages are ordered by device and ascending rank. Quarantining older
+        // ranks cannot move the cutoff, and only the trailing device can
+        // continue on the next page. A new commit can raise the cutoff, which
+        // the next pass will pick up.
+        if state
+            .keep_floor
+            .as_ref()
+            .is_some_and(|floor| floor.device != key.device)
+        {
+            state.keep_floor = None;
+        }
         if sources.contains(&key)
             || store
                 .head(key.device)
@@ -149,22 +190,18 @@ fn advance<B: SqlBackend>(rows: &SqlRows<B>, now: u64, state: &mut Cursor) -> R<
         }
         match g.state {
             0 if policy.retention_keep_generations > 0 => {
-                let cutoff =
-                    match keep_floors.entry(key.device) {
-                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            #[derive(Deserialize)]
-                            struct Rank {
-                                rank: u64,
-                            }
-                            let rank = query::<_, Rank>(rows,
-                            "SELECT rank FROM v3_generations INDEXED BY v3_generations_state_key
-                             WHERE state=0 AND device=? ORDER BY rank DESC LIMIT 1 OFFSET ?",
-                            &[blob(key.device), number(policy.retention_keep_generations - 1)?],
-                        )?.pop().map(|row| row.rank).unwrap_or(0);
-                            *entry.insert(rank)
-                        }
-                    };
+                let cutoff = if let Some(floor) = &state.keep_floor {
+                    floor.rank
+                } else {
+                    let rank = keep_floor(rows, key.device, policy.retention_keep_generations)?;
+                    state.keep_floor = Some(KeepFloor {
+                        device: key.device,
+                        keep_generations: policy.retention_keep_generations,
+                        keep_days: policy.retention_keep_days,
+                        rank,
+                    });
+                    rank
+                };
                 let age_ok = policy.retention_keep_days.is_none_or(|days| {
                     now >= u64::from(days) * DAY && g.published_at <= now - u64::from(days) * DAY
                 });
@@ -192,6 +229,7 @@ fn advance<B: SqlBackend>(rows: &SqlRows<B>, now: u64, state: &mut Cursor) -> R<
         now
     } else {
         state.after = None;
+        state.keep_floor = None;
         state.remove = !query::<_, serde::de::IgnoredAny>(rows,
             "SELECT 1 FROM v3_generations INDEXED BY v3_generations_state_key WHERE state=3 LIMIT 1", &[]
         )?.is_empty();
@@ -465,6 +503,7 @@ pub(super) async fn force<B: SqlBackend + 'static>(
             let mut state = cursor(rows).map_err(worker_error)?;
             state.remove = true;
             state.after = None;
+            state.keep_floor = None;
             remove_page(rows, account, now, state)
                 .await
                 .map_err(worker_error)?;
@@ -486,6 +525,7 @@ pub(super) async fn force<B: SqlBackend + 'static>(
             let mut state = cursor(rows).map_err(worker_error)?;
             state.remove = false;
             state.after = None;
+            state.keep_floor = None;
             let next = loop {
                 let next = rows
                     .atomic(|| advance(rows, now, &mut state))
@@ -497,5 +537,168 @@ pub(super) async fn force<B: SqlBackend + 'static>(
             alarms::finish(rows, TASK, "", retry, Some(next)).map_err(worker_error)?;
             Response::ok("retention complete")
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
+    use crate::test_sqlite::Sqlite;
+    use crate::v3::store::SqlStore;
+    use engram_core::cloud::v3::store::{Effect, Registers};
+    use std::sync::Arc;
+
+    const NOW: u64 = 2 * DAY;
+    const A: Id = [1; 16];
+    const B: Id = [2; 16];
+
+    fn fixture(keep: u64) -> SqlRows<Sqlite> {
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("retention pages".into()))),
+        ));
+        SqlStore::new(&rows)
+            .unwrap()
+            .apply(&[Effect::Registers(Registers::default())])
+            .unwrap();
+        set_policy(&rows, keep, None);
+        arm(&rows, NOW).unwrap();
+        rows
+    }
+
+    fn set_policy(rows: &SqlRows<Sqlite>, keep: u64, days: Option<u32>) {
+        exec(
+            rows,
+            "UPDATE v2_registers SET retention_keep_generations=?,retention_keep_days=? WHERE id=1",
+            &[
+                number(keep).unwrap(),
+                days.map_or(SqlParam::Null, |n| SqlParam::Integer(n.into())),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn seed(rows: &SqlRows<Sqlite>, device: Id, rank: u64, published: u64) {
+        exec(
+            rows,
+            "INSERT INTO v3_generations(device,rank,manifest_id,published_at,state,object_count,payload)
+             VALUES(?,?,zeroblob(16),?,0,0,x'')",
+            &[blob(device), number(rank).unwrap(), number(published).unwrap()],
+        )
+        .unwrap();
+    }
+
+    fn next_page(rows: &SqlRows<Sqlite>, now: u64) -> (u64, u64) {
+        // Start every step from the persisted cursor, as an evicted instance would.
+        let mut state = cursor(rows).unwrap();
+        let counters = rows.counting().counters();
+        let before = counters.snapshot().rows_read;
+        let next = rows.atomic(|| advance(rows, now, &mut state)).unwrap();
+        (next, counters.snapshot().rows_read - before)
+    }
+
+    fn generation_state(rows: &SqlRows<Sqlite>, device: Id, rank: u64) -> u64 {
+        query::<_, serde_json::Value>(
+            rows,
+            "SELECT state FROM v3_generations WHERE device=? AND rank=?",
+            &[blob(device), number(rank).unwrap()],
+        )
+        .unwrap()[0]["state"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[test]
+    fn paged_retention_reads_one_cutoff_per_device_and_preserves_removal_set() {
+        let rows = fixture(2);
+        for device in [A, B] {
+            for rank in 1..=PAGE as u64 + 1 {
+                seed(&rows, device, rank, 0);
+            }
+        }
+        let (_, first_reads) = next_page(&rows, NOW);
+        let (_, second_reads) = next_page(&rows, NOW);
+        let (next, third_reads) = next_page(&rows, NOW);
+        assert_eq!(next, NOW + HOUR);
+
+        // The two newest ranks of each device survive. All earlier ranks
+        // advance through quarantine and become eligible for removal.
+        for device in [A, B] {
+            for rank in [PAGE as u64, PAGE as u64 + 1] {
+                assert_eq!(generation_state(&rows, device, rank), 0);
+            }
+        }
+        let later = NOW + GRACE_MS;
+        for _ in 0..6 {
+            next_page(&rows, later);
+        }
+        scan_completed(&rows, later).unwrap();
+        let mut state = cursor(&rows).unwrap();
+        assert!(state.remove);
+        let mut eligible = Vec::new();
+        loop {
+            let page = generation_page(&rows, &state).unwrap();
+            for g in &page {
+                let key = key(g).unwrap();
+                if removable(&rows, g, key, &BTreeSet::new(), later, state.scan, 0).unwrap() {
+                    eligible.push((key.device, key.rank));
+                }
+            }
+            if page.len() < PAGE {
+                break;
+            }
+            let last = key(page.last().unwrap()).unwrap();
+            state.after = Some((last.device, last.rank));
+        }
+        let expected = [A, B]
+            .into_iter()
+            .flat_map(|device| (1..PAGE as u64).map(move |rank| (device, rank)))
+            .collect::<Vec<_>>();
+        assert_eq!(eligible, expected);
+
+        // Count one register row and the returned generation rows per page;
+        // only pages that reach a new device may read one extra cutoff row.
+        assert_eq!([first_reads, second_reads, third_reads], [258, 258, 3]);
+    }
+
+    #[test]
+    fn raising_keep_count_or_age_between_pages_preserves_newly_protected_ranks() {
+        for (keep, days) in [(4, None), (1, Some(1))] {
+            let rows = fixture(1);
+            for rank in 1..=PAGE as u64 + 4 {
+                seed(&rows, A, rank, if rank > PAGE as u64 { NOW } else { 0 });
+            }
+            assert_eq!(next_page(&rows, NOW).0, NOW);
+            set_policy(&rows, keep, days);
+            let (next, reads) = next_page(&rows, NOW);
+            assert_eq!(next, NOW + HOUR);
+            for rank in PAGE as u64 + 1..=PAGE as u64 + 4 {
+                assert_eq!(
+                    generation_state(&rows, A, rank),
+                    0,
+                    "keep={keep}, days={days:?}, rank={rank}"
+                );
+            }
+            assert_eq!(reads, 6, "register, four generations, and a fresh cutoff");
+        }
+    }
+
+    #[test]
+    fn publication_between_pages_raises_cutoff_on_next_pass() {
+        let rows = fixture(1);
+        let previous_head = PAGE as u64 + 2;
+        for rank in 1..=previous_head {
+            seed(&rows, A, rank, 0);
+        }
+        assert_eq!(next_page(&rows, NOW).0, NOW);
+        seed(&rows, A, previous_head + 1, NOW);
+        assert_eq!(next_page(&rows, NOW).0, NOW + HOUR);
+        assert_eq!(generation_state(&rows, A, previous_head), 0);
+
+        assert_eq!(next_page(&rows, NOW + HOUR).0, NOW + HOUR);
+        assert_eq!(next_page(&rows, NOW + HOUR).0, NOW + 2 * HOUR);
+        assert_eq!(generation_state(&rows, A, previous_head), 1);
+        assert_eq!(generation_state(&rows, A, previous_head + 1), 0);
     }
 }

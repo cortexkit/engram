@@ -123,8 +123,25 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         struct Expiry {
             expires_at: Option<u64>,
         }
-        Ok(self.query::<Expiry>("SELECT NULLIF(MAX(claim_expiry_high_water, COALESCE((SELECT MAX(expires_at) FROM v3_claim_batches),0)),0) AS expires_at FROM v2_registers WHERE id=1", &[])?
-            .pop().and_then(|row| row.expires_at))
+        // Activation adds and seeds the column in one transaction. Zero is
+        // already authoritative on a new account with no issued receipts.
+        let sql =
+            "SELECT NULLIF(claim_expiry_high_water,0) AS expires_at FROM v2_registers WHERE id=1";
+        let before = read_count(self.rows);
+        let expiry = self.rows.counting().query_typed::<Expiry>(sql, &[]);
+        note_reads(self.rows, sql, before);
+        match expiry {
+            Ok(rows) => Ok(rows.first().and_then(|row| row.expires_at)),
+            Err(error) if error.contains("no such column: claim_expiry_high_water") => Ok(self
+                .query::<Expiry>(
+                    "SELECT NULLIF((SELECT MAX(expires_at) FROM v3_claim_batches),0) AS expires_at
+                     FROM v2_registers WHERE id=1",
+                    &[],
+                )?
+                .pop()
+                .and_then(|row| row.expires_at)),
+            Err(error) => Err(storage_error(error)),
+        }
     }
 
     pub(super) fn apply_registers(&self, r: &Registers, issued_until: u64) -> Result<()> {

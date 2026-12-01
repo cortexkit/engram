@@ -596,3 +596,114 @@ impl EngramAccountDo {
         Response::ok("purge follow-up page complete")
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod claim_receipt_tests {
+    use super::*;
+    use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters, SqlBackend, SqlParam};
+    use crate::test_sqlite::Sqlite;
+    use crate::v3::{store, wipe};
+    use engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
+    use engram_core::cloud::v3::store::{Effect, Registers};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct ClaimReads {
+        sqlite: Sqlite,
+        batch_maxes: AtomicUsize,
+    }
+
+    impl SqlBackend for ClaimReads {
+        fn execute(&self, sql: &str, params: &[SqlParam]) -> std::result::Result<u64, String> {
+            self.sqlite.execute(sql, params)
+        }
+
+        fn query_rows(
+            &self,
+            sql: &str,
+            params: &[SqlParam],
+        ) -> std::result::Result<Vec<Vec<u8>>, String> {
+            self.sqlite.query_rows(sql, params)
+        }
+
+        fn query_typed<T: serde::de::DeserializeOwned>(
+            &self,
+            sql: &str,
+            params: &[SqlParam],
+        ) -> std::result::Result<(Vec<T>, usize), String> {
+            if sql.contains("MAX(expires_at)") && sql.contains("v3_claim_batches") {
+                self.batch_maxes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.sqlite.query_typed(sql, params)
+        }
+    }
+
+    fn check_receipt_deadlines(activate: bool, expected_batch_maxes: usize) {
+        const EXPIRES: u64 = 1_000_000_000;
+        let backend = Arc::new(ClaimReads::default());
+        let rows = rows_sql::SqlRows::new(CountingSql::new(
+            Arc::clone(&backend),
+            RequestCounters::new(Arc::new(InstanceGauge::new("receipt deadlines".into()))),
+        ));
+        rows.prepare_publish_schema().unwrap();
+        let sql = rows.counting();
+        for ddl in store::SCHEMA {
+            sql.exec_direct(ddl, &[]).unwrap();
+        }
+        store::SqlStore::existing(&rows)
+            .apply(&[Effect::Registers(Registers::default())])
+            .unwrap();
+        sql.exec_direct(
+            "INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes)
+             VALUES(0,x'01',x'01',x'01',x'01',1,?,1,x'',x'',0)",
+            &[SqlParam::Integer(EXPIRES as i64)],
+        )
+        .unwrap();
+        if activate {
+            assert!(store::activate_claim_schema(&rows, 0).unwrap());
+            // Pruning the batch must not shorten the purge receipt deadline
+            // or the backup-wipe upload deadline.
+            sql.exec_direct("DELETE FROM v3_claim_batches", &[])
+                .unwrap();
+        }
+        backend.batch_maxes.store(0, Ordering::Relaxed);
+
+        rows.atomic(|| preserve_receipt_deadline(&rows)).unwrap();
+        assert_eq!(
+            backend.batch_maxes.swap(0, Ordering::Relaxed),
+            expected_batch_maxes,
+            "purge receipt lookup"
+        );
+        assert_eq!(
+            sql.query_typed::<serde_json::Value>("SELECT expires_at FROM v2_receipt_deadline", &[])
+                .unwrap()[0]["expires_at"],
+            EXPIRES
+        );
+
+        rows.atomic(|| wipe::begin_backup_wipe(&rows)).unwrap();
+        assert_eq!(
+            backend.batch_maxes.load(Ordering::Relaxed),
+            expected_batch_maxes,
+            "wipe receipt lookup"
+        );
+        assert_eq!(
+            sql.query_typed::<serde_json::Value>(
+                "SELECT json_extract(backup_wipe_progress,'$.upload_deadline') AS deadline FROM v2_registers WHERE id=1",
+                &[],
+            )
+            .unwrap()[0]["deadline"],
+            EXPIRES + MAX_EDGE_UPLOAD_MS
+        );
+    }
+
+    #[test]
+    fn wipe_and_purge_skip_batch_max_after_activation() {
+        check_receipt_deadlines(true, 0);
+    }
+
+    #[test]
+    fn wipe_and_purge_use_batch_max_before_activation() {
+        check_receipt_deadlines(false, 1);
+    }
+}
