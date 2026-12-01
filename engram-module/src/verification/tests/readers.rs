@@ -409,16 +409,26 @@ mod module_reader_tests {
     fn restore_small_full_verify_checks_multi_reference_item_in_manifest_order() {
         let _kdf_slot = crate::test_support::kdf();
         for wrong_length in [false, true] {
-            let fixture = MixedGeneration::new();
+            // FastCDC can leave a file above its target size in one chunk,
+            // depending on the account key. Exceed its maximum to force a split.
+            let fixture =
+                MixedGeneration::with_first_tree_file_len(engram_core::chunker::MAX_CHUNK + 1);
             let state = &fixture.state;
             let ks = state.enrollment().unwrap();
             let kf = state.keystore.as_ref().unwrap();
             let mut entries = local_generation_manifest_entries(&fixture.row, kf, &ks).unwrap();
             let item = entries
                 .iter_mut()
-                .flat_map(|entry| entry.items.iter_mut())
-                .find(|item| item.data.len() > 1)
-                .expect("fixture contains a multi-reference item");
+                .find(|entry| entry.entry_id == "mixed/tree")
+                .expect("fixture contains the filetree entry")
+                .items
+                .iter_mut()
+                .find(|item| item.path == "file-0.bin")
+                .expect("fixture contains the oversized file");
+            assert!(
+                item.data.len() > 1,
+                "oversized file must have multiple references"
+            );
             if wrong_length {
                 item.raw_len += 1;
             } else {

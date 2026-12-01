@@ -1990,6 +1990,10 @@ pub(crate) struct MixedGeneration {
 
 impl MixedGeneration {
     pub(crate) fn new() -> Self {
+        Self::with_first_tree_file_len(1100 * 1024)
+    }
+
+    pub(crate) fn with_first_tree_file_len(first_tree_file_len: usize) -> Self {
         let (data_home, state) = fleet_backup_test_fixture();
         let source = data_home.join("mixed-source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
@@ -1997,9 +2001,14 @@ impl MixedGeneration {
         // chunked into objects of its own rather than packed into a shared
         // slab.
         for index in 0..MIXED_TREE_FILES {
+            let len = if index == 0 {
+                first_tree_file_len
+            } else {
+                1100 * 1024
+            };
             std::fs::write(
                 source.join(format!("tree/file-{index}.bin")),
-                noise(index as u8, 1100 * 1024),
+                noise(index as u8, len),
             )
             .unwrap();
         }
