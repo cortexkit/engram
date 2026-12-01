@@ -2177,7 +2177,14 @@ impl EngramStore {
                     )?;
                     return serde_json::from_str(&saved).map_err(|e| index_error(&e.to_string()));
                 }
-                HubTakeoverPhase::Importing => return Err(store_conflict(job.incomplete_refusal())),
+                HubTakeoverPhase::Importing => {
+                    if job.failure.as_ref().is_some_and(|f| f.code == "archive_ticket_unknown")
+                        && archives::session_cut_kind(conn, id)? == Some(SessionCutKind::Restore)
+                    {
+                        return Err(store_conflict("archive_ticket_unknown"));
+                    }
+                    return Err(store_conflict(job.incomplete_refusal()));
+                }
                 HubTakeoverPhase::Aborted => return Err(store_conflict("cut_takeover_closed")),
                 HubTakeoverPhase::Taken => {}
             }
@@ -2216,6 +2223,7 @@ impl EngramStore {
                 "UPDATE session_hub_takeover_jobs SET phase='accepted',accept_outcome=?2 WHERE cut_id=?1",
                 params![id, saved],
             )?;
+            archives::mark_restore_spent(conn, id)?;
             Ok(lifted)
         })
     }

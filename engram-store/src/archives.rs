@@ -295,6 +295,17 @@ fn restore_link(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<Arch
     ).optional()
 }
 
+/// Mark a restore's source archive as spent inside the cut's accept transaction.
+/// A hub cut has no restore link, so its accept leaves archive records alone.
+pub(crate) fn mark_restore_spent(conn: &Connection, cut_id: [u8; 16]) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE session_archive_records SET spent=1
+         WHERE spent=0 AND archive_id=(SELECT archive_id FROM session_archive_restore_links WHERE cut_id=?1)",
+        params![cut_id],
+    )?;
+    Ok(())
+}
+
 fn replay_restore(
     conn: &Connection,
     id: [u8; 16],
