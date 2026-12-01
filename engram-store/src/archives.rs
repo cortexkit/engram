@@ -287,7 +287,8 @@ pub(crate) fn archive_id_owner(
 }
 
 /// Insert a writing job after the cut has been saved and its archive ID checked
-/// for ownership, within the same fenced transaction.
+/// for ownership. The caller runs all three in one write transaction, so no
+/// other writer can claim the ID between the check and this insert.
 pub(crate) fn insert_archive_job(
     conn: &Connection,
     id: [u8; 16],
@@ -369,7 +370,8 @@ fn restore_link(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<Arch
 }
 
 /// Mark a restore's source archive as spent inside the cut's accept transaction.
-/// A hub cut has no restore link, so its accept leaves archive records alone.
+/// A move between computers has no restore link, so accepting one leaves
+/// archive records alone.
 pub(crate) fn mark_restore_spent(conn: &Connection, cut_id: [u8; 16]) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE session_archive_records SET spent=1
@@ -695,8 +697,10 @@ impl EngramStore {
         Ok(self.inner.with_conn(|conn| archive_source(conn, id))?)
     }
 
-    /// Archive release is the handoff latch. Queue lease checks even without
-    /// enrollment so the journal can settle containers that have no lease.
+    /// Releasing an archive hands its sessions off: each session is marked as
+    /// handed off on this computer, so nothing here writes to it again. Lease
+    /// checks are queued even without enrollment so the handoff journal can
+    /// settle sessions that have no lease.
     pub fn release_archive_source(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
         self.with_session_change(None, |conn| {
             let Some(mut source) = archive_source(conn, id)? else {
@@ -818,8 +822,9 @@ impl EngramStore {
     }
 
     /// Check restore replay before file or ticket lookup. A matching link returns
-    /// the saved label and current takeover, re-arming retryable failures just as
-    /// for hub replay. A different request or cut kind returns `id_reused`.
+    /// the saved label and current takeover. If the takeover stopped on a
+    /// retryable failure, the replay sets it to run again, as a replayed move
+    /// does. A different request or cut kind returns `id_reused`.
     pub fn replay_archive_restore(
         &self,
         id: [u8; 16],

@@ -13,6 +13,16 @@ pub(crate) const ENGRAM_CATALOG_JSON: &[u8] = br#"{
 pub(crate) fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
     use std::io::Write as _;
 
+    // The catalog declares `archives/` as excluded. Capture reports every
+    // declared exclusion whose path is missing as a skip, so the folder is
+    // created here, before any archive exists, to keep each backup free of
+    // that skip on computers that have never saved an archive.
+    let mut archives = std::fs::DirBuilder::new();
+    archives.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut archives, 0o700);
+    archives.create(data_dir.join("archives"))?;
+
     let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
     match std::fs::symlink_metadata(&catalog_path) {
         Ok(metadata) if metadata.file_type().is_file() => {

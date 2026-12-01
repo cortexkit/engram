@@ -11,9 +11,10 @@ IDs and `createdAt` respectively. Non-empty ciphertext chunks and ciphertext
 hashes in `archive.read` use `<ciphertext-bytes>` and `<ciphertext-sha256>`.
 Empty bytes at EOF, stream plaintext bytes and stream digests are literal.
 
-The discard samples also report observations from the unenrolled source.
-It refuses discard while the written cut is reserved, then discards the
-local stream after release and handoff settlement. The cloud stand-in sees
+The discard samples were recorded on the computer that wrote the archive,
+with cloud backup off. Discard is refused while the archive's cut still
+holds the stream. After `cut.release` hands the sessions off on this
+computer, discard deletes the local copy of the stream. The cloud stand-in sees
 no requests. The file stays byte-identical across both calls and restores on
 another store, returning the original plaintext and digest.
 
