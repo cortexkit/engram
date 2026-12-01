@@ -190,6 +190,7 @@ fn floor_stream(label: &str, floor: u64, end: u64) -> SessionStream {
 }
 fn request(cursor: Option<u64>) -> CompactionRequest {
     CompactionRequest {
+        release_open: false,
         plane_version: 3,
         header_interval: 0,
         cursor,

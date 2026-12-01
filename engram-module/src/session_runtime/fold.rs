@@ -1119,19 +1119,33 @@ pub(crate) fn writer_compaction_step<
     };
     let cursor = store.compaction_cursor(session_ref).map_err(store_error)?;
     let mut floors = Vec::new();
+    let mut release_open = false;
     for stream in &mirror.streams {
         let requested = store
             .session_trim_status(session_ref, &stream.label)
             .map_err(store_error)?
             .requested_floor;
-        if requested <= stream.floor || requested >= stream.end {
+        let discard = store
+            .session_cloud_discard_target(session_ref, &stream.label)
+            .map_err(store_error)?;
+        release_open |= discard.is_some_and(|target| target <= stream.end);
+        let at_discard = discard == Some(requested);
+        if requested <= stream.floor
+            || requested > stream.end
+            || (!at_discard && requested == stream.end)
+        {
             continue;
         }
-        let Some(checkpoint_end) = store
-            .session_checkpoint_end(session_ref, &stream.label, requested)
-            .map_err(store_error)?
-        else {
-            continue;
+        let checkpoint_end = if at_discard {
+            requested
+        } else {
+            let Some(end) = store
+                .session_checkpoint_end(session_ref, &stream.label, requested)
+                .map_err(store_error)?
+            else {
+                continue;
+            };
+            end
         };
         // A checkpoint ending above the signed stream end is covered only by
         // tails. Its floor waits until an ordinary fold signs that end, so
@@ -1184,6 +1198,7 @@ pub(crate) fn writer_compaction_step<
         return Ok(());
     };
     let request = CompactionRequest {
+        release_open,
         plane_version,
         header_interval,
         cursor,

@@ -42,14 +42,20 @@ fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::L
             | LeaseState::Uncertain
             | LeaseState::TakeoverVerify
             | LeaseState::AcquireAmbiguous
-    ) || (row.state == LeaseState::LocalOnly
-        && store.lease_loss_cause(row.session_ref).ok().flatten() == Some(LeaseLossCause::Expired)
-        && store.session_wal_watermark(row.session_ref).unwrap_or(0)
-            > store
-                .writer_uploaded_through(row.session_ref)
-                .ok()
-                .flatten()
-                .unwrap_or(0))
+    ) || (row.state == LeaseState::Inactive
+        && idle_released(store, row).unwrap_or(false)
+        && store
+            .session_discard_upload_pending(row.session_ref)
+            .unwrap_or(false))
+        || (row.state == LeaseState::LocalOnly
+            && store.lease_loss_cause(row.session_ref).ok().flatten()
+                == Some(LeaseLossCause::Expired)
+            && store.session_wal_watermark(row.session_ref).unwrap_or(0)
+                > store
+                    .writer_uploaded_through(row.session_ref)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0))
 }
 
 pub(super) fn refresh_renewal_deadlines<'a>(
@@ -173,6 +179,9 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);
             retry_at = tokio::task::spawn_blocking(move || {
+                if let Some(store) = writer_state.store.as_ref() {
+                    prune_session_discards(store);
+                }
                 let target = writer_state.cloud_target(&json!({}))?;
                 let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
                     eprintln!("engram: recovering poisoned session writer scheduler");
@@ -198,6 +207,26 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
             .await
             .ok()
             .flatten();
+        }
+    }
+}
+
+fn prune_session_discards(store: &engram_store::EngramStore) {
+    let pending = match store.pending_session_discard_prunes() {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("engram: cannot load session discard prunes: {error}");
+            return;
+        }
+    };
+    for (session, stream) in pending {
+        match store.prune_session_discard_batch(session, &stream) {
+            Ok(true) => SESSION_WRITER_WAKE.notify_one(),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "engram: cannot prune discarded session {}: {error}",
+                hex16(&session)
+            ),
         }
     }
 }
@@ -981,7 +1010,11 @@ impl EngramState {
             if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
                 return Ok(None);
             }
-            driver.recover_binding()?;
+            if row.state == LeaseState::Inactive {
+                driver.acquire(false)?;
+            } else {
+                driver.recover_binding()?;
+            }
             Ok(Some(true))
         })();
         match acquisition {
@@ -1573,6 +1606,9 @@ impl EngramState {
                         .is_some();
                 if !recovering
                     && !journal.replan_pending
+                    && !store
+                        .session_discard_upload_pending(row.session_ref)
+                        .unwrap_or(false)
                     && !session_flush_due(&journal, pending, now)
                 {
                     continue;

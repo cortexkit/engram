@@ -2,6 +2,45 @@
 //! supplying their stream tables; no decision here needs a cloud round trip.
 
 use super::*;
+
+mod discard;
+pub(crate) use discard::{DISCARDS_TABLE, DISCARD_MIGRATION};
+
+pub(crate) const RETENTION_MIGRATION: Migration = Migration {
+    version: 54,
+    statements: r#"
+        CREATE TABLE session_confirmed_state (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16), data BLOB NOT NULL
+        ) STRICT;
+        CREATE TABLE session_stream_floors (
+            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
+            floor INTEGER NOT NULL CHECK(floor>=0),
+            sha_chaining BLOB NOT NULL CHECK(length(sha_chaining)=32),
+            sha_tail BLOB NOT NULL CHECK(length(sha_tail)=floor%64),
+            PRIMARY KEY(session_ref,stream)
+        ) STRICT;
+        CREATE TABLE session_checkpoints (
+            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
+            start_offset INTEGER NOT NULL CHECK(start_offset>=0),
+            end_offset INTEGER NOT NULL CHECK(end_offset>start_offset),
+            PRIMARY KEY(session_ref,stream,start_offset)
+        ) STRICT;
+        CREATE TABLE session_trim_requests (
+            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
+            requested_floor INTEGER NOT NULL CHECK(requested_floor>=0),
+            PRIMARY KEY(session_ref,stream)
+        ) STRICT;
+        CREATE TABLE session_released_cuts (
+            cut_id BLOB PRIMARY KEY CHECK(length(cut_id)=16),
+            outcome TEXT NOT NULL CHECK(outcome IN ('aborted','published'))
+        ) STRICT;
+        CREATE TABLE session_cut_cancelled_floors (
+            cut_id BLOB PRIMARY KEY REFERENCES session_cuts(cut_id), data BLOB NOT NULL
+        ) STRICT;
+        ALTER TABLE writer_fold_state ADD COLUMN cas_sent INTEGER NOT NULL DEFAULT 0 CHECK(cas_sent IN (0,1));
+        ALTER TABLE writer_fold_state ADD COLUMN compaction_cursor INTEGER CHECK(compaction_cursor>0);
+        "#,
+};
 use engram_core::commit::{SessionStream, SESSION_CUT_RESERVATIONS, SESSION_STREAM_SLOTS};
 use engram_core::session_index::RunningSha256;
 use std::collections::BTreeSet;
@@ -365,6 +404,16 @@ fn trim_status(
     })
 }
 
+fn request_floor(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
+) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,stream,sql_u64(floor)?])?;
+    Ok(())
+}
+
 fn checkpoint_end(
     conn: &rusqlite::Connection,
     session: [u8; 16],
@@ -443,14 +492,19 @@ pub(crate) fn cancel_unplanned_floors(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (stream, requested_floor) in requests {
             let committed_floor = committed_floor(conn, session, &stream)?.unwrap_or(0);
-            if requested_floor > committed_floor {
+            // Sealing a cut can cancel a trim that the cloud has not confirmed,
+            // but a discard has already hidden the prefix from local readers.
+            let keep = discard::cloud_target(conn, session, &stream)?
+                .unwrap_or(0)
+                .max(committed_floor);
+            if requested_floor > keep {
                 cancelled.push(CancelledSessionFloor {
                     session_ref: session,
                     stream: stream.clone(),
                     requested_floor,
                     committed_floor,
                 });
-                conn.execute("UPDATE session_trim_requests SET requested_floor=?3 WHERE session_ref=?1 AND stream=?2",params![session,stream,sql_u64(committed_floor)?])?;
+                conn.execute("UPDATE session_trim_requests SET requested_floor=?3 WHERE session_ref=?1 AND stream=?2",params![session,stream,sql_u64(keep)?])?;
             }
         }
     }
@@ -525,7 +579,12 @@ fn recheck_compaction(
             return Err(store_conflict("compaction_changes_coverage"));
         }
         if after.floor > before.floor {
-            let end = check_trim(conn, session, &after.label, after.floor)?;
+            let discard = discard::cloud_target(conn, session, &after.label)? == Some(after.floor);
+            let end = if discard {
+                after.floor
+            } else {
+                check_trim(conn, session, &after.label, after.floor)?
+            };
             if after.floor > trim_status(conn, session, &after.label)?.requested_floor {
                 return Err(store_conflict("trim_floor_not_requested"));
             }
@@ -542,6 +601,61 @@ fn recheck_compaction(
         }
     }
     Ok(())
+}
+
+fn settled_prune_floor(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    settled_token_seq: u64,
+) -> rusqlite::Result<Option<u64>> {
+    let (completed, retention_floor) = conn
+        .query_row("SELECT completed_token_seq,retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",params![session],|r| Ok((get_unsigned(r,0)?, get_unsigned(r,1)?)))
+        .optional()?
+        .ok_or_else(|| store_conflict("prune_head_unsettled"))?;
+    if settled_token_seq < completed {
+        return Err(store_conflict("prune_head_unsettled"));
+    }
+    let attested = conn
+        .query_row(
+            "SELECT token_seq FROM session_roots WHERE session_ref=?1",
+            params![session],
+            |r| get_unsigned::<u64>(r, 0),
+        )
+        .optional()?;
+    Ok(attested
+        .filter(|seq| *seq >= completed)
+        .map(|_| retention_floor))
+}
+
+pub(crate) fn compaction_watermarks(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    plan: &WriterFoldPlan,
+) -> rusqlite::Result<(u64, u64)> {
+    let Some((covered, previous_floor)) = conn
+        .query_row(
+            "SELECT covered_through,retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",
+            params![session], |r| Ok((get_unsigned::<u64>(r, 0)?, get_unsigned::<u64>(r, 1)?)),
+        ).optional()?
+    else {
+        return Ok((plan.covered_through, plan.retention_floor));
+    };
+    // Keep the WAL records that can recreate the most recent cloud data slab.
+    // Move past them only when the confirmed plan drops that entire slab.
+    let released_open = plan.retention_floor == plan.last_seq + 1
+        && plan.dropped_entries.iter().any(|entry| {
+            entry.summary.as_ref().is_some_and(|summary| {
+                summary.first_seq == previous_floor && summary.last_seq == plan.last_seq
+            })
+        });
+    Ok((
+        covered,
+        if released_open {
+            plan.retention_floor
+        } else {
+            previous_floor
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -962,7 +1076,10 @@ impl EngramStore {
     ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             let floors = {
-                let mut q = conn.prepare("SELECT stream,floor FROM session_stream_floors WHERE session_ref=?1 AND floor>0")?;
+                let mut q = conn.prepare("SELECT f.stream,f.floor FROM session_stream_floors f
+                    WHERE f.session_ref=?1 AND f.floor>0 AND NOT EXISTS (
+                        SELECT 1 FROM session_discard_requests d WHERE d.session_ref=f.session_ref
+                        AND d.stream=f.stream AND d.target>=f.floor)")?;
                 let rows = q
                     .query_map(params![session], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
@@ -973,23 +1090,8 @@ impl EngramStore {
             if floors.is_empty() {
                 return Ok(0);
             }
-            let (completed, retention_floor) = conn
-                .query_row("SELECT completed_token_seq,retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",params![session],|r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))
-                .optional()?
-                .ok_or_else(|| store_conflict("prune_head_unsettled"))?;
-            if settled_token_seq < completed {
-                return Err(store_conflict("prune_head_unsettled"));
-            }
-            let attested: Option<i64> = conn
-                .query_row(
-                    "SELECT token_seq FROM session_roots WHERE session_ref=?1",
-                    params![session],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if attested.is_none_or(|seq| (seq as u64) < completed) {
-                return Err(store_conflict("prune_head_unattested"));
-            }
+            let retention_floor = settled_prune_floor(conn, session, settled_token_seq)?
+                .ok_or_else(|| store_conflict("prune_head_unattested"))?;
             // Every cut names the stream prefix [0, end), so any unreleased
             // reservation still needs the bytes below the floor locally.
             if !reserving_cuts(conn, session)?.is_empty() {
@@ -1043,9 +1145,9 @@ impl EngramStore {
     ) -> Result<SessionTrimStatus, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             plane(plane_version)?;
-            check_trim(conn,session,stream,floor)?;
-            conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,stream,sql_u64(floor)?])?;
-            trim_status(conn,session,stream)
+            check_trim(conn, session, stream, floor)?;
+            request_floor(conn, session, stream, floor)?;
+            trim_status(conn, session, stream)
         })
     }
 

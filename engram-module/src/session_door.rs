@@ -36,6 +36,7 @@ pub const METHODS: &[&str] = &[
     "session.digest",
     "session.checkpoint",
     "session.trim",
+    DISCARD,
     CUT_SEAL,
     CUT_ABORT,
     CUT_HANDOFF,
@@ -76,6 +77,7 @@ pub struct RetentionRefusal {
 
 const CHECKPOINT: &str = "session.checkpoint";
 const TRIM: &str = "session.trim";
+const DISCARD: &str = "session.discard";
 const RELEASE: &str = "cut.release";
 const DIGEST: &str = "session.digest";
 const ADMIT: &str = "session.admit";
@@ -221,7 +223,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     },
 ];
 
-/// The complete set of refusal codes `session.checkpoint`, `session.trim`,
+/// The complete set of refusal codes `session.checkpoint`, `session.trim`, `session.discard`,
 /// `session.digest` and `cut.release` can return, so a participant can classify each by code
 /// alone. A store refusal outside this list is reported as `unavailable`
 /// rather than leaking an undocumented code.
@@ -231,27 +233,27 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
 pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "invalid_request",
-        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
+        methods: &[CHECKPOINT, TRIM, DISCARD, RELEASE, DIGEST],
         meaning: "A parameter is missing, malformed or out of range; `detail.field` names it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "caller_forbidden",
-        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
+        methods: &[CHECKPOINT, TRIM, DISCARD, RELEASE, DIGEST],
         meaning: "The caller is not a daemon-attested module on an unscoped door binding \
                   (cut.release additionally admits only Entorhinal).",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "stream_label_too_long",
-        methods: &[CHECKPOINT, TRIM, DIGEST],
+        methods: &[CHECKPOINT, TRIM, DISCARD, DIGEST],
         meaning: "The caller's module ID makes a stream label longer than 64 bytes.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "unavailable",
-        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
-        meaning: "Local storage failed, or, for checkpoint and trim, enrollment is unreadable or the cloud is unreachable \
+        methods: &[CHECKPOINT, TRIM, DISCARD, RELEASE, DIGEST],
+        meaning: "Local storage failed; discard also uses this code if enrollment is unreadable or the stream end has no indexed SHA-256 state. For checkpoint and trim, enrollment is unreadable or the cloud is unreachable \
                   and no local confirmed commit proves cloud-backed retention is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed.",
         next: RefusalNext::Retry,
     },
@@ -310,7 +312,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "trim_cut_reserved",
-        methods: &[TRIM],
+        methods: &[TRIM, DISCARD],
         meaning: "An unreleased cut names this container, whatever its end offset; clears \
                   once the device holding the cut releases it with `cut.release`.",
         next: RefusalNext::Retry,
@@ -336,7 +338,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "lease_acquiring",
-        methods: &[CHECKPOINT, TRIM],
+        methods: &[CHECKPOINT, TRIM, DISCARD],
         meaning: "History verification is pending; retry after the scheduler finishes.",
         next: RefusalNext::Retry,
     },
@@ -878,6 +880,36 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     }))
 }
 
+fn discard(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<Value> {
+    let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    let cloud_backup = checked_enrollment(state)?.is_some();
+    // Serialize the local decision with the final idle-release and handoff
+    // checks. No cloud lease work runs on the door's reply path.
+    let fence = state.session_handoff_fence_for(session_ref);
+    let _fence = fence.lock().map_err(storage)?;
+    let idle_term = if cloud_backup {
+        match store.get_lease_state(session_ref).map_err(storage)? {
+            Some(row) if crate::idle_released(store, &row).map_err(storage)? => {
+                row.classification_term
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let floor = store
+        .discard_session_stream(
+            session_ref,
+            stream,
+            cloud_backup,
+            idle_term,
+            state.session_verification_pending(session_ref),
+        )
+        .map_err(|e| retention_error(DISCARD, e))?;
+    crate::SESSION_WRITER_WAKE.notify_one();
+    Ok(json!({"floor":floor}))
+}
+
 /// Acquire or resume `Inactive`, `LocalOnly` and `AcquireAmbiguous` leases;
 /// `Active` and `Uncertain` holders remain writable under live device authority. When an
 /// acquired session has a cloud token, the scheduler verifies and imports its
@@ -1413,6 +1445,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         "session.read" => read(state, session_ref, stream, params),
         "session.checkpoint" => checkpoint(state, session_ref, stream, params),
         "session.trim" => trim(state, session_ref, stream, params),
+        DISCARD => discard(state, session_ref, stream),
         _ => Err(unknown_method(SERVICE_ID, method)),
     }
 }
@@ -1895,6 +1928,104 @@ mod tests {
     }
     fn params(id: [u8; 16], from: u64, bytes: &[u8]) -> Value {
         json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"bytes":crate::hex_bytes(bytes)})
+    }
+
+    #[test]
+    fn discard_without_cloud_only_empties_the_callers_stream() {
+        let (_dir, state) = local_fixture();
+        let id = [41; 16];
+        let prefix = [0x61; 137];
+        let request = json!({"sessionRef":crate::hex16(&id),"stream":T});
+        assert_eq!(
+            execute(&state, S, DISCARD, &request).unwrap(),
+            json!({"floor":0})
+        );
+        admit(&state, id, S, 0, &prefix);
+        admit(&state, id, T, 0, b"other module");
+        for _ in 0..2 {
+            assert_eq!(
+                execute(&state, S, DISCARD, &request).unwrap(),
+                json!({"floor":137})
+            );
+        }
+        let read = |stream, from| {
+            execute(
+                &state,
+                stream,
+                READ,
+                &json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"limit":128}),
+            )
+        };
+        let error = read(S, 0).unwrap_err();
+        assert_eq!(error["error"], "below_floor");
+        assert_eq!(error["floor"], 137);
+        assert_eq!(read(S, 137).unwrap()["bytes"], "");
+        assert_eq!(
+            read(T, 0).unwrap()["bytes"],
+            crate::hex_bytes(b"other module")
+        );
+        admit(&state, id, S, 137, b"tail");
+        let mut whole = prefix.to_vec();
+        whole.extend(b"tail");
+        let digest = state
+            .store
+            .as_ref()
+            .unwrap()
+            .session_stream_digest(id, S, 141)
+            .unwrap()
+            .unwrap();
+        assert_eq!(digest.digest, sha256(&whole));
+    }
+
+    #[test]
+    fn discard_refuses_a_cut_then_discards_a_handed_off_copy_without_cloud() {
+        let (_dir, state) = fixture();
+        let id = [42; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"bytes");
+        let request = json!({"sessionRef":crate::hex16(&id)});
+        let store = state.store.as_ref().unwrap();
+        let cut = [43; 16];
+        let item = engram_core::cut::CutItem {
+            session_ref: id,
+            stream: S.into(),
+            end_offset: 5,
+            digest: sha256(b"bytes"),
+        };
+        assert!(matches!(
+            store.seal_session_cut(cut, &[item], [2; 16]).unwrap(),
+            engram_store::CutOutcome::Row(_)
+        ));
+        let server = crate::cloud::object_test_server::Server::new();
+        let _cloud = use_cloud(&server, None);
+        assert_eq!(
+            documented_code(DISCARD, execute(&state, S, DISCARD, &request).unwrap_err()),
+            "trim_cut_reserved"
+        );
+        assert!(store.session_stream_read_floor(id, S).unwrap().is_none());
+        store
+            .resolve_session_cut(cut, engram_store::CutState::Published, None)
+            .unwrap();
+        assert!(matches!(
+            store.start_cut_handoff(cut).unwrap(),
+            engram_store::CutOutcome::Row(_)
+        ));
+        assert_eq!(
+            documented_code(DISCARD, execute(&state, S, DISCARD, &request).unwrap_err()),
+            "trim_cut_reserved",
+            "the final handoff fold may still need this WAL"
+        );
+        lease(&state, id, LeaseState::Inactive);
+        store
+            .advance_cut_move(cut, false, id, "in_progress", "released")
+            .unwrap();
+        assert_eq!(
+            execute(&state, S, DISCARD, &request).unwrap(),
+            json!({"floor":5})
+        );
+        assert!(!store.prune_session_discard_batch(id, S).unwrap());
+        assert!(store.session_wal_page(id, 1, 10).unwrap().is_empty());
+        assert!(server.requests.lock().unwrap().is_empty());
     }
 
     #[test]

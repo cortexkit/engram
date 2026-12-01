@@ -339,6 +339,7 @@ pub struct CompactionRequest {
     pub header_interval: usize,
     pub cursor: Option<u64>,
     pub floors: Vec<FloorProposal>,
+    pub release_open: bool,
 }
 
 /// A cursor-only result has no commit reference or uploads. The driver advances
@@ -379,9 +380,9 @@ struct ClosedLeaf {
     index: SessionIndexV2,
 }
 
-/// Plan at most four closed leaves under one super. Neither open-leaf entries,
-/// open-slab bytes nor tails enter the decision set. Explicit limits are private
-/// so small tests exercise budget boundaries without allocating 192 MiB slabs.
+/// Plan at most four leaves under one super. A discard may also reclaim open
+/// history, but never tails. Explicit limits let tests exercise the budget
+/// without allocating 192 MiB slabs.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_compaction_step<W: WalSource, U: TailUploader>(
     target: &CloudTarget,
@@ -449,7 +450,8 @@ fn plan_step<W: WalSource, U: TailUploader>(
         if floor.checkpoint_end > stream.end {
             continue;
         }
-        if floor.floor >= floor.checkpoint_end
+        if floor.floor > floor.checkpoint_end
+            || (floor.floor == floor.checkpoint_end && !request.release_open)
             || RunningSha256::from_parts(floor.sha_chaining, &floor.sha_tail, floor.floor).is_none()
         {
             return Err("session_stream_state_invalid".into());
@@ -486,6 +488,19 @@ fn plan_step<W: WalSource, U: TailUploader>(
             });
         }
         supers.push(index);
+    }
+    let open_leaf_at = super_refs.len();
+    if let Some(reference) = state
+        .history
+        .open_leaf
+        .as_ref()
+        .filter(|_| request.release_open)
+    {
+        leaves.push(ClosedLeaf {
+            super_at: open_leaf_at,
+            leaf_at: 0,
+            index: read_index_with_summaries(target, ks, reference, Level::Leaf, None)?,
+        });
     }
     let positions = leaves
         .iter()
@@ -554,31 +569,50 @@ fn plan_step<W: WalSource, U: TailUploader>(
         touched.insert(l);
         let entry = &leaves[l].index.entries[e];
         let summary = entry.summary.as_ref().unwrap();
-        if summary.ranges.is_empty() {
-            return Err("session_index_range_invalid".into());
-        }
-        let below = summary
-            .ranges
-            .iter()
-            .map(|r| {
-                state
-                    .streams
-                    .get(r.stream_slot as usize)
-                    .map(|s| r.end <= s.floor)
-                    .ok_or("session_stream_table_incomplete")
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .all(|v| v);
-        if below {
+        if wholly_below_floors(summary, &state.streams)? {
             candidates.insert(pos);
         }
         seq = summary.last_seq;
     }
+    let mut dropped_open = None;
+    if request.release_open && next.is_none() {
+        if let Some(reference) = &state.history.open_slab {
+            let cost = reference.wire_len.max(reference.raw_len);
+            if verified_bytes.saturating_add(cost) > verify_budget {
+                next = Some(state.history.retention_floor);
+            } else {
+                let raw = read_reference(target, ks, reference, ObjectType::Slab)?;
+                let records = super::super::records::decode(&raw)?;
+                let summary = summarize(&records, state.history.retention_floor, &state.streams)?;
+                if summary.last_seq != state.history.folded_seq || seq >= summary.first_seq {
+                    return Err("session_fold_sequence_invalid".into());
+                }
+                verified_bytes += cost;
+                bytes_verified.insert(reference.object_id);
+                if wholly_below_floors(&summary, &state.streams)? {
+                    dropped_open = Some(SessionIndexEntryV2 {
+                        kind: ChildKind::Slab,
+                        obj: reference.clone(),
+                        summary: Some(summary),
+                    });
+                    state.history.open_slab = None;
+                    state.history.retention_floor = state
+                        .history
+                        .folded_seq
+                        .checked_add(1)
+                        .ok_or("session_sequence_overflow")?;
+                }
+            }
+        }
+    }
     // A removed run must end at an explicit sequence anchor. If a budget stop
     // leaves a legacy successor, retain the run's last slab (now summarized).
     // Revisit it next time so a partial leaf does not strand eligible history.
-    let mut successor_has_summary = if let Some(reference) = &state.history.open_leaf {
+    let mut successor_has_summary = if request.release_open {
+        // Signed stream ends anchor a trailing gap after the open history is
+        // released. Legacy entries encountered below still need an anchor.
+        true
+    } else if let Some(reference) = &state.history.open_leaf {
         read_index_with_summaries(target, ks, reference, Level::Leaf, None)?
             .entries
             .iter()
@@ -614,6 +648,15 @@ fn plan_step<W: WalSource, U: TailUploader>(
         changed.insert(l);
     }
     dropped_entries.reverse();
+    let open_slab_changed = dropped_open.is_some();
+    dropped_entries.extend(dropped_open);
+    if request.release_open && open_slab_changed {
+        for (at, leaf) in leaves.iter().enumerate() {
+            if leaf.super_at == open_leaf_at && leaf.index.entries.is_empty() {
+                changed.insert(at);
+            }
+        }
+    }
     let mut step = CompactionStep {
         index_ids: index_ids(&state.history),
         state,
@@ -627,7 +670,11 @@ fn plan_step<W: WalSource, U: TailUploader>(
         next_compaction_seq: next,
         decided_leaves: touched.len(),
     };
-    if changed.is_empty() && !raised && step.state.reservations == previous.body.reservations {
+    if changed.is_empty()
+        && !open_slab_changed
+        && !raised
+        && step.state.reservations == previous.body.reservations
+    {
         return Ok(Some(step));
     }
     let (epoch, bmk) = ks.write_key().ok_or("session write key is unavailable")?;
@@ -675,16 +722,26 @@ fn plan_step<W: WalSource, U: TailUploader>(
     // Remove from right to left so leaf positions stay meaningful.
     for l in changed.iter().rev() {
         let leaf = &leaves[*l];
-        modified_super.insert(leaf.super_at);
-        if leaf.index.entries.is_empty() {
-            supers[leaf.super_at].entries.remove(leaf.leaf_at);
+        let replacement = if leaf.index.entries.is_empty() {
+            None
         } else {
             let reference = seal(
                 &leaf.index.encode(request.plane_version)?,
                 b"engram/compact-leaf",
             )?;
-            supers[leaf.super_at].entries[leaf.leaf_at].obj = reference.clone();
-            step.indexes.push((reference, membership(&leaf.index)));
+            step.indexes
+                .push((reference.clone(), membership(&leaf.index)));
+            Some(reference)
+        };
+        if leaf.super_at == open_leaf_at {
+            step.state.history.open_leaf = replacement;
+        } else {
+            modified_super.insert(leaf.super_at);
+            if let Some(reference) = replacement {
+                supers[leaf.super_at].entries[leaf.leaf_at].obj = reference;
+            } else {
+                supers[leaf.super_at].entries.remove(leaf.leaf_at);
+            }
         }
     }
     let mut replacements = BTreeMap::new();
@@ -733,6 +790,23 @@ fn plan_step<W: WalSource, U: TailUploader>(
     step.index_ids = index_ids(&step.state.history);
     writer.persist_claim_seq(store).map_err(|e| e.to_string())?;
     Ok(Some(step))
+}
+
+fn wholly_below_floors(
+    summary: &SessionSlabSummary,
+    streams: &[SessionStream],
+) -> Result<bool, FoldError> {
+    if summary.ranges.is_empty() {
+        return Err("session_index_range_invalid".into());
+    }
+    let mut below = true;
+    for range in &summary.ranges {
+        let stream = streams
+            .get(range.stream_slot as usize)
+            .ok_or("session_stream_table_incomplete")?;
+        below &= range.end <= stream.floor;
+    }
+    Ok(below)
 }
 
 #[cfg(test)]

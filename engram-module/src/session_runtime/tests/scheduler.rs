@@ -1740,6 +1740,85 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
 }
 
 #[test]
+fn idle_released_session_discards_in_background_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"idle-discard-v3!";
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    let payload = b"idle retired data";
+    door_admit(&state, id, 0, payload).unwrap();
+    session_idle_settle(&state, &target, id);
+    release_for_idle_wake(&state, &target, id);
+    let mut old_payload = None;
+    restart_read_inventory(&target, &ks, id, |object, kind| {
+        if kind == 2 {
+            old_payload = Some(object);
+        }
+    });
+    let old_payload = old_payload.expect("the idle head has a payload slab");
+    let closure = || {
+        let (db, _) =
+            engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id).unwrap();
+        super::fold::fold_scale_worker::stored_closure(&db, id)
+    };
+    assert!(closure().contains(&old_payload));
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    proxy.take_requests();
+    let reply = session_door::execute(
+        &state,
+        "reserved:mc",
+        "session.discard",
+        &json!({"sessionRef":hex16(&id)}),
+    )
+    .unwrap();
+    assert_eq!(reply, json!({"floor":payload.len()}));
+    assert!(
+        proxy.take_requests().is_empty(),
+        "the door must not reacquire synchronously"
+    );
+    assert!(store.session_discard_upload_pending(id).unwrap());
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        engram_store::LeaseState::Inactive
+    );
+
+    drop(state);
+    let (path, restarted) = ceremony_test_state_at(path);
+    restarted.settings.test_worker_url(&proxy.url());
+    let store = restarted.store.as_ref().unwrap();
+    assert!(store.session_discard_upload_pending(id).unwrap());
+    let scheduled_target = restarted.cloud_target(&json!({})).unwrap();
+    let mut scheduler = SessionWriterScheduler::default();
+    for _ in 0..8 {
+        restarted.session_writer_scheduler_tick(&scheduled_target, &mut scheduler);
+        if !session_trim_pending(store, id).unwrap() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    assert!(!session_trim_pending(store, id).unwrap());
+    assert!(!closure().contains(&old_payload));
+    let confirmed = store.session_confirmed_state(id).unwrap().unwrap();
+    assert_eq!(confirmed.streams[0].floor, payload.len() as u64);
+    drop(restarted);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn idle_wake_for_trim_walks_slabs_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS

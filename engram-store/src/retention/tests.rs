@@ -110,6 +110,10 @@ fn offsets_signals_cover_trim_prune_takeover_and_compaction_journals() {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_chain(MIGRATIONS)
+    }
+
+    fn with_chain(chain: &'static [Migration]) -> Self {
         // A per-process counter keeps parallel fixtures apart: the system clock
         // on macOS ticks in microseconds, so two tests can read the same time.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -123,13 +127,133 @@ impl Fixture {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = EngramStore::open(&descriptor(&dir)).unwrap();
+        let store = EngramStore::open_with_chain(&descriptor(&dir), chain).unwrap();
         Self {
             dir,
             store,
             keep_dir: false,
         }
     }
+}
+
+#[test]
+fn discard_migration_upgrades_v72_without_changing_session_history() {
+    let old = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 72)];
+    assert_eq!(old.last().unwrap().version, 72);
+    let mut f = Fixture::with_chain(old);
+    append(&f.store, STREAM, b"existing v72 record");
+    let dir = f.dir.clone();
+    f.keep_dir = true;
+    drop(f);
+    let f = Fixture {
+        store: EngramStore::open(&descriptor(&dir)).unwrap(),
+        dir,
+        keep_dir: false,
+    };
+    assert_eq!(held_seqs(&f.store), [1]);
+    assert_eq!(f.store.session_stream_offsets(SESSION).unwrap()[STREAM], 19);
+    assert!(f.store.pending_session_discard_prunes().unwrap().is_empty());
+    assert_eq!(
+        f.store
+            .discard_session_stream(SESSION, STREAM, false, None, false)
+            .unwrap(),
+        19
+    );
+}
+
+#[test]
+fn discard_prune_resumes_from_its_saved_cursor_after_restart() {
+    let mut f = Fixture::new();
+    for _ in 0..96 {
+        append(&f.store, STREAM, b"d");
+        append(&f.store, "other", b"p");
+    }
+    f.store
+        .discard_session_stream(SESSION, STREAM, false, None, false)
+        .unwrap();
+    assert!(f
+        .store
+        .prune_session_discard_batch(SESSION, STREAM)
+        .unwrap());
+    let cursor = |s: &EngramStore| {
+        s.inner
+            .with_conn(|conn| {
+                conn.query_row(
+        "SELECT prune_cursor FROM session_discard_requests WHERE session_ref=?1 AND stream=?2",
+        params![SESSION, STREAM], |row| row.get::<_, Option<i64>>(0))
+            })
+            .unwrap()
+    };
+    assert_eq!(cursor(&f.store), Some(65));
+    assert_eq!(held_seqs(&f.store).len(), 160);
+    let dir = f.dir.clone();
+    f.keep_dir = true;
+    drop(f);
+    let f = Fixture {
+        store: EngramStore::open(&descriptor(&dir)).unwrap(),
+        dir,
+        keep_dir: false,
+    };
+    assert_eq!(
+        f.store.pending_session_discard_prunes().unwrap(),
+        vec![(SESSION, STREAM.into())]
+    );
+    assert_eq!(cursor(&f.store), Some(65));
+    assert!(f
+        .store
+        .prune_session_discard_batch(SESSION, STREAM)
+        .unwrap());
+    assert_eq!(cursor(&f.store), Some(129));
+    while f
+        .store
+        .prune_session_discard_batch(SESSION, STREAM)
+        .unwrap()
+    {}
+    assert!(f.store.pending_session_discard_prunes().unwrap().is_empty());
+    assert_eq!(
+        held_seqs(&f.store),
+        (2..=192).step_by(2).collect::<Vec<_>>()
+    );
+    assert_eq!(f.store.session_wal_watermark(SESSION).unwrap(), 192);
+    assert_eq!(
+        f.store
+            .session_stream_digest(SESSION, STREAM, 96)
+            .unwrap()
+            .unwrap()
+            .digest,
+        running(&[b'd'; 96]).finish()
+    );
+}
+
+#[test]
+fn discard_handed_off_source_still_respects_local_hub_reservations() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, b"cut bytes");
+    let cut = [40; 16];
+    assert!(matches!(
+        s.seal_hub_session_cut(cut, &[item(s)], [2; 16], [3; 16])
+            .unwrap()
+            .outcome,
+        CutOutcome::Row(_)
+    ));
+    s.inner
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)",
+                params![SESSION, cut],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_code(
+        s.discard_session_stream(SESSION, STREAM, true, None, false),
+        "trim_cut_reserved",
+    );
+    assert!(s
+        .session_stream_read_floor(SESSION, STREAM)
+        .unwrap()
+        .is_none());
 }
 impl Drop for Fixture {
     fn drop(&mut self) {

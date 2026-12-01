@@ -1,0 +1,258 @@
+use super::*;
+
+pub(crate) const DISCARDS_TABLE: &str = "session_discard_requests";
+pub(crate) const DISCARD_MIGRATION: Migration = Migration {
+    version: 73,
+    statements: "CREATE TABLE session_discard_requests (
+        session_ref BLOB NOT NULL CHECK(length(session_ref)=16),
+        stream TEXT NOT NULL,
+        target INTEGER NOT NULL CHECK(target>0),
+        prune_cursor INTEGER CHECK(prune_cursor>0),
+        PRIMARY KEY(session_ref,stream)
+    ) STRICT;",
+};
+
+const PRUNE_BATCH: u32 = 64;
+
+pub(super) fn cloud_target(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT d.target FROM session_discard_requests d
+         JOIN session_trim_requests t USING(session_ref,stream)
+         WHERE d.session_ref=?1 AND d.stream=?2 AND t.requested_floor>=d.target",
+        params![session, stream],
+        |r| get_unsigned(r, 0),
+    )
+    .optional()
+}
+
+/// A closed source's signed mirror can still list cuts only the holder can
+/// release. Local hub reservations, unlike the mirror, still protect its WAL.
+fn check_cuts(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<bool> {
+    let fence = cut_fence(conn, session)?;
+    let reserved = if let Some((cut, true)) = fence {
+        // The source is latched before its final fold and lease release. Do
+        // not treat that in-progress move as a closed local copy.
+        let moving = if hub_cuts::is_hub_cut(conn, cut)? {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_hub_handoff_progress
+                 WHERE cut_id=?1 AND session_ref=?2 AND state IN ('in_progress','failed'))",
+                params![cut, session],
+                |r| r.get(0),
+            )?
+        } else {
+            cut_load(conn, cut)?.is_some_and(|row| {
+                row.handoff
+                    .get(&cut_hex(&session))
+                    .is_some_and(|step| !matches!(step.as_str(), "released" | "taken_over"))
+            })
+        };
+        moving || !hub_cuts::local_hub_reservations(conn, session)?.is_empty()
+    } else {
+        fence.is_some() || !reserving_cuts(conn, session)?.is_empty()
+    };
+    if reserved {
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    Ok(fence.is_some_and(|(_, handed_off)| handed_off))
+}
+
+impl EngramStore {
+    /// Hide the stream prefix immediately, keeping the indexed hash at the
+    /// durable end as the new floor. A cloud holder also queues a trim request
+    /// so the same floor can be signed before its rebuild WAL is pruned.
+    pub fn discard_session_stream(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        cloud_backup: bool,
+        idle_release_term: Option<u64>,
+        verification_pending: bool,
+    ) -> Result<u64, EngramStoreError> {
+        self.with_session_change(Some(session), |conn| {
+            let end = conn.query_row(
+                "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+                params![session, stream],
+                |r| get_unsigned(r, 0),
+            ).optional()?.unwrap_or(0);
+            if end == 0 || floor_state(conn, session, stream)?.is_some_and(|(floor, _, _)| floor == end) {
+                return Ok(end);
+            }
+            if verification_pending {
+                return Err(store_conflict("lease_acquiring"));
+            }
+            let handed_off = check_cuts(conn, session)?;
+            let lease = conn.query_row(
+                "SELECT state,classification_term FROM lease_state WHERE session_ref=?1",
+                params![session],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.map(|term| term as u64))),
+            ).optional()?;
+            let queue_cloud = if cloud_backup && !handed_off {
+                match lease.as_ref().map(|(state, term)| (state.as_str(), *term)) {
+                    Some(("takeover_verify" | "acquire_ambiguous" | "ambiguous" | "uncertain", _)) => {
+                        return Err(store_conflict("lease_acquiring"));
+                    }
+                    Some(("active", _)) => true,
+                    Some(("inactive", term)) => term.is_some() && term == idle_release_term,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let (_, chaining, tail) = indexed_state(conn, session, stream, end)?
+                .ok_or_else(|| index_error("discard end has no indexed SHA-256 state"))?;
+            let seq = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| get_unsigned(r, 0))?;
+            // Removing the highest WAL row must not let an append reuse its sequence.
+            hub_cuts::raise_sequence_floor(conn, session, seq)?;
+            conn.execute(
+                "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
+                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
+                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                params![session, stream, sql_u64(end)?, chaining, tail],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)",
+                params![session, stream],
+            )?;
+            conn.execute(
+                "INSERT INTO session_discard_requests(session_ref,stream,target,prune_cursor)
+                 VALUES(?1,?2,?3,1) ON CONFLICT(session_ref,stream) DO UPDATE SET
+                 target=excluded.target,prune_cursor=1",
+                params![session, stream, sql_u64(end)?],
+            )?;
+            if queue_cloud {
+                request_floor(conn, session, stream, end)?;
+            }
+            Ok(end)
+        })
+    }
+
+    pub fn session_cloud_discard_target(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| cloud_target(conn, session, stream))
+            .map_err(Into::into)
+    }
+
+    pub fn session_discard_upload_pending(
+        &self,
+        session: [u8; 16],
+    ) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut q = conn.prepare(
+                    "SELECT stream,target FROM session_discard_requests d
+                JOIN session_trim_requests t USING(session_ref,stream)
+                WHERE d.session_ref=?1 AND t.requested_floor>=d.target",
+                )?;
+                let mut targets = q.query_map(params![session], |r| {
+                    Ok((r.get::<_, String>(0)?, get_unsigned(r, 1)?))
+                })?;
+                let Some(first) = targets.next() else {
+                    return Ok(false);
+                };
+                let Some(state) = confirmed_state(conn, session)? else {
+                    return Ok(true);
+                };
+                for row in std::iter::once(first).chain(targets) {
+                    let (stream, target) = row?;
+                    if !state
+                        .streams
+                        .iter()
+                        .any(|s| s.label == stream && s.floor >= target)
+                    {
+                        return Ok(true);
+                    }
+                }
+                // A restart after signing the floor can still leave unopened
+                // parts of the sweep, even with no WAL bytes left to upload.
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM writer_fold_state WHERE session_ref=?1 AND compaction_cursor IS NOT NULL)",
+                    [session], |r| r.get(0),
+                )
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn pending_session_discard_prunes(
+        &self,
+    ) -> Result<Vec<([u8; 16], String)>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut q = conn.prepare("SELECT session_ref,stream FROM session_discard_requests WHERE prune_cursor IS NOT NULL")?;
+            let rows = q.query_map([], |r| Ok((fixed_bytes(r.get(0)?, "bad discard session")?, r.get(1)?)))?;
+            rows.collect()
+        }).map_err(Into::into)
+    }
+
+    /// Delete one bounded batch. The cursor and deletions commit together, so
+    /// a restart resumes at the next WAL row rather than scanning from zero.
+    /// Returns true only if another batch can run without waiting for a fold.
+    pub fn prune_session_discard_batch(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_session_change(Some(session), |conn| {
+            let Some((target, cursor)) = conn.query_row(
+                "SELECT target,prune_cursor FROM session_discard_requests
+                 WHERE session_ref=?1 AND stream=?2 AND prune_cursor IS NOT NULL",
+                params![session, stream], |r| Ok((get_unsigned(r, 0)?, get_unsigned(r, 1)?)),
+            ).optional()? else {
+                return Ok(false);
+            };
+            let handed_off = match check_cuts(conn, session) {
+                Ok(value) => value,
+                Err(error) if find_conflict(&error).is_some_and(|c| c.reason == "trim_cut_reserved") => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let cloud = !handed_off && cloud_target(conn, session, stream)?.is_some();
+            let max_seq = if cloud {
+                if committed_floor(conn, session, stream)?.unwrap_or(0) < target {
+                    return Ok(false);
+                }
+                let Some(floor) = settled_prune_floor(conn, session, u64::MAX)? else {
+                    return Ok(false);
+                };
+                floor - 1
+            } else {
+                i64::MAX as u64
+            };
+            let indexed = conn.execute(
+                "DELETE FROM session_record_index WHERE session_ref=?1 AND seq IN (
+                     SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2
+                     AND end_offset<=?3 ORDER BY seq LIMIT ?4)",
+                params![session, stream, sql_u64(target)?, PRUNE_BATCH],
+            )?;
+            let page = {
+                let mut q = conn.prepare_cached("SELECT seq,bytes FROM session_wal_records
+                    WHERE session_ref=?1 AND seq BETWEEN ?2 AND ?3 ORDER BY seq LIMIT ?4")?;
+                let rows = q.query_map(params![session, sql_u64(cursor)?, sql_u64(max_seq)?, PRUNE_BATCH],
+                    |r| Ok((get_unsigned::<u64>(r, 0)?, r.get::<_, Vec<u8>>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (seq, bytes) in &page {
+                if engram_core::session_index::parse_record_frame(bytes).is_ok_and(|record| {
+                    record.stream == stream && record.offset.checked_add(record.payload.len() as u64).is_some_and(|end| end <= target)
+                }) {
+                    conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                        params![session, sql_u64(*seq)?])?;
+                }
+            }
+            let next = page.last().map_or(cursor, |(seq, _)| seq.saturating_add(1).min(i64::MAX as u64));
+            let more = indexed == PRUNE_BATCH as usize || page.len() == PRUNE_BATCH as usize;
+            let protected_suffix = cloud && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 AND seq>?3)",
+                params![session, sql_u64(next)?, sql_u64(max_seq)?], |r| r.get::<_, bool>(0),
+            )?;
+            conn.execute("UPDATE session_discard_requests SET prune_cursor=?3 WHERE session_ref=?1 AND stream=?2",
+                params![session, stream, (more || protected_suffix).then(|| sql_u64(next)).transpose()?])?;
+            Ok(more)
+        })
+    }
+}

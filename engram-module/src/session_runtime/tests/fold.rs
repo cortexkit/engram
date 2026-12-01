@@ -136,6 +136,12 @@ fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_wo
 // publication, reconciliation and replay use the production implementations.
 pub(crate) mod fold_scale_worker {
     use super::*;
+    mod session_discard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/session_runtime/tests/discard.rs"
+        ));
+    }
     mod session_retention {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),

@@ -199,7 +199,7 @@ const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 /// sync has no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 18] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 19] = [
     "backup_plane_wipe_pending",
     "backup_wipe_journal",
     "capture_attempt_latch",
@@ -217,6 +217,7 @@ const BACKUP_WIPE_KEPT_TABLES: [&str; 18] = [
     "revoke_journal",
     "rotation_wal",
     "scheduled_verify_runs",
+    retention::DISCARDS_TABLE,
     "session_hub_outstanding_deletes",
 ];
 
@@ -1286,41 +1287,7 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
-    Migration {
-        version: 54,
-        statements: r#"
-        CREATE TABLE session_confirmed_state (
-            session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16), data BLOB NOT NULL
-        ) STRICT;
-        CREATE TABLE session_stream_floors (
-            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
-            floor INTEGER NOT NULL CHECK(floor>=0),
-            sha_chaining BLOB NOT NULL CHECK(length(sha_chaining)=32),
-            sha_tail BLOB NOT NULL CHECK(length(sha_tail)=floor%64),
-            PRIMARY KEY(session_ref,stream)
-        ) STRICT;
-        CREATE TABLE session_checkpoints (
-            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
-            start_offset INTEGER NOT NULL CHECK(start_offset>=0),
-            end_offset INTEGER NOT NULL CHECK(end_offset>start_offset),
-            PRIMARY KEY(session_ref,stream,start_offset)
-        ) STRICT;
-        CREATE TABLE session_trim_requests (
-            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
-            requested_floor INTEGER NOT NULL CHECK(requested_floor>=0),
-            PRIMARY KEY(session_ref,stream)
-        ) STRICT;
-        CREATE TABLE session_released_cuts (
-            cut_id BLOB PRIMARY KEY CHECK(length(cut_id)=16),
-            outcome TEXT NOT NULL CHECK(outcome IN ('aborted','published'))
-        ) STRICT;
-        CREATE TABLE session_cut_cancelled_floors (
-            cut_id BLOB PRIMARY KEY REFERENCES session_cuts(cut_id), data BLOB NOT NULL
-        ) STRICT;
-        ALTER TABLE writer_fold_state ADD COLUMN cas_sent INTEGER NOT NULL DEFAULT 0 CHECK(cas_sent IN (0,1));
-        ALTER TABLE writer_fold_state ADD COLUMN compaction_cursor INTEGER CHECK(compaction_cursor>0);
-        "#,
-    },
+    retention::RETENTION_MIGRATION,
     Migration {
         version: 55,
         statements: r#"
@@ -1428,6 +1395,7 @@ const MIGRATIONS: &[Migration] = &[
     hub_cuts::CHUNKED_IMPORT_MIGRATION,
     revoke_journal::SUPERSEDED_MIGRATION,
     enrollment::INTENT_RECONCILIATION_MIGRATION,
+    retention::DISCARD_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -6124,7 +6092,8 @@ impl EngramStore {
             if plan.token_header_hash != token_header_hash { return Err(store_conflict("fold header hash mismatch")); }
             let verified = session_verified_head::read(conn, session_ref).ok().flatten().filter(|receipt| receipt.header_hash == token_header_hash);
             let (covered_through, retention_floor) = if plan.kind == WriterFoldKind::Compaction {
-                conn.query_row("SELECT covered_through,retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",params![session_ref],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64))).optional()?.unwrap_or((plan.covered_through,plan.retention_floor))
+                // Discard can move past WAL records when it releases the cloud object they rebuild.
+                retention::compaction_watermarks(conn, session_ref, &plan)?
             } else { (plan.last_seq,plan.retention_floor) };
             let changed = conn.execute(
                 "INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash) VALUES(?1,?2,?3,?4,?5)
@@ -6653,6 +6622,7 @@ impl EngramStore {
             for table in tables {
                 if table.starts_with(STORE_OWNED_TABLE_PREFIX)
                     || hub_cuts::is_kept_local_session_table(&table)
+                    || table == retention::DISCARDS_TABLE
                     || hub_cuts::is_route_cleared_cut_table(&table)
                 {
                     continue;

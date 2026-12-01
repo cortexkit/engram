@@ -553,6 +553,31 @@ unknown method name is refused `invalid_request` before parameter validation,
 with `detail.method` and `detail.service`; it is not a refusal from one of the
 named methods.
 
+`session.discard {sessionRef}` immediately moves the caller's own stream's
+local read floor to its durable end without a checkpoint. The `{floor}` reply
+reports that locally recorded floor, not a cloud confirmation. An empty or
+unknown stream returns floor zero; repeating a discard at the same end succeeds.
+Offsets do not reset: a later `session.admit` continues at the durable end,
+and the running SHA-256 chain resumes from the indexed state saved at the floor.
+No other stream's floor is changed.
+
+A discard is local only without backup or on a closed handed-off source. A
+handed-off source still respects its local hub reservations; it does not wait
+for another holder to update its old signed cloud mirror. With backup, an
+active holder signs the discard in a format-3 retention fold. An idle-released
+holder does the same after the writer reacquires its lease in the background.
+The call neither waits for the cloud nor probes its format version: signing
+waits until format 3 is available. The local prune runs in bounded batches and
+resumes after restart.
+
+Cloud retention releases an entire payload object once every stream sharing
+that object in the session has discarded or trimmed past its ranges. This
+includes open slabs. Mixed slabs with a live range are never rewritten to
+remove a discarded stream; required header archives remain protected. Local
+reads cannot see the discarded prefix even if a mixed open slab still needs
+its WAL rebuild suffix. The writer prunes that suffix after the slab closes
+or is released.
+
 An empty legacy cloud cut can be released with `cut.release {cutId}` on any member
 machine. After the plane-version probe, a member with no local cut row, recorded
 release outcome or confirmed container commit listing the cut reads and verifies
@@ -608,10 +633,10 @@ both surfaces.
 
 | code | methods | meaning | next |
 | --- | --- | --- | --- |
-| `invalid_request` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | A parameter is missing, malformed or out of range; `detail.field` names it. | Stop |
-| `caller_forbidden` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | The caller is not a daemon-attested module on an unscoped door binding (cut.release additionally admits only Entorhinal). | Stop |
-| `stream_label_too_long` | `session.checkpoint`, `session.trim`, `session.digest` | The caller's module ID makes a stream label longer than 64 bytes. | Stop |
-| `unavailable` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | Local storage failed, or, for checkpoint and trim, enrollment is unreadable or the cloud is unreachable and no local confirmed commit proves cloud-backed retention is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed. | Retry |
+| `invalid_request` | `session.checkpoint`, `session.trim`, `session.discard`, `cut.release`, `session.digest` | A parameter is missing, malformed or out of range; `detail.field` names it. | Stop |
+| `caller_forbidden` | `session.checkpoint`, `session.trim`, `session.discard`, `cut.release`, `session.digest` | The caller is not a daemon-attested module on an unscoped door binding (cut.release additionally admits only Entorhinal). | Stop |
+| `stream_label_too_long` | `session.checkpoint`, `session.trim`, `session.discard`, `session.digest` | The caller's module ID makes a stream label longer than 64 bytes. | Stop |
+| `unavailable` | `session.checkpoint`, `session.trim`, `session.discard`, `cut.release`, `session.digest` | Local storage failed; discard also uses this code if enrollment is unreadable or the stream end has no indexed SHA-256 state. For checkpoint and trim, enrollment is unreadable or the cloud is unreachable and no local confirmed commit proves cloud-backed retention is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed. | Retry |
 | `cloud_backup_off` | `session.checkpoint`, `session.trim` | This computer has no cloud backup (unenrolled or purged), so nothing is trimmed; keep writing with `session.admit` and skip retention until `session.offsets` reports `cloudBackup: true`. | NoOp |
 | `offset_out_of_range` | `session.digest` | The requested end exceeds the durable end; `detail.streamEnd` names it. | Stop |
 | `below_floor` | `session.digest` | The requested end precedes the committed trim floor; `detail.floor` names it. | Stop |
@@ -620,11 +645,11 @@ both surfaces.
 | `checkpoint_invalid_offsets` | `session.checkpoint` | `start` is not a record start or `end` not a record end of the caller's stream, `start >= end`, `end` is above the durable end, or `start` is below the committed floor. | Stop |
 | `checkpoint_unindexed` | `session.checkpoint` | No record index row (or signed floor) ends exactly at a nonzero `start`, so the SHA-256 state there is unknown; declare a later checkpoint. | Stop |
 | `trim_checkpoint_unknown` | `session.trim` | `floor` is not the `start` of a checkpoint declared on this device; declare it with session.checkpoint first (declarations do not move with the session). | Stop |
-| `trim_cut_reserved` | `session.trim` | An unreleased cut names this container, whatever its end offset; clears once the device holding the cut releases it with `cut.release`. | Retry |
+| `trim_cut_reserved` | `session.trim`, `session.discard` | An unreleased cut names this container, whatever its end offset; clears once the device holding the cut releases it with `cut.release`. | Retry |
 | `trim_checkpoint_uncovered` | `session.trim` | The checkpoint's `end` is above `cloudOffset`; clears once session.cover reports a `cloudOffset` at or above it. | Retry |
 | `cut_pending_handoff` | `session.trim` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences this container; clears on source abort before handoff or on receiver accept or abort. An unreleased reservation may still block trim. | Retry |
 | `container_handed_off` | `session.trim` | This device handed the container to another device; trim on the new holder. | Stop |
-| `lease_acquiring` | `session.checkpoint`, `session.trim` | History verification is pending; retry after the scheduler finishes. | Retry |
+| `lease_acquiring` | `session.checkpoint`, `session.trim`, `session.discard` | History verification is pending; retry after the scheduler finishes. | Retry |
 | `lease_not_active` | `session.trim`, `cut.release` | `session.trim`: This device's lease for the container is not Active; retry once it becomes Active or call the current lease holder. `cut.release`: A confirmed container commit lists the cut, but this device has no Active lease for any such container, no local cut record and no recorded `cut.release` outcome; reacquire an Active lease or call a device holding the Active lease or the local cut record. | Retry |
 | `trim_unavailable_legacy` | `session.trim` | The confirmed head does not carry this stream in a retention-aware commit; can clear after a later fold, but a session whose history predates the record index stays untrimmable. | Retry |
 | `cut_release_unknown` | `cut.release` | This device has no local cut record, no recorded `cut.release` outcome and no locally confirmed container commit listing the cut, and the cloud has no verified empty published manifest for it; call a device holding the local cut record or the Active lease of a container whose confirmed commit lists the cut. | Stop |
@@ -1021,6 +1046,7 @@ conditions and inserts both the journal publication and the plan row. A
 continuation signing no new floor rechecks reservation/lease/handoff fences,
 not device-local checkpoint declarations. Seal cancels only unplanned floor
 requests; while a compaction plan exists it refuses `cut_trim_in_flight`.
+Seal does not cancel a discard floor already recorded locally.
 
 `cas_sent` is a durable **separate column on the plan row**, not part of the
 serialized `WriterFoldPlan`: recovery finds the journal publication by
@@ -1040,8 +1066,9 @@ On a failed resume recheck:
 
 ### Bounded closed-history sweep
 
-Compaction never rewrites the open slab, open leaf or tails and never repacks
-records. It drops only whole closed slabs whose summaries show **every**
+Trim compaction does not touch the open slab, open leaf or tails. Discard can
+drop whole open slabs and update open leaf membership, but never touches tails
+or repacks records. Compaction drops only whole slabs whose summaries show **every**
 stream range below the floor signed by that plan, or whose authenticated bytes
 were downloaded and decoded in that plan to prove the same. An untrimmed
 stream in a mixed slab prevents a drop. Unverified ESI1 entries remain
@@ -1053,7 +1080,7 @@ checks closure completeness because the cloud cannot interpret encrypted ranges.
 
 A step rewrites at most `MAX_COMPACTION_LEAVES = 4` leaves under one super and
 downloads at most `MAX_COMPACTION_VERIFY_BYTES = 192 MiB` of legacy slabs. The
-persisted cursor is the **first seq of the first undecided closed entry**, not
+persisted cursor is the **first seq of the first undecided entry**, not
 a leaf position. It resets to 1 for a raised floor and on takeover when any
 signed floor is positive. Decided summary-less entries receive ESI2 summaries
 whether kept or dropped, so later steps locate the cursor without downloading
