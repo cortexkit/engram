@@ -1200,10 +1200,13 @@ fn v3_sweep_state_exact_ready_and_not_ready_shapes() {
             "uploaded_bytes"
         ])
     );
-    assert_eq!(
-        keys(&v3["sweep"]),
-        expected(&["phase", "epoch", "last_completed_at_ms"])
-    );
+    let sweep_keys = expected(&[
+        "phase",
+        "epoch",
+        "last_completed_at_ms",
+        "orphan_set_warning",
+    ]);
+    assert_eq!(keys(&v3["sweep"]), sweep_keys);
     assert_eq!(v3["registers"]["live_bytes"], "37");
     assert_eq!(v3["registers"]["live_objects"], "8");
     assert_eq!(v3["registers"]["claimed_bytes"], "78");
@@ -1212,13 +1215,20 @@ fn v3_sweep_state_exact_ready_and_not_ready_shapes() {
     }
     assert_eq!(
         v3["sweep"],
-        json!({"phase":"idle","epoch":"0","last_completed_at_ms":null})
+        json!({
+            "phase": "idle",
+            "epoch": "0",
+            "last_completed_at_ms": null,
+            "orphan_set_warning": false,
+        })
     );
     t.run("Mark");
     assert_eq!(state()["v3"]["sweep"]["phase"], "scan");
     t.run("Scan");
     let completed = state()["v3"]["sweep"].clone();
+    assert_eq!(keys(&completed), sweep_keys);
     assert_eq!(completed["phase"], "delete");
+    assert_eq!(completed["orphan_set_warning"], false);
     assert!(completed["epoch"].as_str().unwrap().parse::<u64>().unwrap() > 0);
     assert!(
         completed["last_completed_at_ms"]
