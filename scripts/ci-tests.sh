@@ -97,7 +97,10 @@ install_ci_nats() {
   trap 'rm -rf "$nats_dir"' EXIT
   (
     cd "$nats_dir"
-    curl -fsSLO "https://github.com/nats-io/nats-server/releases/download/v2.15.3/$archive"
+    # GitHub's release downloads fail transiently (HTTP 5xx and odd codes
+    # such as 618); the checksum below still guards what lands.
+    curl -fsSLO --retry 5 --retry-delay 3 --retry-all-errors \
+      "https://github.com/nats-io/nats-server/releases/download/v2.15.3/$archive"
     printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c
     tar -xzf "$archive"
   )
