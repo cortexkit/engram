@@ -169,6 +169,7 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_wal_records",
     "session_stream_offsets",
     "session_stream_floors",
+    retention::DISCARDS_TABLE,
     "session_record_index",
     "session_sequence_floors",
     "session_local_authority",
