@@ -1178,6 +1178,9 @@ impl EngramState {
                             #[cfg(test)]
                             let history_log = history_log.clone();
                             scope.spawn(move || {
+                                crate::thread_protection::protect_current_thread(
+                                    "session recovery",
+                                );
                                 #[cfg(test)]
                                 {
                                     cloud::SESSION_TEST_NOW_MS.set(clock);

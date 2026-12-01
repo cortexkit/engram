@@ -104,6 +104,9 @@ pub(crate) fn block_on_bounded<F: Future>(
     let outcome = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle.block_on(bounded),
         Err(_) => match tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(|| {
+                crate::thread_protection::protect_current_thread("owner call runtime")
+            })
             .enable_all()
             .build()
         {

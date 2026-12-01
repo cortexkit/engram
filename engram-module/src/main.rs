@@ -52,6 +52,7 @@ mod session_door;
 mod session_offsets_watch;
 mod settings;
 mod signals;
+mod thread_protection;
 
 use std::{
     error::Error,
@@ -114,6 +115,10 @@ pub(crate) const READY_CORR: u64 = 2;
 pub(crate) const EGRESS_BUFFER: usize = 64;
 
 pub(crate) fn main() -> Result<(), ModuleError> {
+    // Before anything else runs: the main thread drives startup and must not
+    // be open to same-user programs. A failure stops the module with an error.
+    thread_protection::try_protect_current_thread("main").map_err(ModuleError::Message)?;
+
     // Fleet contract: `ck-engram <version>`, one line, exit 0, BEFORE
     // any runtime setup (E2E harnesses probe binary provenance).
     let mut args = std::env::args().skip(1);
@@ -158,6 +163,7 @@ where
     F: std::future::Future<Output = Result<(), ModuleError>>,
 {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .on_thread_start(|| thread_protection::protect_current_thread("module runtime"))
         .enable_all()
         .build()
         .map_err(|e| ModuleError::Message(format!("runtime: {e}")))?;

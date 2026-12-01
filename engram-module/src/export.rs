@@ -863,7 +863,10 @@ fn copy_payloads(
     };
     std::thread::scope(|scope| {
         for _ in 0..crate::restore_runtime::source::CLOUD_OBJECT_READS.min(payloads.len()) {
-            scope.spawn(lane);
+            scope.spawn(|| {
+                crate::thread_protection::protect_current_thread("export copy lane");
+                lane()
+            });
         }
     });
     if let Some(error) = failure

@@ -1945,6 +1945,7 @@ impl Drop for RestorePinRelease {
         if let Err(error) = std::thread::Builder::new()
             .name("engram-pin-release".into())
             .spawn(move || {
+                crate::thread_protection::protect_current_thread("restore pin release");
                 if let Err(error) = target.restore_pin_release_on_drop(account_id, pin_id) {
                     eprintln!("engram: restore pin release failed (pin will expire): {error:?}");
                 }

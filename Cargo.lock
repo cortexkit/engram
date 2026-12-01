@@ -2813,12 +2813,13 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.42"
+version = "0.1.60"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40b199a6b0fb717dd866f75049cbbe1ba33ae01fc08dbdb39debf69a13bf0a4c"
+checksum = "3e75591d0d83686a1bb9a17ba0eb3c5043f73df527c01b4b253dfcb7d6f8b9b1"
 dependencies = [
  "libc",
  "rustix",
+ "socket2",
  "tokio",
  "windows-sys 0.61.2",
  "zeroize",

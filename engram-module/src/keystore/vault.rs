@@ -222,6 +222,9 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .thread_name("engram-vault")
+                .on_thread_start(|| {
+                    crate::thread_protection::protect_current_thread("vault runtime")
+                })
                 .enable_all()
                 .build()
                 .map_err(|error| eprintln!("engram: the vault runtime could not start: {error}"))

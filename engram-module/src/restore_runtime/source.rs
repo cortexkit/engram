@@ -37,7 +37,10 @@ pub(crate) fn ordered_cloud_reads<I: Send, R: Send>(
             .into_iter()
             .map(|r| match r {
                 ObjectRead::Ready(result) => ObjectRead::Ready(result),
-                ObjectRead::Cloud(input) => ObjectRead::Cloud(scope.spawn(move || read(input))),
+                ObjectRead::Cloud(input) => ObjectRead::Cloud(scope.spawn(move || {
+                    crate::thread_protection::protect_current_thread("restore object read");
+                    read(input)
+                })),
             })
             .collect();
         pending

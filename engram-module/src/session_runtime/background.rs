@@ -152,6 +152,11 @@ impl VerificationJobs {
                         session,
                         attempt: None,
                     };
+                    // Protect before the job touches any state. Building the
+                    // reservation first means a failed protection panics like
+                    // any failed job: the slot is freed and the session retried
+                    // later, never left marked as running.
+                    crate::thread_protection::protect_current_thread("session verification");
                     let attempt = match job.state.upgrade() {
                         Some(state) if !jobs.stopping() => run_job(&state, &jobs, job.verify),
                         _ => RecoveryAttempt::Deferred(None),
