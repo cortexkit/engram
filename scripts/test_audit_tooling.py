@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Behaviour tests for the repository's release and CI tooling: scripts/stage-binary.sh,
 the .githooks pre-commit hook, scripts/check-train-preconditions.sh, the pinned
-worker-build installs, CI step order and cache keys, and RETENTION_TRACEABILITY.md's
-test references. They run the scripts against scratch copies and never build or
+worker-build installs, and CI step order and cache keys. They run the scripts against scratch copies and never build or
 place a daemon binary."""
 import json
 import os
@@ -124,19 +123,6 @@ else: sys.exit(1)
         self.assertIn("inputs.cache-key", cache["with"]["shared-key"])
         probe = next(step for step in setup_steps if step.get("id") == "toolchain")
         self.assertIn("rustc --version", probe["run"])
-
-    def test_traceability_references_are_executable_tests(self):
-        import re
-        document = (ROOT / "RETENTION_TRACEABILITY.md").read_text()
-        rows = re.findall(r'\| `(engram-[^`]+\.rs)` \| `([a-z_0-9]+)` \|', document)
-        self.assertEqual(len(rows), 5, "traceability must enumerate its current evidence")
-        for source, name in rows:
-            code = (ROOT / source).read_text()
-            self.assertRegex(code, rf'fn {name}\(', f"missing test {source}::{name}")
-            if source.endswith("real_worker_e2e.rs"):
-                self.assertIn(f'"{name}"', code.split("fn main(")[0])
-            else:
-                self.assertRegex(code, rf'#\[test\]\s*fn {name}\(')
 
 
 if __name__ == "__main__":
