@@ -9,7 +9,7 @@ pub(crate) mod tests;
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use engram_core::hub_cut::FRAME_WIRE_LEN;
+use engram_core::hub_cut::{ObjectIndex, FRAME_WIRE_LEN};
 use futures_util::Stream;
 use sha2::{Digest, Sha256};
 
@@ -90,6 +90,43 @@ pub(crate) trait HubObjects: Send + Sync {
     async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError>;
     async fn purge_meta(&self, name: &str) -> Result<(), HubError>;
     async fn stream_info(&self) -> Result<StreamInfo, HubError>;
+}
+
+pub(crate) struct ImportObject {
+    pub(crate) wire_len: u64,
+    pub(crate) frame_count: u64,
+    pub(crate) token: Option<ChunkToken>,
+    pub(crate) chunks: ObjectChunks,
+}
+
+/// Reads the wire frames of a single manifest or stream object. Only hub
+/// objects supply a chunk token; it identifies the same version as the frames.
+#[async_trait]
+pub(crate) trait ImportObjectSource: Send + Sync {
+    async fn get(&self, index: ObjectIndex) -> Result<ImportObject, HubError>;
+}
+
+pub(crate) struct HubImportSource<'a> {
+    pub(crate) hub: &'a dyn HubObjects,
+    pub(crate) cut_id: [u8; 16],
+}
+
+#[async_trait]
+impl ImportObjectSource for HubImportSource<'_> {
+    async fn get(&self, index: ObjectIndex) -> Result<ImportObject, HubError> {
+        let suffix = match index {
+            ObjectIndex::Manifest => "manifest".into(),
+            ObjectIndex::Stream(index) => index.to_string(),
+        };
+        let name = format!("{}/{suffix}", crate::hex16(&self.cut_id));
+        let HubObject { meta, chunks } = self.hub.get(&name).await?;
+        Ok(ImportObject {
+            wire_len: meta.size,
+            frame_count: meta.chunks,
+            token: Some(meta.token),
+            chunks,
+        })
+    }
 }
 
 /// Writes one object in order, keeping at most one frame in flight. Dropping

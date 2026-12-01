@@ -438,7 +438,7 @@ fn publish_stream(
     conn: &rusqlite::Connection,
     id: [u8; 16],
     item: &HubImportItem<'_>,
-    token: &str,
+    token: Option<&str>,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3)
@@ -446,7 +446,9 @@ fn publish_stream(
         params![item.session_ref, item.stream, sql_u64(item.end_offset)?],
     )?;
     raise_sequence_floor(conn, item.session_ref, item.seq_head)?;
-    record_receipt(conn, id, Some(item.index), token)?;
+    if let Some(token) = token {
+        record_receipt(conn, id, Some(item.index), token)?;
+    }
     conn.execute("UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
     conn.execute("UPDATE session_hub_takeover_jobs SET failure_index=NULL,failure_code=NULL,failure_detail=NULL
                   WHERE cut_id=?1 AND failure_code='receiver_disk_full' AND failure_index=?2", params![id, sql_u64(item.index)?])?;
@@ -547,7 +549,7 @@ impl EngramStore {
         self.import_hub_takeover_stream_with_progress(
             id,
             item,
-            token,
+            Some(token),
             max_record_bytes,
             open_stream,
             || {},
@@ -556,12 +558,13 @@ impl EngramStore {
 
     /// Like `import_hub_takeover_stream`, with a notification after a chunk
     /// durably adds records or publishes the stream. Replayed chunks with no
-    /// new rows do not count as progress.
+    /// new rows do not count as progress. Local sources do not supply a token
+    /// and do not record a hub receipt.
     pub fn import_hub_takeover_stream_with_progress<R: Read>(
         &self,
         id: [u8; 16],
         item: &HubImportItem<'_>,
-        token: &str,
+        token: Option<&str>,
         max_record_bytes: usize,
         mut open_stream: impl FnMut() -> std::io::Result<R>,
         mut on_progress: impl FnMut(),

@@ -9,23 +9,23 @@ use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
 use super::{FrameOpener, ObjectIndex, Result, Stop, FRAME_PLAIN_LEN, FRAME_WIRE_LEN};
-use crate::hub_objects::{ChunkToken, HubObject};
+use crate::hub_objects::{ChunkToken, ImportObject};
 
 const FRAME_OVERHEAD: u64 = (FRAME_WIRE_LEN - FRAME_PLAIN_LEN) as u64;
 const DISK_MARGIN: u64 = 16 * 1024 * 1024;
 
 pub(super) struct Download {
-    object: HubObject,
+    object: ImportObject,
     remaining: u64,
     frames: u64,
 }
 
 impl Download {
-    pub(super) fn new(object: HubObject) -> Result<Self> {
-        let size = object.meta.size;
+    pub(super) fn new(object: ImportObject) -> Result<Self> {
+        let size = object.wire_len;
         let frames = size.div_ceil(FRAME_WIRE_LEN as u64);
         if frames == 0
-            || frames != object.meta.chunks
+            || frames != object.frame_count
             || (size - 1) % FRAME_WIRE_LEN as u64 + 1 < FRAME_OVERHEAD
         {
             return Err(Stop::code("verify_failed"));
@@ -46,11 +46,11 @@ impl Download {
     }
 
     pub(super) fn size(&self) -> u64 {
-        self.object.meta.size
+        self.object.wire_len
     }
 
-    pub(super) fn token(&self) -> ChunkToken {
-        self.object.meta.token.clone()
+    pub(super) fn token(&self) -> Option<ChunkToken> {
+        self.object.token.clone()
     }
 
     pub(super) async fn next(&mut self) -> Result<Option<(Vec<u8>, bool)>> {

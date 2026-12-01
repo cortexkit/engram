@@ -2321,12 +2321,14 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    pub fn install_hub_manifest(
+    /// Install verified items and record a receipt only for a hub download.
+    pub fn install_hub_manifest<'a>(
         &self,
         id: [u8; 16],
         manifest: &[HubImportItem<'_>],
-        token: &str,
+        token: impl Into<Option<&'a str>>,
     ) -> Result<HubManifestInstall, EngramStoreError> {
+        let token = token.into();
         let items: Vec<_> = manifest
             .iter()
             .map(|i| CutItem {
@@ -2343,7 +2345,9 @@ impl EngramStore {
             }
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing takeover"))?;
             if job.manifest_verified {
-                record_receipt(conn, id, None, token)?;
+                if let Some(token) = token {
+                    record_receipt(conn, id, None, token)?;
+                }
                 return Ok(HubManifestInstall::Ready);
             }
             for &session in &sessions {
@@ -2390,7 +2394,9 @@ impl EngramStore {
                     conn.execute(&format!("INSERT INTO {table}(cut_id,session_ref) VALUES(?1,?2)"), params![id, session])?;
                 }
             }
-            record_receipt(conn, id, None, token)?;
+            if let Some(token) = token {
+                record_receipt(conn, id, None, token)?;
+            }
             conn.execute("UPDATE session_hub_takeover_jobs SET manifest_verified=1,phase=CASE WHEN ?2=0 THEN 'taken' ELSE phase END WHERE cut_id=?1", params![id, sql_u64(items.len())?])?;
             Ok(HubManifestInstall::Ready)
         })
