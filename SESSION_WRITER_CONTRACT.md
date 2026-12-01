@@ -536,7 +536,8 @@ reports that locally recorded floor, not a cloud confirmation. An empty or
 unknown stream returns floor zero; repeating a discard at the same end succeeds.
 Offsets do not reset: a later `session.admit` continues at the durable end,
 and the running SHA-256 chain resumes from the indexed state saved at the floor.
-No other stream's floor is changed.
+No other stream's floor is changed. Pinned requests and replies are in
+[`contract-samples/session-discard-v1/`](contract-samples/session-discard-v1/).
 
 A discard is local only without backup or on a closed handed-off source. A
 handed-off source still respects its local hub reservations; it does not wait

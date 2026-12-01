@@ -1774,6 +1774,9 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    mod discard_samples {
+        include!("session_door/discard_samples.rs");
+    }
     mod offsets_watch_tests {
         include!("session_door/offsets_watch_tests.rs");
     }
