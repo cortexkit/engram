@@ -2625,9 +2625,10 @@ mod tests {
     fn s15_backfills_only_outstanding_work_and_preserves_cut_rows() {
         let dir = TestStore::new("backfill");
         let descriptor = dir.descriptor();
+        let version = HUB_WORK_MIGRATION.version;
         let legacy = EngramStore::open_with_chain(
             &descriptor,
-            &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 69)],
+            &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < version)],
         )
         .unwrap();
         let cases = [
@@ -2691,7 +2692,12 @@ mod tests {
             .unwrap();
         drop(legacy);
 
-        let migrated = EngramStore::open(&descriptor).unwrap();
+        // The backfill preserves even route='cloud' rows; later migrations can remove them.
+        let migrated = EngramStore::open_with_chain(
+            &descriptor,
+            &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= version)],
+        )
+        .unwrap();
         assert_hub_work(&migrated);
         for (id, row) in original {
             assert_eq!(migrated.session_cut(id).unwrap(), Some(row));

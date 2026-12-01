@@ -895,15 +895,23 @@ fn overdue_legacy_tasks_do_not_spin_the_real_alarm() {
 
 #[test]
 fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
+    const RETIRED_CUT_RECEIPTS: &str = "v2_cut_receipts";
     let h = harness();
     let mut a = Account::new(&h);
     let inventory = a.fixture(json!({"action":"init"}));
     assert_backup_inventory(&inventory);
+    // The wipe inventory keeps this entry so saved table indexes stay stable.
+    // A new account has no such table to seed or count.
+    let emptied = inventory["emptied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|table| table.as_str() != Some(RETIRED_CUT_RECEIPTS));
     let erased = inventory["backup"]
         .as_array()
         .unwrap()
         .iter()
-        .chain(inventory["emptied"].as_array().unwrap())
+        .chain(emptied)
         .chain(inventory["v3"].as_array().unwrap())
         .map(|v| v.as_str().unwrap().to_string())
         .collect::<Vec<_>>();
@@ -913,6 +921,10 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     let mut kept = Vec::new();
     for table in tables.as_array().unwrap() {
         let name = table["name"].as_str().unwrap();
+        assert_ne!(
+            name, RETIRED_CUT_RECEIPTS,
+            "new accounts have no cut receipts"
+        );
         if matches!(name, "v2_tasks" | "v2_registers") {
             continue;
         }
