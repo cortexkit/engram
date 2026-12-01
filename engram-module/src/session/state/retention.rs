@@ -609,8 +609,10 @@ fn plan_step<W: WalSource, U: TailUploader>(
     // leaves a legacy successor, retain the run's last slab (now summarized).
     // Revisit it next time so a partial leaf does not strand eligible history.
     let mut successor_has_summary = if request.release_open {
-        // Signed stream ends anchor a trailing gap after the open history is
-        // released. Legacy entries encountered below still need an anchor.
+        // A discard releases the open slab, so no slab follows the last removed
+        // run. The commit's signed per-stream end offsets then mark where that
+        // removed run stops, so the run counts as anchored. Legacy entries met
+        // further down still need a following summarized slab.
         true
     } else if let Some(reference) = &state.history.open_leaf {
         read_index_with_summaries(target, ks, reference, Level::Leaf, None)?
