@@ -1,0 +1,13 @@
+{
+  "method": "session.discard",
+  "observed": {
+    "archiveByteIdentical": true,
+    "archiveRestored": true,
+    "cloudRequests": 0
+  },
+  "reply": {
+    "result": {
+      "floor": 22
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "method": "archive.ticket",
+  "reply": {
+    "code": "archive_protection_unavailable",
+    "message": "archive protection unavailable"
+  }
+}

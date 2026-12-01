@@ -1,0 +1,9 @@
+{
+  "method": "archive.list",
+  "reply": {
+    "result": {
+      "archives": [],
+      "protection": "password"
+    }
+  }
+}

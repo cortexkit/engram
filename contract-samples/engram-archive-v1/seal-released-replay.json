@@ -1,0 +1,15 @@
+{
+  "method": "cut.seal",
+  "reply": {
+    "result": {
+      "archive": {
+        "state": "written"
+      },
+      "cancelledFloors": [],
+      "handoff": {
+        "state": "expiring"
+      },
+      "state": "released"
+    }
+  }
+}

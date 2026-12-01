@@ -1,0 +1,18 @@
+{
+  "method": "cut.status",
+  "reply": {
+    "result": {
+      "state": "sealed",
+      "takeover": {
+        "manifestVerified": true,
+        "state": "taken",
+        "streams": [
+          {
+            "index": 0,
+            "state": "imported"
+          }
+        ]
+      }
+    }
+  }
+}

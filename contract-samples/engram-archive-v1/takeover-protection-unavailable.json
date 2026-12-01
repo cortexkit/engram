@@ -1,0 +1,7 @@
+{
+  "method": "cut.takeover",
+  "reply": {
+    "code": "archive_protection_unavailable",
+    "message": "archive_protection_unavailable"
+  }
+}

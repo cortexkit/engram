@@ -1,0 +1,7 @@
+{
+  "method": "cut.seal",
+  "reply": {
+    "code": "id_reused",
+    "message": "id_reused"
+  }
+}

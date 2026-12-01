@@ -1,0 +1,7 @@
+{
+  "method": "cut.release",
+  "reply": {
+    "code": "archive_not_written",
+    "message": "archive_not_written"
+  }
+}

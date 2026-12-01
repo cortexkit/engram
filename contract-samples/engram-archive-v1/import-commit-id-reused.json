@@ -1,0 +1,7 @@
+{
+  "method": "archive.import_commit",
+  "reply": {
+    "code": "id_reused",
+    "message": "The caller key is bound to another size, or the final archive ID has a different owner."
+  }
+}

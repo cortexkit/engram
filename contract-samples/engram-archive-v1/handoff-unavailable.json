@@ -1,0 +1,12 @@
+{
+  "method": "cut.handoff",
+  "reply": {
+    "code": "hub_cut_step_unavailable",
+    "detail": {
+      "detail": {
+        "method": "cut.handoff"
+      }
+    },
+    "message": "hub_cut_step_unavailable"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "method": "cut.accept",
+  "reply": {
+    "code": "cut_takeover_closed",
+    "message": "cut_takeover_closed"
+  }
+}

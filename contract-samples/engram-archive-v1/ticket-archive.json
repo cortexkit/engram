@@ -1,0 +1,8 @@
+{
+  "method": "archive.ticket",
+  "reply": {
+    "result": {
+      "ticket": "<ticket>"
+    }
+  }
+}

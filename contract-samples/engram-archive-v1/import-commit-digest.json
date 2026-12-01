@@ -1,0 +1,10 @@
+{
+  "method": "archive.import_commit",
+  "reply": {
+    "code": "invalid_request",
+    "detail": {
+      "reason": "digest"
+    },
+    "message": "archive import request refused"
+  }
+}

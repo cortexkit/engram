@@ -1,0 +1,7 @@
+{
+  "method": "cut.abort",
+  "reply": {
+    "code": "cut_handoff_started",
+    "message": "cut_handoff_started"
+  }
+}

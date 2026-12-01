@@ -1,0 +1,16 @@
+{
+  "method": "cut.read",
+  "reply": {
+    "result": {
+      "author": "00000000000000000000000000000000",
+      "items": [
+        {
+          "digest": "43977bb75f2791966106797253f2350fdaac97792f7e0e5155dc1c768dca15bf",
+          "endOffset": 22,
+          "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+          "stream": "reserved:entorhinal"
+        }
+      ]
+    }
+  }
+}

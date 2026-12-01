@@ -1,0 +1,7 @@
+{
+  "method": "cut.takeover",
+  "reply": {
+    "code": "receiver_disk_full",
+    "message": "receiver_disk_full"
+  }
+}

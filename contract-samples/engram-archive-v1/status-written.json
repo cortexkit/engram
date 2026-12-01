@@ -1,0 +1,14 @@
+{
+  "method": "cut.status",
+  "reply": {
+    "result": {
+      "archive": {
+        "state": "written"
+      },
+      "handoff": {
+        "state": "not_started"
+      },
+      "state": "sealed"
+    }
+  }
+}

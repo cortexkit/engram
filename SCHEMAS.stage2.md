@@ -442,6 +442,63 @@ appears only where the OS has no provider, and then `value` is always
 `unknown`. An unknown network class is still treated as unmetered for
 uploading, so a missing answer never stops a scheduled upload on its own.
 
+## Agent archives
+
+These management operations require a local operator route; they cannot be
+relayed. Archive IDs are 32 lowercase hex digits. The archive folder is
+excluded from cloud backup, so use the read and import operations to make
+and transfer a separate copy. See the [v1 reply samples](contract-samples/engram-archive-v1/)
+and [archive refusals](SESSION_WRITER_CONTRACT.md#archive-management-refusals).
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `archive.ticket` | `{purpose: "archive", password}` or `{purpose: "restore", archiveId, password}` | `{ticket}` when saving; `{ticket, label}` when restoring |
+| `archive.list` | `{}` | `{protection, archives: [{archiveId, createdAt, size, protection, spent, locked, label?, reason?}]}` |
+| `archive.read` | `{archiveId, offset, length}` | `{bytes, totalSize, sha256}` |
+| `archive.import_begin` | `{callerKey, size}` | `{uploadId}` |
+| `archive.import_append` | `{uploadId, offset, bytes}` | `{landed}` |
+| `archive.import_status` | `{uploadId}` | `{landed, size, state}` |
+| `archive.import_commit` | `{uploadId, sha256}` | `{archiveId}` |
+| `archive.delete` | `{archiveId}` | `{}` |
+
+An archive ticket is a bearer secret (64 lowercase hex digits). It binds on
+its first admitted cut, expires after 15 minutes unused and is dropped when
+the cut releases or aborts, or when Engram restarts. A computer with backup
+uses account keys to save an archive and cannot request a password archive
+ticket. A restore ticket is for a specific password archive and returns the
+decrypted label `{agentId, name, computerName, avatarFingerprint?,
+participants: [{module, format}]}`. Supplying the wrong password refuses
+`archive_unreadable` with `detail.reason: "password"`.
+
+In `archive.list`, the envelope's `protection` is the kind this computer
+would write (`account_keys` or `password`). Rows are ordered by `createdAt`
+(Unix milliseconds) descending and then by `archiveId` ascending. Only a
+published archive has a row. A readable account-key row has `locked: false`
+and `label`; a locked row has no label and a `reason` of `password`,
+`protection_unavailable`, `account` or `damaged`. Missing files and size
+mismatches list as `damaged`. Listing checks the header and, for an unlocked
+row, its manifest; it does not verify stream frames. `spent` marks a prior
+restore acceptance, not a prohibition on restoring again.
+
+Offsets and lengths count raw bytes; `bytes` is lowercase hex. A read returns
+at most 1 MiB per call, clamps at the file end and returns empty `bytes` for
+`offset == totalSize`. An offset past the end or a length above the cap is
+invalid. Check the reassembled file against `sha256` (64 lowercase hex digits
+over the entire ciphertext file).
+
+Begin an import with a caller-chosen idempotency key and the full byte size.
+Repeating that key and size returns the same `uploadId` (32 lowercase hex
+digits); changing the size refuses `id_reused`. Append up to 1 MiB of raw bytes
+per call. Appending at `landed` or overlapping with matching bytes can extend
+the landed prefix; an exact replay does not duplicate bytes. Status reports
+`open`, `publishing` or `committed`. Commit verifies the declared size,
+ciphertext hash and header, then publishes the file. An identical re-import
+keeps the existing record and its `spent` flag; a different file under the same
+archive ID refuses `id_reused`. A committed upload replays its archive ID
+without publishing again. Idle open uploads expire after 24 hours; committed
+uploads do not expire. Delete refuses `archive_in_use` while a writing or
+restore cut still references the archive and has not aborted or released.
+
 ## Agent identity and records
 
 Entorhinal stores its identity log and records in the shared hub. Engram no

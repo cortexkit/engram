@@ -1,0 +1,8 @@
+{
+  "method": "archive.import_append",
+  "reply": {
+    "result": {
+      "landed": 5
+    }
+  }
+}

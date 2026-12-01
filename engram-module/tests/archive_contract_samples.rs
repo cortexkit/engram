@@ -1,0 +1,1649 @@
+//! Capture archive replies at the production module's wire boundary.
+
+mod support;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use engram_core::{
+    archive_file::{write_archive, ArchiveManifest, ArchiveReader, Protection, SealProtection},
+    wire_hex,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
+use subc_transport::{read_frame, write_frame};
+use tokio::{net::TcpStream, time::Instant};
+
+const WAIT: Duration = Duration::from_secs(30);
+const PASSWORD: &str = "ckagent-v1-fixture-password";
+const ACCOUNT_VECTOR: &[u8] =
+    include_bytes!("../../engram-core/tests/fixtures/archive-v1/account_keys.ckagent");
+const PASSWORD_VECTOR: &[u8] =
+    include_bytes!("../../engram-core/tests/fixtures/archive-v1/password.ckagent");
+const UNKNOWN_TICKET: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const SESSION: &str = "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c";
+const STREAM: &str = "reserved:entorhinal";
+const PAYLOAD: &[u8] = b"archived conversation\n";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn id(n: u8) -> String {
+    hex(&[n; 16])
+}
+
+fn label() -> Value {
+    json!({
+        "agentId":"casey", "name":"Casey", "computerName":"Desk",
+        "avatarFingerprint":"fixture-avatar",
+        "participants":[{"module":"entorhinal", "format":"agent/1"}],
+    })
+}
+
+#[derive(Default)]
+struct Samples(BTreeMap<String, Value>);
+
+impl Samples {
+    fn save(&mut self, name: &str, method: &str, mut reply: Value) {
+        if let Some(result) = reply.get_mut("result") {
+            // Only archive.read bytes are ciphertext. In particular, keep the
+            // source digest, offsets and plaintext bytes of session.read.
+            for (field, placeholder) in [
+                ("ticket", "<ticket>"),
+                ("uploadId", "<upload-id>"),
+                ("sha256", "<ciphertext-sha256>"),
+            ] {
+                if let Some(value) = result.get_mut(field) {
+                    *value = json!(placeholder);
+                }
+            }
+            if method == "archive.read" && result["bytes"] != "" {
+                result["bytes"] = json!("<ciphertext-bytes>");
+            }
+            for field in ["cutId", "sourceCutId", "archiveId"] {
+                if let Some(value) = result.get_mut(field) {
+                    normalize_id(value);
+                }
+            }
+            if let Some(rows) = result.get_mut("archives").and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(value) = row.get_mut("archiveId") {
+                        normalize_id(value);
+                    }
+                    if let Some(value) = row.get_mut("createdAt") {
+                        *value = json!(0);
+                    }
+                }
+            }
+        }
+        assert!(
+            self.0
+                .insert(
+                    format!("{name}.json"),
+                    json!({"method":method, "reply":reply})
+                )
+                .is_none(),
+            "duplicate sample {name}"
+        );
+    }
+
+    fn observe_discard(&mut self, cloud_requests: [usize; 2]) {
+        for (stage, requests) in ["before", "after"].into_iter().zip(cloud_requests) {
+            let name = format!("discard-{stage}-release.json");
+            self.0.get_mut(&name).unwrap()["observed"] = json!({
+                "cloudRequests": requests, "archiveByteIdentical": true, "archiveRestored": true,
+            });
+        }
+    }
+
+    fn check(self) {
+        // Write the observed set elsewhere when updating. The test never
+        // overwrites a checked-in sample or accepts one as input to a request.
+        if let Some(path) = std::env::var_os("ENGRAM_ARCHIVE_SAMPLE_OUTPUT") {
+            fs::write(path, serde_json::to_string_pretty(&self.0).unwrap()).unwrap();
+            return;
+        }
+        let directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../contract-samples/engram-archive-v1");
+        let checked_in: BTreeMap<_, Value> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            // The disk-admission sample uses a Unix sparse file fixture.
+            .filter(|entry| cfg!(unix) || entry.file_name() != "takeover-disk-full.json")
+            .map(|entry| {
+                (
+                    entry.file_name().into_string().unwrap(),
+                    serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            self.0.keys().collect::<Vec<_>>(),
+            checked_in.keys().collect::<Vec<_>>()
+        );
+        for (name, reply) in self.0 {
+            assert_eq!(reply, checked_in[&name], "contract sample {name}");
+        }
+    }
+}
+
+fn normalize_id(value: &mut Value) {
+    let raw = value
+        .as_str()
+        .and_then(wire_hex::decode::<16>)
+        .expect("wire id");
+    assert!(raw.iter().all(|byte| *byte == raw[0]), "unknown fixture id");
+    *value = json!(format!("<id-{:02x}>", raw[0]));
+}
+
+struct Route(TcpStream, (u16, u32));
+
+impl Route {
+    async fn call(&mut self, method: &str, params: Value, refusal: Option<&str>) -> Value {
+        let frame = support::route_request_with(
+            &mut self.0,
+            self.1,
+            100,
+            json!({"method":method, "params":params}),
+            WAIT,
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        if let Some(code) = refusal {
+            assert_eq!(frame.header.ty, FrameType::Error, "{method}: {body}");
+            assert_eq!(body["code"], code, "{method}: {body}");
+        } else {
+            assert_eq!(frame.header.ty, FrameType::Response, "{method}: {body}");
+        }
+        body
+    }
+
+    async fn sample(
+        &mut self,
+        samples: &mut Samples,
+        name: &str,
+        method: &str,
+        params: Value,
+        refusal: Option<&str>,
+    ) -> Value {
+        let reply = self.call(method, params, refusal).await;
+        samples.save(name, method, reply.clone());
+        reply
+    }
+
+    async fn await_status(&mut self, cut: &str, at: &str, wanted: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let reply = self.call("cut.status", json!({"cutId":cut}), None).await;
+            if reply.pointer(at).is_some_and(|value| value == wanted) {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "waiting for {wanted}: {reply}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+struct Device {
+    mgmt: Route,
+    door: Route,
+    module: support::ModuleProcess,
+    daemon: support::TestDaemon,
+    _participant: subc_daemon::SupervisedModule,
+    identity: Value,
+}
+
+impl Device {
+    async fn start(worker_url: Option<&str>) -> Self {
+        let handle = subc_daemon::SupervisorHandle::new();
+        let daemon = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
+        if let Some(worker_url) = worker_url {
+            daemon.write_startup_settings(json!({"workerUrl":worker_url}));
+        }
+        let (participant, identity) = participant(&daemon, &handle, "entorhinal").await;
+        let (daemon, module, stream, route) = support::open_route_on(daemon).await;
+        let door = open_route(&daemon, &identity, "session-door").await;
+        Self {
+            mgmt: Route(stream, route),
+            door,
+            module,
+            daemon,
+            _participant: participant,
+            identity,
+        }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.daemon.temp_dir.join("data/cortexkit/engram")
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(self.home().join("store.db")).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db
+    }
+
+    fn file(&self, n: u8) -> PathBuf {
+        self.home()
+            .join("archives")
+            .join(format!("{}.ckagent", id(n)))
+    }
+
+    async fn restart(self) -> Self {
+        let (module, stream, route) =
+            support::crash_and_restart_engram_route(&self.daemon, self.module).await;
+        let door = open_route(&self.daemon, &self.identity, "session-door").await;
+        Self {
+            mgmt: Route(stream, route),
+            door,
+            module,
+            ..self
+        }
+    }
+}
+
+async fn open_route(daemon: &support::TestDaemon, identity: &Value, service: &str) -> Route {
+    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
+    let target = if service == "management" {
+        json!({"kind":"management_surface", "module_id":"engram"})
+    } else {
+        json!({"kind":"internal_service", "module_id":"engram", "service_id":service})
+    };
+    let frame = support::control_rpc(
+        &mut stream,
+        1,
+        json!({
+            "op":"route.open", "target":target, "consumer_identity":identity,
+            "identity":BindIdentity::new("archive-samples", "session-1"),
+        }),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+    Route(
+        stream,
+        (
+            body["route_channel"].as_u64().unwrap() as u16,
+            body["route_epoch"].as_u64().unwrap() as u32,
+        ),
+    )
+}
+
+async fn participant(
+    daemon: &support::TestDaemon,
+    handle: &subc_daemon::SupervisorHandle,
+    module: &str,
+) -> (subc_daemon::SupervisedModule, Value) {
+    let mailbox = daemon.temp_dir.join(format!("{module}.identity"));
+    let logs = daemon.temp_dir.join("archive-sample-participants");
+    let child = support::test_supervisor(
+        daemon.registry.clone(),
+        subc_daemon::RestartPolicy::new(0, Duration::from_millis(50)),
+    )
+    .with_handle(handle.clone())
+    .with_connection_file_path(&daemon.connection_file_path)
+    .with_capture_logs_dir(&logs)
+    .spawn(subc_daemon::ModuleSpec {
+        module_id: module.into(),
+        program: std::env::current_exe().unwrap(),
+        args: vec![
+            "--exact".into(),
+            "archive_sample_participant".into(),
+            "--ignored".into(),
+            "--".into(),
+        ],
+        env: vec![
+            ("ARCHIVE_SAMPLE_MODULE".into(), module.into()),
+            (
+                "ARCHIVE_SAMPLE_DAEMON".into(),
+                daemon.connection_file_path.display().to_string(),
+            ),
+            (
+                "ARCHIVE_SAMPLE_IDENTITY".into(),
+                mailbox.display().to_string(),
+            ),
+        ],
+        reserved: true,
+        reserved_prefixes: vec![],
+        protocol: Default::default(),
+        overlap: Default::default(),
+        script: None,
+        carry_containment: false,
+    })
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let identity = loop {
+        if let Ok(bytes) = fs::read(&mailbox) {
+            break serde_json::from_slice(&bytes).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{module} did not register: {}\n{}",
+            fs::read_to_string(logs.join(format!("{module}.stdout.log"))).unwrap_or_default(),
+            fs::read_to_string(logs.join(format!("{module}.stderr.log"))).unwrap_or_default(),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    (child, identity)
+}
+
+#[tokio::test]
+#[ignore = "subprocess that registers a daemon-attested route caller for the sample test"]
+async fn archive_sample_participant() {
+    let Some(module) = std::env::var_os("ARCHIVE_SAMPLE_MODULE") else {
+        return;
+    };
+    let module = module.into_string().unwrap();
+    let nonce = subc_os::launch_nonce::launch_nonce().unwrap().unwrap();
+    let path = PathBuf::from(std::env::var_os("ARCHIVE_SAMPLE_DAEMON").unwrap());
+    let mut conn = support::connect_consumer(&path).await;
+    let hello = subc_protocol::ModuleHelloBody {
+        manifest: subc_protocol::manifest::ModuleManifest::builder(&module, "0.1.0")
+            .protocol_ver(PROTOCOL_VERSION)
+            .build(),
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: None,
+        launch_nonce: Some(nonce.value().into()),
+    };
+    write_frame(
+        &mut conn,
+        &Frame::build(
+            FrameType::Hello,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut conn).await.unwrap().unwrap().header.ty,
+        FrameType::HelloAck
+    );
+    let identity = PathBuf::from(std::env::var_os("ARCHIVE_SAMPLE_IDENTITY").unwrap());
+    let pending = identity.with_extension("pending");
+    fs::write(
+        &pending,
+        serde_json::to_vec(
+            &json!({"kind":"module", "module_id":module, "launch_nonce":nonce.value()}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::rename(pending, identity).unwrap();
+    while let Ok(Some(frame)) = read_frame(&mut conn).await {
+        let Ok(value) = serde_json::from_slice::<Value>(&frame.body) else {
+            continue;
+        };
+        if frame.header.ty == FrameType::Request && value["op"] == "health.check" {
+            let response = Frame::build(
+                FrameType::Response,
+                frame.header.flags,
+                0,
+                0,
+                frame.header.corr,
+                br#"{"status":"healthy"}"#.to_vec(),
+            )
+            .unwrap();
+            write_frame(&mut conn, &response).await.unwrap();
+        }
+    }
+}
+
+fn seal(cut: u8, ticket: Option<&Value>, items: Value) -> Value {
+    let mut params = json!({"cutId":id(cut), "items":items, "archive":{"label":label()}});
+    if let Some(ticket) = ticket {
+        params["archive"]["ticket"] = ticket.clone();
+    }
+    params
+}
+
+fn takeover(cut: u8, archive: u8, ticket: Option<&Value>) -> Value {
+    let mut params = json!({"cutId":id(cut), "archive":{"archiveId":id(archive)}});
+    if let Some(ticket) = ticket {
+        params["archive"]["ticket"] = ticket.clone();
+    }
+    params
+}
+
+fn restore_ticket(archive: u8, password: &str) -> Value {
+    json!({"purpose":"restore", "archiveId":id(archive), "password":password})
+}
+
+fn issued_ticket(reply: &Value) -> &Value {
+    let ticket = &reply["result"]["ticket"];
+    assert!(ticket.as_str().and_then(wire_hex::decode::<32>).is_some());
+    ticket
+}
+
+fn seed_empty_cut(db: &rusqlite::Connection, n: u8, local: bool) {
+    let author = [0_u8; 16];
+    let cut_id = [n; 16];
+    let row = json!({
+        "cut_id":cut_id, "items":engram_core::cut::encode_items(&[]).unwrap(),
+        "digest":engram_core::cut::items_digest(&[]).unwrap(), "author":author,
+        "local":local, "state":"pending", "publish_sent":false, "fenced":local,
+        "abort_requested":false, "failure":null, "handoff":{}, "takeover":{},
+    });
+    db.execute(
+        "INSERT INTO session_cuts (cut_id,data,route,receiver) VALUES (?1,?2,'hub',?3)",
+        rusqlite::params![
+            [n; 16],
+            serde_json::to_vec(&row).unwrap(),
+            (!local).then_some(author)
+        ],
+    )
+    .unwrap();
+}
+
+async fn source_samples(
+    device: &mut Device,
+    samples: &mut Samples,
+    cloud: &AtomicUsize,
+) -> (Vec<u8>, [usize; 2]) {
+    let cut = json!({"cutId":id(0x10)});
+    let archive_ticket = json!({"purpose":"archive", "password":PASSWORD});
+    let ticket_reply = device
+        .mgmt
+        .sample(
+            samples,
+            "ticket-archive",
+            "archive.ticket",
+            archive_ticket,
+            None,
+        )
+        .await;
+    let ticket = issued_ticket(&ticket_reply);
+    device
+        .door
+        .sample(
+            samples,
+            "seal-protection-unavailable",
+            "cut.seal",
+            seal(0x10, None, json!([])),
+            Some("archive_protection_unavailable"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "seal-ticket-unknown",
+            "cut.seal",
+            seal(0x10, Some(&json!(UNKNOWN_TICKET)), json!([])),
+            Some("archive_ticket_unknown"),
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "list-before-written",
+            "archive.list",
+            json!({}),
+            None,
+        )
+        .await;
+
+    // A stored job that has not been queued lets us observe the pending
+    // contract without racing the file writer on a fast filesystem.
+    let db = device.db();
+    let pinned_label = serde_json::to_string(
+        &serde_json::from_value::<engram_core::archive_file::ArchiveLabel>(label()).unwrap(),
+    )
+    .unwrap();
+    for (n, name, failure) in [
+        (0x11, "status-writing", None),
+        (0x12, "status-write-disk-full", Some(("disk_full", None))),
+        (
+            0x13,
+            "status-write-fsync-failed",
+            Some(("verify_failed", Some("fsync"))),
+        ),
+        (
+            0x14,
+            "status-write-interrupted",
+            Some(("interrupted", None)),
+        ),
+        (
+            0x15,
+            "status-write-account-changed",
+            Some(("interrupted", Some("account"))),
+        ),
+    ] {
+        seed_empty_cut(&db, n, true);
+        let (state, code, detail) = match failure {
+            Some((code, detail)) => ("failed", Some(code), detail),
+            None => ("writing", None, None),
+        };
+        db.execute(
+            "INSERT INTO session_archive_jobs (cut_id,protection,ticket_fingerprint,label_json,created_at,state,failure_code,failure_detail)
+             VALUES (?1,'password',?2,?3,1,?4,?5,?6)",
+            rusqlite::params![[n; 16], Sha256::digest([0; 32]).as_slice(), pinned_label, state, code, detail],
+        ).unwrap();
+        let pending = json!({"cutId":id(n)});
+        device
+            .door
+            .sample(samples, name, "cut.status", pending.clone(), None)
+            .await;
+        if failure.is_none() {
+            device
+                .door
+                .sample(
+                    samples,
+                    "seal-writing-replay",
+                    "cut.seal",
+                    seal(n, Some(&json!(UNKNOWN_TICKET)), json!([])),
+                    None,
+                )
+                .await;
+            device
+                .door
+                .sample(
+                    samples,
+                    "release-not-written",
+                    "cut.release",
+                    pending.clone(),
+                    Some("archive_not_written"),
+                )
+                .await;
+            device
+                .door
+                .sample(
+                    samples,
+                    "handoff-unavailable",
+                    "cut.handoff",
+                    pending.clone(),
+                    Some("hub_cut_step_unavailable"),
+                )
+                .await;
+        }
+        device.door.call("cut.abort", pending, None).await;
+    }
+    drop(db);
+
+    device
+        .door
+        .call(
+            "session.admit",
+            json!({"sessionRef":SESSION, "fromOffset":0, "bytes":hex(PAYLOAD)}),
+            None,
+        )
+        .await;
+    let items = json!([{"sessionRef":SESSION, "stream":STREAM, "endOffset":PAYLOAD.len(), "digest":hex(&Sha256::digest(PAYLOAD))}]);
+    let request = seal(0x10, Some(ticket), items);
+    device.door.call("cut.seal", request.clone(), None).await;
+    let written = device
+        .door
+        .await_status(&id(0x10), "/result/archive/state", "written")
+        .await;
+    samples.save("status-written", "cut.status", written);
+    let original_file = fs::read(device.file(0x10)).unwrap();
+    let discard = json!({"sessionRef":SESSION});
+    let start = cloud.load(Ordering::SeqCst);
+    device
+        .door
+        .sample(
+            samples,
+            "discard-before-release",
+            "session.discard",
+            discard.clone(),
+            Some("trim_cut_reserved"),
+        )
+        .await;
+    let cloud_before = cloud.load(Ordering::SeqCst);
+    assert_eq!(
+        fs::read(device.file(0x10)).unwrap(),
+        original_file,
+        "discard changed the unreleased archive"
+    );
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-source-not-released",
+            "cut.takeover",
+            takeover(0x33, 0x10, None),
+            Some("archive_not_found"),
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "delete-in-use",
+            "archive.delete",
+            json!({"archiveId":id(0x10)}),
+            Some("archive_in_use"),
+        )
+        .await;
+    let mut changed = request.clone();
+    changed["archive"]["label"]["name"] = json!("Renamed");
+    device
+        .door
+        .sample(
+            samples,
+            "seal-id-reused",
+            "cut.seal",
+            changed,
+            Some("id_reused"),
+        )
+        .await;
+    let released = device
+        .door
+        .sample(samples, "release-archive", "cut.release", cut.clone(), None)
+        .await;
+    assert_eq!(
+        released,
+        device.door.call("cut.release", cut.clone(), None).await
+    );
+    let settled = device
+        .door
+        .await_status(&id(0x10), "/result/handoff/state", "expiring")
+        .await;
+    samples.save("status-released", "cut.status", settled);
+    // Release queues handoff settlement. Observe discard after the local
+    // handoff reaches its terminal state, not while that job is still pending.
+    let after_start = cloud.load(Ordering::SeqCst);
+    let discarded = device
+        .door
+        .sample(
+            samples,
+            "discard-after-release",
+            "session.discard",
+            discard,
+            None,
+        )
+        .await;
+    assert_eq!(discarded["result"]["floor"], PAYLOAD.len());
+    let cloud_after = cloud.load(Ordering::SeqCst);
+    device
+        .door
+        .sample(samples, "seal-released-replay", "cut.seal", request, None)
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "abort-after-release",
+            "cut.abort",
+            cut,
+            Some("cut_handoff_started"),
+        )
+        .await;
+
+    let bytes = fs::read(device.file(0x10)).unwrap();
+    assert_eq!(bytes, original_file, "discard changed the released archive");
+    let size = bytes.len() as u64;
+    let read = |offset, length| json!({"archiveId":id(0x10), "offset":offset, "length":length});
+    let first = device
+        .mgmt
+        .sample(samples, "read-chunk", "archive.read", read(0, 5), None)
+        .await;
+    let tail = device
+        .mgmt
+        .sample(samples, "read-clamped", "archive.read", read(5, size), None)
+        .await;
+    let eof = device
+        .mgmt
+        .sample(samples, "read-eof", "archive.read", read(size, 10), None)
+        .await;
+    let reassembled = [
+        first["result"]["bytes"].as_str().unwrap(),
+        tail["result"]["bytes"].as_str().unwrap(),
+    ]
+    .concat();
+    assert_eq!(reassembled, hex(&bytes));
+    assert_eq!(eof["result"]["bytes"], "");
+    for response in [first, tail, eof] {
+        assert_eq!(response["result"]["sha256"], hex(&Sha256::digest(&bytes)));
+    }
+    device
+        .mgmt
+        .sample(
+            samples,
+            "read-past-eof",
+            "archive.read",
+            read(size + 1, 0),
+            Some("invalid_request"),
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "read-too-large",
+            "archive.read",
+            read(0, 1_048_577),
+            Some("invalid_request"),
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "read-not-found",
+            "archive.read",
+            json!({"archiveId":id(0x99), "offset":0, "length":1}),
+            Some("archive_not_found"),
+        )
+        .await;
+    (bytes, [cloud_before - start, cloud_after - after_start])
+}
+
+async fn import(route: &mut Route, key: &str, bytes: &[u8]) -> Value {
+    let begun = route
+        .call(
+            "archive.import_begin",
+            json!({"callerKey":key, "size":bytes.len()}),
+            None,
+        )
+        .await;
+    let upload = &begun["result"]["uploadId"];
+    route
+        .call(
+            "archive.import_append",
+            json!({"uploadId":upload, "offset":0, "bytes":hex(bytes)}),
+            None,
+        )
+        .await;
+    json!({"uploadId":upload, "sha256":hex(&Sha256::digest(bytes))})
+}
+
+async fn import_samples(route: &mut Route, samples: &mut Samples, bytes: &[u8]) {
+    let size = bytes.len();
+    let params = json!({"callerKey":"restore-copy", "size":size});
+    let begun = route
+        .sample(
+            samples,
+            "import-begin",
+            "archive.import_begin",
+            params.clone(),
+            None,
+        )
+        .await;
+    let upload = &begun["result"]["uploadId"];
+    assert!(upload.as_str().and_then(wire_hex::decode::<16>).is_some());
+    assert_eq!(
+        route
+            .call("archive.import_begin", params.clone(), None)
+            .await,
+        begun
+    );
+    route
+        .sample(
+            samples,
+            "import-begin-id-reused",
+            "archive.import_begin",
+            json!({"callerKey":"restore-copy", "size":size + 1}),
+            Some("id_reused"),
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-begin-disk-full",
+            "archive.import_begin",
+            json!({"callerKey":"no-space", "size":u64::MAX}),
+            Some("receiver_disk_full"),
+        )
+        .await;
+    let append =
+        |offset: usize, bytes: &str| json!({"uploadId":upload, "offset":offset, "bytes":bytes});
+    let status = json!({"uploadId":upload});
+    route
+        .sample(
+            samples,
+            "import-status-open",
+            "archive.import_status",
+            status.clone(),
+            None,
+        )
+        .await;
+    let commit = json!({"uploadId":upload, "sha256":hex(&Sha256::digest(bytes))});
+    route
+        .sample(
+            samples,
+            "import-commit-incomplete",
+            "archive.import_commit",
+            commit.clone(),
+            Some("invalid_request"),
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-append-gap",
+            "archive.import_append",
+            append(1, "00"),
+            Some("invalid_request"),
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-append-too-large",
+            "archive.import_append",
+            append(0, &"00".repeat(1_048_577)),
+            Some("invalid_request"),
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-append-past-size",
+            "archive.import_append",
+            append(size, "00"),
+            Some("invalid_request"),
+        )
+        .await;
+    let prefix = append(0, &hex(&bytes[..5]));
+    let appended = route
+        .sample(
+            samples,
+            "import-append",
+            "archive.import_append",
+            prefix.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(
+        route.call("archive.import_append", prefix, None).await,
+        appended
+    );
+    route
+        .sample(
+            samples,
+            "import-append-conflict",
+            "archive.import_append",
+            append(0, &hex(&[bytes[0] ^ 1])),
+            Some("invalid_request"),
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-append-overlap",
+            "archive.import_append",
+            append(2, &hex(&bytes[2..])),
+            None,
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-commit-digest",
+            "archive.import_commit",
+            json!({"uploadId":upload, "sha256":"00".repeat(32)}),
+            Some("invalid_request"),
+        )
+        .await;
+    let committed = route
+        .sample(
+            samples,
+            "import-commit",
+            "archive.import_commit",
+            commit.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(
+        route.call("archive.import_commit", commit, None).await,
+        committed
+    );
+    assert_eq!(
+        route.call("archive.import_begin", params, None).await,
+        begun
+    );
+    route
+        .sample(
+            samples,
+            "import-status-committed",
+            "archive.import_status",
+            status,
+            None,
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-append-committed",
+            "archive.import_append",
+            append(0, ""),
+            Some("invalid_request"),
+        )
+        .await;
+    route
+        .sample(
+            samples,
+            "import-upload-not-found",
+            "archive.import_status",
+            json!({"uploadId":id(0x99)}),
+            Some("not_found"),
+        )
+        .await;
+
+    let mut changed = bytes.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    let collision = import(route, "collision", &changed).await;
+    route
+        .sample(
+            samples,
+            "import-commit-id-reused",
+            "archive.import_commit",
+            collision,
+            Some("id_reused"),
+        )
+        .await;
+    let damaged = import(route, "damaged", b"not an archive").await;
+    route
+        .sample(
+            samples,
+            "import-commit-damaged",
+            "archive.import_commit",
+            damaged,
+            Some("archive_unreadable"),
+        )
+        .await;
+}
+
+fn seed_record(
+    device: &Device,
+    archive: u8,
+    created_at: i64,
+    protection: &str,
+    bytes: Option<&[u8]>,
+) {
+    if let Some(bytes) = bytes {
+        fs::write(device.file(archive), bytes).unwrap();
+    }
+    let bytes = bytes.unwrap_or_default();
+    let db = device.db();
+    db.execute(
+        "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection,spent) VALUES (?1,?2,?3,?4,?5,0)",
+        rusqlite::params![[archive; 16], i64::try_from(bytes.len()).unwrap(), Sha256::digest(bytes).as_slice(), created_at, protection],
+    ).unwrap();
+}
+
+async fn restore_samples(mut device: Device, samples: &mut Samples, bytes: &[u8]) -> Device {
+    import_samples(&mut device.mgmt, samples, bytes).await;
+    let staging = import(&mut device.mgmt, "foreign-account", ACCOUNT_VECTOR).await;
+    let upload_id = wire_hex::decode::<16>(staging["uploadId"].as_str().unwrap()).unwrap();
+    device.db().execute(
+        "UPDATE session_archive_import_uploads SET state='publishing', archive_id=?2, sha256=?3 WHERE upload_id=?1",
+        rusqlite::params![upload_id, [0x41_u8; 16], Sha256::digest(ACCOUNT_VECTOR).as_slice()],
+    ).unwrap();
+    device
+        .mgmt
+        .sample(
+            samples,
+            "import-status-publishing",
+            "archive.import_status",
+            json!({"uploadId":staging["uploadId"]}),
+            None,
+        )
+        .await;
+    device
+        .mgmt
+        .call("archive.import_commit", staging, None)
+        .await;
+    // Keep the vector's fixed date from changing its place relative to the
+    // runtime-generated archives when the test machine's date changes.
+    device
+        .db()
+        .execute(
+            "UPDATE session_archive_records SET created_at=5 WHERE archive_id=?1",
+            [[0x41_u8; 16]],
+        )
+        .unwrap();
+    seed_record(&device, 0x42, 4, "password", Some(PASSWORD_VECTOR));
+    seed_record(&device, 0x43, 3, "account_keys", Some(b"damaged archive"));
+    seed_record(&device, 0x44, 2, "account_keys", None);
+    device
+        .mgmt
+        .sample(
+            samples,
+            "list-without-backup",
+            "archive.list",
+            json!({}),
+            None,
+        )
+        .await;
+
+    device
+        .mgmt
+        .sample(
+            samples,
+            "ticket-wrong-password",
+            "archive.ticket",
+            restore_ticket(0x10, "wrong fixture password"),
+            Some("archive_unreadable"),
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "ticket-account-without-backup",
+            "archive.ticket",
+            restore_ticket(0x41, PASSWORD),
+            Some("archive_protection_unavailable"),
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "ticket-not-found",
+            "archive.ticket",
+            restore_ticket(0x44, PASSWORD),
+            Some("archive_not_found"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-missing-file",
+            "cut.takeover",
+            takeover(0x20, 0x44, None),
+            Some("archive_not_found"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-damaged",
+            "cut.takeover",
+            takeover(0x20, 0x43, None),
+            Some("archive_unreadable"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-protection-unavailable",
+            "cut.takeover",
+            takeover(0x20, 0x41, None),
+            Some("archive_protection_unavailable"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-ticket-unknown",
+            "cut.takeover",
+            takeover(0x20, 0x10, None),
+            Some("archive_ticket_unknown"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "seal-import-id-reused",
+            "cut.seal",
+            seal(0x10, None, json!([])),
+            Some("id_reused"),
+        )
+        .await;
+    let ticket_reply = device
+        .mgmt
+        .sample(
+            samples,
+            "ticket-restore",
+            "archive.ticket",
+            restore_ticket(0x10, PASSWORD),
+            None,
+        )
+        .await;
+    let ticket = issued_ticket(&ticket_reply);
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-ticket-wrong-archive",
+            "cut.takeover",
+            takeover(0x20, 0x42, Some(ticket)),
+            Some("archive_ticket_unknown"),
+        )
+        .await;
+
+    let file = device.file(0x10);
+    let header = ArchiveReader::read_header(bytes, Some([0x10; 16])).unwrap();
+    let Protection::Password(params) = header.header().protection else {
+        panic!("the source archive must be password protected");
+    };
+    let mut different_key = Vec::new();
+    write_archive(
+        &mut different_key,
+        &ArchiveManifest::new([0x10; 16], vec![], serde_json::from_value(label()).unwrap()),
+        1,
+        SealProtection::Password {
+            params,
+            wrap_key: &[0x5a; 32],
+        },
+        |_, _| unreachable!("an empty manifest has no streams"),
+    )
+    .unwrap();
+    fs::write(&file, different_key).unwrap();
+    let wrong_key = device
+        .door
+        .sample(
+            samples,
+            "takeover-wrong-password",
+            "cut.takeover",
+            takeover(0x20, 0x10, Some(ticket)),
+            Some("archive_unreadable"),
+        )
+        .await;
+    assert_eq!(wrong_key["detail"]["reason"], "password");
+
+    // Admission walks lengths; a damaged stream frame is deliberately left
+    // to the importer. The corrupted bytes never become an accepted stream.
+    let mut broken = bytes.to_vec();
+    broken.push(0);
+    fs::write(&file, &broken).unwrap();
+    device
+        .mgmt
+        .sample(
+            samples,
+            "read-damaged",
+            "archive.read",
+            json!({"archiveId":id(0x10), "offset":0, "length":1}),
+            Some("archive_unreadable"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-trailing-bytes",
+            "cut.takeover",
+            takeover(0x20, 0x10, Some(ticket)),
+            Some("archive_unreadable"),
+        )
+        .await;
+    broken.truncate(bytes.len() - 1);
+    fs::write(&file, &broken).unwrap();
+    assert_eq!(
+        device
+            .door
+            .call(
+                "cut.takeover",
+                takeover(0x20, 0x10, Some(ticket)),
+                Some("archive_unreadable")
+            )
+            .await["detail"]["reason"],
+        "damaged"
+    );
+    fs::write(&file, PASSWORD_VECTOR).unwrap();
+    assert_eq!(
+        device
+            .door
+            .call(
+                "cut.takeover",
+                takeover(0x20, 0x10, Some(ticket)),
+                Some("archive_unreadable")
+            )
+            .await["detail"]["reason"],
+        "damaged"
+    );
+    broken = bytes.to_vec();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&file, &broken).unwrap();
+    let broken_cut = json!({"cutId":id(0x24)});
+    device
+        .door
+        .call("cut.takeover", takeover(0x24, 0x10, Some(ticket)), None)
+        .await;
+    let failed = device
+        .door
+        .await_status(&id(0x24), "/result/takeover/state", "failed")
+        .await;
+    assert_eq!(failed["result"]["takeover"]["code"], "verify_failed");
+    samples.save("status-restore-verify-failed", "cut.status", failed);
+    device
+        .door
+        .sample(
+            samples,
+            "accept-restore-closed",
+            "cut.accept",
+            broken_cut.clone(),
+            Some("cut_takeover_closed"),
+        )
+        .await;
+    device
+        .door
+        .sample(samples, "abort-restore", "cut.abort", broken_cut, None)
+        .await;
+    fs::write(&file, bytes).unwrap();
+
+    // Seed an admitted import with no live ticket. Restart recovery, not
+    // the test fixture, determines its terminal job outcome.
+    let db = device.db();
+    seed_empty_cut(&db, 0x25, false);
+    db.execute(
+        "INSERT INTO session_hub_takeover_jobs (cut_id,author,manifest_sha256,sealed_key,phase,job_state)
+         VALUES (?1,zeroblob(16),zeroblob(32),zeroblob(80),'importing','running')",
+        [[0x25_u8; 16]],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO session_archive_restore_links (cut_id,archive_id,protection,ticket_fingerprint,agent_id,participants_json)
+         VALUES (?1,?2,'password',?3,'casey',?4)",
+        rusqlite::params![[0x25_u8; 16], [0x10_u8; 16], Sha256::digest([0; 32]).as_slice(), label()["participants"].to_string()],
+    ).unwrap();
+    drop(db);
+    device = device.restart().await;
+    let failed = device
+        .door
+        .await_status(&id(0x25), "/result/takeover/state", "failed")
+        .await;
+    assert_eq!(
+        failed["result"]["takeover"]["code"],
+        "archive_ticket_unknown"
+    );
+    samples.save("status-restore-ticket-lost", "cut.status", failed);
+    let interrupted = json!({"cutId":id(0x25)});
+    device
+        .door
+        .sample(
+            samples,
+            "accept-restore-ticket-lost",
+            "cut.accept",
+            interrupted.clone(),
+            Some("archive_ticket_unknown"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "cut-read-ticket-lost",
+            "cut.read",
+            interrupted.clone(),
+            Some("archive_ticket_unknown"),
+        )
+        .await;
+    device.door.call("cut.abort", interrupted, None).await;
+
+    let ticket_reply = device
+        .mgmt
+        .call("archive.ticket", restore_ticket(0x10, PASSWORD), None)
+        .await;
+    let ticket = issued_ticket(&ticket_reply);
+    let restore = takeover(0x20, 0x10, Some(ticket));
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-restore",
+            "cut.takeover",
+            restore.clone(),
+            None,
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-ticket-bound",
+            "cut.takeover",
+            takeover(0x21, 0x10, Some(ticket)),
+            Some("id_reused"),
+        )
+        .await;
+    let taken = device
+        .door
+        .await_status(&id(0x20), "/result/takeover/state", "taken")
+        .await;
+    samples.save("status-restore-taken", "cut.status", taken);
+    assert_eq!(
+        device
+            .mgmt
+            .call(
+                "archive.delete",
+                json!({"archiveId":id(0x10)}),
+                Some("archive_in_use")
+            )
+            .await,
+        samples.0["delete-in-use.json"]["reply"]
+    );
+    let cut = json!({"cutId":id(0x20)});
+    device
+        .door
+        .sample(samples, "cut-read-restore", "cut.read", cut.clone(), None)
+        .await;
+    let read = device
+        .door
+        .sample(
+            samples,
+            "session-read-restore",
+            "session.read",
+            json!({"cutId":id(0x20), "sessionRef":SESSION, "fromOffset":0, "limit":1048576}),
+            None,
+        )
+        .await;
+    assert_eq!(read["result"]["bytes"], hex(PAYLOAD));
+    assert_eq!(read["result"]["digest"], hex(&Sha256::digest(PAYLOAD)));
+    assert_eq!(read["result"]["sourceCutId"], id(0x10));
+    device
+        .door
+        .sample(samples, "accept-restore", "cut.accept", cut.clone(), None)
+        .await;
+    device
+        .door
+        .sample(samples, "release-restore", "cut.release", cut, None)
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-released-replay",
+            "cut.takeover",
+            restore,
+            None,
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-id-reused",
+            "cut.takeover",
+            takeover(0x20, 0x10, Some(&json!(UNKNOWN_TICKET))),
+            Some("id_reused"),
+        )
+        .await;
+    let identical = import(&mut device.mgmt, "identical", bytes).await;
+    assert_eq!(
+        device
+            .mgmt
+            .call("archive.import_commit", identical, None)
+            .await["result"]["archiveId"],
+        id(0x10)
+    );
+    assert!(device
+        .db()
+        .query_row(
+            "SELECT spent FROM session_archive_records WHERE archive_id=?1",
+            [[0x10_u8; 16]],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    device
+}
+
+async fn account_samples(mut device: Device, samples: &mut Samples) {
+    // Use real enrollment keys in the vault, without a remote cloud account.
+    // Only the recorded cloud-backup flag is staged before the restart.
+    let enrolled = device
+        .mgmt
+        .call("engram.enroll", json!({"localOnly":true}), None)
+        .await;
+    device
+        .mgmt
+        .call(
+            "engram.recovery_confirm",
+            json!({"recoveryCode":enrolled["result"]["recoveryCode"]}),
+            None,
+        )
+        .await;
+    let keystore = device.home().join("keystore.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&keystore).unwrap()).unwrap();
+    state["cloud_account"] = json!(true);
+    fs::write(&keystore, serde_json::to_vec(&state).unwrap()).unwrap();
+    device = device.restart().await;
+
+    device
+        .mgmt
+        .sample(
+            samples,
+            "ticket-archive-with-backup",
+            "archive.ticket",
+            json!({"purpose":"archive", "password":PASSWORD}),
+            Some("archive_protection_unavailable"),
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "ticket-account-with-backup",
+            "archive.ticket",
+            restore_ticket(0x41, PASSWORD),
+            Some("invalid_request"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "seal-ticket-with-backup",
+            "cut.seal",
+            seal(0x31, Some(&json!(UNKNOWN_TICKET)), json!([])),
+            Some("archive_protection_unavailable"),
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-account-with-ticket",
+            "cut.takeover",
+            takeover(0x31, 0x41, Some(&json!(UNKNOWN_TICKET))),
+            Some("invalid_request"),
+        )
+        .await;
+    let foreign = device
+        .door
+        .sample(
+            samples,
+            "takeover-foreign-account",
+            "cut.takeover",
+            takeover(0x31, 0x41, None),
+            Some("archive_unreadable"),
+        )
+        .await;
+    assert_eq!(foreign["detail"]["reason"], "account");
+    #[cfg(unix)]
+    sample_takeover_disk_full(&mut device, samples, &keystore).await;
+
+    let cut = json!({"cutId":id(0x30)});
+    device
+        .door
+        .call("cut.seal", seal(0x30, None, json!([])), None)
+        .await;
+    device
+        .door
+        .await_status(&id(0x30), "/result/archive/state", "written")
+        .await;
+    // The local account row includes the whole label, and the password
+    // archive accepted above stays spent across an identical re-import.
+    device
+        .mgmt
+        .sample(
+            samples,
+            "list-account-archives",
+            "archive.list",
+            json!({}),
+            None,
+        )
+        .await;
+    device
+        .door
+        .sample(
+            samples,
+            "abort-written-archive",
+            "cut.abort",
+            cut.clone(),
+            None,
+        )
+        .await;
+    device
+        .door
+        .sample(samples, "status-aborted-archive", "cut.status", cut, None)
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "delete-archive",
+            "archive.delete",
+            json!({"archiveId":id(0x42)}),
+            None,
+        )
+        .await;
+    device
+        .mgmt
+        .sample(
+            samples,
+            "delete-not-found",
+            "archive.delete",
+            json!({"archiveId":id(0x42)}),
+            Some("archive_not_found"),
+        )
+        .await;
+}
+
+#[cfg(unix)]
+async fn sample_takeover_disk_full(device: &mut Device, samples: &mut Samples, keystore: &Path) {
+    use engram_core::{
+        archive_file::AccountKey,
+        hub_cut::{ManifestItem, Midstate},
+        session_index::RunningSha256,
+    };
+
+    let keys: Value = serde_json::from_slice(&support::keystore_bytes(keystore)).unwrap();
+    let account_id = serde_json::from_value(keys["account_id"].clone()).unwrap();
+    let (epoch, master_key): (u32, [u8; 32]) =
+        serde_json::from_value(keys["bmks"][0].clone()).unwrap();
+    let len = fs4::available_space(device.home()).unwrap() / 2 + 32 * 1024 * 1024;
+    let manifest = ArchiveManifest::new(
+        [0x45; 16],
+        vec![ManifestItem {
+            digest: [0; 32],
+            end_offset: len,
+            floor: 0,
+            index: 0,
+            midstate: Midstate {
+                chaining: RunningSha256::new().chaining_value(),
+                tail: vec![],
+            },
+            plain_length: len,
+            records: vec![(1, len)],
+            seq_head: 1,
+            session_ref: wire_hex::decode(SESSION).unwrap(),
+            stream: STREAM.into(),
+        }],
+        serde_json::from_value(label()).unwrap(),
+    );
+
+    // Admission authenticates the manifest and walks lengths before the disk
+    // check. Leave the stream extent sparse so the test needs no actual data
+    // or disk pressure; the receiver must refuse before reading a frame.
+    let mut prefix = Vec::new();
+    let mut stream_started = false;
+    let stopped = write_archive(
+        &mut prefix,
+        &manifest,
+        1,
+        SealProtection::AccountKeys(AccountKey {
+            account_id,
+            epoch,
+            master_key: &master_key,
+        }),
+        |_, _| {
+            stream_started = true;
+            Err(std::io::Error::other(
+                "sparse admission fixture has no stream bytes",
+            ))
+        },
+    );
+    assert!(stopped.is_err() && stream_started);
+    let wire_len = u64::from_le_bytes(prefix[prefix.len() - 8..].try_into().unwrap());
+    seed_record(device, 0x45, 1, "account_keys", Some(&prefix));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(device.file(0x45))
+        .unwrap()
+        .set_len(prefix.len() as u64 + wire_len)
+        .unwrap();
+    device
+        .door
+        .sample(
+            samples,
+            "takeover-disk-full",
+            "cut.takeover",
+            takeover(0x32, 0x45, None),
+            Some("receiver_disk_full"),
+        )
+        .await;
+    device
+        .mgmt
+        .call("archive.delete", json!({"archiveId":id(0x45)}), None)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_contract_samples_match_production_replies() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let mut samples = Samples::default();
+    let cloud_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_url = format!("http://{}", cloud_probe.local_addr().unwrap());
+    let cloud_requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&cloud_requests);
+    let probe = tokio::spawn(async move {
+        while let Ok((_connection, _)) = cloud_probe.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut source = Device::start(Some(&cloud_url)).await;
+    let handle = subc_daemon::SupervisorHandle::new();
+    let relay = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    let (_relay, identity) = participant(&relay, &handle, "callosum").await;
+    let (relay, _module, _consumer, _) = support::open_route_on(relay).await;
+    let mut relay_route = open_route(&relay, &identity, "management").await;
+    relay_route
+        .sample(
+            &mut samples,
+            "ticket-relay-forbidden",
+            "archive.ticket",
+            json!({"purpose":"archive", "password":PASSWORD}),
+            Some("caller_forbidden"),
+        )
+        .await;
+
+    let (bytes, discard_cloud_requests) =
+        source_samples(&mut source, &mut samples, &cloud_requests).await;
+    let receiver = restore_samples(Device::start(None).await, &mut samples, &bytes).await;
+    assert_eq!(
+        cloud_requests.load(Ordering::SeqCst),
+        0,
+        "the unenrolled source contacted the cloud stand-in"
+    );
+    samples.observe_discard(discard_cloud_requests);
+    probe.abort();
+    account_samples(receiver, &mut samples).await;
+    samples.check();
+}

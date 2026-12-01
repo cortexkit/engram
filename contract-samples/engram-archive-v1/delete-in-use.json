@@ -1,0 +1,7 @@
+{
+  "method": "archive.delete",
+  "reply": {
+    "code": "archive_in_use",
+    "message": "A live writing or restore cut references the archive. Retry after the cut releases or aborts."
+  }
+}

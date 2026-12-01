@@ -1,0 +1,18 @@
+{
+  "method": "cut.takeover",
+  "reply": {
+    "result": {
+      "agentId": "casey",
+      "code": null,
+      "detail": null,
+      "index": null,
+      "participants": [
+        {
+          "format": "agent/1",
+          "module": "entorhinal"
+        }
+      ],
+      "takeover": "taken"
+    }
+  }
+}

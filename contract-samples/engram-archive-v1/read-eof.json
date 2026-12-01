@@ -1,0 +1,10 @@
+{
+  "method": "archive.read",
+  "reply": {
+    "result": {
+      "bytes": "",
+      "sha256": "<ciphertext-sha256>",
+      "totalSize": 853
+    }
+  }
+}

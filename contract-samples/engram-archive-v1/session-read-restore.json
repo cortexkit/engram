@@ -1,0 +1,18 @@
+{
+  "method": "session.read",
+  "reply": {
+    "result": {
+      "bytes": "617263686976656420636f6e766572736174696f6e0a",
+      "digest": "43977bb75f2791966106797253f2350fdaac97792f7e0e5155dc1c768dca15bf",
+      "endOffset": 22,
+      "floor": 0,
+      "fromOffset": 0,
+      "midstate": {
+        "chaining": "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19",
+        "tail": ""
+      },
+      "sourceCutId": "<id-10>",
+      "streamEnd": 22
+    }
+  }
+}

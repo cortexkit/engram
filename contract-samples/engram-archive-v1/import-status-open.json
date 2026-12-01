@@ -1,0 +1,10 @@
+{
+  "method": "archive.import_status",
+  "reply": {
+    "result": {
+      "landed": 0,
+      "size": 853,
+      "state": "open"
+    }
+  }
+}

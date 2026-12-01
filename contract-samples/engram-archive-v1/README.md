@@ -1,0 +1,34 @@
+# Agent archive v1 replies
+
+Each JSON file names the operation in `method` and gives the complete JSON
+wire body in `reply`: either the `result` envelope or the route error. The
+filename identifies the scenario. Replays and different causes that produce
+the same wire reply share a sample.
+
+These are not runnable requests. `<ticket>` never represents a live bearer
+secret. `<upload-id>`, `<id-XX>` and `0` stand in for upload IDs, cut or archive
+IDs and `createdAt` respectively. Non-empty ciphertext chunks and ciphertext
+hashes in `archive.read` use `<ciphertext-bytes>` and `<ciphertext-sha256>`.
+Empty bytes at EOF, stream plaintext bytes and stream digests are literal.
+
+The discard samples also report observations from the unenrolled source.
+It refuses discard while the written cut is reserved, then discards the
+local stream after release and handoff settlement. The cloud stand-in sees
+no requests. The file stays byte-identical across both calls and restores on
+another store, returning the original plaintext and digest.
+
+The contract test runs the real module with local stores and compares the
+complete set of observed JSON values, rejecting changed, missing or extra
+samples. The takeover disk-space case uses a sparse file and runs on Unix.
+The import disk-space refusal has the same wire body at begin and append.
+To inspect an intentional wire change without rewriting these files,
+export `ENGRAM_ARCHIVE_SAMPLE_OUTPUT` with an absolute path for the generated
+filename-to-reply map and run:
+
+```sh
+cargo test --locked -p engram-module --test archive_contract_samples \
+  archive_contract_samples_match_production_replies -- --exact --test-threads=1
+```
+
+Review the changed replies before copying entries out to sample files. Unset
+`ENGRAM_ARCHIVE_SAMPLE_OUTPUT` for the comparison run.

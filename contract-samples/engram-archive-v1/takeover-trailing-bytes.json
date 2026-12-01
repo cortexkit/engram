@@ -1,0 +1,10 @@
+{
+  "method": "cut.takeover",
+  "reply": {
+    "code": "archive_unreadable",
+    "detail": {
+      "reason": "damaged"
+    },
+    "message": "archive_unreadable"
+  }
+}

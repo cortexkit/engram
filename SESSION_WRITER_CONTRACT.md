@@ -483,6 +483,10 @@ block (fewer than 64 bytes). For an untrimmed stream, `floor` is `0` and
 `midstate` is the fresh SHA-256 state (the initial chaining value and an empty
 `tail`). These fields are present even on empty cut-bound pages.
 
+A restore-cut reply also carries `sourceCutId`, the 32-digit lowercase hex ID
+from the verified archive header. It is not the fresh restore `cutId` sent in
+the request. Hub-cut replies do not carry `sourceCutId`.
+
 An importer must read pages contiguously from `floor` to `streamEnd`, using the
 same `cutId` and each reply's `endOffset` as the next `fromOffset`. Check the
 page offsets and decoded byte lengths, and keep `streamEnd`, `digest`, `floor`
@@ -720,6 +724,64 @@ are selected by those background
 loops. Deletes remain queued after an abort reply and across restart. Failed
 delete passes back off from one second to five minutes, resetting on success.
 
+### Archive cuts and restores
+
+Entorhinal uses `cut.seal {cutId, items, archive: {ticket?, label}}` to seal
+to a local `.ckagent` file instead of a receiver. Do not send `receiver` with
+`archive`. The item and freeze rules are the same as for a hub seal. The
+label is `{agentId, name, computerName, avatarFingerprint?, participants:
+[{module, format}]}` and is stored in the encrypted manifest. A computer
+with cloud backup must omit `ticket` to write under its account keys. A
+computer without backup must supply a local password archive ticket.
+
+An identical seal replays its current answer, even after Engram drops the
+ticket; a different label, items or ticket under the same ID refuses
+`id_reused`. The seal reply is the archive form of `cut.status` plus
+`cancelledFloors`. Status is `{state, archive: {state, code?, detail?}, handoff}`
+without a hub `sealedKey` or `manifestSha256`. Top-level `state` is `pending`
+while writing or after a write failure, `sealed` once the file passes read-back,
+and `released` or `aborted` after those steps. The nested archive state is
+`writing`, `written` or `failed`. The file is not visible to archive operations
+before it reaches `written`.
+
+| Archive write failure | Meaning and caller action |
+| --- | --- |
+| `disk_full` | There is no space to write the archive. Abort, free space and start a fresh cut. |
+| `verify_failed` | The write or read-back failed; `detail` names `write`, `fsync`, `publish` or `read_back`. Abort the cut. |
+| `interrupted` | A restart lost the password ticket, or the account-key job no longer has the admitting account (`detail: "account"`). Abort the cut. |
+
+Release a `written` archive directly with `cut.release {cutId}`. It blocks
+further source writes to the archived containers, drops the reservation and
+queues release of any recorded cloud leases while keeping the file. The reply is `{outcome: "published",
+reservationDropped: true}` and repeats on replay. Before `written`, release
+refuses `archive_not_written`. `cut.abort` before release unfreezes the cut
+and removes its file and record; after release the source stays handed off.
+`cut.handoff` is unavailable on archive and restore cuts.
+
+To restore, call `cut.takeover {cutId, archive: {archiveId, ticket?}}` with a
+fresh restore `cutId`, not the original archive ID. Do not send hub takeover
+credentials. An identical replay returns current progress even after the
+ticket is dropped; a changed archive ID or ticket refuses `id_reused`. For
+new admission, the file must exist, and a local writing cut must have released.
+Engram checks the header, then the ticket and protection kind, then opens the
+manifest and checks object lengths, then checks free disk space. Account-key
+archives take no ticket; password archives require a local restore ticket for
+that file. Refusals do not bind tickets.
+
+The takeover reply has the hub `{takeover, index, code, detail}` fields and
+top-level `agentId` and `participants` from the label. The receiver uses the
+local archive for verification and imports, with no hub objects to delete on
+release or abort. `cut.status`, `cut.read`, `cut.accept`, `cut.abort` and
+`cut.release` otherwise follow the receiver lifecycle above. Acceptance marks
+the archive `spent`; this is informational and does not prevent another restore.
+Account-key jobs can resume after a restart. Password tickets do not survive a
+restart: an interrupted password restore reports `archive_ticket_unknown` in
+status and refuses it on `cut.accept` and `cut.read`. Abort and obtain a fresh
+ticket before starting a new restore.
+
+See [archive management operations](SCHEMAS.stage2.md#agent-archives) and the
+[v1 reply samples](contract-samples/engram-archive-v1/).
+
 ### Cut method refusals
 
 ID-only methods refuse `not_found` if the hub cut is unknown on this computer.
@@ -729,7 +791,8 @@ report its progress through `cut.status`. Entorhinal drops a move-inbox entry
 for good only on `not_found`, not on `cut_not_published` or an outage.
 `session.read {cutId}` maps a miss to `cut_not_published` instead. A seal
 without `receiver` refuses `invalid_request` naming `detail.field: "receiver"`.
-A takeover of an unknown cut without `sealedKey` likewise names `sealedKey`.
+A hub takeover of an unknown cut without `sealedKey` likewise names
+`sealedKey`. These requirements do not apply to the `archive` forms.
 
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
@@ -767,6 +830,9 @@ A takeover of an unknown cut without `sealedKey` likewise names `sealedKey`.
 ### Archive management refusals
 
 These archive-specific refusals belong to management operations, not the cut methods.
+A relayed `archive.ticket` request refuses `caller_forbidden` before looking
+up the file or checking the password. Stop the relayed request and ask on the
+local operator route instead.
 
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |

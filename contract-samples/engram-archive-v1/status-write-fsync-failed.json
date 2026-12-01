@@ -1,0 +1,16 @@
+{
+  "method": "cut.status",
+  "reply": {
+    "result": {
+      "archive": {
+        "code": "verify_failed",
+        "detail": "fsync",
+        "state": "failed"
+      },
+      "handoff": {
+        "state": "not_started"
+      },
+      "state": "pending"
+    }
+  }
+}

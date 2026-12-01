@@ -1,0 +1,7 @@
+{
+  "method": "archive.ticket",
+  "reply": {
+    "code": "invalid_request",
+    "message": "invalid archive ticket field: purpose"
+  }
+}

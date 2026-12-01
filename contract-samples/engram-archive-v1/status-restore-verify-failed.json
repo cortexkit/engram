@@ -1,0 +1,15 @@
+{
+  "method": "cut.status",
+  "reply": {
+    "result": {
+      "state": "sealed",
+      "takeover": {
+        "code": "verify_failed",
+        "detail": null,
+        "index": 0,
+        "manifestVerified": true,
+        "state": "failed"
+      }
+    }
+  }
+}

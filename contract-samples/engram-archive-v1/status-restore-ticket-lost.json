@@ -1,0 +1,15 @@
+{
+  "method": "cut.status",
+  "reply": {
+    "result": {
+      "state": "pending",
+      "takeover": {
+        "code": "archive_ticket_unknown",
+        "detail": null,
+        "index": null,
+        "manifestVerified": false,
+        "state": "failed"
+      }
+    }
+  }
+}

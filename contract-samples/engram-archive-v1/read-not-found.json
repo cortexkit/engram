@@ -1,0 +1,7 @@
+{
+  "method": "archive.read",
+  "reply": {
+    "code": "archive_not_found",
+    "message": "archive not found"
+  }
+}

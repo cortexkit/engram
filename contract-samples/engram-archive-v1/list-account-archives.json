@@ -1,0 +1,75 @@
+{
+  "method": "archive.list",
+  "reply": {
+    "result": {
+      "archives": [
+        {
+          "archiveId": "<id-30>",
+          "createdAt": 0,
+          "label": {
+            "agentId": "casey",
+            "avatarFingerprint": "fixture-avatar",
+            "computerName": "Desk",
+            "name": "Casey",
+            "participants": [
+              {
+                "format": "agent/1",
+                "module": "entorhinal"
+              }
+            ]
+          },
+          "locked": false,
+          "protection": "account_keys",
+          "size": 434,
+          "spent": false
+        },
+        {
+          "archiveId": "<id-10>",
+          "createdAt": 0,
+          "locked": true,
+          "protection": "password",
+          "reason": "password",
+          "size": 853,
+          "spent": true
+        },
+        {
+          "archiveId": "<id-41>",
+          "createdAt": 0,
+          "locked": true,
+          "protection": "account_keys",
+          "reason": "account",
+          "size": 1273,
+          "spent": false
+        },
+        {
+          "archiveId": "<id-42>",
+          "createdAt": 0,
+          "locked": true,
+          "protection": "password",
+          "reason": "password",
+          "size": 898,
+          "spent": false
+        },
+        {
+          "archiveId": "<id-43>",
+          "createdAt": 0,
+          "locked": true,
+          "protection": "account_keys",
+          "reason": "damaged",
+          "size": 15,
+          "spent": false
+        },
+        {
+          "archiveId": "<id-44>",
+          "createdAt": 0,
+          "locked": true,
+          "protection": "account_keys",
+          "reason": "damaged",
+          "size": 0,
+          "spent": false
+        }
+      ],
+      "protection": "account_keys"
+    }
+  }
+}

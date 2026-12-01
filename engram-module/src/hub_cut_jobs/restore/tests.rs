@@ -568,7 +568,7 @@ async fn password_admission_checks_replay_header_and_tickets_before_open_or_disk
     fs::remove_file(&path).unwrap();
     refuse(&params, json!({"error":"archive_not_found"}));
 
-    let damaged = json!({"error":"archive_unreadable","detail":{"reason":"damaged"}});
+    let damaged = json!({"error":"archive_unreadable","reason":"damaged"});
     fs::write(&path, password_archive(OTHER)).unwrap();
     // Even the absence of a required ticket must not hide a wrong header id.
     refuse(&request(RESTORE, ARCHIVE, None), damaged.clone());
@@ -597,7 +597,7 @@ async fn password_admission_checks_replay_header_and_tickets_before_open_or_disk
     let wrong_key = issue(&state, Purpose::Restore(ARCHIVE), [0x55; 32]);
     refuse(
         &request(RESTORE, ARCHIVE, Some(&wrong_key)),
-        json!({"error":"archive_unreadable","detail":{"reason":"password"}}),
+        json!({"error":"archive_unreadable","reason":"password"}),
     );
     let bound = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
     let admitted = request(OTHER, ARCHIVE, Some(&bound));
@@ -709,7 +709,7 @@ async fn account_ticket_fit_precedes_account_and_epoch_checks() {
         call(&state, "cut.takeover", &with_ticket).unwrap_err(),
         invalid_field("archive.ticket")
     );
-    let account_error = json!({"error":"archive_unreadable","detail":{"reason":"account"}});
+    let account_error = json!({"error":"archive_unreadable","reason":"account"});
     assert_eq!(
         call(&state, "cut.takeover", &params).unwrap_err(),
         account_error

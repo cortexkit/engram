@@ -1,0 +1,7 @@
+{
+  "method": "archive.import_status",
+  "reply": {
+    "code": "not_found",
+    "message": "The upload ID is unknown or has expired."
+  }
+}

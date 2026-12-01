@@ -1,0 +1,16 @@
+{
+  "method": "cut.status",
+  "reply": {
+    "result": {
+      "archive": {
+        "code": "interrupted",
+        "detail": "account",
+        "state": "failed"
+      },
+      "handoff": {
+        "state": "not_started"
+      },
+      "state": "pending"
+    }
+  }
+}

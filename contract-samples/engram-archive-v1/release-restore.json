@@ -1,0 +1,9 @@
+{
+  "method": "cut.release",
+  "reply": {
+    "result": {
+      "outcome": "published",
+      "reservationDropped": true
+    }
+  }
+}

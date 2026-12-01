@@ -1,0 +1,12 @@
+{
+  "method": "cut.seal",
+  "reply": {
+    "code": "id_reused",
+    "detail": {
+      "endOffset": null,
+      "sessionRef": null,
+      "stream": null
+    },
+    "message": "id_reused"
+  }
+}

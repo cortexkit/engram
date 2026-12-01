@@ -464,7 +464,7 @@ it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 ## Agent moves after the hub transition
 
 Entorhinal keeps its identity log, checkout claims and move records in the
-shared hub. All agent moves use encrypted objects in the shared hub's
+shared hub. Computer-to-computer moves use encrypted objects in the shared hub's
 `OBJ_cuts` bucket, whether or not either computer uses cloud backup. Engram
 freezes the source WAL ranges and seals the manifest for the named receiver.
 The receiver verifies and imports those ranges before accepting the cut.
@@ -487,6 +487,17 @@ incoming cut. Old hub cut rows remain the source of answers for their ids;
 the upload and delete loops select only rows with indexed outstanding work.
 Pending deletes survive restart and back off from one second to five minutes
 on failure, even after the cut has answered `aborted`.
+
+Archiving uses the source half of a move with a local encrypted `.ckagent`
+file instead of a hub receiver. Engram writes and verifies the file before
+releasing the cut and blocking further writes to the archived containers on
+the source. Restoring uses the receiver
+half of a move with that file as its input, on this computer or another one.
+Archive files are protected by backup account keys or a locally entered
+password, and the archive folder is excluded from cloud backup. Entorhinal
+drives the [cut lifecycle](SESSION_WRITER_CONTRACT.md#archive-cuts-and-restores);
+the desktop app uses [archive management operations](SCHEMAS.stage2.md#agent-archives)
+to list, copy, import and delete the files.
 
 ## Reclamation and retention
 

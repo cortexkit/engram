@@ -1,0 +1,7 @@
+{
+  "method": "archive.read",
+  "reply": {
+    "code": "invalid_request",
+    "message": "length must be an integer between 0 and 1048576"
+  }
+}

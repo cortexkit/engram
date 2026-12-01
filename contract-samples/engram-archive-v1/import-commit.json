@@ -1,0 +1,8 @@
+{
+  "method": "archive.import_commit",
+  "reply": {
+    "result": {
+      "archiveId": "<id-10>"
+    }
+  }
+}

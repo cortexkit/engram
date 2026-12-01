@@ -1,0 +1,7 @@
+{
+  "method": "cut.takeover",
+  "reply": {
+    "code": "archive_not_found",
+    "message": "archive_not_found"
+  }
+}

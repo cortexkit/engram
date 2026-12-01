@@ -1,0 +1,10 @@
+{
+  "method": "cut.takeover",
+  "reply": {
+    "code": "invalid_request",
+    "detail": {
+      "field": "archive.ticket"
+    },
+    "message": "parameter archive.ticket is missing or malformed"
+  }
+}

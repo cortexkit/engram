@@ -1,0 +1,7 @@
+{
+  "method": "archive.delete",
+  "reply": {
+    "code": "archive_not_found",
+    "message": "The archive is absent or not yet available to the requested operation."
+  }
+}

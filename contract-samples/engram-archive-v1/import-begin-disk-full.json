@@ -1,0 +1,7 @@
+{
+  "method": "archive.import_begin",
+  "reply": {
+    "code": "receiver_disk_full",
+    "message": "There is not enough space to stage the archive. Free space and retry."
+  }
+}

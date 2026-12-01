@@ -1,0 +1,10 @@
+{
+  "method": "archive.import_commit",
+  "reply": {
+    "code": "archive_unreadable",
+    "detail": {
+      "reason": "damaged"
+    },
+    "message": "archive could not be opened"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "method": "archive.ticket",
+  "reply": {
+    "code": "caller_forbidden",
+    "message": "management operation requires an operator connection"
+  }
+}

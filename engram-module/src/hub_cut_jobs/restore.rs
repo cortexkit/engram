@@ -38,7 +38,7 @@ impl From<Refusal> for Refused {
     fn from(refusal: Refusal) -> Self {
         Self(match refusal {
             Refusal::Unreadable(reason) => {
-                json!({"error":refusal.code(),"detail":{"reason":reason}})
+                json!({"error":refusal.code(),"reason":reason})
             }
             _ => json!({"error":refusal.code()}),
         })

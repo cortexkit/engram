@@ -1,0 +1,8 @@
+{
+  "method": "archive.import_begin",
+  "reply": {
+    "result": {
+      "uploadId": "<upload-id>"
+    }
+  }
+}

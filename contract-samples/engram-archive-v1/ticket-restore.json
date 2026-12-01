@@ -1,0 +1,20 @@
+{
+  "method": "archive.ticket",
+  "reply": {
+    "result": {
+      "label": {
+        "agentId": "casey",
+        "avatarFingerprint": "fixture-avatar",
+        "computerName": "Desk",
+        "name": "Casey",
+        "participants": [
+          {
+            "format": "agent/1",
+            "module": "entorhinal"
+          }
+        ]
+      },
+      "ticket": "<ticket>"
+    }
+  }
+}

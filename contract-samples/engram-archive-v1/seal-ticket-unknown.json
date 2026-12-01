@@ -1,0 +1,7 @@
+{
+  "method": "cut.seal",
+  "reply": {
+    "code": "archive_ticket_unknown",
+    "message": "archive_ticket_unknown"
+  }
+}
