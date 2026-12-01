@@ -1461,6 +1461,7 @@ pub enum EngramStoreError {
 
 impl From<StoreError> for EngramStoreError {
     fn from(error: StoreError) -> Self {
+        // Keep backend errors such as StorageFull typed for callers.
         find_conflict(&error)
             .map(Self::Conflict)
             .unwrap_or(Self::Store(error))
@@ -2794,9 +2795,8 @@ impl EngramStore {
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
     ) -> Result<T, EngramStoreError> {
-        // The storage wrapper stringifies backend errors. Capture the typed
-        // refusal before that boundary, while still returning the error through
-        // the transaction so an unsuccessful mutation rolls back.
+        // Capture typed conflicts before the storage wrapper turns them into text.
+        // Return the error through the transaction so the write rolls back.
         let mut conflict = None;
         let inner = &self.inner;
         let result = inner.with_conn_fenced(|conn| {
