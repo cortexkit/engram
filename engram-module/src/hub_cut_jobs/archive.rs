@@ -619,6 +619,32 @@ fn still_writing(store: &EngramStore, id: Id, step: &'static str) -> Result<bool
         .map_err(|_| Failure::Verify(step))
 }
 
+#[cfg(test)]
+pub(crate) fn write_and_observe_temp_for_test(
+    state: &EngramState,
+    data_dir: &Path,
+    id: Id,
+    observe: impl FnOnce(&Path),
+) {
+    let store = state.store.as_ref().unwrap();
+    let sync_temp = |file: &File| {
+        flush_writer(file)?;
+        observe(&Paths::new(data_dir, id).temp);
+        Ok(())
+    };
+    Attempt::start(
+        state,
+        store,
+        data_dir,
+        Work::Write(id),
+        WriteHooks::new(sync_temp, |_: &Path| {}),
+    )
+    .unwrap()
+    .unwrap()
+    .settle(state, store)
+    .unwrap();
+}
+
 pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
     let data_dir = Arc::new(PathBuf::from(data_dir));
     loop {

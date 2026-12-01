@@ -5,7 +5,8 @@ pub(crate) const ENGRAM_CATALOG_JSON: &[u8] = br#"{
   "module_id": "engram",
   "entries": [
     {"entry_id":"engram/store","class":"rebuild","mechanism":"whole-db","writer_interaction":"backup-api-live","path":"store.db"},
-    {"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit","reason":"Backs up your CortexKit settings so you can recover them if this computer is lost or replaced."}
+    {"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit","reason":"Backs up your CortexKit settings so you can recover them if this computer is lost or replaced."},
+    {"entry_id":"engram/archives","class":"excluded","path":"archives","reason":"Agent archives are not included in cloud backups. Save a separate copy to keep one outside this computer."}
   ]
 }"#;
 
@@ -68,5 +69,40 @@ pub(crate) fn initialize_catalog(data_dir: &Path) -> Option<String> {
             eprintln!("engram: warning: {reason}");
             Some(reason)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::catalog::{self, Class, EntryRoot};
+
+    #[test]
+    fn written_catalog_excludes_local_agent_archives() {
+        let dir = crate::session::TestDirectory(crate::test_support::ceremony_test_dir());
+        write_catalog(&dir.0).unwrap();
+        let json = std::fs::read_to_string(
+            dir.0
+                .join(engram_core::catalog_placement::DESCRIPTOR_FILENAME),
+        )
+        .unwrap();
+        let plan = catalog::plan(&json).unwrap();
+        let archive = &plan.excluded["engram/archives"];
+        assert_eq!(archive.class, Class::Excluded);
+        assert!(archive
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("not included in cloud backups"));
+        assert!(plan.excluded_filetrees.iter().any(|entry| {
+            entry.entry_id == "engram/archives"
+                && entry.class == Class::Excluded
+                && entry.root == EntryRoot::Data
+                && entry.rel_path == Path::new("archives")
+        }));
+        assert!(!plan
+            .include
+            .iter()
+            .any(|entry| entry.entry_id == "engram/archives"));
     }
 }

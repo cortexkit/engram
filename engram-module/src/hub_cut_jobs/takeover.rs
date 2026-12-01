@@ -28,6 +28,11 @@ pub(crate) use restore::start as start_restore;
 
 const SPOOL_FOLDER: &str = "hub-import";
 
+#[cfg(test)]
+tokio::task_local! {
+    static OBSERVE_SPOOL: Box<dyn Fn(&Path) + Send + Sync>;
+}
+
 struct PreparedManifest {
     key: zeroize::Zeroizing<[u8; 32]>,
     items: Arc<[ManifestItem]>,
@@ -545,6 +550,8 @@ async fn import_stream(
         return Err(Stop::code("verify_failed"));
     }
     spool::finish(file).await?;
+    #[cfg(test)]
+    let _ = OBSERVE_SPOOL.try_with(|observe| observe(context.root));
 
     let store = store.clone();
     let key = key.clone();
@@ -754,6 +761,32 @@ pub(super) async fn run(state: &EngramState, store: &EngramStore, data_dir: &Pat
             () = tokio::time::sleep(Duration::from_secs(1)) => {},
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn import_and_observe_spool_for_test(
+    state: &EngramState,
+    data_dir: &Path,
+    observe: impl Fn(&Path) + Send + Sync + 'static,
+) {
+    let access = LiveHub {
+        state,
+        consumer: OnceCell::new(),
+        objects: OnceCell::new(),
+    };
+    OBSERVE_SPOOL
+        .scope(
+            Box::new(observe),
+            tick(
+                state,
+                state.store.as_ref().unwrap(),
+                &access,
+                &data_dir.join(SPOOL_FOLDER),
+                |path: &Path| fs4::available_space(path),
+            ),
+        )
+        .await
+        .unwrap();
 }
 
 #[cfg(test)]

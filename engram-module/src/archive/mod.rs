@@ -3,6 +3,9 @@ pub(crate) mod import;
 pub(crate) mod ops;
 pub(crate) mod tickets;
 
+#[cfg(test)]
+mod secrets_tests;
+
 use crate::EngramState;
 
 /// Local-only enrollments have no cloud recovery copy of their backup keys.
