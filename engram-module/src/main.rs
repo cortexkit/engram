@@ -368,6 +368,7 @@ where
     let mut background_tasks = vec![
         tokio::spawn(Arc::clone(&state).retry_vault()),
         tokio::spawn(hub_cut_jobs::run(Arc::clone(&state), data_dir)),
+        tokio::spawn(archive::import::expiry_loop(Arc::clone(&state))),
     ];
     background_tasks.extend(settings_task);
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
@@ -793,6 +794,10 @@ pub(crate) async fn send_route_error(
         error["message"] = json!("archive could not be opened");
         error["detail"] = json!({ "reason": message });
     }
+    if code == "invalid_request" && archive::import::is_refusal_reason(message) {
+        error["message"] = json!("archive import request refused");
+        error["detail"] = json!({ "reason": message });
+    }
     if matches!(
         code,
         "operator_declined" | "operator_presence_unavailable" | "operator_confirm_failed"
@@ -903,6 +908,26 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: archive::ops::DELETE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Delete a published agent archive not in use by a cut.".to_string()),
+                },
+                ManagementOperation {
+                    name: archive::import::BEGIN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Start or resume staging an encrypted agent archive.".to_string()),
+                },
+                ManagementOperation {
+                    name: archive::import::APPEND_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Append a chunk to an agent archive upload.".to_string()),
+                },
+                ManagementOperation {
+                    name: archive::import::STATUS_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Report the durable byte count and state of an agent archive upload.".to_string()),
+                },
+                ManagementOperation {
+                    name: archive::import::COMMIT_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Verify and publish a staged agent archive.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_STATUS_OP.to_string(),

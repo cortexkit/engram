@@ -774,6 +774,10 @@ These archive-specific refusals belong to management operations, not the cut met
 | `archive_unreadable` | `archive.ticket`, `archive.read`, `archive.import_commit` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. A read whose file size differs from the archive record refuses `damaged`. | Stop |
 | `archive_protection_unavailable` | `archive.ticket` | A computer with backup cannot request a password archive ticket; a computer without backup cannot open an account-key archive. | Stop |
 | `archive_in_use` | `archive.delete` | A live writing or restore cut references the archive. Retry after the cut releases or aborts. | Retry |
+| `id_reused` | `archive.import_begin`, `archive.import_commit` | The caller key is bound to another size, or the final archive ID has a different owner. | Stop |
+| `not_found` | `archive.import_append`, `archive.import_status`, `archive.import_commit` | The upload ID is unknown or has expired. | Stop |
+| `receiver_disk_full` | `archive.import_begin`, `archive.import_append` | There is not enough space to stage the archive. Free space and retry. | Retry |
+| `invalid_request` | `archive.import_begin`, `archive.import_append`, `archive.import_status`, `archive.import_commit` | Invalid arguments, or an import failed the check named in `detail.reason`: `too_large`, `past_size`, `gap`, `conflict`, `committed`, `incomplete` or `digest`. | Stop |
 
 ### Cut job outcomes
 

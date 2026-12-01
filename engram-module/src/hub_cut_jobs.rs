@@ -51,6 +51,7 @@ pub(crate) struct Runtime {
     handoff_retries: Mutex<handoff::RetrySchedule>,
     archive_writer: archive::Writer,
     pub(crate) archive_locks: crate::archive::cleanup::Locks,
+    pub(crate) archive_uploads: crate::archive::import::Uploads,
 }
 
 impl Runtime {

@@ -259,7 +259,7 @@ pub(crate) fn recover_startup(
 ) -> Result<(), CleanupError> {
     let locks = &state.hub_cuts.archive_locks;
     cleanup::sweep_temps(data_dir, locks)?;
-    // Archive import-upload recovery belongs here, before scanning for unowned final names.
+    crate::archive::import::recover(state, store, data_dir)?;
     cleanup::sweep_orphans(data_dir, locks, store)?;
     for id in store.writing_archive_ids()? {
         let lock = locks.for_id(id);

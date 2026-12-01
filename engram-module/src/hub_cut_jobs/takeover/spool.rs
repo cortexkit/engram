@@ -12,7 +12,7 @@ use super::{FrameOpener, ObjectIndex, Result, Stop, FRAME_PLAIN_LEN, FRAME_WIRE_
 use crate::hub_objects::{ChunkToken, ImportObject};
 
 const FRAME_OVERHEAD: u64 = (FRAME_WIRE_LEN - FRAME_PLAIN_LEN) as u64;
-const DISK_MARGIN: u64 = 16 * 1024 * 1024;
+pub(crate) const DISK_MARGIN: u64 = 16 * 1024 * 1024;
 
 pub(super) fn disk_needed(wire_bytes: u64) -> u64 {
     // The spool and the growing database coexist until the import finishes.

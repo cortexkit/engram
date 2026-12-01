@@ -181,6 +181,57 @@ fn read_archive_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRecor
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveUploadState {
+    Open,
+    Publishing {
+        archive_id: [u8; 16],
+        sha256: [u8; 32],
+    },
+    Committed {
+        archive_id: [u8; 16],
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveUpload {
+    pub upload_id: [u8; 16],
+    pub size: u64,
+    pub landed: u64,
+    pub state: ArchiveUploadState,
+}
+
+const UPLOAD_FIELDS: &str = "upload_id,size,landed,state,archive_id,sha256";
+
+fn read_archive_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveUpload> {
+    let archive_id = || fixed_bytes(row.get(4)?, "invalid imported archive ID");
+    let state = match row.get::<_, String>(3)?.as_str() {
+        "open" => ArchiveUploadState::Open,
+        "publishing" => ArchiveUploadState::Publishing {
+            archive_id: archive_id()?,
+            sha256: fixed_bytes(row.get(5)?, "invalid archive upload hash")?,
+        },
+        "committed" => ArchiveUploadState::Committed {
+            archive_id: archive_id()?,
+        },
+        _ => return Err(index_error("invalid archive upload state")),
+    };
+    Ok(ArchiveUpload {
+        upload_id: fixed_bytes(row.get(0)?, "invalid archive upload ID")?,
+        size: get_unsigned(row, 1)?,
+        landed: get_unsigned(row, 2)?,
+        state,
+    })
+}
+
+fn expect_upload_change(changed: usize) -> rusqlite::Result<()> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(index_error("archive upload changed outside its lock"))
+    }
+}
+
 /// Classify an existing cut using its route and archive-specific child rows.
 pub(crate) fn session_cut_kind(
     conn: &Connection,
@@ -386,6 +437,170 @@ fn restore_record_available(conn: &Connection, id: [u8; 16]) -> rusqlite::Result
 }
 
 impl EngramStore {
+    pub fn archive_upload_for_key(
+        &self,
+        caller_key: &str,
+    ) -> Result<Option<ArchiveUpload>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                &format!("SELECT {UPLOAD_FIELDS} FROM session_archive_import_uploads WHERE caller_key=?1"),
+                params![caller_key],
+                read_archive_upload,
+            ).optional()
+        })?)
+    }
+
+    pub fn archive_upload(&self, id: [u8; 16]) -> Result<Option<ArchiveUpload>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {UPLOAD_FIELDS} FROM session_archive_import_uploads WHERE upload_id=?1"
+                ),
+                params![id],
+                read_archive_upload,
+            )
+            .optional()
+        })?)
+    }
+
+    pub fn archive_uploads(&self) -> Result<Vec<ArchiveUpload>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            let mut query = conn.prepare(&format!(
+                "SELECT {UPLOAD_FIELDS} FROM session_archive_import_uploads"
+            ))?;
+            let rows = query.query_map([], read_archive_upload)?;
+            rows.collect()
+        })?)
+    }
+
+    pub fn start_archive_upload(
+        &self,
+        id: [u8; 16],
+        caller_key: &str,
+        size: u64,
+        now: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO session_archive_import_uploads (upload_id,caller_key,size,landed,state,last_activity)
+                 VALUES (?1,?2,?3,0,'open',?4)",
+                params![id, caller_key, sql_u64(size)?, sql_u64(now)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Call only after the part's landed prefix has been synced, under the upload lock.
+    pub fn advance_archive_upload(
+        &self,
+        upload: ArchiveUpload,
+        landed: u64,
+        now: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            expect_upload_change(conn.execute(
+                "UPDATE session_archive_import_uploads SET landed=?2,last_activity=?3
+                 WHERE upload_id=?1 AND state='open' AND landed=?4 AND landed<=?2",
+                params![
+                    upload.upload_id,
+                    sql_u64(landed)?,
+                    sql_u64(now)?,
+                    sql_u64(upload.landed)?
+                ],
+            )?)?;
+            Ok(())
+        })
+    }
+
+    pub fn idle_archive_uploads(&self, cutoff: u64) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT upload_id FROM session_archive_import_uploads WHERE state='open' AND last_activity<=?1",
+            )?;
+            let rows = query.query_map(params![sql_u64(cutoff)?], |row| {
+                fixed_bytes(row.get(0)?, "invalid archive upload ID")
+            })?;
+            rows.collect()
+        })?)
+    }
+
+    /// Recheck expiry under the upload lock, in case the candidate was touched
+    /// or committed since the sweep selected it.
+    pub fn expire_archive_upload(
+        &self,
+        id: [u8; 16],
+        cutoff: u64,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM session_archive_import_uploads WHERE upload_id=?1 AND state='open' AND last_activity<=?2",
+                params![id, sql_u64(cutoff)?],
+            )? == 1)
+        })
+    }
+
+    /// Reserve an unowned final filename under both the upload and archive ID locks.
+    pub fn publish_archive_upload(
+        &self,
+        upload_id: [u8; 16],
+        archive_id: [u8; 16],
+        sha256: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if archive_id_owner(conn, archive_id)?.is_some() {
+                return Err(store_conflict("id_reused"));
+            }
+            expect_upload_change(conn.execute(
+                "UPDATE session_archive_import_uploads SET state='publishing',archive_id=?2,sha256=?3
+                 WHERE upload_id=?1 AND state='open' AND landed=size",
+                params![upload_id, archive_id, sha256],
+            )?)?;
+            Ok(())
+        })
+    }
+
+    /// Transfer ownership to the record only after the final filename is durable.
+    pub fn finish_archive_upload(
+        &self,
+        upload_id: [u8; 16],
+        record: &ArchiveRecord,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if archive_id_owner(conn, record.archive_id)? != Some(ArchiveIdOwner::PublishingUpload { upload_id }) {
+                return Err(index_error("archive upload does not own its final file"));
+            }
+            expect_upload_change(conn.execute(
+                "UPDATE session_archive_import_uploads SET state='committed'
+                 WHERE upload_id=?1 AND state='publishing' AND archive_id=?2 AND sha256=?3 AND size=?4",
+                params![upload_id, record.archive_id, record.sha256, sql_u64(record.size)?],
+            )?)?;
+            conn.execute(
+                "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![record.archive_id, sql_u64(record.size)?, record.sha256, sql_u64(record.created_at)?, record.protection],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Reusing identical bytes never replaces the metadata of the existing record.
+    pub fn reuse_archive_record(
+        &self,
+        upload_id: [u8; 16],
+        record: &ArchiveRecord,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            expect_upload_change(conn.execute(
+                "UPDATE session_archive_import_uploads SET state='committed',archive_id=?2,sha256=?3
+                 WHERE upload_id=?1 AND state='open' AND landed=size AND size=?4 AND EXISTS (
+                     SELECT 1 FROM session_archive_records WHERE archive_id=?2 AND sha256=?3 AND size=?4
+                 )",
+                params![upload_id, record.archive_id, record.sha256, sql_u64(record.size)?],
+            )?)?;
+            Ok(())
+        })
+    }
+
     /// List only published files, newest first, with ties ordered by archive ID.
     pub fn archive_records(&self) -> Result<Vec<ArchiveRecord>, EngramStoreError> {
         Ok(self.inner.with_conn(|conn| {

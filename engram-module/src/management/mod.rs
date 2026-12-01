@@ -387,6 +387,10 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     archive::ops::LIST_OP,
     archive::ops::READ_OP,
     archive::ops::DELETE_OP,
+    archive::import::BEGIN_OP,
+    archive::import::APPEND_OP,
+    archive::import::STATUS_OP,
+    archive::import::COMMIT_OP,
     BACKUP_STATUS_OP,
     BACKUP_RUN_OP,
     BACKUP_PUBLISH_OP,
@@ -476,6 +480,10 @@ pub(crate) fn dispatch_management_op(
         archive::ops::LIST_OP => archive::ops::list(state),
         archive::ops::READ_OP => archive::ops::read(state, params),
         archive::ops::DELETE_OP => archive::ops::delete(state, params),
+        archive::import::BEGIN_OP => archive::import::begin(state, params),
+        archive::import::APPEND_OP => archive::import::append(state, params),
+        archive::import::STATUS_OP => archive::import::status(state, params),
+        archive::import::COMMIT_OP => archive::import::commit(state, params),
         BACKUP_STATUS_OP => Ok(state.status(params)),
         // A request arriving on the management surface: a human or a tool
         // asked for this capture, and such a run is exempt from the capture

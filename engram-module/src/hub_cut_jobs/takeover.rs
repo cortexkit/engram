@@ -22,6 +22,7 @@ use crate::session_door::invalid_field;
 mod restore;
 mod retry;
 mod spool;
+pub(crate) use spool::DISK_MARGIN;
 
 pub(crate) use restore::start as start_restore;
 

@@ -557,7 +557,7 @@ pub const ARCHIVE_MANAGEMENT_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "archive_unreadable",
-        methods: &[crate::archive::tickets::TICKET_OP, crate::archive::ops::READ_OP, "archive.import_commit"],
+        methods: &[crate::archive::tickets::TICKET_OP, crate::archive::ops::READ_OP, crate::archive::import::COMMIT_OP],
         meaning: "The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. A read whose file size differs from the archive record refuses `damaged`.",
         next: RefusalNext::Stop,
     },
@@ -572,6 +572,30 @@ pub const ARCHIVE_MANAGEMENT_REFUSALS: &[RetentionRefusal] = &[
         methods: &[crate::archive::ops::DELETE_OP],
         meaning: "A live writing or restore cut references the archive. Retry after the cut releases or aborts.",
         next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "id_reused",
+        methods: &[crate::archive::import::BEGIN_OP, crate::archive::import::COMMIT_OP],
+        meaning: "The caller key is bound to another size, or the final archive ID has a different owner.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "not_found",
+        methods: &[crate::archive::import::APPEND_OP, crate::archive::import::STATUS_OP, crate::archive::import::COMMIT_OP],
+        meaning: "The upload ID is unknown or has expired.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "receiver_disk_full",
+        methods: &[crate::archive::import::BEGIN_OP, crate::archive::import::APPEND_OP],
+        meaning: "There is not enough space to stage the archive. Free space and retry.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "invalid_request",
+        methods: &[crate::archive::import::BEGIN_OP, crate::archive::import::APPEND_OP, crate::archive::import::STATUS_OP, crate::archive::import::COMMIT_OP],
+        meaning: "Invalid arguments, or an import failed the check named in `detail.reason`: `too_large`, `past_size`, `gap`, `conflict`, `committed`, `incomplete` or `digest`.",
+        next: RefusalNext::Stop,
     },
 ];
 
