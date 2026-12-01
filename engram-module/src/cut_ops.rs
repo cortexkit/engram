@@ -138,6 +138,9 @@ pub(crate) fn execute_with_identity(
         return Err(refusal("caller_forbidden"));
     }
     let id = id(params)?;
+    if method == "cut.takeover" && params.get("archive").is_some() {
+        return hub_cut_jobs::takeover::start_restore(state, store(state)?, id, params);
+    }
     let kind = state
         .store
         .as_ref()
@@ -166,10 +169,6 @@ pub(crate) fn execute_with_identity(
     {
         return Err(refusal("id_reused"));
     }
-    if method == "cut.takeover" && params.get("archive").is_some() {
-        // Restore admission will verify the file and reserve its import.
-        return Err(archive::unavailable_step(method));
-    }
     match kind {
         Some(SessionCutKind::Archive) => {
             return match method {
@@ -179,8 +178,7 @@ pub(crate) fn execute_with_identity(
                 _ => Err(archive::unavailable_step(method)),
             };
         }
-        Some(SessionCutKind::Restore) => {
-            // Restore methods will use the linked file rather than hub objects.
+        Some(SessionCutKind::Restore) if method == "cut.handoff" => {
             return Err(archive::unavailable_step(method));
         }
         _ => {}
@@ -201,7 +199,7 @@ pub(crate) fn execute_with_identity(
             | "cut.accept"
             | "cut.read"
             | "cut.status"
-    ) && kind == Some(SessionCutKind::Hub)
+    ) && matches!(kind, Some(SessionCutKind::Hub | SessionCutKind::Restore))
     {
         use crate::hub_cut_jobs::takeover;
         if let Some(job) = store.hub_takeover(id).map_err(storage)? {
@@ -213,6 +211,9 @@ pub(crate) fn execute_with_identity(
                 "cut.status" => Ok(takeover::status(&job)),
                 _ => Err(hub_cut_jobs::step_unavailable()),
             };
+        }
+        if kind == Some(SessionCutKind::Restore) {
+            return Err(refusal("not_found"));
         }
         return match method {
             "cut.abort" => hub_cut_jobs::abort_source(state, store, id),

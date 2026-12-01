@@ -18,8 +18,14 @@ use super::*;
 use crate::hub_objects::{HubImportSource, ImportObjectSource};
 use crate::session_door::invalid_field;
 
+#[path = "restore.rs"]
+mod restore;
 mod retry;
 mod spool;
+
+pub(crate) use restore::start as start_restore;
+
+const SPOOL_FOLDER: &str = "hub-import";
 
 struct PreparedManifest {
     key: zeroize::Zeroizing<[u8; 32]>,
@@ -152,6 +158,10 @@ pub(crate) fn start(
             }
             error => door_store(error),
         })?;
+    Ok(start_reply(state, &job))
+}
+
+fn start_reply(state: &EngramState, job: &HubTakeover) -> Value {
     if job.phase == HubTakeoverPhase::Importing
         && job
             .failure
@@ -160,12 +170,10 @@ pub(crate) fn start(
     {
         state.hub_cuts.takeover_wake.notify_one();
     }
-    let phase = phase(&job);
+    let phase = phase(job);
     let failure = job.failure.as_ref().filter(|_| phase == "failed");
-    Ok(
-        json!({"takeover":phase,"index":failure.and_then(|v| v.index),
-        "code":failure.map(|v| &v.code),"detail":failure.and_then(|v| v.detail.as_ref())}),
-    )
+    json!({"takeover":phase,"index":failure.and_then(|v| v.index),
+        "code":failure.map(|v| &v.code),"detail":failure.and_then(|v| v.detail.as_ref())})
 }
 
 fn phase(job: &HubTakeover) -> &'static str {
@@ -210,6 +218,7 @@ pub(crate) fn abort(state: &EngramState, store: &EngramStore, id: [u8; 16]) -> D
     // The phase transaction prevents any in-flight blocking store operation
     // from committing late, even if teardown takes longer than the door waits.
     state.hub_cuts.importing.stop(id);
+    state.archive_tickets.drop_cut(id);
     Ok(json!({"outcome":"aborted","reservationDropped":true}))
 }
 
@@ -219,13 +228,22 @@ pub(crate) fn accept(store: &EngramStore, id: [u8; 16]) -> DoorResult<Value> {
 }
 
 pub(crate) fn release(state: &EngramState, store: &EngramStore, id: [u8; 16]) -> DoorResult<Value> {
+    let restore = store
+        .archive_restore_link(id)
+        .map_err(door_store)?
+        .is_some();
     let outcome = match store.release_hub_takeover(id).map_err(call_error)? {
         ReleasedCutOutcome::Published => {
-            state.hub_cuts.delete_wake.notify_one();
+            if !restore {
+                state.hub_cuts.delete_wake.notify_one();
+            }
             "published"
         }
         ReleasedCutOutcome::Aborted => "aborted",
     };
+    if restore {
+        state.archive_tickets.drop_cut(id);
+    }
     Ok(json!({"outcome":outcome,"reservationDropped":true}))
 }
 
@@ -244,6 +262,21 @@ pub(crate) fn manifest(job: &HubTakeover) -> DoorResult<Value> {
 }
 
 pub(crate) fn read(
+    store: &EngramStore,
+    job: &HubTakeover,
+    session_ref: [u8; 16],
+    stream: &str,
+    from: u64,
+    limit: usize,
+) -> DoorResult<Value> {
+    let mut reply = read_import(store, job, session_ref, stream, from, limit)?;
+    if let Some(link) = store.archive_restore_link(job.id).map_err(door_store)? {
+        reply["sourceCutId"] = json!(crate::hex16(&link.archive_id));
+    }
+    Ok(reply)
+}
+
+fn read_import(
     store: &EngramStore,
     job: &HubTakeover,
     session_ref: [u8; 16],
@@ -537,7 +570,7 @@ async fn import_stream(
     .map_err(|error| Stop::defer("stream import task", error))?
 }
 
-async fn takeover(
+async fn hub_takeover(
     state: &EngramState,
     store: &EngramStore,
     access: &impl TakeoverAccess,
@@ -599,12 +632,7 @@ async fn takeover(
     }
     result?;
     let PreparedManifest { items, key, .. } = prepared;
-    for index in 0..items.len() {
-        if job.imported.get(index) == Some(&true)
-            || !active.retries.lock().unwrap().due(job.id, index)
-        {
-            continue;
-        }
+    for index in pending_streams(job, context.guard, items.len()) {
         let objects = match hub {
             Some(objects) => objects,
             None => {
@@ -629,12 +657,32 @@ async fn takeover(
             )
         })
         .await;
-        match result {
-            Err(Stop::Deferred) => context.guard.defer_stream(job.id, index)?,
-            result => result.map_err(|stop| stop.at(index))?,
-        }
+        stream_result(job.id, context.guard, index, result)?;
     }
     Ok(())
+}
+
+fn pending_streams<'a>(
+    job: &'a HubTakeover,
+    guard: &'a ImportGuard<'_>,
+    count: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    (0..count).filter(move |&index| {
+        job.imported.get(index) != Some(&true)
+            && guard.active.retries.lock().unwrap().due(job.id, index)
+    })
+}
+
+fn stream_result(
+    id: [u8; 16],
+    guard: &ImportGuard<'_>,
+    index: usize,
+    result: Result<()>,
+) -> Result<()> {
+    match result {
+        Err(Stop::Deferred) => guard.defer_stream(id, index),
+        result => result.map_err(|stop| stop.at(index)),
+    }
 }
 
 pub(super) async fn tick(
@@ -658,7 +706,11 @@ pub(super) async fn tick(
             free_space: &free_space,
             guard: &importing,
         };
-        match takeover(state, store, access, &job, &context).await {
+        let result = match store.archive_restore_link(id)? {
+            Some(link) => restore::import(state, store, &job, &link, &context).await,
+            None => hub_takeover(state, store, access, &job, &context).await,
+        };
+        match result {
             Err(Stop::Failure(failure)) => {
                 if let Err(error) = store.fail_hub_takeover(id, &failure) {
                     // A full database may not even have room for the failure status.
@@ -679,7 +731,7 @@ pub(super) async fn tick(
 }
 
 pub(super) async fn run(state: &EngramState, store: &EngramStore, data_dir: &Path) {
-    let spool_root = data_dir.join("hub-import");
+    let spool_root = data_dir.join(SPOOL_FOLDER);
     // No spool survives a process restart: a partial download must be fetched
     // again, and completed or abandoned jobs have no use for their ciphertext.
     spool::sweep(&spool_root);

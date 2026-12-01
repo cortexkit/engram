@@ -1,0 +1,576 @@
+use super::*;
+use crate::{
+    hub_cut_jobs::{
+        archive, takeover,
+        tests::{append, A, SESSION},
+        CutIdentity, HubObjects, Midstate, TakeoverAccess,
+    },
+    session::TestDirectory,
+    session_door, test_support,
+};
+use engram_core::{
+    archive_file::{write_archive, ArchiveLabel, ArchiveManifest, PasswordParams, SealProtection},
+    hub_cut::SealedKey,
+    session_index::RunningSha256,
+};
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+const ARCHIVE: Id = [0x11; 16];
+const RESTORE: Id = [0x22; 16];
+const OTHER: Id = [0x33; 16];
+const WRAP_KEY: [u8; 32] = [0x42; 32];
+const PAYLOAD: &[u8] = b"archived conversation";
+const LONGER: &[u8] = b"another stream with more than twice as many bytes";
+const B: &str = "reserved:b";
+
+struct NoHub;
+
+#[async_trait::async_trait]
+impl TakeoverAccess for NoHub {
+    async fn objects(&self) -> std::result::Result<&dyn HubObjects, HubError> {
+        panic!("a restore must not fetch hub objects");
+    }
+
+    async fn open_key(
+        &self,
+        _: &SealedKey,
+        _: &CutIdentity,
+    ) -> std::result::Result<Zeroizing<[u8; 32]>, crate::hub_keys::KeyFailure> {
+        panic!("a restore must not open a hub sealed key");
+    }
+}
+
+fn setup() -> (TestDirectory, EngramState) {
+    let (dir, state) = test_support::ceremony_test_state();
+    (TestDirectory(dir), state)
+}
+
+fn store(state: &EngramState) -> &EngramStore {
+    state.store.as_ref().unwrap()
+}
+
+fn password_params() -> PasswordParams {
+    PasswordParams {
+        salt: [0x66; 16],
+        argon: Default::default(),
+    }
+}
+
+fn issue(state: &EngramState, purpose: Purpose, wrap_key: [u8; 32]) -> Value {
+    state.archive_tickets.issue_for_test(
+        purpose,
+        TicketKey {
+            params: password_params(),
+            wrap_key: Zeroizing::new(wrap_key),
+        },
+    )["ticket"]
+        .clone()
+}
+
+fn ticket_hash(ticket: &Value) -> [u8; 32] {
+    tickets::fingerprint(ticket.as_str().unwrap()).unwrap()
+}
+
+fn label() -> Value {
+    json!({"agentId":"agent-1","name":"Casey","computerName":"Desk",
+        "participants":[{"module":"prefrontal","format":"prefrontal-agent/1"}]})
+}
+
+fn request(cut_id: Id, archive_id: Id, ticket: Option<&Value>) -> Value {
+    let mut params =
+        json!({"cutId":crate::hex16(&cut_id),"archive":{"archiveId":crate::hex16(&archive_id)}});
+    if let Some(ticket) = ticket {
+        params["archive"]["ticket"] = ticket.clone();
+    }
+    params
+}
+
+fn call(state: &EngramState, method: &str, params: &Value) -> DoorResult<Value> {
+    crate::cut_ops::execute_with_identity(state, "reserved:entorhinal", method, params, || {
+        panic!("an archive restore does not need a hub box identity")
+    })
+}
+
+async fn drive(state: &EngramState, dir: &Path, free: u64) {
+    takeover::tick(state, store(state), &NoHub, &dir.join("hub-import"), |_| {
+        Ok(free)
+    })
+    .await
+    .unwrap();
+}
+
+fn database(dir: &Path) -> Connection {
+    Connection::open(dir.join("store.db")).unwrap()
+}
+
+fn count(db: &Connection, sql: &str, cut: Id) -> i64 {
+    db.query_row(sql, params![cut], |row| row.get(0)).unwrap()
+}
+
+fn assert_no_hub_objects(dir: &Path, cut: Id) {
+    let db = database(dir);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM session_hub_object_receipts WHERE cut_id=?1",
+            cut
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM session_hub_outstanding_deletes WHERE cut_id=?1",
+            cut
+        ),
+        0
+    );
+}
+
+fn import_copy(dir: &Path, id: Id, bytes: &[u8], protection: &str) {
+    let paths = Paths::new(dir, id);
+    fs::create_dir_all(&paths.folder).unwrap();
+    fs::write(&paths.published, bytes).unwrap();
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    database(dir)
+        .execute(
+            "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection)
+         VALUES (?1,?2,?3,1,?4)",
+            params![id, bytes.len() as i64, digest, protection],
+        )
+        .unwrap();
+}
+
+fn archive_bytes(id: Id, protection: SealProtection<'_>) -> Vec<u8> {
+    let streams = [PAYLOAD, LONGER];
+    let items = [A, B]
+        .into_iter()
+        .zip(streams)
+        .enumerate()
+        .map(|(index, (stream, bytes))| {
+            let len = bytes.len() as u64;
+            ManifestItem {
+                digest: Sha256::digest(bytes).into(),
+                end_offset: len,
+                floor: 0,
+                index,
+                midstate: Midstate {
+                    chaining: RunningSha256::new().chaining_value(),
+                    tail: vec![],
+                },
+                plain_length: len,
+                records: vec![(index as u64 + 1, len)],
+                seq_head: 2,
+                session_ref: SESSION,
+                stream: stream.into(),
+            }
+        })
+        .collect();
+    let manifest = ArchiveManifest::new(
+        id,
+        items,
+        serde_json::from_value::<ArchiveLabel>(label()).unwrap(),
+    );
+    let mut bytes = vec![];
+    write_archive(&mut bytes, &manifest, 1, protection, |item, range| {
+        Ok(streams[item.index][range.start as usize..range.end as usize].to_vec())
+    })
+    .unwrap();
+    bytes
+}
+
+fn password_archive(id: Id) -> Vec<u8> {
+    archive_bytes(
+        id,
+        SealProtection::Password {
+            params: password_params(),
+            wrap_key: &WRAP_KEY,
+        },
+    )
+}
+
+async fn write_source(state: &Arc<EngramState>, dir: &Path) -> Value {
+    let items = [
+        append(store(state), A, PAYLOAD),
+        append(store(state), B, LONGER),
+    ];
+    let mut params = crate::cut_ops::view([0; 16], &items);
+    params["cutId"] = json!(crate::hex16(&ARCHIVE));
+    params["archive"] =
+        json!({ "label":label(), "ticket":issue(state, Purpose::Archive, WRAP_KEY) });
+    call(state, "cut.seal", &params).unwrap();
+    let writer = tokio::spawn({
+        let state = Arc::clone(state);
+        let dir = dir.to_path_buf();
+        async move { archive::run(&state, &dir).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = call(state, "cut.status", &params).unwrap();
+            match status["archive"]["state"].as_str().unwrap() {
+                "writing" => tokio::time::sleep(Duration::from_millis(5)).await,
+                "written" => break,
+                _ => panic!("archive writer reported {status}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    params
+}
+
+fn read(state: &EngramState, cut_id: Id, stream: &str) -> Value {
+    session_door::execute(state, stream, "session.read", &json!({
+        "sessionRef":crate::hex16(&SESSION),"cutId":crate::hex16(&cut_id),"fromOffset":0,"limit":100,
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn password_restore_imports_without_enrollment_and_replays_after_release() {
+    let (source_dir, source) = setup();
+    let seal = write_source(&Arc::new(source), &source_dir.0).await;
+    let bytes = fs::read(Paths::new(&source_dir.0, ARCHIVE).published).unwrap();
+    let (dir, state) = setup();
+    assert!(state.enrollment_checked().unwrap().is_none());
+    import_copy(&dir.0, ARCHIVE, &bytes, "password");
+    let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let params = request(RESTORE, ARCHIVE, Some(&ticket));
+    let fields = |phase| {
+        json!({"takeover":phase,"index":null,"code":null,"detail":null,
+        "agentId":label()["agentId"],"participants":label()["participants"]})
+    };
+    assert_eq!(
+        call(&state, "cut.takeover", &params).unwrap(),
+        fields("in_progress")
+    );
+    assert!(state
+        .archive_tickets
+        .bound_key(ticket_hash(&ticket), RESTORE)
+        .is_ok());
+    let db = database(&dir.0);
+    let (author, sealed_key): (Vec<u8>, Vec<u8>) = db
+        .query_row(
+            "SELECT author,sealed_key FROM session_hub_takeover_jobs WHERE cut_id=?1",
+            params![RESTORE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(author, [0; 16]);
+    assert_eq!(sealed_key, [0; 80]);
+    // Admission has not materialized the manifest's sessions or spool.
+    assert!(store(&state)
+        .session_wal_page(SESSION, 1, 10)
+        .unwrap()
+        .is_empty());
+    assert!(!dir.0.join("hub-import").exists());
+    drive(&state, &dir.0, u64::MAX).await;
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["takeover"]["state"],
+        "taken"
+    );
+    for (stream, content) in [(A, PAYLOAD), (B, LONGER)] {
+        let actual = read(&state, RESTORE, stream);
+        assert_eq!(actual["bytes"], crate::hex_bytes(content));
+        assert_eq!(actual["digest"], crate::hex_bytes(&Sha256::digest(content)));
+        assert_eq!(actual["sourceCutId"], seal["cutId"]);
+    }
+    assert_eq!(
+        call(&state, "cut.accept", &params).unwrap(),
+        json!({"lifted":[]})
+    );
+    assert_eq!(
+        call(&state, "cut.release", &params).unwrap(),
+        json!({"outcome":"published","reservationDropped":true})
+    );
+    assert_no_hub_objects(&dir.0, RESTORE);
+    assert!(state
+        .archive_tickets
+        .bound_key(ticket_hash(&ticket), RESTORE)
+        .is_err());
+    let expected = call(&state, "cut.takeover", &params).unwrap();
+    assert_eq!(expected, fields("taken"));
+    fs::remove_file(Paths::new(&dir.0, ARCHIVE).published).unwrap();
+    assert_eq!(call(&state, "cut.takeover", &params).unwrap(), expected);
+    let another_ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    assert_eq!(
+        call(
+            &state,
+            "cut.takeover",
+            &request(RESTORE, ARCHIVE, Some(&another_ticket))
+        )
+        .unwrap_err(),
+        json!({"error":"id_reused"})
+    );
+}
+
+#[tokio::test]
+async fn same_computer_waits_for_release_and_accept_lifts_the_move_back_latch() {
+    let (dir, state) = setup();
+    let state = Arc::new(state);
+    let seal = write_source(&state, &dir.0).await;
+    let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let restore = request(RESTORE, ARCHIVE, Some(&ticket));
+    let before = store(&state).session_wal_page(SESSION, 1, 10).unwrap();
+    assert_eq!(
+        call(&state, "cut.takeover", &restore).unwrap_err(),
+        json!({"error":"archive_not_found"})
+    );
+    call(&state, "cut.release", &seal).unwrap();
+    assert_eq!(
+        store(&state).session_cut_fence(SESSION).unwrap(),
+        Some((ARCHIVE, true))
+    );
+    call(&state, "cut.takeover", &restore).unwrap();
+    drive(&state, &dir.0, u64::MAX).await;
+    assert_eq!(
+        store(&state).session_cut_fence(SESSION).unwrap(),
+        Some((RESTORE, false))
+    );
+    assert_eq!(
+        store(&state).session_wal_page(SESSION, 1, 10).unwrap(),
+        before
+    );
+    assert_eq!(
+        call(&state, "cut.accept", &restore).unwrap(),
+        json!({"lifted":[crate::hex16(&SESSION)]})
+    );
+    assert_eq!(store(&state).session_cut_fence(SESSION).unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn password_admission_checks_replay_header_and_tickets_before_open_or_disk() {
+    let (dir, state) = setup();
+    let valid = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let params = request(RESTORE, ARCHIVE, Some(&valid));
+    let path = Paths::new(&dir.0, ARCHIVE).published;
+    let refuse = |params: &Value, error| {
+        assert_eq!(call(&state, "cut.takeover", params).unwrap_err(), error);
+        assert!(store(&state).session_cut(RESTORE).unwrap().is_none());
+        assert!(store(&state)
+            .archive_restore_link(RESTORE)
+            .unwrap()
+            .is_none());
+        assert!(store(&state)
+            .session_wal_page(SESSION, 1, 10)
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .archive_tickets
+            .bound_key(ticket_hash(&valid), RESTORE)
+            .is_err());
+        assert!(!dir.0.join("hub-import").exists());
+    };
+    refuse(&params, json!({"error":"archive_not_found"}));
+    let bytes = password_archive(ARCHIVE);
+    import_copy(&dir.0, ARCHIVE, &bytes, "password");
+    fs::remove_file(&path).unwrap();
+    refuse(&params, json!({"error":"archive_not_found"}));
+
+    let damaged = json!({"error":"archive_unreadable","detail":{"reason":"damaged"}});
+    fs::write(&path, password_archive(OTHER)).unwrap();
+    // Even the absence of a required ticket must not hide a wrong header id.
+    refuse(&request(RESTORE, ARCHIVE, None), damaged.clone());
+    fs::write(&path, b"short header").unwrap();
+    refuse(&params, damaged.clone());
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    refuse(&params, damaged.clone());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    fs::write(&path, trailing).unwrap();
+    refuse(&params, damaged);
+
+    let unknown = json!({"error":"archive_ticket_unknown"});
+    // Keep trailing bytes for these cases: ticket lookup comes before the length walk.
+    refuse(&request(RESTORE, ARCHIVE, None), unknown.clone());
+    let expired = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    refuse(&request(RESTORE, ARCHIVE, Some(&expired)), unknown.clone());
+    let unknown_ticket = json!("0".repeat(64));
+    let wrong_purpose = issue(&state, Purpose::Archive, WRAP_KEY);
+    let wrong_archive = issue(&state, Purpose::Restore(OTHER), WRAP_KEY);
+    for ticket in [&unknown_ticket, &wrong_purpose, &wrong_archive] {
+        refuse(&request(RESTORE, ARCHIVE, Some(ticket)), unknown.clone());
+    }
+    fs::write(&path, &bytes).unwrap();
+    let wrong_key = issue(&state, Purpose::Restore(ARCHIVE), [0x55; 32]);
+    refuse(
+        &request(RESTORE, ARCHIVE, Some(&wrong_key)),
+        json!({"error":"archive_unreadable","detail":{"reason":"password"}}),
+    );
+    let bound = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let admitted = request(OTHER, ARCHIVE, Some(&bound));
+    call(&state, "cut.takeover", &admitted).unwrap();
+    refuse(
+        &request(RESTORE, ARCHIVE, Some(&bound)),
+        json!({"error":"id_reused"}),
+    );
+    call(&state, "cut.abort", &admitted).unwrap();
+    refuse(&request(RESTORE, ARCHIVE, Some(&bound)), unknown);
+    assert_no_hub_objects(&dir.0, OTHER);
+}
+
+#[tokio::test]
+async fn disk_check_uses_largest_wire_object_without_binding_or_creating_spool() {
+    let (dir, state) = setup();
+    let store = store(&state);
+    import_copy(&dir.0, ARCHIVE, &password_archive(ARCHIVE), "password");
+    let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let params = request(RESTORE, ARCHIVE, Some(&ticket));
+    let frame_overhead = (FRAME_WIRE_LEN - engram_core::hub_cut::FRAME_PLAIN_LEN) as u64;
+    let minimum = 2 * (LONGER.len() as u64 + frame_overhead) + 16 * 1024 * 1024;
+    assert_eq!(
+        admit(&state, store, RESTORE, &params, |path| {
+            assert_eq!(path, dir.0);
+            Ok(minimum - 1)
+        })
+        .unwrap_err(),
+        json!({"error":"receiver_disk_full"})
+    );
+    assert!(store.session_cut(RESTORE).unwrap().is_none());
+    assert!(store.session_wal_page(SESSION, 1, 10).unwrap().is_empty());
+    assert!(!dir.0.join("hub-import").exists());
+    assert!(state
+        .archive_tickets
+        .bound_key(ticket_hash(&ticket), RESTORE)
+        .is_err());
+    admit(&state, store, RESTORE, &params, |_| Ok(minimum)).unwrap();
+    assert!(!dir.0.join("hub-import").exists());
+
+    drive(&state, &dir.0, 0).await;
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["takeover"],
+        json!({
+            "state":"failed","manifestVerified":true,"index":0,"code":"receiver_disk_full","detail":null,
+        })
+    );
+    assert!(store.session_wal_page(SESSION, 1, 10).unwrap().is_empty());
+    assert!(!dir
+        .0
+        .join("hub-import")
+        .join(crate::hex16(&RESTORE))
+        .exists());
+    assert_eq!(
+        call(&state, "cut.takeover", &params).unwrap()["code"],
+        "receiver_disk_full"
+    );
+    drive(&state, &dir.0, u64::MAX).await;
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["takeover"]["state"],
+        "taken"
+    );
+    assert!(!dir
+        .0
+        .join("hub-import")
+        .join(crate::hex16(&RESTORE))
+        .exists());
+    call(&state, "cut.abort", &params).unwrap();
+    assert_no_hub_objects(&dir.0, RESTORE);
+}
+
+#[tokio::test]
+async fn account_ticket_fit_precedes_account_and_epoch_checks() {
+    let _slot = test_support::kdf();
+    let (dir, state) = setup();
+    let store = store(&state);
+    let account_id = [0xaa; 16];
+    let bytes = |account_id, epoch| {
+        archive_bytes(
+            ARCHIVE,
+            SealProtection::AccountKeys(AccountKey {
+                account_id,
+                epoch,
+                master_key: &WRAP_KEY,
+            }),
+        )
+    };
+    let foreign = bytes([0xab; 16], 1);
+    import_copy(&dir.0, ARCHIVE, &foreign, "account_keys");
+    let params = request(RESTORE, ARCHIVE, None);
+    let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let with_ticket = request(RESTORE, ARCHIVE, Some(&ticket));
+    for params in [&params, &with_ticket] {
+        assert_eq!(
+            call(&state, "cut.takeover", params).unwrap_err(),
+            json!({"error":"archive_protection_unavailable"})
+        );
+    }
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account(account_id).unwrap();
+    assert_eq!(
+        call(&state, "cut.takeover", &with_ticket).unwrap_err(),
+        invalid_field("archive.ticket")
+    );
+    let account_error = json!({"error":"archive_unreadable","detail":{"reason":"account"}});
+    assert_eq!(
+        call(&state, "cut.takeover", &params).unwrap_err(),
+        account_error
+    );
+    let path = Paths::new(&dir.0, ARCHIVE).published;
+    fs::write(&path, bytes(account_id, 999)).unwrap();
+    assert_eq!(
+        call(&state, "cut.takeover", &params).unwrap_err(),
+        account_error
+    );
+    assert!(store.session_cut(RESTORE).unwrap().is_none());
+    assert!(state
+        .archive_tickets
+        .bound_key(ticket_hash(&ticket), RESTORE)
+        .is_err());
+
+    let keys = state.enrollment_checked().unwrap().unwrap();
+    let (epoch, _) = keys.write_key().unwrap();
+    fs::write(&path, bytes(account_id, epoch)).unwrap();
+    call(&state, "cut.takeover", &params).unwrap();
+    drive(&state, &dir.0, u64::MAX).await;
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["takeover"]["state"],
+        "taken"
+    );
+}
+
+#[tokio::test]
+async fn stream_damage_is_detected_during_import_and_manifest_hash_is_pinned() {
+    let (dir, state) = setup();
+    let bytes = password_archive(ARCHIVE);
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    import_copy(&dir.0, ARCHIVE, &damaged, "password");
+    let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let params = request(RESTORE, ARCHIVE, Some(&ticket));
+    assert_eq!(
+        call(&state, "cut.takeover", &params).unwrap()["takeover"],
+        "in_progress"
+    );
+    drive(&state, &dir.0, u64::MAX).await;
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["takeover"],
+        json!({
+            "state":"failed","manifestVerified":true,"index":1,"code":"verify_failed","detail":null,
+        })
+    );
+    call(&state, "cut.abort", &params).unwrap();
+    assert_no_hub_objects(&dir.0, RESTORE);
+
+    fs::write(Paths::new(&dir.0, ARCHIVE).published, bytes).unwrap();
+    let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+    let params = request(OTHER, ARCHIVE, Some(&ticket));
+    call(&state, "cut.takeover", &params).unwrap();
+    database(&dir.0)
+        .execute(
+            "UPDATE session_hub_takeover_jobs SET manifest_sha256=zeroblob(32) WHERE cut_id=?1",
+            params![OTHER],
+        )
+        .unwrap();
+    drive(&state, &dir.0, u64::MAX).await;
+    assert_eq!(
+        call(&state, "cut.status", &params).unwrap()["takeover"],
+        json!({
+            "state":"failed","manifestVerified":false,"index":null,"code":"verify_failed","detail":null,
+        })
+    );
+}

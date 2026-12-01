@@ -14,6 +14,11 @@ use crate::hub_objects::{ChunkToken, ImportObject};
 const FRAME_OVERHEAD: u64 = (FRAME_WIRE_LEN - FRAME_PLAIN_LEN) as u64;
 const DISK_MARGIN: u64 = 16 * 1024 * 1024;
 
+pub(super) fn disk_needed(wire_bytes: u64) -> u64 {
+    // The spool and the growing database coexist until the import finishes.
+    wire_bytes.saturating_mul(2).saturating_add(DISK_MARGIN)
+}
+
 pub(super) struct Download {
     object: ImportObject,
     remaining: u64,
@@ -82,9 +87,7 @@ impl Spool {
         if !metadata.is_dir() || engram_core::native_paths::is_link(&metadata) {
             return Err(Stop::defer("spool", "root is not a plain directory"));
         }
-        // The spool and the growing database coexist until the import finishes.
-        let needed = bytes.saturating_mul(2).saturating_add(DISK_MARGIN);
-        if free_space(root).map_err(disk_error)? < needed {
+        if free_space(root).map_err(disk_error)? < disk_needed(bytes) {
             return Err(Stop::code("receiver_disk_full"));
         }
         let dir = root.join(crate::hex16(&id));
