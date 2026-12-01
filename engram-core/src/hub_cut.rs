@@ -419,7 +419,7 @@ impl Manifest {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        self.validate_items()?;
+        validate_manifest_items(&self.items)?;
         serde_json::to_vec(self).map_err(|_| Error::VerifyFailed)
     }
 
@@ -456,50 +456,50 @@ impl Manifest {
         let plaintext = open_frames(key, &identity.cut_id, ObjectIndex::Manifest, wire)?;
         Self::decode(&plaintext, identity, expected_sha256)
     }
+}
 
-    fn validate_items(&self) -> Result<(), Error> {
-        if self.items.len() > cut::MAX_ITEMS {
+pub(crate) fn validate_manifest_items(items: &[ManifestItem]) -> Result<(), Error> {
+    if items.len() > cut::MAX_ITEMS {
+        return Err(Error::VerifyFailed);
+    }
+    let mut streams = HashSet::new();
+    let mut seq_heads = HashMap::new();
+    let mut sequences = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.index != index
+            || !valid_stream(&item.stream)
+            || !streams.insert((item.session_ref, item.stream.as_str()))
+            || item.floor > item.end_offset
+            || item.end_offset > i64::MAX as u64
+            || item.plain_length != item.end_offset - item.floor
+            // The receiver must be able to allocate the next sequence.
+            || item.seq_head >= i64::MAX as u64
+            || seq_heads
+                .insert(item.session_ref, item.seq_head)
+                .is_some_and(|head| head != item.seq_head)
+        {
             return Err(Error::VerifyFailed);
         }
-        let mut streams = HashSet::new();
-        let mut seq_heads = HashMap::new();
-        let mut sequences = HashSet::new();
-        for (index, item) in self.items.iter().enumerate() {
-            if item.index != index
-                || !valid_stream(&item.stream)
-                || !streams.insert((item.session_ref, item.stream.as_str()))
-                || item.floor > item.end_offset
-                || item.end_offset > i64::MAX as u64
-                || item.plain_length != item.end_offset - item.floor
-                // The receiver must be able to allocate the next sequence.
-                || item.seq_head >= i64::MAX as u64
-                || seq_heads
-                    .insert(item.session_ref, item.seq_head)
-                    .is_some_and(|head| head != item.seq_head)
+        item.running_at_floor()?;
+        let mut prev_seq = 0;
+        let mut prev_end = item.floor;
+        for &(seq, end) in &item.records {
+            if seq <= prev_seq
+                || seq > item.seq_head
+                || end <= prev_end
+                || end > item.end_offset
+                || !sequences.insert((item.session_ref, seq))
             {
                 return Err(Error::VerifyFailed);
             }
-            item.running_at_floor()?;
-            let mut prev_seq = 0;
-            let mut prev_end = item.floor;
-            for &(seq, end) in &item.records {
-                if seq <= prev_seq
-                    || seq > item.seq_head
-                    || end <= prev_end
-                    || end > item.end_offset
-                    || !sequences.insert((item.session_ref, seq))
-                {
-                    return Err(Error::VerifyFailed);
-                }
-                prev_seq = seq;
-                prev_end = end;
-            }
-            if prev_end != item.end_offset {
-                return Err(Error::VerifyFailed);
-            }
+            prev_seq = seq;
+            prev_end = end;
         }
-        Ok(())
+        if prev_end != item.end_offset {
+            return Err(Error::VerifyFailed);
+        }
     }
+    Ok(())
 }
 
 fn valid_stream(stream: &str) -> bool {
