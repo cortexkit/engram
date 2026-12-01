@@ -199,7 +199,7 @@ const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 /// sync has no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 19] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 18] = [
     "backup_plane_wipe_pending",
     "backup_wipe_journal",
     "capture_attempt_latch",
@@ -217,7 +217,6 @@ const BACKUP_WIPE_KEPT_TABLES: [&str; 19] = [
     "revoke_journal",
     "rotation_wal",
     "scheduled_verify_runs",
-    retention::DISCARDS_TABLE,
     "session_hub_outstanding_deletes",
 ];
 
@@ -6622,7 +6621,6 @@ impl EngramStore {
             for table in tables {
                 if table.starts_with(STORE_OWNED_TABLE_PREFIX)
                     || hub_cuts::is_kept_local_session_table(&table)
-                    || table == retention::DISCARDS_TABLE
                     || hub_cuts::is_route_cleared_cut_table(&table)
                 {
                     continue;
@@ -13336,6 +13334,7 @@ mod tests {
         s.inner
             .with_conn_fenced(|conn| {
                 seed_every_table(conn)?;
+                conn.execute("UPDATE session_discard_requests SET target=19", [])?;
                 // Generic placeholder blobs are not encoded module journals.
                 conn.execute("UPDATE writer_fold_state SET fold_recovery_journal=X''", [])?;
                 // The generic fixture gives every hub child the same cut id.
@@ -13403,6 +13402,7 @@ mod tests {
                 "session_wal_records",
                 "session_stream_offsets",
                 "session_stream_floors",
+                "session_discard_requests",
                 "session_record_index",
                 "session_sequence_floors",
                 "session_local_authority",
