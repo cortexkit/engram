@@ -159,6 +159,28 @@ pub struct ArchiveRestoreLink {
     pub participants_json: String,
 }
 
+/// Metadata for a published local archive file, whether written or imported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveRecord {
+    pub archive_id: [u8; 16],
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub created_at: u64,
+    pub protection: String,
+    pub spent: bool,
+}
+
+fn read_archive_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRecord> {
+    Ok(ArchiveRecord {
+        archive_id: fixed_bytes(row.get(0)?, "invalid archive record ID")?,
+        size: get_unsigned(row, 1)?,
+        sha256: fixed_bytes(row.get(2)?, "invalid archive record hash")?,
+        created_at: get_unsigned(row, 3)?,
+        protection: row.get(4)?,
+        spent: row.get(5)?,
+    })
+}
+
 /// Classify an existing cut using its route and archive-specific child rows.
 pub(crate) fn session_cut_kind(
     conn: &Connection,
@@ -327,7 +349,11 @@ fn replay_restore(
     Ok(Some((resume_takeover(conn, job)?, link)))
 }
 
-fn restore_record_available(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<bool> {
+// No row and a row from an import are distinct: only the latter is published.
+fn archive_writing_cut(
+    conn: &Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<Option<Option<CutRow>>> {
     let writing_cut_id: Option<Option<Vec<u8>>> = conn
         .query_row(
             "SELECT writing_cut_id FROM session_archive_records WHERE archive_id=?1",
@@ -335,19 +361,88 @@ fn restore_record_available(conn: &Connection, id: [u8; 16]) -> rusqlite::Result
             |r| r.get(0),
         )
         .optional()?;
-    match writing_cut_id {
+    writing_cut_id
+        .map(|cut_id| match cut_id {
+            None => Ok(None),
+            Some(id) => cut_load(conn, fixed_bytes(id, "invalid archive writing cut ID")?)?
+                .map(Some)
+                .ok_or_else(|| index_error("missing archive writing cut")),
+        })
+        .transpose()
+}
+
+fn archive_source_released(cut: &CutRow) -> bool {
+    // Release blocks future appends to the source streams and drops the
+    // reservation in the transaction that sets handoff_started.
+    cut.state == CutState::Published && cut.handoff_started
+}
+
+fn restore_record_available(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<bool> {
+    match archive_writing_cut(conn, id)? {
         None => Ok(false),
         Some(None) => Ok(true),
-        Some(Some(id)) => {
-            // An archive source has no separate handoff step. Its release
-            // transaction latches the containers and drops the reservation.
-            let cut = cut_load(conn, fixed_bytes(id, "invalid archive writing cut ID")?)?;
-            Ok(cut.is_some_and(|cut| cut.state == CutState::Published && cut.handoff_started))
-        }
+        Some(Some(cut)) => Ok(archive_source_released(&cut)),
     }
 }
 
 impl EngramStore {
+    /// List only published files, newest first, with ties ordered by archive ID.
+    pub fn archive_records(&self) -> Result<Vec<ArchiveRecord>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT archive_id,size,sha256,created_at,protection,spent
+                 FROM session_archive_records ORDER BY created_at DESC, archive_id ASC",
+            )?;
+            let rows = query.query_map([], read_archive_record)?;
+            rows.collect()
+        })?)
+    }
+
+    pub fn archive_record(&self, id: [u8; 16]) -> Result<Option<ArchiveRecord>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT archive_id,size,sha256,created_at,protection,spent
+                 FROM session_archive_records WHERE archive_id=?1",
+                params![id],
+                read_archive_record,
+            )
+            .optional()
+        })?)
+    }
+
+    /// Delete an unreferenced record. The caller holds the archive ID lock
+    /// until it unlinks the file so a later publication can't lose its file.
+    pub fn delete_archive_record(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let writing_cut = archive_writing_cut(conn, id)?
+                .ok_or_else(|| store_conflict("archive_not_found"))?;
+            if writing_cut
+                .is_some_and(|cut| cut.state != CutState::Aborted && !archive_source_released(&cut))
+            {
+                return Err(store_conflict("archive_in_use"));
+            }
+            // Restore admission checks the record and inserts its link in the
+            // same kind of write transaction, so it cannot slip past this check.
+            let restore_in_use: bool = conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM session_archive_restore_links l
+                    JOIN session_hub_takeover_jobs j USING(cut_id)
+                    WHERE l.archive_id=?1 AND j.phase NOT IN ('aborted','released')
+                )",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if restore_in_use {
+                return Err(store_conflict("archive_in_use"));
+            }
+            conn.execute(
+                "DELETE FROM session_archive_records WHERE archive_id=?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Check for a published archive record. A locally written archive is
     /// eligible only after its writing cut releases; callers also check the file.
     pub fn archive_available_for_restore(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {

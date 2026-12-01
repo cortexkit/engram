@@ -384,6 +384,9 @@ pub(crate) async fn handle_management_request(
 pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     session_door::OFFSETS_WATCH,
     archive::tickets::TICKET_OP,
+    archive::ops::LIST_OP,
+    archive::ops::READ_OP,
+    archive::ops::DELETE_OP,
     BACKUP_STATUS_OP,
     BACKUP_RUN_OP,
     BACKUP_PUBLISH_OP,
@@ -470,6 +473,9 @@ pub(crate) fn dispatch_management_op(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (String, String)> {
     match method {
+        archive::ops::LIST_OP => archive::ops::list(state),
+        archive::ops::READ_OP => archive::ops::read(state, params),
+        archive::ops::DELETE_OP => archive::ops::delete(state, params),
         BACKUP_STATUS_OP => Ok(state.status(params)),
         // A request arriving on the management surface: a human or a tool
         // asked for this capture, and such a run is exempt from the capture

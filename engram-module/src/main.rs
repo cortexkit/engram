@@ -890,6 +890,21 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Issue an in-memory ticket for a local password archive or restore.".to_string()),
                 },
                 ManagementOperation {
+                    name: archive::ops::LIST_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("List published local agent archives and whether each can be opened.".to_string()),
+                },
+                ManagementOperation {
+                    name: archive::ops::READ_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Read a chunk of a published agent archive's encrypted file.".to_string()),
+                },
+                ManagementOperation {
+                    name: archive::ops::DELETE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Delete a published agent archive not in use by a cut.".to_string()),
+                },
+                ManagementOperation {
                     name: BACKUP_STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("Report capture, publish, retention and GC state for this device.".to_string()),

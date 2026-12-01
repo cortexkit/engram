@@ -548,18 +548,17 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
 ];
 
 /// Archive-specific refusals of the management surface, not cut methods.
-#[allow(dead_code)]
 pub const ARCHIVE_MANAGEMENT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "archive_not_found",
-        methods: &[crate::archive::tickets::TICKET_OP, "archive.read", "archive.delete"],
+        methods: &[crate::archive::tickets::TICKET_OP, crate::archive::ops::READ_OP, crate::archive::ops::DELETE_OP],
         meaning: "The archive is absent or not yet available to the requested operation.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "archive_unreadable",
-        methods: &[crate::archive::tickets::TICKET_OP, "archive.import_commit"],
-        meaning: "The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`.",
+        methods: &[crate::archive::tickets::TICKET_OP, crate::archive::ops::READ_OP, "archive.import_commit"],
+        meaning: "The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. A read whose file size differs from the archive record refuses `damaged`.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -570,7 +569,7 @@ pub const ARCHIVE_MANAGEMENT_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "archive_in_use",
-        methods: &["archive.delete"],
+        methods: &[crate::archive::ops::DELETE_OP],
         meaning: "A live writing or restore cut references the archive. Retry after the cut releases or aborts.",
         next: RefusalNext::Retry,
     },

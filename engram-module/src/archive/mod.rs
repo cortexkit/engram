@@ -1,4 +1,5 @@
 pub(crate) mod cleanup;
+pub(crate) mod ops;
 pub(crate) mod tickets;
 
 use crate::EngramState;

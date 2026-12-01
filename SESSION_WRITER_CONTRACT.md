@@ -771,7 +771,7 @@ These archive-specific refusals belong to management operations, not the cut met
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
 | `archive_not_found` | `archive.ticket`, `archive.read`, `archive.delete` | The archive is absent or not yet available to the requested operation. | Stop |
-| `archive_unreadable` | `archive.ticket`, `archive.import_commit` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. | Stop |
+| `archive_unreadable` | `archive.ticket`, `archive.read`, `archive.import_commit` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. A read whose file size differs from the archive record refuses `damaged`. | Stop |
 | `archive_protection_unavailable` | `archive.ticket` | A computer with backup cannot request a password archive ticket; a computer without backup cannot open an account-key archive. | Stop |
 | `archive_in_use` | `archive.delete` | A live writing or restore cut references the archive. Retry after the cut releases or aborts. | Retry |
 
