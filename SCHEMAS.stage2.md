@@ -382,6 +382,25 @@ A regression or continuation past a retired root returns
 `root_equivocation`.
 
 
+## Cloud backup publication
+
+`v3.reserve` accepts at most 32 source generations, each identified by a
+distinct `(device, rank)` pair. The Worker checks the count before checking for
+duplicates, and checks both before looking up any generation. For a new
+reservation, each source must be `Retained`; only its retention metadata is
+read. Source closures are read at commit, when reuse is checked.
+
+| HTTP | v3 refusal | Meaning |
+| --- | --- | --- |
+| `400` | `too_many_sources` | The reservation names more than 32 sources. |
+| `400` | `duplicate_source` | The same `(device, rank)` appears more than once. |
+| `409` | `source_not_retained` | A source is missing or is no longer retained. |
+
+An exact `v3.commit` replay still returns `head_cas_committed` with the
+original manifest id and rank after the reservation has been pruned, as long
+as the generation records the matching commit hash. Without the reservation,
+a non-matching commit still returns `claim_expired`.
+
 ## `backup.status` signals
 
 `backup.status` reports `signals`, the scheduler's most recent power and

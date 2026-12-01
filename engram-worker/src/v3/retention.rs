@@ -700,7 +700,14 @@ pub(super) fn stored_generation_state<B: SqlBackend>(
     rows: &SqlRows<B>,
     key: GenerationKey,
 ) -> std::result::Result<GenerationState, Refusal> {
-    let state = query::<_, StateRow>(
+    read_generation_state(rows, key)?.ok_or(Refusal::SetCorrupt)
+}
+
+pub(super) fn read_generation_state<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    key: GenerationKey,
+) -> std::result::Result<Option<GenerationState>, Refusal> {
+    query::<_, StateRow>(
         rows,
         "SELECT state,quarantined_at FROM v3_generations WHERE device=? AND rank=?",
         &[
@@ -710,8 +717,8 @@ pub(super) fn stored_generation_state<B: SqlBackend>(
     )
     .map_err(|_| Refusal::SetCorrupt)?
     .pop()
-    .ok_or(Refusal::SetCorrupt)?;
-    generation_state(state.state, state.quarantined_at)
+    .map(|row| generation_state(row.state, row.quarantined_at))
+    .transpose()
 }
 
 /// Coalesce removals and recaptures so a handover writes each changed entry once.

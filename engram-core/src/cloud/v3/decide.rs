@@ -5,6 +5,7 @@ use super::{
     claim::{self, ReceiptKeys},
     closure::{self, Index, IndexKind},
     idset,
+    publish_wire::MAX_SOURCES,
     refusal::Refusal,
     session::Head,
     store::*,
@@ -149,20 +150,22 @@ pub fn container_bind(
     Ok(vec![Effect::Container(c)])
 }
 
-pub fn source_admission(s: &impl Store, sources: &[GenerationKey]) -> Result<Vec<Generation>> {
-    sources
-        .iter()
-        .map(|key| {
-            let g = s.generation(*key)?.ok_or(Refusal::SourceNotRetained)?;
-            if g.state != GenerationState::Retained {
-                return Err(Refusal::SourceNotRetained);
-            }
-            ids_valid(&g.full)?;
-            Ok(g)
-        })
-        .collect()
+pub fn source_admission(s: &impl Store, sources: &[GenerationKey]) -> Result<()> {
+    for &key in sources {
+        if s.generation_state(key)? != Some(GenerationState::Retained) {
+            return Err(Refusal::SourceNotRetained);
+        }
+    }
+    Ok(())
 }
 pub fn reserve(s: &impl Store, reservation: Reservation, now: u64) -> Result<Vec<Effect>> {
+    if reservation.sources.len() > MAX_SOURCES {
+        return Err(Refusal::TooManySources);
+    }
+    let mut seen = BTreeSet::new();
+    if reservation.sources.iter().any(|key| !seen.insert(key)) {
+        return Err(Refusal::DuplicateSource);
+    }
     if reservation.expires_at > add(now, MAX_RESERVATION_MS)? {
         return Err(Refusal::ReservationTooLong);
     }

@@ -283,6 +283,8 @@ pub trait Store {
     }
     fn owner_batches(&self, domain: Domain, owner: Id) -> Result<Vec<Batch>>;
     fn event_batches(&self) -> Result<Vec<Batch>>;
+    /// Keyed retention metadata, without reading closure or floor data.
+    fn generation_state(&self, key: GenerationKey) -> Result<Option<GenerationState>>;
     fn generation(&self, key: GenerationKey) -> Result<Option<Generation>>;
     /// Commit checks a source's closure and state, not its mutable floors.
     fn generation_for_commit(&self, key: GenerationKey) -> Result<Option<Generation>> {
@@ -591,6 +593,9 @@ impl Store for MemStore {
     }
     fn event_batches(&self) -> Result<Vec<Batch>> {
         Ok(self.batches.values().cloned().collect())
+    }
+    fn generation_state(&self, key: GenerationKey) -> Result<Option<GenerationState>> {
+        Ok(self.generations.get(&key).map(|g| g.state))
     }
     fn generation(&self, key: GenerationKey) -> Result<Option<Generation>> {
         Ok(self.generations.get(&key).cloned())

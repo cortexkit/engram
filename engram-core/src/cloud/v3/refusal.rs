@@ -20,6 +20,8 @@ macro_rules! refusals {
 
 refusals! {
     ReservationTooLong => ("reservation_too_long", 400),
+    TooManySources => ("too_many_sources", 400),
+    DuplicateSource => ("duplicate_source", 400),
     ContainerNotBound => ("container_not_bound", 409),
     BackupWipeRequired => ("backup_wipe_required", 409),
     FloorRankStale => ("floor_rank_stale", 409),
@@ -79,6 +81,8 @@ mod tests {
     fn v3_refusal_status_vectors_are_closed() {
         let vectors = [
             ("reservation_too_long", 400),
+            ("too_many_sources", 400),
+            ("duplicate_source", 400),
             ("container_not_bound", 409),
             ("backup_wipe_required", 409),
             ("floor_rank_stale", 409),

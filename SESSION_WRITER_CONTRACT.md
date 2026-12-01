@@ -118,6 +118,8 @@ issued to a session writer.
 | `409` | `too_many_open_reservations` | Keep the staged backup publication and retry after settlement frees a reservation slot; no session claim-consumption action. | `unavailable` |
 | `409` | `floor_rank_stale` | Reconcile the retention operation's rank; no session claim-consumption action. | `unavailable` |
 | `409` | `generation_not_restorable` | Select a restorable generation for the pin operation; no session claim-consumption action. | `unavailable` |
+| `400` | `too_many_sources` | Replan the backup reservation with at most 32 sources; no session claim-consumption action. | `unavailable` |
+| `400` | `duplicate_source` | Remove duplicate generation keys from the backup reservation; no session claim-consumption action. | `unavailable` |
 | `409` | `source_not_retained` | Replan the backup publication with an admissible source; no session claim-consumption action. | `unavailable` |
 | `409` | `reuse_not_in_source` | Replan backup reuse against the selected source; no session claim-consumption action. | `unavailable` |
 | `409` | `reuse_being_deleted` | Replan the backup publication without the deleting reuse id; no session claim-consumption action. | `unavailable` |

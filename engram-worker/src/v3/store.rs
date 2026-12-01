@@ -808,6 +808,9 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
     fn event_batches(&self) -> Result<Vec<Batch>> {
         self.batches_page("1", &[])
     }
+    fn generation_state(&self, key: GenerationKey) -> Result<Option<GenerationState>> {
+        super::retention::read_generation_state(self.rows, key)
+    }
     fn generation(&self, key: GenerationKey) -> Result<Option<Generation>> {
         self.one(
             "SELECT payload FROM v3_generations WHERE device=? AND rank=?",

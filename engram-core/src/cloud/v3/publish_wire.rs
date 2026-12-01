@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub const PAGE_OPERATION_HEADER: &str = "x-engram-operation";
 pub const PAGE_OPERATION: &str = "v3.commit_page";
 
+pub const MAX_SOURCES: usize = 32;
 pub const MAX_ENTRIES: u64 = 4_096;
 pub const MAX_CLOSURE: u64 = 65_536;
 pub const MAX_MEMBERSHIPS: u64 = 1 << 20;

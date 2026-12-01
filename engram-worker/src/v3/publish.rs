@@ -139,7 +139,7 @@ fn begin<B: SqlBackend>(
         }
         if store.head(device)? != b.expected_manifest_id.map(|id| id.0)
             || store
-                .generation(GenerationKey {
+                .generation_state(GenerationKey {
                     device,
                     rank: b.rank,
                 })?
@@ -735,8 +735,30 @@ fn committed<B: SqlBackend>(
     if claimed.0 != device {
         return Err(Refusal::HeadConflict);
     }
+    let reply = Reply::HeadCasCommitted {
+        manifest_id: *manifest_id,
+        rank: *rank,
+    };
     let Some(p) = store.reservation(pub_id.0)? else {
-        return Err(Refusal::ClaimExpired);
+        // The reservation can be pruned while the generation still records
+        // the commit. The hash identifies the exact request, including pub_id.
+        let rank = number(*rank).map_err(|_| Refusal::ClaimExpired)?;
+        let matching = query::<_, serde::de::IgnoredAny>(
+            rows,
+            "SELECT 1 FROM v3_generations WHERE device=? AND rank=? AND commit_hash=? AND head_hash=? AND manifest_id=?",
+            &[
+                blob(device),
+                rank,
+                blob(commit_hash(request)?),
+                blob(head_hash.0),
+                blob(manifest_id.0),
+            ],
+        )?;
+        return if matching.is_empty() {
+            Err(Refusal::ClaimExpired)
+        } else {
+            Ok(Some(reply))
+        };
     };
     if p.device != device {
         return Err(Refusal::HeadConflict);
@@ -766,10 +788,7 @@ fn committed<B: SqlBackend>(
     {
         return Err(Refusal::HeadConflict);
     }
-    Ok(Some(Reply::HeadCasCommitted {
-        manifest_id: *manifest_id,
-        rank: *rank,
-    }))
+    Ok(Some(reply))
 }
 #[allow(clippy::too_many_arguments)]
 async fn commit<B: SqlBackend>(
@@ -1000,4 +1019,183 @@ fn respond_commit_error<B: SqlBackend>(
         );
     }
     respond(Err(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        rows_sql::{CountingSql, InstanceGauge, RequestCounters},
+        test_sqlite::Sqlite,
+    };
+    use std::sync::{atomic::Ordering, Arc};
+
+    fn sqlite_rows() -> (Arc<Sqlite>, SqlRows<Sqlite>) {
+        let backend = Arc::new(Sqlite::new());
+        let counters = RequestCounters::new(Arc::new(InstanceGauge::new("publish".into())));
+        let rows = SqlRows::new(CountingSql::new(backend.clone(), counters));
+        (backend, rows)
+    }
+
+    fn reservation(sources: Vec<GenerationKey>) -> Reservation {
+        Reservation {
+            pub_id: [1; 16],
+            device: [2; 16],
+            expires_at: 100,
+            unspent: 1,
+            sources,
+            state: ReservationState::Open,
+        }
+    }
+
+    fn generation(key: GenerationKey, state: GenerationState) -> Generation {
+        let manifest = [3; 16];
+        Generation {
+            key,
+            state,
+            manifest,
+            full: vec![manifest],
+            generation_section: vec![manifest],
+            sections: BTreeMap::new(),
+            floors: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn reserve_rejects_33_sources_before_reading_any_generations() {
+        let (backend, rows) = sqlite_rows();
+        let store = SqlStore::new(&rows).unwrap();
+        let sources = (0..33)
+            .map(|rank| GenerationKey {
+                device: [2; 16],
+                rank,
+            })
+            .collect::<Vec<_>>();
+        let mut with_duplicate = sources.clone();
+        with_duplicate[32] = sources[0];
+        for sources in [sources, with_duplicate] {
+            let before = backend.query_vm_steps.load(Ordering::Relaxed);
+            let result = decide::reserve(&store, reservation(sources), 0);
+            assert_eq!(result.map_err(Refusal::code), Err("too_many_sources"));
+            assert_eq!(backend.query_vm_steps.load(Ordering::Relaxed), before);
+        }
+    }
+
+    #[test]
+    fn reserve_rejects_a_duplicate_before_reading_any_generations() {
+        let (backend, rows) = sqlite_rows();
+        let store = SqlStore::new(&rows).unwrap();
+        let source = GenerationKey {
+            device: [2; 16],
+            rank: 1,
+        };
+        let before = backend.query_vm_steps.load(Ordering::Relaxed);
+        let result = decide::reserve(&store, reservation(vec![source, source]), 0);
+        assert_eq!(result.map_err(Refusal::code), Err("duplicate_source"));
+        assert_eq!(backend.query_vm_steps.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn reserve_with_32_sources_reads_only_generation_state() {
+        let (_backend, rows) = sqlite_rows();
+        let store = SqlStore::new(&rows).unwrap();
+        let mut registers = store.registers().unwrap();
+        registers.quota_bytes = 100;
+        store.apply(&[Effect::Registers(registers)]).unwrap();
+        let sources: Vec<_> = (0..32)
+            .map(|i| GenerationKey {
+                device: [2 + (i % 2) as u8; 16],
+                rank: i / 2,
+            })
+            .collect();
+        for &key in &sources {
+            store
+                .apply(&[Effect::Generation(generation(
+                    key,
+                    GenerationState::Retained,
+                ))])
+                .unwrap();
+        }
+        let reads = || rows.counting().counters().snapshot().rows_read;
+        let start = reads();
+        decide::reserve(&store, reservation(vec![]), 0).unwrap();
+        let base_reads = reads() - start;
+
+        let start = reads();
+        decide::reserve(&store, reservation(sources.clone()), 0).unwrap();
+        assert_eq!(reads() - start, base_reads + 32);
+
+        let missing = GenerationKey {
+            rank: 16,
+            ..sources[0]
+        };
+        assert_eq!(
+            decide::reserve(&store, reservation(vec![missing]), 0),
+            Err(Refusal::SourceNotRetained)
+        );
+        store
+            .apply(&[Effect::Generation(generation(
+                sources[0],
+                GenerationState::Quarantined(1),
+            ))])
+            .unwrap();
+        assert_eq!(
+            decide::reserve(&store, reservation(sources), 0),
+            Err(Refusal::SourceNotRetained)
+        );
+    }
+
+    #[test]
+    fn commit_replay_after_reservation_pruning_requires_the_stored_hash() {
+        let (_backend, rows) = sqlite_rows();
+        let store = SqlStore::new(&rows).unwrap();
+        let mut reservation = reservation(vec![]);
+        reservation.state = ReservationState::Committed;
+        let device = reservation.device;
+        let pub_id = reservation.pub_id;
+        let rank = 1;
+        let generation = generation(GenerationKey { device, rank }, GenerationState::Retained);
+        let manifest_id = Hex(generation.manifest);
+        let head_hash = Hex([4; 32]);
+        let request = |pub_id| PublishRequest::Commit {
+            pub_id: Hex(pub_id),
+            device: Hex(device),
+            rank,
+            manifest_id,
+            head_hash,
+        };
+        let exact = request(pub_id);
+        store
+            .apply(&[
+                Effect::Reservation(reservation),
+                Effect::Generation(generation),
+            ])
+            .unwrap();
+        exec(
+            &rows,
+            "UPDATE v3_generations SET commit_hash=?,head_hash=? WHERE device=? AND rank=?",
+            &[
+                blob(commit_hash(&exact).unwrap()),
+                blob(head_hash.0),
+                blob(device),
+                number(rank).unwrap(),
+            ],
+        )
+        .unwrap();
+        let reply = Ok(Some(Reply::HeadCasCommitted { manifest_id, rank }));
+        assert_eq!(committed(&rows, &store, &exact, device), reply);
+
+        exec(
+            &rows,
+            "DELETE FROM v3_reservations WHERE pub_id=?",
+            &[blob(pub_id)],
+        )
+        .unwrap();
+        assert_eq!(committed(&rows, &store, &exact, device), reply);
+        // All generation columns other than the commit hash match this request.
+        assert_eq!(
+            committed(&rows, &store, &request([5; 16]), device),
+            Err(Refusal::ClaimExpired)
+        );
+    }
 }
