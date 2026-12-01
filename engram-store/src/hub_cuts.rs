@@ -1199,7 +1199,10 @@ fn queue_source_deletes(
     Ok(())
 }
 
-fn drop_source_reservation(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<()> {
+pub(crate) fn drop_source_reservation(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM session_cut_containers WHERE cut_id=?1",
         params![id],
@@ -1207,7 +1210,11 @@ fn drop_source_reservation(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlit
     Ok(())
 }
 
-fn abort_source(conn: &rusqlite::Connection, row: &mut CutRow, held: bool) -> rusqlite::Result<()> {
+pub(crate) fn abort_source(
+    conn: &rusqlite::Connection,
+    row: &mut CutRow,
+    held: bool,
+) -> rusqlite::Result<()> {
     if row.abort_requested {
         return Ok(());
     }
@@ -1230,7 +1237,7 @@ fn abort_source(conn: &rusqlite::Connection, row: &mut CutRow, held: bool) -> ru
     Ok(())
 }
 
-fn latch_source(
+pub(crate) fn latch_source(
     conn: &rusqlite::Connection,
     row: &mut CutRow,
     check_lease: bool,

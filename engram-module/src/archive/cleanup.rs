@@ -5,6 +5,16 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+use engram_store::{EngramStore, EngramStoreError};
+
+#[derive(thiserror::Error, Debug)]
+pub(crate) enum CleanupError {
+    #[error("archive journal: {0}")]
+    Store(#[from] EngramStoreError),
+    #[error("archive cleanup: {0}")]
+    Io(#[from] io::Error),
+}
+
 /// Serialize final-name ownership changes and file operations for each ID.
 /// Take this lock before the store transaction, and keep it through the link
 /// or unlink. Streaming and read-back do not hold it.
@@ -47,4 +57,65 @@ pub(crate) fn unlink(path: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+/// The caller holds the archive ID lock across this check and the unlink.
+pub(crate) fn unlink_unowned(
+    store: &EngramStore,
+    id: [u8; 16],
+    path: &Path,
+) -> Result<(), CleanupError> {
+    if store.archive_id_owner(id)?.is_none() {
+        unlink(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sweep_temps(data_dir: &Path, locks: &Locks) -> io::Result<()> {
+    for_file_name(&data_dir.join("archives/.tmp"), |path, name| {
+        if let Some(stem) = name.strip_suffix(".tmp") {
+            let lock = engram_core::wire_hex::decode(stem).map(|id| locks.for_id(id));
+            let _guard = lock.as_ref().map(|lock| lock.lock().unwrap());
+            unlink(path)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn sweep_orphans(
+    data_dir: &Path,
+    locks: &Locks,
+    store: &EngramStore,
+) -> Result<(), CleanupError> {
+    for_file_name(&data_dir.join("archives"), |path, name| {
+        if let Some(id) = name
+            .strip_suffix(".ckagent")
+            .and_then(engram_core::wire_hex::decode)
+        {
+            let lock = locks.for_id(id);
+            let _guard = lock.lock().unwrap();
+            unlink_unowned(store, id, path)?;
+        }
+        Ok(())
+    })
+}
+
+fn for_file_name<E: From<io::Error>>(
+    folder: &Path,
+    mut action: impl FnMut(&Path, &str) -> Result<(), E>,
+) -> Result<(), E> {
+    let entries = match fs::read_dir(folder) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            action(&entry.path(), name)?;
+        }
+    }
+    Ok(())
 }

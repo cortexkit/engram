@@ -174,7 +174,8 @@ pub(crate) fn execute_with_identity(
         Some(SessionCutKind::Archive) => {
             return match method {
                 "cut.status" => archive::status(store(state)?, id),
-                // Release will stop local writes to the cut's containers; abort will remove the file.
+                "cut.release" => archive::release(state, store(state)?, id),
+                "cut.abort" => archive::abort(state, store(state)?, id),
                 _ => Err(archive::unavailable_step(method)),
             };
         }

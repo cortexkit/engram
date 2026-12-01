@@ -8,8 +8,8 @@ use std::{
 
 use engram_core::{
     archive_file::{
-        self, AccountKey, ArchiveLabel, ArchiveManifest, ArchiveReader, OpenKey, SealProtection,
-        WriteError,
+        self, AccountKey, ArchiveLabel, ArchiveManifest, ArchiveReader, OpenKey, Protection,
+        SealProtection, WriteError,
     },
     cut::CutItem,
     durability::{directory_barrier, flush_writer},
@@ -27,36 +27,42 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use super::{door_store, manifest_items, DoorResult, STEP_UNAVAILABLE};
+use super::{door_store, handoff, manifest_items, source_row, DoorResult, STEP_UNAVAILABLE};
 use crate::{
     archive::{
-        cleanup::{self, Paths},
+        cleanup::{self, CleanupError, Paths},
         cloud_backup_account,
         tickets::{self, Purpose, Refusal, TicketKey},
     },
-    cut_ops, session_door, EngramState,
+    cut_ops,
+    keystore::Keystore,
+    session_door, EngramState,
 };
 
 type Id = [u8; 16];
 
+#[derive(Clone, Copy)]
+enum Work {
+    Write(Id),
+    Resume(Id),
+}
+
 #[derive(Default)]
 pub(super) struct Writer {
-    // Only admissions in this process enqueue work. Startup recovery handles
-    // jobs from previous processes after sweeping their temporary files.
-    ready: Mutex<VecDeque<Id>>,
+    ready: Mutex<VecDeque<Work>>,
     wake: Notify,
 }
 
 impl Writer {
-    fn enqueue(&self, id: Id) {
-        self.ready.lock().unwrap().push_back(id);
+    fn enqueue(&self, work: Work) {
+        self.ready.lock().unwrap().push_back(work);
         self.wake.notify_one();
     }
 
-    async fn next(&self) -> Id {
+    async fn next(&self) -> Work {
         loop {
-            if let Some(id) = self.ready.lock().unwrap().pop_front() {
-                return id;
+            if let Some(work) = self.ready.lock().unwrap().pop_front() {
+                return work;
             }
             self.wake.notified().await;
         }
@@ -166,7 +172,7 @@ pub(crate) fn seal(
                 .map_err(|error| error.0)?
         };
         // A worker can retrieve the key only after admission has bound it.
-        state.hub_cuts.archive_writer.enqueue(id);
+        state.hub_cuts.archive_writer.enqueue(Work::Write(id));
         Ok(floors)
     })?;
 
@@ -199,7 +205,78 @@ pub(crate) fn status(store: &EngramStore, id: Id) -> DoorResult<Value> {
     if let Some(detail) = job.failure_detail {
         archive["detail"] = json!(detail);
     }
-    Ok(json!({"state":state,"archive":archive,"handoff":{"state":"not_started"}}))
+    let handoff = handoff::status(source.row.handoff_started, &source.handoff);
+    Ok(json!({"state":state,"archive":archive,"handoff":handoff}))
+}
+
+pub(crate) fn release(state: &EngramState, store: &EngramStore, id: Id) -> DoorResult<Value> {
+    let source = store
+        .archive_source(id)
+        .map_err(door_store)?
+        .ok_or_else(|| json!({"error":"not_found"}))?;
+    let items = engram_core::cut::decode_items(&source.row.items)
+        .map_err(|error| json!({"error":"unavailable","message":error.to_string()}))?;
+    cut_ops::with_cut_lanes(state, &items, || {
+        source_row(store.release_archive_source(id).map_err(door_store)?)?;
+        state.archive_tickets.drop_cut(id);
+        for item in &items {
+            state
+                .session_background
+                .verification
+                .cancel_waiting(item.session_ref);
+        }
+        state.hub_cuts.handoff_wake.notify_one();
+        Ok(json!({"outcome":"published","reservationDropped":true}))
+    })
+}
+
+pub(crate) fn abort(state: &EngramState, store: &EngramStore, id: Id) -> DoorResult<Value> {
+    let data_dir = state
+        .keystore
+        .as_ref()
+        .ok_or_else(|| json!({"error":"unavailable"}))?
+        .data_dir();
+    let lock = state.hub_cuts.archive_locks.for_id(id);
+    let _guard = lock.lock().unwrap();
+    source_row(store.abort_archive_source(id).map_err(door_store)?)?;
+    state.archive_tickets.drop_cut(id);
+    let paths = Paths::new(&data_dir, id);
+    remove_archive_files(store, id, &paths)
+        .map_err(|error| json!({"error":"unavailable","message":error.to_string()}))?;
+    Ok(json!({"outcome":"aborted","reservationDropped":true}))
+}
+
+fn remove_archive_files(store: &EngramStore, id: Id, paths: &Paths) -> Result<(), CleanupError> {
+    let temp = cleanup::unlink(&paths.temp);
+    cleanup::unlink_unowned(store, id, &paths.published)?;
+    Ok(temp?)
+}
+
+pub(crate) fn recover_startup(
+    state: &EngramState,
+    store: &EngramStore,
+    data_dir: &Path,
+) -> Result<(), CleanupError> {
+    let locks = &state.hub_cuts.archive_locks;
+    cleanup::sweep_temps(data_dir, locks)?;
+    cleanup::sweep_orphans(data_dir, locks, store)?;
+    for id in store.writing_archive_ids()? {
+        let lock = locks.for_id(id);
+        let _guard = lock.lock().unwrap();
+        let Some(source) = store.writing_archive_source(id)? else {
+            continue;
+        };
+        match source.job.protection {
+            ArchiveSealProtection::Password { .. } => {
+                store.fail_archive_write(id, "interrupted", None)?;
+                remove_archive_files(store, id, &Paths::new(data_dir, id))?;
+            }
+            ArchiveSealProtection::AccountKeys { .. } => {
+                state.hub_cuts.archive_writer.enqueue(Work::Resume(id));
+            }
+        }
+    }
+    Ok(())
 }
 
 enum Keys {
@@ -219,12 +296,7 @@ impl Keys {
     ) -> Result<Self, Failure> {
         match protection {
             ArchiveSealProtection::AccountKeys { account_id } => {
-                let ks = state
-                    .enrollment_checked()
-                    .map_err(|_| Failure::Verify("write"))?;
-                let ks = ks
-                    .filter(|ks| ks.is_cloud_enrollment() && ks.account_id == account_id)
-                    .ok_or(Failure::Interrupted(Some("account")))?;
+                let ks = archive_enrollment(state, account_id, "write")?;
                 ks.require_current_bmks()
                     .map_err(|_| Failure::Verify("write"))?;
                 let (epoch, master_key) = ks.write_key().ok_or(Failure::Verify("write"))?;
@@ -268,6 +340,18 @@ impl Keys {
     }
 }
 
+fn archive_enrollment(
+    state: &EngramState,
+    account_id: Id,
+    step: &'static str,
+) -> Result<Keystore, Failure> {
+    state
+        .enrollment_checked()
+        .map_err(|_| Failure::Verify(step))?
+        .filter(|ks| ks.is_cloud_enrollment() && ks.account_id == account_id)
+        .ok_or(Failure::Interrupted(Some("account")))
+}
+
 enum Failure {
     DiskFull,
     Verify(&'static str),
@@ -299,9 +383,16 @@ struct VerifiedFile {
     sha256: [u8; 32],
 }
 
-fn verify_file(mut file: File, id: Id, keys: &Keys) -> Result<VerifiedFile, Failure> {
-    ArchiveReader::read_header(&mut file, Some(id))
-        .and_then(|reader| reader.open(keys.open()))
+fn verify_file(
+    mut file: File,
+    id: Id,
+    keys: impl FnOnce(Protection) -> Result<Keys, Failure>,
+) -> Result<VerifiedFile, Failure> {
+    let reader = ArchiveReader::read_header(&mut file, Some(id))
+        .map_err(|_| Failure::Verify("read_back"))?;
+    let keys = keys(reader.header().protection)?;
+    reader
+        .open(keys.open())
         .and_then(|mut archive| archive.verify_all())
         .map_err(|_| Failure::Verify("read_back"))?;
     file.rewind().map_err(Failure::io("read_back"))?;
@@ -331,9 +422,12 @@ impl Attempt {
         state: &EngramState,
         store: &EngramStore,
         data_dir: &Path,
-        id: Id,
+        work: Work,
         hooks: WriteHooks<impl FnOnce(&File) -> io::Result<()>, impl FnOnce(&Path)>,
     ) -> Result<Option<Self>, EngramStoreError> {
+        let id = match work {
+            Work::Write(id) | Work::Resume(id) => id,
+        };
         let Some(source) = store.writing_archive_source(id)? else {
             return Ok(None);
         };
@@ -344,8 +438,64 @@ impl Attempt {
             published: false,
             result: Ok(None),
         };
-        attempt.result = attempt.write(state, store, &source, hooks);
+        attempt.result = match work {
+            Work::Write(_) => attempt.write(state, store, &source, hooks),
+            Work::Resume(_) => attempt.resume(state, store, &source, hooks),
+        };
         Ok(Some(attempt))
+    }
+
+    fn resume(
+        &mut self,
+        state: &EngramState,
+        store: &EngramStore,
+        source: &ArchiveSource,
+        hooks: WriteHooks<impl FnOnce(&File) -> io::Result<()>, impl FnOnce(&Path)>,
+    ) -> Result<Option<VerifiedFile>, Failure> {
+        let ArchiveSealProtection::AccountKeys { account_id } = source.job.protection else {
+            return Err(Failure::Interrupted(None));
+        };
+        let lock = state.hub_cuts.archive_locks.for_id(self.id);
+        let file = {
+            let _guard = lock.lock().unwrap();
+            if !still_writing(store, self.id, "read_back")? {
+                return Ok(None);
+            }
+            match File::open(&self.paths.published) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                result => {
+                    // This writing job still owns the name, so it must clean
+                    // up the file even if opening it fails.
+                    self.published = true;
+                    Some(result.map_err(Failure::io("read_back"))?)
+                }
+            }
+        };
+        let Some(file) = file else {
+            return self.write(state, store, source, hooks);
+        };
+        let ks = archive_enrollment(state, account_id, "read_back")?;
+        verify_file(file, self.id, |protection| {
+            let Protection::AccountKeys {
+                account_id: header_account,
+                epoch,
+            } = protection
+            else {
+                return Err(Failure::Verify("read_back"));
+            };
+            if header_account != account_id {
+                return Err(Failure::Verify("read_back"));
+            }
+            let master_key = ks
+                .bmk_for_epoch(epoch)
+                .ok_or(Failure::Verify("read_back"))?;
+            Ok(Keys::Account {
+                account_id,
+                epoch,
+                master_key: Zeroizing::new(master_key),
+            })
+        })
+        .map(Some)
     }
 
     fn write(
@@ -413,42 +563,33 @@ impl Attempt {
             File::open(&self.paths.published).map_err(Failure::io("read_back"))?
         };
         (hooks.before_read_back)(&self.paths.published);
-        verify_file(file, id, &keys).map(Some)
+        verify_file(file, id, |_| Ok(keys)).map(Some)
     }
 
-    fn settle(&self, state: &EngramState, store: &EngramStore) -> Result<(), SettleError> {
+    fn settle(&self, state: &EngramState, store: &EngramStore) -> Result<(), CleanupError> {
         let lock = state.hub_cuts.archive_locks.for_id(self.id);
         let _guard = lock.lock().unwrap();
-        if self.temp_created {
-            cleanup::unlink(&self.paths.temp)?;
-        }
-        match &self.result {
-            Ok(Some(file)) => {
-                if store.finish_archive_write(self.id, file.size, file.sha256)? {
-                    return Ok(());
-                }
-            }
-            Ok(None) => (),
+        let finished = match &self.result {
+            Ok(Some(file)) => store.finish_archive_write(self.id, file.size, file.sha256)?,
+            Ok(None) => false,
             Err(error) => {
                 let (code, detail) = error.outcome();
                 store.fail_archive_write(self.id, code, detail)?;
+                false
             }
-        }
+        };
+        let temp = if self.temp_created {
+            cleanup::unlink(&self.paths.temp)
+        } else {
+            Ok(())
+        };
         // After a lost race the ID may already belong to an import. Never
         // remove that owner's file, even if this job published the same name.
-        if self.published && store.archive_id_owner(self.id)?.is_none() {
-            cleanup::unlink(&self.paths.published)?;
+        if self.published && !finished {
+            cleanup::unlink_unowned(store, self.id, &self.paths.published)?;
         }
-        Ok(())
+        Ok(temp?)
     }
-}
-
-#[derive(thiserror::Error, Debug)]
-enum SettleError {
-    #[error("archive journal: {0}")]
-    Store(#[from] EngramStoreError),
-    #[error("archive cleanup: {0}")]
-    Io(#[from] io::Error),
 }
 
 fn still_writing(store: &EngramStore, id: Id, step: &'static str) -> Result<bool, Failure> {
@@ -461,7 +602,7 @@ fn still_writing(store: &EngramStore, id: Id, step: &'static str) -> Result<bool
 pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
     let data_dir = Arc::new(PathBuf::from(data_dir));
     loop {
-        let id = state.hub_cuts.archive_writer.next().await;
+        let work = state.hub_cuts.archive_writer.next().await;
         let attempt = loop {
             let state = Arc::clone(state);
             let data_dir = Arc::clone(&data_dir);
@@ -470,7 +611,7 @@ pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
                     &state,
                     state.store.as_ref().unwrap(),
                     &data_dir,
-                    id,
+                    work,
                     WriteHooks {
                         sync_temp: flush_writer,
                         before_read_back: |_: &Path| {},

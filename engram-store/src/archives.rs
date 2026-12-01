@@ -1,9 +1,15 @@
-//! Local archive metadata and the archive variants of cut admission.
+//! Local archive metadata and the archive variants of the cut lifecycle.
+
+use std::collections::BTreeMap;
 
 use super::{
     cut_load, cut_save, fixed_bytes, get_unsigned,
-    hub_cuts::{insert_takeover, receiver_cut, resume_takeover, HubTakeover, HubTakeoverRequest},
-    index_error, sql_u64, store_conflict, CutRow, CutState, EngramStore, EngramStoreError,
+    hub_cuts::{
+        abort_source, drop_source_reservation, insert_takeover, latch_source, receiver_cut,
+        resume_takeover, source_handoff_progress, HubTakeover, HubTakeoverRequest,
+    },
+    index_error, sql_u64, store_conflict, CutOutcome, CutRow, CutState, EngramStore,
+    EngramStoreError,
 };
 use cortexkit_store::Migration;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -130,6 +136,7 @@ pub struct ArchiveJob {
 pub struct ArchiveSource {
     pub row: CutRow,
     pub job: ArchiveJob,
+    pub handoff: BTreeMap<String, String>,
 }
 
 impl ArchiveSource {
@@ -256,7 +263,12 @@ fn archive_source(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<Ar
     let row = cut_load(conn, id)?
         .filter(|row| row.local)
         .ok_or_else(|| index_error("missing archive source cut"))?;
-    Ok(Some(ArchiveSource { row, job }))
+    let handoff = if row.handoff_started {
+        source_handoff_progress(conn, id)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(Some(ArchiveSource { row, job, handoff }))
 }
 
 fn writing_archive_source(
@@ -360,6 +372,62 @@ impl EngramStore {
     /// Read the source cut and archive job together, without hub upload metadata.
     pub fn archive_source(&self, id: [u8; 16]) -> Result<Option<ArchiveSource>, EngramStoreError> {
         Ok(self.inner.with_conn(|conn| archive_source(conn, id))?)
+    }
+
+    /// Archive release is the handoff latch. Queue lease checks even without
+    /// enrollment so the journal can settle containers that have no lease.
+    pub fn release_archive_source(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let Some(mut source) = archive_source(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if source.job.state != ArchiveJobState::Written
+                || source.row.state != CutState::Published
+            {
+                return Ok(CutOutcome::refused("archive_not_written"));
+            }
+            if !source.row.handoff_started {
+                latch_source(conn, &mut source.row, true)?;
+                drop_source_reservation(conn, id)?;
+            }
+            Ok(CutOutcome::Row(source.row))
+        })
+    }
+
+    /// Close the cut and remove only the record it produced. The caller must
+    /// keep the archive ID lock through removal of the cut's files.
+    pub fn abort_archive_source(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let Some(mut source) = archive_source(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if source.row.handoff_started {
+                return Ok(CutOutcome::refused("cut_handoff_started"));
+            }
+            abort_source(conn, &mut source.row, false)?;
+            conn.execute(
+                "UPDATE session_archive_jobs SET state='aborted' WHERE cut_id=?1 AND state='writing'",
+                params![id],
+            )?;
+            conn.execute(
+                "DELETE FROM session_archive_records WHERE archive_id=?1 AND writing_cut_id=?1",
+                params![id],
+            )?;
+            Ok(CutOutcome::Row(source.row))
+        })
+    }
+
+    /// Find jobs whose ownership survived a process restart.
+    pub fn writing_archive_ids(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT cut_id FROM session_archive_jobs WHERE state='writing' ORDER BY cut_id",
+            )?;
+            let rows = query
+                .query_map([], |r| fixed_bytes(r.get(0)?, "invalid archive cut ID"))?
+                .collect();
+            rows
+        })?)
     }
 
     /// Check that the cut still owns its ID. Publication holds the file lock

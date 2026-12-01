@@ -325,6 +325,10 @@ where
         store
             .recover_hub_source_uploads()
             .map_err(|e| ModuleError::Message(format!("hub cut startup recovery: {e}")))?;
+        if let Some(dir) = &data_dir {
+            hub_cut_jobs::archive::recover_startup(&state, store, dir)
+                .map_err(|e| ModuleError::Message(format!("archive startup recovery: {e}")))?;
+        }
     }
     state.refresh_startup_health_cache();
     state.refresh_hub_cut_delete_count();
