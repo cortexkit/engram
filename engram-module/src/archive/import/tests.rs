@@ -419,6 +419,7 @@ fn startup_recovers_after_a_process_kill_at_each_upload_boundary() {
             "::startup_recovers_after_a_process_kill_at_each_upload_boundary"
         );
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
             .args(["--exact", test.split_once("::").unwrap().1])
             .env(CHILD, step)
             .env(DIR, &dir.0)

@@ -964,6 +964,7 @@ async fn restart_fails_password_writes_and_sweeps_a_file_left_after_abort() {
         "::restart_fails_password_writes_and_sweeps_a_file_left_after_abort"
     );
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
         .args(["--exact", test.split_once("::").unwrap().1])
         .env(CHILD_DIR, &dir.0)
         .spawn()
