@@ -3,8 +3,6 @@
 //! module ID names it (`reserved:<module_id>`), so a request cannot choose
 //! another module's stream.
 
-use crate::cloud_cut::{invalid_field, unknown_method};
-
 #[derive(Clone)]
 pub(crate) struct Binding {
     pub epoch: u32,
@@ -188,7 +186,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_not_published",
         methods: &[READ],
-        meaning: "The local cut is not readable, or no local row or published cloud manifest can serve this ID. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut.",
+        meaning: "The hub cut is unknown on this computer or is not readable. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -210,12 +208,6 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
-        code: "verify_failed",
-        methods: &[READ],
-        meaning: "The cut manifest fails authentication, historical roster or cutId binding checks; do not import it.",
-        next: RefusalNext::Stop,
-    },
-    RetentionRefusal {
         code: "cut_item_missing",
         methods: &[READ],
         meaning: "The verified manifest has no item for this session and caller's stream; use a cut that includes it.",
@@ -223,25 +215,19 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     },
 ];
 
-/// The complete set of refusal codes `session.checkpoint`, `session.trim`, `session.discard`,
-/// `session.digest` and `cut.release` can return, so a participant can classify each by code
-/// alone. A store refusal outside this list is reported as `unavailable`
-/// rather than leaking an undocumented code.
-///
-/// `cut.release` is served by the cut operations, not by this file; its rows
-/// record that method's contract so every retention code lives in one list.
+/// The closed refusal contract for checkpoint, trim, discard and digest.
+/// Store refusals outside this list are reported as `unavailable`.
 pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "invalid_request",
-        methods: &[CHECKPOINT, TRIM, DISCARD, RELEASE, DIGEST],
+        methods: &[CHECKPOINT, TRIM, DISCARD, DIGEST],
         meaning: "A parameter is missing, malformed or out of range; `detail.field` names it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "caller_forbidden",
-        methods: &[CHECKPOINT, TRIM, DISCARD, RELEASE, DIGEST],
-        meaning: "The caller is not a daemon-attested module on an unscoped door binding \
-                  (cut.release additionally admits only Entorhinal).",
+        methods: &[CHECKPOINT, TRIM, DISCARD, DIGEST],
+        meaning: "The caller is not a daemon-attested module on an unscoped door binding.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -252,9 +238,9 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "unavailable",
-        methods: &[CHECKPOINT, TRIM, DISCARD, RELEASE, DIGEST],
+        methods: &[CHECKPOINT, TRIM, DISCARD, DIGEST],
         meaning: "Local storage failed; discard also uses this code if enrollment is unreadable or the stream end has no indexed SHA-256 state. For checkpoint and trim, enrollment is unreadable or the cloud is unreachable \
-                  and no local confirmed commit proves cloud-backed retention is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed.",
+                  and no local confirmed commit proves cloud-backed retention is enabled.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -283,7 +269,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "plane_version_unsupported",
-        methods: &[CHECKPOINT, TRIM, RELEASE],
+        methods: &[CHECKPOINT, TRIM],
         meaning: "The session data-format capability is below 3, which enables \
                   retention; the operator has not switched it on.",
         next: RefusalNext::NoOp,
@@ -344,13 +330,8 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "lease_not_active",
-        methods: &[TRIM, RELEASE],
-        meaning: "`session.trim`: This device's lease for the container is not Active; retry \
-                  once it becomes Active or call the current lease holder. `cut.release`: A \
-                  confirmed container commit lists the cut, but this device has no Active \
-                  lease for any such container, no local cut record and no recorded \
-                  `cut.release` outcome; reacquire an Active lease or call a device holding \
-                  the Active lease or the local cut record.",
+        methods: &[TRIM],
+        meaning: "This device's lease for the container is not Active; retry once it becomes Active or call the current lease holder.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -360,16 +341,6 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
                   can clear after a later fold, but a session whose history predates the \
                   record index stays untrimmable.",
         next: RefusalNext::Retry,
-    },
-    RetentionRefusal {
-        code: "cut_release_unknown",
-        methods: &[RELEASE],
-        meaning: "This device has no local cut record, no recorded `cut.release` outcome \
-                  and no locally confirmed container commit listing the cut, and the cloud has \
-                  no verified empty published manifest for it; call a device \
-                  holding the local cut record or the Active lease of a container whose \
-                  confirmed commit lists the cut.",
-        next: RefusalNext::Stop,
     },
 ];
 
@@ -392,13 +363,12 @@ const CUT_METHODS: &[&str] = &[
 ];
 
 /// The cut methods' wire refusals, separate from asynchronous job outcomes.
-/// The legacy release rows also remain in the retention contract.
 #[allow(dead_code)]
 pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "invalid_request",
         methods: CUT_METHODS,
-        meaning: "A parameter is missing, malformed or inconsistent with the caller's role; check `detail.field` and, for cut items, `detail.index` if present. The legacy cloud read can also report a malformed cloud reply.",
+        meaning: "A parameter is missing, malformed or inconsistent with the caller's role; check `detail.field` and, for cut items, `detail.index` if present.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -440,13 +410,13 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "id_reused",
         methods: &[CUT_SEAL, CUT_TAKEOVER],
-        meaning: "This ID already identifies a different request or route. Reuse the original request or choose a new cut ID.",
+        meaning: "This ID already identifies a different request. Reuse the original request or choose a new cut ID.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "cut_item_unknown",
         methods: &[CUT_SEAL],
-        meaning: "The item names an unknown stream or, on the cloud route, its end has no usable local hash index.",
+        meaning: "The item names an unknown stream.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -499,44 +469,26 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "not_found",
-        methods: &[CUT_HANDOFF, CUT_TAKEOVER, CUT_ABORT, CUT_ACCEPT, RELEASE, CUT_READ, CUT_STATUS],
-        meaning: "No cut was found on the method's route: no required local row, or no published manifest when the method probes the cloud. An unknown ID on `cut.read`, `cut.status` or `cut.abort` uses this code, not `cut_not_published`.",
+        methods: &[CUT_HANDOFF, CUT_ABORT, CUT_ACCEPT, RELEASE, CUT_READ, CUT_STATUS],
+        meaning: "This computer has no hub cut with that ID.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "cut_not_published",
         methods: &[CUT_HANDOFF, CUT_TAKEOVER, CUT_ACCEPT, CUT_READ],
-        meaning: "The cut is known locally but is not published or sealed, not yet verified, or no longer readable. Check status; retry only if the cut is still becoming ready.",
+        meaning: "The cut is known locally but is not sealed, not yet verified, or no longer readable. Check status; retry only if the cut is still becoming ready.",
         next: RefusalNext::Retry,
-    },
-    RetentionRefusal {
-        code: "verify_failed",
-        methods: &[CUT_TAKEOVER, CUT_ACCEPT, CUT_READ, CUT_STATUS],
-        meaning: "The legacy cloud manifest, its author or its historical roster could not be authenticated; do not use it.",
-        next: RefusalNext::Stop,
-    },
-    RetentionRefusal {
-        code: "not_member",
-        methods: &[CUT_TAKEOVER, CUT_ACCEPT, CUT_READ, CUT_STATUS],
-        meaning: "The cloud denied the manifest read because this device is not a current account member.",
-        next: RefusalNext::Stop,
-    },
-    RetentionRefusal {
-        code: "key_unavailable",
-        methods: &[CUT_TAKEOVER, CUT_ACCEPT, CUT_READ],
-        meaning: "A legacy cloud manifest read requires local enrollment keys; an unreadable keystore is `unavailable` instead.",
-        next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "hub_cut_step_unavailable",
         methods: &[CUT_HANDOFF, CUT_TAKEOVER, CUT_ABORT, CUT_ACCEPT, RELEASE],
-        meaning: "The call tried to use a legacy path on a hub row, a receiver step on a source row, or a source step on a receiver row. Use the hub request and call the correct computer.",
+        meaning: "The call omitted the takeover credentials for a known cut or used a step that belongs on the other computer.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "cut_handoff_started",
         methods: &[CUT_HANDOFF, CUT_ABORT],
-        meaning: "A handoff or takeover has already started, so the source cannot abandon it; a legacy handoff can also find an abort already requested.",
+        meaning: "The source handoff already started, so the source cannot abandon it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -555,24 +507,6 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
         code: "cut_takeover_closed",
         methods: &[CUT_ABORT, CUT_ACCEPT, RELEASE],
         meaning: "The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release.",
-        next: RefusalNext::Stop,
-    },
-    RetentionRefusal {
-        code: "plane_version_unsupported",
-        methods: &[RELEASE],
-        meaning: "The legacy cloud route requires data-format capability 3 for retention; the operator has not switched it on.",
-        next: RefusalNext::NoOp,
-    },
-    RetentionRefusal {
-        code: "lease_not_active",
-        methods: &[RELEASE],
-        meaning: "A confirmed commit lists the legacy cut, but this device has no active lease for such a container, local cut record or recorded release outcome; retry on an eligible holder.",
-        next: RefusalNext::Retry,
-    },
-    RetentionRefusal {
-        code: "cut_release_unknown",
-        methods: &[RELEASE],
-        meaning: "No local cut row, release outcome or confirmed commit covers the legacy cut, and there is no verified empty published manifest to release.",
         next: RefusalNext::Stop,
     },
 ];
@@ -914,10 +848,6 @@ fn discard(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<V
 /// `Active` and `Uncertain` holders remain writable under live device authority. When an
 /// acquired session has a cloud token, the scheduler verifies and imports its
 /// records before allowing new appends.
-pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()> {
-    require_writable_lease(state, session_ref, None)
-}
-
 pub(crate) fn require_writable_lease(
     state: &EngramState,
     session_ref: [u8; 16],
@@ -1346,14 +1276,46 @@ fn stream_error(method: &str, error: Value) -> Value {
     }
 }
 
-/// A cloud reply's validation or authorization failure is not a bad door
-/// request. Keep `cut_not_published`, `verify_failed` and
-/// `unavailable`; every other cloud failure becomes `unavailable`.
-fn cut_read_error(error: Value) -> Value {
-    match error["error"].as_str() {
-        Some("cut_not_published" | "verify_failed" | "unavailable") => error,
-        _ => storage(error),
-    }
+/// `invalid_request` for a missing or malformed parameter; `field` names it
+/// (dotted for a nested field) and lands in the reply's
+/// `detail.field`.
+pub(crate) fn invalid_field(field: &str) -> Value {
+    json!({"error":"invalid_request","message":format!("parameter {field} is missing or malformed"),"field":field})
+}
+/// Refuse a method the service does not serve, naming both in the wire reply.
+pub(crate) fn unknown_method(service: &str, method: &str) -> Value {
+    json!({"error":"invalid_request","message":format!("service {service} does not serve method {method}"),"method":method,"service":service})
+}
+
+/// Renders an internal refusal as subc's `ErrorBody`. Fields beyond the code
+/// (`field` and `cap` on `too_large`, for example) go under
+/// `detail`: `ErrorBody` has no catch-all, so a client decoding it would
+/// silently drop them at top level.
+/// A string `message` becomes the body's human-readable `message`; without
+/// one, the message repeats the code.
+pub(crate) fn error_body(error: Value) -> Value {
+    let mut fields = match error {
+        Value::Object(fields) => fields,
+        _ => Default::default(),
+    };
+    let code = match fields.remove("error") {
+        Some(Value::String(code)) => code,
+        _ => "unavailable".to_owned(),
+    };
+    let message = match fields.remove("message") {
+        Some(Value::String(message)) => message,
+        Some(other) => {
+            fields.insert("message".into(), other);
+            code.clone()
+        }
+        None => code.clone(),
+    };
+    let body = subc_protocol::ErrorBody {
+        message,
+        code,
+        detail: (!fields.is_empty()).then_some(Value::Object(fields)),
+    };
+    serde_json::to_value(body).unwrap_or(Value::Null)
 }
 
 fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
@@ -1513,50 +1475,31 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     if limit > MAX_CALL_BYTES {
         return Err(json!({"error":"record_too_large","cap":MAX_CALL_BYTES}));
     }
-    let cut = if let Some(id) = params.get("cutId") {
+    if let Some(id) = params.get("cutId") {
         let id = id
             .as_str()
             .and_then(engram_core::wire_hex::decode)
             .ok_or_else(|| invalid_field("cutId"))?;
         let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-        if store.session_cut_is_hub(id).map_err(storage)? {
-            use crate::hub_cut_jobs::{self, takeover};
-            return match store.hub_takeover(id).map_err(storage)? {
-                Some(job) => takeover::read(store, &job, session_ref, stream, from, limit),
-                None => hub_cut_jobs::read_source(store, id, session_ref, stream, from, limit)
-                    .map_err(crate::cut_ops::cut_not_published_on_miss),
-            };
+        if !store.session_cut_is_hub(id).map_err(storage)? {
+            return Err(refusal("cut_not_published"));
         }
-        // `cut_ops::read_cloud` returns only a published manifest that verified
-        // against its signature, the roster at its own control head and the
-        // cutId binding, so the digest returned below is one the participant
-        // can trust; a pending or unknown cut is refused before this point.
-        let cut = crate::cut_ops::read_cloud(state, id)
-            .map_err(crate::cut_ops::cut_not_published_on_miss)
-            .map_err(cut_read_error)?;
-        let item = cut
-            .items
-            .iter()
-            .find(|i| i.session_ref == session_ref && i.stream == stream)
-            .ok_or_else(|| refusal("cut_item_missing"))?;
-        Some(CutBound {
-            end: item.end_offset,
-            digest: item.digest,
-        })
-    } else {
-        None
-    };
-    read_range(state, session_ref, stream, from, limit, cut)
+        use crate::hub_cut_jobs::{self, takeover};
+        return match store.hub_takeover(id).map_err(storage)? {
+            Some(job) => takeover::read(store, &job, session_ref, stream, from, limit),
+            None => hub_cut_jobs::read_source(store, id, session_ref, stream, from, limit).map_err(
+                |error| {
+                    if error["error"] == "not_found" {
+                        refusal("cut_not_published")
+                    } else {
+                        error
+                    }
+                },
+            ),
+        };
+    }
+    read_range(state, session_ref, stream, from, limit)
 }
-
-/// A cut-bound read's sealed stream end and the SHA-256 over `[0, end)` its
-/// verified manifest names.
-#[derive(Clone, Copy)]
-struct CutBound {
-    end: u64,
-    digest: [u8; 32],
-}
-
 /// A stream's read floor and the SHA-256 state after its bytes
 /// `[0, floor)`. Bytes below the floor may no longer exist anywhere.
 struct Floor {
@@ -1656,60 +1599,35 @@ fn read_range(
     stream: &str,
     from: u64,
     limit: usize,
-    cut: Option<CutBound>,
 ) -> Result<Value> {
-    let cut_digest = cut.map(|c| c.digest);
-    let cut_end = cut.map(|c| c.end);
-    if let Some(end) = cut_end {
-        if from > end {
-            return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
-        }
-    }
-    let limit = cut_end.map_or(limit, |end| limit.min(end.saturating_sub(from) as usize));
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     // Even when this device still has the bytes, its local floor bounds reads.
     // A cloud replay also checks the floor signed in the commit it reads.
-    let mut floor = local_floor(store, session_ref, stream)?;
-    floor.refuse_below(from)?;
+    local_floor(store, session_ref, stream)?.refuse_below(from)?;
     let mut end = store
         .session_stream_offsets(session_ref)
         .map_err(storage)?
         .get(stream)
         .copied()
         .unwrap_or(0);
-    if let Some(bound) = cut_end {
-        end = bound;
-    }
     let mut bytes = Vec::new();
     let local_end = store.session_wal_watermark(session_ref).map_err(storage)?;
-    // Only an indexed prefix matching the manifest can authorize local cut bytes.
-    // Missing legacy index history is unknown, so use the cloud in that case.
-    let mut cut_verified = match cut_end.zip(cut_digest) {
-        Some((0, digest)) => engram_core::session_index::RunningSha256::new().finish() == digest,
-        Some((bound, digest)) => store
-            .session_stream_digest(session_ref, stream, bound)
-            .map_err(storage)?
-            .is_some_and(|indexed| indexed.digest == digest),
-        None => true,
-    };
-    let local_read_end = if cut_verified { local_end } else { 0 };
     copy_held_wal(
         store,
         session_ref,
-        local_read_end,
+        local_end,
         stream,
         from,
         limit,
         &mut bytes,
     )?;
     let requested = end.saturating_sub(from).min(limit as u64) as usize;
-    if !cut_verified
-        || bytes.len() != requested
+    if bytes.len() != requested
         || (local_end == 0 && end == 0)
         || (from > end && checked_enrollment(state)?.is_some())
     {
         if let Some(head) = cloud_head(state, session_ref)? {
-            // The floor check, the replay and the prefix hash all use this one
+            // The floor check and the replay both use this one
             // commit: `visit_records` reads the same reference again, and
             // authenticating it against the token's commit hash makes it the
             // same snapshot.
@@ -1727,7 +1645,7 @@ fn read_range(
                 })
                 .transpose()
                 .map_err(storage)?;
-            floor = match &commit {
+            let floor = match &commit {
                 Some(engram_core::commit::DecodedSessionCommit::V2(signed)) => {
                     Floor::of(&signed.body.streams, stream)?
                 }
@@ -1735,47 +1653,23 @@ fn read_range(
             };
             floor.refuse_below(from)?;
             let mut cloud_bytes = Vec::new();
-            // Replay withholds records below the floor, so the prefix hash
-            // resumes from the signed state at the floor instead of offset 0.
-            let mut prefix = floor.prefix.clone();
             let ends = session::state::visit_records(
                 &head.target,
                 &head.ks,
                 &head.body,
                 head.cache.as_ref(),
                 |_, record| {
-                    if let Some(bound) = cut_end {
-                        if record.stream == stream && record.offset < bound {
-                            if record.offset != prefix.len() {
-                                return Err("cut stream prefix is not contiguous".into());
-                            }
-                            let take =
-                                (bound - record.offset).min(record.bytes.len() as u64) as usize;
-                            prefix.update(&record.bytes[..take]);
-                        }
-                    }
                     copy_range(&record, stream, from, limit, &mut cloud_bytes);
                     Ok(())
                 },
             )
             .map_err(storage)?;
             end = end.max(ends.get(stream).copied().unwrap_or(0));
-            if let Some(bound) = cut_end {
-                end = bound;
-            }
-            if let Some((bound, digest)) = cut_end.zip(cut_digest) {
-                if prefix.len() != bound || prefix.finish() != digest {
-                    return Err(refusal("unavailable"));
-                }
-                cut_verified = true;
-            }
-            // Unbound reads may include offline appends. Cut reads use only the
-            // cloud prefix just checked against the manifest, never a local suffix.
-            let stitch_end = if cut_end.is_none() { local_end } else { 0 };
+            // Reads without a cut ID can include offline appends.
             copy_held_wal(
                 store,
                 session_ref,
-                stitch_end,
+                local_end,
                 stream,
                 from,
                 limit,
@@ -1787,20 +1681,12 @@ fn read_range(
     if from > end {
         return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
     }
-    if !cut_verified || bytes.len() as u64 != end.saturating_sub(from).min(limit as u64) {
+    if bytes.len() as u64 != end.saturating_sub(from).min(limit as u64) {
         return Err(refusal("unavailable"));
     }
-    let mut reply = json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":from+bytes.len() as u64,"streamEnd":end});
-    // A cut-bound read also carries the stream's sealed SHA-256 over
-    // [0, streamEnd), so an importer can check what it read against it. The
-    // floor and the SHA-256 state after [0, floor) let an importer that
-    // reads only from the floor still finish that digest.
-    if let Some(digest) = cut_digest {
-        reply["digest"] = json!(crate::hex_bytes(&digest));
-        reply["floor"] = json!(floor.offset);
-        reply["midstate"] = floor.midstate();
-    }
-    Ok(reply)
+    Ok(
+        json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":from+bytes.len() as u64,"streamEnd":end}),
+    )
 }
 
 fn bound_stream(state: &EngramState, frame: &subc_protocol::Frame) -> Result<String> {
@@ -1861,10 +1747,7 @@ pub async fn serve(
     };
     let (ty, body) = match result {
         Ok(value) => (subc_protocol::FrameType::Response, json!({"result":value})),
-        Err(error) => (
-            subc_protocol::FrameType::Error,
-            crate::cloud_cut::error_body(error),
-        ),
+        Err(error) => (subc_protocol::FrameType::Error, error_body(error)),
     };
     let crate::reply::EncodedReply {
         ty,
@@ -2420,8 +2303,7 @@ mod tests {
         assert_eq!(error["error"], "offset_out_of_range");
         let mismatch =
             execute(&state, "reserved:mc", "session.admit", &params(id, 0, b"x")).unwrap_err();
-        let body: subc_protocol::ErrorBody =
-            serde_json::from_value(crate::cloud_cut::error_body(mismatch)).unwrap();
+        let body: subc_protocol::ErrorBody = serde_json::from_value(error_body(mismatch)).unwrap();
         assert_eq!(body.code, "offset_mismatch");
         assert_eq!(body.detail.unwrap()["expectedOffset"], 14);
         crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 2).unwrap();
@@ -2687,6 +2569,21 @@ mod tests {
     }
 
     #[test]
+    fn cut_seal_without_receiver_refuses_with_field_detail() {
+        let (_dir, state) = fixture();
+        let error = execute(
+            &state,
+            "reserved:entorhinal",
+            CUT_SEAL,
+            &json!({"cutId":crate::hex16(&[37; 16]),"items":[]}),
+        )
+        .unwrap_err();
+        let body: subc_protocol::ErrorBody = serde_json::from_value(error_body(error)).unwrap();
+        assert_eq!(body.code, "invalid_request");
+        assert_eq!(body.detail, Some(json!({"field":"receiver"})));
+    }
+
+    #[test]
     fn digest_refuses_invalid_ranges_and_unindexed_history() {
         let (dir, state) = fixture();
         let id = [33; 16];
@@ -2696,10 +2593,8 @@ mod tests {
         let call = |params: Value| execute(&state, S, DIGEST, &params);
         let wire_error = |error: Value| -> subc_protocol::ErrorBody {
             let code = documented_code(DIGEST, error.clone());
-            let body = serde_json::from_value::<subc_protocol::ErrorBody>(
-                crate::cloud_cut::error_body(error),
-            )
-            .unwrap();
+            let body =
+                serde_json::from_value::<subc_protocol::ErrorBody>(error_body(error)).unwrap();
             assert_eq!(body.code, code);
             body
         };
@@ -3171,13 +3066,8 @@ mod tests {
         hash.finish()
     }
 
-    fn read_s(
-        state: &EngramState,
-        id: [u8; 16],
-        from: u64,
-        cut: Option<CutBound>,
-    ) -> Result<Value> {
-        read_range(state, id, S, from, 64, cut)
+    fn read_s(state: &EngramState, id: [u8; 16], from: u64) -> Result<Value> {
+        read_range(state, id, S, from, 64)
     }
 
     /// The refusal's code, after checking it is listed for `method`.
@@ -3218,7 +3108,6 @@ mod tests {
                     "cut_import_pending",
                     "cut_takeover_closed",
                     "cut_range_not_local",
-                    "verify_failed",
                     "cut_item_missing",
                 ][..],
             ),
@@ -3285,24 +3174,6 @@ mod tests {
                 row.code
             );
         }
-        for code in ["cut_not_published", "verify_failed", "unavailable"] {
-            assert_eq!(cut_read_error(refusal(code)), refusal(code));
-        }
-        for code in [
-            "not_found",
-            "invalid_request",
-            "caller_forbidden",
-            "too_large",
-            "key_unavailable",
-            "decrypt_failed",
-            "not_member",
-            "head_moved",
-            "version_moved",
-            "id_reused",
-            "control_head_stale",
-        ] {
-            assert_eq!(cut_read_error(refusal(code))["error"], "unavailable");
-        }
         let (_dir, state) = fixture();
         let id = [31; 16];
         active(&state, id);
@@ -3330,7 +3201,7 @@ mod tests {
 
     #[test]
     fn retention_refusal_list_is_complete_and_hides_undocumented_store_codes() {
-        for method in [CHECKPOINT, TRIM, RELEASE] {
+        for method in [CHECKPOINT, TRIM] {
             for code in [
                 "invalid_request",
                 "caller_forbidden",
@@ -3604,18 +3475,8 @@ mod tests {
         let reply = execute(&state, S, DIGEST, &request).unwrap();
         assert_eq!(reply["floor"], 137);
         assert_eq!(reply["end"], end);
-        let cut = read_s(
-            &state,
-            id,
-            137,
-            Some(CutBound {
-                end,
-                digest: Sha256::digest([prefix.as_slice(), suffix].concat()).into(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(reply["midstate"], cut["midstate"]);
-        let read = read_s(&state, id, 137, None).unwrap();
+
+        let read = read_s(&state, id, 137).unwrap();
         let retained = crate::hex_decode(read["bytes"].as_str().unwrap()).unwrap();
         assert_eq!(retained, suffix);
         let chaining = crate::hex_decode(reply["midstate"]["chaining"].as_str().unwrap()).unwrap();
@@ -3640,8 +3501,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(documented_code(DIGEST, error.clone()), "below_floor");
-        let body: subc_protocol::ErrorBody =
-            serde_json::from_value(crate::cloud_cut::error_body(error)).unwrap();
+        let body: subc_protocol::ErrorBody = serde_json::from_value(error_body(error)).unwrap();
         assert_eq!(body.detail, Some(json!({"floor":137})));
         let at_floor = execute(
             &state,
@@ -3668,7 +3528,7 @@ mod tests {
         // This device still holds every byte, and no cloud is configured, so
         // only the mirror's floor can refuse.
         for from in [0, 4, 7] {
-            let error = read_s(&state, id, from, None)
+            let error = read_s(&state, id, from)
                 .expect_err("a held byte below the mirror floor is refused");
             assert_eq!(
                 error,
@@ -3676,49 +3536,21 @@ mod tests {
                 "from {from}"
             );
         }
-        let body: subc_protocol::ErrorBody = serde_json::from_value(crate::cloud_cut::error_body(
-            read_s(&state, id, 0, None).unwrap_err(),
-        ))
-        .unwrap();
+        let body: subc_protocol::ErrorBody =
+            serde_json::from_value(error_body(read_s(&state, id, 0).unwrap_err())).unwrap();
         assert_eq!(body.code, "below_floor");
         assert_eq!(body.detail, Some(json!({"floor":8})));
         assert_eq!(
-            read_s(&state, id, 8, None).unwrap(),
+            read_s(&state, id, 8).unwrap(),
             json!({"bytes":crate::hex_bytes(b"cccc"),"fromOffset":8,"endOffset":12,"streamEnd":12})
-        );
-        // A cut-bound read served locally names the mirror's floor and the
-        // SHA-256 state there, which finishes to the sealed digest.
-        let cut = CutBound {
-            end: 12,
-            digest: sha256(b"aaaabbbbcccc"),
-        };
-        let reply = read_s(&state, id, 8, Some(cut)).unwrap();
-        assert_eq!(reply["bytes"], crate::hex_bytes(b"cccc"));
-        assert_eq!(reply["floor"], 8);
-        let mut prefix = engram_core::session_index::RunningSha256::new();
-        prefix.update(b"aaaabbbb");
-        assert_eq!(
-            reply["midstate"],
-            json!({"chaining":crate::hex_bytes(&prefix.chaining_value()),"tail":crate::hex_bytes(prefix.tail())})
-        );
-        assert_eq!(
-            read_s(&state, id, 4, Some(cut)).unwrap_err(),
-            json!({"error":"below_floor","floor":8})
         );
     }
 
     #[test]
-    fn cloud_read_takes_the_floor_and_midstate_from_the_signed_commit() {
+    fn cloud_read_takes_the_floor_from_the_signed_commit() {
         let server = crate::cloud::object_test_server::Server::new();
         let id = [26; 16];
         let _cloud = use_cloud(&server, Some(trimmed_head(&server, id)));
-        let cut = CutBound {
-            end: 12,
-            digest: sha256(b"aaaabbbbcccc"),
-        };
-        let mut prefix = engram_core::session_index::RunningSha256::new();
-        prefix.update(b"aaaabbbb");
-        let midstate = json!({"chaining":crate::hex_bytes(&prefix.chaining_value()),"tail":crate::hex_bytes(prefix.tail())});
         // A device with no mirror and no local bytes, then one whose mirror
         // predates the trim another holder made.
         for stale_mirror in [false, true] {
@@ -3729,28 +3561,16 @@ mod tests {
             }
             for from in [0, 4] {
                 assert_eq!(
-                    read_s(&state, id, from, None).unwrap_err(),
+                    read_s(&state, id, from).unwrap_err(),
                     json!({"error":"below_floor","floor":8}),
                     "unbound read from {from}, stale mirror {stale_mirror}"
                 );
-                assert_eq!(
-                    read_s(&state, id, from, Some(cut)).unwrap_err(),
-                    json!({"error":"below_floor","floor":8}),
-                    "cut-bound read from {from}, stale mirror {stale_mirror}"
-                );
             }
-            let reply = read_s(&state, id, 8, Some(cut)).unwrap();
             assert_eq!(
-                reply,
-                json!({"bytes":crate::hex_bytes(b"cccc"),"fromOffset":8,"endOffset":12,"streamEnd":12,
-                    "digest":crate::hex_bytes(&cut.digest),"floor":8,"midstate":midstate}),
-                "stale mirror {stale_mirror}"
-            );
-            assert_eq!(
-                read_s(&state, id, 8, None).unwrap()["bytes"],
+                read_s(&state, id, 8).unwrap()["bytes"],
                 crate::hex_bytes(b"cccc")
             );
-            let untrimmed = read_range(&state, id, T, 0, 64, None).unwrap();
+            let untrimmed = read_range(&state, id, T, 0, 64).unwrap();
             assert_eq!(untrimmed["bytes"], crate::hex_bytes(b"ttuu"));
         }
     }
@@ -3776,11 +3596,11 @@ mod tests {
         // twice, once before and once after the cloud bytes; neither walk may
         // fail on the deleted sequences.
         assert_eq!(
-            read_range(&state, id, T, 0, 64, None).unwrap(),
+            read_range(&state, id, T, 0, 64).unwrap(),
             json!({"bytes":crate::hex_bytes(b"ttuuvv"),"fromOffset":0,"endOffset":6,"streamEnd":6})
         );
         assert_eq!(
-            read_s(&state, id, 0, None).unwrap_err(),
+            read_s(&state, id, 0).unwrap_err(),
             json!({"error":"below_floor","floor":8})
         );
     }
@@ -3800,7 +3620,7 @@ mod enrollment_refusal_tests {
         let (_, state) = crate::test_support::ceremony_test_state();
         let session_ref = [0x5A; 16];
         assert_eq!(
-            writable(&state, session_ref).unwrap_err()["error"],
+            require_writable_lease(&state, session_ref, None).unwrap_err()["error"],
             "lease_unavailable"
         );
 
@@ -3808,7 +3628,7 @@ mod enrollment_refusal_tests {
         kf.enroll_for_test();
         kf.simulate_vault_outage();
         assert_eq!(
-            writable(&state, session_ref).unwrap_err()["error"],
+            require_writable_lease(&state, session_ref, None).unwrap_err()["error"],
             "unavailable"
         );
     }

@@ -17,8 +17,7 @@ engram/
 │   ├── src/main.rs           subc frame loop, manifest, management ops, scheduler, health
 │   ├── src/cloud.rs          cloud HTTP client and publish driver
 │   ├── src/session/          session writer, lease driver, renewal, read cache
-│   ├── src/session_door.rs   participant streams; cut_ops.rs moves
-│   ├── src/cloud_cut.rs      encrypted cloud cut receipt reads and writes
+│   ├── src/session_door.rs   participant streams; cut_ops.rs and hub_cut_jobs/ move agents
 │   ├── tests/it/             daemon E2E (cloud_v2.rs hosts v3 scenarios), session_v3_f1.rs,
 │   │                         skeleton_e2e.rs, operator_confirm_e2e.rs, …
 │   └── examples/             fleet_op (operator client for a live daemon) and read-only probes

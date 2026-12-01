@@ -1451,7 +1451,6 @@ impl EngramState {
         if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
             return;
         }
-        cut_ops::tick(self, target, &ks);
         if let Err((code, reason)) = self.bind_locally_held_sessions(target, &ks, store, scheduler)
         {
             eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");

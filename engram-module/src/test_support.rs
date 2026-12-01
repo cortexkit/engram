@@ -2298,7 +2298,6 @@ pub(crate) fn ceremony_test_state_at(
             session_background: Default::default(),
             session_door_stale_head: Default::default(),
             hub_cuts: Default::default(),
-            cut_chain: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
             offsets_watches: Default::default(),
@@ -2440,59 +2439,50 @@ pub(crate) fn door_admit(
     )
 }
 
-pub(crate) fn door_seal(
-    state: &EngramState,
-    cut_id: [u8; 16],
-    session_ref: [u8; 16],
-    bytes: &[u8],
-) -> Result<serde_json::Value, serde_json::Value> {
+pub(crate) fn cut_item(session_ref: [u8; 16], bytes: &[u8]) -> engram_core::cut::CutItem {
     use sha2::Digest;
-    cut_ops::execute(
-        state,
-        "reserved:entorhinal",
-        "cut.seal",
-        &json!({"cutId": hex16(&cut_id), "items": [{
-            "sessionRef": hex16(&session_ref),
-            "stream": "reserved:mc",
-            "endOffset": bytes.len(),
-            "digest": hex_bytes(&sha2::Sha256::digest(bytes)),
-        }]}),
-    )
+    engram_core::cut::CutItem {
+        session_ref,
+        stream: "reserved:mc".into(),
+        end_offset: bytes.len() as u64,
+        digest: sha2::Sha256::digest(bytes).into(),
+    }
+}
+
+fn seed_legacy_cut(state: &EngramState, cut_id: [u8; 16], session_ref: [u8; 16]) {
+    let outcome = state
+        .store
+        .as_ref()
+        .unwrap()
+        .seal_session_cut(
+            cut_id,
+            &[cut_item(session_ref, b"abc")],
+            state.enrollment().unwrap().device_pseudonym,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, engram_store::CutOutcome::Row(row) if row.state == engram_store::CutState::Pending)
+    );
 }
 
 /// Leaves both sessions refusing admits. Session 1 belongs to a published
 /// cut that was handed to another device: its `session_handed_off` row (the
 /// latch) refuses admits with container_handed_off, and the cut row carries
-/// an outgoing movement job. Session 2 belongs to a sealed cut that is not
-/// published yet: the pending cut refuses admits with cut_pending_handoff,
-/// and the cut driver would keep uploading to cover it. The read cache
-/// also gets one cached object for the account.
+/// legacy cloud coordination. Session 2 has a pending cut, which refuses
+/// admits with cut_pending_handoff. The read cache also gets one cached object
+/// for the account.
 pub(crate) fn build_session_door_state(state: &EngramState) -> std::path::PathBuf {
     for session in [[1; 16], [2; 16]] {
         activate_session_lease(state, session);
         door_admit(state, session, 0, b"abc").unwrap();
     }
-    assert_eq!(
-        door_seal(state, [9; 16], [1; 16], b"abc").unwrap()["state"],
-        "pending"
-    );
-    state
-        .store
-        .as_ref()
-        .unwrap()
+    seed_legacy_cut(state, [9; 16], [1; 16]);
+    let store = state.store.as_ref().unwrap();
+    store
         .resolve_session_cut([9; 16], engram_store::CutState::Published, None)
         .unwrap();
-    cut_ops::execute(
-        state,
-        "reserved:entorhinal",
-        "cut.handoff",
-        &json!({"cutId": hex16(&[9; 16])}),
-    )
-    .unwrap();
-    assert_eq!(
-        door_seal(state, [7; 16], [2; 16], b"abc").unwrap()["state"],
-        "pending"
-    );
+    store.start_cut_handoff([9; 16]).unwrap();
+    seed_legacy_cut(state, [7; 16], [2; 16]);
     assert_eq!(
         door_admit(state, [1; 16], 3, b"d").unwrap_err()["error"],
         "container_handed_off"

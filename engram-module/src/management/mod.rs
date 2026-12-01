@@ -514,7 +514,7 @@ mod tests;
 mod operator_admit_tests {
     use super::*;
     use crate::test_support::{
-        activate_session_lease, ceremony_test_state, door_admit, door_seal, enroll_local_only, kdf,
+        activate_session_lease, ceremony_test_state, cut_item, door_admit, enroll_local_only, kdf,
     };
 
     const SESSION: [u8; 16] = [0x9a; 16];
@@ -551,9 +551,19 @@ mod operator_admit_tests {
         assert_refuses_without_append(
             |state| {
                 door_admit(state, SESSION, 0, b"sealed").unwrap();
-                assert_eq!(
-                    door_seal(state, [0xca; 16], SESSION, b"sealed").unwrap()["state"],
-                    "pending"
+                let sealed = state
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .seal_hub_session_cut(
+                        [0xca; 16],
+                        &[cut_item(SESSION, b"sealed")],
+                        [1; 16],
+                        [2; 16],
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(sealed.outcome, engram_store::CutOutcome::Row(row) if row.state == engram_store::CutState::Pending)
                 );
             },
             "cut_pending_handoff",

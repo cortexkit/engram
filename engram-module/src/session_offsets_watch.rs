@@ -141,7 +141,7 @@ async fn refuse(
     request: &Frame,
     error: Value,
 ) -> Result<(), ModuleError> {
-    let value = crate::cloud_cut::error_body(error);
+    let value = crate::session_door::error_body(error);
     let crate::reply::EncodedReply {
         ty,
         bytes,
@@ -208,10 +208,10 @@ pub(crate) async fn start(
     }
     let admitted = stream.and_then(|stream| {
         if !frame.header.flags.is_subscription() {
-            return Err(crate::cloud_cut::invalid_field("subscription"));
+            return Err(crate::session_door::invalid_field("subscription"));
         }
         let session = EngramState::session_ref(&params)
-            .map_err(|_| crate::cloud_cut::invalid_field("sessionRef"))?;
+            .map_err(|_| crate::session_door::invalid_field("sessionRef"))?;
         Ok((session, stream))
     });
     let (session, stream) = match admitted {
@@ -230,7 +230,7 @@ pub(crate) async fn start(
             call,
             writer,
             &frame,
-            crate::cloud_cut::invalid_field("corr"),
+            crate::session_door::invalid_field("corr"),
         )
         .await;
     }

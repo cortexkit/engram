@@ -393,12 +393,6 @@ async fn seals_zero_one_and_three_streams_with_manifest_last_and_replays_after_r
                 ["error"],
             "id_reused"
         );
-        changed.as_object_mut().unwrap().remove("receiver");
-        assert_eq!(
-            cut_ops::execute(&state, "reserved:entorhinal", "cut.seal", &changed).unwrap_err()
-                ["error"],
-            "id_reused"
-        );
     }
 }
 
@@ -708,7 +702,7 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
         .unwrap_err();
     assert_eq!(error["error"], "invalid_request");
     assert_eq!(
-        crate::cloud_cut::error_body(error)["detail"]["field"],
+        crate::session_door::error_body(error)["detail"]["field"],
         "receiver"
     );
     seal(&state, ID, &items).unwrap();

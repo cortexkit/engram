@@ -1818,35 +1818,6 @@ impl CloudTarget {
         Ok(target)
     }
 
-    /// Send a cloud cut read or first-write-wins receipt.
-    pub fn cut_request(
-        &self,
-        account_id: [u8; 16],
-        path: &str,
-        body: Option<Vec<u8>>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/a/{}/{}", self.base_url, hex(&account_id), path);
-        let request = match body {
-            Some(body) => self
-                .client()
-                .put(url)
-                .header("content-type", "application/octet-stream")
-                .body(body),
-            None => self.client().get(url),
-        };
-        let reply = exchange(
-            request
-                .timeout(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
-                .bearer_auth(self.bearer().map_err(AttemptError::into_cloud_error)?),
-        )
-        .map_err(AttemptError::into_cloud_error)?;
-        if reply.status != 200 {
-            return Err(CloudError::Rejected(reply.status, reply.error_text()));
-        }
-        serde_json::from_slice(&reply.body)
-            .map_err(|error| CloudError::Http(format!("bad cut response: {error}")))
-    }
-
     pub(crate) fn session_runtime(
         &self,
         account: [u8; 16],

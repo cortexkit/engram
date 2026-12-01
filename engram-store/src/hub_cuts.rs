@@ -375,38 +375,33 @@ pub(crate) fn preserve_local_session_state(conn: &rusqlite::Connection) -> rusql
     Ok(())
 }
 
-/// Clear only cloud-route cuts. Hub rows and their child state remain usable
-/// without enrollment; a hub latch marker distinguishes its row in the shared
-/// `session_handed_off` table from a cloud latch.
+// Clear only cloud-route cuts. In the shared handed-off table a hub latch
+// marks the rows that must survive without an enrollment.
+const CLEAR_CLOUD_CUTS: &str = r#"
+    DELETE FROM session_cut_cancelled_floors
+        WHERE cut_id IN (SELECT cut_id FROM session_cuts WHERE route<>'hub');
+    DELETE FROM session_cut_containers
+        WHERE cut_id IN (SELECT cut_id FROM session_cuts WHERE route<>'hub');
+    DELETE FROM session_released_cuts
+        WHERE NOT EXISTS(
+            SELECT 1 FROM session_cuts c
+            WHERE c.cut_id=session_released_cuts.cut_id AND c.route='hub'
+        );
+    DELETE FROM session_handed_off
+        WHERE NOT EXISTS(
+            SELECT 1 FROM session_hub_latches l
+            WHERE l.session_ref=session_handed_off.session_ref
+        );
+    DELETE FROM session_cuts WHERE route<>'hub';
+"#;
+
+pub(crate) const RETIRE_CLOUD_CUTS: Migration = Migration {
+    version: 74,
+    statements: CLEAR_CLOUD_CUTS,
+};
+
 pub(crate) fn clear_cloud_cut_coordination(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM session_cut_cancelled_floors
-         WHERE cut_id IN (SELECT cut_id FROM session_cuts WHERE route<>'hub')",
-        [],
-    )?;
-    conn.execute(
-        "DELETE FROM session_cut_containers
-         WHERE cut_id IN (SELECT cut_id FROM session_cuts WHERE route<>'hub')",
-        [],
-    )?;
-    conn.execute(
-        "DELETE FROM session_released_cuts
-         WHERE NOT EXISTS(
-             SELECT 1 FROM session_cuts c
-             WHERE c.cut_id=session_released_cuts.cut_id AND c.route='hub'
-         )",
-        [],
-    )?;
-    conn.execute(
-        "DELETE FROM session_handed_off
-         WHERE NOT EXISTS(
-             SELECT 1 FROM session_hub_latches l
-             WHERE l.session_ref=session_handed_off.session_ref
-         )",
-        [],
-    )?;
-    conn.execute("DELETE FROM session_cuts WHERE route<>'hub'", [])?;
-    Ok(())
+    conn.execute_batch(CLEAR_CLOUD_CUTS)
 }
 
 /// Purge completion uses the same session-table classification as backup wipe,
@@ -2288,6 +2283,113 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn retired_cloud_cut_migration_preserves_hub_handoff_reads_and_reservation() {
+        let dir = TestStore::new("retire-cloud-cut");
+        let descriptor = dir.descriptor();
+        let old_count = crate::MIGRATIONS.partition_point(|migration| migration.version < 74);
+        let old =
+            EngramStore::open_with_chain(&descriptor, &crate::MIGRATIONS[..old_count]).unwrap();
+        let (cloud, hub, cloud_session, hub_session) = ([1; 16], [2; 16], [3; 16], [4; 16]);
+        let item = |session_ref| {
+            let stream = "reserved:mc";
+            old.append_session_record(session_ref, stream, Some(0), 3, |offset| {
+                engram_core::session_index::encode_record_frame(stream, offset, b"abc")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+            let mut sha = RunningSha256::new();
+            sha.update(b"abc");
+            CutItem {
+                session_ref,
+                stream: stream.into(),
+                end_offset: 3,
+                digest: sha.finish(),
+            }
+        };
+        let cloud_item = item(cloud_session);
+        let hub_item = item(hub_session);
+        let author = [5; 16];
+        assert!(matches!(
+            old.seal_session_cut(cloud, &[cloud_item], author).unwrap(),
+            CutOutcome::Row(_)
+        ));
+        assert!(matches!(
+            old.seal_hub_session_cut(hub, std::slice::from_ref(&hub_item), author, [6; 16])
+                .unwrap()
+                .outcome,
+            CutOutcome::Row(_)
+        ));
+        old.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)",
+                params![cloud_session, cloud],
+            )?;
+            retention::save_released_cut(conn, cloud, ReleasedCutOutcome::Published)?;
+            conn.execute(
+                "UPDATE session_hub_upload_jobs SET objects=object_count WHERE cut_id=?1",
+                params![hub],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(old.finish_hub_source_upload(hub, [7; 32], [8; 80]).unwrap());
+        assert!(matches!(
+            old.start_hub_source_handoff(hub, false).unwrap(),
+            CutOutcome::Row(_)
+        ));
+        let before = old.hub_source_cut(hub).unwrap().unwrap();
+        assert_eq!(
+            old.session_cut_fence(cloud_session).unwrap(),
+            Some((cloud, true))
+        );
+        assert_eq!(
+            old.session_cut_fence(hub_session).unwrap(),
+            Some((hub, true))
+        );
+        assert_eq!(
+            old.session_reserving_cuts(hub_session).unwrap(),
+            BTreeSet::from([hub])
+        );
+        drop(old);
+
+        let current = EngramStore::open(&descriptor).unwrap();
+        assert!(
+            current.session_cut(cloud).unwrap().is_none(),
+            "cloud cut survived upgrade"
+        );
+        assert_eq!(current.session_cut_fence(cloud_session).unwrap(), None);
+        assert_eq!(current.released_session_cut(cloud).unwrap(), None);
+        let after = current.hub_source_cut(hub).unwrap().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            current.session_cut_fence(hub_session).unwrap(),
+            Some((hub, true))
+        );
+        assert_eq!(
+            current.session_reserving_cuts(hub_session).unwrap(),
+            BTreeSet::from([hub])
+        );
+        let range = current
+            .read_hub_source_range(&after.row, &hub_item, 0..3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(range.bytes, b"abc");
+        current
+            .inner
+            .with_conn(|conn| {
+                for table in ["session_cut_cancelled_floors", "session_cut_containers"] {
+                    let mut stmt = conn.prepare(&format!("SELECT cut_id FROM {table}"))?;
+                    let ids = stmt
+                        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    assert_eq!(ids, vec![hub.to_vec()], "{table}");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     const MOVE_BACK_CUT: [u8; 16] = [9; 16];

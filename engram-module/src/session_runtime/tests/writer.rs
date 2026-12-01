@@ -8,9 +8,7 @@ fn session_history_digest(bytes: &[u8]) -> [u8; 32] {
 
 /// Unenroll clears account-bound cloud coordination and cached ciphertext but
 /// leaves local participant records, offsets, indexes, and sequence history
-/// intact. The test holds `cut_ops::JOB_LANE`, the mutex the cut driver holds
-/// while it works through its jobs, for the whole unenroll. That simulates a job
-/// in progress and shows unenroll never waits for one.
+/// intact.
 #[test]
 fn unenroll_clears_cloud_state_and_read_cache_while_local_history_continues() {
     let _kdf_slot = crate::test_support::kdf();
@@ -29,25 +27,11 @@ fn unenroll_clears_cloud_state_and_read_cache_while_local_history_continues() {
         .mark_cloud_purged()
         .unwrap();
 
-    let job = cut_ops::JOB_LANE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let unenrolled = std::thread::scope(|scope| {
-        let (done, finished) = std::sync::mpsc::channel();
-        let state = &state;
-        let worker = scope.spawn(move || {
-            let result = state.unenroll(&json!({
-                "confirmPhrase": "delete my local engram enrollment",
-            }));
-            done.send(()).unwrap();
-            result
-        });
-        let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
-        drop(job);
-        assert!(outcome.is_ok(), "unenroll waited on the cut driver's lane");
-        worker.join().unwrap()
-    })
-    .unwrap();
+    let unenrolled = state
+        .unenroll(&json!({
+            "confirmPhrase": "delete my local engram enrollment",
+        }))
+        .unwrap();
     assert_eq!(unenrolled["unenrolled"], true);
     assert!(
         cache_files(&cache_dir).is_empty(),
@@ -60,7 +44,7 @@ fn unenroll_clears_cloud_state_and_read_cache_while_local_history_continues() {
     let store = state.store.as_ref().unwrap();
     assert!(
         store.session_cuts().unwrap().is_empty(),
-        "a persisted cloud cut job would resume under the new enrolment"
+        "unenroll must clear legacy cloud cuts"
     );
     for session in [[1; 16], [2; 16]] {
         assert_eq!(store.session_cut_fence(session).unwrap(), None);
@@ -94,11 +78,6 @@ fn unenroll_clears_cloud_state_and_read_cache_while_local_history_continues() {
             4
         );
     }
-    assert_eq!(
-        door_seal(&state, [9; 16], [1; 16], b"abcd").unwrap()["state"],
-        "pending",
-        "a reused cloud cut id must seal anew, not answer with the old account's cut"
-    );
     assert!(cache_files(&cache_dir).is_empty());
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
@@ -949,12 +928,13 @@ fn session_idle_release_keeps_unuploaded_bytes_and_pending_cut_real_worker() {
     session_idle_age(&state, marker);
     use sha2::{Digest, Sha256};
     let cut = [0x78; 16];
-    let sealed = session_door::execute(
+    let sealed = cut_ops::execute_with_identity(
         &state,
         "reserved:entorhinal",
         "cut.seal",
-        &json!({"cutId":hex16(&cut),"items":[{"sessionRef":hex16(&marker),"stream":"reserved:mc",
+        &json!({"cutId":hex16(&cut),"receiver":hex16(&[2; 16]),"items":[{"sessionRef":hex16(&marker),"stream":"reserved:mc",
                 "endOffset":4,"digest":hex_bytes(&Sha256::digest(b"aabb"))}]}),
+        || Ok([1; 16]),
     )
     .unwrap();
     assert_eq!(sealed["state"], "pending");
