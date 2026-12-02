@@ -1,5 +1,18 @@
 use crate::*;
 
+#[derive(Clone, Copy)]
+pub(crate) enum SessionBackupBlocker {
+    WriterDeferred,
+    RenewalOverdue,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct SessionBackupStatus {
+    pub(crate) lease_read_failed: bool,
+    pub(crate) blocked: std::collections::BTreeMap<[u8; 16], SessionBackupBlocker>,
+    pub(crate) held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
+}
+
 const STALE_CAS_CONTEXT: &str = "stale_cas_context";
 
 pub(crate) fn session_upload_error(
@@ -169,6 +182,20 @@ impl EngramState {
     }
 
     pub(crate) fn drive_session_writer_in_store(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        force_fold: bool,
+        store: &engram_store::EngramStore,
+    ) -> Result<session::WriterOutcome, (String, String)> {
+        self.run_session_writer_pass(target, ks, session_ref, force_fold, store)
+            .inspect_err(|(code, reason)| {
+                self.log_session_writer_failure(session_ref, code, reason)
+            })
+    }
+
+    fn run_session_writer_pass(
         &self,
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
@@ -513,17 +540,19 @@ impl EngramState {
 
     #[cfg(test)]
     pub(crate) fn session_backup_blocked(&self) -> bool {
-        self.session_backup_status().0
+        let status = self.session_backup_status();
+        status.lease_read_failed || !status.blocked.is_empty()
     }
 
-    pub(crate) fn session_backup_status(&self) -> (bool, std::collections::BTreeSet<[u8; 16]>) {
+    pub(crate) fn session_backup_status(&self) -> SessionBackupStatus {
         use engram_store::{LeaseLossCause, LeaseState};
-        let mut held_elsewhere = std::collections::BTreeSet::new();
+        let mut status = SessionBackupStatus::default();
         let Some(store) = self.store.as_ref() else {
-            return (false, held_elsewhere);
+            return status;
         };
         let Ok(rows) = store.lease_states() else {
-            return (true, held_elsewhere);
+            status.lease_read_failed = true;
+            return status;
         };
         let observed = self
             .session_progress_health
@@ -531,7 +560,6 @@ impl EngramState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .held_elsewhere
             .clone();
-        let mut blocked = false;
         for row in &rows {
             let session = row.session_ref;
             let handed_off = matches!(
@@ -548,27 +576,34 @@ impl EngramState {
                     Ok(Some(LeaseLossCause::ForeignHolder))
                 );
             if handed_off || foreign_loss {
-                held_elsewhere.insert(session);
+                status.held_elsewhere.insert(session);
                 continue;
             }
             if observed.contains(&session) {
                 continue;
             }
-            blocked |= (store.session_wal_watermark(row.session_ref).unwrap_or(0)
+            let writer_deferred = store.session_wal_watermark(session).unwrap_or(0)
                 > store
-                    .writer_uploaded_through(row.session_ref)
+                    .writer_uploaded_through(session)
                     .ok()
                     .flatten()
                     .unwrap_or(0)
-                && session::WriterDeferral::for_row(row).is_some())
-                || (matches!(
-                    row.state,
-                    engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
-                ) && row
+                && session::WriterDeferral::for_row(row).is_some();
+            let renewal_overdue = matches!(row.state, LeaseState::Active | LeaseState::Uncertain)
+                && row
                     .renewal_deadline_unix_ms
-                    .is_some_and(|deadline| session_wall_now_ms() >= deadline))
+                    .is_some_and(|deadline| session_wall_now_ms() >= deadline);
+            if renewal_overdue {
+                status
+                    .blocked
+                    .insert(session, SessionBackupBlocker::RenewalOverdue);
+            } else if writer_deferred {
+                status
+                    .blocked
+                    .insert(session, SessionBackupBlocker::WriterDeferred);
+            }
         }
-        (blocked, held_elsewhere)
+        status
     }
 
     pub(crate) fn note_session_held_elsewhere(&self, session: [u8; 16]) {
@@ -595,6 +630,24 @@ impl EngramState {
             progress.skip_logged_at.insert(session_ref, now);
             eprintln!(
                 "engram: session {} lease renewal skipped: {reason}",
+                hex16(&session_ref)
+            );
+        }
+    }
+
+    fn log_session_writer_failure(&self, session_ref: [u8; 16], code: &str, reason: &str) {
+        let Ok(mut progress) = self.session_progress_health.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if progress
+            .upload_failure_logged_at
+            .get(&session_ref)
+            .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(60))
+        {
+            progress.upload_failure_logged_at.insert(session_ref, now);
+            eprintln!(
+                "engram: session {} writer pass failed: [{code}] {reason:?}",
                 hex16(&session_ref)
             );
         }

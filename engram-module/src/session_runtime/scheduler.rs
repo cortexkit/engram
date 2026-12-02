@@ -1628,10 +1628,9 @@ impl EngramState {
                 }
             }
         }
-        let (blocked, held_elsewhere) = self.session_backup_status();
+        let session_backup = self.session_backup_status();
         if let Ok(mut cache) = self.health_cache.write() {
-            cache.session_backup_blocked = blocked;
-            cache.session_held_elsewhere = held_elsewhere;
+            cache.session_backup = session_backup;
         }
     }
 }

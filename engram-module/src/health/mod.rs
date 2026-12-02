@@ -6,6 +6,102 @@ pub(crate) use status::*;
 
 use crate::*;
 
+const HEALTH_DETAIL_LIMIT: usize = 160;
+
+// Declaration order is display order, not the precedence for classifying a session.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SessionBackupPhase {
+    WaitingForPreviousLease,
+    VerifyingHistory,
+    Uploading,
+    FinishingRecovery,
+    RenewalOverdue,
+    RenewalError,
+    UploadError,
+}
+
+impl SessionBackupPhase {
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::WaitingForPreviousLease => {
+                ("waiting for the previous lease to expire", "lease wait")
+            }
+            Self::VerifyingHistory => ("verifying history", "verifying history"),
+            Self::Uploading => ("uploading", "uploading"),
+            Self::FinishingRecovery => ("finishing recovery", "recovering"),
+            Self::RenewalOverdue => ("past the lease renewal deadline", "renewal overdue"),
+            Self::RenewalError => ("with a lease renewal error", "renewal error"),
+            Self::UploadError => ("with an upload error", "upload error"),
+        }
+    }
+}
+
+impl SessionBackupStatus {
+    fn phases(
+        &self,
+        progress: &crate::state::SessionProgressHealth,
+    ) -> std::collections::BTreeMap<SessionBackupPhase, usize> {
+        use SessionBackupPhase::*;
+
+        let sessions: std::collections::BTreeSet<_> = progress
+            .previous_lease_waits
+            .iter()
+            .chain(progress.verifying.keys())
+            .chain(progress.uploading.keys())
+            .chain(&progress.renewal_errors)
+            .chain(&progress.upload_errors)
+            .chain(self.blocked.keys())
+            .collect();
+        let mut phases = std::collections::BTreeMap::new();
+        for id in sessions {
+            if self.held_elsewhere.contains(id) || progress.held_elsewhere.contains(id) {
+                continue;
+            }
+            // Count each session once. An upload in progress does not erase a
+            // failure from a previous pass until the new pass succeeds.
+            let phase = if progress.previous_lease_waits.contains(id) {
+                WaitingForPreviousLease
+            } else if progress.verifying.contains_key(id) {
+                VerifyingHistory
+            } else if progress.upload_errors.contains(id) {
+                UploadError
+            } else if progress.renewal_errors.contains(id) {
+                RenewalError
+            } else if let Some(blocker) = self.blocked.get(id) {
+                match blocker {
+                    SessionBackupBlocker::WriterDeferred => FinishingRecovery,
+                    SessionBackupBlocker::RenewalOverdue => RenewalOverdue,
+                }
+            } else {
+                Uploading
+            };
+            *phases.entry(phase).or_default() += 1;
+        }
+        phases
+    }
+}
+
+fn session_phase_detail(snap: &HealthSnapshot) -> String {
+    let mut full = Vec::new();
+    let mut compact = Vec::new();
+    for (phase, count) in &snap.session_phases {
+        let (detail, short) = phase.labels();
+        let noun = if *count == 1 { "session" } else { "sessions" };
+        full.push(format!("{count} {noun} {detail}."));
+        compact.push(format!("{count} {short}"));
+    }
+    if snap.session_backup.lease_read_failed {
+        full.push("Session lease status could not be read.".into());
+        compact.push("lease status unreadable".into());
+    }
+    let full = full.join(" ");
+    if full.chars().count() > HEALTH_DETAIL_LIMIT {
+        format!("Sessions: {}.", compact.join("; "))
+    } else {
+        full
+    }
+}
+
 /// Last-known publication progress, served on the health lane and
 /// `backup.status`. `in_flight` means exactly one thing: a durable
 /// reservation exists for a staged generation that has not published and
@@ -58,11 +154,8 @@ pub(crate) struct HealthSnapshot {
     pub(crate) account_id: Option<[u8; 16]>,
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
-    pub(crate) session_backup_blocked: bool,
-    pub(crate) session_held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
-    pub(crate) session_waiting_for_previous_lease: usize,
-    pub(crate) session_verifying_history: usize,
-    pub(crate) session_uploading: usize,
+    pub(crate) session_backup: SessionBackupStatus,
+    pub(crate) session_phases: std::collections::BTreeMap<SessionBackupPhase, usize>,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -496,29 +589,15 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     if snapshot.catalog_write_failed {
         conditions.push("The backup catalog could not be written".into());
     }
-    let mut session_phases = Vec::new();
-    if snap.local_sessions_only {
+    let phases = if snap.local_sessions_only {
         conditions.push("Sessions are saved locally only".into());
+        String::new()
     } else {
-        for (count, detail) in [
-            (
-                snap.session_waiting_for_previous_lease,
-                "waiting for the previous lease to expire",
-            ),
-            (snap.session_verifying_history, "verifying history"),
-            (snap.session_uploading, "uploading"),
-        ] {
-            if count > 0 {
-                let noun = if count == 1 { "session" } else { "sessions" };
-                session_phases.push(format!("{count} {noun} {detail}."));
-            }
-        }
-        if snap.session_backup_blocked && session_phases.is_empty() {
-            conditions.push("Session backup is waiting for lease recovery or upload".into());
-        } else if !snap.session_history_errors.is_empty() {
+        if !snap.session_history_errors.is_empty() {
             conditions.push("Session backup is blocked".into());
         }
-    }
+        session_phase_detail(snap)
+    };
     if journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes)) {
         conditions.push("The backup journal is nearing its size limit".into());
     }
@@ -530,8 +609,8 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     if let Some(progress) = uploading {
         conditions.push(progress);
     }
-    if conditions.is_empty() && !session_phases.is_empty() {
-        return session_phases.join(" ");
+    if conditions.is_empty() && !phases.is_empty() {
+        return phases;
     }
     if conditions.is_empty()
         || (conditions.len() == 1 && snap.publish.in_flight && snap.last_publish_failure.is_none())
@@ -548,13 +627,12 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
 
     // Preserve each session phase even when unrelated conditions make the
     // overview shorten its list of faults.
-    let phases = session_phases.join(" ");
     let prefix = if phases.is_empty() {
         String::new()
     } else {
         format!("{phases} ")
     };
-    let limit = 160usize.saturating_sub(prefix.chars().count());
+    let limit = HEALTH_DETAIL_LIMIT.saturating_sub(prefix.chars().count());
     let mut shown = conditions.len().min(2);
     loop {
         let hidden = conditions.len() - shown;
@@ -737,31 +815,25 @@ impl EngramState {
             journal.sizes = None;
             journal.error = Some(error.clone());
         }
-        if let Ok(progress) = self.session_progress_health.lock() {
-            let owns_work = |id: &[u8; 16]| {
-                !snap.session_held_elsewhere.contains(id) && !progress.held_elsewhere.contains(id)
-            };
-            snap.session_waiting_for_previous_lease = progress
-                .previous_lease_waits
-                .iter()
-                .filter(|id| owns_work(id))
-                .count();
-            snap.session_verifying_history =
-                progress.verifying.keys().filter(|id| owns_work(id)).count();
-            snap.session_uploading = progress.uploading.keys().filter(|id| owns_work(id)).count();
-            snap.session_backup_blocked |= snap.session_waiting_for_previous_lease > 0
-                || snap.session_verifying_history > 0
-                || progress.renewal_errors.iter().any(owns_work)
-                || progress.upload_errors.iter().any(owns_work);
-            snap.session_history_errors.retain(|id, _| owns_work(id));
-        }
         if snap.local_sessions_only {
-            snap.session_backup_blocked = false;
-            snap.session_waiting_for_previous_lease = 0;
-            snap.session_verifying_history = 0;
-            snap.session_uploading = 0;
+            snap.session_backup = SessionBackupStatus::default();
+            snap.session_phases.clear();
             snap.session_history_errors.clear();
+        } else {
+            let progress = self.session_progress_health.lock().ok();
+            let empty_progress = crate::state::SessionProgressHealth::default();
+            let progress = progress.as_deref().unwrap_or(&empty_progress);
+            snap.session_phases = snap.session_backup.phases(progress);
+            snap.session_history_errors.retain(|id, _| {
+                !snap.session_backup.held_elsewhere.contains(id)
+                    && !progress.held_elsewhere.contains(id)
+            });
         }
+        let session_backup_blocked = snap.session_backup.lease_read_failed
+            || snap
+                .session_phases
+                .keys()
+                .any(|phase| *phase != SessionBackupPhase::Uploading);
         let capture_failure_gate = self.capture_failure_gate_evaluation();
         // A refreshed snapshot below the failure ceiling proves the gate open:
         // the gate can only hold at the ceiling. That proof wins over the
@@ -837,7 +909,7 @@ impl EngramState {
             && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
-            && !snap.session_backup_blocked
+            && !session_backup_blocked
             && snap.descriptor_rejections.is_empty()
             && !absent_sources_degrade_health(&snap.absent_sources)
             && snap.refused_exclusions.is_empty()
@@ -909,7 +981,7 @@ impl EngramState {
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "repoBackupSkips": snap.repo_limit_skips.iter().map(repo_budget::skip_json).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
-            "sessionBackupBlocked": snap.session_backup_blocked,
+            "sessionBackupBlocked": session_backup_blocked,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
             "captureHalted": capture_halted,
@@ -1423,18 +1495,14 @@ impl EngramState {
                     .locally_held_containers()
                     .is_ok_and(|sessions| !sessions.is_empty())
             });
-        let (session_backup_blocked, session_held_elsewhere) = self.session_backup_status();
         let snapshot = HealthSnapshot {
             account_id: enrollment
                 .as_ref()
                 .map(|enrolled| enrolled.state.account_id),
             last_journal,
             session_history_errors: self.session_history_errors(),
-            session_backup_blocked,
-            session_held_elsewhere,
-            session_waiting_for_previous_lease: 0,
-            session_verifying_history: 0,
-            session_uploading: 0,
+            session_backup: self.session_backup_status(),
+            session_phases: Default::default(),
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,

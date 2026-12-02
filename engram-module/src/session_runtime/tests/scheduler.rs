@@ -2345,6 +2345,127 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
 /// not evidence against the head: the lease stays in TakeoverVerify and a
 /// later attempt verifies, with no operator repair.
 #[test]
+fn failed_restart_flush_stays_in_upload_errors_without_pending_wal() {
+    use engram_store::{LeasePubOk, LeaseState};
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"restart-flusherr";
+    let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let _dir = session::TestDirectory(path.clone());
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0xb1; 16]));
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, LeasePubOk::Ok);
+    let old_term = state
+        .store
+        .as_ref()
+        .unwrap()
+        .get_lease_state(id)
+        .unwrap()
+        .unwrap()
+        .classification_term;
+    request_session_flush(&state, id).unwrap();
+    drop(state);
+
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0xb2; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    let (_, restarted) = ceremony_test_state_at(path);
+    let state = Arc::new(restarted);
+    let store = state.store.as_ref().unwrap();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
+    proxy.set_fault(Some(Box::new({
+        let state = Arc::clone(&state);
+        move |request| {
+            let reading_container = request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "v3.container_read");
+            // Let lease verification succeed; fail only reads made by the writer pass.
+            (reading_container
+                && state
+                    .session_progress_health
+                    .lock()
+                    .unwrap()
+                    .uploading
+                    .contains_key(&id))
+            .then_some(ProxyFault::InternalError)
+        }
+    })));
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    assert!(proxy
+        .take_requests()
+        .iter()
+        .any(|request| request.fault.is_some()));
+    let row = store.get_lease_state(id).unwrap().unwrap();
+    assert_eq!(row.state, LeaseState::Active);
+    assert!(row.classification_term > old_term);
+    let journal = read_fold_journal(store, id).unwrap();
+    assert!(!journal.flush_requested && !journal.flush_backlog && !journal.replan_pending);
+    assert_eq!(
+        store.session_wal_watermark(id).unwrap(),
+        journal.confirmed_last_seq
+    );
+    assert_eq!(
+        store.writer_uploaded_through(id).unwrap().unwrap_or(0),
+        journal.confirmed_last_seq
+    );
+    let first_pass = journal
+        .cycle_started_unix_ms
+        .expect("the writer attempted the flush");
+    let first_log = state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .upload_failure_logged_at[&id];
+
+    // After the fault clears, nothing is queued to make the scheduler retry.
+    proxy.set_fault(None);
+    for elapsed in [70_000, 95_000, 110_000] {
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + elapsed));
+        state.session_writer_scheduler_tick(&observed, &mut scheduler);
+        assert_eq!(
+            read_fold_journal(store, id).unwrap().cycle_started_unix_ms,
+            Some(first_pass)
+        );
+        assert!(state
+            .session_progress_health
+            .lock()
+            .unwrap()
+            .upload_errors
+            .contains(&id));
+        assert!(
+            !state.session_backup_blocked(),
+            "there is no durable backup blocker"
+        );
+        let (_, detail, metrics) = state.health_report();
+        assert_eq!(metrics["sessionBackupBlocked"], true);
+        assert!(
+            detail.contains("1 session with an upload error."),
+            "{detail}"
+        );
+    }
+
+    request_session_flush(&state, id).unwrap();
+    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    let progress = state.session_progress_health.lock().unwrap();
+    assert!(
+        !progress.upload_errors.contains(&id),
+        "the later pass cleared the error"
+    );
+    assert_eq!(progress.upload_failure_logged_at[&id], first_log);
+}
+
+#[test]
 fn takeover_verification_retries_a_transient_head_read_failure_real_worker() {
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
     let _kdf_slot = crate::test_support::kdf();

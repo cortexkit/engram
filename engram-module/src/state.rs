@@ -131,6 +131,7 @@ pub(crate) struct SessionProgressHealth {
     pub(crate) uploading: std::collections::BTreeMap<[u8; 16], usize>,
     pub(crate) skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
     pub(crate) recovery_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
+    pub(crate) upload_failure_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
 }
 
 #[derive(Clone, Copy)]

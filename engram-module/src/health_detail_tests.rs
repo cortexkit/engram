@@ -332,15 +332,17 @@ fn session_backup_wait_degrades_health_with_a_plain_sentence() {
     let mut backup = backed_up(0);
     backup.last_publish_unix = Some(session_wall_now_ms() / 1000);
     backup.computed_at = Some(std::time::Instant::now());
-    backup.session_backup_blocked = true;
+    backup.session_backup.lease_read_failed = true;
     *state.health_cache.write().unwrap() = backup;
     let (status, detail, _) = state.health_report();
     assert_eq!(status, HealthStatus::Degraded);
-    assert_eq!(
-        detail,
-        "Session backup is waiting for lease recovery or upload."
-    );
-    state.health_cache.write().unwrap().session_backup_blocked = false;
+    assert_eq!(detail, "Session lease status could not be read.");
+    state
+        .health_cache
+        .write()
+        .unwrap()
+        .session_backup
+        .lease_read_failed = false;
     assert_eq!(state.health_report().0, HealthStatus::Ok);
 
     state.log_session_renewal_skip([1; 16], "temporary claim failure");
@@ -349,7 +351,108 @@ fn session_backup_wait_degrades_health_with_a_plain_sentence() {
     let progress = state.session_progress_health.lock().unwrap();
     assert_eq!(progress.skip_logged_at[&[1; 16]], logged);
     drop(progress);
-    assert_eq!(state.health_report().0, HealthStatus::Degraded);
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(detail, "1 session with a lease renewal error.");
+}
+
+#[test]
+fn session_upload_detail_names_untracked_takeover_recovery() {
+    use crate::state::SessionPhase;
+    use engram_store::{LeasePubOk, LeaseRow, LeaseState};
+
+    let (path, state) = crate::test_support::ceremony_test_state();
+    let _dir = crate::session::TestDirectory(path);
+    let store = state.store.as_ref().unwrap();
+    let uploading = state.track_session_phase([1; 16], SessionPhase::Uploading);
+    state.refresh_health_cache();
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(detail, "1 session uploading.");
+
+    for session in [[2; 16], [3; 16]] {
+        store
+            .put_lease_state(&LeaseRow {
+                session_ref: session,
+                state: LeaseState::TakeoverVerify,
+                classification_term: Some(1),
+                classification_token_hash: None,
+                classification_cloud_durable: None,
+                last_token_hash: None,
+                acquire_id: None,
+                ack_through_seq: 0,
+                pub_ok: LeasePubOk::Ok,
+                renewal_deadline_unix_ms: None,
+            })
+            .unwrap();
+        store.append_session_wal(session, b"pending bytes").unwrap();
+    }
+    state.refresh_health_cache();
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(
+        detail,
+        "1 session uploading. 2 sessions finishing recovery."
+    );
+
+    let verifying = state.track_session_phase([2; 16], SessionPhase::Verifying);
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(
+        detail,
+        "1 session verifying history. 1 session uploading. 1 session finishing recovery."
+    );
+    drop((uploading, verifying));
+}
+
+#[test]
+fn session_upload_detail_names_untracked_progress_errors() {
+    use crate::state::SessionPhase;
+
+    let state = EngramState::default();
+    state.refresh_health_cache();
+    let _uploading = state.track_session_phase([1; 16], SessionPhase::Uploading);
+    state.log_session_renewal_skip([2; 16], "temporary claim failure");
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .upload_errors
+        .insert([3; 16]);
+
+    let (status, detail, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(metrics["sessionBackupBlocked"], true);
+    assert_eq!(
+        detail,
+        "1 session uploading. 1 session with a lease renewal error. 1 session with an upload error."
+    );
+
+    let _retrying_upload = state.track_session_phase([3; 16], SessionPhase::Uploading);
+    assert_eq!(
+        state.health_report().1,
+        detail,
+        "an active retry hasn't cleared the upload error"
+    );
+}
+
+#[test]
+fn session_health_compacts_overflowing_phases_without_hiding_any() {
+    use SessionBackupPhase::*;
+
+    let mut backup = backed_up(0);
+    backup.session_phases = std::collections::BTreeMap::from([
+        (WaitingForPreviousLease, 1),
+        (VerifyingHistory, 2),
+        (Uploading, 3),
+        (FinishingRecovery, 4),
+        (RenewalOverdue, 5),
+        (RenewalError, 6),
+        (UploadError, 7),
+    ]);
+    let detail = summary(&backup);
+    assert_eq!(detail, "Sessions: 1 lease wait; 2 verifying history; 3 uploading; 4 recovering; 5 renewal overdue; 6 renewal error; 7 upload error.");
+    assert!(detail.chars().count() <= 160);
 }
 
 #[test]
@@ -380,12 +483,10 @@ fn session_backup_health_ignores_foreign_holders_but_not_local_backlog() {
             .unwrap();
     };
     let refresh = || {
-        let (blocked, held_elsewhere) = state.session_backup_status();
         let mut backup = backed_up(0);
         backup.last_publish_unix = Some(session_wall_now_ms() / 1000);
         backup.computed_at = Some(std::time::Instant::now());
-        backup.session_backup_blocked = blocked;
-        backup.session_held_elsewhere = held_elsewhere;
+        backup.session_backup = state.session_backup_status();
         *state.health_cache.write().unwrap() = backup;
         state.health_report()
     };
@@ -397,7 +498,7 @@ fn session_backup_health_ignores_foreign_holders_but_not_local_backlog() {
     state.note_session_held_elsewhere(moved);
     let (status, detail, _) = refresh();
     assert_eq!(status, HealthStatus::Ok, "{detail}");
-    assert!(!detail.contains("Session backup is waiting"), "{detail}");
+    assert!(!detail.contains("finishing recovery"), "{detail}");
 
     // A durable loss classification must have the same effect after restart.
     store
@@ -414,7 +515,7 @@ fn session_backup_health_ignores_foreign_holders_but_not_local_backlog() {
     add_backlog([0x52; 16]);
     let (status, detail, _) = refresh();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
-    assert!(detail.contains("Session backup is waiting"), "{detail}");
+    assert_eq!(detail, "1 session finishing recovery.");
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
