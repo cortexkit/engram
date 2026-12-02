@@ -11,7 +11,7 @@ pub(crate) fn session_wall_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn session_recovery_now_ms() -> u64 {
+pub(super) fn session_recovery_now_ms() -> u64 {
     #[cfg(test)]
     if let Some(now) = cloud::SESSION_TEST_NOW_MS.get() {
         return now;
@@ -602,6 +602,11 @@ impl EngramState {
             return Ok(Some((row, end)));
         }
         if row.state != LeaseState::Active {
+            return Ok(None);
+        }
+        // The scheduled pass owns the pending work, including any final fold.
+        // Idle release must not retry it ahead of the writer backoff.
+        if journal.writer_retry.is_some() {
             return Ok(None);
         }
         if journal.idle_observation.as_ref().is_none_or(|observation| {
@@ -1581,7 +1586,15 @@ impl EngramState {
                 let Ok(journal) = read_fold_journal(store, row.session_ref) else {
                     continue;
                 };
-                force_fold = journal.flush_requested || journal.replan_pending;
+                if journal
+                    .writer_retry
+                    .is_some_and(|retry| now < retry.not_before_unix_ms)
+                {
+                    continue;
+                }
+                force_fold = journal.flush_requested
+                    || journal.replan_pending
+                    || journal.writer_retry.is_some_and(|retry| retry.force_fold);
                 if journal.replan_pending
                     && store
                         .writer_schedule(row.session_ref)
@@ -1606,7 +1619,8 @@ impl EngramState {
                         .ok()
                         .flatten()
                         .is_some();
-                if !recovering
+                if journal.writer_retry.is_none()
+                    && !recovering
                     && !journal.replan_pending
                     && !store
                         .session_discard_upload_pending(row.session_ref)

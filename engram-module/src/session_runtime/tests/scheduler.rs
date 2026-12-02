@@ -2341,11 +2341,17 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-/// A cloud read that fails while takeover verification reads the head is
-/// not evidence against the head: the lease stays in TakeoverVerify and a
-/// later attempt verifies, with no operator repair.
 #[test]
-fn failed_restart_flush_stays_in_upload_errors_without_pending_wal() {
+fn failed_restart_flush_retries_without_pending_wal() {
+    check_restart_flush_retry(false);
+}
+
+#[test]
+fn persistent_restart_flush_failure_backs_off_to_five_minutes() {
+    check_restart_flush_retry(true);
+}
+
+fn check_restart_flush_retry(persistent_fault: bool) {
     use engram_store::{LeasePubOk, LeaseState};
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
 
@@ -2353,7 +2359,11 @@ fn failed_restart_flush_stays_in_upload_errors_without_pending_wal() {
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let id = *b"restart-flusherr";
+    let id = if persistent_fault {
+        *b"restart-backoff!"
+    } else {
+        *b"restart-flusherr"
+    };
     let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
         return;
     };
@@ -2400,8 +2410,8 @@ fn failed_restart_flush_stays_in_upload_errors_without_pending_wal() {
             .then_some(ProxyFault::InternalError)
         }
     })));
-    let mut scheduler = SessionWriterScheduler::default();
-    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    let tick = || state.session_writer_scheduler_tick(&observed, &mut Default::default());
+    tick();
     assert!(proxy
         .take_requests()
         .iter()
@@ -2410,7 +2420,7 @@ fn failed_restart_flush_stays_in_upload_errors_without_pending_wal() {
     assert_eq!(row.state, LeaseState::Active);
     assert!(row.classification_term > old_term);
     let journal = read_fold_journal(store, id).unwrap();
-    assert!(!journal.flush_requested && !journal.flush_backlog && !journal.replan_pending);
+    assert!(!journal.flush_backlog && !journal.replan_pending);
     assert_eq!(
         store.session_wal_watermark(id).unwrap(),
         journal.confirmed_last_seq
@@ -2419,52 +2429,83 @@ fn failed_restart_flush_stays_in_upload_errors_without_pending_wal() {
         store.writer_uploaded_through(id).unwrap().unwrap_or(0),
         journal.confirmed_last_seq
     );
-    let first_pass = journal
-        .cycle_started_unix_ms
-        .expect("the writer attempted the flush");
+    let upload_failed = || {
+        state
+            .session_progress_health
+            .lock()
+            .unwrap()
+            .upload_errors
+            .contains(&id)
+    };
+    assert!(upload_failed());
     let first_log = state
         .session_progress_health
         .lock()
         .unwrap()
         .upload_failure_logged_at[&id];
 
-    // After the fault clears, nothing is queued to make the scheduler retry.
-    proxy.set_fault(None);
-    for elapsed in [70_000, 95_000, 110_000] {
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + elapsed));
-        state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    if !persistent_fault {
+        proxy.set_fault(None);
+    }
+    // Nothing requests another flush; even extra scheduler wakeups must
+    // respect the persisted deadline, including after the cap is reached.
+    let retry_delays: &[u64] = if persistent_fault {
+        &[30_000, 60_000, 120_000, 240_000, 300_000, 300_000]
+    } else {
+        &[30_000]
+    };
+    let mut failed_at = started + 61_000;
+    for (index, &delay) in retry_delays.iter().enumerate() {
+        let last_attempt = read_fold_journal(store, id).unwrap().cycle_started_unix_ms;
+        for early in [failed_at, failed_at + delay - 1] {
+            cloud::SESSION_TEST_NOW_MS.set(Some(early));
+            tick();
+            assert_eq!(
+                read_fold_journal(store, id).unwrap().cycle_started_unix_ms,
+                last_attempt,
+                "the writer retried before its {delay}ms deadline"
+            );
+            assert!(upload_failed());
+            assert!(proxy
+                .take_requests()
+                .iter()
+                .all(|request| request.fault.is_none()));
+        }
+
+        failed_at += delay;
+        cloud::SESSION_TEST_NOW_MS.set(Some(failed_at));
+        tick();
+        assert!(
+            read_fold_journal(store, id).unwrap().cycle_started_unix_ms > last_attempt,
+            "the scheduler did not run the writer at its {delay}ms deadline"
+        );
+        assert_eq!(upload_failed(), persistent_fault);
         assert_eq!(
-            read_fold_journal(store, id).unwrap().cycle_started_unix_ms,
-            Some(first_pass)
+            proxy
+                .take_requests()
+                .iter()
+                .any(|request| request.fault.is_some()),
+            persistent_fault
         );
-        assert!(state
-            .session_progress_health
-            .lock()
-            .unwrap()
-            .upload_errors
-            .contains(&id));
-        assert!(
-            !state.session_backup_blocked(),
-            "there is no durable backup blocker"
-        );
-        let (_, detail, metrics) = state.health_report();
-        assert_eq!(metrics["sessionBackupBlocked"], true);
-        assert!(
-            detail.contains("1 session with an upload error."),
-            "{detail}"
-        );
+        let retry = read_fold_journal(store, id).unwrap().writer_retry;
+        if persistent_fault {
+            let retry = retry.expect("the next retry survives in the journal");
+            assert_eq!(retry.consecutive_failures, index as u8 + 2);
+            assert!(retry.force_fold, "the flush retry keeps its fold request");
+        } else {
+            assert!(retry.is_none(), "success clears the persisted retry");
+        }
     }
 
-    request_session_flush(&state, id).unwrap();
-    state.session_writer_scheduler_tick(&observed, &mut scheduler);
-    let progress = state.session_progress_health.lock().unwrap();
-    assert!(
-        !progress.upload_errors.contains(&id),
-        "the later pass cleared the error"
-    );
-    assert_eq!(progress.upload_failure_logged_at[&id], first_log);
+    if !persistent_fault {
+        let progress = state.session_progress_health.lock().unwrap();
+        assert_eq!(progress.upload_failure_logged_at[&id], first_log);
+    }
 }
 
+/// A cloud read that fails while takeover verification reads the head is
+/// not evidence against the head: the lease stays in TakeoverVerify and a
+/// later attempt verifies, with no operator repair.
 #[test]
 fn takeover_verification_retries_a_transient_head_read_failure_real_worker() {
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};

@@ -42,6 +42,8 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) flush_requested: bool,
     #[serde(default)]
     pub(crate) flush_backlog: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) writer_retry: Option<WriterRetry>,
     pub(crate) publications: Vec<FoldPublication>,
     pub(crate) expiries: Vec<([u8; 16], u64)>,
     pub(crate) history_unrepairable: Option<String>,
@@ -53,6 +55,13 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) idle_observation: Option<IdleSessionObservation>,
     #[serde(default)]
     pub(crate) idle_release_term: Option<u64>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WriterRetry {
+    pub(crate) not_before_unix_ms: u64,
+    pub(crate) force_fold: bool,
+    pub(crate) consecutive_failures: u8,
 }
 
 pub(crate) static SESSION_WRITER_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();

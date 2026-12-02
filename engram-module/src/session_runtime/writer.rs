@@ -15,6 +15,19 @@ pub(crate) struct SessionBackupStatus {
 
 const STALE_CAS_CONTEXT: &str = "stale_cas_context";
 
+fn update_writer_retry(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    retry: Option<WriterRetry>,
+) -> Result<(), String> {
+    let _guard = FOLD_RECOVERY_LANE
+        .lock()
+        .map_err(|error| error.to_string())?;
+    let mut journal = read_fold_journal(store, session_ref)?;
+    journal.writer_retry = retry;
+    write_fold_journal(store, session_ref, &journal)
+}
+
 pub(crate) fn session_upload_error(
     error: session::writer::UploadError,
     fallback: &str,
@@ -219,26 +232,104 @@ impl EngramState {
             return Err((code.into(), "container is not held here".into()));
         }
         let _phase = self.track_session_phase(session_ref, crate::state::SessionPhase::Uploading);
-        {
+        let (stale_cas, previous_retry) = {
             let _guard = FOLD_RECOVERY_LANE
                 .lock()
                 .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;
             let mut journal = read_fold_journal(store, session_ref)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
+            if let Some(message) = journal.history_unrepairable {
+                return Err((session_writer_stop_code(&message).into(), message));
+            }
             journal.cycle_started_unix_ms = Some(session_wall_now_ms());
             journal.flush_requested = false;
             write_fold_journal(store, session_ref, &journal)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
+            (journal.stale_cas_header.is_some(), journal.writer_retry)
+        };
+        let result =
+            self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
+        let mut lease_handover = false;
+        if let Err((code, reason)) = &result {
+            if reason.starts_with("writer_defect:") || reason.starts_with("first_copy_floor_") {
+                return Err(self.persist_session_writer_stop(store, session_ref, reason.clone()));
+            }
+            lease_handover = matches!(
+                code.as_str(),
+                "lease_acquiring" | "lease_held_elsewhere" | "container_handed_off"
+            );
+            if lease_handover {
+                self.session_background
+                    .verification
+                    .cancel_waiting(session_ref);
+                target
+                    .session_runtime(ks.account_id)
+                    .map_err(cloud_route_error)?
+                    .lock()
+                    .expect("device lease")
+                    .invalidate(session_ref);
+                if code == "lease_held_elsewhere" {
+                    self.note_session_held_elsewhere(session_ref);
+                    self.verify_foreign_session(target, ks, session_ref)?;
+                }
+                if previous_retry.is_some() {
+                    update_writer_retry(store, session_ref, None).map_err(|error| {
+                        (
+                            code.clone(),
+                            format!("{reason}; could not clear writer retry: {error}"),
+                        )
+                    })?;
+                }
+            }
         }
-        let attempt =
+        let result = result.and_then(|outcome| {
+            self.finish_session_writer_pass(store, session_ref)?;
+            Ok(outcome)
+        });
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            if result.is_err() {
+                progress.upload_errors.insert(session_ref);
+            } else {
+                progress.upload_errors.remove(&session_ref);
+            }
+        }
+        if let Err((code, reason)) = &result {
+            if !lease_handover {
+                let failures = previous_retry.map_or(0, |retry| retry.consecutive_failures);
+                let delay = SESSION_WRITER_INTERVAL
+                    .saturating_mul(2u32.saturating_pow(failures.into()))
+                    .min(std::time::Duration::from_secs(5 * 60));
+                let retry = WriterRetry {
+                    not_before_unix_ms: super::scheduler::session_recovery_now_ms()
+                        .saturating_add(delay.as_millis() as u64),
+                    force_fold,
+                    consecutive_failures: failures.saturating_add(1),
+                };
+                // Other sessions can wake the scheduler before its regular tick.
+                // Persist the deadline without waking it so those ticks wait too.
+                update_writer_retry(store, session_ref, Some(retry)).map_err(|error| {
+                    (
+                        code.clone(),
+                        format!("{reason}; could not persist writer retry: {error}"),
+                    )
+                })?;
+            }
+        }
+        result
+    }
+
+    fn attempt_session_writer_pass(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        force_fold: bool,
+        store: &engram_store::EngramStore,
+        stale_cas: bool,
+    ) -> Result<session::WriterOutcome, (String, String)> {
+        let recover =
             || self.drive_session_writer_once_in_store(target, ks, session_ref, force_fold, store);
-        let journal = read_fold_journal(store, session_ref)
-            .map_err(|error| ("writer_fold_failed".into(), error))?;
-        if let Some(message) = journal.history_unrepairable {
-            return Err((session_writer_stop_code(&message).into(), message));
-        }
-        let recover = attempt;
-        let mut result = if journal.stale_cas_header.is_some() {
+        let mut result = if stale_cas {
             Err((STALE_CAS_CONTEXT.into(), String::new()))
         } else {
             recover()
@@ -298,60 +389,36 @@ impl EngramState {
                 }
             }
         }
-        if let Err((code, reason)) = &result {
-            if reason.starts_with("writer_defect:") || reason.starts_with("first_copy_floor_") {
-                return Err(self.persist_session_writer_stop(store, session_ref, reason.clone()));
-            }
-            if matches!(
-                code.as_str(),
-                "lease_acquiring" | "lease_held_elsewhere" | "container_handed_off"
-            ) {
-                self.session_background
-                    .verification
-                    .cancel_waiting(session_ref);
-                target
-                    .session_runtime(ks.account_id)
-                    .map_err(cloud_route_error)?
-                    .lock()
-                    .expect("device lease")
-                    .invalidate(session_ref);
-                if code == "lease_held_elsewhere" {
-                    self.note_session_held_elsewhere(session_ref);
-                    self.verify_foreign_session(target, ks, session_ref)?;
-                }
-            }
-        }
-        if let Ok(mut progress) = self.session_progress_health.lock() {
-            if result.is_err() {
-                progress.upload_errors.insert(session_ref);
-            } else {
-                progress.upload_errors.remove(&session_ref);
-            }
-        }
-        if result.is_ok() {
-            let _guard = FOLD_RECOVERY_LANE
-                .lock()
-                .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;
-            let mut journal = read_fold_journal(store, session_ref)
-                .map_err(|e| ("writer_fold_failed".into(), e))?;
-            journal.flush_backlog = store
-                .session_wal_watermark(session_ref)
-                .map_err(store_error)?
-                > journal.confirmed_last_seq
-                || session_trim_pending(store, session_ref)
-                    .map_err(|e| ("writer_fold_failed".into(), e))?;
-            write_fold_journal(store, session_ref, &journal)
-                .map_err(|e| ("writer_fold_failed".into(), e))?;
-            if journal.flush_backlog {
-                SESSION_WRITER_WAKE.notify_one();
-            }
-            // The minimum CAS spacing also applies to synchronous triggers and
-            // back-to-back backlog cycles, not only the periodic scheduler.
-            store
-                .put_writer_schedule(session_ref, session_wall_now_ms().saturating_add(250), 250)
-                .map_err(store_error)?;
-        }
         result
+    }
+
+    fn finish_session_writer_pass(
+        &self,
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        let _guard = FOLD_RECOVERY_LANE
+            .lock()
+            .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;
+        let mut journal =
+            read_fold_journal(store, session_ref).map_err(|e| ("writer_fold_failed".into(), e))?;
+        journal.flush_backlog = store
+            .session_wal_watermark(session_ref)
+            .map_err(store_error)?
+            > journal.confirmed_last_seq
+            || session_trim_pending(store, session_ref)
+                .map_err(|e| ("writer_fold_failed".into(), e))?;
+        journal.writer_retry = None;
+        write_fold_journal(store, session_ref, &journal)
+            .map_err(|e| ("writer_fold_failed".into(), e))?;
+        if journal.flush_backlog {
+            SESSION_WRITER_WAKE.notify_one();
+        }
+        // Synchronous triggers and back-to-back backlog cycles must also
+        // respect the minimum spacing between compare-and-swap attempts.
+        store
+            .put_writer_schedule(session_ref, session_wall_now_ms().saturating_add(250), 250)
+            .map_err(store_error)
     }
 
     fn recover_stale_cas_context(
@@ -505,6 +572,7 @@ impl EngramState {
             let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
             let mut journal = read_fold_journal(store, session_ref)?;
             journal.history_unrepairable = Some(message.clone());
+            journal.writer_retry = None;
             write_fold_journal(store, session_ref, &journal)
         })();
         if let Ok(mut cache) = self.health_cache.write() {
