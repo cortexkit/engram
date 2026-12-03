@@ -2,6 +2,8 @@
 //! older daemons without settings delivery use a single startup file read.
 
 mod conversion;
+#[cfg(test)]
+mod docs_tests;
 mod migration;
 mod session;
 #[cfg(test)]
