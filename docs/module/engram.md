@@ -1,6 +1,6 @@
 # Backup and Restore
 
-Backup and Restore keeps an encrypted backup of your CortexKit data and helps you get it back. Once a day it copies each module's data, your CortexKit settings folder and the project files you choose. With cloud backup on, it encrypts everything on this computer and uploads it. It also saves your agents' session history, which lets an agent move to another computer or into an archive file.
+Backup and Restore keeps an encrypted backup of your CortexKit data and helps you get it back. Once a day it copies each module's data, your CortexKit settings folder and the project files you choose. With cloud backup on, it encrypts everything on this computer and uploads it. Without it, nothing leaves this computer. It also saves your agents' session history, which lets an agent move to another computer or into an archive file.
 
 ## What it does
 
@@ -106,23 +106,21 @@ Archive files are not part of the cloud backup. To keep one safe from losing thi
 
 Backups keep each file's contents and permissions. They do not keep owners, groups, access-control lists, extended attributes or alternate data streams. Backup and Restore doesn't report these losses file by file.
 
-Actions that change or expose your backups ask the person at the computer to confirm first. The CortexKit daemon shows what the action will do. One action asks once: resuming a wipe or purge you already approved doesn't ask again.
+Actions that change or expose your backups ask the person at the computer to confirm first. The CortexKit daemon shows what the action will do and asks for the confirmation, with Touch ID on macOS. If the daemon can't ask on this computer, the action is refused. One action asks once: resuming a wipe or purge you already approved doesn't ask again.
 
 ### macOS
 
 - You confirm actions with Touch ID.
 - File permission bits are restored. Special bits (set-user-ID, set-group-ID and sticky) are dropped on restore and listed in the restore report.
-- macOS has no way to report a metered network, so uploads always treat the network as unmetered.
+- Backup and Restore doesn't check for a metered network on macOS, so uploads treat every network as unmetered.
 
 ### Linux
 
-- Actions that need the person at the computer are refused. Linux has no confirmation the daemon can use yet.
 - File permission bits are restored as on macOS.
 - Backup and Restore asks NetworkManager whether the network is metered. The `meteredUploadOptin` setting has an effect only on Linux.
 
 ### Windows
 
-- Actions that need the person at the computer are refused. Windows has no confirmation the daemon can use yet.
 - Windows keeps no executable bit. A file is backed up as read-only or writable, and restored the same way.
 - Files that are reparse points, such as OneDrive placeholders, are skipped and not read. The backup report does not list them.
 - Names Windows can't hold, such as reserved device names, names ending in a dot or space, or names with `<>:"|?*`, are skipped at backup and reported. A backup from another system that holds such a name can't be restored on Windows. Restore the other parts with a path filter.
@@ -131,7 +129,7 @@ Actions that change or expose your backups ask the person at the computer to con
 - Restores under paths longer than about 248 characters fail.
 - If another program holds a file open, the restore stops before changing that file. Close the program and run the restore again.
 - Backup and Restore's private folders are readable only by you.
-- Windows has no metered network check, so uploads always treat the network as unmetered.
+- Backup and Restore doesn't check for a metered network on Windows, so uploads treat every network as unmetered.
 
 ## Security
 
@@ -171,7 +169,7 @@ Checking status, running a backup, checking a backup and normal session saving n
 Backup and Restore keeps its data in one folder by default:
 
 - macOS and Linux: `~/.local/share/cortexkit/engram`, or `$XDG_DATA_HOME/cortexkit/engram` if you set it
-- Windows: `%APPDATA%\cortexkit\engram`
+- Windows: `%LOCALAPPDATA%\cortexkit\engram`
 
 The folder holds the local database (`store.db`), the setup file (`keystore.json`) and the `archives` folder for agent archive files. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
 
@@ -186,7 +184,6 @@ A backup also keeps the last copy of anything that later stopped being backed up
 ### Known limits
 
 - Owners, access-control lists, extended attributes and alternate data streams are not backed up.
-- On Linux and Windows, every action that needs the person at the computer is refused.
 - If backups can't upload, at most three wait on this computer. After that, new backups pause until those upload.
 - After three failed backups in a row with nothing changed, backups pause until something changes, such as an update, a setting or a module's data.
 - One backup holds at most 65,536 pieces of data. When project files push it over, the largest project entries are left out first, and the health summary names them. Module data is never left out. If module data alone is over the limit, the backup fails.
@@ -211,7 +208,7 @@ Default: empty. Applies live.
 
 ### `/meteredUploadOptin`
 
-Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. Only Linux can detect a metered network.
+Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. Backup and Restore checks for a metered network only on Linux.
 
 Default: `false`. Applies live.
 
