@@ -1317,8 +1317,8 @@ fn ambiguous_restore_health_names_paths_and_manual_repair_allows_startup() {
     let (path, descriptor, live) = startup_restore_fixture(id, "installed", true, true);
     upgrade_startup_fixture_to_shared(&descriptor, id);
     let work = path.join("restore").join(hex16(&id));
-    let undo = work.join("undo/configs_tree");
-    let temp = work.join("tmp/configs_tree");
+    let undo = work.join("undo").join("configs_tree");
+    let temp = work.join("tmp").join("configs_tree");
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::write(temp.join("kept"), b"temporary content").unwrap();
     std::fs::write(live.join("data.bin"), b"owner wrote here").unwrap();
@@ -2752,9 +2752,13 @@ fn startup_reclaims_finished_restore_scratch_without_touching_ambiguous_copies()
     std::fs::rename(&live, &temp).unwrap();
     std::fs::rename(undo, &live).unwrap();
     let other_live = live.with_file_name("other_tree");
-    let other_undo = work.join("undo/other_tree");
-    let other_temp = work.join("tmp/other_tree");
-    let other_discarded = work.join("discarded/other_tree/0/temp");
+    let other_undo = work.join("undo").join("other_tree");
+    let other_temp = work.join("tmp").join("other_tree");
+    let other_discarded = work
+        .join("discarded")
+        .join("other_tree")
+        .join("0")
+        .join("temp");
     let copies: [(&Path, &[u8]); 4] = [
         (&other_live, b"owner data"),
         (&other_undo, b"parked data"),
@@ -2853,7 +2857,11 @@ fn startup_reports_unknown_discarded_staging_after_rollback() {
     let temp = work.join("tmp/configs_tree");
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::write(temp.join("other"), b"unverified staging").unwrap();
-    let retained = work.join("discarded/configs_tree/0/temp");
+    let retained = work
+        .join("discarded")
+        .join("configs_tree")
+        .join("0")
+        .join("temp");
 
     for _ in 0..2 {
         let state = startup_restore_state(&path, &descriptor);

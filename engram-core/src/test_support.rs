@@ -2,7 +2,7 @@
 //! test processes. The file lock is released even when a test panics or exits.
 //! A resource-budgeted gate can assign independent slot directories to shards;
 //! children inherit their shard's slot without isolating the Worker build lock.
-use std::{fs::File, sync::Arc};
+use std::{fs::File, path::Path, sync::Arc};
 
 thread_local! {
     static HELD: std::cell::RefCell<std::sync::Weak<File>> = const { std::cell::RefCell::new(std::sync::Weak::new()) };
@@ -16,6 +16,10 @@ pub(crate) fn lock_path() -> std::path::PathBuf {
 }
 
 pub(crate) fn kdf() -> Arc<File> {
+    kdf_at(&lock_path())
+}
+
+fn kdf_at(path: &Path) -> Arc<File> {
     HELD.with(|held| {
         if let Some(lock) = held.borrow().upgrade() {
             return lock;
@@ -25,7 +29,7 @@ pub(crate) fn kdf() -> Arc<File> {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(lock_path())
+            .open(path)
             .unwrap();
         file.lock().expect("acquire production KDF test slot");
         let lock = Arc::new(file);
@@ -36,17 +40,19 @@ pub(crate) fn kdf() -> Arc<File> {
 
 #[test]
 fn production_kdf_slot_excludes_a_second_lock_and_releases_on_drop() {
-    let slot = kdf();
-    let probe = File::options()
-        .read(true)
-        .write(true)
-        .open(lock_path())
-        .unwrap();
+    // A waiter on the shared slot could acquire it before the final probe.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("engram-kdf-{}-{nonce}.lock", std::process::id()));
+    let slot = kdf_at(&path);
+    let probe = File::options().read(true).write(true).open(&path).unwrap();
     assert!(
         matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
         "production KDF slot did not exclude a second lock"
     );
-    let nested = kdf();
+    let nested = kdf_at(&path);
     drop(slot);
     assert!(matches!(
         probe.try_lock(),
@@ -56,4 +62,6 @@ fn production_kdf_slot_excludes_a_second_lock_and_releases_on_drop() {
     probe
         .try_lock()
         .expect("dropping final guard releases the KDF slot");
+    drop(probe);
+    std::fs::remove_file(path).unwrap();
 }

@@ -413,6 +413,8 @@ fn no_file_engram_writes_after_migration_holds_a_key() {
     }
     assert!(file_count(&path.join("staging")) > 0);
     assert!(file_count(&output) > 4);
+    // Windows prevents reads of the store lease while the state holds it.
+    drop(state);
     let after = scan_tree(&path, &secrets);
     assert!(after.is_empty(), "keys in files engram wrote: {after:?}");
 
@@ -432,7 +434,6 @@ fn no_file_engram_writes_after_migration_holds_a_key() {
     assert_flags_every_secret(&scan_tree(&legacy_export, &secrets), &secrets);
 
     drop((legacy, migrated));
-    drop(state);
     fs::remove_dir_all(path).unwrap();
     fs::remove_dir_all(legacy_export).unwrap();
 }

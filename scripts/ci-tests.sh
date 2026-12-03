@@ -34,6 +34,14 @@ worker_runtime_skips() {
     cloud::lease_tests::lease_landed_renew_response_loss_reads_back_without_duplicate \
     cloud::lease_tests::lease_unlanded_mutation_stops_after_one_resend \
     cloud::lease_tests::lease_unlanded_renew_request_loss_reads_back_then_resends_once \
+    session::device_lease::tests::claim_refusal_clears_cached_device_term \
+    session::device_lease::tests::clock_step_reacquires_and_extends_a_still_live_term \
+    session::device_lease::tests::index_refusal_clears_cached_device_term \
+    session::device_lease::tests::local_and_persisted_deadlines_leave_five_second_margin \
+    session::device_lease::tests::sleep_past_worker_expiry_binds_at_a_new_term \
+    session::wall_clock_tests::idle_clock_refusal_recovers_without_restart_resume \
+    session::wall_clock_tests::missing_persisted_deadline_refuses_and_recovers \
+    session::wall_clock_tests::transaction_deadline_refuses_without_append_and_next_call_recovers \
     tests::archive_only_takeover_seeds_account_watermark_when_session_is_unaware_real_worker \
     tests::delayed_settlement_refreshes_claims_until_real_worker_alarm_completes \
     tests::door_admit_answers_during_a_scheduler_upload_and_a_later_pass_uploads_it_real_worker \
@@ -68,7 +76,7 @@ worker_runtime_skips() {
     tests::uncertain_handoff_tests::session_handoff_resolves_uncertain_renewal_real_worker \
     tests::uncertain_handoff_tests::session_handoff_uncertain_foreign_holder_refuses_real_worker \
     tests::uncertain_handoff_tests::session_handoff_uncertain_readback_failure_names_state_real_worker; do
-    printf '%s\n' "--skip" "$skip"
+    printf '%s\n' "$skip"
   done
 }
 
@@ -91,8 +99,16 @@ nats_runtime_skips() {
 }
 
 install_ci_nats() {
-  local archive=nats-server-v2.15.3-linux-amd64.tar.gz
-  local checksum=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
+  local archive checksum server
+  if is_windows; then
+    archive=nats-server-v2.15.3-windows-amd64.zip
+    checksum=b202c46689a56b17e88939b6c53a25294021b000b9c7225209bcb1bbda347bad
+    server="${archive%.zip}/nats-server.exe"
+  else
+    archive=nats-server-v2.15.3-linux-amd64.tar.gz
+    checksum=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
+    server="${archive%.tar.gz}/nats-server"
+  fi
   nats_dir="$(mktemp -d)"
   trap 'rm -rf "$nats_dir"' EXIT
   (
@@ -102,9 +118,18 @@ install_ci_nats() {
     curl -fsSLO --retry 5 --retry-delay 3 --retry-all-errors \
       "https://github.com/nats-io/nats-server/releases/download/v2.15.3/$archive"
     printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c
-    tar -xzf "$archive"
+    if is_windows; then
+      unzip -q "$archive"
+    else
+      tar -xzf "$archive"
+    fi
   )
-  export ENGRAM_NATS_SERVER="$nats_dir/${archive%.tar.gz}/nats-server"
+  ENGRAM_NATS_SERVER="$nats_dir/$server"
+  if is_windows; then
+    # The native test binary reads this environment variable as a Windows path.
+    ENGRAM_NATS_SERVER="$(cygpath -aw "$ENGRAM_NATS_SERVER")"
+  fi
+  export ENGRAM_NATS_SERVER
 }
 
 case "$suite" in
@@ -126,7 +151,7 @@ case "$suite" in
       while IFS= read -r skip; do skip_args+=(--skip "$skip"); done < <(worker_runtime_skips)
     fi
     if [ -z "${ENGRAM_NATS_SERVER:-}" ] && [ "$(nats-server -v 2>/dev/null || true)" != 'nats-server: v2.15.3' ]; then
-      if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -sm)" = 'Linux x86_64' ]; then
+      if is_windows || { [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -sm)" = 'Linux x86_64' ]; }; then
         install_ci_nats
       else
         while IFS= read -r skip; do

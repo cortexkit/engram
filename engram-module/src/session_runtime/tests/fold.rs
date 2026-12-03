@@ -5,7 +5,9 @@ use crate::*;
 fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_worker() {
     use engram_core::cloud::v3::session::{Hex, SessionRequest};
     use session::lease_driver::{CloudLeaseTransport, LeaseTransport, TransportError};
-    let _serial = SESSION_FIX_TESTS.lock().unwrap();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [0xd4; 16];
     let Some((worker, _path, state, target, params)) = session_v3_worker(session) else {
         return;

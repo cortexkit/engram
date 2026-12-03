@@ -424,7 +424,9 @@ fn session_v3_f1_refusals_reach_door_codes_and_writer_defects_stop() {
 
 #[test]
 fn session_v3_f1_first_admit_binds_before_write_and_lands_first_cas_real_worker() {
-    let _serial = SESSION_FIX_TESTS.lock().unwrap();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [0xd1; 16];
     let Some((worker, _path, state, _target, mut params)) = session_v3_worker(session) else {
         return;
@@ -587,7 +589,9 @@ fn session_v3_f1_token_object_being_deleted_remints_before_retry_real_worker() {
 #[test]
 fn session_v3_f1_cas_expired_claims_are_reclaimed_and_reuploaded_real_worker() {
     use engram_core::cloud::v3::session::Hex;
-    let _serial = SESSION_FIX_TESTS.lock().unwrap();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [0xe9; 16];
     let Some(f) = f1_pending_cas(session) else {
         return;
