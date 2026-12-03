@@ -115,8 +115,9 @@ pub(crate) const READY_CORR: u64 = 2;
 pub(crate) const EGRESS_BUFFER: usize = 64;
 
 pub(crate) fn main() -> Result<(), ModuleError> {
-    // Before anything else runs: the main thread drives startup and must not
-    // be open to same-user programs. A failure stops the module with an error.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Protect the main thread before startup work: it must not be open to
+    // same-user programs. A failure stops the module with an error.
     thread_protection::try_protect_current_thread("main").map_err(ModuleError::Message)?;
 
     // Fleet contract: `ck-engram <version>`, one line, exit 0, BEFORE

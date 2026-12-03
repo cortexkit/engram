@@ -20,6 +20,9 @@ use engram_core::client_ops::{self, OpContext};
 // reqwest itself uses.
 use tokio_util::bytes::Bytes;
 
+mod http;
+use self::http::client_builder;
+
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
 const CLOUD_REQUEST_TIMEOUT_MS: u64 = 120_000;
 
@@ -1729,7 +1732,7 @@ impl CloudTarget {
         &self,
         ks: &crate::keystore::Keystore,
     ) -> Result<Self, CloudError> {
-        let client = reqwest::blocking::Client::builder()
+        let client = client_builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(5))
             .build()
@@ -2924,28 +2927,6 @@ fn replayable_publication_reservation(
 }
 
 impl CloudTarget {
-    fn client(&self) -> reqwest::blocking::Client {
-        self.client
-            .get_or_init(|| {
-                reqwest::blocking::Client::builder()
-                    // A connect that never completes is a publish that never
-                    // fails: the total-request timeout does not reliably cover
-                    // the connect/pool-checkout phase, so bound it explicitly.
-                    .connect_timeout(std::time::Duration::from_secs(20))
-                    .timeout(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
-                    // Pooling is also what keeps a dead socket from outliving
-                    // the request that discovered it. A connection killed
-                    // without FIN/RST (host sleep/wake) reports nothing, so a
-                    // timeout is the only symptom; reqwest returns a connection
-                    // to the pool solely on a completed response and drops it
-                    // otherwise, so the corpse cannot be handed to the retry.
-                    .pool_max_idle_per_host(super::restore_runtime::source::CLOUD_OBJECT_READS)
-                    .build()
-                    .expect("TLS backend init")
-            })
-            .clone()
-    }
-
     fn put_publish_object(
         &self,
         object_id: &[u8; 16],
@@ -4272,7 +4253,7 @@ mod tests {
             stream.write_all(&body).unwrap();
         });
 
-        let response = reqwest::blocking::Client::builder()
+        let response = client_builder()
             .no_proxy()
             .build()
             .unwrap()
@@ -5889,7 +5870,7 @@ mod tests {
     /// answered at once rather than sent through every retry.
     #[test]
     fn an_unbuildable_request_is_not_retried() {
-        let client = reqwest::blocking::Client::new();
+        let client = client_builder().build().unwrap();
         let attempts = std::cell::Cell::new(0);
         let result = retrying("malformed request", || {
             attempts.set(attempts.get() + 1);
