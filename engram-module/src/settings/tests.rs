@@ -134,13 +134,13 @@ fn review_refuses_invalid_shapes_and_legacy_keys_by_name() {
         ),
         (
             json!({"restoreKinds":[{"kind":"session","participants":[]}]}),
-            "/restoreKinds",
-            "at least one participant",
+            "/restoreKinds/0/participants",
+            "declared schema",
         ),
         (
             json!({"restoreKinds":[{"kind":"session","participants":[{}]}]}),
-            "/restoreKinds",
-            "module must be a nonempty",
+            "/restoreKinds/0/participants/0/module",
+            "declared schema",
         ),
         (
             json!({"restoreKinds":[{"kind":"session","participants":[{"module":" "}]}]}),
@@ -254,6 +254,71 @@ fn review_emits_rows_for_the_supplied_base_and_keeps_array_order() {
     assert_eq!(ordered.0[1].0, "a");
     assert_eq!(ordered["z"][0].module, "two");
     assert_eq!(ordered["z"][1].module, "one");
+}
+
+/// Every `(pointer, default)` the schema declares. The pointer is where the
+/// default's value sits in a settings document: a named property adds its
+/// name, and an array's item schema stands for the first element.
+fn declared_defaults(schema: &Value, pointer: &str, found: &mut Vec<(String, Value)>) {
+    if let Some(default) = schema.get("default") {
+        found.push((pointer.to_owned(), default.clone()));
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, child) in properties {
+            declared_defaults(child, &format!("{pointer}/{name}"), found);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        declared_defaults(items, &format!("{pointer}/0"), found);
+    }
+}
+
+/// The Settings screen offers a field's declared default as its starting
+/// value, so every default must pass the same review a live edit gets: the
+/// daemon's schema check, then Engram's own parser. A default inside a
+/// restore kind is judged in place, inside an otherwise valid restore kind,
+/// because the parser only ever sees whole settings documents.
+#[test]
+fn every_declared_default_passes_live_review() {
+    let nothing_set = review_with_base(ConfigLayer::User, None, None);
+    assert!(
+        nothing_set.refusals.is_empty(),
+        "{:?}",
+        nothing_set.refusals
+    );
+
+    let mut declared = Vec::new();
+    declared_defaults(&schema_json(), "", &mut declared);
+    let pointers: Vec<_> = declared
+        .iter()
+        .map(|(pointer, _)| pointer.as_str())
+        .collect();
+    assert!(
+        ["/workerUrl", "/meteredUploadOptin", "/restoreKinds"]
+            .iter()
+            .all(|top| pointers.contains(top)),
+        "the walk must reach every top-level setting: {pointers:?}"
+    );
+    for (pointer, default) in declared {
+        let mut value = json!({"restoreKinds": [{
+            "kind": "session",
+            "participants": [{"module": "broca", "paths": ["wal/{id}.wal"], "source": "wal/{id}.wal"}]
+        }]});
+        let (parent, key) = pointer.rsplit_once('/').expect("a pointer below the root");
+        match value.pointer_mut(parent) {
+            Some(Value::Object(object)) => {
+                object.insert(key.to_owned(), default.clone());
+            }
+            Some(Value::Array(array)) => array[0] = default.clone(),
+            _ => panic!("no place for the default at {pointer} in the sample settings"),
+        }
+        let reply = review_value(value.clone());
+        assert!(
+            reply.refusals.is_empty(),
+            "default {default} at {pointer} is refused in {value}: {:?}",
+            reply.refusals
+        );
+    }
 }
 
 #[tokio::test]

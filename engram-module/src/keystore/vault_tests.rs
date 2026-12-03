@@ -396,7 +396,7 @@ fn vault_failures_degrade_health_without_losing_readable_enrollment() {
         ),
         (
             "keys_missing",
-            "The vault has no backup keys; run engram.recover with the recovery code to restore them.",
+            "The vault has no backup keys. Recover this computer with your recovery code.",
         ),
     ] {
         let kf = KeystoreFile::new(&tempdir());
@@ -431,12 +431,18 @@ fn vault_failures_degrade_health_without_losing_readable_enrollment() {
         let status = state.status(&serde_json::json!({}));
         assert_eq!(status["enrolled"], true);
         assert_eq!(status["account"], crate::hex16(&ks.account_id));
-        assert_eq!(status["devicePseudonym"], crate::hex16(&ks.device_pseudonym));
+        assert_eq!(
+            status["devicePseudonym"],
+            crate::hex16(&ks.device_pseudonym)
+        );
         assert_eq!(status["roster"]["controlSeq"], 9);
         assert_eq!(status["cloudPurged"], true);
         assert_eq!(status["publishStaleness"], "never_published");
         assert_eq!(status["keystoreError"], metrics["keystoreError"]);
-        assert!(status["readErrors"].as_array().unwrap().contains(&status["keystoreError"]));
+        assert!(status["readErrors"]
+            .as_array()
+            .unwrap()
+            .contains(&status["keystoreError"]));
 
         assert_eq!(state.enrollment_checked().unwrap_err().0, code);
         for result in [
@@ -447,7 +453,11 @@ fn vault_failures_degrade_health_without_losing_readable_enrollment() {
             assert_eq!(ceremony_failure(result.unwrap_err()).0, code);
         }
         assert!(put_calls(&vault).is_empty());
-        assert!(vault.state().calls.iter().all(|(method, _)| *method != "delete"));
+        assert!(vault
+            .state()
+            .calls
+            .iter()
+            .all(|(method, _)| *method != "delete"));
         assert_eq!(vault.item(KEYS_ITEM_NAME), item);
         assert_eq!(file_bytes(&kf), before);
 
@@ -458,7 +468,10 @@ fn vault_failures_degrade_health_without_losing_readable_enrollment() {
             assert!(state.health_report().2["keystoreError"].is_null());
         } else {
             assert!(!kf.custody.retry.due());
-            assert!(!kf.retry_keys(), "a definitive failure is not a transient outage");
+            assert!(
+                !kf.retry_keys(),
+                "a definitive failure is not a transient outage"
+            );
         }
     }
 }

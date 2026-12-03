@@ -763,6 +763,46 @@ mod tests {
             assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
         }
     }
+
+    /// The settings schema refuses most of these shapes before the parser
+    /// sees them, but older daemons hand Engram the settings file without a
+    /// schema check, so the parser must keep refusing every empty value on
+    /// its own.
+    #[test]
+    fn restore_kinds_parser_refuses_empty_values() {
+        for (value, reason) in [
+            (
+                serde_json::json!([{"kind": "", "participants": [{"module": "broca"}]}]),
+                "kind must be a nonempty",
+            ),
+            (
+                serde_json::json!([{"kind": "session", "participants": []}]),
+                "at least one participant",
+            ),
+            (
+                serde_json::json!([{"kind": "session", "participants": [{}]}]),
+                "module must be a nonempty",
+            ),
+            (
+                serde_json::json!([{"kind": "session", "participants": [{"module": ""}]}]),
+                "module must be a nonempty",
+            ),
+            (
+                serde_json::json!([{"kind": "session", "participants": [{"module": "broca", "paths": []}]}]),
+                "paths must not be empty",
+            ),
+            (
+                serde_json::json!([{"kind": "session", "participants": [{"module": "broca", "source": ""}]}]),
+                "invalid relative path template",
+            ),
+        ] {
+            let error = parse_restore_kinds(&value).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Malformed(message) if message.contains(reason)),
+                "{value}: {error:?}"
+            );
+        }
+    }
     #[test]
     fn workspace_roots_refuses_with_declaration_migration_message() {
         for body in [

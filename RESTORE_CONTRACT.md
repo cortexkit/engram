@@ -17,7 +17,8 @@ survives: kind/id are opaque pass-through strings; engram never opens
 an artifact; owners do all merging. The kind→participating-modules
 mapping is CONFIG (engram.jsonc `restore_kinds: {session: [broca,
 magic-context]}`) or caller-supplied — deliberately not content
-knowledge. CLI reach: `ck engram restore-unit` via exec-dispatch.
+knowledge. CLI reach: none of its own; `restore.unit` is a management
+operation, with no `ck` command.
 Broca + MC halves relayed by SUBC from the ratifying seat.
 
 ## Problem

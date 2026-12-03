@@ -931,7 +931,7 @@ fn pending_backup_wipe_is_a_waiting_state() {
     });
     assert_eq!(
         summary(&backup),
-        "Cloud backup paused: waiting for a backup wipe to finish; run engram.backup_wipe to complete it."
+        "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it."
     );
     for code in ["backup_wipe_required", "backup_wipe_in_progress"] {
         let refusal =

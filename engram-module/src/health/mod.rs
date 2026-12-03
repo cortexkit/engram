@@ -475,7 +475,7 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
                 None => "Cloud backup paused: a backup wipe is finishing".into(),
             },
             engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
-                "Cloud backup paused: waiting for a backup wipe to finish; run engram.backup_wipe to complete it".into()
+                "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it".into()
             }
             engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
                 "Cloud backup retrying after an upload failed".into()

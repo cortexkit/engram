@@ -31,16 +31,16 @@
         "title": "Restore kind",
         "type": "object",
         "description": "One named restore kind.",
-        "default": {},
         "x-ck-apply": "live",
         "x-ck-layers": ["user"],
         "unevaluatedProperties": false,
+        "required": ["kind", "participants"],
         "properties": {
           "kind": {
             "title": "Name",
             "type": "string",
             "description": "Unique, nonempty restore kind name.",
-            "default": "",
+            "x-ck-required": true,
             "x-ck-apply": "live",
             "x-ck-layers": ["user"]
           },
@@ -48,23 +48,24 @@
             "title": "Modules",
             "type": "array",
             "description": "Modules in restore order. At least one participant is required.",
-            "default": [],
+            "minItems": 1,
+            "x-ck-required": true,
             "x-ck-apply": "live",
             "x-ck-layers": ["user"],
             "items": {
               "title": "Module",
               "type": "object",
               "description": "One module and the artifact paths it owns.",
-              "default": {},
               "x-ck-apply": "live",
               "x-ck-layers": ["user"],
               "unevaluatedProperties": false,
+              "required": ["module"],
               "properties": {
                 "module": {
                   "title": "Module",
                   "type": "string",
                   "description": "Nonempty module identifier.",
-                  "default": "",
+                  "x-ck-required": true,
                   "x-ck-apply": "live",
                   "x-ck-layers": ["user"]
                 },
@@ -72,14 +73,14 @@
                   "title": "Paths",
                   "type": "array",
                   "description": "Optional nonempty list of relative artifact path templates. Omit to leave paths unspecified.",
-                  "default": [],
+                  "x-ck-required": false,
                   "x-ck-apply": "live",
                   "x-ck-layers": ["user"],
                   "items": {
                     "title": "Path",
                     "type": "string",
                     "description": "Relative artifact path template, optionally containing {id}.",
-                    "default": "",
+                    "x-ck-required": true,
                     "x-ck-apply": "live",
                     "x-ck-layers": ["user"]
                   }
@@ -88,7 +89,7 @@
                   "title": "Source path",
                   "type": "string",
                   "description": "Optional relative source path template, optionally containing {id}. Omit to leave the source unspecified.",
-                  "default": "",
+                  "x-ck-required": false,
                   "x-ck-apply": "live",
                   "x-ck-layers": ["user"]
                 }

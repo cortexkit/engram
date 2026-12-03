@@ -106,11 +106,10 @@ Archive files are not part of the cloud backup. To keep one safe from losing thi
 
 Backups keep each file's contents and permissions. They do not keep owners, groups, access-control lists, extended attributes or alternate data streams. Backup and Restore doesn't report these losses file by file.
 
-Actions that change or expose your backups ask the person at the computer to confirm first. The CortexKit daemon shows what the action will do and asks for the confirmation, with Touch ID on macOS. If the daemon can't ask on this computer, the action is refused. One action asks once: resuming a wipe or purge you already approved doesn't ask again.
+Actions that change or expose your backups ask the person at the computer to confirm first. The CortexKit daemon asks you to confirm at this computer: Touch ID or your password on macOS, Windows Hello on Windows, polkit on Linux. If none can ask, the action is refused. One action asks once: resuming a wipe or purge you already approved doesn't ask again.
 
 ### macOS
 
-- You confirm actions with Touch ID.
 - File permission bits are restored. Special bits (set-user-ID, set-group-ID and sticky) are dropped on restore and listed in the restore report.
 - Backup and Restore doesn't check for a metered network on macOS, so uploads treat every network as unmetered.
 
@@ -228,7 +227,7 @@ Default: none. Every entry must set it. Applies live.
 
 The modules that take part in this kind of restore, in the order they import. Each entry is one module. The list needs at least one entry.
 
-Default: an empty list. Applies live.
+Default: none. Every entry must set it. Applies live.
 
 ### `/restoreKinds/participants/module`
 
@@ -266,7 +265,7 @@ The health summary is one line. It may show these sentences:
 - **"Capture halted after 3 consecutive capture failures."** Backups failed three times in a row. They try again once something changes, such as an update or a module's data.
 - **"Cloud backup paused: account storage limit reached."** Your backup account is full. Raise the storage limit or keep fewer backups.
 - **"Cloud backup paused: a backup wipe is finishing."** A wipe you started is still running in the cloud. Backups resume on their own.
-- **"Cloud backup paused: waiting for a backup wipe to finish; run engram.backup_wipe to complete it."** A wipe started but didn't finish. Run the wipe again to finish it.
+- **"Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it."** A wipe of your cloud backups started but stopped before it finished, and backups wait until it does. Start the same wipe again, and backups resume once it completes.
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.
 - **"Cloud backup failing: the cloud could not be reached."** Check your network connection and the `workerUrl` setting.
 - **"Cloud backup paused: sign-in is required."** This computer couldn't get permission to upload.
@@ -290,7 +289,7 @@ The health summary is one line. It may show these sentences:
 - **"This computer's backup keys are out of date; enroll it again."** Another computer changed the account keys. Add this computer again from one that is up to date.
 - **"The backup keys are unavailable from the vault."** The Credential Vault didn't answer. Backup and Restore keeps trying.
 - **"The vault's backup keys do not match the keystore."** The keys in the vault and the setup file disagree.
-- **"The vault has no backup keys; run engram.recover with the recovery code to restore them."** Recover with your recovery code.
+- **"The vault has no backup keys. Recover this computer with your recovery code."** This computer is set up for backup, but its keys are gone from the Credential Vault. Recover this computer with your recovery code, as in "Recover after losing every computer".
 - **"The backup keystore could not be read."** The setup file in the data folder can't be read. The verbose output gives the reason.
 - **"Settings are invalid: …"** A setting is wrong. Backup and Restore keeps using the last valid settings. Fix the setting named in the sentence.
 - **"… restore runs need recovery before backups can run …"** A restore was interrupted, and backups wait until it is repaired. Look at the restore named in the sentence, then restart.
