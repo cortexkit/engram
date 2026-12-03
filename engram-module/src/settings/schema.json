@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Backup",
+  "title": "Backup and Restore",
   "type": "object",
   "unevaluatedProperties": false,
   "properties": {

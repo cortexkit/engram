@@ -873,7 +873,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
     .protocol_ver(PROTOCOL_VERSION)
     // The person-facing name the apps show where engram holds a grant.
-    .display_name(Some("Backup".into()))
+    .display_name(Some("Backup and Restore".into()))
     .expect("the static display name is valid")
     .provides(vec![ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
