@@ -465,18 +465,110 @@ fn hpke_base_seal_matches_rfc_9180_a_2_1_at_sequence_zero() {
 }
 
 #[test]
-fn hpke_credential_open_request_matches_golden_bytes() {
-    let sealed = seal_key_with_rng(
+fn scheme_one_sealed_key_round_trips() {
+    let (secret, public) = X25519HkdfSha256::derive_keypair(&[0x91; 32]);
+    let sealed = seal_key(&KEY, &IDENTITY, &public.to_bytes().into()).unwrap();
+    let encoded = sealed.to_hex();
+    assert_eq!(encoded.len(), 162);
+    assert!(encoded.starts_with("01"));
+    let decoded = SealedKey::from_hex(&encoded).unwrap();
+    assert_eq!(decoded, sealed);
+    let request = decoded.credential_open_request(&IDENTITY);
+    let info = STANDARD.decode(request.info_b64).unwrap();
+    assert!(info.starts_with(b"ck-bus-seal/v1/engram/"));
+    let aad = STANDARD.decode(request.aad_b64).unwrap();
+    assert_eq!(aad, b"engram-cut-key/v1\x01");
+    let enc = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(
+        &STANDARD.decode(request.enc_b64).unwrap(),
+    )
+    .unwrap();
+    let ciphertext = STANDARD.decode(request.ciphertext_b64).unwrap();
+    let open = |aad: &[u8]| {
+        hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
+            &hpke::OpModeR::Base,
+            &secret,
+            &enc,
+            &info,
+        )
+        .unwrap()
+        .open(&ciphertext, aad)
+    };
+    assert_eq!(open(&aad).unwrap(), KEY);
+
+    let mut flipped = decoded.to_bytes();
+    flipped[0] ^= 0x03;
+    assert_eq!(
+        SealedKey::from_bytes(&flipped),
+        Err(SealedKeyError::UnsupportedScheme)
+    );
+    // Try the same HPKE open with the changed scheme to test authentication, not just dispatch.
+    let mut flipped_aad = aad;
+    *flipped_aad.last_mut().unwrap() = flipped[0];
+    assert!(open(&flipped_aad).is_err());
+}
+
+fn deterministic_sealed_key() -> SealedKey {
+    seal_key_with_rng(
         &KEY,
         &IDENTITY,
         &wire_hex::decode(RFC_PK_R).unwrap(),
         &mut FixedIkm(wire_hex::decode(RFC_IKM_E)),
     )
+    .unwrap()
+}
+
+#[test]
+fn sealed_key_refuses_unknown_scheme() {
+    let mut encoded = deterministic_sealed_key().to_hex();
+    encoded.replace_range(..2, "02");
+    assert_eq!(
+        SealedKey::from_hex(&encoded),
+        Err(SealedKeyError::UnsupportedScheme)
+    );
+}
+
+#[test]
+fn sealed_key_refuses_legacy_unprefixed_payload() {
+    let (enc, ciphertext) = base_seal(
+        &wire_hex::decode(RFC_PK_R).unwrap(),
+        key_info(&IDENTITY).as_bytes(),
+        b"engram-cut-key/v1",
+        &KEY,
+        &mut FixedIkm(wire_hex::decode(RFC_IKM_E)),
+    )
     .unwrap();
-    let encoded = sealed.to_hex();
-    assert_eq!(SealedKey::from_hex(&encoded), Some(sealed.clone()));
-    assert!(SealedKey::from_hex(&encoded.to_uppercase()).is_none());
-    assert!(SealedKey::from_hex(&encoded[..encoded.len() - 2]).is_none());
+    let legacy = hex(&[&enc[..], &ciphertext].concat());
+    assert_eq!(legacy.len(), 160);
+    assert_eq!(
+        SealedKey::from_hex(&legacy),
+        Err(SealedKeyError::UnsupportedScheme)
+    );
+}
+
+#[test]
+fn sealed_key_refuses_malformed_or_oversized_hex() {
+    let encoded = deterministic_sealed_key().to_hex();
+    for bad in [
+        "",
+        &encoded.to_uppercase(),
+        &encoded[..encoded.len() - 1],
+        &encoded[..encoded.len() - 4],
+    ] {
+        assert_eq!(SealedKey::from_hex(bad), Err(SealedKeyError::Malformed));
+    }
+    assert_eq!(
+        SealedKey::from_hex(&"02".repeat(4096)),
+        Err(SealedKeyError::UnsupportedScheme)
+    );
+    assert_eq!(
+        SealedKey::from_hex(&"02".repeat(4097)),
+        Err(SealedKeyError::Malformed)
+    );
+}
+
+#[test]
+fn hpke_credential_open_request_matches_golden_bytes() {
+    let sealed = deterministic_sealed_key();
     let request = sealed.credential_open_request(&IDENTITY);
     let mut bytes = serde_json::to_vec(&request).unwrap();
     bytes.push(b'\n');

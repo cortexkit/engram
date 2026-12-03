@@ -469,7 +469,7 @@ fn take_verified_hub_stream(
             &HubTakeoverRequest {
                 author,
                 manifest_sha256: [2; 32],
-                sealed_key: [3; 80],
+                sealed_key: vec![3; 81],
             },
             receiver,
         )
@@ -821,7 +821,7 @@ fn writer_passes_skip_a_partly_imported_container_and_its_abort_latch() {
             &HubTakeoverRequest {
                 author: [1; 16],
                 manifest_sha256: [2; 32],
-                sealed_key: [3; 80],
+                sealed_key: vec![3; 81],
             },
             [4; 16],
         )
@@ -1051,8 +1051,15 @@ fn sealed_hub_source(
         assert!(store.record_hub_source_chunk(cut, &name, 1).unwrap());
         assert!(store.complete_hub_source_object(cut, &name).unwrap());
     }
+    let identity = engram_core::hub_cut::CutIdentity {
+        author_box: author,
+        cut_id: cut,
+        receiver_box: receiver,
+    };
+    let public = x25519_dalek::x25519([8; 32], x25519_dalek::X25519_BASEPOINT_BYTES);
+    let sealed_key = engram_core::hub_cut::seal_key(&[0; 32], &identity, &public).unwrap();
     assert!(store
-        .finish_hub_source_upload(cut, [0; 32], [0; 80])
+        .finish_hub_source_upload(cut, [0; 32], &sealed_key.to_bytes())
         .unwrap());
 }
 

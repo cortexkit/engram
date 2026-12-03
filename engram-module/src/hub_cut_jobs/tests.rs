@@ -357,7 +357,9 @@ async fn seals_zero_one_and_three_streams_with_manifest_last_and_replays_after_r
             "manifestSha256": status["manifestSha256"], "sealedKey":status["sealedKey"]})
         );
         assert!(wire_hex::decode::<32>(status["manifestSha256"].as_str().unwrap()).is_some());
-        assert!(wire_hex::decode::<80>(status["sealedKey"].as_str().unwrap()).is_some());
+        let sealed = status["sealedKey"].as_str().unwrap();
+        assert_eq!(sealed.len(), 162);
+        assert!(hub_cut::SealedKey::from_hex(sealed).is_ok());
         drop(state);
         let store = EngramStore::open(&descriptor).unwrap();
         store.recover_hub_source_uploads().unwrap();

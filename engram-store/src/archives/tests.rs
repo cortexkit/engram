@@ -171,14 +171,16 @@ fn migration_adds_exact_columns_without_rewriting_existing_cuts() {
     let request = HubTakeoverRequest {
         author: DEVICE,
         manifest_sha256: [7; 32],
-        sealed_key: [8; 80],
+        sealed_key: vec![8; 80],
     };
     let hub = old.start_hub_takeover(RESTORE, &request, [9; 16]).unwrap();
     let cloud = old.seal_session_cut(ARCHIVE, &[], DEVICE).unwrap();
     assert!(matches!(cloud, CutOutcome::Row(_)));
     drop(old);
 
-    let store = fixture.open();
+    let through_75 = MIGRATIONS.partition_point(|migration| migration.version <= 75);
+    let store =
+        EngramStore::open_with_chain(&fixture.descriptor(), &MIGRATIONS[..through_75]).unwrap();
     assert_eq!(store.schema_head().unwrap(), 75);
     assert_eq!(store.hub_takeover(RESTORE).unwrap(), Some(hub));
     assert_eq!(
@@ -501,7 +503,7 @@ fn restore_admission_uses_sentinels_and_replays_without_the_record() {
             params![RESTORE],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?)),
         )?;
-        assert_eq!(row, ("hub".into(), vec![0; 16], vec![0; 80], manifest_sha256.to_vec()));
+        assert_eq!(row, ("hub".into(), vec![0; 16], vec![0; 81], manifest_sha256.to_vec()));
         Ok(())
     }).unwrap();
     expect_conflict(

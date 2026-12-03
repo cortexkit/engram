@@ -853,7 +853,7 @@ impl EngramStore {
             if !restore_record_available(conn, link.archive_id)? {
                 return Err(store_conflict("archive_not_found"));
             }
-            let request = HubTakeoverRequest { author: ARCHIVE_NO_SENDING_BOX, sealed_key: [0; 80], manifest_sha256 };
+            let request = HubTakeoverRequest { author: ARCHIVE_NO_SENDING_BOX, sealed_key: vec![0; 81], manifest_sha256 };
             insert_takeover(conn, id, &request, receiver)?;
             let protection = if link.ticket_fingerprint.is_some() { "password" } else { "account_keys" };
             conn.execute(

@@ -101,8 +101,15 @@ fn released() -> Value {
 }
 
 fn request(id: [u8; 16], manifest_hash: [u8; 32]) -> Value {
+    let identity = CutIdentity {
+        author_box: AUTHOR,
+        cut_id: id,
+        receiver_box: RECEIVER,
+    };
+    let public = x25519_dalek::x25519([8; 32], x25519_dalek::X25519_BASEPOINT_BYTES);
+    let sealed_key = hub_cut::seal_key(&KEY, &identity, &public).unwrap();
     json!({"cutId":crate::hex16(&id),"author":crate::hex16(&AUTHOR),
-        "manifestSha256":crate::hex_bytes(&manifest_hash),"sealedKey":crate::hex_bytes(&[0; 80])})
+        "manifestSha256":crate::hex_bytes(&manifest_hash),"sealedKey":sealed_key.to_hex()})
 }
 
 fn started() -> Value {
@@ -126,6 +133,59 @@ async fn drive(state: &EngramState, hub: &impl TakeoverAccess, root: &Path) {
     tick(state, state.store.as_ref().unwrap(), hub, root, ample)
         .await
         .unwrap();
+}
+
+#[test]
+fn takeover_refuses_unsupported_and_legacy_sealed_keys_before_starting_a_job() {
+    let (_dir, descriptor, state) = setup();
+    let mut params = request(ID, [0; 32]);
+    let valid = params["sealedKey"].as_str().unwrap().to_owned();
+    let mut unknown = valid.clone();
+    unknown.replace_range(..2, "02");
+    for unsupported in [&unknown, &valid[2..]] {
+        params["sealedKey"] = json!(unsupported);
+        let refusal = command(&state, "cut.takeover", &params).unwrap_err();
+        let body = crate::session_door::error_body(refusal);
+        assert_eq!(body["code"], "invalid_request");
+        assert_eq!(body["detail"]["field"], "sealedKey");
+        assert_eq!(body["message"], "This move's key uses an encryption scheme this computer doesn't support. Update this computer to open the move.");
+    }
+    params["sealedKey"] = json!("odd");
+    assert_eq!(
+        command(&state, "cut.takeover", &params),
+        Err(invalid_field("sealedKey"))
+    );
+    assert_eq!(count(&db(&descriptor), "session_hub_takeover_jobs"), 0);
+}
+
+#[tokio::test]
+async fn live_legacy_takeover_fails_terminally_before_vault_or_hub_access() {
+    let (dir, descriptor, state) = setup();
+    let hub = Hub::default();
+    let mut params = request(ID, [0; 32]);
+    assert_eq!(command(&state, "cut.takeover", &params).unwrap(), started());
+    let changed = db(&descriptor)
+        .execute(
+            "UPDATE session_hub_takeover_jobs SET sealed_key=zeroblob(80)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    params["sealedKey"] = json!("00".repeat(80));
+    drive(&state, &hub, &dir.0).await;
+    let mut expected = failure(false, None, "invalid_request");
+    expected["takeover"]["detail"] = json!({"field":"sealedKey",
+        "message":"This move's key uses an encryption scheme this computer doesn't support. Update this computer to open the move."});
+    assert_eq!(cut_status(&state, &params), expected);
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .running_hub_takeovers()
+        .unwrap()
+        .is_empty());
+    assert_eq!(hub.opens.load(Ordering::Relaxed), 0);
+    assert!(hub.objects.calls().is_empty());
 }
 
 mod continuation;
@@ -280,8 +340,11 @@ async fn imports_interleaved_streams_restores_pruned_bytes_and_raises_sequence_f
     assert_eq!(store.session_cut_fence(SESSION).unwrap(), None);
     for field in ["author", "manifestSha256", "sealedKey"] {
         let mut other = params.clone();
-        let n = other[field].as_str().unwrap().len();
-        other[field] = json!("f".repeat(n));
+        let mut encoded = other[field].as_str().unwrap().to_owned();
+        let end = encoded.len();
+        let last = if encoded.ends_with('0') { "1" } else { "0" };
+        encoded.replace_range(end - 1..end, last);
+        other[field] = json!(encoded);
         assert_eq!(
             command(&state, "cut.takeover", &other).unwrap_err()["error"],
             "id_reused"

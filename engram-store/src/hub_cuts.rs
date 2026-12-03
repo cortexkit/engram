@@ -164,6 +164,62 @@ pub(crate) const CHUNKED_IMPORT_MIGRATION: Migration = Migration {
     statements: "ALTER TABLE session_hub_takeover_streams ADD COLUMN started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0,1));",
 };
 
+pub(crate) const SEALED_KEY_SCHEME_MIGRATION: Migration = Migration {
+    version: 76,
+    statements: r#"
+    -- Keep old 80-byte rows intact. The hub protocol refuses them on use.
+    CREATE TABLE session_hub_upload_jobs_new (
+        cut_id BLOB PRIMARY KEY REFERENCES session_cuts(cut_id),
+        state TEXT NOT NULL CHECK(state IN ('queued','uploading','failed')),
+        objects INTEGER NOT NULL DEFAULT 0 CHECK(objects>=0),
+        object_count INTEGER NOT NULL DEFAULT 0 CHECK(object_count>=0),
+        bytes INTEGER NOT NULL DEFAULT 0 CHECK(bytes>=0),
+        manifest_sha256 BLOB CHECK(manifest_sha256 IS NULL OR length(manifest_sha256)=32),
+        sealed_key BLOB CHECK(sealed_key IS NULL OR length(sealed_key) BETWEEN 80 AND 4096),
+        failure_code TEXT,
+        failure_detail TEXT,
+        release_outcome TEXT,
+        CHECK((manifest_sha256 IS NULL)=(sealed_key IS NULL))
+    ) STRICT;
+    INSERT INTO session_hub_upload_jobs_new SELECT * FROM session_hub_upload_jobs;
+    DROP TABLE session_hub_upload_jobs;
+    ALTER TABLE session_hub_upload_jobs_new RENAME TO session_hub_upload_jobs;
+
+    CREATE TABLE session_hub_takeover_jobs_new (
+        cut_id BLOB PRIMARY KEY REFERENCES session_cuts(cut_id),
+        author BLOB NOT NULL CHECK(length(author)=16),
+        manifest_sha256 BLOB NOT NULL CHECK(length(manifest_sha256)=32),
+        sealed_key BLOB NOT NULL CHECK(length(sealed_key) BETWEEN 80 AND 4096),
+        phase TEXT NOT NULL CHECK(phase IN ('importing','taken','accepted','released','aborted')),
+        job_state TEXT NOT NULL CHECK(job_state IN ('running','failed')),
+        manifest_verified INTEGER NOT NULL DEFAULT 0 CHECK(manifest_verified IN (0,1)),
+        failure_index INTEGER CHECK(failure_index IS NULL OR failure_index>=0),
+        failure_code TEXT,
+        failure_detail TEXT,
+        accept_outcome TEXT,
+        release_outcome TEXT
+    ) STRICT;
+    INSERT INTO session_hub_takeover_jobs_new SELECT * FROM session_hub_takeover_jobs;
+
+    -- Rebuild the referencing table too so foreign keys stay valid throughout.
+    CREATE TABLE session_archive_restore_links_new (
+        cut_id BLOB PRIMARY KEY REFERENCES session_hub_takeover_jobs_new(cut_id) CHECK(length(cut_id)=16),
+        archive_id BLOB NOT NULL CHECK(length(archive_id)=16),
+        protection TEXT NOT NULL CHECK(protection IN ('account_keys','password')),
+        ticket_fingerprint BLOB CHECK(length(ticket_fingerprint)=32),
+        agent_id TEXT NOT NULL,
+        participants_json TEXT NOT NULL CHECK(json_valid(participants_json)),
+        CHECK((protection='password')=(ticket_fingerprint IS NOT NULL))
+    ) STRICT;
+    INSERT INTO session_archive_restore_links_new SELECT * FROM session_archive_restore_links;
+    DROP TABLE session_archive_restore_links;
+    DROP TABLE session_hub_takeover_jobs;
+    ALTER TABLE session_hub_takeover_jobs_new RENAME TO session_hub_takeover_jobs;
+    ALTER TABLE session_archive_restore_links_new RENAME TO session_archive_restore_links;
+    CREATE INDEX session_archive_restore_by_archive ON session_archive_restore_links(archive_id);
+    "#,
+};
+
 /// Local participant data and hub coordination are not owned by an enrollment.
 /// Every table created for those purposes must be named here so all lifecycle
 /// clears preserve it. Shared cloud/hub cut tables are handled row-by-row by
@@ -581,7 +637,7 @@ pub struct HubSourceCut {
     pub object_count: u64,
     pub bytes: u64,
     pub manifest_sha256: Option<[u8; 32]>,
-    pub sealed_key: Option<[u8; 80]>,
+    pub sealed_key: Option<Vec<u8>>,
     pub failure_code: Option<String>,
     pub release_outcome: Option<String>,
     pub handoff: BTreeMap<String, String>,
@@ -1155,11 +1211,10 @@ fn source_cut(conn: &rusqlite::Connection, row: CutRow) -> rusqlite::Result<Opti
     let handoff = source_handoff_progress(conn, id)?;
     conn.query_row("SELECT state,objects,object_count,bytes,manifest_sha256,sealed_key,failure_code,release_outcome FROM session_hub_upload_jobs WHERE cut_id=?1", params![id], |r| {
         let hash = r.get::<_, Option<Vec<u8>>>(4)?;
-        let key = r.get::<_, Option<Vec<u8>>>(5)?;
         Ok(HubSourceCut {
             row, receiver, handoff, upload_state: r.get(0)?, objects: get_unsigned(r, 1)?, object_count: get_unsigned(r, 2)?, bytes: get_unsigned(r, 3)?,
             manifest_sha256: hash.map(|v| fixed_bytes(v, "bad hub manifest hash")).transpose()?,
-            sealed_key: key.map(|v| fixed_bytes(v, "bad hub sealed key")).transpose()?,
+            sealed_key: r.get(5)?,
             failure_code: r.get(6)?, release_outcome: r.get(7)?,
         })
     }).optional()
@@ -1578,11 +1633,11 @@ impl EngramStore {
         &self,
         id: [u8; 16],
         hash: [u8; 32],
-        key: [u8; 80],
+        key: &[u8],
     ) -> Result<bool, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let Some(mut row) = pending_source(conn, id)? else { return Ok(false); };
-            if conn.execute("UPDATE session_hub_upload_jobs SET manifest_sha256=?2,sealed_key=?3 WHERE cut_id=?1 AND objects=object_count AND manifest_sha256 IS NULL", params![id,hash,key.as_slice()])? != 1 {
+            if conn.execute("UPDATE session_hub_upload_jobs SET manifest_sha256=?2,sealed_key=?3 WHERE cut_id=?1 AND objects=object_count AND manifest_sha256 IS NULL", params![id,hash,key])? != 1 {
                 return Err(index_error("hub upload cannot seal before every object completes"));
             }
             // `Published` is the shared store state for a completed source
@@ -1700,7 +1755,7 @@ pub(crate) fn prune_uploaded_wal(
 pub struct HubTakeoverRequest {
     pub author: [u8; 16],
     pub manifest_sha256: [u8; 32],
-    pub sealed_key: [u8; 80],
+    pub sealed_key: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1870,7 +1925,7 @@ pub(crate) fn receiver_cut(
     let mut job = conn
         .query_row(
             "SELECT CASE WHEN ?2 THEN j.author ELSE zeroblob(16) END,
-                j.manifest_sha256,CASE WHEN ?2 THEN j.sealed_key ELSE zeroblob(80) END,
+                j.manifest_sha256,CASE WHEN ?2 THEN j.sealed_key ELSE zeroblob(81) END,
                 c.receiver,j.phase,j.manifest_verified,
                 j.failure_index,j.failure_code,j.failure_detail
          FROM session_hub_takeover_jobs j JOIN session_cuts c USING(cut_id) WHERE j.cut_id=?1",
@@ -1895,7 +1950,7 @@ pub(crate) fn receiver_cut(
                     request: HubTakeoverRequest {
                         author: fixed_bytes(r.get(0)?, "invalid takeover author")?,
                         manifest_sha256: fixed_bytes(r.get(1)?, "invalid takeover manifest hash")?,
-                        sealed_key: fixed_bytes(r.get(2)?, "invalid takeover sealed key")?,
+                        sealed_key: r.get(2)?,
                     },
                     receiver: fixed_bytes(r.get(3)?, "invalid takeover receiver")?,
                     phase: match r.get::<_, String>(4)?.as_str() {
@@ -2471,6 +2526,88 @@ mod tests {
     }
 
     #[test]
+    fn sealed_key_scheme_migration_keeps_legacy_jobs_and_archive_links() {
+        let dir = TestStore::new("sealed-key-scheme");
+        let descriptor = dir.descriptor();
+        let old_count = crate::MIGRATIONS.partition_point(|migration| migration.version < 76);
+        let old =
+            EngramStore::open_with_chain(&descriptor, &crate::MIGRATIONS[..old_count]).unwrap();
+        let (source, receiver, archive) = ([1; 16], [2; 16], [3; 16]);
+        assert!(matches!(
+            old.seal_hub_session_cut(source, &[], [4; 16], [5; 16])
+                .unwrap()
+                .outcome,
+            CutOutcome::Row(_)
+        ));
+        old.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE session_hub_upload_jobs SET objects=object_count WHERE cut_id=?1",
+                params![source],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(old
+            .finish_hub_source_upload(source, [6; 32], &[7; 80])
+            .unwrap());
+        let legacy = HubTakeoverRequest {
+            author: [4; 16],
+            manifest_sha256: [8; 32],
+            sealed_key: vec![9; 80],
+        };
+        old.start_hub_takeover(receiver, &legacy, [5; 16]).unwrap();
+        old.with_conn_fenced(|conn| {
+            insert_takeover(conn, archive, &HubTakeoverRequest {
+                author: [0; 16], manifest_sha256: [10; 32], sealed_key: vec![0; 80],
+            }, [5; 16])?;
+            conn.execute(
+                "INSERT INTO session_archive_restore_links(cut_id,archive_id,protection,agent_id,participants_json)
+                 VALUES(?1,?2,'account_keys','agent','[]')",
+                params![archive, [11u8; 16]],
+            )?;
+            Ok(())
+        }).unwrap();
+        let before_source = old.hub_source_cut(source).unwrap().unwrap();
+        drop(old);
+
+        let upgraded = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            upgraded.hub_source_cut(source).unwrap().unwrap(),
+            before_source
+        );
+        assert_eq!(
+            upgraded.hub_takeover(receiver).unwrap().unwrap().request,
+            legacy
+        );
+        upgraded.with_conn_fenced(|conn| {
+            let link: (Vec<u8>, Vec<u8>, String) = conn.query_row(
+                "SELECT l.archive_id,j.sealed_key,l.agent_id FROM session_archive_restore_links l
+                 JOIN session_hub_takeover_jobs j USING(cut_id) WHERE l.cut_id=?1",
+                params![archive],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(link, (vec![11; 16], vec![0; 80], "agent".into()));
+            let broken: i64 = conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            assert_eq!(broken, 0);
+            let index: String = conn.query_row(
+                "SELECT tbl_name FROM sqlite_schema WHERE name='session_archive_restore_by_archive'",
+                [], |r| r.get(0),
+            )?;
+            assert_eq!(index, "session_archive_restore_links");
+            for (table, id) in [("session_hub_upload_jobs", source), ("session_hub_takeover_jobs", receiver)] {
+                let mut update = conn.prepare(&format!("UPDATE {table} SET sealed_key=zeroblob(?1) WHERE cut_id=?2"))?;
+                for n in [81, 4096] {
+                    assert_eq!(update.execute(params![n, id])?, 1);
+                }
+                for n in [79, 4097] {
+                    assert_eq!(update.execute(params![n, id]).unwrap_err().sqlite_error_code(), Some(rusqlite::ErrorCode::ConstraintViolation));
+                }
+            }
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
     fn retired_cloud_cut_migration_preserves_hub_handoff_reads_and_reservation() {
         let dir = TestStore::new("retire-cloud-cut");
         let descriptor = dir.descriptor();
@@ -2520,7 +2657,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(old.finish_hub_source_upload(hub, [7; 32], [8; 80]).unwrap());
+        assert!(old
+            .finish_hub_source_upload(hub, [7; 32], &[8; 80])
+            .unwrap());
         assert!(matches!(
             old.start_hub_source_handoff(hub, false).unwrap(),
             CutOutcome::Row(_)
@@ -2593,7 +2732,7 @@ mod tests {
                 &HubTakeoverRequest {
                     author: [1; 16],
                     manifest_sha256: [2; 32],
-                    sealed_key: [3; 80],
+                    sealed_key: vec![3; 81],
                 },
                 [6; 16],
             )

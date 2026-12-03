@@ -645,18 +645,25 @@ for each trim request the seal cancelled. Source `cut.status {cutId}` returns:
 | --- | --- |
 | `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading` |
 | `failed` | `handoff`, the same `upload` fields with `upload.state: "failed"`, and `failure: {code}`; abort can clean up the cut without changing this shape |
-| `sealed` | `handoff`, `manifestSha256` (64 lowercase hex digits), `sealedKey` (160 lowercase hex digits), `objectCount`, `bytes` |
+| `sealed` | `handoff`, `manifestSha256` (64 lowercase hex digits), `sealedKey` (lowercase hex encoding of a one-byte scheme followed by its payload), `objectCount`, `bytes` |
 | `aborted` / `released` | `handoff` only |
 
 `objects` counts completed objects, `objectCount` is the number of items plus
 the manifest, and `bytes` counts encrypted wire bytes written. The sealed
 manifest hash and key are stable across retries and restarts while the cut is
-sealed. The key is sealed for the named receiver.
+sealed. The key is sealed for the named receiver. Scheme `0x01` uses Hybrid
+Public Key Encryption (HPKE) in base mode (X25519/HKDF-SHA256/ChaCha20-Poly1305).
+Its payload is the 32-byte `enc`
+followed by the 48-byte ciphertext. That is 162 hex digits including the
+scheme byte; later schemes can be longer, up to 4,096 decoded bytes. HPKE
+authenticates `engram-cut-key/v1` followed by the scheme byte as additional data.
 
 On the destination, Entorhinal first calls `cut.takeover {cutId, author,
 manifestSha256, sealedKey}` with the source's box ID as `author` and the pair
-from `sealed`. This call records the receiver row. Using `sealedKey` on
-this computer's own source cut refuses
+from `sealed`. An unknown scheme or a legacy 80-byte unprefixed key is refused
+with `invalid_request` (`detail.field: "sealedKey"`) and a message to update this
+computer. The refusal is terminal. A valid call records the receiver row. Using
+`sealedKey` on this computer's own source cut refuses
 `hub_cut_step_unavailable` before any hub lookup. Repeat the same four fields
 on a retry. The reply is `{takeover, index,
 code, detail}`: `takeover` is `in_progress`, `taken`, `failed` or `aborted`;

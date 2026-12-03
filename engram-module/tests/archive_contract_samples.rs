@@ -1242,7 +1242,7 @@ async fn restore_samples(mut device: Device, samples: &mut Samples, bytes: &[u8]
     seed_empty_cut(&db, 0x25, false);
     db.execute(
         "INSERT INTO session_hub_takeover_jobs (cut_id,author,manifest_sha256,sealed_key,phase,job_state)
-         VALUES (?1,zeroblob(16),zeroblob(32),zeroblob(80),'importing','running')",
+         VALUES (?1,zeroblob(16),zeroblob(32),zeroblob(81),'importing','running')",
         [[0x25_u8; 16]],
     ).unwrap();
     db.execute(

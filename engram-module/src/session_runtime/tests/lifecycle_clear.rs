@@ -252,7 +252,7 @@ fn seed_inventory(state: &EngramState, path: &Path) {
          INSERT INTO session_hub_upload_jobs(cut_id,state) SELECT cut_id,'uploading' FROM session_cuts WHERE route='hub';
          INSERT INTO session_hub_object_tokens(cut_id,name,chunk_token) SELECT cut_id,'stream','1234567890123456789012' FROM session_hub_upload_jobs;
          INSERT INTO session_hub_handoff_progress(cut_id,session_ref,state) SELECT cut_id,session_ref,'released' FROM session_hub_latches;
-         INSERT INTO session_hub_takeover_jobs(cut_id,author,manifest_sha256,sealed_key,phase,job_state) SELECT cut_id,zeroblob(16),zeroblob(32),zeroblob(80),'importing','running' FROM session_hub_upload_jobs;
+         INSERT INTO session_hub_takeover_jobs(cut_id,author,manifest_sha256,sealed_key,phase,job_state) SELECT cut_id,zeroblob(16),zeroblob(32),zeroblob(81),'importing','running' FROM session_hub_upload_jobs;
          INSERT INTO session_hub_takeover_streams(cut_id,object_index,state) SELECT cut_id,0,'pending' FROM session_hub_takeover_jobs;
          INSERT INTO session_hub_object_receipts SELECT cut_id,'manifest','1234567890123456789012' FROM session_hub_takeover_jobs;
          INSERT INTO session_hub_receiver_fences SELECT cut_id,zeroblob(16) FROM session_hub_takeover_jobs;

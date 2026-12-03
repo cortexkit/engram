@@ -24,7 +24,9 @@ pub const FRAME_PLAIN_LEN: usize = FRAME_WIRE_LEN - FRAME_OVERHEAD;
 const INFO_PREFIX: &str = "ck-bus-seal/v1/engram/";
 const KEY_AAD: &[u8] = b"engram-cut-key/v1";
 const ENC_LEN: usize = 32;
-const SEALED_KEY_LEN: usize = ENC_LEN + 32 + 16;
+const HPKE_PAYLOAD_LEN: usize = ENC_LEN + 32 + 16;
+const LEGACY_SEALED_KEY_LEN: usize = 80;
+const MAX_SEALED_KEY_LEN: usize = 4096;
 const MANIFEST_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -250,28 +252,100 @@ fn key_info(identity: &CutIdentity) -> String {
     )
 }
 
-/// `enc || ciphertext` for the 32-byte content key. The private recipient key
-/// is held by the vault; engram only builds the request to open this envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SealedKeyError {
+    #[error("malformed sealed key")]
+    Malformed,
+    #[error("This move's key uses an encryption scheme this computer doesn't support. Update this computer to open the move.")]
+    UnsupportedScheme,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SealedKey([u8; SEALED_KEY_LEN]);
+enum KeyEnvelope {
+    HpkeX25519([u8; HPKE_PAYLOAD_LEN]),
+}
+
+impl KeyEnvelope {
+    const HPKE_X25519: u8 = 0x01;
+
+    fn scheme(&self) -> u8 {
+        match self {
+            Self::HpkeX25519(_) => Self::HPKE_X25519,
+        }
+    }
+}
+
+fn key_aad(scheme: u8) -> [u8; KEY_AAD.len() + 1] {
+    let mut aad = [0; KEY_AAD.len() + 1];
+    aad[..KEY_AAD.len()].copy_from_slice(KEY_AAD);
+    aad[KEY_AAD.len()] = scheme;
+    aad
+}
+
+/// A scheme byte followed by the scheme's payload for a 32-byte content key.
+/// The vault holds the private recipient key and opens the envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedKey(KeyEnvelope);
 
 impl SealedKey {
-    pub fn from_hex(encoded: &str) -> Option<Self> {
-        wire_hex::decode(encoded).map(Self)
+    pub fn from_hex(encoded: &str) -> Result<Self, SealedKeyError> {
+        if encoded.len() > MAX_SEALED_KEY_LEN * 2 || !encoded.len().is_multiple_of(2) {
+            return Err(SealedKeyError::Malformed);
+        }
+        let bytes = encoded
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(wire_hex::decode::<1>)
+                    .map(|[byte]| byte)
+                    .ok_or(SealedKeyError::Malformed)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SealedKeyError> {
+        if bytes.len() > MAX_SEALED_KEY_LEN {
+            return Err(SealedKeyError::Malformed);
+        }
+        if bytes.len() == LEGACY_SEALED_KEY_LEN {
+            return Err(SealedKeyError::UnsupportedScheme);
+        }
+        let (&scheme, payload) = bytes.split_first().ok_or(SealedKeyError::Malformed)?;
+        match scheme {
+            KeyEnvelope::HPKE_X25519 => Ok(Self(KeyEnvelope::HpkeX25519(
+                payload.try_into().map_err(|_| SealedKeyError::Malformed)?,
+            ))),
+            _ => Err(SealedKeyError::UnsupportedScheme),
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match &self.0 {
+            KeyEnvelope::HpkeX25519(payload) => [&[self.0.scheme()][..], payload].concat(),
+        }
     }
 
     pub fn to_hex(&self) -> String {
-        hex(&self.0)
+        hex(&self.to_bytes())
     }
 
     pub fn credential_open_request(&self, identity: &CutIdentity) -> CredentialOpenRequest {
-        let (enc, ciphertext) = self.0.split_at(ENC_LEN);
-        CredentialOpenRequest {
-            credential_id: "kem:bus-seal:1",
-            enc_b64: STANDARD.encode(enc),
-            ciphertext_b64: STANDARD.encode(ciphertext),
-            info_b64: STANDARD.encode(key_info(identity)),
-            aad_b64: STANDARD.encode(KEY_AAD),
+        match &self.0 {
+            KeyEnvelope::HpkeX25519(payload) => {
+                let (enc, ciphertext) = payload.split_at(ENC_LEN);
+                CredentialOpenRequest {
+                    credential_id: "kem:bus-seal:1",
+                    enc_b64: STANDARD.encode(enc),
+                    ciphertext_b64: STANDARD.encode(ciphertext),
+                    info_b64: STANDARD.encode(key_info(identity)),
+                    aad_b64: STANDARD.encode(key_aad(self.0.scheme())),
+                }
+            }
         }
     }
 }
@@ -299,11 +373,17 @@ fn seal_key_with_rng(
     recipient: &[u8; 32],
     rng: &mut (impl CryptoRng + RngCore),
 ) -> Result<SealedKey, Error> {
-    let (enc, ciphertext) = base_seal(recipient, key_info(identity).as_bytes(), KEY_AAD, key, rng)?;
-    let mut sealed = [0; SEALED_KEY_LEN];
-    sealed[..ENC_LEN].copy_from_slice(&enc);
-    sealed[ENC_LEN..].copy_from_slice(&ciphertext);
-    Ok(SealedKey(sealed))
+    let (enc, ciphertext) = base_seal(
+        recipient,
+        key_info(identity).as_bytes(),
+        &key_aad(KeyEnvelope::HPKE_X25519),
+        key,
+        rng,
+    )?;
+    let mut payload = [0; HPKE_PAYLOAD_LEN];
+    payload[..ENC_LEN].copy_from_slice(&enc);
+    payload[ENC_LEN..].copy_from_slice(&ciphertext);
+    Ok(SealedKey(KeyEnvelope::HpkeX25519(payload)))
 }
 
 fn base_seal(

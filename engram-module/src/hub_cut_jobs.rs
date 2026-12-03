@@ -74,6 +74,14 @@ pub(crate) fn step_unavailable() -> Value {
     json!({"error":STEP_UNAVAILABLE})
 }
 
+fn sealed_key_refusal(error: hub_cut::SealedKeyError) -> Value {
+    let mut refusal = crate::session_door::invalid_field("sealedKey");
+    if error == hub_cut::SealedKeyError::UnsupportedScheme {
+        refusal["message"] = json!(error.to_string());
+    }
+    refusal
+}
+
 fn door_store(error: engram_store::EngramStoreError) -> Value {
     json!({"error":"unavailable","message":error.to_string()})
 }
@@ -191,6 +199,7 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
             let (Some(hash), Some(key)) = (cut.manifest_sha256, cut.sealed_key) else {
                 return Err(json!({"error":"unavailable"}));
             };
+            hub_cut::SealedKey::from_bytes(&key).map_err(sealed_key_refusal)?;
             json!({"state":"sealed","handoff":handoff,"manifestSha256":crate::hex_bytes(&hash),"sealedKey":crate::hex_bytes(&key),"objectCount":cut.object_count,"bytes":cut.bytes})
         }
         CutState::Aborted => json!({"state":"aborted","handoff":handoff}),
@@ -491,8 +500,11 @@ async fn upload(
     let frames = hub_cut::seal_frames(&key, &id, ObjectIndex::Manifest, &plaintext)
         .map(|frame| frame.map_err(|_| UploadStop::Failed("unavailable")));
     write_object(store, hub, id, format!("{prefix}/manifest"), frames).await?;
-    let sealed_key = wire_hex::decode(&sealed.to_hex()).ok_or(UploadStop::Failed("unavailable"))?;
-    gate(store.finish_hub_source_upload(id, Sha256::digest(plaintext).into(), sealed_key)?)
+    gate(store.finish_hub_source_upload(
+        id,
+        Sha256::digest(plaintext).into(),
+        &sealed.to_bytes(),
+    )?)
 }
 
 async fn delete_objects(store: &EngramStore, access: &impl HubAccess) -> Result<(), UploadStop> {

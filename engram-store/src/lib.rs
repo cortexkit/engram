@@ -1396,6 +1396,7 @@ const MIGRATIONS: &[Migration] = &[
     retention::DISCARD_MIGRATION,
     hub_cuts::RETIRE_CLOUD_CUTS,
     archives::MIGRATION,
+    hub_cuts::SEALED_KEY_SCHEME_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.

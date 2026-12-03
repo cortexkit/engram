@@ -121,7 +121,7 @@ fn install(store: &EngramStore, id: [u8; 16], items: &[HubImportItem<'_>]) {
             &HubTakeoverRequest {
                 author: [1; 16],
                 manifest_sha256: [2; 32],
-                sealed_key: [3; 80],
+                sealed_key: vec![3; 80],
             },
             [6; 16],
         )

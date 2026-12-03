@@ -338,7 +338,7 @@ fn assert_restore_sentinel(dir: &Path, id: Id) {
         )
         .unwrap();
     assert_eq!(author, [0; 16]);
-    assert_eq!(key, [0; 80]);
+    assert_eq!(key, [0; 81]);
 }
 
 async fn restore_archive(

@@ -5,7 +5,7 @@ use std::{
 };
 
 use engram_core::{
-    hub_cut::{FrameOpener, SealedKey},
+    hub_cut::{FrameOpener, SealedKey, SealedKeyError},
     session_index::RunningSha256,
 };
 use engram_store::{
@@ -144,7 +144,13 @@ pub(crate) fn start(
     let request = HubTakeoverRequest {
         author: field(params, "author")?,
         manifest_sha256: field(params, "manifestSha256")?,
-        sealed_key: field(params, "sealedKey")?,
+        sealed_key: SealedKey::from_hex(
+            params["sealedKey"]
+                .as_str()
+                .ok_or_else(|| invalid_field("sealedKey"))?,
+        )
+        .map_err(sealed_key_refusal)?
+        .to_bytes(),
     };
     if store.hub_source_cut(id).map_err(door_store)?.is_some() {
         return Err(super::step_unavailable());
@@ -602,8 +608,15 @@ async fn hub_takeover(
                 author_box: job.request.author,
                 receiver_box: job.receiver,
             };
-            let sealed = SealedKey::from_hex(&crate::hex_bytes(&job.request.sealed_key))
-                .ok_or_else(|| Stop::code("verify_failed"))?;
+            let sealed =
+                SealedKey::from_bytes(&job.request.sealed_key).map_err(|error| match error {
+                    SealedKeyError::Malformed => Stop::code("verify_failed"),
+                    SealedKeyError::UnsupportedScheme => Stop::Failure(HubTakeoverFailure {
+                        index: None,
+                        code: "invalid_request".into(),
+                        detail: Some(json!({"field":"sealedKey","message":error.to_string()})),
+                    }),
+                })?;
             let key = cancellable(cancel, access.open_key(&sealed, &identity)).await??;
             let objects = retry_hub(store, job.id, cancel, connect).await?;
             hub = Some(objects);
@@ -859,7 +872,7 @@ mod source_tests {
         let request = HubTakeoverRequest {
             author: identity.author_box,
             manifest_sha256: Sha256::digest(&manifest).into(),
-            sealed_key: [0; 80],
+            sealed_key: vec![0; 81],
         };
         store
             .start_hub_takeover(ids.job_id, &request, identity.receiver_box)

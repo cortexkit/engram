@@ -284,7 +284,7 @@ async fn password_restore_imports_without_enrollment_and_replays_after_release()
         )
         .unwrap();
     assert_eq!(author, [0; 16]);
-    assert_eq!(sealed_key, [0; 80]);
+    assert_eq!(sealed_key, [0; 81]);
     // Admission has not materialized the manifest's sessions or spool.
     assert!(store(&state)
         .session_wal_page(SESSION, 1, 10)
