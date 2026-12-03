@@ -662,7 +662,8 @@ On the destination, Entorhinal first calls `cut.takeover {cutId, author,
 manifestSha256, sealedKey}` with the source's box ID as `author` and the pair
 from `sealed`. An unknown scheme or a legacy 80-byte unprefixed key is refused
 with `invalid_request` (`detail.field: "sealedKey"`) and a message to update this
-computer. The refusal is terminal. A valid call records the receiver row. Using
+computer. The refusal is a Stop: retrying the same move can't succeed until
+this computer runs a build that knows the scheme. A valid call records the receiver row. Using
 `sealedKey` on this computer's own source cut refuses
 `hub_cut_step_unavailable` before any hub lookup. Repeat the same four fields
 on a retry. The reply is `{takeover, index,
