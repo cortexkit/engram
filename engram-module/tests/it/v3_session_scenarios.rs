@@ -2127,6 +2127,7 @@ fn session_trim_plane_two_refuses_without_cloud_changes_real_worker() {
         let mut take=params;take["confirm"]=true.into();
         assert_eq!(rpc(&mut device._operator,device._operator_route,201,"session.force_take",take).await["result"]["leaseState"],"active");
         let client=tokio::task::block_in_place(||device.client(&worker,account));
+        engram_module::install_tls_provider();
         let snapshot=|| {
             let response=reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build().unwrap()
                 .get(format!("{}/a/{}/state",worker.base_url(),hex(&account)))

@@ -2635,6 +2635,13 @@ fn slow_setup_diagnostic(response: &HttpResponse) -> Option<String> {
     ))
 }
 
+/// Pooled transport for tests that deliberately exercise socket reuse.
+pub fn pooled_local_http_client() -> reqwest::blocking::ClientBuilder {
+    // Reqwest's rustls feature carries no provider, even for HTTP clients.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    Client::builder().no_proxy()
+}
+
 /// HTTP transport for local-runtime tests, including raw route probes.
 /// Production clients deliberately do not use this builder.
 pub fn local_http_client() -> reqwest::blocking::ClientBuilder {
@@ -2646,8 +2653,7 @@ pub fn local_http_client() -> reqwest::blocking::ClientBuilder {
         reqwest::header::CONNECTION,
         reqwest::header::HeaderValue::from_static("close"),
     );
-    Client::builder()
-        .no_proxy()
+    pooled_local_http_client()
         .default_headers(headers)
         // Zero idle capacity discards a socket after its response, even when
         // workerd omits the Connection: close response header.

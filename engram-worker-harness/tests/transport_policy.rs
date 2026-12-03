@@ -43,8 +43,8 @@ fn local_test_clients_use_the_shared_transport_builder() {
         &root.parent().unwrap().join("engram-worker/tests"),
         &mut sites,
     );
-    // The one permitted construction is `local_http_client` itself; its
-    // no-reuse behaviour is checked by the test below rather than by text.
+    // All clients are constructed in the harness; the no-reuse behaviour
+    // of `local_http_client` is checked by the test below rather than by text.
     let builder_file = root.join("src").join("lib.rs").display().to_string();
     assert!(
         sites.len() == 1 && sites[0].starts_with(&format!("{builder_file}:")),
@@ -131,8 +131,7 @@ fn the_shared_client_opens_a_new_connection_for_every_request() {
         "every request must ask the server to close: {heads:#?}"
     );
 
-    let pooled = reqwest::blocking::Client::builder()
-        .no_proxy()
+    let pooled = engram_worker_harness::pooled_local_http_client()
         .timeout(timeout)
         .build()
         .unwrap();

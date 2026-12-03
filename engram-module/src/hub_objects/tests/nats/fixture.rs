@@ -33,6 +33,7 @@ impl Federation {
     }
 
     pub(crate) async fn launch_with_leaf_max_payload(max_payload: usize) -> Self {
+        engram_module::install_tls_provider();
         let executable =
             std::env::var_os("ENGRAM_NATS_SERVER").unwrap_or_else(|| "nats-server".into());
         let version = Command::new(&executable)

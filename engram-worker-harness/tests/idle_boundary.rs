@@ -1,6 +1,5 @@
 //! On-demand transport experiment; no account, DO mutation, or injected failure.
-use engram_worker_harness::{runtime_or_skip, WorkerHarness};
-use reqwest::blocking::Client;
+use engram_worker_harness::{pooled_local_http_client, runtime_or_skip, WorkerHarness};
 use std::time::Duration;
 
 #[test]
@@ -80,7 +79,7 @@ fn refused_body_bearing_posts_do_not_lose_transport() {
     // ENGRAM_REFUSAL_POOLED deliberately enables client socket reuse to
     // reproduce the refused-body reset; normal runs use the no-reuse builder.
     let builder = if std::env::var_os("ENGRAM_REFUSAL_POOLED").is_some() {
-        Client::builder().no_proxy()
+        pooled_local_http_client()
     } else {
         engram_worker_harness::local_http_client()
     };
