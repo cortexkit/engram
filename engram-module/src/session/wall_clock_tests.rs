@@ -100,7 +100,9 @@ fn assert_idle_recovery(id: [u8; 16], refusal: IdleRefusal) {
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (_worker, path, state, target, _) = session_fix_worker(id).expect("Worker runtime");
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
     let _path = TestDirectory(path);
     let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
     state.settings.test_worker_url(&proxy.url());

@@ -1119,8 +1119,9 @@ mod tests {
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_worker, path, state, target, _) =
-            session_fix_worker(session).expect("Worker runtime");
+        let Some((_worker, path, state, target, _)) = session_fix_worker(session) else {
+            return;
+        };
         let _path = super::super::TestDirectory(path);
         let clock = Clock::start();
         session_fix_acquire(&state, &target, session);

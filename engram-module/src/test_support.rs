@@ -2742,7 +2742,9 @@ pub(crate) fn v3_verification_after_expiry(foreign_holder: bool) {
     }
     let _reset = Reset;
     let _kdf = crate::test_support::kdf();
-    let _serial = SESSION_FIX_TESTS.lock().unwrap();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [if foreign_holder { 0xda } else { 0xdb }; 16];
     let Some((worker, path, state, target, params)) = session_v3_worker(session) else {
         return;
@@ -2862,7 +2864,9 @@ pub(crate) fn f1_pending_cas(session: [u8; 16]) -> Option<F1PendingCas> {
 }
 
 pub(crate) fn f1_token_collision_remints(deleting: bool) {
-    let _serial = SESSION_FIX_TESTS.lock().unwrap();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [if deleting { 0xe8 } else { 0xe7 }; 16];
     let Some((worker, _path, state, _target, params)) = session_v3_worker(session) else {
         return;

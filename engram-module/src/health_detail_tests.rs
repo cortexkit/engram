@@ -101,10 +101,8 @@ fn backed_up(age: u64) -> HealthSnapshot {
 #[test]
 fn repo_over_backup_limit_health_sentence_and_metrics() {
     let mut budget = repo_budget::RepoBudget::default();
-    let id = repos::entry_id(
-        std::path::Path::new("/projects/broca"),
-        ".cortexkit/internal-docs",
-    );
+    let checkout = std::env::current_dir().unwrap().join("broca");
+    let id = repos::entry_id(&checkout, ".cortexkit/internal-docs");
     budget.skipped.insert(id, (73_253, true));
     let mut snap = backed_up(60);
     snap.repo_limit_skips = budget.skips(&Default::default(), 65_484);
