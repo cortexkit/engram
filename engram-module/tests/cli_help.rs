@@ -51,7 +51,11 @@ fn example_bin(package: &str, name: &str) -> PathBuf {
 
 #[test]
 fn ck_engram_help_names_every_option_and_refuses_unknown() {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_ck-engram"));
+    // Run under the staged `ckdev-` name: the production name is reserved for
+    // the installed module.
+    let bin = PathBuf::from(cortexkit_test_support::ckdev_binary(env!(
+        "CARGO_BIN_EXE_ck-engram"
+    )));
     let (code, stdout, _) = run(&bin, &["--help"]);
     assert_eq!(code, 0, "--help exits 0");
     assert!(stdout.contains("--subc"), "--help names --subc:\n{stdout}");
@@ -99,7 +103,9 @@ fn ck_engram_manifest_prints_registration_manifest_offline() {
     // timeout, expecting the registration manifest on stdout and exit 0 with
     // no store, network, vault or daemon contact. The child runs with a
     // cleared environment, so the module id falls back to its default.
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_ck-engram"));
+    let bin = PathBuf::from(cortexkit_test_support::ckdev_binary(env!(
+        "CARGO_BIN_EXE_ck-engram"
+    )));
     let output = Command::new(&bin)
         .arg("--manifest")
         .env_clear()
