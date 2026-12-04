@@ -196,12 +196,12 @@ pub(crate) async fn handle_control_request(
             ModuleControlResponse::RouteBindAck {}
         }
         ModuleControlRequest::HealthCheck {} => {
-            let (status, detail, metrics) = state.health_report();
+            let (status, detail, metrics, summary) = state.health_report_with_summary();
             ModuleControlResponse::HealthCheck {
                 status,
                 detail: Some(detail),
                 metrics: Some(metrics),
-                summary: None,
+                summary,
             }
         }
     };

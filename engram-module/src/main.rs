@@ -115,6 +115,7 @@ pub(crate) const READY_CORR: u64 = 2;
 pub(crate) const EGRESS_BUFFER: usize = 64;
 
 pub(crate) fn main() -> Result<(), ModuleError> {
+    let process_started_at = std::time::Instant::now();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Protect the main thread before startup work: it must not be open to
     // same-user programs. A failure stops the module with an error.
@@ -138,9 +139,9 @@ pub(crate) fn main() -> Result<(), ModuleError> {
         engram_core::restore::cache_restore_umask(mask.bits());
     }
 
-    run_to_completion(async {
+    run_to_completion(async move {
         let config = ModuleConfig::from_env()?;
-        run(config).await
+        run(config, process_started_at).await
     })
 }
 
@@ -173,13 +174,16 @@ where
     result
 }
 
-pub(crate) async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
+pub(crate) async fn run(
+    config: ModuleConfig,
+    process_started_at: std::time::Instant,
+) -> Result<(), ModuleError> {
     let stream = connect_to_subc(&config.connection_file_path).await?;
     let (mut read_half, write_half) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
     let writer = tokio::spawn(drain_writer(write_half, rx));
 
-    let loop_result = module_loop(&mut read_half, tx.clone(), &config).await;
+    let loop_result = module_loop(&mut read_half, tx.clone(), &config, process_started_at).await;
     outgoing::close();
     drop(tx);
     let writer_result = finish_egress(writer, shutdown_budget_remaining()).await;
@@ -239,6 +243,7 @@ pub(crate) async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
     config: &ModuleConfig,
+    process_started_at: std::time::Instant,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
@@ -309,6 +314,7 @@ where
         #[cfg(test)]
         verify_cloud_override: Default::default(),
         health_cache: Default::default(),
+        process_started_at: tokio::time::Instant::from_std(process_started_at),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),

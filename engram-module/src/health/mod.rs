@@ -7,6 +7,12 @@ pub(crate) use status::*;
 use crate::*;
 
 const HEALTH_DETAIL_LIMIT: usize = 160;
+/// Normal post-restart recovery is healthy only inside this monotonic window;
+/// beyond it, an unfinished recovery must be visible as a degraded problem.
+pub(crate) const STARTING_UP_HEALTH_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
+pub(crate) const STARTING_UP_HEALTH_SUMMARY: &str =
+    "Starting up: session backup resumes in a few minutes.";
 
 // Declaration order is display order, not the precedence for classifying a session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -794,7 +800,17 @@ impl EngramState {
     /// Health answers from the cached snapshot and in-memory state only: no store,
     /// keystore, or config I/O. Degraded service is reported without asking
     /// the supervisor to restart a responsive module or interrupt an upload.
+    #[cfg(test)]
     pub(crate) fn health_report(&self) -> (HealthStatus, String, serde_json::Value) {
+        let (status, detail, metrics, _) = self.health_report_with_summary();
+        (status, detail, metrics)
+    }
+
+    /// Health together with the optional plain-language summary carried by a
+    /// module-control health response.
+    pub(crate) fn health_report_with_summary(
+        &self,
+    ) -> (HealthStatus, String, serde_json::Value, Option<String>) {
         let mut snap = self
             .health_cache
             .read()
@@ -815,6 +831,7 @@ impl EngramState {
             journal.sizes = None;
             journal.error = Some(error.clone());
         }
+        let mut session_non_recovery_problem = false;
         if snap.local_sessions_only {
             snap.session_backup = SessionBackupStatus::default();
             snap.session_phases.clear();
@@ -828,6 +845,22 @@ impl EngramState {
                 !snap.session_backup.held_elsewhere.contains(id)
                     && !progress.held_elsewhere.contains(id)
             });
+            let is_held_elsewhere = |id: &[u8; 16]| {
+                snap.session_backup.held_elsewhere.contains(id)
+                    || progress.held_elsewhere.contains(id)
+            };
+            // A lease wait or verification takes display precedence over an error
+            // for the same session. Check the raw progress as well so a hidden
+            // error cannot be mistaken for normal recovery.
+            session_non_recovery_problem = progress
+                .upload_errors
+                .iter()
+                .chain(&progress.renewal_errors)
+                .any(|id| !is_held_elsewhere(id))
+                || snap.session_backup.blocked.iter().any(|(id, blocker)| {
+                    matches!(blocker, SessionBackupBlocker::RenewalOverdue)
+                        && !is_held_elsewhere(id)
+                });
         }
         let session_backup_blocked = snap.session_backup.lease_read_failed
             || snap
@@ -891,7 +924,7 @@ impl EngramState {
         let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();
         let ambiguities = self.restore_recovery_ambiguity_detail();
-        let status = if recovery_pending.is_none()
+        let otherwise_healthy = recovery_pending.is_none()
             && ambiguities.is_empty()
             && sweep_halted.is_none()
             && !snap.capture_halted
@@ -909,15 +942,37 @@ impl EngramState {
             && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
-            && !session_backup_blocked
             && snap.descriptor_rejections.is_empty()
             && !absent_sources_degrade_health(&snap.absent_sources)
             && snap.refused_exclusions.is_empty()
             && snap.repo_limit_skips.is_empty()
             && readiness_refusal.is_none()
             && config_error.is_none()
-            && self.catalog_write_error.is_none()
-        {
+            && self.catalog_write_error.is_none();
+        let recovering = snap.session_phases.keys().any(|phase| {
+            matches!(
+                phase,
+                SessionBackupPhase::WaitingForPreviousLease
+                    | SessionBackupPhase::VerifyingHistory
+                    | SessionBackupPhase::FinishingRecovery
+            )
+        });
+        let recovery_phases_only = snap.session_phases.keys().all(|phase| {
+            matches!(
+                phase,
+                SessionBackupPhase::WaitingForPreviousLease
+                    | SessionBackupPhase::VerifyingHistory
+                    | SessionBackupPhase::Uploading
+                    | SessionBackupPhase::FinishingRecovery
+            )
+        });
+        let starting_up = otherwise_healthy
+            && self.process_started_at.elapsed() < STARTING_UP_HEALTH_WINDOW
+            && recovering
+            && recovery_phases_only
+            && !session_non_recovery_problem
+            && !snap.session_backup.lease_read_failed;
+        let status = if otherwise_healthy && (!session_backup_blocked || starting_up) {
             HealthStatus::Ok
         } else {
             HealthStatus::Degraded
@@ -1043,7 +1098,12 @@ impl EngramState {
         metrics["readinessRefused"] = json!(readiness_refusal);
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         metrics["restoreCleanupPending"] = self.restore_cleanup_pending_json();
-        (status, detail, metrics)
+        (
+            status,
+            detail,
+            metrics,
+            starting_up.then(|| STARTING_UP_HEALTH_SUMMARY.to_owned()),
+        )
     }
 
     /// Fold one durable publish transition into the health snapshot. The publish

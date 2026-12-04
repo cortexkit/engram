@@ -98,6 +98,21 @@ fn backed_up(age: u64) -> HealthSnapshot {
     }
 }
 
+fn recovering_after_restart() -> EngramState {
+    let state = EngramState::default();
+    let mut backup = backed_up(0);
+    backup.last_publish_unix = Some(session_wall_now_ms() / 1000);
+    backup.computed_at = Some(std::time::Instant::now());
+    *state.health_cache.write().unwrap() = backup;
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .previous_lease_waits
+        .insert([0x51; 16]);
+    state
+}
+
 #[test]
 fn repo_over_backup_limit_health_sentence_and_metrics() {
     let mut budget = repo_budget::RepoBudget::default();
@@ -324,6 +339,82 @@ fn other_blockers_use_plain_words() {
     assert_eq!(summary(&backup), "Session backup is blocked.");
 }
 
+#[tokio::test(start_paused = true)]
+async fn normal_recovery_starting_up_reads_ok_and_keeps_phase_detail() {
+    let state = recovering_after_restart();
+
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(summary.as_deref(), Some(STARTING_UP_HEALTH_SUMMARY));
+    assert_eq!(
+        detail,
+        "1 session waiting for the previous lease to expire."
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn normal_recovery_starting_up_expires_after_ten_minutes() {
+    let state = recovering_after_restart();
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(summary.as_deref(), Some(STARTING_UP_HEALTH_SUMMARY));
+
+    tokio::time::advance(STARTING_UP_HEALTH_WINDOW + std::time::Duration::from_secs(1)).await;
+
+    let (status, later_detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Degraded, "{later_detail}");
+    assert_eq!(summary, None);
+    assert_eq!(later_detail, detail);
+}
+
+#[test]
+fn normal_recovery_starting_up_with_upload_error_stays_degraded() {
+    let state = recovering_after_restart();
+    // The wait takes detail precedence for this session, but its upload error
+    // must still prevent the recovery-only starting-up state.
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .upload_errors
+        .insert([0x51; 16]);
+
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(summary, None);
+}
+
+#[test]
+fn normal_recovery_starting_up_with_publish_failure_stays_degraded() {
+    let state = recovering_after_restart();
+    state.health_cache.write().unwrap().last_publish_failure = Some(storage_failure());
+
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(summary, None);
+    assert!(
+        detail.contains("waiting for the previous lease to expire"),
+        "{detail}"
+    );
+    assert!(detail.contains("account storage limit reached"), "{detail}");
+}
+
+#[test]
+fn steady_state_has_no_starting_up_summary() {
+    let state = recovering_after_restart();
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .previous_lease_waits
+        .clear();
+
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(summary, None);
+    assert_eq!(detail, "Backed up less than a minute ago.");
+}
+
 #[test]
 fn session_backup_wait_degrades_health_with_a_plain_sentence() {
     let state = EngramState::default();
@@ -364,8 +455,9 @@ fn session_upload_detail_names_untracked_takeover_recovery() {
     let store = state.store.as_ref().unwrap();
     let uploading = state.track_session_phase([1; 16], SessionPhase::Uploading);
     state.refresh_health_cache();
-    let (status, detail, _) = state.health_report();
+    let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(summary, None);
     assert_eq!(detail, "1 session uploading.");
 
     for session in [[2; 16], [3; 16]] {
@@ -386,16 +478,18 @@ fn session_upload_detail_names_untracked_takeover_recovery() {
         store.append_session_wal(session, b"pending bytes").unwrap();
     }
     state.refresh_health_cache();
-    let (status, detail, _) = state.health_report();
-    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(summary.as_deref(), Some(STARTING_UP_HEALTH_SUMMARY));
     assert_eq!(
         detail,
         "1 session uploading. 2 sessions finishing recovery."
     );
 
     let verifying = state.track_session_phase([2; 16], SessionPhase::Verifying);
-    let (status, detail, _) = state.health_report();
-    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(summary.as_deref(), Some(STARTING_UP_HEALTH_SUMMARY));
     assert_eq!(
         detail,
         "1 session verifying history. 1 session uploading. 1 session finishing recovery."
@@ -456,7 +550,9 @@ fn session_health_compacts_overflowing_phases_without_hiding_any() {
 #[test]
 fn session_backup_health_ignores_foreign_holders_but_not_local_backlog() {
     use engram_store::{LeaseLossCause, LeasePubOk, LeaseRow, LeaseState};
-    let (path, state) = crate::test_support::ceremony_test_state();
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.process_started_at =
+        tokio::time::Instant::now() - STARTING_UP_HEALTH_WINDOW - std::time::Duration::from_secs(1);
     let store = state.store.as_ref().unwrap();
     let add_backlog = |session| {
         store

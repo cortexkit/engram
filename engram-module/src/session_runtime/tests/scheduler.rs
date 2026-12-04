@@ -1216,7 +1216,10 @@ fn restart_health_drops_previous_lease_waits_once_this_process_holds_the_lease_r
     cloud::SESSION_TEST_NOW_MS.set(Some(start + 58_000));
     let mut scheduler = SessionWriterScheduler::default();
     state.session_writer_scheduler_tick(&target, &mut scheduler);
-    let waiting = state.health_report().1;
+    state.record_capture_failure_gate_evaluation(false);
+    let (waiting_status, waiting, _, waiting_summary) = state.health_report_with_summary();
+    assert_eq!(waiting_status, HealthStatus::Ok, "{waiting}");
+    assert_eq!(waiting_summary.as_deref(), Some(STARTING_UP_HEALTH_SUMMARY));
     assert!(
         waiting.contains("2 sessions waiting for the previous lease to expire"),
         "{waiting}"

@@ -1129,7 +1129,7 @@ pub(crate) async fn production_startup_result(
         module_id: DEFAULT_MODULE_ID.into(),
     };
 
-    module_loop(&mut module_side, writer, &config).await
+    module_loop(&mut module_side, writer, &config, std::time::Instant::now()).await
 }
 
 pub(crate) async fn drive_production_startup(
@@ -2299,6 +2299,7 @@ pub(crate) fn ceremony_test_state_at(
             capture_environment_derivations: Default::default(),
             verify_cloud_override: Default::default(),
             health_cache: Default::default(),
+            process_started_at: tokio::time::Instant::now(),
             capture_failure_gate: Default::default(),
             in_flight_ops: Default::default(),
             session_lane: Default::default(),
