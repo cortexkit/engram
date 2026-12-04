@@ -36,6 +36,48 @@ pub(crate) fn wants_version(args: &[OsString]) -> bool {
     args.iter().any(|arg| arg == "--version")
 }
 
+/// The `--version` line: `ck-engram <version> (<12-hex commit>)`, so release
+/// tooling and fresh-install logs can tell which build is running. The commit
+/// is the 12-character prefix of the
+/// `ENGRAM_BUILD_REV` stamp build.rs read at compile time (from git, or from
+/// `CK_REMOTE_SOURCE_COMMIT` where git could not see a repository). Any tree
+/// state other than `clean` keeps a `-dirty` mark instead of dropping the
+/// commit: the running code may differ from the commit (a dirty tree, or a
+/// `.git`-less remote copy whose tree state is unknown), and the mark says
+/// so. With no stamped commit the line is the bare version, as before.
+pub(crate) fn version_line() -> String {
+    format_version(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("ENGRAM_BUILD_REV"),
+        option_env!("ENGRAM_BUILD_TREE"),
+    )
+}
+
+/// Pure form of [`version_line`] so unit tests can cover every stamp state
+/// without rebuilding. Only the stamp contract build.rs writes — exactly 40
+/// lowercase hex characters — prints a commit; anything else prints the bare
+/// version rather than a made-up one, so the output always matches
+/// `ck-engram <version>[ (<12-hex>[-dirty])]`.
+pub(crate) fn format_version(
+    pkg_version: &str,
+    revision: Option<&str>,
+    tree: Option<&str>,
+) -> String {
+    let short = revision
+        .filter(|revision| {
+            revision.len() == 40
+                && revision
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .map(|revision| &revision[..12]);
+    match short {
+        Some(short) if tree == Some("clean") => format!("ck-engram {pkg_version} ({short})"),
+        Some(short) => format!("ck-engram {pkg_version} ({short}-dirty)"),
+        None => format!("ck-engram {pkg_version}"),
+    }
+}
+
 /// Whether any argument asks for the module manifest. Checked before any
 /// store, network or daemon contact so `ck daemon lint` can read the manifest offline.
 pub(crate) fn wants_manifest(args: &[OsString]) -> bool {
@@ -80,6 +122,48 @@ pub(crate) fn unknown_option(args: &[OsString]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_line_names_the_commit_and_keeps_the_dirty_mark() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            format_version("0.1.0", Some(sha), Some("clean")),
+            "ck-engram 0.1.0 (0123456789ab)"
+        );
+        assert_eq!(
+            format_version("0.1.0", Some(sha), Some("dirty")),
+            "ck-engram 0.1.0 (0123456789ab-dirty)"
+        );
+        // A `.git`-less remote copy stamps the fallback commit with no tree
+        // state; like any state other than `clean` it keeps the dirty mark.
+        assert_eq!(
+            format_version("0.1.0", Some(sha), None),
+            "ck-engram 0.1.0 (0123456789ab-dirty)"
+        );
+        assert_eq!(format_version("0.1.0", None, None), "ck-engram 0.1.0");
+        assert_eq!(
+            format_version("0.1.0", None, Some("clean")),
+            "ck-engram 0.1.0"
+        );
+    }
+
+    #[test]
+    fn version_line_prints_no_commit_for_a_malformed_stamp() {
+        // Too short, non-hex, uppercase, and non-ASCII all mean the stamp is
+        // not a commit: print the bare version, never a made-up one.
+        for revision in [
+            "abc123",
+            "0123456789ab0123456789ab0123456789abxx",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+            "\u{e9}90123456789abcdef0123456789abcdef0123456",
+        ] {
+            assert_eq!(
+                format_version("0.1.0", Some(revision), Some("clean")),
+                "ck-engram 0.1.0",
+                "malformed stamp must print no commit: {revision:?}"
+            );
+        }
+    }
 
     #[test]
     fn manifest_is_an_accepted_option() {

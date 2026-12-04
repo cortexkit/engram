@@ -145,7 +145,12 @@ case "$suite" in
     cargo build -p engram-module --locked
     out="$(cargo run -q -p engram-module --locked -- --version)"
     echo "probe: $out"
-    [ "$out" = 'ck-engram 0.1.0' ] || { echo 'version probe contract violated' >&2; exit 1; }
+    # Expected format: `ck-engram 0.1.0 (<12-hex commit>)`, the bare version
+    # when the build stamped no commit, with `-dirty` kept when the tree was
+    # not clean.
+    if ! printf '%s\n' "$out" | grep -Eq '^ck-engram 0\.1\.0( \([0-9a-f]{12}(-dirty)?\))?$'; then
+      echo 'version probe contract violated' >&2; exit 1
+    fi
     args=()
     if [ "$mode" = fast ]; then args=(--skip tests::fold_scale_worker::); fi
     skip_args=()

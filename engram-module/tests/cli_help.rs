@@ -96,6 +96,62 @@ fn ck_engram_help_names_every_option_and_refuses_unknown() {
 }
 
 #[test]
+fn ck_engram_version_names_the_build_commit() {
+    // Run under the staged `ckdev-` name: the production name is reserved for
+    // the installed module.
+    let bin = cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram"));
+    let (code, stdout, _) = run(&bin, &["--version"]);
+    assert_eq!(code, 0, "--version exits 0");
+    // Expected format: `ck-engram 0.1.0 (<12-hex commit>)`, the bare version
+    // when the build stamped no commit, with `-dirty` kept when the tree was
+    // not clean. The child runs with a cleared environment, but the commit is
+    // stamped at compile time so clearing changes nothing.
+    let version = env!("CARGO_PKG_VERSION");
+    assert_version_shape(&stdout, version);
+    match option_env!("ENGRAM_BUILD_REV") {
+        Some(revision) => assert!(
+            stdout.contains(&revision[..12]),
+            "the stamped commit must appear in --version output:\n{stdout}"
+        ),
+        None => assert_eq!(
+            stdout,
+            format!("ck-engram {version}\n"),
+            "with no stamped commit --version prints the bare version"
+        ),
+    }
+}
+
+/// Check the `--version` line against
+/// `^ck-engram \d+\.\d+\.\d+( \([0-9a-f]{12}(-dirty)?\))?\n$` without a
+/// regex dependency: exactly one line, the bare version plus an optional
+/// `(<12-hex>[-dirty])` suffix.
+fn assert_version_shape(stdout: &str, version: &str) {
+    assert!(stdout.ends_with('\n'), "--version ends with a newline");
+    let body = stdout.strip_suffix('\n').unwrap();
+    assert!(
+        !body.contains('\n'),
+        "--version prints exactly one line:\n{stdout}"
+    );
+    let rest = body
+        .strip_prefix(&format!("ck-engram {version}"))
+        .unwrap_or_else(|| panic!("--version starts with the package version:\n{stdout}"));
+    if rest.is_empty() {
+        return;
+    }
+    let inner = rest
+        .strip_prefix(" (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("the commit suffix is `(<12-hex>[-dirty])`:\n{stdout}"));
+    let hex = inner.strip_suffix("-dirty").unwrap_or(inner);
+    assert_eq!(hex.len(), 12, "the commit is 12 hex characters:\n{stdout}");
+    assert!(
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "the commit is lowercase hex:\n{stdout}"
+    );
+}
+
+#[test]
 fn ck_engram_manifest_prints_registration_manifest_offline() {
     // `ck daemon lint` runs `<program> --manifest` with stdin closed and a
     // timeout, expecting the registration manifest on stdout and exit 0 with

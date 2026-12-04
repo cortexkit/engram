@@ -129,10 +129,11 @@ pub(crate) fn main() {
         eprintln!("ck-engram: unknown option `{unknown}`");
         std::process::exit(2);
     }
-    // `ck-engram --version` prints one line and exits 0 before any runtime
+    // `ck-engram --version` prints one line — the version plus the 12-hex
+    // build commit when the build stamped one — and exits 0 before any runtime
     // setup, so test harnesses can check the binary's version without a daemon.
     if cli::wants_version(&args) {
-        println!("ck-engram {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", cli::version_line());
         std::process::exit(0);
     }
     // `ck-engram --manifest` prints the registration manifest as one JSON

@@ -52,25 +52,53 @@ fn main() {
         println!("cargo:rerun-if-changed={}", workspace.join(path).display());
     }
 
-    let Some(revision) = git(&manifest_dir, &["rev-parse", "HEAD"]) else {
-        return;
-    };
-    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // Remote build servers copy the tree without `.git`, so git has no answer
+    // there. Re-run when the fallback changes, whatever git says.
+    println!("cargo:rerun-if-env-changed=CK_REMOTE_SOURCE_COMMIT");
+    let git_revision = git(&manifest_dir, &["rev-parse", "HEAD"])
+        .filter(|revision| revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let Some(revision) = git_revision {
+        // A dirty tree runs code HEAD does not describe, so the build is stamped
+        // dirty and provenance reports no commit for it rather than attributing it
+        // to HEAD. Status runs without optional locks so it does not refresh the
+        // watched index and trigger another build.
+        let Some(status) = git(
+            &manifest_dir,
+            &["--no-optional-locks", "status", "--porcelain"],
+        ) else {
+            return;
+        };
+        let tree = if status.is_empty() { "clean" } else { "dirty" };
+        println!("cargo:rustc-env=ENGRAM_BUILD_REV={revision}");
+        println!("cargo:rustc-env=ENGRAM_BUILD_TREE={tree}");
         return;
     }
-    // A dirty tree runs code HEAD does not describe, so the build is stamped
-    // dirty and provenance reports no commit for it rather than attributing it
-    // to HEAD. Status runs without optional locks so it does not refresh the
-    // watched index and trigger another build.
-    let Some(status) = git(
-        &manifest_dir,
-        &["--no-optional-locks", "status", "--porcelain"],
-    ) else {
-        return;
-    };
-    let tree = if status.is_empty() { "clean" } else { "dirty" };
-    println!("cargo:rustc-env=ENGRAM_BUILD_REV={revision}");
-    println!("cargo:rustc-env=ENGRAM_BUILD_TREE={tree}");
+    // Fall back to the source commit the `.git`-less copy was taken from. The
+    // tree state there is unknown and `git status` has no repository to ask,
+    // so no `ENGRAM_BUILD_TREE` is stamped: the existing mapping already
+    // treats any state other than `clean` as dirty, which declines the commit
+    // in provenance while `--version` still names it with a `-dirty` mark. A
+    // missing or malformed value leaves the build unstamped rather than
+    // attesting a commit the binary was not built from.
+    if let Some(revision) = remote_source_commit() {
+        println!("cargo:rustc-env=ENGRAM_BUILD_REV={revision}");
+    }
+}
+
+/// The source commit a remote build server took its `.git`-less tree copy
+/// from. The tree state there is unknown (the copy may carry edits the commit
+/// does not describe), so no `ENGRAM_BUILD_TREE` is stamped alongside it: the
+/// existing mapping already treats any state other than `clean` as dirty,
+/// which declines the commit in provenance while `--version` still names it
+/// with a `-dirty` mark.
+fn remote_source_commit() -> Option<String> {
+    let value = std::env::var("CK_REMOTE_SOURCE_COMMIT").ok()?;
+    let commit = value.trim().to_ascii_lowercase();
+    if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(commit)
+    } else {
+        None
+    }
 }
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {
