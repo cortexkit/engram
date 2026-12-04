@@ -5943,6 +5943,8 @@ async fn session_door_participant_child() {
         protocol_ver: PROTOCOL_VERSION,
         control_ops: None,
         launch_nonce: Some(nonce.value().into()),
+        module_capabilities: None,
+        resume_token: None,
     };
     write_frame(
         &mut connection,

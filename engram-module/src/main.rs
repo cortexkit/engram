@@ -507,6 +507,8 @@ pub(crate) fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(control_ops),
         launch_nonce: None,
+        module_capabilities: None,
+        resume_token: None,
     }
 }
 
@@ -876,6 +878,8 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // The person-facing name the apps show where engram holds a grant.
     .display_name(Some("Backup and Restore".into()))
     .expect("the static display name is valid")
+    .module_name(Some("Engram".into()))
+    .expect("the static module name is valid")
     .provides(vec![ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
         transport: subc_protocol::manifest::InternalTransport::Bulk,

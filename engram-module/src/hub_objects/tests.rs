@@ -1,3 +1,4 @@
+mod dial;
 pub(crate) mod nats;
 
 use std::sync::Arc;

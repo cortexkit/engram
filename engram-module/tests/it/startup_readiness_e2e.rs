@@ -287,6 +287,7 @@ async fn health_after_readiness_reply(
             status,
             detail,
             metrics,
+            ..
         } => (status, detail.unwrap_or_default(), metrics),
         other => panic!("health.check answered with {other:?}"),
     }

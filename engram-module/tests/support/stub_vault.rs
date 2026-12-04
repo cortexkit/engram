@@ -286,6 +286,8 @@ impl StubVault {
             protocol_ver: PROTOCOL_VERSION,
             control_ops: None,
             launch_nonce: None,
+            module_capabilities: None,
+            resume_token: None,
         };
         let frame = Frame::build(
             FrameType::Hello,
@@ -446,6 +448,7 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<VaultState>>) {
                             status: HealthStatus::Ok,
                             detail: None,
                             metrics: None,
+                            summary: None,
                         })
                         .unwrap()
                     }

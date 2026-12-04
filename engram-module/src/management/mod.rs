@@ -201,6 +201,7 @@ pub(crate) async fn handle_control_request(
                 status,
                 detail: Some(detail),
                 metrics: Some(metrics),
+                summary: None,
             }
         }
     };

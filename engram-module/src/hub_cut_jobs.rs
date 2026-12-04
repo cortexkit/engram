@@ -96,7 +96,7 @@ pub(crate) fn own_box_id(state: &EngramState) -> DoorResult<[u8; 16]> {
                 .await
                 .map_err(|_| unavailable())?;
             let options =
-                cortexkit_bus_client::BusClientOptions::new("engram").map_err(|_| unavailable())?;
+                crate::hub_objects::nats::bus_client_options().map_err(|_| unavailable())?;
             let bus = cortexkit_bus_client::BusClient::connect(consumer, options)
                 .await
                 .map_err(|_| unavailable())?;

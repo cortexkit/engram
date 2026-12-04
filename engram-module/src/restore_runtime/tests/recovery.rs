@@ -1776,6 +1776,7 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
         status,
         detail,
         metrics,
+        ..
     } = serde_json::from_slice(&reply.body).unwrap()
     else {
         panic!("health reply")

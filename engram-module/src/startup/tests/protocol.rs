@@ -58,6 +58,13 @@ fn manifest_declares_hub_cuts() {
     );
 }
 
+#[test]
+fn manifest_declares_module_and_display_names() {
+    let wire = serde_json::to_value(manifest("engram")).unwrap();
+    assert_eq!(wire["module_name"], json!("Engram"));
+    assert_eq!(wire["display_name"], json!("Backup and Restore"));
+}
+
 /// The manifest's provenance must carry only facts this binary can vouch
 /// for. The expected schema version comes from a real store migrated to
 /// head, not from the migration list the implementation reads, so a

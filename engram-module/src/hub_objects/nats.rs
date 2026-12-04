@@ -47,9 +47,17 @@ enum Connection {
     Direct(async_nats::Client),
 }
 
+pub(crate) fn bus_client_options() -> Result<BusClientOptions, cortexkit_bus_client::Error> {
+    let mut options = BusClientOptions::new("engram")?;
+    // Engram already retries hub connections when moving sessions between
+    // computers. Don't let the NATS client add a minute to each attempt.
+    options.startup_grace = Duration::ZERO;
+    Ok(options)
+}
+
 impl NatsHubObjects {
     pub(crate) async fn connect(consumer: Arc<SubcConsumer>) -> Result<Self, HubError> {
-        let options = BusClientOptions::new("engram").map_err(map_connection)?;
+        let options = bus_client_options().map_err(map_connection)?;
         let hub = HubClient::connect(consumer, options)
             .await
             .map_err(map_connection)?;
