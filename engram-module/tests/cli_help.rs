@@ -6,7 +6,7 @@
 //! cleared environment so no registration variables leak into the child.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn run(bin: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(bin)
@@ -59,6 +59,10 @@ fn ck_engram_help_names_every_option_and_refuses_unknown() {
         stdout.contains("--version"),
         "--help names --version:\n{stdout}"
     );
+    assert!(
+        stdout.contains("--manifest"),
+        "--help names --manifest:\n{stdout}"
+    );
     assert!(stdout.contains("--help"), "--help names --help:\n{stdout}");
     assert!(stdout.contains("-h"), "--help names -h:\n{stdout}");
     assert!(
@@ -87,6 +91,67 @@ fn ck_engram_help_names_every_option_and_refuses_unknown() {
         !stderr.contains("Message("),
         "missing --subc is a plain sentence, not Debug:\n{stderr}"
     );
+}
+
+#[test]
+fn ck_engram_manifest_prints_registration_manifest_offline() {
+    // `ck daemon lint` runs `<program> --manifest` with stdin closed and a
+    // timeout, expecting the registration manifest on stdout and exit 0 with
+    // no store, network, vault or daemon contact. The child runs with a
+    // cleared environment, so the module id falls back to its default.
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_ck-engram"));
+    let output = Command::new(&bin)
+        .arg("--manifest")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn ck-engram --manifest");
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(code, 0, "--manifest exits 0: {stderr}");
+    assert!(stdout.ends_with('\n'), "--manifest ends with a newline");
+    // The binary crate keeps `manifest()` private, so the pinned unit tests
+    // in `startup::tests::protocol` are the source of truth for its exact
+    // value; here the key registration fields are asserted instead.
+    let manifest: subc_protocol::manifest::ModuleManifest =
+        serde_json::from_str(stdout.trim_end()).expect("--manifest prints a ModuleManifest");
+    let wire = serde_json::to_value(&manifest).expect("manifest serializes");
+    assert_eq!(wire["module_id"], serde_json::json!("engram"));
+    assert_eq!(
+        wire["protocol_ver"],
+        serde_json::json!(subc_protocol::PROTOCOL_VERSION)
+    );
+    assert_eq!(wire["module_name"], serde_json::json!("Engram"));
+    assert_eq!(
+        wire["display_name"],
+        serde_json::json!("Backup and Restore")
+    );
+    let provides = wire["capabilities"]["provides"]
+        .as_array()
+        .expect("capabilities.provides is an array");
+    assert!(
+        provides
+            .iter()
+            .any(|capability| capability == "operator-app/v1"),
+        "manifest declares operator-app/v1: {wire}"
+    );
+    let mut operations = Vec::new();
+    for role in wire["provides"].as_array().expect("provides is an array") {
+        if let Some(ops) = role.get("operations").and_then(|ops| ops.as_array()) {
+            for op in ops {
+                if let Some(name) = op.get("name").and_then(|name| name.as_str()) {
+                    operations.push(name.to_string());
+                }
+            }
+        }
+    }
+    for expected in ["backup.status", "backup.run", "restore.run"] {
+        assert!(
+            operations.iter().any(|name| name == expected),
+            "manifest declares {expected}: {operations:?}"
+        );
+    }
 }
 
 #[test]

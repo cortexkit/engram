@@ -16,6 +16,7 @@ Usage: ck-engram --subc <connection-file>
 Options:
   --subc <connection-file>  Path to the daemon-supplied connection file (also spelled --subc=<connection-file>)
   --version                 Print the binary version and exit
+  --manifest                Print the module manifest as JSON and exit
   --help, -h                Print this help and exit";
 
 /// Print the usage text to stdout. The caller exits 0 immediately after, so
@@ -35,10 +36,16 @@ pub(crate) fn wants_version(args: &[OsString]) -> bool {
     args.iter().any(|arg| arg == "--version")
 }
 
+/// Whether any argument asks for the module manifest. Checked before any
+/// store, network or daemon contact so `ck daemon lint` can read the manifest offline.
+pub(crate) fn wants_manifest(args: &[OsString]) -> bool {
+    args.iter().any(|arg| arg == "--manifest")
+}
+
 /// The first unknown option, if any.
 ///
 /// Accepted today are `--subc <file>`, `--subc=<file>`, `--version`,
-/// `--help` and `-h`. The value following a bare `--subc` belongs to that
+/// `--manifest`, `--help` and `-h`. The value following a bare `--subc` belongs to that
 /// flag even when it starts with a dash, so it is skipped here the same way
 /// the connection-file parser consumes it.
 pub(crate) fn unknown_option(args: &[OsString]) -> Option<String> {
@@ -50,7 +57,7 @@ pub(crate) fn unknown_option(args: &[OsString]) -> Option<String> {
             index += 2;
             continue;
         }
-        if arg == "--version" || arg == "--help" || arg == "-h" {
+        if arg == "--version" || arg == "--manifest" || arg == "--help" || arg == "-h" {
             index += 1;
             continue;
         }
@@ -68,4 +75,16 @@ pub(crate) fn unknown_option(args: &[OsString]) -> Option<String> {
         index += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_is_an_accepted_option() {
+        let args = vec![OsString::from("--manifest")];
+        assert!(wants_manifest(&args));
+        assert_eq!(unknown_option(&args), None);
+    }
 }

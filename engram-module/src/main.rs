@@ -135,6 +135,23 @@ pub(crate) fn main() {
         println!("ck-engram {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
+    // `ck-engram --manifest` prints the registration manifest as one JSON
+    // line and exits 0 before thread protection, the TLS provider and any
+    // store work, so `ck daemon lint` can read it offline with stdin closed.
+    // The value uses the same `manifest()` constructor and compact
+    // serialization the HELLO registration path sends.
+    if cli::wants_manifest(&args) {
+        match serde_json::to_string(&manifest(DEFAULT_MODULE_ID)) {
+            Ok(json) => {
+                println!("{json}");
+                std::process::exit(0);
+            }
+            Err(error) => {
+                eprintln!("ck-engram: manifest: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     if let Err(error) = real_main() {
         // Print through `Display`, never `Debug`, so a missing `--subc`
