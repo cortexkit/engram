@@ -2,8 +2,8 @@
 //!
 //! `--help` and `-h` print usage and exit 0 before anything is opened, and an
 //! unknown option is refused by name with exit 2. Building every core example
-//! in a test is slow, so this covers the preflight check, which is the
-//! example other tooling invokes.
+//! in a test is slow, so this covers only `catalog_check`, the catalog
+//! checker module owners run on their descriptors.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

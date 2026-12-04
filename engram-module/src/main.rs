@@ -130,7 +130,7 @@ pub(crate) fn main() {
         std::process::exit(2);
     }
     // `ck-engram --version` prints one line and exits 0 before any runtime
-    // setup, so harnesses can probe binary provenance without a daemon.
+    // setup, so test harnesses can check the binary's version without a daemon.
     if cli::wants_version(&args) {
         println!("ck-engram {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
