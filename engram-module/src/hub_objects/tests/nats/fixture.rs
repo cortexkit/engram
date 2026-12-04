@@ -71,13 +71,17 @@ impl Federation {
             "pub": {"allow": grant.publish, "deny": denies_for("publish")},
             "sub": {"allow": grant.subscribe, "deny": denies_for("subscribe")},
         }));
+        // A fixed file-store limit: left unset, nats-server reserves 75% of
+        // free disk, and the 4 GiB cut stream then fails to create on a CI
+        // runner whose disk is mostly build output ("insufficient storage
+        // resources available"). The tests write only a few megabytes.
         let hub = Server::spawn(
             &executable,
             &format!(
                 r#"
                 {}
                 listen: "127.0.0.1:-1"
-                jetstream {{ domain: hub }}
+                jetstream {{ domain: hub, max_file_store: 8GB }}
                 leafnodes {{ listen: "127.0.0.1:-1" }}
                 "#,
                 operator.config,
