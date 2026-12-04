@@ -550,6 +550,21 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
 /// Archive-specific refusals of the management surface, not cut methods.
 pub const ARCHIVE_MANAGEMENT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
+        code: "operator_carrier_required",
+        methods: &[
+            crate::archive::tickets::TICKET_OP,
+            crate::archive::ops::LIST_OP,
+            crate::archive::ops::READ_OP,
+            crate::archive::ops::DELETE_OP,
+            crate::archive::import::BEGIN_OP,
+            crate::archive::import::APPEND_OP,
+            crate::archive::import::STATUS_OP,
+            crate::archive::import::COMMIT_OP,
+        ],
+        meaning: "The caller is not the trusted desktop app.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
         code: "archive_not_found",
         methods: &[crate::archive::tickets::TICKET_OP, crate::archive::ops::READ_OP, crate::archive::ops::DELETE_OP],
         meaning: "The archive is absent or not yet available to the requested operation.",

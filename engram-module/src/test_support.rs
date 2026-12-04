@@ -220,17 +220,33 @@ pub(crate) fn management_bind_frame(
     principal: serde_json::Value,
     scope: serde_json::Value,
 ) -> Frame {
-    management_bind_frame_with_peer(principal, scope, subc_protocol::peer::RouteBindPeer::new())
+    management_bind_frame_with_peer(
+        9,
+        3,
+        principal,
+        scope,
+        subc_protocol::peer::RouteBindPeer::new(),
+    )
 }
 
 pub(crate) fn desktop_management_bind_frame() -> Frame {
-    operator_app_bind_frame("alfonso-desktop")
+    desktop_management_bind_frame_at(9, 3)
+}
+
+pub(crate) fn desktop_management_bind_frame_at(route_channel: u16, epoch: u32) -> Frame {
+    operator_app_bind_frame_at(route_channel, epoch, "alfonso-desktop")
 }
 
 pub(crate) fn operator_app_bind_frame(app: &str) -> Frame {
+    operator_app_bind_frame_at(9, 3, app)
+}
+
+fn operator_app_bind_frame_at(route_channel: u16, epoch: u32, app: &str) -> Frame {
     use subc_protocol::peer::{OperatorApp, RouteBindPeer};
 
     management_bind_frame_with_peer(
+        route_channel,
+        epoch,
         json!({"kind": "direct"}),
         serde_json::Value::Null,
         RouteBindPeer::new().with_operator_app(Some(OperatorApp::new(app, 42))),
@@ -238,14 +254,16 @@ pub(crate) fn operator_app_bind_frame(app: &str) -> Frame {
 }
 
 fn management_bind_frame_with_peer(
+    route_channel: u16,
+    epoch: u32,
     principal: serde_json::Value,
     scope: serde_json::Value,
     peer: subc_protocol::peer::RouteBindPeer,
 ) -> Frame {
     let request: ModuleControlRequest = serde_json::from_value(json!({
         "op": "route.bind",
-        "route_channel": 9,
-        "epoch": 3,
+        "route_channel": route_channel,
+        "epoch": epoch,
         "target": {"kind": "management_surface", "module_id": "engram"},
         "identity": subc_protocol::BindIdentity::new("engram-test", "session-1"),
         "principal": principal,

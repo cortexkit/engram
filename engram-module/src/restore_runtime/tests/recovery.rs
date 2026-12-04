@@ -1789,12 +1789,21 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
         metrics["restoreRecoveryFailures"][0]["restoreId"],
         hex16(&id)
     );
+    let (channel, epoch) = (7, 1);
+    let bind = crate::test_support::desktop_management_bind_frame_at(channel, epoch);
+    handle_frame(bind, &tx, &state).await.unwrap();
+    let ack = rx.recv().await.unwrap();
+    assert_eq!(ack.header.ty, FrameType::Response);
+    assert!(matches!(
+        serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
+        ModuleControlResponse::RouteBindAck {}
+    ));
     for method in MANAGEMENT_OPS {
         let request = Frame::build(
             FrameType::Request,
             control_flags(),
-            7,
-            1,
+            channel,
+            epoch,
             51,
             serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
         )
