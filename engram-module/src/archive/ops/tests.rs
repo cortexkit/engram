@@ -1,7 +1,9 @@
 use super::*;
 use crate::archive::tickets::{Purpose, TicketKey};
 use crate::session::TestDirectory;
-use crate::test_support::{ceremony_test_state, kdf, management_bind_frame};
+use crate::test_support::{
+    ceremony_test_state, desktop_management_bind_frame, kdf, management_bind_frame,
+};
 use crate::{handle_frame, Flags, Frame, FrameType, Priority};
 use engram_core::archive_file::{write_archive, ArchiveManifest, PasswordParams, SealProtection};
 use engram_core::hub_cut::{ManifestItem, Midstate};
@@ -109,11 +111,9 @@ fn seed_import(
     path
 }
 
-async fn bind(state: &Arc<EngramState>, principal: Value) {
+async fn bind(state: &Arc<EngramState>, frame: Frame) {
     let (tx, mut rx) = mpsc::channel(2);
-    handle_frame(management_bind_frame(principal, Value::Null), &tx, state)
-        .await
-        .unwrap();
+    handle_frame(frame, &tx, state).await.unwrap();
     assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
 }
 
@@ -245,7 +245,7 @@ async fn list_orders_records_and_applies_first_matching_lock_reason() {
     fs::write(framed_path, damaged_stream).unwrap();
     seed_import(&dir, [9; 16], 10, "account_keys", false, &good);
 
-    bind(&state, json!({"kind": "direct"})).await;
+    bind(&state, desktop_management_bind_frame()).await;
     let reply = result(&state, "archive.list", json!({})).await;
     assert_eq!(reply["protection"], "account_keys");
     let rows = reply["archives"].as_array().unwrap();
@@ -294,7 +294,7 @@ async fn list_without_cloud_backup_advertises_password_and_cannot_open_an_accoun
     });
     let bytes = archive_bytes(ARCHIVE, 1, account, b"");
     seed_import(&dir, ARCHIVE, 1, "account_keys", false, &bytes);
-    bind(&state, json!({"kind": "direct"})).await;
+    bind(&state, desktop_management_bind_frame()).await;
     assert_eq!(
         result(&state, "archive.list", json!({})).await,
         json!({
@@ -316,7 +316,7 @@ async fn read_bounded_chunks_reassemble_to_the_record_hash() {
     let size = bytes.len() as u64;
     assert!(size > CHUNK && size < 2 * CHUNK);
     seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
-    bind(&state, json!({"kind": "direct"})).await;
+    bind(&state, desktop_management_bind_frame()).await;
 
     let first = result(&state, "archive.read", read_request(ARCHIVE, 0, CHUNK)).await;
     let second = result(&state, "archive.read", read_request(ARCHIVE, CHUNK, CHUNK)).await;
@@ -357,7 +357,7 @@ async fn read_distinguishes_wrong_size_from_missing_file() {
     let (dir, state) = fixture();
     let bytes = password_archive(ARCHIVE, 1, b"");
     let path = seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
-    bind(&state, json!({"kind": "direct"})).await;
+    bind(&state, desktop_management_bind_frame()).await;
     fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
     let reply = refusal(
         &state,
@@ -399,7 +399,7 @@ async fn source_record_is_invisible_until_written_and_undeletable_until_release(
         .unwrap();
     // The writer can link the file before verification creates the record.
     fs::write(&path, &bytes).unwrap();
-    bind(&state, json!({"kind": "direct"})).await;
+    bind(&state, desktop_management_bind_frame()).await;
     let params = json!({"archiveId": hex16(&ARCHIVE)});
     assert_eq!(
         result(&state, "archive.list", json!({})).await["archives"],
@@ -464,7 +464,7 @@ async fn delete_checks_every_live_restore_cut_and_does_not_remove_its_link() {
     };
     let importing = [0x21; 16];
     let accepted = [0x22; 16];
-    bind(&state, json!({"kind": "direct"})).await;
+    bind(&state, desktop_management_bind_frame()).await;
     let params = json!({"archiveId": hex16(&ARCHIVE)});
     store
         .start_archive_restore(importing, [0x23; 16], &link, [0x24; 32])
@@ -495,9 +495,82 @@ async fn delete_checks_every_live_restore_cut_and_does_not_remove_its_link() {
 }
 
 #[tokio::test]
+async fn archive_operations_require_the_desktop_stamp() {
+    use crate::archive::import;
+    use crate::test_support::operator_app_bind_frame;
+
+    let (dir, state) = fixture();
+    let bytes = password_archive(ARCHIVE, 1, b"");
+    let path = seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
+
+    let upload_id = import::begin(&state, &json!({"callerKey":"existing", "size":1})).unwrap()
+        ["uploadId"]
+        .clone();
+    let status_params = json!({"uploadId":upload_id});
+    let before = import::status(&state, &status_params).unwrap();
+    let requests = [
+        (LIST_OP, json!({})),
+        (READ_OP, read_request(ARCHIVE, 0, 1)),
+        (DELETE_OP, json!({"archiveId":hex16(&ARCHIVE)})),
+        (import::BEGIN_OP, json!({"callerKey":"new", "size":1})),
+        (
+            import::APPEND_OP,
+            json!({"uploadId":upload_id, "offset":0, "bytes":"ff"}),
+        ),
+        (import::STATUS_OP, status_params.clone()),
+        (
+            import::COMMIT_OP,
+            json!({"uploadId":upload_id, "sha256":"00".repeat(32)}),
+        ),
+        (
+            crate::archive::tickets::TICKET_OP,
+            json!({"purpose":"archive", "password":"test password"}),
+        ),
+    ];
+    // Rebind the same slot so a new caller cannot inherit a previous stamp.
+    bind(&state, desktop_management_bind_frame()).await;
+    for frame in [
+        management_bind_frame(json!({"kind":"direct"}), Value::Null),
+        operator_app_bind_frame("other-app"),
+    ] {
+        bind(&state, frame).await;
+        for (method, params) in &requests {
+            let reply = refusal(&state, method, params.clone(), "operator_carrier_required").await;
+            assert_eq!(
+                reply["message"],
+                "This app build is not trusted on this computer; trust it with `ck app trust`."
+            );
+        }
+    }
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .archive_record(ARCHIVE)
+        .unwrap()
+        .is_some());
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .archive_upload_for_key("new")
+        .unwrap()
+        .is_none());
+    assert_eq!(import::status(&state, &status_params).unwrap(), before);
+}
+
+#[tokio::test]
 async fn archive_operations_refuse_a_relay_claim() {
     let (_dir, state) = fixture();
-    bind(&state, json!({"kind": "reserved", "module_id": "callosum"})).await;
+    bind(
+        &state,
+        management_bind_frame(
+            json!({"kind": "reserved", "module_id": "callosum"}),
+            Value::Null,
+        ),
+    )
+    .await;
     for method in ["archive.list", "archive.read", "archive.delete"] {
         refusal(&state, method, json!({}), "caller_forbidden").await;
     }

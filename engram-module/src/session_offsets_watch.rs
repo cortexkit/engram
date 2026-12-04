@@ -13,6 +13,7 @@ pub(crate) struct Binding {
     pub epoch: u32,
     pub principal: Option<Principal>,
     pub scoped: bool,
+    pub operator_app: Option<subc_protocol::peer::OperatorApp>,
 }
 
 type Key = (u16, u32, u64);

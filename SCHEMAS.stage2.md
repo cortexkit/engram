@@ -444,8 +444,11 @@ uploading, so a missing answer never stops a scheduled upload on its own.
 
 ## Agent archives
 
-These management operations require a local operator route; they cannot be
-relayed. Archive IDs are 32 lowercase hex digits. The archive folder is
+These management operations require a local operator route whose bind carries
+the daemon's `operator_app` stamp for `alfonso-desktop`. An unstamped local
+route or a stamp for another app is refused with `operator_carrier_required`
+before the operation runs. Relayed requests still receive `caller_forbidden`.
+Archive IDs are 32 lowercase hex digits. The archive folder is
 excluded from cloud backup, so use the read and import operations to make
 and transfer a separate copy. See the [v1 reply samples](contract-samples/engram-archive-v1/)
 and [archive refusals](SESSION_WRITER_CONTRACT.md#archive-management-refusals).

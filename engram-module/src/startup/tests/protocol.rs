@@ -49,12 +49,15 @@ fn manifest_declares_project_free_binds() {
 }
 
 #[test]
-fn manifest_declares_hub_cuts() {
+fn manifest_declares_exact_capabilities() {
     let manifest = serde_json::to_value(manifest("engram")).unwrap();
-    let provides = manifest["capabilities"]["provides"].as_array().unwrap();
-    assert!(
-        provides.contains(&json!("engram-hub-cuts/v1")),
-        "{provides:?}"
+    assert_eq!(
+        manifest["capabilities"]["provides"],
+        json!([
+            BIND_NO_PROJECT_CAPABILITY,
+            "engram-hub-cuts/v1",
+            "operator-app/v1"
+        ])
     );
 }
 

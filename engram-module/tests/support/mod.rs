@@ -41,6 +41,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// running there could otherwise fall back to the real Touch ID on a
 /// developer's macOS machine.
 pub(crate) fn run_as_ckdev_test() -> bool {
+    run_as_ckdev_test_with_env([])
+}
+
+pub(crate) fn run_as_ckdev_test_with_env<const N: usize>(env: [(&str, &str); N]) -> bool {
     let executable = std::env::current_exe().unwrap();
     if executable
         .file_name()
@@ -61,6 +65,7 @@ pub(crate) fn run_as_ckdev_test() -> bool {
     // The parent libtest process already applied ignore filtering. Its exact
     // selection must still execute when the selected case is an opt-in test.
     let output = std::process::Command::new(cortexkit_test_support::ckdev_binary(&executable))
+        .envs(env)
         .args([
             "--exact",
             name,
@@ -265,10 +270,7 @@ pub(crate) async fn start_daemon_with_operator_script(
     let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
     let forwarding = router.forwarding();
     let auth = ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver);
-    daemon_starts()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(port, (Instant::now(), temp_dir.clone()));
+    record_daemon_start(port, &temp_dir);
     let task = tokio::spawn(serve_listeners(vec![listener], router, auth));
     // Listener startup installs the supervisor's registration-channel service.
     // Complete a handshake before any child can try to adopt its channel.
@@ -599,6 +601,13 @@ type DaemonStarts = std::collections::HashMap<u16, (Instant, PathBuf)>;
 fn daemon_starts() -> &'static std::sync::Mutex<DaemonStarts> {
     static STARTS: std::sync::OnceLock<std::sync::Mutex<DaemonStarts>> = std::sync::OnceLock::new();
     STARTS.get_or_init(Default::default)
+}
+
+pub(crate) fn record_daemon_start(port: u16, temp_dir: &Path) {
+    daemon_starts()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(port, (Instant::now(), temp_dir.to_path_buf()));
 }
 
 fn daemon_of(stream: &TcpStream) -> Option<(Instant, PathBuf)> {

@@ -2,7 +2,9 @@ use super::*;
 
 use crate::enrollment::chain::{hex32, hex_bytes};
 use crate::session::TestDirectory;
-use crate::test_support::{ceremony_test_state, ceremony_test_state_at, management_bind_frame};
+use crate::test_support::{
+    ceremony_test_state, ceremony_test_state_at, desktop_management_bind_frame,
+};
 use crate::{handle_frame, Flags, Frame, FrameType, Priority};
 use engram_core::archive_file::{write_archive, AccountKey, ArchiveManifest, SealProtection};
 use rusqlite::{params, Connection};
@@ -115,13 +117,9 @@ async fn app_replays_land_one_file_and_preserve_wire_refusal_reasons() {
     let (dir, state) = fixture();
     let state = Arc::new(state);
     let (tx, mut rx) = mpsc::channel(2);
-    handle_frame(
-        management_bind_frame(json!({"kind":"direct"}), Value::Null),
-        &tx,
-        &state,
-    )
-    .await
-    .unwrap();
+    handle_frame(desktop_management_bind_frame(), &tx, &state)
+        .await
+        .unwrap();
     assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
 
     let bytes = archive_bytes(ARCHIVE, 54);

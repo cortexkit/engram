@@ -220,6 +220,28 @@ pub(crate) fn management_bind_frame(
     principal: serde_json::Value,
     scope: serde_json::Value,
 ) -> Frame {
+    management_bind_frame_with_peer(principal, scope, subc_protocol::peer::RouteBindPeer::new())
+}
+
+pub(crate) fn desktop_management_bind_frame() -> Frame {
+    operator_app_bind_frame("alfonso-desktop")
+}
+
+pub(crate) fn operator_app_bind_frame(app: &str) -> Frame {
+    use subc_protocol::peer::{OperatorApp, RouteBindPeer};
+
+    management_bind_frame_with_peer(
+        json!({"kind": "direct"}),
+        serde_json::Value::Null,
+        RouteBindPeer::new().with_operator_app(Some(OperatorApp::new(app, 42))),
+    )
+}
+
+fn management_bind_frame_with_peer(
+    principal: serde_json::Value,
+    scope: serde_json::Value,
+    peer: subc_protocol::peer::RouteBindPeer,
+) -> Frame {
     let request: ModuleControlRequest = serde_json::from_value(json!({
         "op": "route.bind",
         "route_channel": 9,
@@ -237,7 +259,7 @@ pub(crate) fn management_bind_frame(
         0,
         0,
         42,
-        serde_json::to_vec(&request).unwrap(),
+        subc_protocol::peer::encode_route_bind(&request, &peer).unwrap(),
     )
     .unwrap()
 }

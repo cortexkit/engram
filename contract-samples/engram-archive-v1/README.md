@@ -11,6 +11,11 @@ IDs and `createdAt` respectively. Non-empty ciphertext chunks and ciphertext
 hashes in `archive.read` use `<ciphertext-bytes>` and `<ciphertext-sha256>`.
 Empty bytes at EOF, stream plaintext bytes and stream digests are literal.
 
+The archive management success samples use a route stamped `alfonso-desktop`
+by the daemon's test harness. The `*-untrusted-app.json` samples record
+`operator_carrier_required` on an unstamped direct route to the same module.
+`ticket-relay-forbidden.json` records the separate refusal for a relay claim.
+
 The discard samples were recorded on the computer that wrote the archive,
 with cloud backup off. Discard is refused while the archive's cut still
 holds the stream. After `cut.release` hands the sessions off on this
@@ -33,3 +38,8 @@ cargo test --locked -p engram-module --test archive_contract_samples \
 
 Review the changed replies before copying entries out to sample files. Unset
 `ENGRAM_ARCHIVE_SAMPLE_OUTPUT` for the comparison run.
+Regenerate `SHA256SUMS` from this directory after updating the samples or README:
+
+```sh
+(export LC_ALL=C; shasum -a 256 README.md *.json > SHA256SUMS)
+```

@@ -174,7 +174,7 @@ async fn fixture(dir: &Path) -> Arc<EngramState> {
     let state = Arc::new(state);
     let (writer, mut reader) = tokio::sync::mpsc::channel(1);
     handle_frame(
-        test_support::management_bind_frame(json!({"kind":"direct"}), Value::Null),
+        test_support::desktop_management_bind_frame(),
         &writer,
         &state,
     )

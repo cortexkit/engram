@@ -326,7 +326,10 @@ pub(crate) async fn handle(
 mod tests {
     use super::*;
     use crate::session::TestDirectory;
-    use crate::test_support::{ceremony_test_dir, ceremony_test_state_at, management_bind_frame};
+    use crate::test_support::{
+        ceremony_test_dir, ceremony_test_state_at, desktop_management_bind_frame,
+        management_bind_frame,
+    };
     use crate::{handle_frame, Flags, Frame, FrameType, Priority};
     use engram_core::wrapper::ArgonParams;
     use engram_store::archives::{ArchiveSealProtection, ArchiveSealRequest};
@@ -342,11 +345,10 @@ mod tests {
 
     async fn call_ticket(
         state: &Arc<EngramState>,
-        principal: Value,
+        bind: Frame,
         params: Value,
     ) -> (FrameType, Value) {
         let (tx, mut rx) = mpsc::channel(2);
-        let bind = management_bind_frame(principal, Value::Null);
         handle_frame(bind, &tx, state).await.unwrap();
         assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
         let request = Frame::build(
@@ -371,7 +373,21 @@ mod tests {
     }
 
     async fn local_ticket(state: &Arc<EngramState>, params: Value) -> (FrameType, Value) {
-        call_ticket(state, json!({"kind": "direct"}), params).await
+        call_ticket(state, desktop_management_bind_frame(), params).await
+    }
+
+    #[tokio::test]
+    async fn archive_ticket_mints_nothing_on_an_unstamped_direct_bind() {
+        let state = Arc::new(EngramState::default());
+        let (ty, reply) = call_ticket(
+            &state,
+            management_bind_frame(json!({"kind":"direct"}), Value::Null),
+            json!({"purpose":"archive", "password":"test password"}),
+        )
+        .await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "operator_carrier_required");
+        assert!(state.archive_tickets.entries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -381,7 +397,10 @@ mod tests {
         // Reserved principal from the daemon, never a direct operator bind.
         let (ty, reply) = call_ticket(
             &state,
-            json!({"kind": "reserved", "module_id": "callosum"}),
+            management_bind_frame(
+                json!({"kind": "reserved", "module_id": "callosum"}),
+                Value::Null,
+            ),
             json!({"purpose": "archive"}),
         )
         .await;

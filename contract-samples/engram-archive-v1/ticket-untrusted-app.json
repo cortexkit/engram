@@ -1,0 +1,7 @@
+{
+  "method": "archive.ticket",
+  "reply": {
+    "code": "operator_carrier_required",
+    "message": "This app build is not trusted on this computer; trust it with `ck app trust`."
+  }
+}

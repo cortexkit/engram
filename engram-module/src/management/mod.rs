@@ -1,4 +1,5 @@
 use crate::*;
+use subc_protocol::peer::RouteBindPeer;
 
 pub(crate) const DEFAULT_MODULE_ID: &str = "engram";
 
@@ -159,9 +160,8 @@ pub(crate) async fn handle_control_request(
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
                 return send(writer, reply).await;
             }
-            // Accept unscoped direct binds because the operator CLI has no way to
-            // attest a human operator yet. Direct proves only possession of the
-            // connection key; another local process can hold it too.
+            // Operator operations still accept unscoped direct binds. Desktop
+            // archive operations also require the daemon's operator app stamp.
             let reason = if scope.is_some() {
                 Some("engram management refuses scoped binds".to_string())
             } else {
@@ -183,6 +183,7 @@ pub(crate) async fn handle_control_request(
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
                 return send(writer, refusal).await;
             }
+            let peer: RouteBindPeer = serde_json::from_slice(&frame.body).unwrap_or_default();
             // Reserved callers may bind for offsets watches only. Other
             // management methods retain their operator-only admission below.
             state.management_routes.lock().unwrap().insert(
@@ -191,6 +192,7 @@ pub(crate) async fn handle_control_request(
                     epoch,
                     principal,
                     scoped: scope.is_some(),
+                    operator_app: peer.operator_app,
                 },
             );
             ModuleControlResponse::RouteBindAck {}
@@ -287,12 +289,10 @@ pub(crate) async fn handle_management_request(
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
-    let forbidden = state
-        .management_routes
-        .lock()
-        .unwrap()
-        .get(&channel)
-        .is_some_and(|binding| {
+    let (forbidden, trusted_desktop) = {
+        let routes = state.management_routes.lock().unwrap();
+        let binding = routes.get(&channel);
+        let forbidden = binding.is_some_and(|binding| {
             binding.epoch != epoch
                 || binding.scoped
                 || matches!(
@@ -300,6 +300,11 @@ pub(crate) async fn handle_management_request(
                     Some(subc_protocol::Principal::Reserved { .. })
                 )
         });
+        let trusted_desktop = binding
+            .and_then(|binding| binding.operator_app.as_ref())
+            .is_some_and(|app| app.app == "alfonso-desktop");
+        (forbidden, trusted_desktop)
+    };
     if forbidden {
         return send_route_error(
             writer,
@@ -309,6 +314,21 @@ pub(crate) async fn handle_management_request(
             corr,
             "caller_forbidden",
             "management operation requires an operator connection",
+        )
+        .await;
+    }
+    if !trusted_desktop
+        && request.method.starts_with("archive.")
+        && MANAGEMENT_OPS.contains(&request.method.as_str())
+    {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "operator_carrier_required",
+            "This app build is not trusted on this computer; trust it with `ck app trust`.",
         )
         .await;
     }

@@ -19,11 +19,14 @@ use engram_core::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subc_daemon::{bootstrap::BootstrapConfig, daemon_config::ConfiguredModule};
 use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
 use subc_transport::{read_frame, write_frame};
 use tokio::{net::TcpStream, time::Instant};
 
 const WAIT: Duration = Duration::from_secs(30);
+const DESKTOP_HARNESS: &str = "engram-archive-samples-desktop";
+const UNSTAMPED_HARNESS: &str = "engram-archive-samples";
 const PASSWORD: &str = "ckagent-v1-fixture-password";
 const ACCOUNT_VECTOR: &[u8] =
     include_bytes!("../../engram-core/tests/fixtures/archive-v1/account_keys.ckagent");
@@ -195,32 +198,161 @@ impl Route {
     }
 }
 
+struct SampleDaemon {
+    temp_dir: PathBuf,
+    connection_file: PathBuf,
+    _vault: support::stub_vault::StubVault,
+    task: tokio::task::JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>,
+}
+
+impl SampleDaemon {
+    async fn start(worker_url: Option<&str>) -> Self {
+        let temp_dir = support::unique_temp_dir("engram-desktop-samples");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let connection_file = temp_dir.join("subc-conn.json");
+        let config_home = temp_dir.join("config");
+        if let Some(worker_url) = worker_url {
+            let settings = config_home.join("cortexkit/engram.jsonc");
+            fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            fs::write(settings, json!({"workerUrl":worker_url}).to_string()).unwrap();
+        }
+        let engram = configured_module(
+            "engram",
+            cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
+            vec![],
+            vec![("XDG_CONFIG_HOME".into(), config_home.display().to_string())],
+            true,
+        );
+        let (args, env) = participant_command(&temp_dir, "entorhinal");
+        let participant = configured_module(
+            "entorhinal",
+            std::env::current_exe().unwrap(),
+            args,
+            env,
+            false,
+        );
+        let mut config = BootstrapConfig::new(connection_file.clone(), 0)
+            .with_test_operator_app_harness_from_env()
+            .with_storage_config(Some(subc_daemon::daemon_config::StorageConfig::Sqlite {
+                data_home: temp_dir.join("data"),
+            }))
+            .with_capture_logs_dir(temp_dir.join("archive-sample-participants"))
+            .with_configured_modules([engram, participant]);
+        #[cfg(target_os = "macos")]
+        {
+            config = config.with_privacy_trampoline(cortexkit_test_support::ckdev_binary(env!(
+                "CARGO_BIN_EXE_ckdev-privacy-trampoline"
+            )));
+        }
+        let script = temp_dir.join("operator.script");
+        fs::write(&script, "approve\n".repeat(32)).unwrap();
+        config.operator_script = Some(script);
+        config.operator_events = Some(temp_dir.join("operator.events"));
+        let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
+        let deadline = Instant::now() + WAIT;
+        while !connection_file.is_file() {
+            assert!(!task.is_finished(), "sample daemon exited during bootstrap");
+            assert!(Instant::now() < deadline, "sample daemon did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let connection = subc_transport::connection_file::read(&connection_file).unwrap();
+        support::record_daemon_start(connection.endpoints[0].port, &temp_dir);
+        let vault = support::stub_vault::StubVault::start(&connection_file).await;
+        Self {
+            temp_dir,
+            connection_file,
+            _vault: vault,
+            task,
+        }
+    }
+
+    async fn control(&self, request: Value) {
+        let mut stream = support::connect_consumer(&self.connection_file).await;
+        let frame = support::control_rpc(&mut stream, 1, request.clone()).await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "{request}: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+    }
+
+    async fn routes(&self, identity: &Value) -> (Route, Route) {
+        (
+            open_route(&self.connection_file, None, "management", DESKTOP_HARNESS).await,
+            open_route(
+                &self.connection_file,
+                Some(identity),
+                "session-door",
+                UNSTAMPED_HARNESS,
+            )
+            .await,
+        )
+    }
+
+    async fn stop(&self) {
+        for module in ["engram", "entorhinal"] {
+            self.control(
+                json!({"op":"supervisor.set_enabled", "module_id":module, "enabled":false}),
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for SampleDaemon {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+fn configured_module(
+    module: &str,
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    registration_channel: bool,
+) -> ConfiguredModule {
+    ConfiguredModule {
+        module_id: module.into(),
+        program,
+        script: None,
+        args,
+        env,
+        log: None,
+        enabled: true,
+        registration_channel,
+        reserved: true,
+        reserved_prefixes: vec![],
+        protocol: Default::default(),
+        overlap: Default::default(),
+        carry_containment: false,
+        health: Default::default(),
+        drain_timeout_ms: Some(2_000),
+        register_timeout: WAIT,
+        route_bind_relay_timeout_ms: None,
+        restart: subc_daemon::RestartPolicy::new(0, Duration::from_millis(50)),
+    }
+}
+
 struct Device {
     mgmt: Route,
     door: Route,
-    module: support::ModuleProcess,
-    daemon: support::TestDaemon,
-    _participant: subc_daemon::SupervisedModule,
     identity: Value,
+    daemon: SampleDaemon,
 }
 
 impl Device {
     async fn start(worker_url: Option<&str>) -> Self {
-        let handle = subc_daemon::SupervisorHandle::new();
-        let daemon = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
-        if let Some(worker_url) = worker_url {
-            daemon.write_startup_settings(json!({"workerUrl":worker_url}));
-        }
-        let (participant, identity) = participant(&daemon, &handle, "entorhinal").await;
-        let (daemon, module, stream, route) = support::open_route_on(daemon).await;
-        let door = open_route(&daemon, &identity, "session-door").await;
+        let daemon = SampleDaemon::start(worker_url).await;
+        let identity = await_participant(&daemon.temp_dir, "entorhinal").await;
+        let (mgmt, door) = daemon.routes(&identity).await;
         Self {
-            mgmt: Route(stream, route),
+            mgmt,
             door,
-            module,
-            daemon,
-            _participant: participant,
             identity,
+            daemon,
         }
     }
 
@@ -240,37 +372,53 @@ impl Device {
             .join(format!("{}.ckagent", id(n)))
     }
 
-    async fn restart(self) -> Self {
-        let (module, stream, route) =
-            support::crash_and_restart_engram_route(&self.daemon, self.module).await;
-        let door = open_route(&self.daemon, &self.identity, "session-door").await;
-        Self {
-            mgmt: Route(stream, route),
-            door,
-            module,
-            ..self
-        }
+    async fn restart(mut self) -> Self {
+        self.daemon
+            .control(json!({"op":"supervisor.restart","module_id":"engram"}))
+            .await;
+        (self.mgmt, self.door) = self.daemon.routes(&self.identity).await;
+        self
+    }
+
+    async fn stop(self) {
+        drop((self.mgmt, self.door));
+        self.daemon.stop().await;
     }
 }
 
-async fn open_route(daemon: &support::TestDaemon, identity: &Value, service: &str) -> Route {
-    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
+async fn open_route(
+    connection_file: &Path,
+    identity: Option<&Value>,
+    service: &str,
+    harness: &str,
+) -> Route {
+    let mut stream = support::connect_consumer(connection_file).await;
     let target = if service == "management" {
         json!({"kind":"management_surface", "module_id":"engram"})
     } else {
         json!({"kind":"internal_service", "module_id":"engram", "service_id":service})
     };
-    let frame = support::control_rpc(
-        &mut stream,
-        1,
-        json!({
-            "op":"route.open", "target":target, "consumer_identity":identity,
-            "identity":BindIdentity::new("archive-samples", "session-1"),
-        }),
-    )
-    .await;
-    let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+    let deadline = Instant::now() + WAIT;
+    let mut corr = 1;
+    let body = loop {
+        let frame = support::control_rpc(
+            &mut stream,
+            corr,
+            json!({
+                "op":"route.open", "target":target, "consumer_identity":identity,
+                "identity":BindIdentity::new(harness, "session-1"),
+            }),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        if body["code"] == "module_warming" && Instant::now() < deadline {
+            corr += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+        break body;
+    };
     Route(
         stream,
         (
@@ -285,8 +433,8 @@ async fn participant(
     handle: &subc_daemon::SupervisorHandle,
     module: &str,
 ) -> (subc_daemon::SupervisedModule, Value) {
-    let mailbox = daemon.temp_dir.join(format!("{module}.identity"));
     let logs = daemon.temp_dir.join("archive-sample-participants");
+    let (args, env) = participant_command(&daemon.temp_dir, module);
     let child = support::test_supervisor(
         daemon.registry.clone(),
         subc_daemon::RestartPolicy::new(0, Duration::from_millis(50)),
@@ -297,23 +445,8 @@ async fn participant(
     .spawn(subc_daemon::ModuleSpec {
         module_id: module.into(),
         program: std::env::current_exe().unwrap(),
-        args: vec![
-            "--exact".into(),
-            "archive_sample_participant".into(),
-            "--ignored".into(),
-            "--".into(),
-        ],
-        env: vec![
-            ("ARCHIVE_SAMPLE_MODULE".into(), module.into()),
-            (
-                "ARCHIVE_SAMPLE_DAEMON".into(),
-                daemon.connection_file_path.display().to_string(),
-            ),
-            (
-                "ARCHIVE_SAMPLE_IDENTITY".into(),
-                mailbox.display().to_string(),
-            ),
-        ],
+        args,
+        env,
         reserved: true,
         reserved_prefixes: vec![],
         protocol: Default::default(),
@@ -322,10 +455,42 @@ async fn participant(
         carry_containment: false,
     })
     .unwrap();
+    let identity = await_participant(&daemon.temp_dir, module).await;
+    (child, identity)
+}
+
+fn participant_command(temp_dir: &Path, module: &str) -> (Vec<String>, Vec<(String, String)>) {
+    (
+        vec![
+            "--exact".into(),
+            "archive_sample_participant".into(),
+            "--ignored".into(),
+            "--".into(),
+        ],
+        vec![
+            ("ARCHIVE_SAMPLE_MODULE".into(), module.into()),
+            (
+                "ARCHIVE_SAMPLE_DAEMON".into(),
+                temp_dir.join("subc-conn.json").display().to_string(),
+            ),
+            (
+                "ARCHIVE_SAMPLE_IDENTITY".into(),
+                temp_dir
+                    .join(format!("{module}.identity"))
+                    .display()
+                    .to_string(),
+            ),
+        ],
+    )
+}
+
+async fn await_participant(temp_dir: &Path, module: &str) -> Value {
+    let mailbox = temp_dir.join(format!("{module}.identity"));
+    let logs = temp_dir.join("archive-sample-participants");
     let deadline = Instant::now() + WAIT;
-    let identity = loop {
+    loop {
         if let Ok(bytes) = fs::read(&mailbox) {
-            break serde_json::from_slice(&bytes).unwrap();
+            return serde_json::from_slice(&bytes).unwrap();
         }
         assert!(
             Instant::now() < deadline,
@@ -334,8 +499,7 @@ async fn participant(
             fs::read_to_string(logs.join(format!("{module}.stderr.log"))).unwrap_or_default(),
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    (child, identity)
+    }
 }
 
 #[tokio::test]
@@ -1523,6 +1687,7 @@ async fn account_samples(mut device: Device, samples: &mut Samples) {
             Some("archive_not_found"),
         )
         .await;
+    device.stop().await;
 }
 
 #[cfg(unix)]
@@ -1606,7 +1771,7 @@ async fn sample_takeover_disk_full(device: &mut Device, samples: &mut Samples, k
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_contract_samples_match_production_replies() {
-    if support::run_as_ckdev_test() {
+    if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", DESKTOP_HARNESS)]) {
         return;
     }
     let _kdf_slot = support::kdf();
@@ -1625,7 +1790,13 @@ async fn archive_contract_samples_match_production_replies() {
     let relay = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
     let (_relay, identity) = participant(&relay, &handle, "callosum").await;
     let (relay, _module, _consumer, _) = support::open_route_on(relay).await;
-    let mut relay_route = open_route(&relay, &identity, "management").await;
+    let mut relay_route = open_route(
+        &relay.connection_file_path,
+        Some(&identity),
+        "management",
+        UNSTAMPED_HARNESS,
+    )
+    .await;
     relay_route
         .sample(
             &mut samples,
@@ -1638,6 +1809,38 @@ async fn archive_contract_samples_match_production_replies() {
 
     let (bytes, discard_cloud_requests) =
         source_samples(&mut source, &mut samples, &cloud_requests).await;
+    let mut unstamped = open_route(
+        &source.daemon.connection_file,
+        None,
+        "management",
+        UNSTAMPED_HARNESS,
+    )
+    .await;
+    for (name, method, params) in [
+        ("list-untrusted-app", "archive.list", json!({})),
+        (
+            "delete-untrusted-app",
+            "archive.delete",
+            json!({"archiveId":id(0x10)}),
+        ),
+        (
+            "ticket-untrusted-app",
+            "archive.ticket",
+            json!({"purpose":"archive", "password":PASSWORD}),
+        ),
+    ] {
+        unstamped
+            .sample(
+                &mut samples,
+                name,
+                method,
+                params,
+                Some("operator_carrier_required"),
+            )
+            .await;
+    }
+    assert_eq!(fs::read(source.file(0x10)).unwrap(), bytes);
+    drop(unstamped);
     let receiver = restore_samples(Device::start(None).await, &mut samples, &bytes).await;
     assert_eq!(
         cloud_requests.load(Ordering::SeqCst),
@@ -1646,6 +1849,7 @@ async fn archive_contract_samples_match_production_replies() {
     );
     samples.observe_discard(discard_cloud_requests);
     probe.abort();
+    source.stop().await;
     account_samples(receiver, &mut samples).await;
     samples.check();
 }

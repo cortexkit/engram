@@ -840,10 +840,11 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 These archive-specific refusals belong to management operations, not the cut methods.
 A relayed `archive.ticket` request refuses `caller_forbidden` before looking
 up the file or checking the password. Stop the relayed request and ask on the
-local operator route instead.
+local route opened by the trusted CortexKit desktop app instead.
 
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
+| `operator_carrier_required` | `archive.*` | The daemon did not stamp the route as opened by `alfonso-desktop`. No archive operation ran. | Trust the app build with `ck app trust`, then reconnect and open a new route. |
 | `archive_not_found` | `archive.ticket`, `archive.read`, `archive.delete` | The archive is absent or not yet available to the requested operation. | Stop |
 | `archive_unreadable` | `archive.ticket`, `archive.read`, `archive.import_commit` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. A read whose file size differs from the archive record refuses `damaged`. | Stop |
 | `archive_protection_unavailable` | `archive.ticket` | A computer with backup cannot request a password archive ticket; a computer without backup cannot open an account-key archive. | Stop |
