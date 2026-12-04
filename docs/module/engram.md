@@ -258,6 +258,7 @@ Backup and Restore has no `ck` commands of its own.
 The health summary is one line. It may show these sentences:
 
 - **"Backed up 3 hours ago."** Everything is working.
+- **"Starting up: session backup resumes in a few minutes."** This is normal after a restart or update while sessions recover. It clears within a few minutes. If it lasts over 10 minutes, health reports a "degraded" problem instead.
 - **"Not set up for cloud backup."** This computer isn't part of a backup account. Turn on cloud backup or add this computer from another one.
 - **"No cloud backup has completed yet."** Setup is done, but nothing has uploaded yet. The first upload creates the cloud copy of your account.
 - **"Cloud backup 2 days behind"** or **"Cloud backup is stale (last backed up 5 days ago)."** Uploads have fallen behind. Look for another sentence on the same line that explains why.

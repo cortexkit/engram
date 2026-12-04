@@ -1124,6 +1124,7 @@ mod transport_tests {
             capture_environment_derivations: Default::default(),
             verify_cloud_override: Default::default(),
             health_cache: Default::default(),
+            process_started_at: tokio::time::Instant::now(),
             capture_failure_gate: Default::default(),
             in_flight_ops: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),

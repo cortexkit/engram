@@ -66,6 +66,53 @@ async fn health_check_returns_store_backed_state() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn health_check_returns_starting_up_summary() {
+    let (tx, mut rx) = mpsc::channel::<Frame>(4);
+    let frame = Frame::build_with_version(
+        PROTOCOL_VERSION,
+        FrameType::Request,
+        control_flags(),
+        0,
+        0,
+        43,
+        serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap(),
+    )
+    .unwrap();
+    let state = Arc::new(EngramState::default());
+    *state.health_cache.write().unwrap() = HealthSnapshot {
+        enrolled: true,
+        last_publish_unix: Some(session_wall_now_ms() / 1000),
+        computed_at: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .previous_lease_waits
+        .insert([0x52; 16]);
+
+    handle_control_request(frame, &tx, &state).await.unwrap();
+    let response = rx.try_recv().expect("a response frame was sent");
+    let body: ModuleControlResponse = serde_json::from_slice(&response.body).unwrap();
+    let ModuleControlResponse::HealthCheck {
+        status,
+        detail,
+        summary,
+        ..
+    } = body
+    else {
+        panic!("expected a HealthCheck response");
+    };
+    assert_eq!(status, HealthStatus::Ok);
+    assert_eq!(summary.as_deref(), Some(STARTING_UP_HEALTH_SUMMARY));
+    assert_eq!(
+        detail.as_deref(),
+        Some("1 session waiting for the previous lease to expire.")
+    );
+}
+
 #[test]
 fn orphan_set_warning_is_nonfatal_and_an_older_worker_clears_it() {
     let state = EngramState::default();
