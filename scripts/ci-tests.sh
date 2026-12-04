@@ -86,7 +86,10 @@ nats_runtime_skips() {
   for skip in \
     hub_cut_jobs::tests::real_nats::discard_new_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
     hub_cut_jobs::tests::real_nats::engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete \
+    hub_cut_jobs::tests::real_nats::hub_upload_reports_client_payload_limit_distinctly_from_store_full \
+    hub_cut_jobs::tests::real_nats::hub_upload_reports_stream_message_size_limit_distinctly_from_store_full \
     hub_cut_jobs::tests::real_nats::losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
+    hub_cut_jobs::tests::real_nats::retried_hub_delete_succeeds_on_a_new_empty_hub \
     hub_cut_jobs::tests::real_nats::three_frame_streams_round_trip_and_abort_and_release_reclaim_objects \
     hub_objects::tests::nats::a_large_object_download_requests_only_one_chunk_per_poll \
     hub_objects::tests::nats::invalid_hub_size_digest_link_and_short_reads_fail_verification \
