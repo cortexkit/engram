@@ -904,16 +904,18 @@ fn print_retention(diagnostic: &Diagnostic, now_ms: u64, thresholds: &[u64], rec
     }
 }
 
-fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+fn main() {
+    const USAGE: &str = "usage: pagedb_dead_pages [--help] --store SQLITE_BACKUP --cache PAGE_MAP_CACHE_DIR --keystore KEYSTORE_JSON --staging STAGING_ROOT --recovery-code CODE [--retention-days 7,14,30] [--recent-days 30]\n--store must be a standalone sqlite3 .backup, never the running store; it is opened read-only and immutable to avoid sidecar writes.\n--retention-days accepts comma-separated positive day limits (default 7). --recent-days is the nightly accounting window (default 30).";
+    // `--help` and `-h` print the usage and exit 0 before anything is
+    // opened, and an unknown option is refused by name with exit 2.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|flag| flag == "--help" || flag == "-h") {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
+    let mut args = raw.into_iter();
     let mut paths = BTreeMap::new();
     while let Some(flag) = args.next() {
-        if flag == "--help" {
-            println!("pagedb_dead_pages --store SQLITE_BACKUP --cache PAGE_MAP_CACHE_DIR --keystore KEYSTORE_JSON --staging STAGING_ROOT --recovery-code CODE [--retention-days 7,14,30] [--recent-days 30]");
-            println!("--store must be a standalone sqlite3 .backup, never the running store; it is opened read-only and immutable to avoid sidecar writes.");
-            println!("--retention-days accepts comma-separated positive day limits (default 7). --recent-days is the nightly accounting window (default 30).");
-            return Ok(());
-        }
         if ![
             "--store",
             "--cache",
@@ -925,13 +927,28 @@ fn main() -> Result<()> {
         ]
         .contains(&flag.as_str())
         {
-            return Err(format!("unknown argument {flag}; use --help").into());
+            eprintln!("unknown option `{flag}`");
+            std::process::exit(2);
         }
-        let value = Zeroizing::new(args.next().ok_or("argument requires a value")?);
+        let value = match args.next() {
+            Some(value) => Zeroizing::new(value),
+            None => {
+                eprintln!("argument requires a value: {flag}");
+                std::process::exit(2);
+            }
+        };
         if paths.insert(flag, value).is_some() {
-            return Err("duplicate argument".into());
+            eprintln!("duplicate argument");
+            std::process::exit(2);
         }
     }
+    if let Err(error) = run(paths) {
+        eprintln!("pagedb_dead_pages: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run(paths: BTreeMap<String, Zeroizing<String>>) -> Result<()> {
     let required = |key: &str| {
         paths
             .get(key)

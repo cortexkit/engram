@@ -19,6 +19,9 @@ use engram_core::capture_db::{with_slab_encoding, PageDbCapture, SLAB_ENCODING};
 use engram_core::envelope::Encoding;
 use engram_core::staging::Staging;
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
@@ -174,9 +177,17 @@ fn run(
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    const USAGE: &str = "usage: pagedb_slab_encoding [--help] <first-copy.db> <later-copy.db>";
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&raw, USAGE);
+    for arg in &raw {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
+    let mut args = raw.into_iter();
     let (Some(first), Some(later)) = (args.next(), args.next()) else {
-        eprintln!("usage: pagedb_slab_encoding <first-copy.db> <later-copy.db>");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     };
     let (first, later) = (

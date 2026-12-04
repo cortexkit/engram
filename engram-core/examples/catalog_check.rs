@@ -49,9 +49,20 @@ use std::path::PathBuf;
 
 use engram_core::catalog_placement::{self, Preflight};
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
+    const USAGE: &str = "usage: catalog_check [--help] [fleet-data-home]\nRead-only preflight for the daemon's fleet backup capture.";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
     let fleet_data_home = catalog_placement::conventional_fleet_data_home();
-    let root = match std::env::args().nth(1).map(PathBuf::from) {
+    let root = match args.first().map(PathBuf::from) {
         Some(root) => root,
         None => match fleet_data_home.clone() {
             Some(home) => home,

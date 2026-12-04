@@ -12,6 +12,9 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn b64url(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
@@ -33,7 +36,14 @@ const ISS: &str = "https://account.cortexkit.io";
 const AUD: &str = "cortexkit-fed";
 
 fn main() {
+    const USAGE: &str = "usage: mint_test_jwt [--help] keygen <seed-file>\n       mint_test_jwt jwks <seed-file>\n       mint_test_jwt token <seed-file> <account-hex-or-ulid> [ttl-secs]";
     let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
     match args.first().map(String::as_str) {
         Some("keygen") => {
             let path = args.get(1).expect("seed file path");
@@ -72,7 +82,7 @@ fn main() {
             println!("{signing_input}.{}", b64url(&sig.to_bytes()));
         }
         _ => {
-            eprintln!("usage: keygen|jwks|token <seed-file> [args]");
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
     }

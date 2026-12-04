@@ -7,8 +7,25 @@
 
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
-    let dir = std::env::args().nth(1).expect("usage: rehearse_open <dir>");
+    const USAGE: &str = "usage: rehearse_open [--help] <dir holding store.db>\nOpen a copy of an engram store with this build's migrations. Never point it at the live store.";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
+    let dir = match args.first() {
+        Some(dir) => dir.clone(),
+        None => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
     let path = std::path::Path::new(&dir).join("store.db");
     assert!(path.exists(), "no store.db in {dir}");
     let descriptor = StorageDescriptor {

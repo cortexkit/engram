@@ -29,6 +29,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "support/cli.rs"]
+mod cli;
+
 use engram_core::capture_db::{PageMapCache, PageMapCacheKey};
 use engram_core::commit::ObjRef;
 use engram_core::staging::Staging;
@@ -186,9 +189,19 @@ fn setup(dir: &Path) {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    const USAGE: &str = "usage: head_map_memory [--help] <setup|materialize|cache-write|cache-load|refresh|capture> <scratch-dir>";
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&raw, USAGE);
+    // An unknown option is refused by name before any phase runs, so
+    // `--help` is never mistaken for a phase.
+    for arg in &raw {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
+    let mut args = raw.into_iter();
     let (Some(phase), Some(dir)) = (args.next(), args.next()) else {
-        eprintln!("usage: head_map_memory <setup|materialize|cache-write|cache-load|refresh|capture> <scratch-dir>");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     };
     let dir = PathBuf::from(dir);

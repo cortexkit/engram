@@ -23,6 +23,7 @@ mod archive;
 mod backup_wipe;
 mod capture_hold;
 mod capture_manifest;
+mod cli;
 mod cloud;
 mod config;
 mod cut_ops;
@@ -114,20 +115,41 @@ pub(crate) const READY_CORR: u64 = 2;
 
 pub(crate) const EGRESS_BUFFER: usize = 64;
 
-pub(crate) fn main() -> Result<(), ModuleError> {
+pub(crate) fn main() {
+    // `--help` and `-h` print the usage above and exit 0 before any store,
+    // network or daemon contact, and an unknown option is refused by name
+    // with exit 2. Both run before thread protection and the TLS provider
+    // so help works on any machine that can execute the binary.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if cli::wants_help(&args) {
+        cli::print_usage();
+        std::process::exit(0);
+    }
+    if let Some(unknown) = cli::unknown_option(&args) {
+        eprintln!("ck-engram: unknown option `{unknown}`");
+        std::process::exit(2);
+    }
+    // `ck-engram --version` prints one line and exits 0 before any runtime
+    // setup, so harnesses can probe binary provenance without a daemon.
+    if cli::wants_version(&args) {
+        println!("ck-engram {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+
+    if let Err(error) = real_main() {
+        // Print through `Display`, never `Debug`, so a missing `--subc`
+        // reads as a plain sentence instead of `Message("...")`.
+        eprintln!("ck-engram: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<(), ModuleError> {
     let process_started_at = std::time::Instant::now();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Protect the main thread before startup work: it must not be open to
     // same-user programs. A failure stops the module with an error.
     thread_protection::try_protect_current_thread("main").map_err(ModuleError::Message)?;
-
-    // Fleet contract: `ck-engram <version>`, one line, exit 0, BEFORE
-    // any runtime setup (E2E harnesses probe binary provenance).
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--version") {
-        println!("ck-engram {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
 
     #[cfg(unix)]
     {

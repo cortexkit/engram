@@ -38,18 +38,40 @@ struct Options {
 }
 
 impl Options {
+    const USAGE: &'static str = "usage: pagedb_dry_capture [--help] [--data-home DIR] [--engram-dir DIR] --recovery-code CODE --out <new temporary directory> [--entry ENTRY] [--keep]";
     fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self> {
+        // Collect first so `--help` is never consumed as an option value and
+        // never opens anything; an unknown option is refused by name.
+        let raw: Vec<std::ffi::OsString> = args.into_iter().collect();
+        if raw.iter().any(|arg| arg == "--help" || arg == "-h") {
+            println!("{}", Self::USAGE);
+            std::process::exit(0);
+        }
         let mut data_home = None;
         let mut engram_dir = None;
         let mut recovery_code = None;
         let mut entry = None;
         let mut out = None;
         let mut keep = false;
-        let mut args = args;
+        let mut args = raw.into_iter();
         while let Some(arg) = args.next() {
             if arg == "--keep" {
                 keep = true;
                 continue;
+            }
+            if arg == "--help" || arg == "-h" {
+                println!("{}", Self::USAGE);
+                std::process::exit(0);
+            }
+            // Every flag besides `--keep` takes a value, so check the raw
+            // text and refuse unknown options before consuming a value.
+            let text = arg.to_string_lossy().into_owned();
+            if !matches!(
+                text.as_str(),
+                "--data-home" | "--engram-dir" | "--recovery-code" | "--entry" | "--out"
+            ) {
+                eprintln!("unknown option `{text}`");
+                std::process::exit(2);
             }
             let value = args.next().ok_or("expected a value after option")?;
             match arg.to_str() {
@@ -60,11 +82,15 @@ impl Options {
                         value.into_string().map_err(|_| "invalid recovery code")?,
                     ));
                 }
+                Some("--recovery-code") => return Err("duplicate --recovery-code".into()),
                 Some("--entry") => {
                     entry = Some(value.into_string().map_err(|_| "invalid entry id")?)
                 }
                 Some("--out") => out = Some(PathBuf::from(value)),
-                _ => return Err(format!("unknown option: {arg:?}").into()),
+                _ => {
+                    eprintln!("unknown option `{text}`");
+                    std::process::exit(2);
+                }
             }
         }
         let data_home = match data_home {

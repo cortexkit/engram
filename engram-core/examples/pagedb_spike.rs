@@ -28,6 +28,9 @@
 
 use engram_core::staging::Staging;
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
@@ -46,10 +49,18 @@ fn chunk_count(items: &[engram_core::staging::StagedItem]) -> usize {
 }
 
 fn main() {
-    let source = match std::env::args().nth(1) {
+    const USAGE: &str = "usage: pagedb_spike [--help] <db-path>";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
+    let source = match args.first() {
         Some(path) => std::path::PathBuf::from(path),
         None => {
-            eprintln!("usage: pagedb_spike <db-path>");
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
     };

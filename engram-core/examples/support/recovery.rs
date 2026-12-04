@@ -115,14 +115,25 @@ impl Keys {
 }
 
 pub fn positional<const N: usize>(usage: &str) -> Result<([String; N], Zeroizing<String>)> {
-    let mut args = std::env::args().skip(1);
+    // `--help` and `-h` print the usage and exit 0 before anything is
+    // opened, so they are never mistaken for a positional path.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{usage}");
+        std::process::exit(0);
+    }
+    let mut args = raw.into_iter();
     let mut positional = Vec::new();
     let mut code = None;
     while let Some(arg) = args.next() {
-        if arg == "--recovery-code" && code.is_none() {
+        if arg == "--recovery-code" {
+            if code.is_some() {
+                return Err("duplicate --recovery-code".into());
+            }
             code = args.next().map(Zeroizing::new);
-        } else if arg.starts_with("--") {
-            return Err(usage.to_owned().into());
+        } else if arg.starts_with('-') {
+            eprintln!("unknown option `{arg}`");
+            std::process::exit(2);
         } else {
             positional.push(arg);
         }

@@ -56,6 +56,33 @@ impl Options {
         let mut seed = 1;
         let mut args = args;
         while let Some(arg) = args.next() {
+            // `--help` and `-h` are handled by the binary entry point before
+            // parsing, so they never reach this value-consuming loop as a
+            // flag. Anything else starting with a dash is refused by name.
+            if arg == "--help" || arg == "-h" {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            if arg.starts_with('-')
+                && !matches!(
+                    arg.as_str(),
+                    "--staging"
+                        | "--keystore"
+                        | "--recovery-code"
+                        | "--page-map-cache"
+                        | "--entries"
+                        | "--nights"
+                        | "--copied"
+                        | "--mean-range"
+                        | "--wire-ratio"
+                        | "--death-times"
+                        | "--initial-dead-age-days"
+                        | "--start-ms"
+                        | "--seed"
+                )
+            {
+                return Err(format!("unknown option `{arg}`").into());
+            }
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value for {arg}"))?;
@@ -89,7 +116,7 @@ impl Options {
                 "--initial-dead-age-days" => initial_age_days = Some(value.parse::<u64>()?),
                 "--start-ms" => start_ms = Some(value.parse()?),
                 "--seed" => seed = value.parse()?,
-                _ => return Err(format!("unknown argument {arg}").into()),
+                _ => return Err(format!("unknown option `{arg}`").into()),
             }
         }
         if death_times.is_some() && initial_age_days.is_some() {

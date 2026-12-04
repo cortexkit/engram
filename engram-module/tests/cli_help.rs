@@ -1,0 +1,108 @@
+//! Help behavior for `ck-engram` and its module examples.
+//!
+//! `--help` and `-h` print usage and exit 0 before any store, network or
+//! daemon contact; an unknown option is refused by name with exit 2. The
+//! usage names every option the parser accepts. Spawned binaries run with a
+//! cleared environment so no registration variables leak into the child.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn run(bin: &Path, args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(bin)
+        .args(args)
+        .env_clear()
+        .output()
+        .expect("spawn binary");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn example_bin(package: &str, name: &str) -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest
+        .parent()
+        .expect("package sits in workspace")
+        .to_path_buf();
+    let target_dir = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| workspace_root.join("target"));
+    #[cfg(not(windows))]
+    let bin = target_dir.join("debug").join("examples").join(name);
+    #[cfg(windows)]
+    let bin = {
+        let mut stamped = target_dir.join("debug").join("examples").join(name);
+        stamped.set_extension("exe");
+        stamped
+    };
+    // Always rebuild so the binary under test includes the working tree's
+    // help handling, not a stale copy from an earlier build.
+    let status = Command::new("cargo")
+        .args(["build", "--locked", "-p", package, "--example", name])
+        .status()
+        .expect("cargo builds the example");
+    assert!(status.success(), "building example {name} failed");
+    assert!(bin.exists(), "example binary missing: {}", bin.display());
+    bin
+}
+
+#[test]
+fn ck_engram_help_names_every_option_and_refuses_unknown() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_ck-engram"));
+    let (code, stdout, _) = run(&bin, &["--help"]);
+    assert_eq!(code, 0, "--help exits 0");
+    assert!(stdout.contains("--subc"), "--help names --subc:\n{stdout}");
+    assert!(
+        stdout.contains("--version"),
+        "--help names --version:\n{stdout}"
+    );
+    assert!(stdout.contains("--help"), "--help names --help:\n{stdout}");
+    assert!(stdout.contains("-h"), "--help names -h:\n{stdout}");
+    assert!(
+        stdout.contains("Backup and Restore"),
+        "usage says what the binary is:\n{stdout}"
+    );
+
+    let (code_h, stdout_h, _) = run(&bin, &["-h"]);
+    assert_eq!(code_h, 0, "-h exits 0");
+    assert_eq!(stdout_h, stdout, "-h prints the same usage as --help");
+
+    let (code, _, stderr) = run(&bin, &["--bogus"]);
+    assert_eq!(code, 2, "unknown option exits 2");
+    assert!(
+        stderr.contains("unknown option `--bogus`"),
+        "unknown option is refused by name:\n{stderr}"
+    );
+
+    let (code, _, stderr) = run(&bin, &[]);
+    assert_eq!(code, 1, "missing --subc keeps exit 1");
+    assert!(
+        stderr.contains("--subc <connection-file> is required"),
+        "missing --subc keeps today's sentence:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Message("),
+        "missing --subc is a plain sentence, not Debug:\n{stderr}"
+    );
+}
+
+#[test]
+fn module_examples_print_help_and_refuse_unknown() {
+    // Building every module example in a test is slow, so this covers only
+    // the operator client.
+    let bin = example_bin("engram-module", "fleet_op");
+    let (code, stdout, _) = run(&bin, &["--help"]);
+    assert_eq!(code, 0, "fleet_op --help exits 0");
+    assert!(!stdout.is_empty(), "fleet_op --help prints usage");
+    let (code, _, _) = run(&bin, &["-h"]);
+    assert_eq!(code, 0, "fleet_op -h exits 0");
+    let (code, _, stderr) = run(&bin, &["--bogus"]);
+    assert_eq!(code, 2, "fleet_op unknown option exits 2");
+    assert!(
+        stderr.contains("unknown option `--bogus`"),
+        "fleet_op refuses by name:\n{stderr}"
+    );
+}

@@ -82,11 +82,21 @@ async fn control_rpc(
     }
 }
 
+#[path = "support/cli.rs"]
+mod cli;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    const USAGE: &str = "usage: fleet_op [--help] <connection-file> <method> [<params-json>]\nOperator client for engram management ops on a live fleet daemon.";
     let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
     if args.len() < 2 {
-        eprintln!("usage: fleet_op <connection-file> <method> [<params-json>]");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     }
     let connection_path = PathBuf::from(&args[0]);

@@ -40,6 +40,9 @@ use engram_core::page_exclude::{
 };
 use rusqlite::{Connection, OpenFlags};
 
+#[path = "support/cli.rs"]
+mod cli;
+
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn open_read_only(path: &Path) -> Fallible<Connection> {
@@ -297,7 +300,14 @@ fn plan(db: &Path, excluded: &[&str]) -> Fallible<()> {
 }
 
 fn main() -> Fallible<()> {
+    const USAGE: &str = "usage: pagedb_exclude [--help] mask <db> <out.db> <table>... | digests <db> <out-prefix> <table>... | diff <a.digests> <b.digests> | plan <db> <table>... | tables <db> [limit] | triggers <db> <table-or-prefix*>...";
     let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
     let rest: Vec<&str> = args.iter().skip(3).map(String::as_str).collect();
     match args.first().map(String::as_str) {
         Some("plan") if args.len() >= 3 => {
@@ -316,7 +326,7 @@ fn main() -> Fallible<()> {
             triggers(Path::new(&args[1]), &watched)
         }
         _ => {
-            eprintln!("usage: see the header of engram-core/examples/pagedb_exclude.rs");
+            eprintln!("{USAGE}");
             std::process::exit(2)
         }
     }

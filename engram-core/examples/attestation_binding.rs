@@ -9,6 +9,9 @@
 //! to tell a stale binding from a live one without spending a tap.
 use std::path::PathBuf;
 
+#[path = "support/cli.rs"]
+mod cli;
+
 /// base64url without padding, written out rather than pulled in as a
 /// dependency for one call site in a diagnostic.
 fn b64(bytes: &[u8]) -> String {
@@ -30,6 +33,16 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 fn main() {
+    // `--help` prints usage before the live keystore is opened, and an
+    // unknown option is refused by name.
+    const USAGE: &str = "usage: attestation_binding [--help]\nRecompute the engram-enable attestation binding from the live keystore.";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
     let path = PathBuf::from(std::env::var("HOME").unwrap())
         .join(".local/share/cortexkit/engram/keystore.json");
     let raw = std::fs::read_to_string(&path).expect("keystore");

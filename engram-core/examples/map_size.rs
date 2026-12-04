@@ -1,11 +1,19 @@
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
+    const USAGE: &str = "usage: map_size [--help] [row-count]";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, USAGE);
+    for arg in &args {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
     // Mirror a PageDb dedup map at this account's scale: page rows keyed by
     // 32-byte digest hex, each carrying a slice reference.
     let mut map = engram_core::dedup::DedupMap::default();
-    let n: usize = std::env::args()
-        .nth(1)
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(424_367);
+    let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(424_367);
     for i in 0..n {
         let mut d = [0u8; 32];
         d[..8].copy_from_slice(&(i as u64).to_le_bytes());

@@ -15,14 +15,25 @@
 
 use engram_core::staging::Staging;
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    const USAGE: &str = "usage: pagedb_ab [--help] <db-path> [churn-seconds]";
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&raw, USAGE);
+    for arg in &raw {
+        if arg.starts_with('-') {
+            cli::refuse_unknown(arg);
+        }
+    }
+    let mut args = raw.into_iter();
     let Some(source) = args.next().map(std::path::PathBuf::from) else {
-        eprintln!("usage: pagedb_ab <db-path> [churn-seconds]");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     };
     let churn_secs: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(60);

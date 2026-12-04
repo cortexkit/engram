@@ -162,14 +162,20 @@ fn run(options: &input::Options) -> Result<()> {
     Ok(())
 }
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args == ["--help"] {
-        println!("{}", input::USAGE);
-        return;
-    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    cli::check_help(&args, input::USAGE);
     if let Err(error) = input::Options::parse(args.into_iter()).and_then(|options| run(&options)) {
-        eprintln!("slab_target_sim: {error}\n{}", input::USAGE);
+        let message = error.to_string();
+        eprintln!("slab_target_sim: {message}\n{}", input::USAGE);
+        // An unknown option is refused by name with exit 2; every other
+        // failure keeps exit 1.
+        if message.starts_with("unknown option") {
+            std::process::exit(2);
+        }
         std::process::exit(1);
     }
 }
