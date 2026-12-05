@@ -305,20 +305,36 @@ impl EngramState {
             Ok(rows) => rows,
             Err(_) => return Outcome::RetrySetup,
         };
+        // A writer can wait on cloud reads before sending any lease-extending
+        // mutation. Observe its activity without waiting for the per-session upload lock.
+        let uploading = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uploading
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let now = session_wall_now_ms();
         if !rows.iter().any(|row| {
             matches!(
                 row.state,
                 engram_store::LeaseState::Active
                     | engram_store::LeaseState::Uncertain
                     | engram_store::LeaseState::TakeoverVerify
-            ) && session::device_lease::busy(
-                store
-                    .session_wal_watermark(row.session_ref)
-                    .unwrap_or(u64::MAX)
-                    .saturating_sub(row.ack_through_seq),
-                store.session_written_at_v3(row.session_ref).ok().flatten(),
-                session_wall_now_ms(),
-            )
+            ) && (uploading.contains(&row.session_ref)
+                || session::device_lease::busy(
+                    store
+                        .session_wal_watermark(row.session_ref)
+                        .unwrap_or(u64::MAX)
+                        .saturating_sub(row.ack_through_seq),
+                    store.session_written_at_v3(row.session_ref).ok().flatten(),
+                    now,
+                )
+                || session_trim_pending(store, row.session_ref).unwrap_or(true)
+                || store
+                    .session_discard_upload_pending(row.session_ref)
+                    .unwrap_or(true))
         }) {
             return Outcome::Idle;
         }

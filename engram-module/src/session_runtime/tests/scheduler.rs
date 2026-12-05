@@ -102,6 +102,93 @@ fn renewal_tick_writes_only_covered_lease_rows_real_worker() {
 }
 
 #[test]
+fn renewal_keeps_an_idle_holder_with_a_pending_discard_during_a_slow_read() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    use std::{sync::mpsc, time::Duration};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"renew-discard-v3";
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"already backed").unwrap();
+    session_idle_settle(&state, &target, id);
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    row.ack_through_seq = store.session_wal_watermark(id).unwrap();
+    let prior_deadline = session_wall_now_ms() + 10_000;
+    row.renewal_deadline_unix_ms = Some(prior_deadline);
+    store.put_lease_state(&row).unwrap();
+    rusqlite::Connection::open(path.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE session_activity_v3 SET written_at_ms=1 WHERE session_ref=?1",
+            [id],
+        )
+        .unwrap();
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    let renew = || state.session_renewal_tick_with_target(&mut None, || Some(observed.clone()));
+    assert!(matches!(renew(), session::renewal::Outcome::Idle));
+    session_door::execute(
+        &state,
+        "reserved:mc",
+        "session.discard",
+        &json!({"sessionRef":hex16(&id)}),
+    )
+    .unwrap();
+    assert!(store.session_discard_upload_pending(id).unwrap());
+
+    let (read_started, waiting_for_read) = mpsc::channel();
+    let mut read_started = Some(read_started);
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.method == "GET" && request.path.starts_with("/o/") {
+            if let Some(started) = read_started.take() {
+                started.send(()).unwrap();
+                return Some(ProxyFault::DelayResponse(Duration::from_secs(8)));
+            }
+        }
+        None
+    })));
+    std::thread::scope(|threads| {
+        let upload = threads.spawn(|| {
+            let lane = state.session_lane_for(id);
+            let _guard = lane.lock().unwrap();
+            state.drive_session_writer(&observed, &ks, id, false)
+        });
+        waiting_for_read
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(
+            renew(),
+            session::renewal::Outcome::Scheduled { .. }
+        ));
+        assert!(!upload.is_finished(), "renewal waited for the upload lane");
+        let renewed = store.get_lease_state(id).unwrap().unwrap();
+        assert_eq!(renewed.classification_term, row.classification_term);
+        assert!(renewed.renewal_deadline_unix_ms.unwrap() > prior_deadline);
+        upload.join().unwrap().unwrap();
+    });
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn successful_renewal_clears_an_earlier_renewal_failure_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
