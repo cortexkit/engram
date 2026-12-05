@@ -6258,7 +6258,8 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         // The payload minimum after repack is 7 objects: three 1,024-page slabs
         // and three page-map objects for the 2,400-row table, and the file
         // pack. B also seals as many fresh pieces as S did for the same
-        // group, counted from S's journal rather than hard-coded.
+        // group, counted from S's journal rather than hard-coded. The limit
+        // also counts B's root manifest, one more object.
         let s_piece_count_for_limit: usize = s_journal
             .publication
             .as_ref()
@@ -6271,7 +6272,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
             })
             .count();
         let mut b_params = params.clone();
-        b_params["testGenerationClosureLimit"] = json!(7 + s_piece_count_for_limit);
+        b_params["testGenerationClosureLimit"] = json!(7 + s_piece_count_for_limit + 1);
         let b_reply = rpc(&mut consumer, route, 14, "backup.run", b_params).await;
         assert_eq!(b_reply["result"]["published"], true);
         let b = only_staged_journal(&home.join("staging"), &keys, account);
