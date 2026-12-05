@@ -3861,9 +3861,10 @@ impl export::CloudObjectReader for ExportObjectReader {
 }
 
 /// An export reader that serves no objects (staging holds the closure)
-/// and the given control chain.
+/// and the given control chain and wrapper.
 pub(crate) struct ChainExportReader {
     pub(crate) chain: Vec<Vec<u8>>,
+    pub(crate) wrapper: ([u8; 32], Vec<u8>),
 }
 
 impl export::CloudObjectReader for ChainExportReader {
@@ -3876,6 +3877,10 @@ impl export::CloudObjectReader for ChainExportReader {
         _account_id: &[u8; 16],
     ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
         Ok(Some(self.chain.clone()))
+    }
+
+    fn get_wrapper(&self, locator: &[u8; 32]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+        Ok((locator == &self.wrapper.0).then(|| self.wrapper.1.clone()))
     }
 }
 

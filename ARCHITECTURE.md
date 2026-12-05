@@ -393,8 +393,12 @@ including HTTP 401, 403 and 429, are `cloud_read_error`. A run whose failures ar
 all read errors is `inconclusive`, not failed. Object reads retry server errors,
 except a typed 503. `engram.export_generation` writes the encrypted closure
 and secret-free enrollment state with its recovery wrapper to a private
-directory. If the local wrapper is too old, export can read the chain-named
-wrapper with the enrolled device's worker token when no account JWT is provided.
+directory. Export prefers the current wrapper named by the verified control
+chain, even for an older generation. It can read that wrapper with the
+enrolled device's worker token when no account JWT is provided. If the cloud
+cannot be read, it may use a local wrapper that covers the generation's key
+epoch. The result names the chosen `wrapperEpoch` and `wrapperSource`
+(`cloud` or `localFallback`).
 Temporary recovery and export BMK collections wipe on drop, including on errors.
 
 ## Sync and token mint

@@ -113,7 +113,10 @@ fn export_refuses_a_manifest_with_a_forged_signer() {
         state.store.as_ref().unwrap(),
         state.keystore.as_ref().unwrap(),
         &ks,
-        &ChainExportReader { chain },
+        &ChainExportReader {
+            chain,
+            wrapper: (ks.wrapper_locator, ks.wrapper_wire.clone()),
+        },
         generation.device_seq,
         &path.join("forged-signer-export"),
     )

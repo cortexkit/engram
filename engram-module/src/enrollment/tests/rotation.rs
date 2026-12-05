@@ -312,7 +312,13 @@ fn export_reaches_a_generation_signed_by_a_since_revoked_device() {
         state.store.as_ref().unwrap(),
         state.keystore.as_ref().unwrap(),
         &successor_keystore,
-        &ChainExportReader { chain },
+        &ChainExportReader {
+            chain,
+            wrapper: (
+                successor_keystore.wrapper_locator,
+                successor_keystore.wrapper_wire.clone(),
+            ),
+        },
         generation.device_seq,
         &path.join("revoked-signer-export"),
     )

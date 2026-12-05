@@ -34,6 +34,17 @@ pub struct ExportResult {
     pub objects: u64,
     pub bytes: u64,
     pub missing: Vec<String>,
+    #[serde(rename = "wrapperEpoch")]
+    pub wrapper_epoch: u32,
+    #[serde(rename = "wrapperSource")]
+    pub wrapper_source: WrapperSource,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WrapperSource {
+    Cloud,
+    LocalFallback,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,10 +85,9 @@ fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
 pub trait CloudObjectReader: Sync {
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError>;
 
-    /// The account's control chain, read only when a manifest's signer is
-    /// outside the current roster, to authorize it at the manifest's own
-    /// control head. `Ok(None)`: this reader has no chain, so such a manifest
-    /// is refused.
+    /// The account's control chain names its current recovery wrapper and
+    /// authorizes historical manifest signers. `Ok(None)` means no chain
+    /// can be read from this source.
     fn control_chain(
         &self,
         _account_id: &[u8; 16],
@@ -85,9 +95,8 @@ pub trait CloudObjectReader: Sync {
         Ok(None)
     }
 
-    /// The recovery wrapper stored at `locator`, read only when the local
-    /// wrapper cannot open the generation's key epoch. `Ok(None)`: it is not
-    /// stored, or this reader has no wrappers, so such an export is refused.
+    /// The recovery wrapper stored at `locator`. `Ok(None)` means the
+    /// requested wrapper is absent.
     fn get_wrapper(&self, _locator: &[u8; 32]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
         Ok(None)
     }
@@ -141,7 +150,7 @@ pub fn export_generation(
     if resolves_inside(dir, &staging_root) {
         return Err(ExportError::InsideStaging);
     }
-    let (wrapper_locator, wrapper_wire) = export_wrapper(keystore, target, &generation)?;
+    let wrapper = export_wrapper(keystore, target, &generation)?;
     create_private_directory(dir)?;
     let mut unfinished = UnfinishedExport(Some(dir));
 
@@ -358,8 +367,8 @@ pub fn export_generation(
     // file that changed on disk since (a rotation, a re-enrollment). It holds
     // no key: its wrapper, opened with the recovery code, supplies the BMKs.
     let mut state = keystore.persisted();
-    state.wrapper_locator = wrapper_locator;
-    state.wrapper_wire = wrapper_wire;
+    state.wrapper_locator = wrapper.locator;
+    state.wrapper_wire = wrapper.wire;
     write_json_file(dir, KEYSTORE_EXPORT_NAME, &state)?;
     write_json_file(
         dir,
@@ -389,6 +398,8 @@ pub fn export_generation(
             .saturating_add(piece_bytes)
             .saturating_add(manifest_wire.len() as u64),
         missing: copied.missing,
+        wrapper_epoch: wrapper.epoch,
+        wrapper_source: wrapper.source,
     })
 }
 
@@ -445,51 +456,114 @@ fn verified_chain(
     Ok((chain, roster))
 }
 
-/// The wrapper locator and wire to export: one whose epoch reaches the
-/// generation's, because restore takes the generation's BMK from it. The
-/// local wrapper is used when it does. A device that joined an existing
-/// account holds none, and nothing refreshes a device's copy when another
-/// device rotates, so otherwise the wrapper the control chain names now is
-/// fetched; without one that reaches the generation's epoch the export is
-/// refused.
+struct ExportWrapper {
+    locator: [u8; 32],
+    wire: Vec<u8>,
+    epoch: u32,
+    source: WrapperSource,
+}
+
+pub(crate) fn wrapper_cloud_unavailable(error: &cloud::CloudError) -> bool {
+    matches!(
+        error,
+        cloud::CloudError::Http(_)
+            | cloud::CloudError::UploadTransport { .. }
+            | cloud::CloudError::Rejected(408 | 429 | 500..=599, _)
+    )
+}
+
+/// A historical generation can still open with today's recovery code because
+/// each rotation carries the earlier backup master keys forward. Prefer that wrapper even
+/// if this device's cached copy could open the generation with an older code.
 fn export_wrapper(
     keystore: &keystore::Keystore,
     target: &impl CloudObjectReader,
     generation: &engram_store::GenerationRow,
-) -> Result<([u8; 32], Vec<u8>), ExportError> {
+) -> Result<ExportWrapper, ExportError> {
     let epoch = generation.key_epoch;
-    let reaches = |wire: &[u8]| wrapper_epoch(wire).is_some_and(|sealed| sealed >= epoch);
-    if reaches(&keystore.wrapper_wire) {
-        return Ok((keystore.wrapper_locator, keystore.wrapper_wire.clone()));
-    }
     let refuse = |detail: String| ExportError::WrapperUnavailable {
         generation: generation.device_seq,
         detail,
     };
-    let wires = target
-        .control_chain(&keystore.account_id)
-        .map_err(|error| refuse(format!("reading the control chain: {error:?}")))?
-        .ok_or_else(|| {
-            refuse(format!(
-                "the local wrapper does not reach key epoch {epoch} and no control chain is available"
-            ))
-        })?;
-    let (_, roster) = verified_chain(&wires).map_err(refuse)?;
+    let fallback = |reason| match wrapper_epoch(&keystore.wrapper_wire) {
+        Some(sealed) if sealed >= epoch => Ok(ExportWrapper {
+            locator: keystore.wrapper_locator,
+            wire: keystore.wrapper_wire.clone(),
+            epoch: sealed,
+            source: WrapperSource::LocalFallback,
+        }),
+        _ => Err(refuse(format!(
+            "{reason}; the local wrapper does not reach key epoch {epoch}"
+        ))),
+    };
+    let wires = match target.control_chain(&keystore.account_id) {
+        Ok(Some(wires)) => wires,
+        Ok(None) => return fallback("no control chain is available".into()),
+        Err(error) if wrapper_cloud_unavailable(&error) => {
+            return fallback(format!("reading the control chain: {error:?}"));
+        }
+        Err(error) => return Err(refuse(format!("reading the control chain: {error:?}"))),
+    };
+    let (chain, roster) = verified_chain(&wires).map_err(refuse)?;
     if roster.account_id != keystore.account_id || roster.keyset_id != keystore.keyset_id {
         return Err(refuse(
             "the control chain belongs to another account".to_string(),
         ));
     }
-    let wire = target
-        .get_wrapper(&roster.wrapper_locator)
-        .map_err(|error| refuse(format!("reading the chain-named wrapper: {error:?}")))?
-        .ok_or_else(|| refuse("the chain-named wrapper is not stored cloud-side".to_string()))?;
-    if !reaches(&wire) {
+    let hashes: Vec<_> = chain
+        .iter()
+        .map(engram_core::control::record_hash)
+        .collect();
+    crate::enrollment::chain::check_persisted_root(
+        &hashes,
+        keystore.control_seq,
+        keystore.control_head,
+    )
+    .map_err(|(code, detail)| refuse(format!("{code}: {detail}")))?;
+    if roster.key_epoch < epoch {
         return Err(refuse(format!(
             "the chain-named wrapper does not reach key epoch {epoch}"
         )));
     }
-    Ok((roster.wrapper_locator, wire))
+    let wire = match target.get_wrapper(&roster.wrapper_locator) {
+        Ok(Some(wire)) => wire,
+        Ok(None) => {
+            return Err(refuse(
+                "the chain-named wrapper is not stored cloud-side".into(),
+            ))
+        }
+        Err(error) if wrapper_cloud_unavailable(&error) => {
+            return fallback(format!("reading the chain-named wrapper: {error:?}"));
+        }
+        Err(error) => {
+            return Err(refuse(format!(
+                "reading the chain-named wrapper: {error:?}"
+            )))
+        }
+    };
+    if wrapper_epoch(&wire) != Some(roster.key_epoch) {
+        return Err(refuse(
+            "the wrapper epoch disagrees with the verified control chain".into(),
+        ));
+    }
+    let signed_hash = chain.iter().rev().find_map(|record| match &record.body {
+        engram_core::control::RecordBody::KeyRotate {
+            new_wrapper_ct_hash,
+            ..
+        } => Some(new_wrapper_ct_hash),
+        _ => None,
+    });
+    if signed_hash.is_some_and(|hash| blake3::hash(&wire).as_bytes() != hash) {
+        return Err(refuse(
+            "the wrapper digest disagrees with the verified control chain".into(),
+        ));
+    }
+    Ok(ExportWrapper {
+        locator: roster.wrapper_locator,
+        wire,
+        epoch: roster.key_epoch,
+        source: WrapperSource::Cloud,
+    })
 }
 
 /// Typed, authenticated reads for the same map resolver used by restore.
@@ -1228,9 +1302,13 @@ mod transport_tests {
     }
 
     impl MissingPayloadCloud {
-        fn start(object_id: [u8; 16]) -> Self {
+        fn start(object_id: [u8; 16], ks: &keystore::Keystore) -> Self {
             use std::io::{BufRead, Read};
             use std::sync::atomic::Ordering;
+            let mut chain = (ks.genesis_wire.len() as u32).to_le_bytes().to_vec();
+            chain.extend_from_slice(&ks.genesis_wire);
+            let wrapper = ks.wrapper_wire.clone();
+            let wrapper_path = format!("/wrapper/{}", hex(&ks.wrapper_locator));
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
@@ -1268,23 +1346,28 @@ mod transport_tests {
                         }
                     }
                     reader.read_exact(&mut vec![0; content_length]).unwrap();
-                    let (status, body) = if request.starts_with("POST ") {
+                    let (status, body): (&str, &[u8]) = if request.starts_with("POST ") {
                         assert!(request.contains("/auth "), "{request}");
                         (
                             "200 OK",
-                            r#"{"token":"test.eyJleHAiOjQxMDI0NDQ4MDB9.signature"}"#,
+                            br#"{"token":"test.eyJleHAiOjQxMDI0NDQ4MDB9.signature"}"#,
                         )
+                    } else if request.contains("/chain?") {
+                        ("200 OK", &chain)
+                    } else if request.contains(&wrapper_path) {
+                        ("200 OK", &wrapper)
                     } else {
                         assert!(request.starts_with("GET "), "{request}");
                         assert!(request.contains(&hex16(&object_id)), "{request}");
-                        ("404 Not Found", "")
+                        ("404 Not Found", b"")
                     };
                     write!(
                         stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     )
                     .unwrap();
+                    stream.write_all(body).unwrap();
                 }
             });
             Self {
@@ -1359,7 +1442,7 @@ mod transport_tests {
         } else {
             fs::remove_file(staging.join(&name)).unwrap();
         }
-        let cloud = MissingPayloadCloud::start(slab.object_id);
+        let cloud = MissingPayloadCloud::start(slab.object_id, &state.enrollment().unwrap());
         let output = path.join("export");
         let error = crate::dispatch_management_op(
             &state,
