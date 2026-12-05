@@ -982,9 +982,9 @@ impl EngramState {
         // A lost CAS response does not mean the cloud head stayed unchanged.
         // Read the confirmed token's last_seq before uploading local WAL records
         // again, or a landed replacement could make those records appear twice.
-        if let Some((blob, token)) = read_current_session_token(target, ks, session_ref)
-            .map_err(|error| ("writer_token_failed".into(), error))?
-        {
+        let base = read_verified_session_head(target, ks, session_ref, None)
+            .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        if let Some((blob, token)) = &base.token {
             let root_seq = store
                 .session_root(session_ref)
                 .map_err(store_error)?
@@ -1087,13 +1087,14 @@ impl EngramState {
             fold_state,
             writer_fold_limits().tail_byte_budget,
         );
-        let base = read_current_session_token(target, ks, session_ref)
-            .map_err(|error| ("writer_token_failed".into(), error))?;
-        let head_last_seq = base.as_ref().map_or(0, |(_, token)| token.body.last_seq);
+        let head_last_seq = base
+            .token
+            .as_ref()
+            .map_or(0, |(_, token)| token.body.last_seq);
         let first_copy_through = read_fold_journal(store, session_ref)
             .map_err(|error| ("writer_fold_failed".into(), error))?
             .first_copy_through;
-        let first_copy_through = if base.is_none()
+        let first_copy_through = if base.token.is_none()
             && Self::session_has_nonzero_floor(store, session_ref).map_err(store_error)?
         {
             Some(
@@ -1114,8 +1115,10 @@ impl EngramState {
         writer
             .begin_lease_term(
                 store,
-                base.as_ref().map_or(0, |(_, token)| token.body.last_seq),
-                base.as_ref().map_or(0, |(_, token)| token.body.tails.len()),
+                head_last_seq,
+                base.token
+                    .as_ref()
+                    .map_or(0, |(_, token)| token.body.tails.len()),
             )
             .map_err(|error| session_writer_error(error, "writer_upload_failed"))?;
         writer
@@ -1172,15 +1175,24 @@ impl EngramState {
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
 
-        let status = target
-            .session_status(ks.account_id, session_ref)
-            .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
+        let current = read_verified_session_head(target, ks, session_ref, None)
+            .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        if !current.matches_publication_base(&base) || current.status["unexpired"] != true {
+            // Prepared tails extend the original base, not a head that moved
+            // while they were prepared. Reverify before uploading any of them.
+            return Err((
+                "lease_acquiring".into(),
+                "session head or lease changed during writer pass".into(),
+            ));
+        }
+        let VerifiedSessionHead {
+            status,
+            token: current,
+        } = current;
         let term = status["term"].as_u64().ok_or((
             "writer_cloud_failed".into(),
             "session status has no term".into(),
         ))?;
-        let current = read_current_session_token(target, ks, session_ref)
-            .map_err(|error| ("writer_token_failed".into(), error))?;
         let expected_blob_b3 = current
             .as_ref()
             .map_or([0; 32], |(blob, _)| blob.object_b3());
@@ -1264,7 +1276,7 @@ impl EngramState {
                     .as_ref()
                     .map_or_else(|| writer.fold_last_seq(), |input| input.last_seq)
             };
-            let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
+            let header_interval = session_header_interval(&status)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let archive = if header_interval.is_empty() {
                 None
@@ -1574,6 +1586,45 @@ mod tests {
     use crate::test_support::{session_fix_acquire, session_fix_pub, session_worker_fixture};
     use engram_core::control::{self, RecordBody};
     use engram_worker_harness::{proxy::RecordingProxy, HarnessBindings};
+
+    #[test]
+    fn normal_writer_pass_reads_a_base_and_a_fresh_verified_head() {
+        let _kdf = crate::test_support::kdf();
+        let _serial = crate::test_support::SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"writer-head-read";
+        let Some((_worker, path, state, target, _)) =
+            session_worker_fixture(id, HarnessBindings::default())
+        else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        crate::test_support::door_admit(&state, id, 0, b"base").unwrap();
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let base = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(base.body.last_seq, 1);
+        assert_eq!(base.body.tails.len(), 1);
+        crate::test_support::door_admit(&state, id, 4, b"suffix").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        session::device_lease::SESSION_STATUS_READS.set(0);
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let reads = session::device_lease::SESSION_STATUS_READS.get();
+        let head = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(head.body.last_seq, 2);
+        assert_eq!(head.body.tails.len(), 2);
+        println!("normal writer pass called session_status {reads} times");
+        assert_eq!(reads, 2);
+    }
 
     #[test]
     fn synced_missing_epoch_fences_session_uploads_real_worker() {
