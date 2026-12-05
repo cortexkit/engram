@@ -41,7 +41,9 @@ impl EngramStore {
     }
 
     /// A cheap probe before loading any renewal rows. A local-only read floor
-    /// may be ahead of the signed floor; let the caller check those requests.
+    /// (a discard or trim not yet written to the cloud) may be ahead of the
+    /// floor the last signed cloud commit records; let the caller check those
+    /// requests.
     pub fn session_renewal_maybe_busy(
         &self,
         now: u64,

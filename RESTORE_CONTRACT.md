@@ -101,7 +101,8 @@ and neither broca nor MC can see the other's data.
     belonging only to nonparticipants do not stop the unit restore.
     A retry reads pieces only for owners without a terminal outcome. Replaying a
     completed `runId` reads only the signed manifest root to identify its signer
-    in the origin report, then returns recorded outcomes without invoking owners.
+    for the reply's `origin` field (see below), then returns recorded outcomes
+    without invoking owners.
 
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 
@@ -232,7 +233,8 @@ before a `restore.run` install; stopping the owner is the caller's job.
 ## Restore install and recovery
 
 `restore.run` with `dryRun: true` reads the signed manifest root and selected
-index pieces if needed, but no file payload, page-map or slab objects. It
+index pieces if needed, but no file payload or database page data (the
+page maps and the slabs that hold the pages). It
 does not create scratch or write the target. An equal-length existing PageDb
 file appears as `replace` with `page_db_preview_identity_unconfirmed`: the
 manifest stores a page-map digest, not a file digest. An actual restore

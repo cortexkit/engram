@@ -1212,7 +1212,8 @@ fn writer_loop_serves_a_newly_ready_session_while_a_sibling_upload_waits() {
     slow_request.recv_timeout(Duration::from_secs(10)).unwrap();
     door_admit(&state, ready, 0, b"ready").unwrap();
     SESSION_WRITER_WAKE.notify_one();
-    // The second session is due at this wake. Check it can send its CAS
+    // The second session is due at this wake. Check it can send its
+    // `session_cas` request
     // before the first head read responds, without waiting out a cadence.
     let progressed = ready_request.recv_timeout(Duration::from_secs(5));
     scheduler.abort();

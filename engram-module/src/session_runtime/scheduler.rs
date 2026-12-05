@@ -1675,8 +1675,8 @@ impl EngramState {
                 error.into_inner()
             }
         };
-        // A cover, handoff or wipe may have taken the lane first while the
-        // pass waited for a slot. Decide against current state under the lane.
+        // A `session.cover` pass, a handoff or a backup wipe may have taken the
+        // lane first while this pass waited for a slot. Decide against current state under the lane.
         if !matches!(store.backup_wipe_unfinished(), Ok(false))
             || !matches!(store.session_hub_writer_refusal(session_ref), Ok(None))
         {
