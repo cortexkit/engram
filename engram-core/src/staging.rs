@@ -26,11 +26,9 @@ mod journal_codec;
 #[cfg(test)]
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
+use filetree_walk::{filetree_source_root, is_engram_settings, walk_files_pruning};
 #[cfg(test)]
-use filetree_walk::walk_files_with_handoff;
-use filetree_walk::{
-    filetree_source_root, is_engram_settings, walk_files, walk_files_reporting_links,
-};
+use filetree_walk::{walk_files, walk_files_with_handoff};
 
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
@@ -668,6 +666,7 @@ pub enum CaptureSkipCause {
     LegacyUnspecified,
     ExcludedRootSymlink,
     ExcludedPathAbsent,
+    NonPortablePathPruned,
     NonRegularFilesystemEntry,
     UnrepresentableItemPath,
     UnimplementedMechanism,
@@ -998,7 +997,7 @@ impl<'a> CaptureRoots<'a> {
             .filter(|entry| entry.mechanism == CaptureMechanism::Filetree)
         {
             let is_settings = is_engram_settings(plan, entry);
-            let need = self.filetree_pack_reserve(entry, now, is_settings);
+            let need = self.filetree_pack_reserve(plan, entry, now, is_settings);
             let need = match need {
                 Ok(need) => need,
                 Err(error)
@@ -1020,45 +1019,6 @@ impl<'a> CaptureRoots<'a> {
             reserves.insert(entry.entry_id.clone(), need);
         }
         Ok(reserves)
-    }
-
-    fn filetree_pack_reserve(
-        self,
-        entry: &crate::catalog::PlannedEntry,
-        now: std::time::SystemTime,
-        is_settings: bool,
-    ) -> Result<PageDbClosureNeed, StageError> {
-        use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
-        let base = self.resolve(entry.root)?;
-        let root = if is_settings {
-            filetree_source_root(base, &entry.rel_path)?
-        } else {
-            refuse_symlink_root(base, &entry.rel_path)?
-        };
-        let mut bytes = [0u64; 2];
-        let basename = declared_filetree_basename(&entry.rel_path)?;
-        for file in walk_files(&root)?.regular {
-            if !filetree_item_path(&root, &file, &basename)
-                .is_some_and(|path| crate::restore::validate_restore_path(&path))
-            {
-                continue;
-            }
-            let metadata = match fs::metadata(&file) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if (1..=PACK_MEMBER_MAX).contains(&metadata.len()) {
-                let class = Temperature::of(metadata.modified().ok(), now);
-                bytes[class.index()] += metadata.len();
-            }
-        }
-        let packs = pack_bound(bytes);
-        Ok(PageDbClosureNeed {
-            floor: 0,
-            estimate: packs,
-            weight: packs,
-        })
     }
 
     /// Missing paths deliberately excluded from capture. Unlike a missing
@@ -1404,7 +1364,7 @@ impl Staging<'_> {
                 &gear,
                 &mut journal,
                 head_maps,
-                is_settings,
+                plan,
             );
             if let Some(hold_id) = held {
                 hold.release(&plan.module_id, &hold_id);
@@ -1504,7 +1464,7 @@ impl Staging<'_> {
         gear: &Gear,
         journal: &mut Journal,
         head_maps: &mut dyn PageDbHeadMaps,
-        is_settings: bool,
+        plan: &CapturePlan,
     ) -> Result<(), StageError> {
         {
             match entry.mechanism {
@@ -1512,15 +1472,25 @@ impl Staging<'_> {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
                     let base = roots.resolve(entry.root)?;
                     let root = filetree_source_root(base, &entry.rel_path)?;
-                    let walked = (if is_settings {
-                        walk_files_reporting_links(&root)
-                    } else {
-                        walk_files(&root)
-                    })
-                    .map_err(|error| StageError::FiletreeSourceIo {
-                        path: root.clone(),
-                        error,
-                    })?;
+                    let is_settings = is_engram_settings(plan, entry);
+                    let prunes = roots.filetree_prunes(plan, &root);
+                    let walked =
+                        walk_files_pruning(&root, is_settings, &prunes).map_err(|error| {
+                            StageError::FiletreeSourceIo {
+                                path: root.clone(),
+                                error,
+                            }
+                        })?;
+                    for path in &walked.pruned {
+                        journal.record_skip(
+                            entry.entry_id.clone(),
+                            CaptureSkipCause::NonPortablePathPruned,
+                            format!(
+                                "path '{}' declared non-portable and not walked",
+                                path.display()
+                            ),
+                        );
+                    }
                     if !walked.non_regular.is_empty() {
                         let paths = walked
                             .non_regular

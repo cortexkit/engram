@@ -271,8 +271,8 @@ pub struct CapturePlan {
     pub module_id: String,
     pub include: Vec<PlannedEntry>,
     pub excluded: BTreeMap<String, Exclusion>,
-    /// Non-portable filetrees for symlink reporting, plus deliberately excluded
-    /// paths of any mechanism for the source-absence preflight.
+    /// Valid declared non-portable paths. Filetrees prune these from their
+    /// descendants; diagnostics also check for excluded sources and links.
     pub excluded_filetrees: Vec<ExcludedFiletree>,
 }
 
@@ -402,31 +402,29 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                         e.entry_id
                     )));
                 }
-                if e.mechanism == Some(CaptureMechanism::Filetree) || c == Class::Excluded {
-                    if let Some(path) = e.path.as_deref() {
-                        // Only an excluded entry is refused for a path it
-                        // cannot resolve: its path exists to detect drift.
-                        // Device-local and rebuild paths are documentation
-                        // that is never captured, and live descriptors use
-                        // forms like "." for the module root; refusing them
-                        // would fail the whole fleet capture over data nobody
-                        // backs up.
-                        let rel_path = match validate_rel_path(path) {
-                            Some(rel_path) => Some(rel_path),
-                            None if c == Class::Excluded => {
-                                return Err(CatalogError::PathEscape(path.to_owned()))
-                            }
-                            None => None,
-                        };
-                        if let Some(rel_path) = rel_path {
-                            excluded_filetrees.push(ExcludedFiletree {
-                                entry_id: e.entry_id.clone(),
-                                class: c,
-                                mechanism: e.mechanism,
-                                rel_path,
-                                root: e.root,
-                            });
+                if let Some(path) = e.path.as_deref() {
+                    // Only an excluded entry is refused for a path it
+                    // cannot resolve: its path exists to detect drift.
+                    // Device-local and rebuild paths are documentation
+                    // that is never captured, and live descriptors use
+                    // forms like "." for the module root; refusing them
+                    // would fail the whole fleet capture over data nobody
+                    // backs up.
+                    let rel_path = match validate_rel_path(path) {
+                        Some(rel_path) => Some(rel_path),
+                        None if c == Class::Excluded => {
+                            return Err(CatalogError::PathEscape(path.to_owned()))
                         }
+                        None => None,
+                    };
+                    if let Some(rel_path) = rel_path {
+                        excluded_filetrees.push(ExcludedFiletree {
+                            entry_id: e.entry_id.clone(),
+                            class: c,
+                            mechanism: e.mechanism,
+                            rel_path,
+                            root: e.root,
+                        });
                     }
                 }
                 excluded.insert(
@@ -1163,12 +1161,17 @@ mod tests {
         assert_eq!(plan.excluded["thalamus/vault"].class, Class::Excluded);
         assert_eq!(plan.excluded["thalamus/lease"].class, Class::DeviceLocal);
         assert_eq!(plan.excluded["thalamus/index"].class, Class::Rebuild);
-        // The excluded path still feeds the absence preflight, with no
-        // mechanism recorded; the device-local path is not listed because it
-        // declares no `filetree` mechanism.
-        assert_eq!(plan.excluded_filetrees.len(), 1);
-        assert_eq!(plan.excluded_filetrees[0].entry_id, "thalamus/vault");
-        assert_eq!(plan.excluded_filetrees[0].mechanism, None);
+        // Both declared paths must stay out of any enclosing filetree, even
+        // without a mechanism. Only the excluded one feeds the absence check.
+        assert_eq!(plan.excluded_filetrees.len(), 2);
+        for (entry, id) in plan
+            .excluded_filetrees
+            .iter()
+            .zip(["thalamus/vault", "thalamus/lease"])
+        {
+            assert_eq!(entry.entry_id, id);
+            assert_eq!(entry.mechanism, None);
+        }
     }
 
     /// Declaring a mechanism on a non-captured entry keeps parsing exactly as

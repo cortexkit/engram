@@ -1116,6 +1116,9 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::ExcludedPathAbsent => {
                         engram_store::GenerationCaptureSkipCause::ExcludedPathAbsent
                     }
+                    engram_core::staging::CaptureSkipCause::NonPortablePathPruned => {
+                        engram_store::GenerationCaptureSkipCause::NonPortablePathPruned
+                    }
                     engram_core::staging::CaptureSkipCause::NonRegularFilesystemEntry => {
                         engram_store::GenerationCaptureSkipCause::NonRegularFilesystemEntry
                     }
