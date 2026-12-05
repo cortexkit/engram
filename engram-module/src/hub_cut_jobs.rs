@@ -361,11 +361,13 @@ fn gate(open: bool) -> UploadResult<()> {
 }
 
 fn estimate(plain: u64) -> u64 {
+    const FRAME_OVERHEAD: u64 = (FRAME_WIRE_LEN - FRAME_PLAIN_LEN) as u64;
+    const MESSAGE_ALLOWANCE: u64 = 128;
+    const METADATA_ALLOWANCE: u64 = 1024;
+    let frames = plain.div_ceil(FRAME_PLAIN_LEN as u64).max(1);
     plain
-        .div_ceil(FRAME_PLAIN_LEN as u64)
-        .max(1)
-        .saturating_mul(FRAME_WIRE_LEN as u64 + 128)
-        .saturating_add(1024)
+        .saturating_add(frames.saturating_mul(FRAME_OVERHEAD + MESSAGE_ALLOWANCE))
+        .saturating_add(METADATA_ALLOWANCE)
 }
 
 fn read_manifest(
