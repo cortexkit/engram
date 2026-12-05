@@ -29,6 +29,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "v3_cost/nonces.rs"]
 mod nonces;
+#[path = "v3_cost/pin_renewal.rs"]
+mod pin_renewal;
 #[path = "v3_cost/request_history.rs"]
 mod request_history;
 
