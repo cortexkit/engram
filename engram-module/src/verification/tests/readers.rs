@@ -436,6 +436,40 @@ mod module_reader_tests {
     }
 
     #[test]
+    fn full_cloud_whole_db_verification_fetches_each_chunk_once() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state) = fleet_backup_test_fixture();
+        let source = home.join("whole-source");
+        std::fs::create_dir(&source).unwrap();
+        let database = rusqlite::Connection::open(source.join("db.sqlite")).unwrap();
+        database.execute_batch(
+            "CREATE TABLE t(v BLOB); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1600) INSERT INTO t SELECT randomblob(3750) FROM n;",
+        ).unwrap();
+        drop(database);
+        let descriptor = home.join("whole.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"whole","entries":[{"entry_id":"whole/store","class":"portable","mechanism":"whole-db","path":"db.sqlite","writer_interaction":"backup-api-live"}]}"#).unwrap();
+        let (_, row) = capture_and_mark_published(
+            &state,
+            &json!({"captureOnly": true, "descriptorPath": descriptor, "sourceRoot": source}),
+        );
+        let manifest_pieces = pieced_root_for_row(&state, &row).pieces.len() as u64;
+        let cloud = install_cloud(&state, &row);
+        let report = state
+            .backup_verify(&json!({"generation": row.device_seq, "source": "cloud"}))
+            .unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        let chunks = report["chunksChecked"].as_u64().unwrap();
+        assert!(chunks > 1, "the fixture must force chunk reassembly");
+        assert_eq!(
+            cloud.reads(),
+            1 + manifest_pieces + chunks,
+            "each data chunk must be downloaded once"
+        );
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn restore_small_full_verify_checks_multi_reference_item_in_manifest_order() {
         let _kdf_slot = crate::test_support::kdf();
         for wrong_length in [false, true] {

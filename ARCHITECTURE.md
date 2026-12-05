@@ -385,9 +385,11 @@ import (`restore_unit.rs`, `RESTORE_CONTRACT.md`). A repo entry may restore to
 its original checkout path, as described under Repos.
 
 `backup.verify` checks a published generation from staging or the cloud. Full
-verify also streams the ranges of every multi-reference item in manifest order
-and compares the combined length and digest with the item metadata. The
-scheduler runs a sampled cloud verify of the newest generation daily (8 data
+verify streams every multi-reference item in manifest order and compares its
+combined length and digest with the item metadata. An item with distinct
+whole chunks is hashed during its object checks; other layouts use a separate
+bounded traversal. The scheduler runs a sampled cloud verify of the newest
+generation daily (8 data
 objects per entry). Missing or corrupt data is `integrity`; transport failures,
 including HTTP 401, 403, 408 and 429, are `cloud_read_error`, and local staging
 I/O failures are `local_read_error`. A run whose failures are all read errors

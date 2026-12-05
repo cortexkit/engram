@@ -10,6 +10,9 @@ use crate::{
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+#[path = "verification/reassembly.rs"]
+mod reassembly;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectReadSource {
     Local,
@@ -213,11 +216,21 @@ pub fn verify_multi_reference_items(
     source: &dyn ChunkSource,
     failed_objects: &BTreeSet<[u8; 16]>,
 ) -> Vec<VerifyFailure> {
+    verify_multi_reference_items_except(entry, source, failed_objects, |_| false)
+}
+
+fn verify_multi_reference_items_except(
+    entry: &Entry,
+    source: &dyn ChunkSource,
+    failed_objects: &BTreeSet<[u8; 16]>,
+    already_assembled: impl Fn(&str) -> bool,
+) -> Vec<VerifyFailure> {
     entry
         .items
         .iter()
         .filter(|item| {
             item.data.len() > 1
+                && !already_assembled(&item.path)
                 && item.data.iter().all(|data| {
                     let (object, _, _, _) = data_ref_parts(data);
                     !failed_objects.contains(&object.object_id)
@@ -323,7 +336,7 @@ fn plan_page_db_item(
 /// a whole names the first item that reads it.
 pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<(), VerifyFailure> {
     let (reference, kind) = verify_request(object);
-    verify_fetched_object(object, source.fetch(&reference, kind))
+    verify_fetched_object(object, source.fetch(&reference, kind), &mut |_, _| {})
 }
 
 /// Check a bounded group of independent objects, returning one result per
@@ -332,10 +345,21 @@ pub fn verify_objects(
     source: &dyn ChunkSource,
     objects: &[&VerifyObject],
 ) -> Vec<Result<(), VerifyFailure>> {
+    verify_objects_with_ranges(source, objects, &mut |_, _| {})
+}
+
+fn verify_objects_with_ranges(
+    source: &dyn ChunkSource,
+    objects: &[&VerifyObject],
+    verified_range: &mut dyn FnMut(&VerifyRange, &[u8]),
+) -> Vec<Result<(), VerifyFailure>> {
     if objects.len() <= 1 {
         return objects
             .iter()
-            .map(|object| verify_object(source, object))
+            .map(|object| {
+                let (reference, kind) = verify_request(object);
+                verify_fetched_object(object, source.fetch(&reference, kind), verified_range)
+            })
             .collect();
     }
     let requests: Vec<_> = objects
@@ -347,7 +371,7 @@ pub fn verify_objects(
     objects
         .iter()
         .zip(results)
-        .map(|(object, result)| verify_fetched_object(object, result))
+        .map(|(object, result)| verify_fetched_object(object, result, verified_range))
         .collect()
 }
 
@@ -366,6 +390,7 @@ fn verify_request(object: &VerifyObject) -> (ObjRef, ObjectType) {
 fn verify_fetched_object(
     object: &VerifyObject,
     fetched: Result<Vec<u8>, RestoreError>,
+    verified_range: &mut dyn FnMut(&VerifyRange, &[u8]),
 ) -> Result<(), VerifyFailure> {
     let failure = |item_path: &str, problem: String| {
         VerifyFailure::new(item_path, object.object_id(), problem)
@@ -397,6 +422,7 @@ fn verify_fetched_object(
                         ));
                     }
                 }
+                verified_range(range, piece);
             }
             Ok(())
         }

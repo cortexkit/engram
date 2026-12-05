@@ -437,6 +437,9 @@ impl EngramState {
         let mut entry_reports = Vec::with_capacity(entries.len());
         for entry in &entries {
             let plan = engram_core::restore::plan_entry_verification(entry, &source);
+            let mut reassembly = sample_per_entry
+                .is_none()
+                .then(|| plan.sequential_reassembly(entry));
             map_objects += plan.map_objects_checked;
             let mut failed_objects = std::collections::BTreeSet::new();
             for planned in plan.failures {
@@ -459,10 +462,11 @@ impl EngramState {
                 .map(|&index| &plan.objects[index])
                 .collect::<Vec<_>>();
             for batch in chosen.chunks(source.read_ahead_width()) {
-                for (object, result) in batch
-                    .iter()
-                    .zip(engram_core::restore::verify_objects(&source, batch))
-                {
+                let results = match reassembly.as_mut() {
+                    Some(reassembly) => reassembly.check_batch(&source, batch),
+                    None => engram_core::restore::verify_objects(&source, batch),
+                };
+                for (object, result) in batch.iter().zip(results) {
                     match result {
                         Ok(()) => {
                             entry_checked += 1;
@@ -495,12 +499,8 @@ impl EngramState {
                     }
                 }
             }
-            if sample_per_entry.is_none() {
-                for failed in engram_core::restore::verify_multi_reference_items(
-                    entry,
-                    &source,
-                    &failed_objects,
-                ) {
+            if let Some(reassembly) = reassembly {
+                for failed in reassembly.finish(entry, &source, &failed_objects) {
                     failures.push(failure_json(&entry.entry_id, failed));
                 }
             }
