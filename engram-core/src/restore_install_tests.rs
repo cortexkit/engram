@@ -1,5 +1,79 @@
 use super::{tests::*, *};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn retention_rename_exdev_falls_back_during_install() {
+    retention_rename_exdev(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retention_rename_exdev_falls_back_during_recovery() {
+    retention_rename_exdev(true);
+}
+
+#[cfg(target_os = "linux")]
+fn retention_rename_exdev(recovering: bool) {
+    let work = tempdir("retention-exdev");
+    let live = work.join("live");
+    let configured = work.join("configured");
+    let scratch = work.join("scratch");
+    fs::create_dir(&live).unwrap();
+    fs::write(live.join("original"), b"original").unwrap();
+    let (item, object) = item_for("new", b"replacement", [38; 16]);
+    let source = MemSource(std::collections::HashMap::from([object]));
+    let run = RestoreRun {
+        work_dir: scratch.clone(),
+        targets: BTreeMap::from([("m".into(), live.clone())]),
+        scratch_dirs: BTreeMap::new(),
+        source: &source,
+        retain_backup_dir: Some(configured.clone()),
+        unconsented_backup_dir: None,
+    };
+    let mut journal = MemJournal::default();
+    run.prepare(&[entry("m", vec![item])], &mut journal)
+        .unwrap();
+    let plan = run.plan_entry("m").unwrap();
+    let undo = run.undo_root("m").unwrap();
+    let fault = |error| {
+        let undo = undo.clone();
+        let kept = configured.join("m");
+        crate::restore_fs::set_fault(Some(Box::new(move |operation, from, to| {
+            if operation == "rename" && from == undo && to == Some(kept.as_path()) {
+                return Err(std::io::Error::from_raw_os_error(error));
+            }
+            Ok(())
+        })));
+    };
+    if recovering {
+        // Leave the committed undo in place for boot to finish, without
+        // sending the first install through the cross-device fallback.
+        fault(libc::EACCES);
+        let outcome = run.install_entry("m", &plan, &mut journal, &|_| Ok(()));
+        crate::restore_fs::set_fault(None);
+        assert!(outcome.unwrap().cleanup_error.is_some());
+        assert_eq!(fs::read(undo.join("original")).unwrap(), b"original");
+        fault(libc::EXDEV);
+        let outcome = run.recover(&plan, &mut journal);
+        crate::restore_fs::set_fault(None);
+        assert!(outcome.unwrap().cleanup_pending.is_empty());
+    } else {
+        fault(libc::EXDEV);
+        let outcome = run.install_entry("m", &plan, &mut journal, &|_| Ok(()));
+        crate::restore_fs::set_fault(None);
+        assert!(outcome.unwrap().cleanup_error.is_none());
+    }
+    assert_eq!(journal.0["m"], RestoreState::Committed);
+    assert_eq!(fs::read(live.join("new")).unwrap(), b"replacement");
+    assert_eq!(
+        fs::read(scratch.join("restore-backups/m/original")).unwrap(),
+        b"original"
+    );
+    assert!(!undo.exists());
+    assert!(!configured.join("m").exists());
+    fs::remove_dir_all(work).unwrap();
+}
+
 #[test]
 fn failed_initial_rename_rolls_back_only_with_matching_live_preimage() {
     for changed_preimage in [false, true] {

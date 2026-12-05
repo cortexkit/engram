@@ -2476,11 +2476,7 @@ impl RestoreRun<'_> {
             // An unreadable device is not evidence of same-device safety. The
             // default work directory needs this check just as an override does.
             if ensure_same_filesystem(scratch, dir).is_err() {
-                scratch.join(if safety {
-                    "restore-unconsented"
-                } else {
-                    "restore-backups"
-                })
+                self.sibling_backup_dir(entry_id, safety)
             } else {
                 dir.clone()
             }
