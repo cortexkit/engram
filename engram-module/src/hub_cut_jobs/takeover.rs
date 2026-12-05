@@ -719,9 +719,11 @@ pub(super) async fn tick(
     access: &impl TakeoverAccess,
     spool_root: &Path,
     free_space: impl Fn(&Path) -> std::io::Result<u64>,
-) -> std::result::Result<(), EngramStoreError> {
+) -> std::result::Result<bool, EngramStoreError> {
     let active = &state.hub_cuts.importing;
-    for id in store.running_hub_takeovers()? {
+    let jobs = store.running_hub_takeovers()?;
+    let had_work = !jobs.is_empty();
+    for id in jobs {
         let importing = active.start(id);
         let Some(job) = store.hub_takeover(id)? else {
             continue;
@@ -755,7 +757,7 @@ pub(super) async fn tick(
             _ => {}
         }
     }
-    Ok(())
+    Ok(had_work)
 }
 
 pub(super) async fn run(state: &EngramState, store: &EngramStore, data_dir: &Path) {
@@ -769,17 +771,18 @@ pub(super) async fn run(state: &EngramState, store: &EngramStore, data_dir: &Pat
             consumer: OnceCell::new(),
             objects: OnceCell::new(),
         };
-        if let Err(error) = tick(state, store, &access, &spool_root, |path: &Path| {
+        let had_work = match tick(state, store, &access, &spool_root, |path: &Path| {
             fs4::available_space(path)
         })
         .await
         {
-            eprintln!("hub takeover driver: {error}");
-        }
-        tokio::select! {
-            () = state.hub_cuts.takeover_wake.notified() => {},
-            () = tokio::time::sleep(Duration::from_secs(1)) => {},
-        }
+            Ok(had_work) => had_work,
+            Err(error) => {
+                eprintln!("hub takeover driver: {error}");
+                true
+            }
+        };
+        super::wait_for_work(&state.hub_cuts.takeover_wake, had_work).await;
     }
 }
 

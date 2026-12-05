@@ -583,12 +583,51 @@ fn a_hand_driven_capture_failure_keeps_the_ceiling_armed() {
     let _ = std::fs::remove_dir_all(path);
 }
 
-/// The control for the test above, and the one that matters more: a ceiling
-/// that never clears is worse than one that clears too easily, because it
-/// blocks every unattended capture with no way back. Recovery is
-/// event-driven, so the real-world repair -- editing the capture contract --
-/// must open the gate, including when the latched row was written by a
-/// hand-driven attempt.
+#[test]
+fn a_returning_page_db_wal_reopens_the_capture_gate() {
+    let _kdf_slot = kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    let source = path.join("pagedb/store.db");
+    let wal = source.with_file_name("store.db-wal");
+    drop(write_fleet_sparse_page_db_module(&path, "pagedb", 2, 2));
+    assert!(!wal.exists(), "closing the only writer removes the WAL");
+    assert!(matches!(
+        engram_core::capture_db::page_db_geometry(&source),
+        Err(engram_core::capture_db::DbCaptureError::PageSweep(detail))
+            if detail.contains("-wal companion is absent")
+    ));
+
+    let params = json!({"captureOnly": true});
+    arm_capture_ceiling(&state, &params);
+    let writer = rusqlite::Connection::open(&source).unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (3, X'01')", [])
+        .unwrap();
+    assert!(wal.exists());
+
+    let prepared = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone())
+        .expect("a due fleet capture must evaluate its gate");
+    assert_eq!(
+        prepared.gate.halted(),
+        Some(false),
+        "the WAL returned without replacing the declared source"
+    );
+    writer
+        .execute("INSERT INTO t VALUES (4, X'02')", [])
+        .unwrap();
+    assert_eq!(
+        capture_environment_token(&state, &params),
+        prepared.environment,
+        "growing a present WAL is not another change in availability"
+    );
+
+    drop(writer);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A repaired capture contract opens the gate, even when the latched row
+/// was written by a hand-driven attempt.
 #[test]
 fn editing_the_capture_contract_clears_the_armed_ceiling() {
     let _kdf_slot = crate::test_support::kdf();

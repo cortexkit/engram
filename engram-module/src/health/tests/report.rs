@@ -1,6 +1,89 @@
 use crate::test_support::*;
 use crate::*;
 
+#[test]
+fn status_reads_each_distinct_generation_journal_once() {
+    let _kdf_slot = kdf();
+    let (path, state, _, latest) = staged_successor_after_published_head();
+    let store = state.store.as_ref().unwrap();
+    let published = store.newest_published_generation().unwrap().unwrap();
+    assert_ne!(latest.device_seq, published.device_seq);
+    let count_status_reads = |published_seq| {
+        let before = TEST_JOURNAL_RESUME_COUNT.with(std::cell::Cell::get);
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["pageDbFragmentation"]["generation"],
+            latest.device_seq
+        );
+        assert_eq!(status["pageDbVersionAges"]["generation"], published_seq);
+        TEST_JOURNAL_RESUME_COUNT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(count_status_reads(published.device_seq), 2);
+
+    store
+        .complete_publication(
+            latest.device_seq,
+            latest.staged_bytes,
+            latest.entry_count,
+            2,
+            [0xA2; 16],
+        )
+        .unwrap();
+    assert_eq!(
+        count_status_reads(latest.device_seq),
+        1,
+        "when the two views describe the same generation they need only one read"
+    );
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn a_newer_capture_with_corrected_time_stops_catchup() {
+    let _kdf_slot = kdf();
+    let (path, state, first) = staged_local_publication();
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    db.execute(
+        "UPDATE generations SET created_at=unixepoch()+86400 WHERE device_seq=?1",
+        [i64::try_from(first.device_seq).unwrap()],
+    )
+    .unwrap();
+    let store = state.store.as_ref().unwrap();
+    let scheduler_would_capture = || {
+        let last = store.latest_capture_unix().unwrap() * 1000;
+        let inputs = engram_core::scheduler::SchedulerInputs {
+            now_ms: u64::try_from(unix_now_secs()).unwrap() * 1000,
+            last_full_capture_ms: last,
+            last_any_capture_ms: last,
+            ..due_capture_inputs()
+        };
+        prepare_scheduler_capture(&state, &inputs, |_| json!({})).is_some()
+    };
+    assert!(
+        scheduler_would_capture(),
+        "a future row warrants one catch-up"
+    );
+
+    let reply = state
+        .backup_run_management(&json!({
+            "descriptorPath": path.join("capture-catalog.json"),
+            "sourceRoot": path.join("capture-source"),
+            "captureOnly": true,
+        }))
+        .unwrap();
+    assert!(reply["generation"].as_u64().unwrap() > first.device_seq);
+    assert!(
+        !scheduler_would_capture(),
+        "a completed catch-up must supersede the future-dated row"
+    );
+    assert_eq!(state.status(&json!({}))["staleness"], "fresh");
+
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[tokio::test]
 async fn health_check_returns_store_backed_state() {
     let _kdf_slot = crate::test_support::kdf();
@@ -594,6 +677,65 @@ fn health_refresh_keeps_the_previous_snapshot_when_the_store_is_unreadable() {
         "an unreadable store must not restamp the snapshot; age reset to {age_ms}ms"
     );
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_store_refresh_failures_degrade_health_until_success() {
+    let (path, state) = ceremony_test_state();
+    state.refresh_health_cache();
+    assert_eq!(state.health_report().0, HealthStatus::Ok);
+    let raw = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    raw.execute_batch("ALTER TABLE generations RENAME TO unavailable_generations")
+        .unwrap();
+
+    state.refresh_health_cache();
+    tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+    state.refresh_health_cache();
+    assert_eq!(state.health_report().0, HealthStatus::Ok);
+
+    tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+    state.refresh_health_cache();
+    let (status, detail, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert!(
+        detail.contains("The backup store could not be read"),
+        "{detail}"
+    );
+    assert!(metrics["storeRefreshError"]
+        .as_str()
+        .unwrap()
+        .contains("generation stats unreadable"));
+
+    raw.execute_batch("ALTER TABLE unavailable_generations RENAME TO generations")
+        .unwrap();
+    state.refresh_health_cache();
+    let (status, _, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Ok);
+    assert!(metrics["storeRefreshError"].is_null());
+
+    drop(raw);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn an_old_health_snapshot_during_capture_is_not_a_refresh_failure() {
+    let state = EngramState::default();
+    state.refresh_health_cache();
+    state.health_cache.write().unwrap().computed_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(60 * 60));
+    state.active_run.store(
+        RunKind::Backup.metric_code(),
+        std::sync::atomic::Ordering::Release,
+    );
+
+    let (status, detail, metrics) = state.health_report();
+    assert!(metrics["snapshotAgeMs"].as_u64().unwrap() >= 60 * 60 * 1000);
+    assert_eq!(status, HealthStatus::Ok);
+    assert!(
+        !detail.contains("The backup store could not be read"),
+        "{detail}"
+    );
 }
 
 /// The total batch count is not stored in SQLite, so a restarted

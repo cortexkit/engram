@@ -3,6 +3,35 @@ use super::{
     LEASE_SELECT,
 };
 use rusqlite::OptionalExtension;
+use std::{
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+const RENEWABLE_LEASE_RECHECK: Duration = Duration::from_secs(30);
+
+/// A shortcut for a store with no renewable leases, never an authority on
+/// whether a particular lease is valid or has work to do.
+#[derive(Default)]
+pub(super) struct RenewableLeaseHint(Mutex<Option<Instant>>);
+
+impl RenewableLeaseHint {
+    fn known_empty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_empty(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Instant::now() + RENEWABLE_LEASE_RECHECK);
+    }
+
+    pub(super) fn invalidate(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 pub struct SessionWatchFence {
     pub handed_off: bool,
@@ -49,8 +78,11 @@ impl EngramStore {
         now: u64,
         recent_ms: u64,
     ) -> Result<bool, EngramStoreError> {
+        if self.renewable_lease_hint.known_empty() {
+            return Ok(false);
+        }
         self.inner.with_conn(|conn| {
-            conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM lease_state l
+            let busy: bool = conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM lease_state l
                 WHERE {RENEWABLE_STATES} AND (
                     EXISTS (SELECT 1 FROM session_activity_v3 a WHERE a.session_ref=l.session_ref AND a.written_at_ms > ?1)
                     OR EXISTS (SELECT 1 FROM writer_fold_state f WHERE f.session_ref=l.session_ref AND f.compaction_cursor IS NOT NULL)
@@ -72,7 +104,20 @@ impl EngramStore {
                         COALESCE((SELECT f.floor FROM session_sequence_floors f WHERE f.session_ref=l.session_ref),0),
                         COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=l.session_ref),0)
                     ) > l.ack_through_seq
-                ))"), [sql_u64(now)? - sql_u64(recent_ms)?], |row| row.get(0))
+                ))"), [sql_u64(now)? - sql_u64(recent_ms)?], |row| row.get(0))?;
+            if !busy {
+                let renewable: bool = conn.query_row(
+                    &format!("SELECT EXISTS (SELECT 1 FROM lease_state WHERE {RENEWABLE_STATES})"),
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !renewable {
+                    // Publish the hint under the connection lock, so a lease write
+                    // cannot commit between this check and the hint becoming visible.
+                    self.renewable_lease_hint.record_empty();
+                }
+            }
+            Ok(busy)
         }).map_err(Into::into)
     }
 

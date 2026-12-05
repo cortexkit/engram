@@ -322,6 +322,7 @@ pub(crate) struct EngramState {
     /// A startup failure to create the module's catalog must not stop service,
     /// but it means new store data is not discoverable by fleet capture.
     pub(crate) catalog_write_error: Option<String>,
+    pub(crate) retired_cache_warnings: std::sync::OnceLock<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -366,6 +367,7 @@ impl Default for EngramState {
             repo_piece_decode_count: std::sync::atomic::AtomicUsize::new(0),
             readiness_refusal: Default::default(),
             catalog_write_error: None,
+            retired_cache_warnings: Default::default(),
         }
     }
 }

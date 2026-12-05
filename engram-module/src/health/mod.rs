@@ -149,6 +149,15 @@ pub(crate) struct PublishFailure {
     pub(crate) ready_at_ms: Option<u64>,
 }
 
+const STORE_REFRESH_FAILURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+#[derive(Clone)]
+pub(crate) struct StoreRefreshFailure {
+    first_failed_at: tokio::time::Instant,
+    last_failed_at: tokio::time::Instant,
+    detail: String,
+}
+
 /// Last-known module state served on the health lane. The supervisor's
 /// health probe has a 5s deadline and runs while long operations hold the
 /// store, so the health path must NEVER touch SQLite, the keystore file,
@@ -196,6 +205,7 @@ pub(crate) struct HealthSnapshot {
     /// old instead of mistaking them for current, without the probe
     /// touching the store. `None` before the first refresh.
     pub(crate) computed_at: Option<std::time::Instant>,
+    pub(crate) store_refresh_failure: Option<StoreRefreshFailure>,
     /// Publish progress. Unlike the counters above this one DOES advance
     /// during a run: the publish loop folds each durable transition in as
     /// it happens, which is precisely when the pre-run counters are frozen
@@ -926,6 +936,19 @@ impl EngramState {
         let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();
         let ambiguities = self.restore_recovery_ambiguity_detail();
+        let retired_cache_warnings = self
+            .retired_cache_warnings
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // A single old error is not evidence that reads continued to fail
+        // while a long backup kept the scheduler from refreshing health.
+        let store_unreadable = snap.store_refresh_failure.as_ref().is_some_and(|failure| {
+            failure
+                .last_failed_at
+                .saturating_duration_since(failure.first_failed_at)
+                >= STORE_REFRESH_FAILURE_LIMIT
+        });
         let otherwise_healthy = recovery_pending.is_none()
             && ambiguities.is_empty()
             && sweep_halted.is_none()
@@ -950,6 +973,8 @@ impl EngramState {
             && snap.repo_limit_skips.is_empty()
             && readiness_refusal.is_none()
             && config_error.is_none()
+            && retired_cache_warnings.is_empty()
+            && !store_unreadable
             && self.catalog_write_error.is_none();
         let recovering = snap.session_phases.keys().any(|phase| {
             matches!(
@@ -994,6 +1019,14 @@ impl EngramState {
         }
         if let Some(reason) = &config_error {
             detail = format!("Settings are invalid: {reason}. {detail}");
+        }
+        if !retired_cache_warnings.is_empty() {
+            detail = format!("{} {detail}", retired_cache_warnings.join(" "));
+        }
+        if store_unreadable {
+            detail = format!(
+                "The backup store could not be read for at least 10 minutes. Backup status may be out of date. {detail}"
+            );
         }
         if let Some((_, reason)) = recovery_pending {
             detail = format!("{reason}. {detail}");
@@ -1099,6 +1132,9 @@ impl EngramState {
             metrics["hubCutHandoffErrors"] = json!(handoff_defects);
         }
         metrics["readinessRefused"] = json!(readiness_refusal);
+        metrics["retiredCacheWarnings"] = json!(retired_cache_warnings);
+        metrics["storeRefreshError"] =
+            json!(snap.store_refresh_failure.as_ref().map(|f| &f.detail));
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         metrics["restoreCleanupPending"] = self.restore_cleanup_pending_json();
         (
@@ -1352,6 +1388,22 @@ impl EngramState {
         self.refresh_health(false);
     }
 
+    fn record_store_refresh_failure(&self, detail: String) {
+        eprintln!("engram: health refresh skipped, {detail}");
+        if let Ok(mut snapshot) = self.health_cache.write() {
+            let now = tokio::time::Instant::now();
+            let first_failed_at = snapshot
+                .store_refresh_failure
+                .as_ref()
+                .map_or(now, |previous| previous.first_failed_at);
+            snapshot.store_refresh_failure = Some(StoreRefreshFailure {
+                first_failed_at,
+                last_failed_at: now,
+                detail,
+            });
+        }
+    }
+
     fn refresh_health(&self, include_keys: bool) {
         let (prior_publish, prior_publish_failure, startup_refresh) = self
             .health_cache
@@ -1374,17 +1426,16 @@ impl EngramState {
         // fabricated snapshot is indistinguishable from a true one -- and it
         // would stamp computed_at, so the age gauge would call it fresh. On
         // a read failure the previous snapshot stands and its age keeps
-        // growing, which is the one signal that says "refresh is failing"
-        // rather than "nothing is happening".
+        // growing. Record the failure separately from the last known values.
         let (stats, capture_failure_count, capture_outcome_code) = match self.store.as_ref() {
             None => (engram_store::GenerationStats::default(), 0, None),
             Some(store) => {
                 let stats = match store.generation_stats() {
                     Ok(stats) => stats,
                     Err(error) => {
-                        eprintln!(
-                            "engram: health refresh skipped, generation stats unreadable: {error}"
-                        );
+                        self.record_store_refresh_failure(format!(
+                            "generation stats unreadable: {error}"
+                        ));
                         return;
                     }
                 };
@@ -1393,9 +1444,9 @@ impl EngramState {
                         .map(|a| (a.consecutive_failures, a.outcome_code))
                         .unwrap_or((0, None)),
                     Err(error) => {
-                        eprintln!(
-                            "engram: health refresh skipped, capture attempt unreadable: {error}"
-                        );
+                        self.record_store_refresh_failure(format!(
+                            "capture attempt unreadable: {error}"
+                        ));
                         return;
                     }
                 };
@@ -1595,6 +1646,7 @@ impl EngramState {
             capture_failure_count,
             capture_outcome_code,
             computed_at: Some(std::time::Instant::now()),
+            store_refresh_failure: None,
             publish,
             last_publish_failure,
             last_staged_retirement: None,

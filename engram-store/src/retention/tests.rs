@@ -1131,11 +1131,7 @@ fn compaction_plan_rechecks_seal_atomically_without_orphan_publication() {
     s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
     let compact = plan(s, 100);
     let journal_before = s.writer_fold_recovery_journal(SESSION).unwrap();
-    let concurrent = EngramStore {
-        inner: s.inner.clone(),
-        enrollment_generation: s.enrollment_generation,
-        session_changes: s.session_changes.clone(),
-    };
+    let concurrent = EngramStore::clone(s);
     COMPACTION_PLAN_INTERLEAVE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             assert!(matches!(
@@ -1158,11 +1154,7 @@ fn compaction_plan_rechecks_seal_atomically_without_orphan_publication() {
     s.record_session_cut_release([3; 16], ReleasedCutOutcome::Aborted, 3)
         .unwrap();
     s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
-    let concurrent = EngramStore {
-        inner: s.inner.clone(),
-        enrollment_generation: s.enrollment_generation,
-        session_changes: s.session_changes.clone(),
-    };
+    let concurrent = EngramStore::clone(s);
     let (join_tx, join_rx) = std::sync::mpsc::channel();
     COMPACTION_CHECKED_INTERLEAVE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {

@@ -582,6 +582,7 @@ impl EngramState {
             }
         };
         let mut last_journal_sizes = None;
+        let mut shared_journal = None;
         let page_db_fragmentation = match (
             latest_row.as_ref(),
             self.keystore.as_ref(),
@@ -589,13 +590,14 @@ impl EngramState {
         ) {
             (Some(row), Some(kf), Some(ks)) => match ks.bmk_for_epoch(row.key_epoch) {
                 Some(_) => {
-                    match self.resume_generation_journal(row, ks) {
+                    let read = self.resume_generation_journal(row, ks);
+                    let fragmentation = match &read {
                         Ok((journal, sizes)) => {
-                            last_journal_sizes = Some(sizes);
+                            last_journal_sizes = Some(*sizes);
                             json!({
                                 "state": "observed",
                                 "generation": row.device_seq,
-                                "entries": journal.page_db.into_iter().map(|(entry_id, status)| json!({
+                                "entries": journal.page_db.iter().map(|(entry_id, status)| json!({
                                     "entryId": entry_id,
                                     "pageCount": status.page_count,
                                     "mapSeq": status.seq,
@@ -610,8 +612,8 @@ impl EngramState {
                                     // the database each day; name it plainly.
                                     "capture": if status.is_base { "base" } else { "patch" },
                                     "headMapSource": status.head_map_source.map(|source| source.as_str()),
-                                    "pageMapCache": page_map_cache_write_status(kf, &entry_id),
-                                    "excludeTables": page_db_exclusion_json(journal.page_db_exclusions.get(&entry_id)),
+                                    "pageMapCache": page_map_cache_write_status(kf, entry_id),
+                                    "excludeTables": page_db_exclusion_json(journal.page_db_exclusions.get(entry_id)),
                                 })).collect::<Vec<_>>(),
                             })
                         }
@@ -619,7 +621,15 @@ impl EngramState {
                             "state": "unknown",
                             "error": format!("latest staging journal is unavailable: {error:?}"),
                         }),
+                    };
+                    // Keep the decoded journal only if the published view can
+                    // use it too; distinct generations can each have a large journal.
+                    if newest_published.as_ref().is_some_and(|published| {
+                        published.device_seq == row.device_seq && published.pub_id == row.pub_id
+                    }) {
+                        shared_journal = Some(read);
                     }
+                    fragmentation
                 }
                 None => json!({
                     "state": "unknown",
@@ -632,30 +642,32 @@ impl EngramState {
         // Age describes the published head, including carried PageDb entries,
         // not the latest capture's prospective map or fragmentation counters.
         let page_db_version_ages = match (newest_published.as_ref(), enrollment.as_ref(), store) {
-            (Some(row), Some(ks), Some(store)) => match self.resume_generation_journal(row, ks) {
-                Ok((journal, _)) => {
-                    let now = page_db_capture_time_ms();
-                    let entries = page_db_head_deaths(&journal)
-                        .entries
-                        .into_iter()
-                        .map(|entry_id| {
-                            let age = status_read(
-                                &mut read_errors,
-                                "page-db death times",
-                                store.page_db_death_times(&entry_id),
-                            )
-                            .and_then(|times| times.values().min().copied())
-                            .and_then(|death| now.checked_sub(death))
-                            .map(|elapsed| elapsed / 86_400_000);
-                            json!({"entryId": entry_id, "oldestDeadPageVersionAgeDays": age})
-                        })
-                        .collect::<Vec<_>>();
-                    json!({"state": "observed", "generation": row.device_seq, "entries": entries})
+            (Some(row), Some(ks), Some(store)) => {
+                match shared_journal.unwrap_or_else(|| self.resume_generation_journal(row, ks)) {
+                    Ok((journal, _)) => {
+                        let now = page_db_capture_time_ms();
+                        let entries = page_db_head_deaths(&journal)
+                            .entries
+                            .into_iter()
+                            .map(|entry_id| {
+                                let age = status_read(
+                                    &mut read_errors,
+                                    "page-db death times",
+                                    store.page_db_death_times(&entry_id),
+                                )
+                                .and_then(|times| times.values().min().copied())
+                                .and_then(|death| now.checked_sub(death))
+                                .map(|elapsed| elapsed / 86_400_000);
+                                json!({"entryId": entry_id, "oldestDeadPageVersionAgeDays": age})
+                            })
+                            .collect::<Vec<_>>();
+                        json!({"state": "observed", "generation": row.device_seq, "entries": entries})
+                    }
+                    Err(error) => {
+                        json!({"state": "unknown", "error": format!("published staging journal is unavailable: {error:?}")})
+                    }
                 }
-                Err(error) => {
-                    json!({"state": "unknown", "error": format!("published staging journal is unavailable: {error:?}")})
-                }
-            },
+            }
             (Some(_), _, _) if key_error.is_some() => serde_json::Value::Null,
             _ if ever_published.is_none() => json!({"state": "unknown"}),
             _ => json!({"state": "none", "entries": []}),

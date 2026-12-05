@@ -844,7 +844,7 @@ fn header_declares_wal(path: &Path) -> bool {
 /// The `-shm` is deliberately not required: it is a rebuildable index over the
 /// `-wal`, and SQLite recreates it. Measured on the bundled build: main+wal reads
 /// correctly, main+shm reads stale. The `-wal` is the load-bearing companion.
-fn wal_companion_present(path: &Path) -> bool {
+pub fn wal_companion_present(path: &Path) -> bool {
     let mut name = path.as_os_str().to_os_string();
     name.push("-wal");
     Path::new(&name).exists()

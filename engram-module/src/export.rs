@@ -1227,6 +1227,7 @@ mod transport_tests {
             repo_piece_decode_count: Default::default(),
             readiness_refusal: Default::default(),
             catalog_write_error: None,
+            retired_cache_warnings: Default::default(),
         };
         let _kdf_slot = crate::test_support::kdf();
         let enrollment = state
