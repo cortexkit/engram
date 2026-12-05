@@ -484,19 +484,19 @@ where
     for task in background_tasks {
         let _ = task.await;
     }
-    // Session verification jobs the writer scheduler started run on threads
-    // of their own, each holding `state` and with it the store lease. Ask them
-    // to stop at their next record and wait for them, within the exit budget.
-    // A job blocked in one cloud request outlives the budget only until that
-    // request ends, and no longer opens its session's admission.
-    let jobs = Arc::clone(&state.session_background.verification);
+    // Both queues hold the store lease through active jobs. Cancel jobs still
+    // waiting and give verifications and journaled upload passes the same exit budget.
+    let verification = Arc::clone(&state.session_background.verification);
+    let uploads = Arc::clone(&state.session_background.uploads);
     let budget = shutdown_budget_remaining();
-    let still_running = tokio::task::spawn_blocking(move || jobs.stop(budget))
-        .await
-        .unwrap_or(0);
-    if still_running > 0 {
+    let (verifying, uploading) = tokio::join!(
+        tokio::task::spawn_blocking(move || verification.stop(budget)),
+        tokio::task::spawn_blocking(move || uploads.stop(budget)),
+    );
+    let (verifying, uploading) = (verifying.unwrap_or(0), uploading.unwrap_or(0));
+    if verifying > 0 || uploading > 0 {
         eprintln!(
-            "engram: shutdown stopped waiting after {budget:?} for {still_running} session verification job(s)"
+            "engram: shutdown stopped waiting after {budget:?} for {verifying} session verification and {uploading} upload job(s)"
         );
     }
     state.operator.close();

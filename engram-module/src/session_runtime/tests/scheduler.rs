@@ -1164,6 +1164,67 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
     assert_eq!(sibling_row.state, engram_store::LeaseState::Active);
 }
 
+#[test]
+fn writer_loop_serves_a_newly_ready_session_while_a_sibling_upload_waits() {
+    use engram_worker_harness::proxy::ProxyFault;
+    use std::{sync::mpsc, time::Duration};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slow = [1; 16];
+    let ready = [2; 16];
+    let Some((worker, path, state, target, _)) = session_fix_worker(slow) else {
+        return;
+    };
+    for id in [slow, ready] {
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    }
+    door_admit(&state, slow, 0, b"slow").unwrap();
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    let (slow_started, slow_request) = mpsc::channel();
+    let (ready_started, ready_request) = mpsc::channel();
+    let mut slow_started = Some(slow_started);
+    let slow_ref = hex16(&slow);
+    let ready_ref = hex16(&ready);
+    proxy.set_fault(Some(Box::new(move |request| {
+        let body = request.json_body.as_ref()?;
+        if body["operation"] == "v3.container_read" && body["session_ref"] == slow_ref {
+            if let Some(started) = slow_started.take() {
+                started.send(()).unwrap();
+                return Some(ProxyFault::DelayResponse(Duration::from_secs(8)));
+            }
+        }
+        if body["operation"] == "v3.session_cas" && body["session_ref"] == ready_ref {
+            let _ = ready_started.send(());
+        }
+        None
+    })));
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scheduler = runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
+    slow_request.recv_timeout(Duration::from_secs(10)).unwrap();
+    door_admit(&state, ready, 0, b"ready").unwrap();
+    SESSION_WRITER_WAKE.notify_one();
+    // The second session is due at this wake. Check it can send its CAS
+    // before the first head read responds, without waiting out a cadence.
+    let progressed = ready_request.recv_timeout(Duration::from_secs(5));
+    scheduler.abort();
+    for id in [slow, ready] {
+        drop(state.session_lane_for(id).lock().unwrap());
+    }
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+    progressed.expect("the next ready session missed its turn while the first pass was blocked");
+}
+
 /// The writer loop must keep ticking while one session's history walk waits on
 /// the cloud. Here the walk's first slab read never answers; meanwhile a second
 /// session wakes through the door and asks the scheduler to verify it. The
