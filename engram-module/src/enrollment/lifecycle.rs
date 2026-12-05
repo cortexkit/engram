@@ -1,4 +1,4 @@
-use crate::keystore::erasure::{erasure_failure, ErasureMarker};
+use crate::keystore::erasure::erasure_failure;
 use crate::keystore::{ceremony::lock as ceremony_lock, ceremony_failure};
 use crate::*;
 
@@ -216,25 +216,7 @@ fn unenrolled_reply(account_id: &[u8; 16]) -> serde_json::Value {
         "unenrolled": true,
         "account": hex16(account_id),
         "stagedDataRemoved": true,
-        "detail": "deleted the purged account's local enrollment, staged backup data, session read cache, and account-bound Engram state",
-    })
-}
-
-fn purged_enrollment(file: &keystore::KeystoreFile) -> Result<ErasureMarker, (String, String)> {
-    let enrollment = file
-        .reporting_enrollment(false)
-        .map_err(ceremony_failure)?
-        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?
-        .state;
-    if !enrollment.cloud_purged {
-        return Err((
-            "account_still_live".into(),
-            "local enrollment can only be deleted after a completed cloud purge".into(),
-        ));
-    }
-    Ok(ErasureMarker {
-        account_id: enrollment.account_id,
-        keyset_id: enrollment.keyset_id,
+        "detail": "deleted this computer's local enrollment, staged backup data, session read cache, and account-bound Engram state",
     })
 }
 
@@ -473,26 +455,18 @@ impl EngramState {
         }
     }
 
-    pub(crate) fn unenroll_preflight(&self) -> Result<(), (String, String)> {
-        let _lifecycle = ceremony_lock();
-        let file = self
-            .keystore
-            .as_ref()
-            .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        if !file.erasure_pending().map_err(erasure_failure)? {
-            self.store
-                .as_ref()
-                .ok_or(("no_storage".into(), "no managed storage".into()))?;
-            purged_enrollment(file)?;
-        }
-        Ok(())
-    }
-
-    /// `engram.unenroll` removes only this device's local enrollment after a
-    /// completed cloud purge has made every account-bound artifact unusable.
+    /// Remove only this computer's enrollment after a purge or verified removal.
     pub(crate) fn unenroll(
         &self,
         params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.unenroll_prepared(params, None)
+    }
+
+    pub(crate) fn unenroll_prepared(
+        &self,
+        params: &serde_json::Value,
+        approved: Option<&super::unenroll::UnenrollPlan>,
     ) -> Result<serde_json::Value, (String, String)> {
         const REQUIRED: &str = "delete my local engram enrollment";
         if params["confirmPhrase"].as_str() != Some(REQUIRED) {
@@ -508,6 +482,7 @@ impl EngramState {
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         if let Some(marker) = ceremony_guard.erasure_marker(kf).map_err(erasure_failure)? {
+            super::unenroll::UnenrollPlan::resuming(&marker).recheck(approved)?;
             ceremony_guard.finish_erasure(kf).map_err(erasure_failure)?;
             return Ok(unenrolled_reply(&marker.account_id));
         }
@@ -517,7 +492,9 @@ impl EngramState {
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
-        let marker = purged_enrollment(kf)?;
+        let plan = self.unenroll_candidate(kf, params)?;
+        plan.recheck(approved)?;
+        let marker = plan.marker();
         self.with_session_clear(store, || store.clear_for_unenroll())?;
         let staging_root = kf.data_dir().join("staging");
         if staging_root.exists() {
@@ -630,7 +607,15 @@ impl EngramState {
         ))?;
 
         let pending_confirmation = store.pending_recovery_confirm().map_err(store_error)?;
-        let pending_reset = pending_confirmation
+        if pending_confirmation.as_ref().is_some_and(|pending| {
+            super::has_recovery_witness(pending) && pending.account_id != account_id
+        }) {
+            return Err((
+                "recovery_confirmation_pending".into(),
+                "A different account has an unfinished recovery on this computer.".into(),
+            ));
+        }
+        let mut pending_reset = pending_confirmation
             .as_ref()
             .and_then(|pending| pending.reset_record.as_ref())
             .and_then(|wire| {
@@ -659,6 +644,25 @@ impl EngramState {
         )?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+        if roster.account_id != account_id {
+            return Err((
+                "account_mismatch".into(),
+                "the recovery history belongs to another account".into(),
+            ));
+        }
+        let can_retire = existing_keystore.is_none()
+            && pending_confirmation
+                .as_ref()
+                .is_none_or(|pending| pending.rekey_record.is_none());
+        if let Some((_, wire)) = pending_reset
+            .as_ref()
+            .filter(|(reset, wire)| can_retire && reset_displaced(&chain, reset, wire))
+        {
+            store
+                .retire_pending_recovery_reset(account_id, wire)
+                .map_err(store_error)?;
+            pending_reset = None;
+        }
         let wrapper_wire = target
             .get_wrapper(&roster.wrapper_locator)
             .map_err(cloud_route_error)?
@@ -735,6 +739,12 @@ impl EngramState {
             chain = decode_verified_chain(&readback)?;
             roster = engram_core::control::verify_chain(&chain)
                 .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+            if roster.account_id != account_id {
+                return Err((
+                    "account_mismatch".into(),
+                    "the recovery history belongs to another account".into(),
+                ));
+            }
             let exact_landed = chain
                 .iter()
                 .any(|record| engram_core::control::record_to_bytes(record) == reset_wire);
@@ -742,6 +752,11 @@ impl EngramState {
                 let foreign_at_position = chain
                     .iter()
                     .any(|record| record.seq == recovered.reset_record.seq);
+                if can_retire && reset_displaced(&chain, &recovered.reset_record, &reset_wire) {
+                    store
+                        .retire_pending_recovery_reset(account_id, &reset_wire)
+                        .map_err(store_error)?;
+                }
                 return Err((
                     if foreign_at_position {
                         "recovery_reset_conflict"
@@ -839,4 +854,55 @@ impl EngramState {
             "otherDevicesNotice": OTHER_DEVICES_NOTICE,
         }))
     }
+}
+
+fn reset_displaced(
+    chain: &[engram_core::control::ControlRecord],
+    reset: &engram_core::control::ControlRecord,
+    wire: &[u8],
+) -> bool {
+    use engram_core::control::{record_hash, record_to_bytes, RecordBody};
+    let Ok(seq) = usize::try_from(reset.seq) else {
+        return false;
+    };
+    // Signed records bind their sequence; verifying the chain already proved
+    // there cannot be another record at that position.
+    matches!(reset.body, RecordBody::RecoveryReset { .. })
+        && seq > 0
+        && chain
+            .get(seq - 1)
+            .is_some_and(|parent| record_hash(parent) == reset.parent)
+        && chain
+            .get(seq)
+            .is_some_and(|record| record_to_bytes(record) != wire)
+}
+
+pub(super) fn retire_superseded_recovery_for_join(
+    store: &engram_store::EngramStore,
+    chain: &[engram_core::control::ControlRecord],
+    roster: &engram_core::control::RosterState,
+) -> Result<(), (String, String)> {
+    use engram_core::control::{record_from_bytes, record_to_bytes, RecordBody};
+    let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? else {
+        return Ok(());
+    };
+    let Some((reset, wire)) = pending
+        .reset_record
+        .as_deref()
+        .and_then(|wire| record_from_bytes(wire).map(|reset| (reset, wire)))
+    else {
+        return Ok(());
+    };
+    if pending.account_id == roster.account_id
+        && pending.rekey_record.is_none()
+        && (reset_displaced(chain, &reset, wire)
+            || (matches!(reset.body, RecordBody::RecoveryReset { .. })
+                && roster.key_epoch > pending.key_epoch
+                && chain.iter().any(|record| record_to_bytes(record) == wire)))
+    {
+        store
+            .retire_pending_recovery_reset(roster.account_id, wire)
+            .map_err(store_error)?;
+    }
+    Ok(())
 }

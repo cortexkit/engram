@@ -469,3 +469,5 @@ fn recovery_keeps_exact_rekey_if_the_bootstrap_device_was_revoked() {
     assert_eq!(cloud.state.lock().unwrap().sent, [staged]);
     recovery.clean();
 }
+#[path = "real_recovery_conflicts.rs"]
+mod real_recovery_conflicts;

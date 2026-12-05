@@ -276,6 +276,14 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.revoke_prepared(params, None)
+    }
+
+    pub(crate) fn revoke_prepared(
+        &self,
+        params: &serde_json::Value,
+        approved: Option<&crate::approval::RevokePlan>,
+    ) -> Result<serde_json::Value, (String, String)> {
         use super::revoke::{
             prepare_revoke, read_revoke_chain, reconcile_revoke_error, resume_revoke,
         };
@@ -288,6 +296,10 @@ impl EngramState {
         }
         // Capture and publish must not keep using an epoch while a revoke retires it.
         let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
+        let plan = crate::approval::prepare_revoke(self, params)?;
+        if approved.is_some_and(|approved| *approved != plan) {
+            return Err(("revoke_changed".into(), "The pending removal or key change changed while you were confirming. Review the current request and try again.".into()));
+        }
         let store = self
             .store
             .as_ref()

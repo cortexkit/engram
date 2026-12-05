@@ -34,6 +34,19 @@ pub(crate) struct SessionWriterScheduler {
     pub(crate) before_uploads: Option<Box<dyn FnOnce() + Send>>,
 }
 
+struct BindingRepairBatch {
+    pending: Vec<engram_store::hub_cuts::HandedOffBindingCandidate>,
+    after: Option<[u8; 16]>,
+    rescan_at: Option<std::time::Instant>,
+}
+
+impl BindingRepairBatch {
+    fn advance(&self, scheduler: &mut SessionWriterScheduler) {
+        scheduler.binding_repair_after = self.after;
+        scheduler.binding_repair_rescan_at = self.rescan_at;
+    }
+}
+
 fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::LeaseRow) -> bool {
     use engram_store::{LeaseLossCause, LeaseState};
     matches!(
@@ -128,6 +141,63 @@ impl VerificationPlan {
 }
 
 impl SessionWriterScheduler {
+    #[cfg(test)]
+    pub(crate) fn age_binding_repair_rescan(&mut self, elapsed: std::time::Duration) {
+        self.binding_repair_rescan_at = self
+            .binding_repair_rescan_at
+            .and_then(|due| due.checked_sub(elapsed));
+    }
+
+    fn pending_binding_repairs(
+        &mut self,
+        store: &engram_store::EngramStore,
+    ) -> Option<BindingRepairBatch> {
+        // A handoff latch can outlive its cloud binding. Scan a bounded batch
+        // and advance past settled latches without obtaining a Worker token.
+        const BATCH: u32 = 4;
+        const RESCAN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+        let now = std::time::Instant::now();
+        if self.binding_repair_rescan_at.is_some_and(|due| now < due) {
+            return None;
+        }
+        let mut pending = store
+            .handed_off_binding_candidates(self.binding_repair_after, BATCH)
+            .ok()?;
+        let (after, rescan_at) = if pending.len() < BATCH as usize {
+            (None, Some(now + RESCAN))
+        } else {
+            (pending.last().map(|candidate| candidate.session_ref), None)
+        };
+        pending.retain(|candidate| {
+            !self
+                .binding_repair_settled
+                .contains(&(candidate.session_ref, candidate.cut_id))
+        });
+        let batch = BindingRepairBatch {
+            pending,
+            after,
+            rescan_at,
+        };
+        if batch.pending.is_empty() {
+            batch.advance(self);
+            None
+        } else {
+            // Leave this batch due until the caller can authenticate.
+            Some(batch)
+        }
+    }
+
+    fn record_deferral(&mut self, row: &engram_store::LeaseRow) -> Option<session::WriterDeferral> {
+        let reason = session::WriterDeferral::for_row(row);
+        if self.deferrals.insert(row.session_ref, reason) != Some(reason) {
+            eprintln!(
+                "engram: session {} writer deferral: {reason:?}",
+                hex16(&row.session_ref)
+            );
+        }
+        reason
+    }
+
     pub(crate) fn next_retry_at(&self) -> Option<tokio::time::Instant> {
         let now = session_wall_now_ms();
         self.hub_retry_delay_ms
@@ -1325,40 +1395,13 @@ impl EngramState {
         ks: &keystore::Keystore,
         store: &engram_store::EngramStore,
         scheduler: &mut SessionWriterScheduler,
+        batch: BindingRepairBatch,
     ) {
         use engram_store::LeaseState;
         use session::device_lease;
 
-        // A handoff latch (the session_handed_off row that refuses local
-        // writes to a session this computer gave away) stays until the
-        // session comes back, so latches accumulate. Bound cloud I/O per
-        // writer tick, resume in key order, wait before scanning again once
-        // caught up, and skip latches already settled by this process: only
-        // this computer could rebind them, and taking a session back lifts
-        // its latch first.
-        const BATCH: u32 = 4;
-        const RESCAN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        let now = std::time::Instant::now();
-        if scheduler
-            .binding_repair_rescan_at
-            .is_some_and(|due| now < due)
-        {
-            return;
-        }
-        let Ok(candidates) =
-            store.handed_off_binding_candidates(scheduler.binding_repair_after, BATCH)
-        else {
-            return;
-        };
-        if candidates.len() < BATCH as usize {
-            scheduler.binding_repair_after = None;
-            scheduler.binding_repair_rescan_at = Some(now + RESCAN);
-        } else {
-            scheduler.binding_repair_after =
-                candidates.last().map(|candidate| candidate.session_ref);
-            scheduler.binding_repair_rescan_at = None;
-        }
-        for candidate in candidates {
+        batch.advance(scheduler);
+        for candidate in batch.pending {
             let id = candidate.session_ref;
             let cut_id = candidate.cut_id;
             let lane = self.session_lane_for(id);
@@ -1372,9 +1415,6 @@ impl EngramState {
             // can lift it, and a later receiver abort can set a different one.
             if !matches!(store.session_cut_fence(id), Ok(Some((current, true))) if current == cut_id)
             {
-                continue;
-            }
-            if scheduler.binding_repair_settled.contains(&(id, cut_id)) {
                 continue;
             }
             let Ok(row) = store.get_lease_state(id) else {
@@ -1483,6 +1523,50 @@ impl EngramState {
             };
             ks = current;
         }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
+            return;
+        }
+        let Ok(rows) = store.session_writer_candidates() else {
+            return;
+        };
+        // A live lease can still need recovery or its final idle release.
+        // A plain inactive row does not need a new Worker token.
+        let session_work = rows.iter().any(|row| {
+            self.session_lane_for(row.session_ref)
+                .has_queued_verification()
+                || needs_lease_recovery(store, row)
+                || (matches!(
+                    row.state,
+                    engram_store::LeaseState::Handoff | engram_store::LeaseState::Ambiguous
+                ) && read_fold_journal(store, row.session_ref).is_ok_and(|journal| {
+                    journal.idle_release_term.is_some()
+                        && journal.idle_release_term == row.classification_term
+                }))
+        });
+        let bind_work = || {
+            store
+                .locally_held_containers()
+                .is_ok_and(|held| !held.is_empty())
+        };
+        let release_work = scheduler.pending_binding_repairs(store);
+        if !session_work && !bind_work() && release_work.is_none() {
+            // Idle sessions still contribute local deferrals and health.
+            for row in &rows {
+                if !matches!(store.session_hub_writer_refusal(row.session_ref), Ok(None)) {
+                    continue;
+                }
+                if idle_released(store, row).unwrap_or(false) {
+                    self.clear_released_session_health(row.session_ref);
+                } else {
+                    let _ = scheduler.record_deferral(row);
+                }
+            }
+            self.refresh_writer_health(store, &rows);
+            return;
+        }
         if ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref()).is_err() {
             return;
         }
@@ -1492,9 +1576,6 @@ impl EngramState {
         if let Some(kf) = self.keystore.as_ref() {
             install_stale_head_resync(target, kf);
         }
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
         if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
             return;
         }
@@ -1561,7 +1642,9 @@ impl EngramState {
                 self.recover_scheduled_sessions(target, &ks, store, scheduler, waiting, spawner),
             );
         }
-        self.release_handed_off_bindings(target, &ks, store, scheduler);
+        if let Some(batch) = release_work {
+            self.release_handed_off_bindings(target, &ks, store, scheduler, batch);
+        }
         #[cfg(test)]
         if let Some(before_uploads) = scheduler.before_uploads.take() {
             before_uploads();
@@ -1633,13 +1716,7 @@ impl EngramState {
                     continue;
                 }
             };
-            let reason = session::WriterDeferral::for_row(&row);
-            if scheduler.deferrals.insert(row.session_ref, reason) != Some(reason) {
-                eprintln!(
-                    "engram: session {} writer deferral: {reason:?}",
-                    hex16(&row.session_ref)
-                );
-            }
+            let reason = scheduler.record_deferral(&row);
             if !idle && (reason.is_some() || writer_ready(store, row.session_ref, now).is_none()) {
                 continue;
             }
@@ -1652,7 +1729,15 @@ impl EngramState {
                 }),
             );
         }
-        let session_backup = self.session_backup_status_in_rows(store, &rows);
+        self.refresh_writer_health(store, &rows);
+    }
+
+    fn refresh_writer_health(
+        &self,
+        store: &engram_store::EngramStore,
+        rows: &[engram_store::LeaseRow],
+    ) {
+        let session_backup = self.session_backup_status_in_rows(store, rows);
         if let Ok(mut cache) = self.health_cache.write() {
             cache.session_backup = session_backup;
         }

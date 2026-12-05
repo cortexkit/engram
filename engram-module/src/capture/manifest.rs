@@ -418,6 +418,26 @@ pub(crate) fn verify_root_with_available_chain(
     }
 }
 
+/// A signer known locally does not need a history read. For a signer absent
+/// from the local roster, share one verified chain across reads of the base.
+pub(crate) fn verify_capture_base_root(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &engram_core::commit::CommitRef,
+    ks: &keystore::Keystore,
+    target: Option<&cloud::CloudTarget>,
+    verifier: &VerifierCell,
+) -> Result<engram_core::commit::AuthenticatedManifest, (String, String)> {
+    match verify_root_with_available_chain(object_id, plaintext, expected, None, ks) {
+        Err((code, _)) if code == "authorization_unavailable_offline" && target.is_some() => {
+            let verifier =
+                cached_verifier(verifier, || fetch_manifest_verifier(target, &ks.account_id))?;
+            verify_root_with_available_chain(object_id, plaintext, expected, verifier, ks)
+        }
+        other => other,
+    }
+}
+
 /// Read one staged file, distinguishing absence from other I/O failures.
 pub(crate) fn read_staged_file_optional(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
@@ -446,6 +466,7 @@ pub(crate) fn base_piece_reuse_map(
     ks: &keystore::Keystore,
     base: &engram_store::GenerationRow,
     cloud: Option<&cloud::CloudTarget>,
+    verifier: &VerifierCell,
 ) -> std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> {
     let staging_path = kf
         .data_dir()
@@ -494,64 +515,19 @@ pub(crate) fn base_piece_reuse_map(
         }
     };
     let expected = generation_commit_ref(base);
-    let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-    let mut roster_keys = vec![own_key.verifying_key()];
-    roster_keys.extend(
-        ks.roster_devices
-            .iter()
-            .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
-    );
-    let authenticated = match engram_core::commit::verify_manifest_root_object(
+    let authenticated = match verify_capture_base_root(
         base.manifest_object_id,
         &plaintext,
         &expected,
-        None,
-        &roster_keys,
+        ks,
+        cloud,
+        verifier,
     ) {
         Ok(authenticated) => authenticated,
-        Err(
-            engram_core::commit::ManifestResolveError::UnauthorizedSignature
-            | engram_core::commit::ManifestResolveError::ControlHeadNotFound,
-        ) => {
-            let Some(target) = cloud else {
-                return Default::default();
-            };
-            let wires = match target.get_chain(&ks.account_id, 0) {
-                Ok(wires) => wires,
-                Err(error) => {
-                    eprintln!(
-                        "engram: base manifest chain unreadable, sealing pieces fresh: {error:?}"
-                    );
-                    return Default::default();
-                }
-            };
-            let chain = match decode_verified_chain(&wires) {
-                Ok(chain) => chain,
-                Err((_, detail)) => {
-                    eprintln!("engram: base manifest chain does not verify, sealing pieces fresh: {detail}");
-                    return Default::default();
-                }
-            };
-            let verifier = match manifest_verifier(&chain) {
-                Ok(verifier) => verifier,
-                Err((_, detail)) => {
-                    eprintln!("engram: base manifest verifier unavailable, sealing pieces fresh: {detail}");
-                    return Default::default();
-                }
-            };
-            match verifier.verify_root_object(base.manifest_object_id, &plaintext, &expected, None)
-            {
-                Ok(authenticated) => authenticated,
-                Err(error) => {
-                    eprintln!(
-                        "engram: base manifest does not verify, sealing pieces fresh: {error}"
-                    );
-                    return Default::default();
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("engram: base manifest does not verify, sealing pieces fresh: {error}");
+        Err((code, detail)) => {
+            eprintln!(
+                "engram: base manifest does not verify, sealing pieces fresh: [{code}] {detail}"
+            );
             return Default::default();
         }
     };
@@ -716,12 +692,12 @@ impl EngramState {
 
     /// Reconcile a commit that landed before its local completion write, before
     /// choosing any reuse source. An unknown remote head is not an older head.
-    pub(crate) fn reconcile_capture_head(
+    pub(crate) fn reconcile_capture_head<'a>(
         &self,
         params: &serde_json::Value,
         store: &engram_store::EngramStore,
-        kf: &keystore::KeystoreFile,
         ks: &keystore::Keystore,
+        cloud: impl FnOnce() -> Option<&'a cloud::CloudTarget>,
     ) -> Result<(), (String, String)> {
         if !ks.is_cloud_enrollment()
             || params["captureOnly"].as_bool() == Some(true)
@@ -745,10 +721,7 @@ impl EngramState {
         if published.is_none() && !attempted {
             return Ok(());
         }
-        let Some(target) = self
-            .cloud_worker_target(params, ks, Some(kf))
-            .or_else(|| self.cloud_target(params))
-        else {
+        let Some(target) = cloud() else {
             return Ok(());
         };
         let observed = match target.read_publish_head(&ks.account_id, &ks.device_pseudonym) {
@@ -781,7 +754,7 @@ impl EngramState {
         // copy to match, and the capture that follows publishes fresh.
         if observed == (None, None)
             && published.is_some()
-            && backup_wipe::adopt_wipe_by_another_device(self, &target, ks)?
+            && backup_wipe::adopt_wipe_by_another_device(self, target, ks)?
         {
             return Ok(());
         }

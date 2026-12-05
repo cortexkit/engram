@@ -4,6 +4,7 @@ pub(crate) mod chain;
 pub(crate) mod cloud_target;
 pub(crate) mod lifecycle;
 pub(crate) mod rotation;
+pub(crate) mod unenroll;
 
 pub(crate) use chain::*;
 pub(crate) use cloud_target::*;
@@ -782,12 +783,15 @@ impl EngramState {
                     "the verified chain does not contain the previously observed ROSTER_ADD".into(),
                 ));
             }
-            if ceremony::approval_now_ms() / 1_000 >= intent.expires_at {
-                // An append can still land while its slot is empty. Expiry
-                // stops retries but does not prove the intent can be erased.
-                if placement == IntentPlacement::Displaced {
-                    ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
+            let expired = ceremony::approval_now_ms() / 1_000 >= intent.expires_at;
+            if placement == IntentPlacement::Displaced {
+                ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
+                if !expired {
+                    return Err(approval::displaced());
                 }
+            }
+            // An empty slot does not rule out a late commit, even after expiry.
+            if expired {
                 return Err(approval::expired());
             }
             ceremonies
@@ -809,20 +813,32 @@ impl EngramState {
                 "the persisted enrollment's key",
             )?;
             let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-            target
-                .control_append(
-                    ks.account_id,
-                    &device_key,
-                    intent.expected_head,
-                    intent.record_wire.clone(),
-                )
-                .map_err(cloud_route_error)?;
-            (chain, roster) = approval::read_chain(&target, &ks)?;
-            if place(&chain) != IntentPlacement::Landed {
-                return Err((
-                    "enrollment_conflict".into(),
-                    "the intended ROSTER_ADD is not present in the cloud chain".into(),
-                ));
+            let append = target.control_append(
+                ks.account_id,
+                &device_key,
+                intent.expected_head,
+                intent.record_wire.clone(),
+            );
+            (chain, roster) = match approval::read_chain(&target, &ks) {
+                Ok(read) => read,
+                Err(failure) => return Err(append.err().map(cloud_route_error).unwrap_or(failure)),
+            };
+            match place(&chain) {
+                IntentPlacement::Landed => {
+                    append.map_err(cloud_route_error)?;
+                }
+                IntentPlacement::Displaced => {
+                    ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
+                    return Err(approval::displaced());
+                }
+                IntentPlacement::Ambiguous => {
+                    return Err(append.err().map(cloud_route_error).unwrap_or_else(|| {
+                        (
+                            "enrollment_conflict".into(),
+                            "the intended ROSTER_ADD is not present in the cloud chain".into(),
+                        )
+                    }))
+                }
             }
         }
 
@@ -1132,6 +1148,9 @@ impl EngramState {
             .map(|(pk, ps)| (*pk, *ps))
             .collect();
         ks.account_generation = synced_generation;
+        // A superseded reset cannot finish even if key installation is
+        // interrupted. Clear it before the new device can become operational.
+        lifecycle::retire_superseded_recovery_for_join(store, &cloud_chain, &cloud_roster)?;
         ceremony::promote_request(
             kf,
             store,

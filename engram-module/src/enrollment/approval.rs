@@ -18,6 +18,13 @@ pub(super) fn expired() -> Refusal {
     )
 }
 
+pub(super) fn displaced() -> Refusal {
+    (
+        "enrollment_conflict".into(),
+        "Another account change took the approved record’s place. Start a new challenge and compare the new code before approving again.".into(),
+    )
+}
+
 pub(super) fn read_chain(
     target: &CloudTarget,
     ks: &Keystore,

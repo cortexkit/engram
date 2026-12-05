@@ -1,6 +1,15 @@
 use super::{exchange, hex, AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
 use crate::session::device_lease;
 
+#[cfg(test)]
+impl CloudTarget {
+    pub(crate) fn age_worker_token(&self, seconds: u64) {
+        if let Some(state) = self.token.lock().unwrap().as_mut() {
+            state.exp_unix = state.exp_unix.saturating_sub(seconds);
+        }
+    }
+}
+
 impl CloudTarget {
     pub(super) fn session_once(
         &self,

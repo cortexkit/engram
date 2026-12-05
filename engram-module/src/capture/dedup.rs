@@ -206,6 +206,32 @@ impl EngramState {
         target: Option<&cloud::CloudTarget>,
         persist: bool,
     ) -> DedupRebuildOutcome {
+        self.rebuild_dedup_map(store, kf, ks, generation, target, persist, None)
+    }
+
+    pub(crate) fn rebuild_dedup_map_with_capture_verifier(
+        &self,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+        target: Option<&cloud::CloudTarget>,
+        verifier: &VerifierCell,
+    ) -> DedupRebuildOutcome {
+        self.rebuild_dedup_map(store, kf, ks, generation, target, false, Some(verifier))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_dedup_map(
+        &self,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+        target: Option<&cloud::CloudTarget>,
+        persist: bool,
+        capture_verifier: Option<&VerifierCell>,
+    ) -> DedupRebuildOutcome {
         let Some(bmk) = ks.bmk_for_epoch(generation.key_epoch) else {
             return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::KeyEpochMissing);
         };
@@ -227,16 +253,27 @@ impl EngramState {
             let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire)
                 .map_err(|error| format!("opening: {error:?}"))?;
             let expected = generation_commit_ref(generation);
-            verify_root_with_available_chain(
-                generation.manifest_object_id,
-                &plaintext,
-                &expected,
-                cached_verifier(&verifier, || {
-                    fetch_manifest_verifier(target, &ks.account_id)
-                })
-                .map_err(|(code, detail)| format!("[{code}] {detail}"))?,
-                ks,
-            )
+            if let Some(verifier) = capture_verifier {
+                verify_capture_base_root(
+                    generation.manifest_object_id,
+                    &plaintext,
+                    &expected,
+                    ks,
+                    target,
+                    verifier,
+                )
+            } else {
+                verify_root_with_available_chain(
+                    generation.manifest_object_id,
+                    &plaintext,
+                    &expected,
+                    cached_verifier(&verifier, || {
+                        fetch_manifest_verifier(target, &ks.account_id)
+                    })
+                    .map_err(|(code, detail)| format!("[{code}] {detail}"))?,
+                    ks,
+                )
+            }
             .map_err(|(code, detail)| format!("[{code}] {detail}"))
         };
         // Local staging first: the just-published generation is normally still

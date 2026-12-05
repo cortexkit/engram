@@ -900,15 +900,14 @@ pub struct PublishArgs<'a> {
     pub pub_id: [u8; 16],
     pub rank: u64,
     pub declaration: client_ops::PublicationDeclaration,
-    /// Closure objects capture resolved to already published objects through
-    /// the dedup map (the staging journal's pin set). They are not staged
-    /// locally and cost the reservation nothing. Every other claim, the
-    /// manifest included, is sealed in the staging directory and uploaded.
+    /// Reused objects are not locally staged and cost the reservation nothing.
     pub reused_object_ids: Vec<[u8; 16]>,
     pub store: &'a engram_store::EngramStore,
     pub staging_dir: std::path::PathBuf,
     pub expected_head: Option<WireRefOwned>,
     pub new_head: WireRefOwned,
+    /// The caller just checked that the cloud still names the expected base.
+    pub head_checked_before_attempt: bool,
     /// Test-only clock arm: expire the initial reservation before its first claim.
     pub test_expire_after_reserve: bool,
     /// Test-only flag that treats the stored reservation as lapsed after a simulated restart.
@@ -3464,7 +3463,7 @@ impl CloudTarget {
                 )),
             }
         };
-        if matches!(head_landing()?, Landing::Landed) {
+        if !p.head_checked_before_attempt && matches!(head_landing()?, Landing::Landed) {
             counts.resumed_objects = claims.len() as u64;
             counts.resumed_bytes = plan.bytes;
             log_success(&counts);
@@ -3972,6 +3971,7 @@ mod tests {
             store: &store,
             staging_dir: directory.0.join("missing-staging"),
             expected_head: None,
+            head_checked_before_attempt: false,
             new_head: WireRefOwned { object_id: [0; 16] },
             test_expire_after_reserve: false,
             test_lapse_stored_reservation: false,

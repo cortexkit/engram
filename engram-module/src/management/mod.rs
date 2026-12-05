@@ -363,8 +363,8 @@ pub(crate) async fn handle_management_request(
         });
         match prepared {
             Err(refusal) => Err(refusal),
-            Ok((request, approval)) => {
-                let permission = match approval.summary {
+            Ok((request, mut approval)) => {
+                let permission = match approval.summary.take() {
                     Some(summary) => state.operator.confirm(writer, &frame, summary).await,
                     None => Ok(()),
                 };
@@ -375,7 +375,7 @@ pub(crate) async fn handle_management_request(
                             Arc::clone(state),
                             request.method,
                             request.params,
-                            approval.release,
+                            approval,
                         )
                         .await
                     }
@@ -461,12 +461,16 @@ pub(crate) async fn run_management_op(
     state: Arc<EngramState>,
     method: String,
     params: serde_json::Value,
-    release: Option<entry_floors::ReleasePlan>,
+    approval: approval::PreparedApproval,
 ) -> Result<serde_json::Value, (String, String)> {
     let op = method.clone();
-    match tokio::task::spawn_blocking(move || match release {
-        Some(plan) => plan.apply(&state),
-        None => dispatch_management_op(&state, &op, &params),
+    match tokio::task::spawn_blocking(move || {
+        match (approval.release, approval.revoke, approval.unenroll) {
+            (Some(plan), _, _) => plan.apply(&state),
+            (_, Some(plan), _) => state.revoke_prepared(&params, Some(&plan)),
+            (_, _, Some(plan)) => state.unenroll_prepared(&params, Some(&plan)),
+            _ => dispatch_management_op(&state, &op, &params),
+        }
     })
     .await
     {

@@ -604,6 +604,7 @@ impl EngramState {
             ));
         }
 
+        let mut head_checked_before_attempt = false;
         if newest.is_some()
             || store
                 .publication_attempt(generation.device_seq)
@@ -653,6 +654,7 @@ impl EngramState {
                     "calling device head is not a known local publication".into(),
                 ));
             }
+            head_checked_before_attempt = !landed;
         }
 
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
@@ -721,6 +723,7 @@ impl EngramState {
                     store,
                     staging_dir: staging_dir.clone(),
                     expected_head: expected_head.clone(),
+                    head_checked_before_attempt: std::mem::take(&mut head_checked_before_attempt),
                     new_head: cloud::WireRefOwned {
                         object_id: generation.manifest_object_id,
                     },

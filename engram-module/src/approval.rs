@@ -12,6 +12,84 @@ type Refusal = (String, String);
 pub(crate) struct PreparedApproval {
     pub(crate) summary: Option<String>,
     pub(crate) release: Option<entry_floors::ReleasePlan>,
+    pub(crate) revoke: Option<RevokePlan>,
+    pub(crate) unenroll: Option<enrollment::unenroll::UnenrollPlan>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RevokePlan {
+    Remove {
+        target: String,
+        decline_rotation: bool,
+        journal: Option<[u8; 32]>,
+    },
+    FinishRotation([u8; 32]),
+    ShowRecoveryCode([u8; 32]),
+}
+
+impl RevokePlan {
+    fn description(&self) -> String {
+        match self {
+            Self::Remove {
+                target,
+                decline_rotation,
+                journal,
+            } => {
+                let effect = if journal.is_some() {
+                    "resume removal of"
+                } else {
+                    "revoke"
+                };
+                if *decline_rotation {
+                    format!("{effect} device {target}; account keys will not change")
+                } else {
+                    format!("{effect} device {target}, rotate account keys and display the replacement recovery code")
+                }
+            }
+            Self::FinishRotation(_) => {
+                "resume pending account key rotation and display the replacement recovery code"
+                    .into()
+            }
+            Self::ShowRecoveryCode(_) => {
+                "display the recovery code for the pending key confirmation".into()
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<RevokePlan, Refusal> {
+    confirmation(params)?;
+    let supplied = params
+        .get("devicePseudonym")
+        .map(|_| hex16_field(params, "devicePseudonym"))
+        .transpose()?;
+    if let Some(store) = &state.store {
+        if let Some(journal) = store.revoke_journal().map_err(store_error)? {
+            let target = hex16(&journal.target);
+            if supplied
+                .as_ref()
+                .is_some_and(|supplied| *supplied != target)
+            {
+                return Err(("revoke_target_mismatch".into(), format!("A removal is already pending for device {target}. Resume that removal before choosing another device.")));
+            }
+            return Ok(RevokePlan::Remove {
+                target,
+                decline_rotation: journal.decline_rotation,
+                journal: Some(journal.id),
+            });
+        }
+        if let Some(wal) = store.rotation_wal().map_err(store_error)? {
+            return Ok(RevokePlan::FinishRotation(wal.derivation_seed));
+        }
+        if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
+            return Ok(RevokePlan::ShowRecoveryCode(pending.code_hash));
+        }
+    }
+    Ok(RevokePlan::Remove {
+        target: supplied.ok_or_else(|| invalid("devicePseudonym must be 32 hex chars"))?,
+        decline_rotation: optional_bool(params, "declineRotation")?,
+        journal: None,
+    })
 }
 
 pub(crate) fn prepare_call(
@@ -30,12 +108,45 @@ pub(crate) fn prepare_call(
         return Ok(PreparedApproval {
             summary: Some(summary),
             release: Some(plan),
+            revoke: None,
+            unenroll: None,
+        });
+    }
+    if method == REVOKE_OP {
+        let revoke = prepare_revoke(state, params)?;
+        validate_cloud_arguments(params)?;
+        preflight(state, method, params)?;
+        return Ok(PreparedApproval {
+            summary: Some(summary(revoke.description())?),
+            release: None,
+            revoke: Some(revoke),
+            unenroll: None,
+        });
+    }
+    if method == UNENROLL_OP {
+        let plan = prepare_unenroll(state, params)?;
+        return Ok(PreparedApproval {
+            summary: Some(summary(plan.description().into())?),
+            release: None,
+            revoke: None,
+            unenroll: Some(plan),
         });
     }
     Ok(PreparedApproval {
         summary: prepare(state, method, params)?,
         release: None,
+        revoke: None,
+        unenroll: None,
     })
+}
+
+fn prepare_unenroll(
+    state: &EngramState,
+    params: &Value,
+) -> Result<enrollment::unenroll::UnenrollPlan, Refusal> {
+    phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
+    validate_cloud_arguments(params)?;
+    state.unenroll_preflight(params)
 }
 
 fn invalid(message: impl Into<String>) -> Refusal {
@@ -162,6 +273,9 @@ pub(crate) fn prepare(
     method: &str,
     params: &Value,
 ) -> Result<Option<String>, Refusal> {
+    if method == UNENROLL_OP {
+        return summary(prepare_unenroll(state, params)?.description().into()).map(Some);
+    }
     let effect = describe(state, method, params)?;
     if effect.is_none() {
         return Ok(None);
@@ -315,33 +429,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
             "confirm the recovery code and commit pending account key replacement".into()
         }
-        REVOKE_OP => {
-            confirmation(params)?;
-            let resumed = state
-                .store
-                .as_ref()
-                .map(|store| {
-                    Ok::<_, Refusal>(
-                        store.rotation_wal().map_err(store_error)?.is_some()
-                            || store
-                                .pending_recovery_confirm()
-                                .map_err(store_error)?
-                                .is_some(),
-                    )
-                })
-                .transpose()?
-                .unwrap_or(false);
-            if params.get("devicePseudonym").is_some() {
-                hex16_field(params, "devicePseudonym")?;
-            }
-            if resumed {
-                "resume pending account key rotation and display the replacement recovery code"
-                    .into()
-            } else {
-                let device = hex16_field(params, "devicePseudonym")?;
-                format!("revoke device {device}, rotate account keys and display the replacement recovery code")
-            }
-        }
+        REVOKE_OP => prepare_revoke(state, params)?.description(),
         ENROLL_APPROVE_OP => {
             confirmation(params)?;
             let challenge = decode_fixed_blob(params, "challengeId")?;
@@ -495,6 +583,12 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
         }
         _ => return Ok(None),
     };
+    validate_cloud_arguments(params)?;
+    let effect = summary(effect)?;
+    Ok(Some(effect))
+}
+
+fn validate_cloud_arguments(params: &Value) -> Result<(), Refusal> {
     if !params.is_object() {
         return Err(invalid("params must be an object"));
     }
@@ -505,14 +599,10 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             text(params, field)?;
         }
     }
-    let effect = summary(effect)?;
-    Ok(Some(effect))
+    Ok(())
 }
 
 fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Refusal> {
-    if method == UNENROLL_OP {
-        return state.unenroll_preflight();
-    }
     let _lifecycle = enrollment_guard(state, method)?;
     let needs_enrollment = !matches!(
         method,
@@ -696,6 +786,88 @@ mod tests {
                 json!({"sessionRef":"55".repeat(16),"abandon":true}),
             ),
         ]
+    }
+
+    #[test]
+    fn revoke_prompt_refuses_target_different_from_the_journal() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let account_id = state.enrollment().unwrap().account_id;
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_revoke_journal(&engram_store::RevokeJournal {
+                id: [4; 32],
+                account_id,
+                target: [5; 16],
+                attempts: vec![vec![7]],
+                derivation_seed: Some([8; 32]),
+                decline_rotation: false,
+                capacity_blocked: false,
+            })
+            .unwrap();
+        let request = json!({"confirm":true, "devicePseudonym": hex16(&[6; 16])});
+        let reason = prepare(&state, REVOKE_OP, &request)
+            .expect_err("must refuse before producing a prompt");
+        assert_eq!(reason.0, "revoke_target_mismatch");
+        assert!(reason.1.contains(&hex16(&[5; 16])));
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn revoke_prompt_expires_when_a_journal_appears_during_confirmation() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let target = [5; 16];
+        let request = json!({"confirm":true, "devicePseudonym": hex16(&target)});
+        let approved = prepare_call(&state, REVOKE_OP, &request)
+            .unwrap()
+            .revoke
+            .unwrap();
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_revoke_journal(&engram_store::RevokeJournal {
+                id: [4; 32],
+                account_id: state.enrollment().unwrap().account_id,
+                target,
+                attempts: vec![vec![7]],
+                derivation_seed: None,
+                decline_rotation: true,
+                capacity_blocked: false,
+            })
+            .unwrap();
+        assert_eq!(
+            state
+                .revoke_prepared(&request, Some(&approved))
+                .unwrap_err()
+                .0,
+            "revoke_changed"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn revoke_prompt_says_keys_will_not_change_when_rotation_is_declined() {
+        let target = hex16(&[6; 16]);
+        let prompt = describe(
+            &EngramState::default(),
+            REVOKE_OP,
+            &json!({"confirm":true, "devicePseudonym":target, "declineRotation":true}),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(prompt.contains(&target), "{prompt}");
+        assert!(prompt.contains("keys will not change"), "{prompt}");
+        assert!(!prompt.contains("replacement recovery code"), "{prompt}");
     }
 
     #[test]
