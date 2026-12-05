@@ -67,6 +67,14 @@ struct WireOwnerCaller {
     deadline: Duration,
 }
 
+#[cfg(test)]
+type OwnerCallHook = Box<dyn FnMut(&str, Value) -> Result<OwnerReply, OwnerWireError>>;
+
+#[cfg(test)]
+thread_local! {
+    static OWNER_CALL_HOOK: std::cell::RefCell<Option<OwnerCallHook>> = const { std::cell::RefCell::new(None) };
+}
+
 impl OwnerCaller for WireOwnerCaller {
     fn call(
         &mut self,
@@ -74,6 +82,14 @@ impl OwnerCaller for WireOwnerCaller {
         unit_id: &str,
         params: Value,
     ) -> Result<OwnerReply, OwnerWireError> {
+        #[cfg(test)]
+        if let Some(reply) = OWNER_CALL_HOOK.with(|hook| {
+            hook.borrow_mut()
+                .as_mut()
+                .map(|call| call(module, params.clone()))
+        }) {
+            return reply;
+        }
         block_on_bounded(
             self.deadline,
             call_owner_wire(&self.connection_file_path, module, unit_id, params),
@@ -585,13 +601,127 @@ struct HandoffContext<'a> {
     recovery: Option<&'a crate::EngramState>,
 }
 
+pub(crate) struct UnitRun<'a> {
+    kind: &'a str,
+    id: &'a str,
+    generation: u64,
+    resolved_plan: Vec<ResolvedParticipant>,
+    plan_digest: [u8; 32],
+    run_id: [u8; 16],
+    command_id: [u8; 16],
+    prior_outcomes: Vec<Value>,
+    completed: bool,
+    new_run: bool,
+}
+
+impl<'a> UnitRun<'a> {
+    /// Resolve retry identity before any artifact reads. A new run is not
+    /// persisted until its owner's selection has been validated.
+    pub(crate) fn resolve(
+        params: &'a Value,
+        config: &EngramConfig,
+        store: &EngramStore,
+    ) -> Result<Self, (String, String)> {
+        let kind = params["kind"]
+            .as_str()
+            .ok_or(("invalid_request".into(), "kind required".into()))?;
+        let id = params["id"]
+            .as_str()
+            .ok_or(("invalid_request".into(), "id required".into()))?;
+        sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
+        let generation = params["generation"]
+            .as_u64()
+            .ok_or(("invalid_request".into(), "generation required".into()))?;
+        let participants = config.restore_kinds.get(kind).ok_or((
+            "unknown_kind".into(),
+            format!("restore kind '{kind}' is not configured"),
+        ))?;
+        let resolved_plan = resolve_participant_plan(participants, id)
+            .map_err(|error| ("template_invalid".into(), error))?;
+        let mut request_hasher = blake3::Hasher::new();
+        request_hasher.update(b"engram/restore-unit/request-plan/v2");
+        request_hasher.update(&participant_plan_digest(&resolved_plan));
+        match params.get("mode") {
+            None => {
+                request_hasher.update(&[0]);
+            }
+            Some(mode) => {
+                request_hasher.update(&[1]);
+                hash_framed_bytes(
+                    &mut request_hasher,
+                    &serde_json::to_vec(mode).expect("JSON mode serializes"),
+                );
+            }
+        }
+        let plan_digest = *request_hasher.finalize().as_bytes();
+        let run_id = match params.get("runId").and_then(Value::as_str) {
+            Some(value) => id_from_param(Some(value))?,
+            None => store
+                .pending_restore_unit_run_for_plan(kind, id, generation, Some(plan_digest))
+                .map_err(|error| ("store_failed".into(), error.to_string()))?
+                .map(|row| row.run_id)
+                .unwrap_or(id_from_param(None)?),
+        };
+        let existing = store
+            .restore_unit_run(run_id)
+            .map_err(|error| ("store_failed".into(), error.to_string()))?;
+        let new_run = existing.is_none();
+        let (command_id, prior_outcomes, completed) = match existing {
+            Some(row) => {
+                if row.kind != kind
+                    || row.unit_id != id
+                    || row.generation != generation
+                    || row.participant_plan_digest != Some(plan_digest)
+                {
+                    return Err((
+                        "run_mismatch".into(),
+                        "runId names a different restore unit".into(),
+                    ));
+                }
+                let outcomes = serde_json::from_slice::<Vec<Value>>(&row.owner_outcomes_json)
+                    .map_err(|error| {
+                        ("store_failed".into(), format!("stored outcomes: {error}"))
+                    })?;
+                (row.command_id, outcomes, row.state == "completed")
+            }
+            None => {
+                let mut command_id = [0u8; 16];
+                getrandom::getrandom(&mut command_id).expect("OS CSPRNG");
+                (command_id, Vec::new(), false)
+            }
+        };
+        Ok(Self {
+            kind,
+            id,
+            generation,
+            resolved_plan,
+            plan_digest,
+            run_id,
+            command_id,
+            prior_outcomes,
+            completed,
+            new_run,
+        })
+    }
+
+    pub(crate) fn remaining_modules(&self) -> impl Iterator<Item = &str> {
+        self.resolved_plan
+            .iter()
+            .filter(|participant| {
+                !self.completed
+                    && !prior_owner_is_terminal(&self.prior_outcomes, &participant.module)
+            })
+            .map(|participant| participant.module.as_str())
+    }
+}
+
 /// Execute a unit restore after the caller has verified and opened the
 /// generation manifest. The owner callback is invoked strictly in config
 /// order; each participant's temp root is removed immediately after that
 /// callback returns, including transport failures.
-pub fn execute(
+pub(crate) fn execute(
     params: &Value,
-    config: &EngramConfig,
+    run: UnitRun<'_>,
     entries: &[Entry],
     source: &dyn ChunkSource,
     context: RestoreUnitContext<'_>,
@@ -602,7 +732,7 @@ pub fn execute(
     };
     execute_with_recovery(
         params,
-        config,
+        run,
         entries,
         source,
         &mut caller,
@@ -629,9 +759,10 @@ fn execute_with_caller(
     store: &EngramStore,
     caller: &mut dyn OwnerCaller,
 ) -> Result<Value, (String, String)> {
+    let run = UnitRun::resolve(params, config, store)?;
     execute_with_recovery(
         params,
-        config,
+        run,
         entries,
         source,
         caller,
@@ -645,7 +776,7 @@ fn execute_with_caller(
 
 fn execute_with_recovery(
     params: &Value,
-    config: &EngramConfig,
+    run: UnitRun<'_>,
     entries: &[Entry],
     source: &dyn ChunkSource,
     caller: &mut dyn OwnerCaller,
@@ -656,83 +787,19 @@ fn execute_with_recovery(
         store,
         recovery,
     } = handoff;
-    let kind = params
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or(("invalid_request".into(), "kind required".into()))?;
-    let id = params
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or(("invalid_request".into(), "id required".into()))?;
-    sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
-    let generation = params
-        .get("generation")
-        .and_then(Value::as_u64)
-        .ok_or(("invalid_request".into(), "generation required".into()))?;
-    let participants = config.restore_kinds.get(kind).ok_or((
-        "unknown_kind".into(),
-        format!("restore kind '{kind}' is not configured"),
-    ))?;
-    let resolved_plan = resolve_participant_plan(participants, id)
-        .map_err(|error| ("template_invalid".into(), error))?;
-    // Check every participant before persisting a run or exposing plaintext to
-    // an owner, so a foreign path cannot cause a partial cross-module handoff.
-    let owned_entries = resolved_plan
-        .iter()
-        .map(|participant| participant_entries(participant, entries, &resolved_plan))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut request_hasher = blake3::Hasher::new();
-    request_hasher.update(b"engram/restore-unit/request-plan/v2");
-    request_hasher.update(&participant_plan_digest(&resolved_plan));
-    match params.get("mode") {
-        None => {
-            request_hasher.update(&[0]);
-        }
-        Some(mode) => {
-            request_hasher.update(&[1]);
-            hash_framed_bytes(
-                &mut request_hasher,
-                &serde_json::to_vec(mode).expect("JSON mode serializes"),
-            );
-        }
-    }
-    let plan_digest = *request_hasher.finalize().as_bytes();
-
-    let run_id = match params.get("runId").and_then(Value::as_str) {
-        Some(value) => id_from_param(Some(value))?,
-        None => store
-            .pending_restore_unit_run_for_plan(kind, id, generation, Some(plan_digest))
-            .map_err(|error| ("store_failed".into(), error.to_string()))?
-            .map(|row| row.run_id)
-            .unwrap_or(id_from_param(None)?),
-    };
-    let existing = store
-        .restore_unit_run(run_id)
-        .map_err(|error| ("store_failed".into(), error.to_string()))?;
-    let new_run = existing.is_none();
-    let (command_id, prior_outcomes, prior_state) = match existing {
-        Some(row) => {
-            if row.kind != kind
-                || row.unit_id != id
-                || row.generation != generation
-                || row.participant_plan_digest != Some(plan_digest)
-            {
-                return Err((
-                    "run_mismatch".into(),
-                    "runId names a different restore unit".into(),
-                ));
-            }
-            let outcomes = serde_json::from_slice::<Vec<Value>>(&row.owner_outcomes_json)
-                .map_err(|error| ("store_failed".into(), format!("stored outcomes: {error}")))?;
-            (row.command_id, outcomes, row.state)
-        }
-        None => {
-            let mut command_id = [0u8; 16];
-            getrandom::getrandom(&mut command_id).expect("OS CSPRNG");
-            (command_id, Vec::new(), "persisted".into())
-        }
-    };
-    if prior_state == "completed" {
+    let UnitRun {
+        kind,
+        id,
+        generation,
+        resolved_plan,
+        plan_digest,
+        run_id,
+        command_id,
+        prior_outcomes,
+        completed,
+        new_run,
+    } = run;
+    if completed {
         return Ok(unit_result(
             generation,
             kind,
@@ -742,6 +809,19 @@ fn execute_with_recovery(
             &prior_outcomes,
         ));
     }
+
+    // Validate every pending selection before any owner sees plaintext. An
+    // owner with a durable outcome no longer needs its artifacts.
+    let owned_entries = resolved_plan
+        .iter()
+        .map(|participant| {
+            if prior_owner_is_terminal(&prior_outcomes, &participant.module) {
+                Ok(Vec::new())
+            } else {
+                participant_entries(participant, entries, &resolved_plan)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let temp_root = staging_root
         .join("restore-unit")
@@ -1961,6 +2041,71 @@ mod tests {
         assert!(command_ids.windows(2).all(|ids| ids[0] == ids[1]));
         assert_eq!(second["commandId"], command_ids[0]);
         let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn daemon_retry_and_replay_do_not_read_finished_owners_pieces() {
+        use crate::test_support::*;
+
+        let _kdf_slot = kdf();
+        let (home, mut state) = fleet_backup_test_fixture();
+        write_fleet_module(&home, "alpha", "alpha/state", 0x11);
+        write_fleet_module(&home, "beta", "beta/state", 0x22);
+        let (_, generation) = capture_and_mark_published(&state, &json!({"captureOnly": true}));
+        let root = pieced_root_for_row(&state, &generation);
+        assert_eq!(root.pieces.len(), 2);
+        let staging = staging_dir_of(&state, &generation);
+        let piece = |entry_index: usize| {
+            staging.join(crate::hex16(
+                &root.pieces[root.entries[entry_index].spans[0].piece as usize].object_id,
+            ))
+        };
+
+        let config_path = home.join("unit-config.json");
+        fs::write(
+            &config_path,
+            json!({"restoreKinds": [{"kind": "fixture", "participants": [
+                {"module": "alpha"}, {"module": "beta"}
+            ]}]})
+            .to_string(),
+        )
+        .unwrap();
+        state.settings =
+            crate::settings::Current::for_test(crate::config::load(&config_path).unwrap().unwrap());
+
+        OWNER_CALL_HOOK.with(|hook| {
+            hook.replace(Some(Box::new(|module, _| match module {
+                "alpha" => Ok(OwnerReply::Imported),
+                "beta" => Err(OwnerWireError::Transport("lost owner connection".into())),
+                _ => panic!("unexpected owner: {module}"),
+            })))
+        });
+        let params = json!({"generation": generation.device_seq, "kind": "fixture", "id": "test"});
+        let first = state.restore_unit(&params).unwrap();
+        assert_eq!(first["owners"][0]["status"], "imported");
+        assert_eq!(first["owners"][1]["status"], "transport_error");
+        fs::remove_file(piece(0)).unwrap();
+        OWNER_CALL_HOOK.with(|hook| {
+            hook.replace(Some(Box::new(|module, _| {
+                assert_eq!(module, "beta", "the finished owner is not called again");
+                Ok(OwnerReply::Imported)
+            })))
+        });
+
+        let retried = state.restore_unit(&params);
+        OWNER_CALL_HOOK.with(|hook| hook.take());
+        let retried = retried.expect("retry must not require alpha's unavailable piece");
+        assert_eq!(retried["runId"], first["runId"]);
+        assert_eq!(retried["commandId"], first["commandId"]);
+        assert_eq!(retried["origin"], first["origin"]);
+        assert_eq!(retried["owners"][1]["status"], "imported");
+
+        fs::remove_file(piece(1)).unwrap();
+        let mut replay_params = params;
+        replay_params["runId"] = retried["runId"].clone();
+        assert_eq!(state.restore_unit(&replay_params).unwrap(), retried);
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

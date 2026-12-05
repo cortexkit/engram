@@ -97,8 +97,11 @@ and neither broca nor MC can see the other's data.
    A participant module `M` owns exactly the manifest entries whose ids start
    with `M/`: absent `paths`, restore selects all its entries and refuses if
    none exist; explicit paths may select only items in its own entries. Engram
-   selects those entries before fetching their manifest pieces. Missing pieces
-   belonging only to nonparticipants do not stop the unit restore.
+    selects those entries before fetching their manifest pieces. Missing pieces
+    belonging only to nonparticipants do not stop the unit restore.
+    A retry reads pieces only for owners without a terminal outcome. Replaying a
+    completed `runId` reads only the signed manifest root to identify its signer
+    in the origin report, then returns recorded outcomes without invoking owners.
 
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 

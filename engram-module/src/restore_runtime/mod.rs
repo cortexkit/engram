@@ -171,7 +171,7 @@ impl EngramState {
     pub(crate) fn restore_unit_generation(
         &self,
         params: &serde_json::Value,
-        participants: &[config::RestoreParticipant],
+        participant_modules: &[&str],
     ) -> Result<VerifiedRestoreUnit, (String, String)> {
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -251,9 +251,9 @@ impl EngramState {
         };
         // The authenticated root names the owners without opening any piece.
         // An unrelated owner's missing piece must not block this restore.
-        let prefixes = participants
+        let prefixes = participant_modules
             .iter()
-            .map(|p| format!("{}/", p.module))
+            .map(|module| format!("{module}/"))
             .collect::<Vec<_>>();
         let selected = authenticated
             .entry_ids()
@@ -261,24 +261,27 @@ impl EngramState {
             .filter(|id| prefixes.iter().any(|prefix| id.starts_with(prefix)))
             .map(str::to_owned)
             .collect();
-        let piece_keys = pieced_keys_from_keystore(&ks);
-        let mut fetch_piece = |object_id| source.find(&object_id, &hex16(&object_id));
-        let loaded = engram_core::commit::load_entries(
-            &authenticated,
-            &piece_keys,
-            &mut fetch_piece,
-            engram_core::commit::Selection::Subset(selected),
-        )
-        .map_err(|error| {
-            (
-                "object_corrupt".into(),
-                format!("manifest entries: {error}"),
+        let verified_entries = if participant_modules.is_empty() {
+            Vec::new()
+        } else {
+            let piece_keys = pieced_keys_from_keystore(&ks);
+            let fetch_piece = |object_id| source.find(&object_id, &hex16(&object_id));
+            engram_core::commit::load_entries(
+                &authenticated,
+                &piece_keys,
+                fetch_piece,
+                engram_core::commit::Selection::Subset(selected),
             )
-        })?;
-        let verified_commit = loaded.commit.clone();
-        let verified_entries = loaded.entries;
+            .map_err(|error| {
+                (
+                    "object_corrupt".into(),
+                    format!("manifest entries: {error}"),
+                )
+            })?
+            .entries
+        };
         let origin = restore_origin(
-            &verified_commit,
+            authenticated.commit(),
             &generation.commit_hash,
             control_chain.as_ref(),
             &ks,
@@ -306,36 +309,27 @@ impl EngramState {
             .settings
             .get()
             .map_err(|error| ("config_invalid".into(), error))?;
-        let kind = params["kind"]
-            .as_str()
-            .ok_or(("invalid_request".into(), "kind required".into()))?;
-        let id = params["id"]
-            .as_str()
-            .ok_or(("invalid_request".into(), "id required".into()))?;
-        restore_unit::sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
-        let participants = cfg.restore_kinds.get(kind).ok_or((
-            "unknown_kind".into(),
-            format!("restore kind '{kind}' is not configured"),
-        ))?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let run = restore_unit::UnitRun::resolve(params, &cfg, store)?;
+        let remaining = run.remaining_modules().collect::<Vec<_>>();
         let VerifiedRestoreUnit {
             generation,
             entries,
             source,
             origin,
-        } = self.restore_unit_generation(params, participants)?;
+        } = self.restore_unit_generation(params, &remaining)?;
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
         let warnings = restore_origin_warnings(origin);
         log_restore_origin(origin, RESTORE_UNIT_OP, &entries);
         let staging_root = kf.data_dir().join("staging");
-        let store = self
-            .store
-            .as_ref()
-            .ok_or(("no_storage".into(), "no managed storage".into()))?;
         restore_unit::execute(
             params,
-            &cfg,
+            run,
             &entries,
             &source,
             restore_unit::RestoreUnitContext {
