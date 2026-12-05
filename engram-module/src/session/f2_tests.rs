@@ -765,6 +765,89 @@ mod session_v3_f2 {
     }
 
     #[test]
+    fn f2_idle_hour_does_not_mint_but_pending_bytes_do_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = [0x94; 16];
+        let Some((worker, _path, state, _, params)) = session_v3_worker(id) else {
+            return;
+        };
+        let (proxy, target) = observe(&worker, &params);
+        let mut scheduler = SessionWriterScheduler::default();
+        let mint = |r: &ProxiedRequest| r.method == "POST" && r.path.ends_with("/auth");
+        for _ in 0..120 {
+            state.session_writer_scheduler_tick(&target, &mut scheduler);
+            target.age_worker_token(30);
+        }
+        assert_eq!(proxy.take_requests().iter().filter(|r| mint(r)).count(), 0);
+
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        door_admit(&state, id, 0, b"pending").unwrap();
+        target.age_worker_token(900);
+        proxy.take_requests();
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        let requests = proxy.take_requests();
+        assert_eq!(requests.iter().filter(|r| mint(r)).count(), 1);
+        assert!(requests.iter().any(|r| operation(r, "v3.session_cas")));
+    }
+
+    #[test]
+    fn f2_idle_hour_skips_settled_handoff_but_releases_unsettled_binding_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = [0x95; 16];
+        let Some((worker, _path, state, _, params)) = session_v3_worker(id) else {
+            return;
+        };
+        let (proxy, target) = observe(&worker, &params);
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        door_admit(&state, id, 0, b"abc").unwrap();
+        let ks = state.enrollment().unwrap();
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+
+        let store = state.store.as_ref().unwrap();
+        let cut = [0x96; 16];
+        store
+            .seal_session_cut(
+                cut,
+                &[crate::test_support::cut_item(id, b"abc")],
+                ks.device_pseudonym,
+            )
+            .unwrap();
+        store
+            .resolve_session_cut(cut, engram_store::CutState::Published, None)
+            .unwrap();
+        store.start_cut_handoff(cut).unwrap();
+        assert_eq!(store.session_cut_fence(id).unwrap(), Some((cut, true)));
+        let mut row = store.get_lease_state(id).unwrap().unwrap();
+        // The handoff left a live cloud binding behind when local writing stopped.
+        row.state = engram_store::LeaseState::Inactive;
+        store.put_lease_state(&row).unwrap();
+
+        let mut scheduler = SessionWriterScheduler::default();
+        let mint = |r: &ProxiedRequest| r.method == "POST" && r.path.ends_with("/auth");
+        target.age_worker_token(900);
+        proxy.take_requests();
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        let release = proxy.take_requests();
+        assert_eq!(release.iter().filter(|r| mint(r)).count(), 1);
+        assert!(release.iter().any(|r| operation(r, "v3.container_release")));
+        assert_eq!(store.session_cut_fence(id).unwrap(), Some((cut, true)));
+
+        let period = std::time::Duration::from_secs(30);
+        for _ in 0..120 {
+            target.age_worker_token(period.as_secs());
+            scheduler.age_binding_repair_rescan(period);
+            state.session_writer_scheduler_tick(&target, &mut scheduler);
+        }
+        assert_eq!(proxy.take_requests().iter().filter(|r| mint(r)).count(), 0);
+    }
+
+    #[test]
     fn f2_idle_final_fold_release_is_request_free_for_a_day_real_worker() {
         let _serial = SESSION_FIX_TESTS
             .lock()
