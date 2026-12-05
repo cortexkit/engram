@@ -26,11 +26,12 @@ mod journal_codec;
 #[cfg(test)]
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
-#[cfg(test)]
-use filetree_walk::walk_files_with_handoff;
 use filetree_walk::{
-    filetree_source_root, is_engram_settings, walk_files, walk_files_reporting_links,
+    bounded_path_report, check_workspace_root_kind, filetree_source_root, is_engram_settings,
+    non_regular_skip_reason, read_open_file, walk_files_pruning, FiletreeSource,
 };
+#[cfg(test)]
+use filetree_walk::{walk_files, walk_files_with_handoff};
 
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
@@ -668,6 +669,7 @@ pub enum CaptureSkipCause {
     LegacyUnspecified,
     ExcludedRootSymlink,
     ExcludedPathAbsent,
+    NonPortablePathPruned,
     NonRegularFilesystemEntry,
     UnrepresentableItemPath,
     UnimplementedMechanism,
@@ -675,6 +677,8 @@ pub enum CaptureSkipCause {
     WorkspaceUnreadable,
     WorkspaceSymlink,
     WorkspaceInvalidName,
+    WorkspaceRootKindChanged,
+    FiletreeOpenRefused,
     /// This computer has no CortexKit settings folder to back up.
     SettingsSourceAbsent,
     /// A PageDb entry's `exclude_tables` could not be masked in the captured
@@ -998,13 +1002,18 @@ impl<'a> CaptureRoots<'a> {
             .filter(|entry| entry.mechanism == CaptureMechanism::Filetree)
         {
             let is_settings = is_engram_settings(plan, entry);
-            let need = self.filetree_pack_reserve(entry, now, is_settings);
+            let need = self.filetree_pack_reserve(plan, entry, now, is_settings);
             let need = match need {
                 Ok(need) => need,
                 Err(error)
                     if (is_settings && error.settings_absence().is_some())
                         || (matches!(entry.root, EntryRoot::Workspace(_))
-                            && matches!(error, StageError::Io(_) | StageError::SymlinkRoot(_))) =>
+                            && matches!(
+                                error,
+                                StageError::Io(_)
+                                    | StageError::SymlinkRoot(_)
+                                    | StageError::WorkspaceRootKindChanged { .. }
+                            )) =>
                 {
                     // This pass only reads sources, so no staging-output error
                     // can be hidden here. Capture checks these sources again in
@@ -1020,45 +1029,6 @@ impl<'a> CaptureRoots<'a> {
             reserves.insert(entry.entry_id.clone(), need);
         }
         Ok(reserves)
-    }
-
-    fn filetree_pack_reserve(
-        self,
-        entry: &crate::catalog::PlannedEntry,
-        now: std::time::SystemTime,
-        is_settings: bool,
-    ) -> Result<PageDbClosureNeed, StageError> {
-        use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
-        let base = self.resolve(entry.root)?;
-        let root = if is_settings {
-            filetree_source_root(base, &entry.rel_path)?
-        } else {
-            refuse_symlink_root(base, &entry.rel_path)?
-        };
-        let mut bytes = [0u64; 2];
-        let basename = declared_filetree_basename(&entry.rel_path)?;
-        for file in walk_files(&root)?.regular {
-            if !filetree_item_path(&root, &file, &basename)
-                .is_some_and(|path| crate::restore::validate_restore_path(&path))
-            {
-                continue;
-            }
-            let metadata = match fs::metadata(&file) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if (1..=PACK_MEMBER_MAX).contains(&metadata.len()) {
-                let class = Temperature::of(metadata.modified().ok(), now);
-                bytes[class.index()] += metadata.len();
-            }
-        }
-        let packs = pack_bound(bytes);
-        Ok(PageDbClosureNeed {
-            floor: 0,
-            estimate: packs,
-            weight: packs,
-        })
     }
 
     /// Missing paths deliberately excluded from capture. Unlike a missing
@@ -1110,6 +1080,10 @@ pub enum StageError {
     Envelope(EnvelopeError),
     /// A portable filetree's capture path contains a symlink component.
     SymlinkRoot(PathBuf),
+    WorkspaceRootKindChanged {
+        path: PathBuf,
+        expected: &'static str,
+    },
     /// A captured file's path cannot be represented as a relative path accepted by restore.
     InvalidItemPath(PathBuf),
     /// Two captured files would name the same path on a supported restore filesystem.
@@ -1173,6 +1147,7 @@ impl StageError {
             }
             Self::FiletreeSourceIo { .. } => CaptureSkipCause::WorkspaceUnreadable,
             Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
+            Self::WorkspaceRootKindChanged { .. } => CaptureSkipCause::WorkspaceRootKindChanged,
             Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
                 CaptureSkipCause::WorkspaceInvalidName
             }
@@ -1404,7 +1379,7 @@ impl Staging<'_> {
                 &gear,
                 &mut journal,
                 head_maps,
-                is_settings,
+                plan,
             );
             if let Some(hold_id) = held {
                 hold.release(&plan.module_id, &hold_id);
@@ -1504,7 +1479,7 @@ impl Staging<'_> {
         gear: &Gear,
         journal: &mut Journal,
         head_maps: &mut dyn PageDbHeadMaps,
-        is_settings: bool,
+        plan: &CapturePlan,
     ) -> Result<(), StageError> {
         {
             match entry.mechanism {
@@ -1512,34 +1487,30 @@ impl Staging<'_> {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
                     let base = roots.resolve(entry.root)?;
                     let root = filetree_source_root(base, &entry.rel_path)?;
-                    let walked = (if is_settings {
-                        walk_files_reporting_links(&root)
-                    } else {
-                        walk_files(&root)
-                    })
-                    .map_err(|error| StageError::FiletreeSourceIo {
-                        path: root.clone(),
-                        error,
-                    })?;
+                    let is_settings = is_engram_settings(plan, entry);
+                    let prunes = roots.filetree_prunes(plan, &root);
+                    let report_links = is_settings || matches!(entry.root, EntryRoot::Workspace(_));
+                    let expected_file = crate::repo_backup::root_is_file(&entry.entry_id);
+                    let mut source = FiletreeSource::open(base)
+                        .map_err(|error| StageError::Io(error).at_source(base))?;
+                    let mut walked =
+                        walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
+                            .map_err(|error| error.at_source(&root))?;
+                    for path in &walked.pruned {
+                        journal.record_skip(
+                            entry.entry_id.clone(),
+                            CaptureSkipCause::NonPortablePathPruned,
+                            format!(
+                                "path '{}' declared non-portable and not walked",
+                                path.display()
+                            ),
+                        );
+                    }
                     if !walked.non_regular.is_empty() {
-                        let paths = walked
-                            .non_regular
-                            .iter()
-                            .map(|path| {
-                                filetree_item_path(&root, path, &declared_basename)
-                                    .unwrap_or_else(|| format!("{path:?}"))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("', '");
-                        // A file-only manifest cannot restore these nodes. For
-                        // settings this list also includes links that were not followed.
                         journal.record_skip(
                             entry.entry_id.clone(),
                             CaptureSkipCause::NonRegularFilesystemEntry,
-                            format!(
-                                "non-regular filesystem entries have no restorable file content and \
-                                 were skipped: '{paths}'"
-                            ),
+                            non_regular_skip_reason(&root, &declared_basename, &walked.non_regular),
                         );
                     }
                     let mut candidates = Vec::new();
@@ -1574,17 +1545,43 @@ impl Staging<'_> {
                         &entry.entry_id,
                         &entry.rel_path,
                         candidates,
+                        &mut source,
                         mint_object_id,
                         gear,
                         dedup,
                         cap,
                         head_maps.charged_objects(),
                     )?;
+                    walked.refused.append(&mut source.refused);
+                    if !walked.refused.is_empty() {
+                        walked.refused.sort();
+                        walked.refused.dedup();
+                        journal.record_skip(
+                            entry.entry_id.clone(),
+                            CaptureSkipCause::FiletreeOpenRefused,
+                            bounded_path_report(
+                                "could not open these paths without following links or reading special files: ",
+                                &root, &declared_basename, &walked.refused,
+                            ),
+                        );
+                    }
                     if is_settings || matches!(entry.root, EntryRoot::Workspace(_)) {
                         // A vanished root must not become an empty restorable
                         // entry, even when the walker tolerates disappearing files.
                         refuse_symlink_root(base, &entry.rel_path)
                             .map_err(|error| error.at_source(&root))?;
+                        if expected_file.is_some() {
+                            let kind = source
+                                .kind(&root)
+                                .map_err(|error| StageError::Io(error).at_source(&root))?;
+                            check_workspace_root_kind(&root, kind, expected_file)?;
+                            if walked.refused.contains(&root)
+                                || (expected_file == Some(true) && items.is_empty())
+                            {
+                                return Err(StageError::Io(std::io::ErrorKind::NotFound.into())
+                                    .at_source(&root));
+                            }
+                        }
                     }
                     head_maps
                         .record_closure(&entry.entry_id, &items)
@@ -1786,6 +1783,7 @@ impl Staging<'_> {
         entry_id: &str,
         declared_rel_path: &Path,
         candidates: Vec<(PathBuf, String)>,
+        source: &mut FiletreeSource<'_>,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
         dedup: Option<&DedupMap>,
@@ -1828,15 +1826,8 @@ impl Staging<'_> {
         // Empty or large at the stat: settled by the sealing read below.
         let mut unsettled: Vec<PackMember> = Vec::new();
         for (file, item_path) in candidates {
-            let metadata = match fs::metadata(&file) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(StageError::FiletreeSourceIo {
-                        path: file.clone(),
-                        error,
-                    })
-                }
+            let Some((handle, metadata)) = source.open_regular(&file)? else {
+                continue;
             };
             modes.insert(item_path.clone(), captured_mode(&metadata));
             let class = Temperature::of(metadata.modified().ok(), now);
@@ -1852,7 +1843,7 @@ impl Staging<'_> {
                 unsettled.push(member);
                 continue;
             }
-            let bytes = match read_for_sealing(&member.file)? {
+            let bytes = match read_open_file(handle, &member.file)? {
                 SealRead::Gone => continue,
                 SealRead::Small(bytes) if !bytes.is_empty() => bytes,
                 SealRead::Small(_) | SealRead::Large(..) => {
@@ -1884,7 +1875,7 @@ impl Staging<'_> {
         // their stat. A large one is chunked now, so its exact chunk count is
         // known before the packs are sized against the cap.
         for mut member in unsettled {
-            match read_for_sealing(&member.file)? {
+            match source.read_for_sealing(&member.file)? {
                 SealRead::Gone => {}
                 SealRead::Small(bytes) if bytes.is_empty() => {
                     items.push(empty_item(member.item_path));
@@ -2037,7 +2028,7 @@ impl Staging<'_> {
             for member in members {
                 let bytes = match member.prefetched {
                     Some(bytes) => bytes,
-                    None => match read_for_sealing(&member.file)? {
+                    None => match source.read_for_sealing(&member.file)? {
                         SealRead::Gone => continue,
                         SealRead::Small(bytes) => bytes,
                         SealRead::Large(prefix, file) => {
@@ -2858,7 +2849,7 @@ mod two_pass_tests {
 
     /// Capture a tree of `files` with `between` run on the tree directory
     /// after the hash pass and before the sealing pass.
-    fn capture(
+    pub(super) fn capture(
         label: &str,
         files: &[(&str, Vec<u8>)],
         mut between: impl FnMut(&Path) + 'static,
@@ -3200,37 +3191,6 @@ enum SealRead {
     /// More than `PACK_MEMBER_MAX` bytes: the prefix read so far and the open
     /// file to continue from.
     Large(Vec<u8>, fs::File),
-}
-
-/// Read a file up to one byte past `PACK_MEMBER_MAX`, which is enough to tell
-/// a member from a large file without holding a large file in memory.
-fn read_for_sealing(file: &Path) -> Result<SealRead, StageError> {
-    use std::io::Read as _;
-    let mut handle = match fs::File::open(file) {
-        Ok(handle) => handle,
-        // Left out, as if the walk had not seen it: a tree whose owner deletes
-        // files while a capture runs must still capture.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(SealRead::Gone),
-        Err(error) => {
-            return Err(StageError::FiletreeSourceIo {
-                path: file.to_path_buf(),
-                error,
-            })
-        }
-    };
-    let mut prefix = Vec::new();
-    (&mut handle)
-        .take(crate::filetree_pack::PACK_MEMBER_MAX + 1)
-        .read_to_end(&mut prefix)
-        .map_err(|error| StageError::FiletreeSourceIo {
-            path: file.to_path_buf(),
-            error,
-        })?;
-    if prefix.len() as u64 > crate::filetree_pack::PACK_MEMBER_MAX {
-        Ok(SealRead::Large(prefix, handle))
-    } else {
-        Ok(SealRead::Small(prefix))
-    }
 }
 
 /// A zero-byte file: an item with no data references.
@@ -4289,6 +4249,7 @@ mod sweep_tests {
                 "m/tree",
                 Path::new("tree"),
                 candidates,
+                &mut FiletreeSource::open(&source).unwrap(),
                 &mut ids,
                 &gear,
                 None,
@@ -5663,6 +5624,7 @@ mod regression_tests {
             "m/files",
             Path::new("tree"),
             candidates,
+            &mut FiletreeSource::open(&root).unwrap(),
             &mut || {
                 minted += 1;
                 minted.to_le_bytes()

@@ -424,6 +424,131 @@ pub(crate) mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn repo_capture_reports_descendant_links_without_following_them() {
+        use engram_core::staging::{CaptureRoots, CaptureSkipCause, Staging};
+        use std::os::unix::fs::symlink;
+
+        let base = temp();
+        let root = base.join("repo");
+        init_repo(&root, "docs/\n");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/keep"), b"kept bytes").unwrap();
+        fs::write(base.join("outside"), b"not part of the checkout").unwrap();
+        symlink(base.join("outside"), root.join("docs/guide")).unwrap();
+        for i in 0..200 {
+            let name = format!("z-{i:03}-{}", "x".repeat(100));
+            symlink(base.join("outside"), root.join("docs").join(name)).unwrap();
+        }
+        let discovery = discover(Ok(vec![root.clone()]));
+        assert!(discovery.skips.is_empty());
+        let id = entry_id(&root, "docs");
+        let staging = Staging {
+            bmk: &[7; 32],
+            chunker_bmk_epoch0: &[7; 32],
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: base.join("stage"),
+        };
+        let journal = staging
+            .capture_filetrees_uncommitted(
+                &discovery.plan,
+                CaptureRoots::data(&base).with_workspaces(&discovery.roots),
+                &mut || [1; 16],
+                None,
+            )
+            .unwrap();
+        assert_eq!(journal.entries[&id].len(), 1);
+        assert_eq!(journal.entries[&id][0].path, "keep");
+        assert!(
+            journal.skip_reports.get(&id).is_some_and(|reports| {
+                reports.iter().any(|(cause, reason)| {
+                    *cause == CaptureSkipCause::NonRegularFilesystemEntry
+                        && reason.contains("guide")
+                        && reason.len() <= 16 * 1024
+                        && reason.contains("additional paths omitted")
+                })
+            }),
+            "descendant link must appear in the repo entry's skips"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    fn assert_repo_capture_skips_root_changed_to_other_kind(was_file: bool) {
+        use engram_core::staging::{CaptureRoots, CaptureSkipCause, Staging};
+
+        let base = temp();
+        let root = base.join("repo");
+        init_repo(&root, "source\nkeep\n");
+        fs::write(root.join("keep"), b"kept bytes").unwrap();
+        let source = root.join("source");
+        let id = if was_file {
+            fs::write(&source, b"old file").unwrap();
+            file_entry_id(&root, "source")
+        } else {
+            fs::create_dir(&source).unwrap();
+            entry_id(&root, "source")
+        };
+        let discovery = discover(Ok(vec![root.clone()]));
+        assert!(discovery.skips.is_empty());
+        assert!(discovery
+            .plan
+            .include
+            .iter()
+            .any(|entry| entry.entry_id == id));
+        if was_file {
+            fs::remove_file(&source).unwrap();
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("child"), b"new directory data").unwrap();
+        } else {
+            fs::remove_dir(&source).unwrap();
+            fs::write(&source, b"new file data").unwrap();
+        }
+
+        let staging = Staging {
+            bmk: &[7; 32],
+            chunker_bmk_epoch0: &[7; 32],
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: base.join("stage"),
+        };
+        let mut next = 0u128;
+        let journal = staging
+            .capture_filetrees_uncommitted(
+                &discovery.plan,
+                CaptureRoots::data(&base).with_workspaces(&discovery.roots),
+                &mut || {
+                    next += 1;
+                    next.to_le_bytes()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            !journal.entries.contains_key(&id),
+            "repo root changed kind but was still captured: {:?}",
+            journal.entries[&id]
+        );
+        assert_eq!(journal.entries[&file_entry_id(&root, "keep")].len(), 1);
+        assert!(journal.skip_reports[&id].iter().any(|(cause, reason)| {
+            *cause == CaptureSkipCause::WorkspaceRootKindChanged && reason.contains("source")
+        }));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn repo_capture_skips_root_changed_from_file_to_directory() {
+        assert_repo_capture_skips_root_changed_to_other_kind(true);
+    }
+
+    #[test]
+    fn repo_capture_skips_root_changed_from_directory_to_file() {
+        assert_repo_capture_skips_root_changed_to_other_kind(false);
+    }
+
     #[test]
     fn discovery_uses_only_bound_project_roots_with_tracked_declarations() {
         let base = temp();

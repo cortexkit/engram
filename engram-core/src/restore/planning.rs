@@ -1,8 +1,71 @@
 use super::{
-    fingerprint_bytes, fingerprint_entry, fingerprint_node, refuse_symlinks_beneath,
-    validate_restore_entry_ids, validate_restore_item_paths, validate_run_item_paths,
-    PlannedAction, PlannedChange, PreparedEntry, RestoreError, RestoreRun,
+    fingerprint_bytes, fingerprint_entry, fingerprint_node, path_ok, refuse_symlinks_beneath,
+    validate_restore_entry_ids, validate_run_item_paths, PlannedAction, PlannedChange,
+    PreparedEntry, RestoreError, RestoreRun,
 };
+
+struct PathSpelling<'a> {
+    original: &'a str,
+    child: Option<&'a str>,
+}
+
+pub(crate) fn validate_restore_item_paths<'a>(
+    entry_id: &str,
+    item_paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RestoreError> {
+    let mut paths = BTreeMap::<String, PathSpelling<'a>>::new();
+    let collision = |first: &str, second: &str| RestoreError::ItemPathCollision {
+        entry_id: entry_id.to_owned(),
+        first: first.to_owned(),
+        second: second.to_owned(),
+    };
+    for item_path in item_paths {
+        if !path_ok(item_path) {
+            return Err(RestoreError::HostilePath(item_path.to_owned()));
+        }
+        let key = crate::path_identity::filesystem_path_comparison_key(item_path);
+        if let Some(first) = paths.get(&key) {
+            return Err(collision(first.child.unwrap_or(first.original), item_path));
+        }
+
+        // Folding preserves separators. Check implicit directories as well as
+        // leaves: distinct files can otherwise merge differently spelled parents.
+        let mut prefix = item_path;
+        let mut folded = key.as_str();
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            let (parent_key, _) = folded
+                .rsplit_once('/')
+                .expect("folding preserves separators");
+            if let Some(first) = paths.get(parent_key) {
+                if first.child.is_none() {
+                    return Err(collision(first.original, item_path));
+                }
+                if first.original != parent {
+                    return Err(collision(first.original, parent));
+                }
+                // This spelling already introduced all of its ancestors.
+                break;
+            }
+            paths.insert(
+                parent_key.to_owned(),
+                PathSpelling {
+                    original: parent,
+                    child: Some(item_path),
+                },
+            );
+            prefix = parent;
+            folded = parent_key;
+        }
+        paths.insert(
+            key,
+            PathSpelling {
+                original: item_path,
+                child: None,
+            },
+        );
+    }
+    Ok(())
+}
 use crate::commit::{Entry, ItemKind};
 use std::{
     collections::{BTreeMap, BTreeSet},

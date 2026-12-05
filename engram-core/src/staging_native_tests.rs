@@ -13,6 +13,87 @@ fn tempdir() -> PathBuf {
     root
 }
 
+fn assert_filetree_open_skips_swapped_file(label: &str, swap: impl FnMut(&Path) + 'static) {
+    let (journal, staging, tree) = two_pass_tests::capture(
+        label,
+        &[
+            ("swap", b"old content".to_vec()),
+            ("keep", b"kept bytes".to_vec()),
+        ],
+        swap,
+    );
+    let paths = journal.entries["m/tree"]
+        .iter()
+        .map(|item| item.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["keep"], "the replaced source must not be captured");
+    assert_eq!(
+        staging.read_item(&journal.entries["m/tree"][0]).unwrap(),
+        b"kept bytes"
+    );
+    assert!(journal.skip_reports["m/tree"]
+        .iter()
+        .any(
+            |(cause, reason)| *cause == CaptureSkipCause::FiletreeOpenRefused
+                && reason.contains("swap")
+        ));
+    crate::restore_fs::remove(tree.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn filetree_open_skips_swapped_file_link() {
+    assert_filetree_open_skips_swapped_file("link-at-open", |tree| {
+        let outside = tree.parent().unwrap().join("outside");
+        fs::write(&outside, b"not part of the tree").unwrap();
+        let path = tree.join("swap");
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside, path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(outside, path).unwrap();
+    });
+}
+
+#[test]
+fn filetree_open_skips_swapped_directory_link() {
+    let base = tempdir();
+    let tree = base.join("tree");
+    let queued = tree.join("queued");
+    let outside = base.join("outside");
+    fs::create_dir_all(&queued).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(tree.join("keep"), b"kept bytes").unwrap();
+    fs::write(outside.join("omit"), b"outside bytes").unwrap();
+    let walked = walk_files_with_handoff(&tree, true, |path| {
+        if path == queued {
+            fs::remove_dir(path).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, path).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(&outside, path).unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(walked.regular, [tree.join("keep")]);
+    assert_eq!(walked.refused, [queued]);
+    crate::restore_fs::remove(&base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn filetree_open_skips_swapped_fifo_without_a_writer() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    assert_filetree_open_skips_swapped_file("fifo-at-open", |tree| {
+        let path = tree.join("swap");
+        fs::remove_file(&path).unwrap();
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a valid NUL-terminated pointer to a private fixture path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    });
+}
+
 #[test]
 fn three_level_capture_reservation_and_manifest_use_protocol_components() {
     let base = tempdir();

@@ -23,8 +23,8 @@ use engram_core::restore::{
     materialize_selected, plan_entry_verification, verify_object, ChunkSource, RestoreError,
 };
 use engram_core::staging::{
-    BudgetedHeadMaps, CaptureHoldContext, CapturePass, CaptureRoots, Journal, NoCaptureHold,
-    NoPublishedHead, PageDbClosureBudget, StageError, StagedItem, Staging,
+    BudgetedHeadMaps, CaptureHoldContext, CapturePass, CaptureRoots, CaptureSkipCause, Journal,
+    NoCaptureHold, NoPublishedHead, PageDbClosureBudget, StageError, StagedItem, Staging,
 };
 
 const BMK: [u8; 32] = [0x5A; 32];
@@ -97,6 +97,88 @@ fn filetree_plan(entries: &[(&str, &str)]) -> CapturePlan {
         r#"{{"schema_version":1,"module_id":"m","entries":[{entries}]}}"#
     ))
     .unwrap()
+}
+
+#[test]
+fn portable_filetree_prunes_and_reports_all_declared_nonportable_children() {
+    let device = Device::new("pruned-children");
+    let omitted = [
+        ("private/secret", b"unique excluded bytes".as_slice()),
+        (
+            "machine-state/token",
+            b"unique device-local bytes".as_slice(),
+        ),
+        ("generated-index", b"unique rebuild bytes".as_slice()),
+    ];
+    for (path, bytes) in omitted {
+        write(&device.tree().join(path), bytes, Duration::ZERO);
+    }
+    write(&device.tree().join("keep"), b"kept bytes", Duration::ZERO);
+    let plan = plan(
+        r#"{"schema_version":1,"module_id":"m","entries":[
+          {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"src"},
+          {"entry_id":"m/private","class":"excluded","path":"src/private","reason":"not for backups"},
+          {"entry_id":"m/local","class":"device-local","path":"src/machine-state"},
+          {"entry_id":"m/index","class":"rebuild","path":"src/generated-index"}
+        ]}"#,
+    )
+    .unwrap();
+    let journal = device.capture(&plan, None);
+    let items = &journal.entries["m/tree"];
+    let stage = staging(&device.source.dirs.borrow()[0]);
+    let mut sealed = Vec::new();
+    for reference in engram_core::staging::entry_closure(items) {
+        sealed.extend(stage.read_chunk(reference).unwrap());
+    }
+    for (path, bytes) in omitted {
+        let digest = blake3::hash(bytes);
+        assert!(
+            items.iter().all(|item| item.digest != *digest.as_bytes()),
+            "captured a digest for {path}"
+        );
+        assert!(
+            !sealed.windows(bytes.len()).any(|window| window == bytes),
+            "sealed non-portable bytes from {path}"
+        );
+    }
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].path, "keep");
+    assert_eq!(sealed, b"kept bytes");
+    let skips = &journal.skip_reports["m/tree"];
+    for path in ["private", "machine-state", "generated-index"] {
+        assert!(skips.iter().any(|(cause, reason)| {
+            *cause == CaptureSkipCause::NonPortablePathPruned && reason.contains(path)
+        }));
+    }
+}
+
+#[test]
+fn portable_filetree_prunes_a_folded_nonportable_path() {
+    let device = Device::new("pruned-folded-child");
+    write(
+        &device.tree().join("Private/marker"),
+        b"not portable",
+        Duration::ZERO,
+    );
+    write(&device.tree().join("keep"), b"keep", Duration::ZERO);
+    let plan = plan(
+        r#"{"schema_version":1,"module_id":"m","entries":[
+          {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"src"},
+          {"entry_id":"m/private","class":"excluded","path":"src/private","reason":"not for backups"}
+        ]}"#,
+    )
+    .unwrap();
+    let journal = device.capture(&plan, None);
+    let paths = journal.entries["m/tree"]
+        .iter()
+        .map(|item| item.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["keep"]);
+    assert!(journal.skip_reports["m/tree"]
+        .iter()
+        .any(|(cause, reason)| {
+            *cause == CaptureSkipCause::NonPortablePathPruned && reason.contains("Private")
+        }));
 }
 
 /// Reads sealed objects from every staging directory a test wrote, counting

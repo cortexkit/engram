@@ -171,6 +171,15 @@ impl WireCaptureHold {
             }
         }
     }
+
+    fn release_by_capture(&self, module_id: &str, capture_id: &str) {
+        self.release_with_retry(
+            module_id,
+            json!({ "captureId": capture_id }),
+            capture_id,
+            &format!("any hold for capture {capture_id}"),
+        );
+    }
 }
 
 impl CaptureHold for WireCaptureHold {
@@ -191,6 +200,10 @@ impl CaptureHold for WireCaptureHold {
                 let outcome = parse_hold_reply(&body, capture_id);
                 if let HoldOutcome::Held { hold_id } = &outcome {
                     self.held.insert(hold_id.clone(), capture_id.to_string());
+                } else {
+                    // The owner could already be paused even though the
+                    // reply doesn't give us a valid grant to release by ID.
+                    self.release_by_capture(module_id, capture_id);
                 }
                 outcome
             }
@@ -203,12 +216,7 @@ impl CaptureHold for WireCaptureHold {
                 // naming the capture lets the owner drop any hold it granted
                 // for it, so a late grant cannot leave its writer paused until
                 // the owner's own expiry.
-                self.release_with_retry(
-                    module_id,
-                    json!({ "captureId": capture_id }),
-                    capture_id,
-                    &format!("any hold for capture {capture_id}"),
-                );
+                self.release_by_capture(module_id, capture_id);
                 HoldOutcome::Refused {
                     reason: format!("transport: {transport}"),
                 }
@@ -233,9 +241,8 @@ impl CaptureHold for WireCaptureHold {
     }
 }
 
-/// Read the owner's hold reply. Anything short of `held: true` with a hold id
-/// and a matching capture-id echo is a refusal — an unexpected shape must not
-/// be read as a grant.
+/// A grant requires `held: true` and a hold ID. If the owner echoes the
+/// capture ID, it must match the request.
 pub(crate) fn parse_hold_reply(body: &Value, capture_id: &str) -> HoldOutcome {
     let refused = |reason: String| HoldOutcome::Refused { reason };
     match body.get("held").and_then(Value::as_bool) {
@@ -323,6 +330,59 @@ mod tests {
         assert!(
             matches!(out, HoldOutcome::Refused { ref reason } if reason.contains("capture c6"))
         );
+    }
+
+    #[test]
+    fn a_malformed_successful_grant_releases_its_capture_before_refusing() {
+        #[derive(Default)]
+        struct State {
+            paused_for: Option<Value>,
+            released: Vec<Value>,
+        }
+
+        struct Owner(Arc<Mutex<State>>);
+
+        impl OwnerWire for Owner {
+            fn call<'a>(
+                &'a self,
+                module_id: &'a str,
+                identity: BindIdentity,
+                method: String,
+                params: Value,
+            ) -> OwnerReplyFuture<'a> {
+                Box::pin(async move {
+                    assert_eq!(module_id, "owner");
+                    assert_eq!(identity.session, "capture-c7");
+                    let mut state = self.0.lock().unwrap();
+                    if method == "owner.capture_hold" {
+                        state.paused_for = Some(params["captureId"].clone());
+                        // Writes have already paused, but Engram cannot obtain
+                        // the hold ID from this reply.
+                        return Ok(Ok(json!({"held": true})));
+                    }
+                    assert_eq!(method, "owner.capture_release");
+                    assert_eq!(state.paused_for.as_ref(), params.get("captureId"));
+                    state.paused_for = None;
+                    state.released.push(params);
+                    Ok(Ok(json!({"released": true})))
+                })
+            }
+        }
+
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut hold = WireCaptureHold {
+            wire: Box::new(Owner(Arc::clone(&state))),
+            held: BTreeMap::new(),
+        };
+        let outcome = hold.hold("owner", "owner/db", "c7", Duration::from_secs(1));
+        assert!(matches!(outcome, HoldOutcome::Refused { .. }));
+        let state = state.lock().unwrap();
+        assert!(
+            state.paused_for.is_none(),
+            "the surviving owner was left paused"
+        );
+        assert_eq!(state.released, [json!({"captureId": "c7"})]);
+        assert!(hold.held.is_empty());
     }
 
     /// One call the scripted owner received: method, bind session, params.

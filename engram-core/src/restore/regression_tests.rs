@@ -105,6 +105,24 @@ fn prefix_conflicting_items_are_rejected() {
     assert!(validate_restore_item_paths("e", ["a/b", "a"]).is_err());
 }
 
+#[test]
+fn rejects_aliases_in_implicit_parent_directories() {
+    for (first, second) in [("Docs", "docs"), ("caf\u{e9}", "cafe\u{301}")] {
+        let a = format!("{first}/a");
+        let b = format!("{second}/b");
+        assert!(
+            matches!(
+                validate_restore_item_paths("m/tree", [a.as_str(), b.as_str()]),
+                Err(RestoreError::ItemPathCollision { entry_id, first: left, second: right })
+                    if entry_id == "m/tree" && left == first && right == second
+            ),
+            "distinct files under aliased parents must be refused: {a}, {b}"
+        );
+    }
+    // Sharing a directory's exact original spelling is not an alias.
+    assert!(validate_restore_item_paths("m/tree", ["Docs/a", "Docs/b"]).is_ok());
+}
+
 #[cfg(unix)]
 #[test]
 fn prepared_reclaim_refuses_symlinked_tmp() {

@@ -1109,6 +1109,9 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::ExcludedPathAbsent => {
                         engram_store::GenerationCaptureSkipCause::ExcludedPathAbsent
                     }
+                    engram_core::staging::CaptureSkipCause::NonPortablePathPruned => {
+                        engram_store::GenerationCaptureSkipCause::NonPortablePathPruned
+                    }
                     engram_core::staging::CaptureSkipCause::NonRegularFilesystemEntry => {
                         engram_store::GenerationCaptureSkipCause::NonRegularFilesystemEntry
                     }
@@ -1129,6 +1132,12 @@ impl EngramState {
                     }
                     engram_core::staging::CaptureSkipCause::WorkspaceInvalidName => {
                         engram_store::GenerationCaptureSkipCause::WorkspaceInvalidName
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceRootKindChanged => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceRootKindChanged
+                    }
+                    engram_core::staging::CaptureSkipCause::FiletreeOpenRefused => {
+                        engram_store::GenerationCaptureSkipCause::FiletreeOpenRefused
                     }
                     engram_core::staging::CaptureSkipCause::SettingsSourceAbsent => {
                         engram_store::GenerationCaptureSkipCause::SettingsSourceAbsent

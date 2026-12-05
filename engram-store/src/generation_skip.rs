@@ -13,6 +13,7 @@ pub enum GenerationCaptureSkipCause {
     RepoOverBackupLimit,
     ExcludedRootSymlink,
     ExcludedPathAbsent,
+    NonPortablePathPruned,
     NonRegularFilesystemEntry,
     UnrepresentableItemPath,
     UnimplementedMechanism,
@@ -22,6 +23,8 @@ pub enum GenerationCaptureSkipCause {
     WorkspaceUnavailable,
     WorkspaceUnreadable,
     WorkspaceInvalidName,
+    WorkspaceRootKindChanged,
+    FiletreeOpenRefused,
     /// The entry's module descriptor was rejected, so the module was not
     /// captured; the skip row names the module and the entries carried forward
     /// unchanged from an earlier generation in its place.
@@ -58,6 +61,7 @@ impl GenerationCaptureSkipCause {
             Self::RepoOverBackupLimit => "repo_over_backup_limit",
             Self::ExcludedRootSymlink => "excluded_root_symlink",
             Self::ExcludedPathAbsent => "excluded_path_absent",
+            Self::NonPortablePathPruned => "non_portable_path_pruned",
             Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",
             Self::UnrepresentableItemPath => "unrepresentable_item_path",
             Self::UnimplementedMechanism => "unimplemented_mechanism",
@@ -67,6 +71,8 @@ impl GenerationCaptureSkipCause {
             Self::WorkspaceUnavailable => "workspace_unavailable",
             Self::WorkspaceUnreadable => "workspace_unreadable",
             Self::WorkspaceInvalidName => "workspace_invalid_name",
+            Self::WorkspaceRootKindChanged => "workspace_root_kind_changed",
+            Self::FiletreeOpenRefused => "filetree_open_refused",
             Self::DescriptorRejected => "descriptor_rejected",
             Self::PortableSourceAbsent => "portable_source_absent",
             Self::SettingsSourceAbsent => "settings_source_absent",
