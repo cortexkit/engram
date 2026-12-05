@@ -52,7 +52,7 @@ pub fn flush_writer(writer: &File) -> io::Result<()> {
 /// Persist creates, deletes and moves in a directory. Unix deliberately does
 /// not suppress EINVAL: an unsupported barrier is an error, not durability.
 pub fn directory_barrier(directory: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     TEST_BARRIER
         .with(|slot| {
             if let Some(barrier) = slot.borrow_mut().as_mut() {
@@ -95,16 +95,18 @@ pub(crate) fn set_directory_mode(directory: &Path, mode: u32) -> io::Result<()> 
         .map_err(|source| unconfirmed(directory, source))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type TestBarrier = Box<dyn FnMut(&Path) -> io::Result<()>>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
     static TEST_BARRIER: std::cell::RefCell<Option<TestBarrier>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn set_test_barrier(barrier: Option<TestBarrier>) {
+/// Observe or reject the flush that persists directory-entry changes on the
+/// current test thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_barrier(barrier: Option<TestBarrier>) {
     TEST_BARRIER.with(|slot| *slot.borrow_mut() = barrier);
 }
 
