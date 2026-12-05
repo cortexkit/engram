@@ -117,6 +117,35 @@ pub(super) fn session_claim(
     s.apply(&effects).unwrap();
     key
 }
+
+#[test]
+fn session_claim_checks_type_limit_but_replays_a_stored_claim() {
+    let mut store = store();
+    bind(&mut store, 10, 1, 0);
+    let mut token = claim(id(11));
+    token.object_type = ObjectType::Token as u8;
+    token.wire_len = crate::envelope::wire_cap(ObjectType::Token);
+    let mut request = ClaimRequest {
+        key: session_key(10, 12),
+        batch_id: id(13),
+        device: id(1),
+        claims: vec![token],
+        writer: Some(writer(1)),
+    };
+    let effects = claim_admission(&store, request.clone(), 0).unwrap();
+    request.claims[0].wire_len += 1;
+    assert_eq!(
+        claim_admission(&store, request.clone(), 0),
+        Err(Refusal::InvalidInput)
+    );
+
+    // Simulate a claim admitted before size checks existed. An exact retry
+    // must not change the quota ledger or batch.
+    store.apply(&effects).unwrap();
+    store.batches.get_mut(&request.key).unwrap().claims = request.claims.clone();
+    assert!(claim_admission(&store, request, 0).unwrap().is_empty());
+}
+
 pub(super) fn proof(s: &MemStore, key: BatchKey, object_id: Id) -> UploadProof {
     let b = s.batches.get(&key).unwrap();
     let c = b.claims.iter().find(|c| c.object_id == object_id).unwrap();

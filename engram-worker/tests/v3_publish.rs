@@ -23,6 +23,52 @@ fn now() -> u64 {
 fn hex(bytes: &[u8]) -> String {
     runtime::hex(bytes)
 }
+
+#[test]
+fn claim_above_type_limit_leaves_reservation_and_batch_unchanged() {
+    let bytes = envelope::wire_cap(ObjectType::Chunk) + 1;
+    let mut account = Account::with_quota(bytes + 1024);
+    account.reserve(1, bytes, vec![]);
+    let response = account.post(Request::ClaimBatch {
+        pub_id: Hex([1; 16]),
+        batch_seq: 1,
+        claims: vec![PublishClaim {
+            object_id: [2; 16],
+            object_type: ObjectType::Chunk as u8,
+            wire_len: bytes,
+            wire_b3: [0; 32],
+        }],
+    });
+    let status = response.status();
+    let body: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "invalid_input");
+
+    let ledger = account
+        .harness
+        .with_worker_stopped(|persist| {
+            let (db, _) = runtime::open_account_do(persist, account.id)?;
+            db.query_row(
+                "SELECT used_bytes, unspent_allotment, claimed_bytes, pending_claim_bytes, \
+                 (SELECT COUNT(*) FROM v3_claim_batches) FROM v2_registers WHERE id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let bytes = i64::try_from(bytes).unwrap();
+    assert_eq!(ledger, (bytes, bytes, 0i64, 0i64, 0i64));
+}
+
 struct Account {
     harness: WorkerHarness,
     client: WorkerClient,

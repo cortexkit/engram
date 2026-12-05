@@ -100,12 +100,6 @@ mod plane_version_tests {
     }
 }
 
-/// Wire caps re-exported for the fetch handler's early body-size
-/// rejection (before any buffering) — same constants the clients pin.
-pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
-    engram_core::envelope::ObjectType::from_u8(object_type).map(engram_core::envelope::wire_cap)
-}
-
 /// The largest whole-wire cap any object type allows (manifest class,
 /// 16 MiB + header). No PUT body can legitimately exceed this, whatever
 /// its type — so a declared Content-Length above it is rejected BEFORE

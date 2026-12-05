@@ -204,9 +204,6 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         claims,
         writer,
     } = request;
-    if claims.iter().any(|claim| claim.wire_len == 0) {
-        return invalid();
-    }
     if key.domain == Domain::Publish && matches!(key.seq_key, SeqKey::BatchSeq(_)) {
         if let Some(old) = s.batch(key)? {
             return if old.device == device && old.claims == claims {
@@ -247,6 +244,9 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
     if claims.is_empty()
         || claims.len() > 4096
         || !claims.windows(2).all(|w| w[0].object_id < w[1].object_id)
+        || claims.iter().any(|claim| {
+            crate::envelope::check_upload_wire_length(claim.object_type, claim.wire_len).is_err()
+        })
     {
         return invalid();
     }

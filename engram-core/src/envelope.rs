@@ -173,6 +173,32 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
 pub const EDGE_OBJECT_WIRE_LIMIT: u64 =
     crate::chunker::MAX_CHUNK as u64 + 1024 * 1024 + fmt::OBJECT_HEADER_LEN as u64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadWireLengthError {
+    UnknownType,
+    Empty,
+    EdgeLimit,
+    TypeLimit,
+}
+
+/// A claim must fit the same whole-wire bounds as the edge PUT that uses it.
+pub fn check_upload_wire_length(
+    object_type: u8,
+    wire_len: u64,
+) -> Result<(), UploadWireLengthError> {
+    if wire_len > EDGE_OBJECT_WIRE_LIMIT {
+        return Err(UploadWireLengthError::EdgeLimit);
+    }
+    let object_type = ObjectType::from_u8(object_type).ok_or(UploadWireLengthError::UnknownType)?;
+    if wire_len == 0 {
+        return Err(UploadWireLengthError::Empty);
+    }
+    if wire_len > wire_cap(object_type) {
+        return Err(UploadWireLengthError::TypeLimit);
+    }
+    Ok(())
+}
+
 /// Per-type whole-wire caps (§12.3: `wire_len = 43 + ct_len`).
 /// Read-side caps include the header and can exceed the smaller seal ceiling.
 pub const fn wire_cap(object_type: ObjectType) -> u64 {
