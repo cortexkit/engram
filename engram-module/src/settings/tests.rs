@@ -506,6 +506,66 @@ fn relative_managed_path_is_refused_as_needing_attention() {
     assert!(error.contains("settings need attention"), "{error}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lost_settings_get_retries_without_another_push() {
+    let root = crate::test_support::short_test_dir("managed-retry");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut rig = Rig::managed(&root.join("engram.jsonc"));
+    rig.declare().await;
+    let active = view(1, ConfigStatus::Active, "https://one.example");
+    rig.reply_get(json!({"op":"config.get", "active":active}))
+        .await;
+    rig.hint(2);
+    let lost = rig.next().await;
+    assert_eq!(lost.body, br#"{"op":"config.get"}"#);
+
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    assert!(matches!(
+        rig.outgoing.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        rig.state.settings.get().unwrap().worker_url.as_deref(),
+        Some("https://one.example"),
+        "a transient read failure must leave the prior settings in use"
+    );
+
+    let mut updated = view(2, ConfigStatus::Pending, "https://two.example");
+    updated.attempt = Some(102);
+    rig.reply_get(json!({"op":"config.get", "pending":updated}))
+        .await;
+    let ack = rig.next().await;
+    assert_eq!(
+        ack.body,
+        br#"{"op":"config.applied","generation":2,"attempt":102,"result":"ack","reasons":[]}"#
+    );
+    assert_eq!(
+        rig.state.settings.get().unwrap().worker_url.as_deref(),
+        Some("https://two.example")
+    );
+    rig.reply(&ack, FrameType::Response, json!({"op":"config.applied"}));
+
+    rig.hint(3);
+    let mut invalid = view(3, ConfigStatus::Pending, "http://not-loopback.example");
+    invalid.attempt = Some(103);
+    rig.reply_get(json!({"op":"config.get", "pending":invalid}))
+        .await;
+    let nack = rig.next().await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&nack.body).unwrap()["result"],
+        "nack"
+    );
+    rig.reply(&nack, FrameType::Response, json!({"op":"config.applied"}));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(65), rig.outgoing.recv())
+            .await
+            .is_err()
+    );
+
+    rig.finish().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn old_jsonc_converts_once_before_declaration_and_keeps_a_private_backup() {
     let root = crate::test_support::short_test_dir("convert-once");

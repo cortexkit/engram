@@ -28,6 +28,8 @@ use super::{
 use crate::{control_flags, EngramState};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_GET_RETRY: Duration = Duration::from_secs(1);
+const MAX_GET_RETRY: Duration = Duration::from_secs(60);
 
 pub(crate) struct Session {
     module: String,
@@ -170,14 +172,31 @@ impl Session {
     ) {
         let mut delivery = Delivery::default();
         match self.call::<ConfigDeclareReply>(writer, &declaration).await {
-            Ok(_) => delivery.refresh(self, state, writer).await,
+            Ok(_) => self.refresh_with_retry(&mut delivery, state, writer).await,
             Err(error) => state.settings.refuse(error.to_string()),
         }
         // Even when declaration was refused, it was the one declaration for this
         // connection. A new hint triggers another settings refresh.
         loop {
             self.changed.notified().await;
-            delivery.refresh(self, state, writer).await;
+            self.refresh_with_retry(&mut delivery, state, writer).await;
+        }
+    }
+
+    async fn refresh_with_retry(
+        &self,
+        delivery: &mut Delivery,
+        state: &EngramState,
+        writer: &mpsc::Sender<Frame>,
+    ) {
+        let mut delay = FIRST_GET_RETRY;
+        while delivery.refresh(self, state, writer).await {
+            // The notification for this edit was already consumed. Retry a
+            // lost GET reply even if no further edit arrives.
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => delay = (delay * 2).min(MAX_GET_RETRY),
+                _ = self.changed.notified() => delay = FIRST_GET_RETRY,
+            }
         }
     }
 
@@ -209,7 +228,7 @@ impl Session {
                 .map_err(|_| CallError::local("settings connection closed"))
         })
         .await
-        .map_err(|_| CallError::local("settings control call timed out"))??;
+        .map_err(|_| CallError::TimedOut)??;
         if reply.header.ty == FrameType::Error {
             return Err(CallError::Refused(
                 serde_json::from_slice(&reply.body).map_err(CallError::json)?,
@@ -231,6 +250,8 @@ impl Drop for Waiter<'_> {
 enum CallError {
     #[error("{}: {}", .0.code, .0.message)]
     Refused(ErrorBody),
+    #[error("settings control call timed out")]
+    TimedOut,
     #[error("{0}")]
     Local(String),
 }
@@ -252,14 +273,16 @@ struct Delivery {
 }
 
 impl Delivery {
+    /// Returns true only for a GET timeout. Invalid snapshots and error
+    /// replies from the daemon wait for another settings notification.
     async fn refresh(
         &mut self,
         session: &Session,
         state: &EngramState,
         writer: &mpsc::Sender<Frame>,
-    ) {
+    ) -> bool {
         if !self.report(session, state, writer).await {
-            return;
+            return false;
         }
         let reply = match session
             .call::<ConfigGetReply>(writer, &ConfigGetRequest::new())
@@ -268,12 +291,12 @@ impl Delivery {
             Ok(reply) => reply,
             Err(error) => {
                 state.settings.refuse(error.to_string());
-                return;
+                return matches!(error, CallError::TimedOut);
             }
         };
         let Some(view) = reply.pending.as_ref().or(reply.active.as_ref()) else {
             state.settings.refuse("config.get returned no view".into());
-            return;
+            return false;
         };
         if !machine_view(view)
             || reply
@@ -284,7 +307,7 @@ impl Delivery {
             state
                 .settings
                 .refuse("config.get returned an unknown status or a non-user settings view".into());
-            return;
+            return false;
         }
         let attempt = if reply.pending.is_some() || reply.declaration_pending.is_some() {
             view.attempt
@@ -295,7 +318,7 @@ impl Delivery {
             state
                 .settings
                 .refuse("pending settings have no delivery attempt".into());
-            return;
+            return false;
         }
 
         // On reconnect, restore the last approved view first. A refusal of
@@ -306,10 +329,10 @@ impl Delivery {
                     state
                         .settings
                         .refuse("config.get returned an inactive recovery view".into());
-                    return;
+                    return false;
                 }
                 if config_apply(&state.settings, &session.module, active).is_err() {
-                    return;
+                    return false;
                 }
                 self.applied = true;
             }
@@ -331,6 +354,7 @@ impl Delivery {
             ));
             self.report(session, state, writer).await;
         }
+        false
     }
 
     async fn report(
