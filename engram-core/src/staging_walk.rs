@@ -75,7 +75,8 @@ impl CaptureRoots<'_> {
         let mut bytes = [0u64; 2];
         let basename = declared_filetree_basename(&entry.rel_path)?;
         let prunes = self.filetree_prunes(plan, &root);
-        for file in walk_files_pruning(&root, false, &prunes)?.regular {
+        let expected = crate::repo_backup::root_is_file(&entry.entry_id);
+        for file in walk_files_pruning(&root, false, &prunes, expected)?.regular {
             if !filetree_item_path(&root, &file, &basename)
                 .is_some_and(|path| crate::restore::validate_restore_path(&path))
             {
@@ -98,6 +99,23 @@ impl CaptureRoots<'_> {
             weight: packs,
         })
     }
+}
+
+pub(super) fn check_workspace_root_kind(
+    root: &Path,
+    kind: fs::FileType,
+    expected_file: Option<bool>,
+) -> Result<(), StageError> {
+    let Some(file) = expected_file else {
+        return Ok(());
+    };
+    if (file && !kind.is_file()) || (!file && !kind.is_dir()) {
+        return Err(StageError::WorkspaceRootKindChanged {
+            path: root.to_path_buf(),
+            expected: if file { "file" } else { "directory" },
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn is_engram_settings(plan: &CapturePlan, entry: &crate::catalog::PlannedEntry) -> bool {
@@ -158,7 +176,7 @@ pub(super) fn non_regular_skip_reason(root: &Path, basename: &str, paths: &[Path
 /// the replacement race. Closing it requires opening safely and checking the
 /// descriptor with `fstat` before reading it.
 #[cfg(test)]
-pub(super) fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
+pub(super) fn walk_files(root: &Path) -> Result<WalkedFiles, StageError> {
     walk_files_with_handoff(root, false, |_| {})
 }
 
@@ -166,8 +184,9 @@ pub(super) fn walk_files_pruning(
     root: &Path,
     report_links: bool,
     prunes: &PrunedPaths,
-) -> std::io::Result<WalkedFiles> {
-    walk_files_filtered(root, report_links, prunes, |_| {})
+    expected_file: Option<bool>,
+) -> Result<WalkedFiles, StageError> {
+    walk_files_filtered(root, report_links, prunes, expected_file, |_| {})
 }
 
 #[cfg(test)]
@@ -175,16 +194,17 @@ pub(super) fn walk_files_with_handoff(
     root: &Path,
     report_links: bool,
     before_read_dir: impl FnMut(&Path),
-) -> std::io::Result<WalkedFiles> {
-    walk_files_filtered(root, report_links, &BTreeSet::new(), before_read_dir)
+) -> Result<WalkedFiles, StageError> {
+    walk_files_filtered(root, report_links, &BTreeSet::new(), None, before_read_dir)
 }
 
 fn walk_files_filtered(
     root: &Path,
     report_links: bool,
     prunes: &PrunedPaths,
+    expected_file: Option<bool>,
     mut before_read_dir: impl FnMut(&Path),
-) -> std::io::Result<WalkedFiles> {
+) -> Result<WalkedFiles, StageError> {
     let mut walked = WalkedFiles::default();
     if is_pruned(root, prunes) {
         walked.pruned.push(root.to_path_buf());
@@ -194,8 +214,9 @@ fn walk_files_filtered(
         Ok(metadata) if crate::native_paths::is_link(&metadata) => return Ok(walked),
         Ok(metadata) => metadata.file_type(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(walked),
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
+    check_workspace_root_kind(root, root_type, expected_file)?;
     if root_type.is_file() {
         walked.regular.push(root.to_path_buf());
         return Ok(walked);
@@ -211,13 +232,13 @@ fn walk_files_filtered(
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             let path = entry.path();
             // Prune by the declared path before inspecting or entering it.
@@ -236,7 +257,7 @@ fn walk_files_filtered(
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             let file_type = metadata.file_type();
             if crate::native_paths::is_link(&metadata) {

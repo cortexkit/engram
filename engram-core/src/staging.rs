@@ -27,7 +27,8 @@ mod journal_codec;
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
 use filetree_walk::{
-    filetree_source_root, is_engram_settings, non_regular_skip_reason, walk_files_pruning,
+    check_workspace_root_kind, filetree_source_root, is_engram_settings, non_regular_skip_reason,
+    walk_files_pruning,
 };
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
@@ -676,6 +677,7 @@ pub enum CaptureSkipCause {
     WorkspaceUnreadable,
     WorkspaceSymlink,
     WorkspaceInvalidName,
+    WorkspaceRootKindChanged,
     /// This computer has no CortexKit settings folder to back up.
     SettingsSourceAbsent,
     /// A PageDb entry's `exclude_tables` could not be masked in the captured
@@ -1005,7 +1007,12 @@ impl<'a> CaptureRoots<'a> {
                 Err(error)
                     if (is_settings && error.settings_absence().is_some())
                         || (matches!(entry.root, EntryRoot::Workspace(_))
-                            && matches!(error, StageError::Io(_) | StageError::SymlinkRoot(_))) =>
+                            && matches!(
+                                error,
+                                StageError::Io(_)
+                                    | StageError::SymlinkRoot(_)
+                                    | StageError::WorkspaceRootKindChanged { .. }
+                            )) =>
                 {
                     // This pass only reads sources, so no staging-output error
                     // can be hidden here. Capture checks these sources again in
@@ -1072,6 +1079,10 @@ pub enum StageError {
     Envelope(EnvelopeError),
     /// A portable filetree's capture path contains a symlink component.
     SymlinkRoot(PathBuf),
+    WorkspaceRootKindChanged {
+        path: PathBuf,
+        expected: &'static str,
+    },
     /// A captured file's path cannot be represented as a relative path accepted by restore.
     InvalidItemPath(PathBuf),
     /// Two captured files would name the same path on a supported restore filesystem.
@@ -1135,6 +1146,7 @@ impl StageError {
             }
             Self::FiletreeSourceIo { .. } => CaptureSkipCause::WorkspaceUnreadable,
             Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
+            Self::WorkspaceRootKindChanged { .. } => CaptureSkipCause::WorkspaceRootKindChanged,
             Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
                 CaptureSkipCause::WorkspaceInvalidName
             }
@@ -1477,13 +1489,9 @@ impl Staging<'_> {
                     let is_settings = is_engram_settings(plan, entry);
                     let prunes = roots.filetree_prunes(plan, &root);
                     let report_links = is_settings || matches!(entry.root, EntryRoot::Workspace(_));
-                    let walked =
-                        walk_files_pruning(&root, report_links, &prunes).map_err(|error| {
-                            StageError::FiletreeSourceIo {
-                                path: root.clone(),
-                                error,
-                            }
-                        })?;
+                    let expected_file = crate::repo_backup::root_is_file(&entry.entry_id);
+                    let walked = walk_files_pruning(&root, report_links, &prunes, expected_file)
+                        .map_err(|error| error.at_source(&root))?;
                     for path in &walked.pruned {
                         journal.record_skip(
                             entry.entry_id.clone(),
@@ -1544,6 +1552,11 @@ impl Staging<'_> {
                         // entry, even when the walker tolerates disappearing files.
                         refuse_symlink_root(base, &entry.rel_path)
                             .map_err(|error| error.at_source(&root))?;
+                        if expected_file.is_some() {
+                            let metadata = fs::symlink_metadata(&root)
+                                .map_err(|error| StageError::Io(error).at_source(&root))?;
+                            check_workspace_root_kind(&root, metadata.file_type(), expected_file)?;
+                        }
                     }
                     head_maps
                         .record_closure(&entry.entry_id, &items)

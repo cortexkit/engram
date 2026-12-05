@@ -95,6 +95,24 @@ pub fn parse(text: &str) -> Result<Vec<Include>, ParseError> {
     Ok(includes)
 }
 
+/// Discovery names the install shape in the entry ID. Capture must not
+/// reinterpret that entry as the other shape if its source was replaced.
+#[cfg(feature = "client")]
+pub(crate) fn root_is_file(entry_id: &str) -> Option<bool> {
+    let mut parts = entry_id.split('/');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("repo"), Some(_), Some("file"), Some(_), None) => Some(true),
+        (Some("repo"), Some(_), Some("tree"), Some(_), None) => Some(false),
+        _ => None,
+    }
+}
+
 /// File-root repo entries need a file install, not the wrapper directory used
 /// by module filetrees. The `file` segment in the entry ID records the captured
 /// root's shape even when the checkout is missing or its current type changed.
