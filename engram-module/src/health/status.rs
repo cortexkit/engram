@@ -435,23 +435,24 @@ pub(crate) fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::V
     }))
 }
 
-/// Render generation-closure occupancy from the single projection that also
-/// gates capture (`engram-core/src/reference_budget.rs:generation_closure_over_cap`).
-/// Persisted totals are retained only as legacy unknown/measurement witnesses;
-/// whenever per-entry inputs exist, `used` comes from that projection.
+/// Report the distinct object total recorded by the capture gate. Per-entry
+/// support counts can overlap and omit the root, so summing them is only a
+/// fallback for older rows that lack a recorded total.
 pub(crate) fn generation_closure_status(
     published: &[engram_store::GenerationRow],
     latest: Option<&engram_store::GenerationRow>,
 ) -> serde_json::Value {
     let to_sample = |row: &engram_store::GenerationRow| {
-        let projected = row.generation_closure_entries.as_ref().map(|entries| {
-            engram_core::reference_budget::generation_closure_over_cap(entries)
-                .map(|projection| projection.used)
-                .unwrap_or_else(|over_cap| over_cap.used)
+        let closure_objects = row.generation_closure_objects.or_else(|| {
+            row.generation_closure_entries.as_ref().map(|entries| {
+                engram_core::reference_budget::generation_closure_over_cap(entries)
+                    .map(|projection| projection.used)
+                    .unwrap_or_else(|over_cap| over_cap.used)
+            })
         });
         engram_core::reference_budget::GenerationClosureSample {
             captured_at: row.created_at,
-            closure_objects: projected.or(row.generation_closure_objects),
+            closure_objects,
             entry_objects: row.generation_closure_entries.clone(),
         }
     };

@@ -717,10 +717,8 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
     assert_eq!(escalation["limit"], json!(limit - 2));
     assert_eq!(escalation["projectedClosure"], json!(closure));
     assert_eq!(escalation["unescalatedClosure"], json!(natural_closure));
-    // The generation's recorded closure is what the gate counted: payload
-    // slabs plus the pieced index pieces, which now count toward the
-    // 65,536-object closure. The escalation projection above is payload
-    // only; the gate's projection adds the pieces.
+    // The PageDb count covers this fixture's only entry. The generation gate
+    // also counts its index pieces and root manifest, which status must report.
     let pressured_row = state
         .store
         .as_ref()
@@ -731,9 +729,11 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
     let pressured_pieces = pieced_root_rows(&state, &pressured_row);
     assert!(!pressured_pieces.is_empty());
     let piece_count = pressured_pieces.len() as u64;
+    let expected = closure + piece_count + 1;
+    assert_eq!(pressured_row.generation_closure_objects, Some(expected));
     assert_eq!(
         status["generationClosure"]["used"],
-        json!(closure + piece_count + 1),
+        json!(expected),
         "{status}"
     );
 

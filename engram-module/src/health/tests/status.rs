@@ -219,7 +219,7 @@ fn saturation_status_uses_swept_history_when_latest_manifest_is_readable() {
 }
 
 #[test]
-fn generation_closure_status_calls_generation_closure_over_cap_without_a_second_count() {
+fn generation_closure_status_projects_legacy_rows_without_a_recorded_total() {
     let _kdf_slot = crate::test_support::kdf();
     let entries = std::collections::BTreeMap::from([
         ("alpha".to_string(), 30_000),
@@ -234,7 +234,7 @@ fn generation_closure_status_calls_generation_closure_over_cap_without_a_second_
         .as_ref()
         .map(|value| value.used)
         .unwrap_or_else(|error| error.used);
-    let row = budget_row(1, 0, Some(1), Some(entries));
+    let row = budget_row(1, 0, None, Some(entries));
     let rendered = generation_closure_status(&[row], None);
 
     assert_eq!(rendered["used"], projected_used);
@@ -248,6 +248,24 @@ fn generation_closure_status_calls_generation_closure_over_cap_without_a_second_
         engram_core::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64
     );
     assert_eq!(rendered["topConsumers"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn generation_closure_status_uses_the_recorded_distinct_total() {
+    let _kdf_slot = crate::test_support::kdf();
+    let limit = engram_core::reference_budget::GENERATION_CLOSURE_LIMIT;
+    let entries = std::collections::BTreeMap::from([
+        ("alpha".to_string(), limit - 2),
+        ("beta".to_string(), 3),
+    ]);
+    // Two objects support both entries. The root supports neither, so the
+    // distinct closure is (limit - 2) + 3 - 2 + 1, exactly at the cap.
+    let row = budget_row(1, 0, Some(limit), Some(entries));
+    let rendered = generation_closure_status(&[row], None);
+    assert_eq!(rendered["used"], limit);
+    assert_eq!(rendered["limit"], limit);
+    assert_eq!(rendered["topConsumers"][0]["objects"], limit - 2);
+    assert_eq!(rendered["topConsumers"][1]["objects"], 3);
 }
 
 /// The declaration travels in pages, so no request body bounds the
