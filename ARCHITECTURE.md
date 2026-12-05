@@ -294,7 +294,9 @@ both forever.
   (`PieceKeyUnavailable`), envelope open (`PieceOpenFailed`), plaintext length
   and digest (`PieceDigestMismatch`), and segments against spans
   (`PieceLayoutMismatch`). A selection naming every entry also checks
-  `state_root`. No caller decodes pieces outside the loader.
+  `state_root`. Cloud reads of selected pieces use ordered windows of at most
+  eight. Only the export writer retains verified ciphertext. No caller decodes
+  pieces outside the loader.
 - *Sources.* Restore, `restore.unit`, capture reuse and local-source verify
   read pieces from the generation's staging directory, then other staging
   directories, then the cloud. Cloud-source verify reads every piece from the
@@ -393,8 +395,9 @@ generation daily (8 data
 objects per entry). Missing or corrupt data is `integrity`; transport failures,
 including HTTP 401, 403, 408 and 429, are `cloud_read_error`, and local staging
 I/O failures are `local_read_error`. A run whose failures are all read errors
-is `inconclusive`, not failed. Object reads retry server errors,
-except a typed 503. `engram.export_generation` writes the encrypted closure
+is `inconclusive`, not failed. Object reads retry server errors other than
+HTTP 503, which reports unavailability without another attempt.
+`engram.export_generation` writes the encrypted closure
 and secret-free enrollment state with its recovery wrapper to a private
 directory. Export prefers the current wrapper named by the verified control
 chain, even for an older generation. It can read that wrapper with the

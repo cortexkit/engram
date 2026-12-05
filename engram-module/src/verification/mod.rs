@@ -1,7 +1,7 @@
 use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS};
 use crate::*;
 use engram_core::{
-    commit::{ManifestResolveError, ObjRef},
+    commit::{ManifestResolveError, ObjRef, PieceLoadOptions, PieceReadResult},
     envelope::ObjectType,
     restore::{ChunkSource, ObjectReadError, ObjectReadSource, RestoreError, VerifyFailure},
 };
@@ -105,6 +105,18 @@ fn is_read_error(failure: &serde_json::Value) -> bool {
 }
 
 impl VerifySource {
+    fn read_manifest_pieces(&self, ids: &[[u8; 16]]) -> Vec<PieceReadResult> {
+        use ManifestResolveError::PieceReadUnavailable;
+        let plan = ids
+            .iter()
+            .map(|id| match self.read_staged(id) {
+                Ok(None) => ObjectRead::Cloud(id),
+                result => ObjectRead::Ready(result.map_err(PieceReadUnavailable)),
+            })
+            .collect();
+        ordered_cloud_reads(plan, |id| self.read_cloud(id).map_err(PieceReadUnavailable))
+    }
+
     /// Preserve absence for the index loader, which distinguishes a missing
     /// piece from a source that could not be read.
     pub(crate) fn read_wire_optional(
@@ -404,16 +416,15 @@ impl EngramState {
             &ks,
         )?;
         let piece_keys = pieced_keys_from_keystore(&ks);
-        let fetch_piece = |object_id| {
-            source
-                .read_wire_optional(&object_id)
-                .map_err(ManifestResolveError::PieceReadUnavailable)
-        };
-        let entries = engram_core::commit::load_entries_with_fetch_errors(
+        let entries = engram_core::commit::load_entries_batched(
             &authenticated,
             &piece_keys,
-            fetch_piece,
+            |ids| source.read_manifest_pieces(ids),
             engram_core::commit::Selection::All,
+            PieceLoadOptions {
+                width: source.read_ahead_width(),
+                keep_piece_wires: false,
+            },
         )
         .map(|loaded| loaded.entries)
         .map_err(|error| {

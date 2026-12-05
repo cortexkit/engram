@@ -293,12 +293,15 @@ impl EngramState {
             Vec::new()
         } else {
             let piece_keys = pieced_keys_from_keystore(&ks);
-            let fetch_piece = |object_id| source.find(&object_id, &hex16(&object_id));
-            engram_core::commit::load_entries(
+            engram_core::commit::load_entries_batched(
                 &authenticated,
                 &piece_keys,
-                fetch_piece,
+                |ids| source.find_manifest_pieces(ids),
                 engram_core::commit::Selection::Subset(selected),
+                engram_core::commit::PieceLoadOptions {
+                    width: CLOUD_OBJECT_READS,
+                    keep_piece_wires: false,
+                },
             )
             .map_err(|error| {
                 (
@@ -712,12 +715,15 @@ impl EngramState {
             )),
         };
         let piece_keys = pieced_keys_from_keystore(&ks);
-        let mut fetch_piece = |object_id| source.find(&object_id, &hex16(&object_id));
-        let loaded = engram_core::commit::load_entries(
+        let loaded = engram_core::commit::load_entries_batched(
             &authenticated,
             &piece_keys,
-            &mut fetch_piece,
+            |ids| source.find_manifest_pieces(ids),
             selection,
+            engram_core::commit::PieceLoadOptions {
+                width: CLOUD_OBJECT_READS,
+                keep_piece_wires: false,
+            },
         )
         .map_err(|error| {
             (

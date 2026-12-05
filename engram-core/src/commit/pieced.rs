@@ -1133,8 +1133,8 @@ fn piece_key_map_is_wiped_when_loading_entries_returns_an_error() {
 }
 
 /// The loaded entries of one [`load_entries`] call: the shape of
-/// [`VerifiedManifest`] plus the verified wire of each piece the loader
-/// fetched. Unpieced roots load with no fetches, so their map is empty.
+/// [`VerifiedManifest`] plus any verified piece wires explicitly retained by
+/// the caller. Unpieced roots have no piece wires.
 /// Nothing is returned on any error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedManifest {
@@ -1142,6 +1142,16 @@ pub struct LoadedManifest {
     pub entries: Vec<Entry>,
     pub references: Vec<ManifestRef>,
     pub piece_wires: BTreeMap<[u8; 16], Vec<u8>>,
+}
+
+#[cfg(feature = "client")]
+pub type PieceReadResult = Result<Option<Vec<u8>>, ManifestResolveError>;
+
+#[cfg(feature = "client")]
+#[derive(Clone, Copy)]
+pub struct PieceLoadOptions {
+    pub width: usize,
+    pub keep_piece_wires: bool,
 }
 
 /// Load entries through the authenticated path: fetch, presence, wire
@@ -1162,7 +1172,7 @@ pub struct LoadedManifest {
 /// After the pieces pass, the loader rebuilds the selected entries, checks
 /// `state_root` for full selections, walks header, all piece rows and the
 /// returned entries for [`ManifestResolveError::ConflictingReference`], and
-/// returns the entries with their references and verified wires.
+/// returns the entries with their references.
 #[cfg(feature = "client")]
 pub fn load_entries(
     authenticated: &AuthenticatedManifest,
@@ -1170,22 +1180,32 @@ pub fn load_entries(
     mut fetch_piece: impl FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
     selection: Selection,
 ) -> Result<LoadedManifest, ManifestResolveError> {
-    load_entries_with_fetch_errors(
+    load_entries_batched(
         authenticated,
         keys,
-        |id| fetch_piece(id).map_err(ManifestResolveError::PieceFetchFailed),
+        |ids| {
+            ids.iter()
+                .map(|&id| fetch_piece(id).map_err(ManifestResolveError::PieceFetchFailed))
+                .collect()
+        },
         selection,
+        PieceLoadOptions {
+            width: 1,
+            keep_piece_wires: false,
+        },
     )
 }
 
-/// Like [`load_entries`], for callers that distinguish read errors from
-/// integrity failures in their reports.
+/// Like [`load_entries`], reading bounded windows of independent pieces. A
+/// fetch returns one result per input ID, in that order. Authentication and
+/// the first refusal are still in root-table order.
 #[cfg(feature = "client")]
-pub fn load_entries_with_fetch_errors(
+pub fn load_entries_batched(
     authenticated: &AuthenticatedManifest,
     keys: &PieceKeys,
-    mut fetch_piece: impl FnMut([u8; 16]) -> Result<Option<Vec<u8>>, ManifestResolveError>,
+    mut fetch_pieces: impl FnMut(&[[u8; 16]]) -> Vec<PieceReadResult>,
     selection: Selection,
+    options: PieceLoadOptions,
 ) -> Result<LoadedManifest, ManifestResolveError> {
     match authenticated {
         AuthenticatedManifest::Unpieced(verified) => {
@@ -1249,87 +1269,95 @@ pub fn load_entries_with_fetch_errors(
                     needed[span.piece as usize] = true;
                 }
             }
-            let mut decoded: Vec<Option<IndexPiece>> = vec![None; root.pieces.len()];
-            let mut wires: BTreeMap<[u8; 16], Vec<u8>> = BTreeMap::new();
-            for (piece_index, needed) in needed.iter().enumerate() {
-                if !needed {
-                    continue;
-                }
-                let row = &root.pieces[piece_index];
-                let wire = fetch_piece(row.object_id)?.ok_or(ManifestResolveError::PieceMissing)?;
-                if wire.len() as u64 != row.wire_len
-                    || *blake3::hash(&wire).as_bytes() != row.wire_b3
-                {
-                    return Err(ManifestResolveError::PieceWireMismatch);
-                }
-                let encoding = crate::envelope::Encoding::from_u8(row.encoding_id)
-                    .ok_or(ManifestResolveError::PieceOpenFailed)?;
-                let bmk = keys
-                    .bmks
-                    .get(&row.key_epoch)
-                    .ok_or(ManifestResolveError::PieceKeyUnavailable(row.key_epoch))?;
-                let context = crate::envelope::ObjectContext {
-                    account_id: keys.account_id,
-                    keyset_id: keys.keyset_id,
-                    key_epoch: row.key_epoch,
-                    object_type: ObjectType::IndexPiece,
-                    object_id: row.object_id,
-                    encoding,
-                };
-                let plaintext = crate::envelope::open(bmk, &context, &wire)
-                    .map_err(|_| ManifestResolveError::PieceOpenFailed)?;
-                if plaintext.len() as u64 != row.raw_len || piece_digest(&plaintext) != row.digest {
-                    return Err(ManifestResolveError::PieceDigestMismatch);
-                }
-                let piece = decode_index_piece(&plaintext)?;
-                check_piece_layout(root, piece_index as u32, &piece)?;
-                decoded[piece_index] = Some(piece);
-                wires.insert(row.object_id, wire);
+            let needed: Vec<_> = needed
+                .iter()
+                .enumerate()
+                .filter_map(|(index, needed)| needed.then_some(index))
+                .collect();
+            let expected = expected_segments(root);
+            let mut runs = vec![None; root.entries.len()];
+            for &index in &wanted_indexes {
+                runs[index] = Some(vec![None; root.entries[index].spans.len()]);
             }
-            let entries = if full {
-                let pieces: Vec<IndexPiece> = decoded
-                    .into_iter()
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or(ManifestResolveError::PieceLayoutMismatch)?;
-                let rebuilt = assemble_entries(root, pieces)?;
-                if state_root(&rebuilt) != authenticated.commit.header.state_root {
-                    return Err(ManifestResolveError::StateRootMismatch);
-                }
-                rebuilt
-            } else {
-                let mut entries = Vec::with_capacity(wanted_indexes.len());
-                for &index in &wanted_indexes {
-                    let root_entry = &root.entries[index];
-                    let mut items = Vec::with_capacity(root_entry.item_count as usize);
-                    for span in &root_entry.spans {
-                        let piece = decoded[span.piece as usize]
-                            .as_ref()
-                            .ok_or(ManifestResolveError::PieceLayoutMismatch)?;
-                        let segment = piece
-                            .segments
-                            .iter()
-                            .find(|segment| {
-                                segment.entry_id == root_entry.entry_id
-                                    && segment.first_item == span.first_item
-                                    && segment.items.len() as u32 == span.item_count
-                            })
-                            .ok_or(ManifestResolveError::PieceLayoutMismatch)?;
-                        items.extend(segment.items.iter().cloned());
+            let mut wires: BTreeMap<[u8; 16], Vec<u8>> = BTreeMap::new();
+            for batch in needed.chunks(options.width.clamp(1, 8)) {
+                let ids: Vec<_> = batch
+                    .iter()
+                    .map(|&index| root.pieces[index].object_id)
+                    .collect();
+                let results = fetch_pieces(&ids);
+                assert_eq!(
+                    results.len(),
+                    ids.len(),
+                    "one result per index piece request"
+                );
+                for (&piece_index, wire) in batch.iter().zip(results) {
+                    let row = &root.pieces[piece_index];
+                    let wire = wire?.ok_or(ManifestResolveError::PieceMissing)?;
+                    if wire.len() as u64 != row.wire_len
+                        || *blake3::hash(&wire).as_bytes() != row.wire_b3
+                    {
+                        return Err(ManifestResolveError::PieceWireMismatch);
                     }
-                    if items.len() as u32 != root_entry.item_count {
+                    let encoding = crate::envelope::Encoding::from_u8(row.encoding_id)
+                        .ok_or(ManifestResolveError::PieceOpenFailed)?;
+                    let bmk = keys
+                        .bmks
+                        .get(&row.key_epoch)
+                        .ok_or(ManifestResolveError::PieceKeyUnavailable(row.key_epoch))?;
+                    let context = crate::envelope::ObjectContext {
+                        account_id: keys.account_id,
+                        keyset_id: keys.keyset_id,
+                        key_epoch: row.key_epoch,
+                        object_type: ObjectType::IndexPiece,
+                        object_id: row.object_id,
+                        encoding,
+                    };
+                    let plaintext = crate::envelope::open(bmk, &context, &wire)
+                        .map_err(|_| ManifestResolveError::PieceOpenFailed)?;
+                    if plaintext.len() as u64 != row.raw_len
+                        || piece_digest(&plaintext) != row.digest
+                    {
+                        return Err(ManifestResolveError::PieceDigestMismatch);
+                    }
+                    let piece = decode_index_piece(&plaintext)?;
+                    let segments = &expected[piece_index];
+                    if !segments_match(root, segments, &piece) {
                         return Err(ManifestResolveError::PieceLayoutMismatch);
                     }
-                    entries.push(Entry {
-                        entry_id: root_entry.entry_id.clone(),
-                        adapter_version: root_entry.adapter_version,
-                        class: root_entry.class,
-                        capture_stamp: root_entry.capture_stamp,
-                        cursor_authority: root_entry.cursor_authority,
-                        items,
-                    });
+                    for (segment, (index, position, _)) in piece.segments.into_iter().zip(segments)
+                    {
+                        if let Some(spans) = &mut runs[*index] {
+                            spans[*position] = Some(segment.items);
+                        }
+                    }
+                    if options.keep_piece_wires {
+                        wires.insert(row.object_id, wire);
+                    }
                 }
-                entries
-            };
+            }
+            let mut entries = Vec::with_capacity(wanted_indexes.len());
+            for index in wanted_indexes {
+                let root_entry = &root.entries[index];
+                let mut items = Vec::with_capacity(root_entry.item_count as usize);
+                for span in runs[index].take().expect("selected entry") {
+                    items.extend(span.ok_or(ManifestResolveError::PieceLayoutMismatch)?);
+                }
+                if items.len() as u32 != root_entry.item_count {
+                    return Err(ManifestResolveError::PieceLayoutMismatch);
+                }
+                entries.push(Entry {
+                    entry_id: root_entry.entry_id.clone(),
+                    adapter_version: root_entry.adapter_version,
+                    class: root_entry.class,
+                    capture_stamp: root_entry.capture_stamp,
+                    cursor_authority: root_entry.cursor_authority,
+                    items,
+                });
+            }
+            if full && state_root(&entries) != authenticated.commit.header.state_root {
+                return Err(ManifestResolveError::StateRootMismatch);
+            }
             if crate::commit::validate_body_limits(&entries).is_err() {
                 return Err(ManifestResolveError::Malformed);
             }

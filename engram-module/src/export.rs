@@ -268,29 +268,39 @@ pub fn export_generation(
             keystore.keyset_id,
             &keystore.bmks,
         );
-        let staging_dir_clone = staging_dir.clone();
-        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-            let name = super::hex16(&object_id);
-            match std::fs::read(staging_dir_clone.join(&name)) {
-                Ok(wire) => return Ok(Some(wire)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(format!(
-                        "staged read failed for {}: {error}",
-                        staging_dir_clone.join(&name).display()
-                    ))
-                }
-            }
-            match target.get_object(&object_id) {
-                Ok(wire) => Ok(wire),
-                Err(error) => Err(format!("cloud read failed: {error:?}")),
-            }
-        };
-        engram_core::commit::load_entries(
+        use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS};
+        use engram_core::commit::ManifestResolveError::PieceFetchFailed;
+        engram_core::commit::load_entries_batched(
             &authenticated,
             &piece_keys,
-            &mut fetch_piece,
+            |ids| {
+                let plan = ids
+                    .iter()
+                    .map(|object_id| {
+                        let path = staging_dir.join(hex16(object_id));
+                        match fs::read(&path) {
+                            Ok(wire) => ObjectRead::Ready(Ok(Some(wire))),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                ObjectRead::Cloud(object_id)
+                            }
+                            Err(error) => ObjectRead::Ready(Err(PieceFetchFailed(format!(
+                                "staged read failed for {}: {error}",
+                                path.display()
+                            )))),
+                        }
+                    })
+                    .collect();
+                ordered_cloud_reads(plan, |id| {
+                    target
+                        .get_object(id)
+                        .map_err(|error| PieceFetchFailed(format!("cloud read failed: {error:?}")))
+                })
+            },
             engram_core::commit::Selection::All,
+            engram_core::commit::PieceLoadOptions {
+                width: CLOUD_OBJECT_READS,
+                keep_piece_wires: true,
+            },
         )
         .map_err(|error| ExportError::ManifestInvalid {
             generation: generation_seq,

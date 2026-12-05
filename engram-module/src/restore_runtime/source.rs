@@ -1,5 +1,9 @@
 use crate::*;
-use engram_core::{commit::ObjRef, envelope::ObjectType, restore::RestoreError};
+use engram_core::{
+    commit::{ManifestResolveError, ObjRef, PieceReadResult},
+    envelope::ObjectType,
+    restore::RestoreError,
+};
 
 #[path = "rolling.rs"]
 mod rolling;
@@ -215,6 +219,20 @@ pub(crate) fn open_object_wire(
 }
 
 impl StagingSource {
+    pub(crate) fn find_manifest_pieces(&self, ids: &[[u8; 16]]) -> Vec<PieceReadResult> {
+        let plan = ids
+            .iter()
+            .map(|id| match self.find_staged(&hex16(id)) {
+                Ok(None) => ObjectRead::Cloud(id),
+                result => ObjectRead::Ready(result.map_err(ManifestResolveError::PieceFetchFailed)),
+            })
+            .collect();
+        ordered_cloud_reads(plan, |id| {
+            self.find_cloud(id)
+                .map_err(ManifestResolveError::PieceFetchFailed)
+        })
+    }
+
     /// `Ok(None)` when no source holds the object; local I/O, cloud and pin
     /// failures are errors, not evidence that the object is missing.
     pub(crate) fn find(&self, object_id: &[u8; 16], name: &str) -> Result<Option<Vec<u8>>, String> {
