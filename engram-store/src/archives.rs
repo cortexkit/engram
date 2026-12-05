@@ -542,7 +542,8 @@ impl EngramStore {
     }
 
     /// Retire an upload whose durable bytes are lost. The caller holds the
-    /// upload lock, plus the archive ID lock if publication has reserved it.
+    /// upload lock, plus the archive ID lock if publication has reserved the
+    /// archive ID.
     pub fn retire_archive_upload(&self, upload: ArchiveUpload) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let changed = match upload.state {
