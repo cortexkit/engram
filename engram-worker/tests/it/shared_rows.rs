@@ -304,6 +304,37 @@ fn session_executor_counts_sql_work() {
 }
 
 #[test]
+fn finish_snapshot_refuses_wiping_purging_or_erased_accounts() {
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("finish-snapshot".into()))),
+    ));
+    assert_eq!(rows.active_request_incarnation().unwrap(), None);
+    rows.prepare_publish_schema().unwrap();
+    let incarnation = [0x6a; 16];
+    rows.apply(&[
+        Effect::SetControlHead([0x6b; 32]),
+        Effect::UpdateRegisters(Registers {
+            account_incarnation: incarnation,
+            ..Default::default()
+        }),
+    ])
+    .unwrap();
+    assert_eq!(
+        rows.active_request_incarnation().unwrap(),
+        Some(incarnation)
+    );
+    for sql in [
+        "UPDATE v2_registers SET backup_wiping=1",
+        "UPDATE v2_registers SET backup_wiping=0,purging=1",
+        "DELETE FROM v2_registers",
+    ] {
+        rows.counting().exec_direct(sql, &[]).unwrap();
+        assert_eq!(rows.active_request_incarnation().unwrap(), None, "{sql}");
+    }
+}
+
+#[test]
 fn unsafe_sql_integer_is_rejected_before_register_write() {
     let mut rows = SqlRows::new(CountingSql::new(
         Arc::new(super::sqlite::Sqlite::new()),

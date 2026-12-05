@@ -32,14 +32,13 @@ struct LeaseRow {
 /// Only DeviceLeaseRenew sets `explicit`; other session requests renew only
 /// after one third of the lease duration has elapsed.
 pub(crate) fn fence_and_renew<B: SqlBackend>(
-    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
     writer: Writer,
     now: u64,
     explicit: bool,
 ) -> Decision<DeviceLeaseReply> {
-    let store = SqlStore::new(rows)?;
     store.transaction(|| {
-        let row = rows.counting().query_typed::<LeaseRow>(
+        let row = store.rows().counting().query_typed::<LeaseRow>(
             "SELECT term,instance_id,expires_at,renewed_at FROM v3_device_leases WHERE device=?",
             &[SqlParam::Blob(writer.device.to_vec())],
         ).map_err(storage_error)?.into_iter().next().ok_or(Refusal::DeviceLeaseNotActive)?;
@@ -178,7 +177,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 instance_id: Hex(instance),
             } if route == Route::DeviceLeaseRenew => {
                 let result = fence_and_renew(
-                    rows,
+                    &store,
                     Writer {
                         device,
                         term,
@@ -216,7 +215,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         term,
         instance,
     };
-    if let Err(code) = fence_and_renew(rows, writer, now, false) {
+    if let Err(code) = fence_and_renew(&store, writer, now, false) {
         return refusal(code);
     }
     let result = store.transaction(|| match request {

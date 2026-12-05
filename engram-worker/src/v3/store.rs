@@ -132,6 +132,10 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
         Ok(store)
     }
 
+    pub(crate) fn rows(&self) -> &'a SqlRows<B> {
+        self.rows
+    }
+
     pub fn transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         // A decision reads one consistent transaction snapshot. Nested writes
         // invalidate it rather than restoring facts from before those writes.
