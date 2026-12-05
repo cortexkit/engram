@@ -240,6 +240,56 @@ impl EngramStore {
         })
     }
 
+    /// Visit held payloads overlapping a stream page, returning false if the
+    /// stream predates a complete index and the caller must use the legacy read.
+    /// A callback returning false stops the cursor without reading more rows.
+    pub fn visit_indexed_session_wal_page(
+        &self,
+        session_ref: [u8; 16],
+        through: u64,
+        stream: &str,
+        offsets: std::ops::Range<u64>,
+        mut visit: impl FnMut(Vec<u8>) -> bool,
+    ) -> Result<bool, EngramStoreError> {
+        if offsets.is_empty() || through == 0 {
+            return Ok(true);
+        }
+        self.with_visible_hub_history(session_ref, |conn| {
+            let complete: bool = conn.query_row(
+                "SELECT MAX(
+                    COALESCE((SELECT MAX(end_offset) FROM session_record_index WHERE session_ref=?1 AND stream=?2),0),
+                    COALESCE((SELECT floor FROM session_stream_floors WHERE session_ref=?1 AND stream=?2),0)
+                 ) >= COALESCE((SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2),0)",
+                params![session_ref, stream], |row| row.get(0),
+            )?;
+            if !complete {
+                return Ok(false);
+            }
+            let seek = |offset: u64| offset.min(i64::MAX as u64) as i64;
+            // Bound the end-offset index scan at the first record ending at
+            // or past the requested end. The keyed join loads only held bytes.
+            let mut query = conn.prepare(
+                "SELECT w.bytes FROM session_record_index i
+                 CROSS JOIN session_wal_records w ON w.session_ref=i.session_ref AND w.seq=i.seq
+                 WHERE i.session_ref=?1 AND i.stream=?2 AND i.seq<=?3
+                   AND i.end_offset>?4 AND i.start_offset<?5 AND i.start_offset<i.end_offset
+                   AND i.end_offset <= COALESCE((
+                       SELECT end_offset FROM session_record_index
+                       WHERE session_ref=?1 AND stream=?2 AND end_offset>=?5
+                       ORDER BY end_offset LIMIT 1
+                   ), ?5)
+                 ORDER BY i.end_offset, i.seq",
+            )?;
+            let mut rows = query.query(params![session_ref, stream, sql_u64(through)?, seek(offsets.start), seek(offsets.end)])?;
+            while let Some(row) = rows.next()? {
+                if !visit(row.get(0)?) {
+                    break;
+                }
+            }
+            Ok(true)
+        })
+    }
+
     /// Persist the complete plan before network I/O. Downloaded records keep
     /// their remote sequences; conflicting local bytes abort the entire write.
     /// An identical retry is allowed, but replacing a pending plan is not.
