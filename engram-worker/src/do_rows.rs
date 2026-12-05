@@ -11,8 +11,17 @@ struct Counters {
     stmts: Cell<u64>,
     kv_ops: Cell<u64>,
     kv_list_entries: Cell<u64>,
+    #[cfg(feature = "test-hooks")]
+    alarm_sets: Cell<u64>,
     route: Cell<&'static str>,
     outcome: Cell<&'static str>,
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn alarm_sets() -> u64 {
+    let mut count = 0;
+    with_active(|c| count = c.alarm_sets.get());
+    count
 }
 
 thread_local! {
@@ -232,6 +241,8 @@ impl Storage {
         time: impl Into<worker::ScheduledTime>,
     ) -> worker::Result<()> {
         kv();
+        #[cfg(feature = "test-hooks")]
+        with_active(|c| add(&c.alarm_sets, 1));
         self.0.set_alarm(time).await
     }
 

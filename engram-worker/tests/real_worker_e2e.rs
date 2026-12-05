@@ -6073,7 +6073,23 @@ fn alarm_rearming_has_one_statement_and_no_schema_writes(
             "warm alarm re-arm does not rewrite schema or ensure obligations",
         )?;
     }
-    Ok(())
+    let repeat = test_usage(
+        &account,
+        serde_json::json!({"op":"atomicity_probe","mode":"alarm_repeat"}),
+    )?;
+    if repeat["scheduled"].as_i64().is_none() {
+        return Err(format!("expected a scheduled future alarm: {repeat}"));
+    }
+    assert_equal(
+        repeat["scheduled"].clone(),
+        repeat["after"].clone(),
+        "both rearms target the same timestamp",
+    )?;
+    assert_equal(
+        repeat["second_sets"].as_u64(),
+        Some(0),
+        "unchanged deadline must not call setAlarm again",
+    )
 }
 
 fn account_request_row_reads_are_invariant_across_restart(
