@@ -172,6 +172,8 @@ fn prepared_leaf_digest(path: &Path, symlink: bool) -> std::io::Result<([u8; 32]
         if count == 0 {
             break;
         }
+        #[cfg(all(test, feature = "capture-db"))]
+        super::scan_tests::record(path, count);
         hasher.update(&buffer[..count]);
         bytes += count as u64;
     }

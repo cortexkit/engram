@@ -58,6 +58,34 @@ fn unsupported_reparse_point_refusal(path: &Path, tag: u32) -> (String, String) 
     )
 }
 
+fn restore_plan_error(error: engram_core::restore::RestoreError) -> (String, String) {
+    match error {
+        engram_core::restore::RestoreError::UnsupportedReparsePoint { path, tag } => {
+            unsupported_reparse_point_refusal(&path, tag)
+        }
+        other => ("restore_failed".into(), format!("plan: {other:?}")),
+    }
+}
+
+fn restore_plan_json(plan: &[engram_core::restore::PlannedChange]) -> Vec<serde_json::Value> {
+    use engram_core::restore::PlannedAction;
+    plan.iter()
+        .map(|change| {
+            json!({
+                "entry": change.entry_id,
+                "path": change.path,
+                "action": match change.action {
+                    PlannedAction::Add => "add",
+                    PlannedAction::Replace => "replace",
+                    PlannedAction::Delete => "delete",
+                    PlannedAction::Unchanged => "unchanged",
+                },
+                "bytes": change.bytes,
+            })
+        })
+        .collect()
+}
+
 /// Map one entry's install failure in `restore.run` to its wire error.
 /// `committed` lists the entries of this run that committed before it.
 pub(crate) fn restore_install_refusal(
@@ -760,8 +788,31 @@ impl EngramState {
             );
         }
         self.check_restore_recovery_paths(targets.values())?;
+        if params["dryRun"].as_bool().unwrap_or(false) {
+            let preview = engram_core::restore::plan_restore_preview(&entries, &targets)
+                .map_err(restore_plan_error)?;
+            let mut warnings = origin_warnings;
+            for (entry, path) in preview.unconfirmed_page_dbs {
+                warnings.push(json!({
+                    "code": "page_db_preview_identity_unconfirmed",
+                    "entry": entry,
+                    "path": path,
+                }));
+            }
+            return Ok(echo_restore_paths(
+                json!({
+                    "generation": generation_label,
+                    "dryRun": true,
+                    "origin": origin.json(),
+                    "warnings": warnings,
+                    "plan": restore_plan_json(&preview.plan),
+                    "report": preview.report,
+                    "detail": "dry run: no payload fetched or files written",
+                }),
+                requested_paths.as_deref(),
+            ));
+        }
         // SAFETY GUARDS (all default-on):
-        // - dryRun: prepare + per-file plan, ZERO writes to any target.
         // - overwrite: false → any Replace or Delete in the plan refuses
         //   the run with a consequence-specific conflict list (explicit
         //   overwrite:true unlocks).
@@ -770,7 +821,6 @@ impl EngramState {
         // - final revalidation refuses destructive target drift before Installing.
         // - commit retains an undo tree that contains content outside the
         //   consented plan, even when keepBackup is false.
-        let dry_run = params["dryRun"].as_bool().unwrap_or(false);
         let overwrite = params["overwrite"].as_bool().unwrap_or(false);
         let keep_backup = params["keepBackup"].as_bool().unwrap_or(true);
         let restore_hex: String = restore_id.iter().map(|b| format!("{b:02x}")).collect();
@@ -851,19 +901,23 @@ impl EngramState {
             }
         };
 
-        // The plan is always computed — it is the dry-run output AND
-        // the overwrite gate's evidence.
+        // The overwrite gate uses the verified preparation, including the
+        // assembled file digest that is not available in a PageDb preview.
         let mut plan = Vec::new();
         for entry in &entries {
+            let preparation = journal
+                .detail
+                .preparations
+                .get(&entry.entry_id)
+                .ok_or_else(|| {
+                    (
+                        "restore_journal_failed".into(),
+                        format!("{}: missing verified preparation", entry.entry_id),
+                    )
+                })?;
             plan.extend(
-                run.plan_entry(&entry.entry_id)
-                    .map_err(|error| match error {
-                        engram_core::restore::RestoreError::UnsupportedReparsePoint {
-                            path,
-                            tag,
-                        } => unsupported_reparse_point_refusal(&path, tag),
-                        other => ("restore_failed".to_string(), format!("plan: {other:?}")),
-                    })?,
+                run.plan_prepared_entry(&entry.entry_id, preparation)
+                    .map_err(restore_plan_error)?,
             );
         }
         journal.detail.consented_plan.clone_from(&plan);
@@ -882,37 +936,7 @@ impl EngramState {
                 })?;
         }
 
-        let plan_json: Vec<serde_json::Value> = plan
-            .iter()
-            .map(|c| {
-                json!({
-                    "entry": c.entry_id,
-                    "path": c.path,
-                    "action": match c.action {
-                        engram_core::restore::PlannedAction::Add => "add",
-                        engram_core::restore::PlannedAction::Replace => "replace",
-                        engram_core::restore::PlannedAction::Delete => "delete",
-                        engram_core::restore::PlannedAction::Unchanged => "unchanged",
-                    },
-                    "bytes": c.bytes,
-                })
-            })
-            .collect();
-
-        if dry_run {
-            return Ok(echo_restore_paths(
-                json!({
-                    "generation": generation_label,
-                    "dryRun": true,
-                    "origin": origin.json(),
-                    "warnings": origin_warnings,
-                    "plan": plan_json,
-                    "report": report,
-                    "detail": "dry run: nothing was written outside engram's work dir",
-                }),
-                requested_paths.as_deref(),
-            ));
-        }
+        let plan_json = restore_plan_json(&plan);
 
         let replacements: Vec<&engram_core::restore::PlannedChange> = plan
             .iter()
@@ -970,7 +994,7 @@ impl EngramState {
                 }
             });
             let outcome = run
-                .install_entry_with_handoff(
+                .install_entry_with_cleanup_handoff(
                     &entry.entry_id,
                     &plan,
                     &mut journal,

@@ -116,6 +116,9 @@ mod read_ahead;
 use read_ahead::{data_requests, ReadAhead};
 #[path = "restore/install_handoff.rs"]
 mod install_handoff;
+#[path = "restore/planning.rs"]
+mod planning;
+pub use planning::{plan_restore_preview, RestorePreview};
 #[path = "restore/rollback.rs"]
 mod rollback;
 use rollback::{plan_preimage_matches, record_post_swap_state};
@@ -1245,6 +1248,7 @@ fn new_destructive_consequences(
 struct PathFingerprint {
     digest: [u8; 32],
     bytes: u64,
+    content: Option<([u8; 32], bool)>,
 }
 
 fn fingerprint_bytes(domain: &[u8], content: &[u8]) -> [u8; 32] {
@@ -1266,7 +1270,7 @@ fn fingerprint_path(path: &Path) -> Result<Option<PathFingerprint>, RestoreError
         }
     };
     let is_link = target_is_link(path, &metadata)?;
-    fingerprint_node(path, &metadata, is_link)
+    fingerprint_node(path, &metadata, is_link, false)
         .map(Some)
         .map_err(|source| RestoreError::TargetRead {
             path: path.into(),
@@ -1285,6 +1289,7 @@ fn fingerprint_node(
     path: &Path,
     metadata: &fs::Metadata,
     is_link: bool,
+    include_content: bool,
 ) -> std::io::Result<PathFingerprint> {
     let (domain, content) = if is_link {
         (
@@ -1296,6 +1301,7 @@ fn fingerprint_node(
         let mut file = fs::File::open(path)?;
         let mut buffer = [0u8; 64 * 1024];
         let mut hasher = blake3::Hasher::new();
+        let mut content = include_content.then(blake3::Hasher::new);
         hasher.update(b"file\0");
         let mut bytes = 0u64;
         loop {
@@ -1303,7 +1309,12 @@ fn fingerprint_node(
             if count == 0 {
                 break;
             }
+            #[cfg(all(test, feature = "capture-db"))]
+            scan_tests::record(path, count);
             hasher.update(&buffer[..count]);
+            if let Some(content) = &mut content {
+                content.update(&buffer[..count]);
+            }
             bytes = bytes
                 .checked_add(count as u64)
                 .ok_or_else(|| std::io::Error::other("restore fingerprint length overflow"))?;
@@ -1311,6 +1322,7 @@ fn fingerprint_node(
         return Ok(PathFingerprint {
             digest: *hasher.finalize().as_bytes(),
             bytes,
+            content: content.map(|hash| (*hash.finalize().as_bytes(), false)),
         });
     } else {
         // Special nodes have no readable payload. Identify their kind and mode
@@ -1334,6 +1346,7 @@ fn fingerprint_node(
     Ok(PathFingerprint {
         digest: fingerprint_bytes(domain, &content),
         bytes: content.len() as u64,
+        content: (is_link && include_content).then(|| (*blake3::hash(&content).as_bytes(), true)),
     })
 }
 
@@ -1568,7 +1581,10 @@ fn fingerprint_key(root: &Path, path: &Path) -> Result<String, RestoreError> {
         })
 }
 
-fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
+fn fingerprint_tree(
+    root: &Path,
+    include_content: bool,
+) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
     let mut nodes = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1581,12 +1597,11 @@ fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, Re
             if metadata.is_dir() && !is_link {
                 stack.push(path.clone());
             }
-            let fingerprint = fingerprint_node(&path, &metadata, is_link).map_err(|source| {
-                RestoreError::TargetRead {
+            let fingerprint = fingerprint_node(&path, &metadata, is_link, include_content)
+                .map_err(|source| RestoreError::TargetRead {
                     path: path.clone(),
                     source,
-                }
-            })?;
+                })?;
             nodes.insert(fingerprint_key(root, &path)?, fingerprint);
         }
     }
@@ -1596,6 +1611,7 @@ fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, Re
 fn fingerprint_entry(
     entry_id: &str,
     root: &Path,
+    include_content: bool,
 ) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
     let metadata = match fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
@@ -1619,7 +1635,7 @@ fn fingerprint_entry(
                 "{entry_id}: repo file target is not a regular file"
             )));
         }
-        return fingerprint_node(root, &metadata, false)
+        return fingerprint_node(root, &metadata, false, include_content)
             .map(|fingerprint| BTreeMap::from([(basename, fingerprint)]))
             .map_err(|source| RestoreError::TargetRead {
                 path: root.into(),
@@ -1635,7 +1651,7 @@ fn fingerprint_entry(
             ),
         });
     }
-    fingerprint_tree(root)
+    fingerprint_tree(root, include_content)
 }
 
 fn remove_entry_path(path: &Path) -> std::io::Result<()> {
@@ -1735,25 +1751,7 @@ impl RestoreRun<'_> {
         entries: &[Entry],
         journal: &mut dyn RestoreJournal,
     ) -> Result<Vec<String>, RestoreError> {
-        validate_restore_entry_ids(entries.iter().map(|entry| entry.entry_id.as_str()))?;
-        validate_run_item_paths(entries)?;
-        for entry in entries {
-            validate_restore_item_paths(
-                &entry.entry_id,
-                entry.items.iter().map(|item| item.path.as_str()),
-            )?;
-            if let Some(basename) = crate::repo_backup::file_basename(&entry.entry_id) {
-                if entry.items.len() != 1
-                    || entry.items[0].path != basename
-                    || entry.items[0].kind != crate::commit::ItemKind::File
-                {
-                    return Err(RestoreError::ValidationFailed(format!(
-                        "{}: repo file entry must contain exactly its declared file",
-                        entry.entry_id
-                    )));
-                }
-            }
-        }
+        planning::validate_entries_for_restore(entries)?;
 
         let mut report = Vec::new();
         for entry in entries {
@@ -1927,7 +1925,7 @@ impl RestoreRun<'_> {
         entry_id: &str,
         consented_plan: &[PlannedChange],
         journal: &mut dyn RestoreJournal,
-        before_installing: Option<impl FnOnce()>,
+        before_installing: Option<install_handoff::InstallHandoff<impl FnOnce()>>,
         offline_validate: &dyn Fn(&Path) -> Result<(), String>,
     ) -> Result<InstallOutcome, RestoreError> {
         let tmp = self.temp_root(entry_id)?;
@@ -1945,7 +1943,12 @@ impl RestoreRun<'_> {
         // This scan catches plan drift before durable journal intent or parking;
         // late_write_before_revalidation_refuses_and_preserves_original_target
         // exercises a writer changing live after consent.
-        let current_plan = self.plan_entry(entry_id)?;
+        let preparation = journal.preparation(entry_id).ok_or_else(|| {
+            RestoreError::PreparedExpectationMissing {
+                entry_id: entry_id.to_string(),
+            }
+        })?;
+        let current_plan = self.plan_prepared_entry(entry_id, &preparation)?;
         let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
         if !consequences.is_empty() {
             return Err(RestoreError::PlanChanged {
@@ -1981,16 +1984,14 @@ impl RestoreRun<'_> {
         }
         // Check against the digest from materialization, never a later scan of
         // the temp tree. A refusal leaves live untouched and the entry Prepared.
-        let preparation = journal.preparation(entry_id).ok_or_else(|| {
-            RestoreError::PreparedExpectationMissing {
-                entry_id: entry_id.to_string(),
-            }
-        })?;
         self.verify_prepared_entry(entry_id, &preparation)?;
-        if let Some(handoff) = before_installing {
-            handoff();
-            // The caller can change or remove the tree during the handoff.
-            self.verify_prepared_entry(entry_id, &preparation)?;
+        match before_installing {
+            Some(install_handoff::InstallHandoff::RevalidateAfter(handoff)) => {
+                handoff();
+                self.verify_prepared_entry(entry_id, &preparation)?;
+            }
+            Some(install_handoff::InstallHandoff::DisarmCleanup(disarm)) => disarm(),
+            None => {}
         }
 
         // INTENT BEFORE MUTATION (§9): record Installing while the
@@ -2250,10 +2251,10 @@ impl RestoreRun<'_> {
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
-        let target_nodes = fingerprint_entry(entry_id, live)?;
+        let target_nodes = fingerprint_entry(entry_id, live, false)?;
         // Prepared plaintext can change after prepare returns, so planning
         // compares current disk bytes rather than trusting an old digest.
-        let prepared_nodes = fingerprint_entry(entry_id, &tmp)?;
+        let prepared_nodes = fingerprint_entry(entry_id, &tmp, false)?;
         let mut plan = Vec::new();
         for (path, staged) in &prepared_nodes {
             let target = target_nodes.get(path);
@@ -2555,6 +2556,10 @@ mod native_tests;
 #[cfg(test)]
 #[path = "restore_install_tests.rs"]
 mod install_tests;
+
+#[cfg(all(test, feature = "capture-db"))]
+#[path = "restore/scan_tests.rs"]
+mod scan_tests;
 
 #[cfg(test)]
 #[path = "restore/prepared_tests.rs"]

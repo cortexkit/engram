@@ -231,6 +231,13 @@ before a `restore.run` install; stopping the owner is the caller's job.
 
 ## Restore install and recovery
 
+`restore.run` with `dryRun: true` reads the signed manifest root and selected
+index pieces if needed, but no file payload, page-map or slab objects. It
+does not create scratch or write the target. An equal-length existing PageDb
+file appears as `replace` with `page_db_preview_identity_unconfirmed`: the
+manifest stores a page-map digest, not a file digest. An actual restore
+compares the verified assembled database byte-for-byte by digest.
+
 When supplied to `restore.run` or `restore.unit`, `targetRoot` must be an
 absolute path; a relative root is `invalid_request` and names `targetRoot`.
 Windows planning treats name-surrogate reparse points (such as symlinks and

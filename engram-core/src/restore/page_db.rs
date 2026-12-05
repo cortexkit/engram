@@ -182,6 +182,8 @@ pub(super) fn restore_page_db_with_mode(
         let mut page = vec![0; page_bytes];
         for row in map.rows.values() {
             reader.read_exact(&mut page)?;
+            #[cfg(test)]
+            super::scan_tests::record(dest, page.len());
             if blake3::hash(&page).as_bytes() != &row.page_digest {
                 return Err(PageMapError::DigestMismatch(format!(
                     "page {} in the assembled database does not match the page map",
