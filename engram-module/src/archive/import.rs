@@ -365,7 +365,10 @@ fn commit_with(
                     if existing.sha256 != sha256 || existing.size != upload.size {
                         return Err(documented(COMMIT_OP, "id_reused"));
                     }
-                    if !sized_file(&paths.published, existing.size).map_err(internal)? {
+                    if matching_file(&paths.published, existing.size, existing.sha256)
+                        .map_err(internal)?
+                        .is_none()
+                    {
                         replace_with_link(&part, &paths).map_err(internal)?;
                     } else {
                         // A previous repair may have linked but not synced the directory.
