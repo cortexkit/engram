@@ -676,6 +676,26 @@ impl EngramState {
             }
         };
         let mut reservation_refreshes = 0u32;
+        let refresh_control_head = || {
+            let cloud_error =
+                |(code, detail)| cloud::CloudError::Http(format!("[{code}] {detail}"));
+            let load = || {
+                self.enrollment_checked()
+                    .map_err(cloud_error)?
+                    .ok_or_else(|| {
+                        cloud::CloudError::Http(
+                            "keystore vanished during publication restaging".into(),
+                        )
+                    })
+            };
+            sync_chain(&target, &load()?, kf).map_err(cloud_error)?;
+            let latest = load()?;
+            Ok((latest.account_id == ks.account_id
+                && latest.device_pseudonym == ks.device_pseudonym
+                && latest.account_generation == ks.account_generation
+                && latest.verified_key_epoch.unwrap_or(0) == ks.verified_key_epoch.unwrap_or(0))
+            .then_some(latest.control_head))
+        };
         // Keep local staged rows until reading the cloud head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
         // plans only after that confirmation.
@@ -734,6 +754,7 @@ impl EngramState {
                     // The health lane learns the publish's durable progress
                     // from the loop itself; the probe never reads the store.
                     progress: Some(&|event| self.record_publish_progress(event)),
+                    refresh_control_head: Some(&refresh_control_head),
                 },
             );
             let recovery = result

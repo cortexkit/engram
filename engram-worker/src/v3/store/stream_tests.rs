@@ -173,6 +173,42 @@ fn account(seed: u64) -> Vec<Effect> {
 }
 
 #[test]
+fn pin_row_deadline_keeps_scope_live_past_the_encoded_deadline() {
+    let rows = SqlRows::new(CountingSql::new(
+        Arc::new(crate::test_sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("renewed-pin".into()))),
+    ));
+    let sql = SqlStore::new(&rows).unwrap();
+    sql.apply(&[Effect::Pin(Pin {
+        pin_id: id(1),
+        generation: GenerationKey {
+            device: id(2),
+            rank: 1,
+        },
+        expires_at: 10,
+        scope: vec![id(3)],
+    })])
+    .unwrap();
+    rows.counting()
+        .exec_direct(
+            "UPDATE v2_pins SET expires_at=20 WHERE pin_id=?",
+            &[blob(id(1))],
+        )
+        .unwrap();
+    let pins = sql.pins().unwrap();
+    assert_eq!(pins[0].expires_at, 20);
+    assert_eq!(pins[0].scope, [id(3)]);
+    let protected = |now| {
+        decide::contributors_for(&sql, now, &[id(3)])
+            .unwrap()
+            .iter()
+            .any(|c| c.kind == decide::ContributorKind::C3 && c.ids == [id(3)])
+    };
+    assert!(protected(19));
+    assert!(!protected(20));
+}
+
+#[test]
 fn streamed_mark_and_sweep_match_whole_set_oracle_many_seeds() {
     for seed in 0..256 {
         let rows = SqlRows::new(CountingSql::new(

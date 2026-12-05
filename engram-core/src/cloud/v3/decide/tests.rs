@@ -117,6 +117,35 @@ pub(super) fn session_claim(
     s.apply(&effects).unwrap();
     key
 }
+
+#[test]
+fn session_claim_checks_type_limit_but_replays_a_stored_claim() {
+    let mut store = store();
+    bind(&mut store, 10, 1, 0);
+    let mut token = claim(id(11));
+    token.object_type = ObjectType::Token as u8;
+    token.wire_len = crate::envelope::wire_cap(ObjectType::Token);
+    let mut request = ClaimRequest {
+        key: session_key(10, 12),
+        batch_id: id(13),
+        device: id(1),
+        claims: vec![token],
+        writer: Some(writer(1)),
+    };
+    let effects = claim_admission(&store, request.clone(), 0).unwrap();
+    request.claims[0].wire_len += 1;
+    assert_eq!(
+        claim_admission(&store, request.clone(), 0),
+        Err(Refusal::InvalidInput)
+    );
+
+    // Simulate a claim admitted before size checks existed. An exact retry
+    // must not change the quota ledger or batch.
+    store.apply(&effects).unwrap();
+    store.batches.get_mut(&request.key).unwrap().claims = request.claims.clone();
+    assert!(claim_admission(&store, request, 0).unwrap().is_empty());
+}
+
 pub(super) fn proof(s: &MemStore, key: BatchKey, object_id: Id) -> UploadProof {
     let b = s.batches.get(&key).unwrap();
     let c = b.claims.iter().find(|c| c.object_id == object_id).unwrap();
@@ -489,6 +518,79 @@ fn events_survive_an_abandoned_mark_and_are_consumed_only_by_scan() {
     s.apply(&complete_scan(&s).unwrap()).unwrap();
     assert_eq!(s.registers.watermark, 1);
     assert!(s.pin_events.is_empty());
+}
+
+#[test]
+fn full_publish_batch_bounds_claim_lookup_and_state_steps() {
+    const SIZE: usize = 4096;
+    let mut store = store();
+    let pub_id = id(60);
+    let key = BatchKey {
+        domain: Domain::Publish,
+        owner: pub_id,
+        seq_key: SeqKey::BatchSeq(0),
+    };
+    let reservation = Reservation {
+        pub_id,
+        device: id(1),
+        expires_at: 100,
+        unspent: SIZE as u64,
+        sources: vec![],
+        state: ReservationState::Open,
+    };
+    store
+        .apply(&reserve(&store, reservation, 0).unwrap())
+        .unwrap();
+    let ids = (0..SIZE)
+        .map(|n| (n as u128 + 1).to_be_bytes())
+        .collect::<Vec<_>>();
+    let mut claims = ids.iter().copied().map(claim).collect::<Vec<_>>();
+    claims[0].object_type = ObjectType::Manifest as u8;
+    let batch_id = id(70);
+    let keys = keys();
+    let uploads = claims
+        .iter()
+        .map(|c| UploadProof {
+            key,
+            batch_id,
+            object_id: c.object_id,
+            receipt: claim::mac(&keys.upload, &claim::upload_mac_input(id(99), batch_id, c)),
+        })
+        .collect();
+    let request = ClaimRequest {
+        key,
+        batch_id,
+        device: id(1),
+        claims,
+        writer: None,
+    };
+    store
+        .apply(&claim_admission(&store, request, 0).unwrap())
+        .unwrap();
+    let request = Commit {
+        pub_id,
+        expected_manifest: None,
+        generation: generation(1, 1, ids),
+        uploads,
+    };
+
+    CLAIM_LOOKUP_STEPS.with(|steps| steps.set(0));
+    BATCH_STATE_STEPS.with(|steps| steps.set(0));
+    let effects = commit(&store, request, auth(&keys), 0).unwrap();
+    let lookups = CLAIM_LOOKUP_STEPS.with(|steps| steps.get());
+    let states = BATCH_STATE_STEPS.with(|steps| steps.get());
+    eprintln!("DECISION_COST {SIZE} receipts: lookups={lookups} settlement_checks={states}");
+    assert!(
+        lookups > 0 && lookups <= 13 * SIZE,
+        "{lookups} claim comparisons for {SIZE} receipts"
+    );
+    assert_eq!(
+        states, SIZE,
+        "the final batch state checks each member once"
+    );
+    store.apply(&effects).unwrap();
+    assert_eq!(store.batches[&key].state, BatchState::Committed);
+    assert_eq!(store.registers.pending_claim_bytes, 0);
 }
 
 #[test]

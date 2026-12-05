@@ -139,11 +139,16 @@ pub(crate) async fn put_object_v3(
     if length != header.wire_len {
         return typed_upload_error(400, "content_length_mismatch");
     }
-    let Some(cap) = crate::wire_cap_for_type(header.object_type) else {
-        return typed_upload_error(400, "invalid_request");
-    };
-    if length > cap {
-        return typed_upload_error(413, "object_exceeds_type_cap");
+    use engram_core::envelope::{check_upload_wire_length, UploadWireLengthError};
+    if let Err(error) = check_upload_wire_length(header.object_type, length) {
+        return match error {
+            UploadWireLengthError::UnknownType => typed_upload_error(400, "invalid_request"),
+            UploadWireLengthError::Empty => typed_upload_error(409, "object_binding_mismatch"),
+            UploadWireLengthError::TypeLimit => typed_upload_error(413, "object_exceeds_type_cap"),
+            UploadWireLengthError::EdgeLimit => {
+                typed_upload_error(413, "object_exceeds_edge_buffer_limit")
+            }
+        };
     }
     let mut body = Vec::with_capacity(length as usize);
     let mut stream = req.stream()?;

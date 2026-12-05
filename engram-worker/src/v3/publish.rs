@@ -130,10 +130,17 @@ fn may_replace_begin<B: SqlBackend>(
     if old.control_head == new.control_head || old_begin != new.begin {
         return Ok(false);
     }
+    control_head_can_advance(rows, old.control_head.0, new.control_head.0)
+}
 
-    // The request fence already verified the latest head. On this uncommon
-    // replay path, check the bounded chain to prove the old head is an
-    // ancestor and no backup key was retired between the two heads.
+fn control_head_can_advance<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    old: [u8; 32],
+    current: [u8; 32],
+) -> Decision<bool> {
+    // The caller read the current control head from SQL. A staged publication
+    // can keep its uploads only if the original head is an ancestor at the
+    // same backup-key epoch.
     use engram_core::control::{record_hash, RecordBody};
     let mut found_old = false;
     for record in crate::rows_sql::stored_control_chain(rows).map_err(corrupt)? {
@@ -141,12 +148,53 @@ fn may_replace_begin<B: SqlBackend>(
             return Ok(false);
         }
         let hash = record_hash(&record);
-        if hash == new.control_head.0 {
+        if hash == current {
             return Ok(found_old);
         }
-        found_old |= hash == old.control_head.0;
+        found_old |= hash == old;
     }
     Ok(false)
+}
+
+fn staged_control_fence<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    pub_id: Id,
+    device: Id,
+    supplied: [u8; 32],
+    now: u64,
+    matches_stage: impl FnOnce(&Header) -> bool,
+) -> Decision<()> {
+    super::admission_fence(rows)?;
+    let current = rows.control_head().map_err(corrupt)?;
+    if current == supplied {
+        return Ok(());
+    }
+    match open(store, pub_id, device, now) {
+        Ok(_) => {}
+        Err(Refusal::ClaimExpired) => return Err(Refusal::HeadConflict),
+        Err(error) => return Err(error),
+    }
+    let h = match header(rows, pub_id) {
+        Ok(h) => h,
+        Err(Refusal::InvalidInput) => return Err(Refusal::HeadConflict),
+        Err(error) => return Err(error),
+    };
+    if h.control_head.0 != supplied
+        || h.begin.device.0 != device
+        || !matches_stage(&h)
+        || store.head(device)? != h.begin.expected_manifest_id.map(|id| id.0)
+        || store
+            .generation_state(GenerationKey {
+                device,
+                rank: h.begin.rank,
+            })?
+            .is_some()
+        || !control_head_can_advance(rows, supplied, current)?
+    {
+        return Err(Refusal::HeadConflict);
+    }
+    Err(Refusal::StaleControlHead)
 }
 
 fn begin<B: SqlBackend>(
@@ -225,7 +273,9 @@ fn page<B: SqlBackend>(
 ) -> Decision<Reply> {
     let p = Page::decode(bytes).map_err(invalid)?;
     store.transaction(|| {
-        fence(rows, p.control_head)?;
+        staged_control_fence(rows, store, p.pub_id, device, p.control_head, now, |h| {
+            p.page_index < h.begin.page_count
+        })?;
         let h = header(rows, p.pub_id)?;
         open(store, p.pub_id, device, now)?;
         if h.control_head.0 != p.control_head
@@ -864,8 +914,14 @@ async fn commit<B: SqlBackend>(
         Err(e) => return respond(Err(e)),
         Ok(None) => {}
     }
+    let check_control = |now| {
+        staged_control_fence(rows, store, pub_id.0, device, control_head, now, |h| {
+            h.begin.rank == *rank
+                && h.begin.manifest_id == *manifest_id
+                && h.begin.head_hash == *head_hash
+        })
+    };
     let prepare_checked = |now| -> Decision<Prepared> {
-        fence(rows, control_head)?;
         let p = prepare(rows, store, pub_id.0, device, now)?;
         let b = &p.header.begin;
         if b.rank != *rank
@@ -878,6 +934,7 @@ async fn commit<B: SqlBackend>(
         Ok(p)
     };
     let prepared = match store.transaction(|| {
+        check_control(now)?;
         let p = prepare_checked(now)?;
         // Validate receipts and membership before writing an unattached mirror.
         // Admission consumes the decoded generation; only the mirror set needs
@@ -955,7 +1012,7 @@ async fn commit<B: SqlBackend>(
         // server clock inside admission, with no await before applying effects.
         let now = server_now().map_err(corrupt)?;
         admission_now.set(now);
-        fence(rows,control_head)?;
+        check_control(now)?;
         if let Some(reply) = committed(rows,store,&request,device)? { return Ok(reply); }
         // No await may split this reload, admission and effect application.
         let p = prepare_checked(now)?;
@@ -998,6 +1055,11 @@ fn respond_commit_error<B: SqlBackend>(
     now: u64,
     error: Refusal,
 ) -> Result<Response> {
+    if error == Refusal::StaleControlHead {
+        // Keep the reservation for restaging. Older daemons still receive the
+        // same head-conflict response, not a new publish refusal code.
+        return respond(Err(Refusal::HeadConflict));
+    }
     let missing = if error == Refusal::ReuseNotInSource {
         (|| -> Decision<Option<Id>> {
             let p = prepare(rows, store, pub_id, device, now)?;

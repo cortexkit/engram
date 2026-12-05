@@ -787,7 +787,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         let Some((account_id, generation)) = trusted_context(req)? else {
             return crate::typed_error(403, "device_token_required");
         };
-        if let Err(e) = leases::fence_and_renew(rows, writer, now, false) {
+        if let Err(e) = leases::fence_and_renew(&store, writer, now, false) {
             return response::<Reply>(Err(e));
         }
         return response(store.transaction(|| {
@@ -824,7 +824,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         term: envelope.term,
         instance: envelope.instance_id.0,
     };
-    if let Err(e) = leases::fence_and_renew(rows, writer, now, false) {
+    if let Err(e) = leases::fence_and_renew(&store, writer, now, false) {
         return response::<Reply>(Err(e));
     }
     response(store.transaction(|| {

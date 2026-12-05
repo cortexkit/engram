@@ -27,6 +27,10 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "v3_cost/nonces.rs"]
+mod nonces;
+#[path = "v3_cost/pin_renewal.rs"]
+mod pin_renewal;
 #[path = "v3_cost/request_history.rs"]
 mod request_history;
 
@@ -99,6 +103,40 @@ impl Cell {
                 && self.class_b >= 0,
             "{name}: counter subtraction must not hide an operation"
         );
+    }
+
+    fn gate_session_statements(&self, name: &str, reads: u64, writes: u64) {
+        let statements = self.trace["reads_by_statement_calls_rows"]
+            .as_object()
+            .expect("SQL statement trace");
+        let calls = |filter: fn(&str) -> bool| -> u64 {
+            statements
+                .iter()
+                .filter(|(sql, _)| filter(sql))
+                .map(|(_, counts)| counts[0].as_u64().unwrap())
+                .sum()
+        };
+        assert_eq!(
+            calls(|sql| sql.starts_with("CREATE TABLE IF NOT EXISTS v3_device_leases")),
+            1,
+            "{name}: session handler and lease fence must share one schema pass"
+        );
+        assert_eq!(
+            calls(|sql| sql.contains("LEFT JOIN v2_account_incarnation")),
+            1,
+            "{name}: request finish must use one account snapshot"
+        );
+        assert_eq!(
+            calls(|sql| sql == "SELECT incarnation FROM v2_account_incarnation WHERE id=1"),
+            2,
+            "{name}: only request entry and the post-await rearm may read incarnation again"
+        );
+        assert!(
+            self.rows_read <= reads,
+            "{name}: {} > {reads} reads",
+            self.rows_read
+        );
+        self.gate(name, writes, Some(1), Some(1), None, None);
     }
 }
 
@@ -1504,7 +1542,7 @@ fn lease_renewal(acct: &Acct) {
         )
     });
     // Only the keyed device-lease row changes.
-    cell.gate("device lease renewal", 1, Some(1), Some(1), None, None);
+    cell.gate_session_statements("device lease renewal", 16, 1);
 }
 
 fn retained_claim_bound(acct: &Acct) {
@@ -2236,11 +2274,14 @@ fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
 
 fn session_cycle(acct: &Acct, live: u32) -> Cell {
     let (mut cells, request) = session_candidate(acct, live);
+    cells[0].gate_session_statements("session claim", 25, 9);
     let (instance, session) = (CANDIDATE_INSTANCE, CANDIDATE_SESSION);
     let before = acct.audit_sequence();
-    cells.push(measure(acct, &format!("session CAS/{live}"), || {
+    let cas = measure(acct, &format!("session CAS/{live}"), || {
         acct.post_json("session", &request)
-    }));
+    });
+    cas.gate_session_statements("session CAS", 33, 9);
+    cells.push(cas);
     assert_eq!(acct.audit_sequence() - before, 1);
     let cycle = total(&format!("session flush/{live}"), &cells);
     // Claim writes the state-indexed batch, directory, registers and

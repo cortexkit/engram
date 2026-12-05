@@ -618,11 +618,10 @@ impl EngramAccountDo {
         let work = move || -> rows_sql::R<_> {
             // A request's admission is not authorization to write after an await:
             // purge can erase the account, or replace it with a new enrollment.
-            if page.account_wipe_state()? != Some(false) {
+            let Some(incarnation) = page.active_request_incarnation()? else {
                 return Ok(None);
-            }
-            let incarnation = page.registers()?.account_incarnation;
-            if !request_is_current(&page, admitted.unwrap_or(incarnation))? {
+            };
+            if admitted.is_some_and(|admitted| admitted != incarnation) {
                 return Ok(None);
             }
             if genesis {

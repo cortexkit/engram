@@ -631,27 +631,23 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             &[],
             |payload| self.visit_generation(payload, false, now, emit),
         )?;
-        self.visit_records(
-            "(SELECT pin_id,scope AS payload FROM v2_pins WHERE length(scope)>0)",
-            &[("pin_id", KeyColumn::BlobA)],
-            "1",
-            &[],
-            |payload| {
-                let mut r = Reader::new(self.rows, payload)?;
-                r.version()?;
-                r.bytes::<16>()?;
-                r.bytes::<16>()?;
-                r.number()?;
-                let expiry = r.number()?;
-                r.ids(|id| {
-                    if expiry > now {
-                        emit(ContributorKind::C3, id)?;
-                    }
-                    Ok(())
-                })?;
-                r.finish()
-            },
-        )?;
+        self.visit_pin_payloads(|row| {
+            let mut r = Reader::new(self.rows, &row.scope)?;
+            r.version()?;
+            r.bytes::<16>()?;
+            r.bytes::<16>()?;
+            r.number()?;
+            // Skip the original deadline stored in the scope. A renewal
+            // advances only the SQL deadline, which governs protection.
+            r.number()?;
+            r.ids(|id| {
+                if row.expires_at > now {
+                    emit(ContributorKind::C3, id)?;
+                }
+                Ok(())
+            })?;
+            r.finish()
+        })?;
         self.visit_open(emit)?;
         self.visit_records(
             "v3_containers",

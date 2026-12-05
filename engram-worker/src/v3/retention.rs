@@ -1081,7 +1081,8 @@ fn pin_effects<B: SqlBackend>(
                 // the deletion claim drops any candidate a live pin's scope
                 // names, so no deletion batch may claim them. Repeating a set renews that existing reference;
                 // it does not recompute moving floors or admit a new scope.
-                return set_pin_expiry(rows, &store, pin_id, expires_at);
+                load_pin(&store, pin_id)?;
+                return set_pin_expiry(rows, pin_id, expires_at);
             }
             let key = GenerationKey { device, rank };
             let generation = store
@@ -1119,19 +1120,14 @@ fn pin_effects<B: SqlBackend>(
         }
         RestoreRequest::Renew { pin_id, expires_at } => {
             pin_deadline(now, expires_at)?;
-            let pin = store
-                .pins()
-                .map_err(core_error)?
-                .into_iter()
-                .find(|p| p.pin_id == pin_id)
-                .ok_or_else(|| RowsError::NotFound("pin".into()))?;
+            let pin = load_pin(&store, pin_id)?;
             if pin.expires_at <= now {
                 return Err(RowsError::Conflict("pin_expired_renew_refused".into()));
             }
             if expires_at <= pin.expires_at {
                 return Err(RowsError::Conflict("pin_expiry_not_advanced".into()));
             }
-            set_pin_expiry(rows, &store, pin_id, expires_at)?;
+            set_pin_expiry(rows, pin_id, expires_at)?;
         }
         RestoreRequest::Release { pin_id } => {
             pin_scope_row(rows, pin_id)?;
@@ -1141,31 +1137,21 @@ fn pin_effects<B: SqlBackend>(
     }
     Ok(())
 }
-fn set_pin_expiry<B: SqlBackend>(
-    rows: &SqlRows<B>,
+fn load_pin<B: SqlBackend>(
     store: &super::store::SqlStore<'_, B>,
     pin_id: Id,
-    expires_at: u64,
-) -> R<()> {
-    let old = pin_scope_row(rows, pin_id)?;
-    let mut pin = store
-        .pins()
-        .map_err(core_error)?
-        .into_iter()
-        .find(|p| p.pin_id == pin_id)
-        .ok_or_else(|| RowsError::NotFound("pin".into()))?;
-    pin.expires_at = expires_at;
+) -> R<engram_core::cloud::v3::store::Pin> {
     store
-        .apply(&[engram_core::cloud::v3::store::Effect::Pin(pin)])
-        .map_err(core_error)?;
-    let payload = pin_scope_row(rows, pin_id)?;
-    let prefix = old.len() - record_payload(&old).map_err(core_error)?.len();
-    let mut wrapped = old[..prefix].to_vec();
-    wrapped.extend(payload);
+        .pin_by_id(pin_id)
+        .map_err(core_error)?
+        .ok_or_else(|| RowsError::NotFound("pin".into()))
+}
+
+fn set_pin_expiry<B: SqlBackend>(rows: &SqlRows<B>, pin_id: Id, expires_at: u64) -> R<()> {
     exec(
         rows,
-        "UPDATE v2_pins SET scope=? WHERE pin_id=?",
-        &[blob(wrapped), blob(pin_id)],
+        "UPDATE v2_pins SET expires_at=? WHERE pin_id=?",
+        &[number(expires_at)?, blob(pin_id)],
     )?;
     alarm_pages::arm_pin(rows, expires_at)
 }

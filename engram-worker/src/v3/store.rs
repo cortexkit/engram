@@ -132,6 +132,10 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
         Ok(store)
     }
 
+    pub(crate) fn rows(&self) -> &'a SqlRows<B> {
+        self.rows
+    }
+
     pub fn transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         // A decision reads one consistent transaction snapshot. Nested writes
         // invalidate it rather than restoring facts from before those writes.
@@ -326,6 +330,54 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
             params,
         )
     }
+
+    fn decode_pin(&self, row: &PinPayload) -> Result<Pin> {
+        let mut pin = self.decode_record::<Pin>(&row.scope)?;
+        // The column contains the current deadline; renewals leave the
+        // original deadline inside the immutable scope encoding alone.
+        pin.expires_at = row.expires_at;
+        Ok(pin)
+    }
+
+    pub(crate) fn pin_by_id(&self, pin_id: Id) -> Result<Option<Pin>> {
+        self.query::<PinPayload>(
+            "SELECT pin_id,expires_at,scope FROM v2_pins WHERE pin_id=? AND length(scope)>0",
+            &[blob(pin_id)],
+        )?
+        .first()
+        .map(|row| self.decode_pin(row))
+        .transpose()
+    }
+
+    fn visit_pin_payloads(&self, mut visit: impl FnMut(&PinPayload) -> Result<()>) -> Result<()> {
+        let mut after = None;
+        loop {
+            let (filter, params) = match after.take() {
+                Some(cursor) => (" AND pin_id>?", vec![SqlParam::Blob(cursor)]),
+                None => ("", vec![]),
+            };
+            let page = self.query::<PinPayload>(
+                &format!("SELECT pin_id,expires_at,scope FROM v2_pins WHERE length(scope)>0{filter} ORDER BY pin_id LIMIT {PAGE}"),
+                &params,
+            )?;
+            for row in &page {
+                visit(row)?;
+            }
+            if page.len() < PAGE {
+                return Ok(());
+            }
+            after = page.last().map(|row| row.pin_id.clone());
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PinPayload {
+    #[serde(with = "serde_bytes")]
+    pin_id: Vec<u8>,
+    expires_at: u64,
+    #[serde(with = "serde_bytes")]
+    scope: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -911,12 +963,12 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         .transpose()
     }
     fn pins(&self) -> Result<Vec<Pin>> {
-        self.pages(
-            "(SELECT pin_id,scope AS payload FROM v2_pins WHERE length(scope)>0)",
-            &[("pin_id", KeyColumn::BlobA)],
-            "1",
-            &[],
-        )
+        let mut pins = Vec::new();
+        self.visit_pin_payloads(|row| {
+            pins.push(self.decode_pin(row)?);
+            Ok(())
+        })?;
+        Ok(pins)
     }
     fn pin_events(&self) -> Result<Vec<PinEvent>> {
         self.pages(

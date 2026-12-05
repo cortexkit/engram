@@ -99,6 +99,7 @@ fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
                     test_lapse_stored_reservation: false,
                     test_stop_after_first_upload: false,
                     progress: Some(sink),
+                    refresh_control_head: None,
                 },
             )
         });
@@ -240,6 +241,7 @@ fn v3_already_landed_head_ignores_expired_local_authority() {
             test_lapse_stored_reservation: false,
             test_stop_after_first_upload: false,
             progress: None,
+            refresh_control_head: None,
         },
     )
     .unwrap();

@@ -204,9 +204,6 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         claims,
         writer,
     } = request;
-    if claims.iter().any(|claim| claim.wire_len == 0) {
-        return invalid();
-    }
     if key.domain == Domain::Publish && matches!(key.seq_key, SeqKey::BatchSeq(_)) {
         if let Some(old) = s.batch(key)? {
             return if old.device == device && old.claims == claims {
@@ -247,6 +244,9 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
     if claims.is_empty()
         || claims.len() > 4096
         || !claims.windows(2).all(|w| w[0].object_id < w[1].object_id)
+        || claims.iter().any(|claim| {
+            crate::envelope::check_upload_wire_length(claim.object_type, claim.wire_len).is_err()
+        })
     {
         return invalid();
     }
@@ -332,6 +332,13 @@ pub struct UploadProof {
     pub object_id: Id,
     pub receipt: [u8; 16],
 }
+
+#[cfg(test)]
+thread_local! {
+    static CLAIM_LOOKUP_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BATCH_STATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn uploaded(
     s: &impl Store,
     p: &UploadProof,
@@ -346,9 +353,12 @@ fn uploaded(
     }
     let pos = b
         .claims
-        .iter()
-        .position(|c| c.object_id == p.object_id)
-        .ok_or(Refusal::AdditionWithoutClaim)?;
+        .binary_search_by_key(&p.object_id, |c| {
+            #[cfg(test)]
+            CLAIM_LOOKUP_STEPS.with(|steps| steps.set(steps.get() + 1));
+            c.object_id
+        })
+        .map_err(|_| Refusal::AdditionWithoutClaim)?;
     if b.state != BatchState::Open
         || b.settlements.get(pos) != Some(&Settlement::Pending)
         || b.batch_id != p.batch_id
@@ -385,10 +395,19 @@ fn name(
         row.settlements[pos] = Settlement::Named;
     }
     row.named_seq = seq;
-    if row.settlements.iter().all(|s| *s == Settlement::Named) {
-        row.state = BatchState::Committed;
-    }
     Ok(())
+}
+
+fn finish_named_batches(batches: &mut BTreeMap<BatchKey, Batch>) {
+    for batch in batches.values_mut() {
+        if batch.settlements.iter().all(|s| {
+            #[cfg(test)]
+            BATCH_STATE_STEPS.with(|steps| steps.set(steps.get() + 1));
+            *s == Settlement::Named
+        }) {
+            batch.state = BatchState::Committed;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -471,6 +490,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
             return Err(Refusal::ReuseNotInSource);
         }
     }
+    finish_named_batches(&mut batches);
     for mut b in s.owner_batches(Domain::Publish, p.pub_id)? {
         if let Some(named) = batches.remove(&b.key) {
             b = named;
@@ -705,6 +725,7 @@ pub fn session_cas(
         let (b, pos) = session_upload(s, c.session_ref, cas.writer, proof, receipts, now)?;
         name(&mut batches, b, pos, seq, &mut r)?;
     }
+    finish_named_batches(&mut batches);
     c.set_version = c.set_version.checked_add(1).ok_or(Refusal::InvalidInput)?;
     c.closure_digest = cas.closure_digest;
     Ok(vec![

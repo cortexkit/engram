@@ -23,6 +23,52 @@ fn now() -> u64 {
 fn hex(bytes: &[u8]) -> String {
     runtime::hex(bytes)
 }
+
+#[test]
+fn claim_above_type_limit_leaves_reservation_and_batch_unchanged() {
+    let bytes = envelope::wire_cap(ObjectType::Chunk) + 1;
+    let mut account = Account::with_quota(bytes + 1024);
+    account.reserve(1, bytes, vec![]);
+    let response = account.post(Request::ClaimBatch {
+        pub_id: Hex([1; 16]),
+        batch_seq: 1,
+        claims: vec![PublishClaim {
+            object_id: [2; 16],
+            object_type: ObjectType::Chunk as u8,
+            wire_len: bytes,
+            wire_b3: [0; 32],
+        }],
+    });
+    let status = response.status();
+    let body: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "invalid_input");
+
+    let ledger = account
+        .harness
+        .with_worker_stopped(|persist| {
+            let (db, _) = runtime::open_account_do(persist, account.id)?;
+            db.query_row(
+                "SELECT used_bytes, unspent_allotment, claimed_bytes, pending_claim_bytes, \
+                 (SELECT COUNT(*) FROM v3_claim_batches) FROM v2_registers WHERE id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let bytes = i64::try_from(bytes).unwrap();
+    assert_eq!(ledger, (bytes, bytes, 0i64, 0i64, 0i64));
+}
+
 struct Account {
     harness: WorkerHarness,
     client: WorkerClient,
@@ -511,6 +557,54 @@ fn commit_rechecks_head_after_begin_and_recovers_after_mirror_crash() {
             rank: 2
         }
     );
+}
+
+#[test]
+fn staged_publish_cannot_restage_after_backup_key_rotation() {
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+
+    let mut a = Account::new();
+    let manifest = object(&a, 5, ObjectType::Manifest);
+    a.reserve(1, manifest.0.wire_len, vec![]);
+    let uploads = a.upload(1, 0, &[manifest]);
+    let (begin, _) = a.staged(1, 1, [5; 16], None, vec![], uploads);
+
+    let signing_key = SigningKey::from_bytes(&[0x32; 32]);
+    let rotation = sign_record(
+        a.head,
+        1,
+        &signing_key,
+        RecordBody::KeyRotate {
+            new_key_epoch: 1,
+            new_wrapper_locator: [0x37; 32],
+            new_wrapper_ct_hash: [0x38; 32],
+            new_recovery_authority_pubkey: SigningKey::from_bytes(&[0x39; 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: [0x3a; 32],
+            ts: 2,
+        },
+    );
+    let new_head = record_hash(&rotation);
+    let reply = a
+        .client
+        .post_v2(
+            a.id,
+            "roster",
+            &serde_json::json!({
+                "operation":"control_head_cas", "expected_head":a.head, "new_head":new_head,
+                "seq":1, "record":record_to_bytes(&rotation), "devices":[a.device],
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.text());
+
+    refusal(a.post(Account::commit_request(&begin)), "head_conflict");
+    a.head = new_head;
+    let mut replacement = begin;
+    replacement.commitment = Hex([0x3b; 32]);
+    refusal(a.post(Request::CommitBegin(replacement)), "claim_expired");
 }
 
 #[test]
