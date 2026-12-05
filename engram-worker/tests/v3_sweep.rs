@@ -1151,23 +1151,59 @@ fn v3_sweep_release_unknown_owner_kind_is_never_collected() {
 }
 
 #[test]
-fn v3_sweep_release_verification_yields_between_heads() {
+fn v3_sweep_release_verification_yields_between_head_pages() {
     let (_h, t) = setup();
     t.fixture(json!({"action":"verify_batch","count":35}));
+    t.fixture(json!({"action":"step_limit","steps":1}));
     t.run("Mark");
     t.run("Scan");
-    assert_eq!(t.inspect()["progress"]["phase"], "Scan");
-    assert_eq!(
-        t.inspect()["progress"]["verified_members"]
-            .as_array()
-            .unwrap()
-            .len(),
-        29
-    );
-    assert_eq!(t.count("v3_deletion_batches"), 1);
+    for processed in [16, 32, 35] {
+        t.run("Scan");
+        let p = &t.inspect()["progress"];
+        assert_eq!(p["phase"], "Scan");
+        assert_eq!(p["verified_members"].as_array().unwrap().len(), processed);
+        assert_eq!(t.count("v3_deletion_batches"), 1);
+    }
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
     t.run("Scan");
     assert_eq!(t.inspect()["progress"]["phase"], "Delete");
+}
+
+#[test]
+fn v3_sweep_verification_retries_an_interrupted_page_and_keeps_reupload() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"verify_batch","count":35}));
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Mark");
+    t.run("Scan");
+    t.run("Scan");
+    let first_page = t.inspect()["progress"]["verified_members"].clone();
+    assert_eq!(first_page.as_array().unwrap().len(), 16);
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"VerificationHead"})),
+        200,
+    );
+    expect(&t.phase("Scan"), 500);
+    assert_eq!(t.inspect()["progress"]["verified_members"], first_page);
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+
+    let mut id = [0; 16];
+    id[15] = 17;
+    let key = t.key(id);
+    t.object(&key, vec![1; 7]);
+    let uploaded = t.uploaded(&key);
+    assert_ne!(
+        uploaded, 0,
+        "the new object must be newer than the confirmed deletion"
+    );
+    t.run("Scan");
+    let observed = t.inspect()["progress"]["verified_members"].clone();
+    assert_eq!(observed[17], json!([id, uploaded]));
+    t.run("Scan");
+    t.run("Scan");
     assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert_eq!(t.uploaded(&key), uploaded);
 }
 
 #[test]

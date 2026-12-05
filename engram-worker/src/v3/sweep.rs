@@ -18,6 +18,9 @@ const DAY: u64 = 24 * HOUR;
 // UTC 11:00 is outside the overnight capture window.
 const START_HOUR: u64 = 11 * HOUR;
 const STEPS: usize = 30;
+// HEADs are serial and do not overlap connections. One page uses at most 16
+// subrequests, well below the Workers Free limit of 50 per invocation.
+const VERIFY_HEAD_PAGE: usize = 16;
 // Warn well below the Durable Object's time and memory limits. The one-pass
 // check stays correct at any size; this only signals when to revisit it.
 const ORPHAN_LIVE_OWNER_WARNING: usize = 100_000;
@@ -64,6 +67,8 @@ struct Progress {
     orphan_intent_cursor: Option<String>,
     missing_after: Option<Id>,
     verified_after: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_batch: Option<Id>,
     verified_members: Vec<(Id, Option<u64>)>,
     reconciled: bool,
     seq: u64,
@@ -316,6 +321,7 @@ fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<
         orphan_intent_cursor: None,
         missing_after: None,
         verified_after: None,
+        verified_batch: None,
         verified_members: Vec::new(),
         reconciled: false,
         seq: 0,
@@ -965,25 +971,50 @@ async fn scan_step<B: SqlBackend + 'static>(
         return save(rows, &p, now);
     }
     if let Some(d) = store.deletion_page(p.verified_after, true).map_err(core)? {
-        if let Some(m) = d.members.get(p.verified_members.len()) {
-            let object = bucket
-                .head(format!("{prefix}{}", crate::hex(&m.object.id)))
-                .await
-                .map_err(error)?;
+        if d.members.len() > 1000 {
+            return Err(error("set_corrupt"));
+        }
+        let resume = p.verified_batch == Some(d.batch_id);
+        let position = if resume { p.verified_members.len() } else { 0 };
+        let members = d
+            .members
+            .get(position..)
+            .ok_or_else(|| error("set_corrupt"))?;
+        if !members.is_empty() {
+            let mut observed = Vec::with_capacity(members.len().min(VERIFY_HEAD_PAGE));
+            for m in members.iter().take(VERIFY_HEAD_PAGE) {
+                let object = bucket
+                    .head(format!("{prefix}{}", crate::hex(&m.object.id)))
+                    .await
+                    .map_err(error)?;
+                #[cfg(feature = "test-hooks")]
+                super::hooks::after_await(account, super::hooks::CrashPoint::VerificationHead)
+                    .map_err(error)?;
+                observed.push((m.object.id, object.map(|o| o.uploaded().as_millis())));
+            }
             if account.sweep_frozen().await.map_err(error)?
                 || !current(rows, &p, fresh(account, now))?
             {
                 return Ok(());
             }
             return rows.atomic(|| {
-                p.verified_members
-                    .push((m.object.id, object.map(|o| o.uploaded().as_millis())));
+                // Older cursors did not identify their batch. Restart them
+                // rather than applying observations to a different batch.
+                if !resume {
+                    p.verified_members.clear();
+                }
+                p.verified_batch = Some(d.batch_id);
+                p.verified_members.extend(observed);
                 audit_observe(rows, &mut p)?;
                 save(rows, &p, now)
             });
         }
-        let effects =
-            decide::verify_deletion(&store, d.batch_id, &p.verified_members).map_err(core)?;
+        let observations = if resume {
+            p.verified_members.as_slice()
+        } else {
+            &[]
+        };
+        let effects = decide::verify_deletion(&store, d.batch_id, observations).map_err(core)?;
         if !effects.is_empty() {
             // Keep the Deleted row until R2 acknowledges the intent delete.
             // If the alarm stops here, verification retries the idempotent delete.
@@ -1003,6 +1034,7 @@ async fn scan_step<B: SqlBackend + 'static>(
         rows.atomic(|| {
             store.apply(&effects).map_err(core)?;
             p.verified_after = Some(d.batch_id);
+            p.verified_batch = None;
             p.verified_members.clear();
             audit_observe(rows, &mut p)?;
             save(rows, &p, now)
