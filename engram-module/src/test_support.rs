@@ -1993,7 +1993,7 @@ impl CloudObjectReader for DirectoryCloud {
         match std::fs::read(self.dir.join(hex16(object_id))) {
             Ok(wire) => Ok(Some(wire)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(CloudReadError::Unavailable(error.to_string())),
+            Err(error) => Err(CloudReadError(error.to_string())),
         }
     }
 }
@@ -2141,9 +2141,11 @@ impl MixedGeneration {
             keystore: Arc::clone(&ks),
             local_reads: Default::default(),
             cloud_reads: Default::default(),
-            cloud_read_errors: Default::default(),
         };
-        let wire = source.read_wire(&self.row.manifest_object_id).unwrap();
+        let wire = source
+            .read_wire_optional(&self.row.manifest_object_id)
+            .unwrap()
+            .unwrap();
         let staging_root = self
             .state
             .keystore
@@ -3861,9 +3863,10 @@ impl export::CloudObjectReader for ExportObjectReader {
 }
 
 /// An export reader that serves no objects (staging holds the closure)
-/// and the given control chain.
+/// and the given control chain and wrapper.
 pub(crate) struct ChainExportReader {
     pub(crate) chain: Vec<Vec<u8>>,
+    pub(crate) wrapper: ([u8; 32], Vec<u8>),
 }
 
 impl export::CloudObjectReader for ChainExportReader {
@@ -3876,6 +3879,10 @@ impl export::CloudObjectReader for ChainExportReader {
         _account_id: &[u8; 16],
     ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
         Ok(Some(self.chain.clone()))
+    }
+
+    fn get_wrapper(&self, locator: &[u8; 32]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+        Ok((locator == &self.wrapper.0).then(|| self.wrapper.1.clone()))
     }
 }
 

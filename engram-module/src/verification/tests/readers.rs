@@ -1,5 +1,6 @@
 use crate::test_support::*;
 use crate::*;
+use engram_core::restore::ObjectReadSource;
 
 mod module_reader_tests {
     use super::*;
@@ -269,7 +270,7 @@ mod module_reader_tests {
     impl CloudObjectReader for PieceFailureCloud {
         fn read_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
             if *id == self.piece {
-                self.reply.clone().map_err(CloudReadError::Unavailable)
+                self.reply.clone().map_err(CloudReadError)
             } else {
                 self.directory.read_object(id)
             }
@@ -303,6 +304,35 @@ mod module_reader_tests {
                 assert_eq!(error.0, code);
                 assert!(error.1.contains(expected), "{source}: {error:?}");
             }
+        }
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn local_manifest_and_piece_read_errors_keep_their_class() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state, row) = two_groups();
+        install_cloud(&state, &row);
+        let piece = pieced_root_for_row(&state, &row).pieces[0].object_id;
+        for id in [row.manifest_object_id, piece] {
+            let path = staging_dir_of(&state, &row).join(hex16(&id));
+            let wire = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let error = state
+                .backup_verify(&json!({"generation": row.device_seq}))
+                .unwrap_err();
+            assert_eq!(error.0, "local_read_error");
+            assert!(error.1.contains(&hex16(&id)), "{error:?}");
+            assert_eq!(
+                state
+                    .backup_verify(&json!({"generation": row.device_seq, "source": "cloud"}))
+                    .unwrap()["ok"],
+                true
+            );
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, wire).unwrap();
         }
         drop(state);
         std::fs::remove_dir_all(home).unwrap();
@@ -406,6 +436,40 @@ mod module_reader_tests {
     }
 
     #[test]
+    fn full_cloud_whole_db_verification_fetches_each_chunk_once() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state) = fleet_backup_test_fixture();
+        let source = home.join("whole-source");
+        std::fs::create_dir(&source).unwrap();
+        let database = rusqlite::Connection::open(source.join("db.sqlite")).unwrap();
+        database.execute_batch(
+            "CREATE TABLE t(v BLOB); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1600) INSERT INTO t SELECT randomblob(3750) FROM n;",
+        ).unwrap();
+        drop(database);
+        let descriptor = home.join("whole.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"whole","entries":[{"entry_id":"whole/store","class":"portable","mechanism":"whole-db","path":"db.sqlite","writer_interaction":"backup-api-live"}]}"#).unwrap();
+        let (_, row) = capture_and_mark_published(
+            &state,
+            &json!({"captureOnly": true, "descriptorPath": descriptor, "sourceRoot": source}),
+        );
+        let manifest_pieces = pieced_root_for_row(&state, &row).pieces.len() as u64;
+        let cloud = install_cloud(&state, &row);
+        let report = state
+            .backup_verify(&json!({"generation": row.device_seq, "source": "cloud"}))
+            .unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        let chunks = report["chunksChecked"].as_u64().unwrap();
+        assert!(chunks > 1, "the fixture must force chunk reassembly");
+        assert_eq!(
+            cloud.reads(),
+            1 + manifest_pieces + chunks,
+            "each data chunk must be downloaded once"
+        );
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn restore_small_full_verify_checks_multi_reference_item_in_manifest_order() {
         let _kdf_slot = crate::test_support::kdf();
         for wrong_length in [false, true] {
@@ -493,7 +557,7 @@ mod module_reader_tests {
 
     impl CloudObjectReader for ReplyCloud {
         fn read_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
-            self.0.clone().map_err(CloudReadError::Unavailable)
+            self.0.clone().map_err(CloudReadError)
         }
     }
 
@@ -511,7 +575,6 @@ mod module_reader_tests {
             keystore: Arc::new(state.enrollment().unwrap()),
             local_reads: Default::default(),
             cloud_reads: Default::default(),
-            cloud_read_errors: Default::default(),
         }
     }
 
@@ -523,29 +586,20 @@ mod module_reader_tests {
         for mode in [VerifyReadSource::Local, VerifyReadSource::Cloud] {
             let source = verify_source(&state, mode, Some(Arc::new(ReplyCloud(Ok(None)))));
             assert_eq!(source.read_wire_optional(&[1; 16]), Ok(None));
-            assert!(source.read_wire(&[1; 16]).is_err());
             let source = verify_source(
                 &state,
                 mode,
                 Some(Arc::new(ReplyCloud(Err("transport unavailable".into())))),
             );
-            assert!(source
-                .read_wire_optional(&[1; 16])
-                .unwrap_err()
-                .contains("transport unavailable"));
-            let second = source.read_wire(&[2; 16]).unwrap_err();
-            let failure = source.failure(
-                "entry",
-                "database",
-                &[9; 16],
-                format!("page map did not materialize: page_map_chain_broken: {second}"),
-            );
-            assert_eq!(failure["kind"], "cloud_read_error");
-            assert_eq!(failure["object"], hex16(&[2; 16]));
+            let failure = source.read_wire_optional(&[2; 16]).unwrap_err();
+            assert!(failure.detail.contains("transport unavailable"));
+            assert_eq!(failure.from, ObjectReadSource::Cloud);
+            assert_eq!(failure.object_id, [2; 16]);
             let source = verify_source(&state, mode, None);
             assert!(source
                 .read_wire_optional(&[1; 16])
                 .unwrap_err()
+                .detail
                 .contains("no cloud target"));
         }
         // Windows refuses to delete a folder while the store is still open.
@@ -579,7 +633,10 @@ mod module_reader_tests {
             Ok(Some(b"sibling".to_vec()))
         );
         std::fs::create_dir(source.staging_dir.join(&name)).unwrap();
-        assert!(source.read_wire_optional(&[1; 16]).is_err());
+        assert_eq!(
+            source.read_wire_optional(&[1; 16]).unwrap_err().from,
+            ObjectReadSource::Local
+        );
         assert_eq!(source.reads_json(), json!({"local": 2, "cloud": 0}));
         let source = verify_source(
             &state,

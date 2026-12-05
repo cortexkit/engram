@@ -32,6 +32,9 @@ pub fn fetch_page_map(
         cache: SlabCache::default(),
     };
     materialize_page_map_with_reader(tip_ref, &reader, None).map_err(|error| {
+        if let PageMapError::ReadUnavailable(error) = error {
+            return RestoreError::ObjectReadUnavailable(error);
+        }
         reader
             .missing_epoch
             .get()
@@ -47,6 +50,9 @@ struct RestoreMapReader<'a> {
 
 impl RestoreMapReader<'_> {
     fn map_fetch_error(&self, error: RestoreError) -> PageMapError {
+        if let RestoreError::ObjectReadUnavailable(error) = error {
+            return PageMapError::ReadUnavailable(error);
+        }
         if let RestoreError::KeyUnavailable(epoch) = error {
             self.missing_epoch.set(Some(epoch));
         }
@@ -140,30 +146,29 @@ pub(super) fn restore_page_db_with_mode(
         set_private_file(dest)?;
         file.get_ref().set_len(file_bytes)?;
         let mut cursor = 0;
-        for group in slabs.chunks(source.read_ahead_width().max(1)) {
-            let requests: Vec<_> = group
-                .iter()
-                .map(|slab| (slab.slab.to_obj_ref(), ObjectType::Slab))
-                .collect();
-            let results = source.fetch_batch(&requests);
-            assert_eq!(group.len(), results.len(), "one result per fetch request");
-            for ((slab, (object, _)), fetched) in group.iter().zip(&requests).zip(results) {
-                let bytes = restore_bytes(
-                    object,
-                    fetched.and_then(|bytes| check_object_bytes(object, bytes)),
-                )?;
-                let mut checked = BTreeMap::new();
-                for row in &slab.rows {
-                    let page = verified_page(&bytes, page_bytes, row, &mut checked)?;
-                    let offset = u64::from(row.page_index) * page_bytes as u64;
-                    if cursor != offset {
-                        file.seek(SeekFrom::Start(offset))?;
-                    }
-                    file.write_all(page)?;
-                    cursor = offset + page_bytes as u64;
+        let requests: Vec<_> = slabs
+            .iter()
+            .map(|slab| (slab.slab.to_obj_ref(), ObjectType::Slab))
+            .collect();
+        source.fetch_for_writer(&requests, &mut |index, fetched| {
+            let slab = &slabs[index];
+            let (object, _) = &requests[index];
+            let bytes = restore_bytes(
+                object,
+                fetched.and_then(|bytes| check_object_bytes(object, bytes)),
+            )?;
+            let mut checked = BTreeMap::new();
+            for row in &slab.rows {
+                let page = verified_page(&bytes, page_bytes, row, &mut checked)?;
+                let offset = u64::from(row.page_index) * page_bytes as u64;
+                if cursor != offset {
+                    file.seek(SeekFrom::Start(offset))?;
                 }
+                file.write_all(page)?;
+                cursor = offset + page_bytes as u64;
             }
-        }
+            Ok(())
+        })?;
 
         // Slabs can be written out of page order. Hash the assembled bytes
         // in SQLite order, rechecking the page digests so a bad write cannot
@@ -176,6 +181,8 @@ pub(super) fn restore_page_db_with_mode(
         let mut page = vec![0; page_bytes];
         for row in map.rows.values() {
             reader.read_exact(&mut page)?;
+            #[cfg(test)]
+            super::scan_tests::record(dest, page.len());
             if blake3::hash(&page).as_bytes() != &row.page_digest {
                 return Err(PageMapError::DigestMismatch(format!(
                     "page {} in the assembled database does not match the page map",

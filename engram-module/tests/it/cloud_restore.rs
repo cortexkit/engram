@@ -16,6 +16,8 @@ use std::{
 mod entry_floors;
 #[path = "cloud_restore/map_chain.rs"]
 mod map_chain;
+#[path = "cloud_restore/preview.rs"]
+mod preview;
 
 fn object_read(request: &ProxiedRequest) -> bool {
     request.method == "GET" && request.path.starts_with("/o/")

@@ -237,10 +237,18 @@ impl EngramState {
             "configure workerUrl before export".into(),
         ))?;
         // No cloud-plane version preflight here: export only READS objects, and
-        // the cutover runbook runs it against the pre-v2 worker on purpose (RB-1
-        // precedes the worker deploy). The preflight guards mutating calls.
-        ensure_worker_token_resyncing(&target, &keystore, Some(keystore_file))
-            .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+        // the cutover runbook exports against the old Worker before deploying
+        // the new one. The preflight guards mutating calls.
+        match ensure_worker_token_resyncing(&target, &keystore, Some(keystore_file)) {
+            Ok(_) => {}
+            // Staging may hold every object and a usable wrapper even when
+            // the Worker cannot issue a token. A credential refusal is not
+            // an outage and must not go through the local fallback.
+            Err(error) if export::wrapper_cloud_unavailable(&error) => {}
+            Err(error) => {
+                return Err(("cloud_credential_failed".into(), format!("{error:?}")));
+            }
+        }
         let result = export::export_generation(
             store,
             keystore_file,

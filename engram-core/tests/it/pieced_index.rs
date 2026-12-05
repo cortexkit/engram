@@ -1258,7 +1258,10 @@ fn loader_all_rebuilds_every_entry_and_checks_state_root() {
     .unwrap();
     assert_eq!(loaded.entries, entries);
     assert_eq!(loaded.commit, *authenticated.commit());
-    assert_eq!(loaded.piece_wires, wires);
+    assert!(
+        loaded.piece_wires.is_empty(),
+        "ordinary loads do not retain ciphertext"
+    );
     assert_eq!(fetched.len(), 5);
     // References name every piece plus every payload.
     let piece_refs = loaded
@@ -1314,6 +1317,24 @@ fn loader_all_rebuilds_every_entry_and_checks_state_root() {
 }
 
 #[test]
+fn loader_can_keep_verified_wires_for_export() {
+    let (entries, authenticated, wires) = loader_fixture();
+    let loaded = load_entries_batched(
+        &authenticated,
+        &loader_keys(),
+        |ids| ids.iter().map(|id| Ok(wires.get(id).cloned())).collect(),
+        Selection::All,
+        PieceLoadOptions {
+            width: 8,
+            keep_piece_wires: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(loaded.entries, entries);
+    assert_eq!(loaded.piece_wires, wires);
+}
+
+#[test]
 fn loader_subset_fetches_only_named_pieces() {
     let (entries, authenticated, wires) = loader_fixture();
     let keys = loader_keys();
@@ -1335,7 +1356,7 @@ fn loader_subset_fetches_only_named_pieces() {
     .unwrap();
     assert_eq!(loaded.entries, vec![target]);
     assert_eq!(fetched.len(), 1);
-    assert_eq!(loaded.piece_wires.len(), 1);
+    assert!(loaded.piece_wires.is_empty());
     // The returned references still walk every piece row, so inventory keeps
     // working for partial loads.
     let piece_rows = loaded
@@ -1880,7 +1901,7 @@ fn loader_opens_each_piece_with_its_row_epoch_key() {
     )
     .unwrap();
     assert_eq!(loaded.entries, entries);
-    assert_eq!(loaded.piece_wires, wires);
+    assert!(loaded.piece_wires.is_empty());
     let missing_zero = PieceKeys {
         bmks: BTreeMap::from([(1, BMK1)]),
         account_id: [7; 16],

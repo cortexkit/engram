@@ -1,6 +1,11 @@
 use super::{InstallOutcome, PlannedChange, RestoreError, RestoreJournal, RestoreRun};
 use std::path::Path;
 
+pub(super) enum InstallHandoff<F> {
+    RevalidateAfter(F),
+    DisarmCleanup(F),
+}
+
 impl RestoreRun<'_> {
     /// Install, validate and commit one entry. The caller must stop the module
     /// before install; `offline_validate` runs against the installed tree and
@@ -16,7 +21,7 @@ impl RestoreRun<'_> {
             entry_id,
             consented_plan,
             journal,
-            None::<fn()>,
+            None::<InstallHandoff<fn()>>,
             offline_validate,
         )
     }
@@ -37,7 +42,26 @@ impl RestoreRun<'_> {
             entry_id,
             consented_plan,
             journal,
-            Some(before_installing),
+            Some(InstallHandoff::RevalidateAfter(before_installing)),
+            offline_validate,
+        )
+    }
+
+    /// Transfer cleanup ownership after verification. `disarm_cleanup` must
+    /// only change the caller's cleanup guard, never a path on disk.
+    pub fn install_entry_with_cleanup_handoff(
+        &self,
+        entry_id: &str,
+        consented_plan: &[PlannedChange],
+        journal: &mut dyn RestoreJournal,
+        disarm_cleanup: impl FnOnce(),
+        offline_validate: &dyn Fn(&Path) -> Result<(), String>,
+    ) -> Result<InstallOutcome, RestoreError> {
+        self.install_entry_inner(
+            entry_id,
+            consented_plan,
+            journal,
+            Some(InstallHandoff::DisarmCleanup(disarm_cleanup)),
             offline_validate,
         )
     }

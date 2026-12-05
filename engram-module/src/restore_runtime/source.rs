@@ -1,5 +1,12 @@
 use crate::*;
-use engram_core::{commit::ObjRef, envelope::ObjectType, restore::RestoreError};
+use engram_core::{
+    commit::{ManifestResolveError, ObjRef, PieceReadResult},
+    envelope::ObjectType,
+    restore::RestoreError,
+};
+
+#[path = "rolling.rs"]
+mod rolling;
 
 /// Enough requests to overlap network round trips without buffering a
 /// large part of the database. Each lane can hold one object and its plaintext.
@@ -212,6 +219,20 @@ pub(crate) fn open_object_wire(
 }
 
 impl StagingSource {
+    pub(crate) fn find_manifest_pieces(&self, ids: &[[u8; 16]]) -> Vec<PieceReadResult> {
+        let plan = ids
+            .iter()
+            .map(|id| match self.find_staged(&hex16(id)) {
+                Ok(None) => ObjectRead::Cloud(id),
+                result => ObjectRead::Ready(result.map_err(ManifestResolveError::PieceFetchFailed)),
+            })
+            .collect();
+        ordered_cloud_reads(plan, |id| {
+            self.find_cloud(id)
+                .map_err(ManifestResolveError::PieceFetchFailed)
+        })
+    }
+
     /// `Ok(None)` when no source holds the object; local I/O, cloud and pin
     /// failures are errors, not evidence that the object is missing.
     pub(crate) fn find(&self, object_id: &[u8; 16], name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -403,6 +424,22 @@ impl engram_core::restore::ChunkSource for StagingSource {
         ordered_cloud_reads(plan, |(object, kind)| {
             self.open_fetched(object, kind, self.find_cloud(&object.object_id))
         })
+    }
+
+    fn fetch_for_writer(
+        &self,
+        objects: &[(ObjRef, ObjectType)],
+        consume: &mut engram_core::restore::ObjectConsumer<'_>,
+    ) -> Result<(), RestoreError> {
+        rolling::read_while_consuming(
+            objects.len(),
+            self.read_ahead_width(),
+            |index| {
+                let (object, kind) = &objects[index];
+                self.fetch(object, *kind)
+            },
+            consume,
+        )
     }
 }
 

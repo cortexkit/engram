@@ -45,7 +45,7 @@ fn main() -> recovery::Result<()> {
         Ok(loaded) => println!(
             "  load entries: OK ({} entries, {} pieces read)",
             loaded.entries.len(),
-            loaded.piece_wires.len()
+            root.piece_rows().len()
         ),
         Err(error) => println!("  load entries: FAILED {error} -- this is the refusal's cause"),
     }

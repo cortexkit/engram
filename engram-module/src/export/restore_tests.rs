@@ -170,6 +170,9 @@ fn a_generation_after_rotations_restores_from_the_export_and_recovery_code_alone
     )
     .unwrap();
     assert!(result.missing.is_empty(), "{result:?}");
+    let reply = serde_json::to_value(result).unwrap();
+    assert_eq!(reply["wrapperEpoch"], 2);
+    assert_eq!(reply["wrapperSource"], "localFallback");
     drop(ks);
     fresh_context(&path, state);
 
@@ -198,6 +201,91 @@ fn a_generation_after_rotations_restores_from_the_export_and_recovery_code_alone
     fs::remove_dir_all(output).unwrap();
 }
 
+#[test]
+fn export_of_an_old_generation_opens_with_the_current_recovery_code() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, _) = fixture_with(|_, code| code.to_string());
+    let ks = state.enrollment().unwrap();
+    assert_eq!(generation.key_epoch, 0);
+    let genesis_signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let other_device = ed25519_dalek::SigningKey::from_bytes(&[0x76; 32]);
+    let mut chain = genesis_chain(&state);
+    chain.push(engram_core::control::sign_record(
+        engram_core::control::record_hash(&chain[0]),
+        1,
+        &genesis_signer,
+        RecordBody::RosterAdd {
+            new_pubkey: other_device.verifying_key().to_bytes(),
+            device_pseudonym: [0x77; 16],
+            ts: 1,
+        },
+    ));
+    let mut rotator = state.enrollment().unwrap();
+    rotator.device_seed = other_device.to_bytes();
+    rotator.device_pseudonym = [0x77; 16];
+    let rotated =
+        crate::enrollment::rotation::derive_rotation_payload(&rotator, &chain, &[0x78; 32], 1)
+            .unwrap();
+    chain.push(engram_core::control::sign_record(
+        engram_core::control::record_hash(&chain[1]),
+        2,
+        &other_device,
+        RecordBody::KeyRotate {
+            new_key_epoch: 1,
+            new_wrapper_locator: rotated.wrapper_locator,
+            new_wrapper_ct_hash: *blake3::hash(&rotated.wrapper_wire).as_bytes(),
+            new_recovery_authority_pubkey: rotated.recovery_authority,
+            bmk_commitment: engram_core::control::bmk_commitment(&ks.keyset_id, 1, &rotated.bmk),
+            ts: 2,
+        },
+    ));
+    let cloud = ChainAndWrappers {
+        chain: Some(
+            chain
+                .iter()
+                .map(engram_core::control::record_to_bytes)
+                .collect(),
+        ),
+        wrappers: [(rotated.wrapper_locator, rotated.wrapper_wire.clone())].into(),
+    };
+    let refused = export_generation(
+        state.store.as_ref().unwrap(),
+        state.keystore.as_ref().unwrap(),
+        &ks,
+        &ChainAndWrappers {
+            chain: cloud.chain.clone(),
+            ..Default::default()
+        },
+        generation.device_seq,
+        &path.join("missing-current-wrapper"),
+    );
+    assert!(matches!(
+        refused,
+        Err(ExportError::WrapperUnavailable { .. })
+    ));
+    let output = export_dir(&path);
+    let expected = source_files(&path);
+    let result = export_generation(
+        state.store.as_ref().unwrap(),
+        state.keystore.as_ref().unwrap(),
+        &ks,
+        &cloud,
+        generation.device_seq,
+        &output,
+    )
+    .unwrap();
+    assert!(result.missing.is_empty(), "{result:?}");
+    let reply = serde_json::to_value(result).unwrap();
+    assert_eq!(reply["wrapperEpoch"], 1);
+    assert_eq!(reply["wrapperSource"], "cloud");
+    drop(ks);
+    fresh_context(&path, state);
+    let opened =
+        open_export(&output, &rotated.code).expect("the current recovery code opens the export");
+    assert_restores(&opened, &output, &expected);
+    fs::remove_dir_all(output).unwrap();
+}
+
 /// A generation signed by a device the roster has since revoked restores in
 /// a fresh context: the export carries the control chain that authorized the
 /// signer, and without that chain the signature is refused.
@@ -221,7 +309,7 @@ fn a_generation_signed_by_a_revoked_device_restores_through_the_exported_chain()
         &successor,
         &ChainAndWrappers {
             chain: Some(chain.clone()),
-            ..Default::default()
+            wrappers: [(successor.wrapper_locator, successor.wrapper_wire.clone())].into(),
         },
         generation.device_seq,
         &output,

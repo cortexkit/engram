@@ -550,6 +550,8 @@ fn project_page_map_closure(
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PageMapError {
+    #[error("{0}")]
+    ReadUnavailable(crate::restore::ObjectReadError),
     #[error("page_map_chain_broken: {0}")]
     ChainBroken(String),
     #[error("page_map_incomplete: {0}")]
