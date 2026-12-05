@@ -3627,16 +3627,43 @@ impl Staging<'_> {
                 }
             }
 
-            // Spool the selected pages to private disk storage so sealing happens
-            // after COMMIT without retaining a database-sized plaintext heap.
+            let selected_pages = pages_to_copy.len() as u32;
+            let selected_ranges = contiguous_ranges(&pages_to_copy) as u32;
+            // Resolve pages that cannot keep their own slot in page order, the
+            // same order used to assign slots during sealing. A retained head
+            // slot needs no bytes, and only the first page of a new digest
+            // needs to be copied (or read from the overrides).
+            let mut retained_slots = HashMap::new();
+            {
+                let mut resolved_digests = HashSet::new();
+                pages_to_copy.retain(|&index| {
+                    let digest = &page_digests[index as usize];
+                    if !resolved_digests.insert(digest) {
+                        return false;
+                    }
+                    if let Some(slot) = head_holders.as_ref().and_then(|holders| {
+                        holders.first_unselected(digest, &repack.selected_slabs)
+                    }) {
+                        retained_slots.insert(digest, slot);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let representatives = pages_to_copy;
+            drop(head_holders);
+
+            // Spool just the representatives before releasing the SQLite read
+            // transaction, without retaining a database-sized plaintext heap.
             let mut copied_pages = spool_page_ranges(
                 &transaction,
                 &snapshot_dir.join("pages"),
-                &pages_to_copy,
+                &representatives,
                 page_size,
                 &overrides,
             )?;
-            let spooled_pages = pages_to_copy
+            let spooled_pages = representatives
                 .iter()
                 .filter(|&&idx| !overrides.contains(idx))
                 .count();
@@ -3647,13 +3674,8 @@ impl Staging<'_> {
             let read_transaction_hold = hold_started.elapsed();
             let read_ended = SystemTime::now();
 
-            // Every page whose own head slot is not kept resolves, in order, to
-            // the first unselected head slab holding its digest
-            // (`head_holders`, the inventory the closure model ranked), then
-            // to a slot this capture already wrote for the digest
-            // (`stream_index`), and only then to a new slot. A digest with an
-            // unselected head holder never reaches the stream, so the two
-            // never disagree.
+            // Pages without their own slot use the retained slot chosen before
+            // the spool, or a new slot shared by all pages with the same digest.
             let mut stream_index: HashMap<[u8; 32], StreamSlot> = HashMap::new();
 
             let mut final_rows: Vec<PageMapRow> = Vec::with_capacity(page_count);
@@ -3680,11 +3702,9 @@ impl Staging<'_> {
                                 .map(|slab| (slab.clone(), row.offset))
                         })
                 };
-                if let Some((slab, offset)) = own_slot.or_else(|| {
-                    head_holders.as_ref().and_then(|holders| {
-                        holders.first_unselected(&digest, &repack.selected_slabs)
-                    })
-                }) {
+                if let Some((slab, offset)) =
+                    own_slot.or_else(|| retained_slots.get(&digest).cloned())
+                {
                     reused_slabs_set.insert(slab.object_id);
                     final_rows.push(PageMapRow {
                         page_index: idx,
@@ -3715,6 +3735,11 @@ impl Staging<'_> {
                 // `slab_pages`, so every offset is below `slab_pages` (at most
                 // the target) whatever number of rows shares a slot.
                 let start = current_slab_bytes.len();
+                if !representatives.contains(&idx) {
+                    return Err(DbCaptureError::InvariantViolation(format!(
+                        "no bytes selected for the new slab slot at page {idx}"
+                    )));
+                }
                 let slot = u16::try_from(start / page_size)
                     .ok()
                     .filter(|&slot| usize::from(slot) < slab_pages)
@@ -3762,10 +3787,6 @@ impl Staging<'_> {
                 &mut sealed_slabs,
                 mint_object_id,
             )?;
-            // Every page is resolved: release the holder inventory before
-            // the validation below builds its own head-sized indexes.
-            drop(head_holders);
-
             final_rows.sort_by_key(|r| r.page_index);
             check_new_slab_rows(&final_rows, &sealed_slabs, page_size)?;
 
@@ -4054,8 +4075,8 @@ impl Staging<'_> {
                     slabs_repacked: repack.escalation_slabs,
                     pages_moved: repack.escalation_pages,
                 }),
-                selected_pages: pages_to_copy.len() as u32,
-                selected_ranges: contiguous_ranges(&pages_to_copy) as u32,
+                selected_pages,
+                selected_ranges,
                 zeroed_pages: overrides.zeroed() as u32,
                 read_transaction_hold,
                 read_began: Some(read_began),

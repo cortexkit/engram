@@ -277,6 +277,74 @@ fn make_small_duplicate_db(path: &Path) -> Connection {
 }
 
 #[test]
+fn duplicate_pages_spool_one_slot_and_keep_canonical_slab_and_map_bytes() {
+    use crate::restore::ChunkSource;
+
+    let tmp = tempdir("dedup-single-spool-slot");
+    let db = tmp.join("live.db");
+    let source = make_small_duplicate_db(&db);
+    let pages = backed_up_pages(&source, &db, &[]);
+    let st = staging(&[0x7b; 32], &tmp.join("stage"));
+    let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+    assert_eq!(capture.slabs_sealed.len(), 1);
+    let slab = capture.slabs_sealed[0].clone();
+    let mut slot_by_bytes = HashMap::new();
+    let mut slab_bytes = Vec::new();
+    let rows = pages
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            let offset = *slot_by_bytes.entry(bytes).or_insert_with(|| {
+                let slot = (slab_bytes.len() / 4096) as u16;
+                slab_bytes.extend_from_slice(bytes);
+                slot
+            });
+            PageMapRow {
+                page_index: index as u32,
+                page_digest: *blake3::hash(bytes).as_bytes(),
+                slab: Some(Arc::new(slab.clone())),
+                offset,
+            }
+        })
+        .collect();
+    let expected_map = PageMap {
+        header: PageMapHeader {
+            format_version: PAGE_MAP_FORMAT_VERSION,
+            kind: PageMapKind::Base,
+            entry_id: "db".into(),
+            page_bytes: 4096,
+            page_count: pages.len() as u32,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+            slabs: vec![slab.clone()],
+        },
+        rows,
+    }
+    .encode()
+    .unwrap();
+    // The randomized envelope nonces need not match; the canonical data inside them must.
+    assert_eq!(
+        StagedPageSource(&st)
+            .fetch(&slab.to_obj_ref(), ObjectType::Slab)
+            .unwrap(),
+        slab_bytes
+    );
+    assert_eq!(
+        fetch_staged_map(&st, &capture.map_tip).unwrap(),
+        expected_map
+    );
+    assert!(
+        slot_by_bytes.len() + 50 < pages.len(),
+        "fixture needs many duplicate source pages"
+    );
+    assert_eq!(SPOOL_WORK.with(|work| work.get().3), slot_by_bytes.len());
+
+    drop(source);
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
 fn duplicates_inside_the_unsealed_slab_share_one_slot() {
     let tmp = tempdir("dedup-unsealed");
     let db = tmp.join("live.db");
@@ -385,12 +453,21 @@ fn pressured_full_repack_dedups_moved_and_dirty_pages() {
 /// selected.
 #[test]
 fn override_pages_are_not_spooled() {
+    let expected_work = |pages: &[Vec<u8>], is_override: &dyn Fn(u32) -> bool| {
+        let mut first_by_bytes = HashMap::new();
+        for (index, bytes) in pages.iter().enumerate() {
+            first_by_bytes.entry(bytes).or_insert(index as u32);
+        }
+        let spooled = first_by_bytes.values().filter(|&&idx| !is_override(idx)).count();
+        assert!(spooled < first_by_bytes.len(), "fixture needs an override representative");
+        (first_by_bytes.len(), spooled)
+    };
     let tmp = tempdir("dedup-spool");
     let db = tmp.join("live.db");
     let source = make_exclusion_db(&db);
     let (_, image) = check_page_db_exclusion(&db, &excluded_tables()).unwrap();
     let overrides = image.pages.len();
-    let page_count = dbpage_pages(&source).len();
+    let pages = backed_up_pages(&source, &db, &excluded_tables());
     assert!(overrides > 300, "{overrides} masked pages");
     let st = staging(&[0x7e; 32], &tmp.join("stage"));
     SPOOL_WORK.set((0, 0, 0, 0));
@@ -398,21 +475,21 @@ fn override_pages_are_not_spooled() {
         .capture_page_db_excluding("db", &db, &mut seq_ids(), None, None, &excluded_tables())
         .unwrap();
     let (_, selected, _, spooled) = SPOOL_WORK.get();
-    assert_eq!(selected, page_count);
-    assert_eq!(spooled, page_count - overrides);
-    assert_eq!(capture.status.selected_pages as usize, page_count);
+    assert_eq!((selected, spooled), expected_work(&pages, &|idx| image.pages.contains_key(&(idx + 1))));
+    assert_eq!(capture.status.selected_pages as usize, pages.len());
 
     // Without exclusion the overrides are the free leaves.
     let free = tmp.join("free.db");
     let freed = make_deleted_marker_db(&free, true);
-    let leaves = walk_free_leaves(&freed).unwrap().len();
-    assert!(leaves > 100, "{leaves} free leaves");
-    let pages = dbpage_pages(&freed).len();
+    let leaves = walk_free_leaves(&freed).unwrap();
+    assert!(leaves.len() > 100, "{} free leaves", leaves.len());
+    let pages = backed_up_pages(&freed, &free, &[]);
     SPOOL_WORK.set((0, 0, 0, 0));
-    st.capture_page_db("free", &free, &mut seq_ids(), None)
+    let capture = st.capture_page_db("free", &free, &mut seq_ids(), None)
         .unwrap();
     let (_, selected, _, spooled) = SPOOL_WORK.get();
-    assert_eq!((selected, spooled), (pages, pages - leaves));
+    assert_eq!((selected, spooled), expected_work(&pages, &|idx| leaves.contains(&idx)));
+    assert_eq!(capture.status.selected_pages as usize, pages.len());
     drop(source);
     drop(freed);
     fs::remove_dir_all(tmp).unwrap();
