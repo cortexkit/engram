@@ -464,10 +464,13 @@ pub(crate) async fn run_management_op(
     approval: approval::PreparedApproval,
 ) -> Result<serde_json::Value, (String, String)> {
     let op = method.clone();
-    match tokio::task::spawn_blocking(move || match (approval.release, approval.revoke) {
-        (Some(plan), _) => plan.apply(&state),
-        (_, Some(plan)) => state.revoke_prepared(&params, Some(&plan)),
-        _ => dispatch_management_op(&state, &op, &params),
+    match tokio::task::spawn_blocking(move || {
+        match (approval.release, approval.revoke, approval.unenroll) {
+            (Some(plan), _, _) => plan.apply(&state),
+            (_, Some(plan), _) => state.revoke_prepared(&params, Some(&plan)),
+            (_, _, Some(plan)) => state.unenroll_prepared(&params, Some(&plan)),
+            _ => dispatch_management_op(&state, &op, &params),
+        }
     })
     .await
     {

@@ -16,6 +16,47 @@ fn confirmed() -> serde_json::Value {
 }
 
 #[test]
+fn removed_device_can_unenroll_and_request_to_rejoin_real_worker() {
+    let _slot = kdf();
+    let account = [0xC0; 16];
+    let Some((worker, path_a, a, _)) = super::wrapper_signed::enrolled_worker(account) else {
+        return;
+    };
+    let (path_b, b) = ceremony_test_state();
+    let client = worker.client_for_account(account).unwrap();
+    let params = json!({"confirmPhrase": "delete my local engram enrollment", "workerUrl": worker.base_url(), "accountJwt": client.account_jwt()});
+    let request = b
+        .enroll_request(&json!({"accountId": hex16(&account)}))
+        .unwrap();
+    let challenge = a
+        .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
+        .unwrap();
+    let approval = a.enroll_approve(&json!({"confirm": true, "challengeId": challenge["challengeId"], "workerUrl": worker.base_url()})).unwrap();
+    b.enroll_complete(&json!({"challengeBlob": challenge["challengeBlob"], "approveBlob": approval["approveBlob"], "workerUrl": worker.base_url()})).unwrap();
+    assert_eq!(b.unenroll(&params).unwrap_err().0, "account_still_live");
+    let revoke = a.revoke(&json!({"confirm": true, "devicePseudonym": approval["devicePseudonym"], "workerUrl": worker.base_url()})).unwrap();
+    assert_eq!(revoke["rotation"], "landed");
+
+    let prepared = crate::approval::prepare_call(&b, UNENROLL_OP, &params).unwrap();
+    let prompt = prepared.summary.unwrap();
+    assert!(
+        prompt.contains("account stays live") && prompt.contains("local session data"),
+        "{prompt}"
+    );
+    b.unenroll_prepared(&params, prepared.unenroll.as_ref())
+        .unwrap();
+    assert!(b.enrollment_checked().unwrap().is_none());
+    assert_eq!(a.unenroll(&params).unwrap_err().0, "account_still_live");
+    let second = b
+        .enroll_request(&json!({"accountId": hex16(&account)}))
+        .unwrap();
+    assert_ne!(second["requestBlob"], request["requestBlob"]);
+    drop((a, b));
+    std::fs::remove_dir_all(path_a).unwrap();
+    std::fs::remove_dir_all(path_b).unwrap();
+}
+
+#[test]
 fn unenroll_vault_refusal_leaves_a_marker_before_any_delete() {
     let _slot = kdf();
     let (path, state) = ceremony_test_state();

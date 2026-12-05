@@ -4,6 +4,7 @@ pub(crate) mod chain;
 pub(crate) mod cloud_target;
 pub(crate) mod lifecycle;
 pub(crate) mod rotation;
+pub(crate) mod unenroll;
 
 pub(crate) use chain::*;
 pub(crate) use cloud_target::*;

@@ -13,6 +13,7 @@ pub(crate) struct PreparedApproval {
     pub(crate) summary: Option<String>,
     pub(crate) release: Option<entry_floors::ReleasePlan>,
     pub(crate) revoke: Option<RevokePlan>,
+    pub(crate) unenroll: Option<enrollment::unenroll::UnenrollPlan>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,6 +109,7 @@ pub(crate) fn prepare_call(
             summary: Some(summary),
             release: Some(plan),
             revoke: None,
+            unenroll: None,
         });
     }
     if method == REVOKE_OP {
@@ -118,13 +120,33 @@ pub(crate) fn prepare_call(
             summary: Some(summary(revoke.description())?),
             release: None,
             revoke: Some(revoke),
+            unenroll: None,
+        });
+    }
+    if method == UNENROLL_OP {
+        let plan = prepare_unenroll(state, params)?;
+        return Ok(PreparedApproval {
+            summary: Some(summary(plan.description().into())?),
+            release: None,
+            revoke: None,
+            unenroll: Some(plan),
         });
     }
     Ok(PreparedApproval {
         summary: prepare(state, method, params)?,
         release: None,
         revoke: None,
+        unenroll: None,
     })
+}
+
+fn prepare_unenroll(
+    state: &EngramState,
+    params: &Value,
+) -> Result<enrollment::unenroll::UnenrollPlan, Refusal> {
+    phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
+    validate_cloud_arguments(params)?;
+    state.unenroll_preflight(params)
 }
 
 fn invalid(message: impl Into<String>) -> Refusal {
@@ -251,6 +273,9 @@ pub(crate) fn prepare(
     method: &str,
     params: &Value,
 ) -> Result<Option<String>, Refusal> {
+    if method == UNENROLL_OP {
+        return summary(prepare_unenroll(state, params)?.description().into()).map(Some);
+    }
     let effect = describe(state, method, params)?;
     if effect.is_none() {
         return Ok(None);
@@ -578,9 +603,6 @@ fn validate_cloud_arguments(params: &Value) -> Result<(), Refusal> {
 }
 
 fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Refusal> {
-    if method == UNENROLL_OP {
-        return state.unenroll_preflight();
-    }
     let _lifecycle = enrollment_guard(state, method)?;
     let needs_enrollment = !matches!(
         method,
