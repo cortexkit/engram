@@ -235,6 +235,97 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
 }
 
 #[test]
+fn later_enrollment_first_copy_publishes_all_258_gaps() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let session = [0x93; 16];
+    let Some((_worker, path, state, target, _)) = held_fixture(3, session) else {
+        return;
+    };
+    let keys = state.enrollment().unwrap();
+    let (local_path, local) = ceremony_test_state();
+    let store = local.store.as_ref().unwrap();
+    for offset in 0u64..258 {
+        admit(&local, session, A, offset, b"a").unwrap();
+        admit(&local, session, B, offset, &[offset as u8]).unwrap();
+    }
+    assert_eq!(
+        session_door::execute(
+            &local,
+            A,
+            "session.discard",
+            &json!({"sessionRef":hex16(&session)}),
+        )
+        .unwrap(),
+        json!({"floor":258}),
+    );
+    while store.prune_session_discard_batch(session, A).unwrap() {}
+    install_enrollment(&local, &keys);
+    let mut scheduler = SessionWriterScheduler::default();
+    let mut head = None;
+    for _ in 0..8 {
+        local.session_writer_scheduler_tick(&target, &mut scheduler);
+        let journal = read_fold_journal(store, session).unwrap();
+        assert_eq!(journal.history_unrepairable, None);
+        head = read_current_session_token(&target, &keys, session).unwrap();
+        if head.as_ref().is_some_and(|(_, token)| token.body.last_seq == 516) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let (_, head) = head.expect("promotion published no head");
+    assert_eq!(head.body.last_seq, 516);
+    let confirmed = store.session_confirmed_state(session).unwrap().unwrap();
+    let floor = confirmed.streams.iter().find(|stream| stream.label == A).unwrap();
+    let mut sha = RunningSha256::new();
+    sha.update(&[b'a'; 258]);
+    assert_eq!((floor.floor, floor.end), (258, 258));
+    assert_eq!(floor.sha_chaining, sha.chaining_value());
+    assert_eq!(floor.sha_tail, sha.tail());
+    let mut offset = 0;
+    session::state::visit_records(&target, &keys, &head.body, None, |seq, record| {
+        assert_eq!(record.stream, B);
+        assert_eq!(seq, 2 * offset + 2);
+        assert_eq!(record.offset, offset);
+        assert_eq!(record.bytes, [offset as u8]);
+        offset += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(offset, 258);
+    drop(local);
+    drop(state);
+    std::fs::remove_dir_all(local_path).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn later_enrollment_first_copy_stops_on_a_missing_stream_prefix() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, target, _)) = held_fixture(3, [0x92; 16]) else {
+        return;
+    };
+    let session = [0x91; 16];
+    let store = state.store.as_ref().unwrap();
+    import_floor(&path, store, session, A, b"gone", 70);
+    import_record(store, session, 71, A, 5, b"gap");
+    state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+    assert_eq!(
+        read_fold_journal(store, session).unwrap().history_unrepairable.as_deref(),
+        Some("first_copy_floor_history_incomplete")
+    );
+    let keys = state.enrollment().unwrap();
+    assert!(read_current_session_token(&target, &keys, session).unwrap().is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn later_enrollment_stops_nonzero_first_copy_below_retention() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
