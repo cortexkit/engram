@@ -175,6 +175,7 @@ pub(crate) fn execute_with_identity(
                 "cut.status" => archive::status(store(state)?, id),
                 "cut.release" => archive::release(state, store(state)?, id),
                 "cut.abort" => archive::abort(state, store(state)?, id),
+                "cut.read" => Err(refusal("cut_not_published")),
                 _ => Err(archive::unavailable_step(method)),
             };
         }

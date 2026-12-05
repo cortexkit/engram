@@ -104,6 +104,47 @@ fn run_once(
 }
 
 #[tokio::test]
+async fn archive_source_cut_read_refuses_with_cut_not_published_on_the_wire() {
+    use subc_protocol::{Frame, FrameType, Principal};
+
+    let (dir, state) = setup();
+    let state = Arc::new(state);
+    let ticket = issue(&state, Purpose::Archive);
+    call(&state, "cut.seal", &request(ID, &[], Some(&ticket))).unwrap();
+    state.session_routes.lock().unwrap().insert(
+        1,
+        session_door::Binding {
+            epoch: 1,
+            principal: Some(Principal::Reserved {
+                module_id: "entorhinal".into(),
+            }),
+            scoped: false,
+        },
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    for (request_id, advance) in [(1, false), (2, true)] {
+        if advance {
+            run_once(&state, &dir, ID, flush_writer, |_| {});
+        }
+        let frame = Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            1,
+            1,
+            request_id,
+            serde_json::to_vec(&json!({"method":"cut.read","params":{"cutId":crate::hex16(&ID)}}))
+                .unwrap(),
+        )
+        .unwrap();
+        session_door::serve(frame, &tx, &state).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error["code"], "cut_not_published");
+    }
+}
+
+#[tokio::test]
 async fn password_seal_replays_while_writing_and_after_ticket_drop() {
     let (dir, state) = setup();
     let store = state.store.as_ref().unwrap();
