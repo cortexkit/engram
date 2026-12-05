@@ -240,6 +240,10 @@ impl Acct {
         assert_eq!(status, 200, "{text}");
         serde_json::from_str(&text).unwrap_or(Value::Null)
     }
+    fn audit_sequence(&self) -> u64 {
+        self.fixture(json!({"action":"query","sql":"SELECT audit_mutation_seq AS seq FROM v2_registers WHERE id=1"}))[0]["seq"]
+            .as_u64().unwrap()
+    }
     fn page(&self, bytes: Vec<u8>) -> Response {
         self.http
             .post(self.url("publish"))
@@ -724,6 +728,7 @@ fn measured_claim(
     manifest: u32,
 ) -> Cell {
     let ids = ids.to_vec();
+    let before = acct.audit_sequence();
     let cell = measure(acct, name, || {
         acct.publish(Request::ClaimBatch {
             pub_id: Hex([pub_id; 16]),
@@ -734,7 +739,9 @@ fn measured_claim(
     // Batch and reservation upserts each maintain a state/expiry index for
     // bounded settlement. Directory, register and three task writes complete
     // the admission transaction.
-    cell.gate("claim batch", 9, Some(1), Some(1), None, None);
+    // The audit sequence also advances once per batch and reservation write.
+    cell.gate("claim batch", 11, Some(1), Some(1), None, None);
+    assert_eq!(acct.audit_sequence() - before, 2);
     cell
 }
 
@@ -1128,6 +1135,7 @@ fn publish_shape(
         "count": reused
     }));
     let bytes = u64::from(new_ids) * WIRE;
+    let before = acct.audit_sequence();
     let reserve = measure(acct, &format!("{label} reserve"), || {
         acct.publish(Request::Reserve {
             pub_id: Hex([pub_id; 16]),
@@ -1141,7 +1149,9 @@ fn publish_shape(
     });
     // The reservation upsert maintains its state/expiry index. The quota
     // register and four expiry/scheduler task writes make up the rest.
-    reserve.gate("reserve", 7, Some(1), Some(1), None, None);
+    // One more register write invalidates a sweep's in-progress quota check.
+    reserve.gate("reserve", 8, Some(1), Some(1), None, None);
+    assert_eq!(acct.audit_sequence() - before, 1);
     let ids = (start + reused..start + total).collect::<Vec<_>>();
     let mut claim_writes = 0u64;
     for (index, chunk) in ids.chunks(4096).enumerate() {
@@ -1230,6 +1240,7 @@ fn publish_shape(
     }
     let chunks_before =
         acct.fixture(json!({"action": "query", "sql": "SELECT COUNT(*) AS n FROM v3_set_chunks"}));
+    let before = acct.audit_sequence();
     let committed = measure(acct, &format!("{label} commit"), || {
         acct.publish(Request::Commit {
             pub_id: Hex([pub_id; 16]),
@@ -1240,6 +1251,7 @@ fn publish_shape(
         })
     });
     let batches = u64::from(new_ids).div_ceil(4096);
+    assert_eq!(acct.audit_sequence() - before, 1 + batches);
     let batch_reads = committed.trace["reads_by_statement_calls_rows"].as_object().unwrap().iter()
         .filter(|(sql, _)| sql.starts_with("SELECT claims AS payload FROM v3_claim_batches WHERE domain=? AND owner=? AND seq_key=?"))
         .map(|(_, value)| value[0].as_u64().unwrap()).sum::<u64>();
@@ -1269,7 +1281,8 @@ fn publish_shape(
     // Each batch transition maintains its state/expiry index for settlement.
     // The entry-floor upsert now maintains two partial indexes in place of
     // rewriting the one unindexed legacy BLOB. This shape captures one entry.
-    let commit_writes = 19 + FLOOR_INDEX_WRITES + 2 * batches + begin.page_count + set_pages;
+    // Audit invalidation writes once for the reservation and once per named batch.
+    let commit_writes = 20 + FLOOR_INDEX_WRITES + 3 * batches + begin.page_count + set_pages;
     committed.gate(
         "commit+mirror",
         commit_writes,
@@ -1314,10 +1327,11 @@ fn publish_shape(
     // Indexed reservation/batch/generation upserts and retention of the
     // terminal expiry task contribute the fixed and per-batch costs above.
     // Each declaration page is inserted and deleted; only byte-sized
-    // SetStore pages vary with the closure size.
+    // SetStore pages vary with the closure size. Audit invalidation adds two
+    // reservation writes plus one write for each claim/naming transition.
     assert_eq!(
         total_writes,
-        27 + FLOOR_INDEX_WRITES + 11 * batches + 2 * begin.page_count + set_pages
+        29 + FLOOR_INDEX_WRITES + 14 * batches + 2 * begin.page_count + set_pages
     );
     say(format!(
         "COST_PUBLISH {label} closure={total} new={new_ids} pages={} W={total_writes} commit_body={}",
@@ -1570,10 +1584,10 @@ fn v3_cost_cells_and_closure_read_bound() {
     s1.fixture(json!({"action": "init"}));
     s1.fixture(json!({"action": "inflight_deletions", "start": 4_000_000_000u32, "batches": 2, "members": 1000}));
     let (s1_writes, _, _, _) = publish_shape(&s1, "s1", 3, 6, 1_000_000, 49_000, 8_000);
-    // Two 4,096-object batches pay the indexed upserts and terminal expiry
-    // task upsert budgeted by publish_shape; reused objects add only set pages.
+    // The 8,000 new objects need two claim batches. Budget their indexed
+    // upserts and audit sequence writes; reused IDs still add only set pages.
     assert!(
-        s1_writes <= 60 + FLOOR_INDEX_WRITES,
+        s1_writes <= 68 + FLOOR_INDEX_WRITES,
         "S1 writes={s1_writes}, above the publish budget"
     );
     say(format!(
@@ -1743,9 +1757,13 @@ fn resolution_cell(acct: &Acct, live: u32) -> Cell {
         0,
     );
     acct.offset(60_000 + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS + 1000);
+    let before = acct.audit_sequence();
     let expired = acct.run("PublishExpiry");
     assert_eq!(expired.status(), 200, "{}", expired.text().unwrap());
+    assert_eq!(acct.audit_sequence() - before, 2);
+    let before = acct.audit_sequence();
     let cell = measure(acct, "ResolveAbandoned100", || acct.run("ResolveAbandoned"));
+    assert_eq!(acct.audit_sequence() - before, 1);
     assert_eq!(
         serde_json::from_str::<Value>(&cell.body).unwrap()["heads"],
         100
@@ -1758,7 +1776,8 @@ fn resolution_cell(acct: &Acct, live: u32) -> Cell {
     // The retry deadline UPDATE adds 3 writes; the finish UPDATE replaces
     // the old rearm. The batch upsert's expiry index adds 1, the uncharged
     // insert's two indexes add 2, and updating uncharged_deadline adds 1.
-    cell.gate("ResolveAbandoned100", 14, Some(1), None, None, Some(100));
+    // The batch's transition also advances the audit sequence once.
+    cell.gate("ResolveAbandoned100", 15, Some(1), None, None, Some(100));
     // Account fences add five reads: backup_wiping (1), register (2), and
     // incarnation (2). Indexed MIN(expires_at) and resolving-key lookup
     // add 4 + 1; uncharged_deadline adds 2 and predecessor/first/next-chunk
@@ -2087,9 +2106,11 @@ fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
         },
     })
     .unwrap();
+    let before = acct.audit_sequence();
     let claim = measure(acct, &format!("session claim/{live}"), || {
         acct.post_json("session", &request)
     });
+    assert_eq!(acct.audit_sequence() - before, 1);
     let session_wire::Reply::Claimed {
         batch_id,
         expires_at,
@@ -2171,9 +2192,11 @@ fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
 fn session_cycle(acct: &Acct, live: u32) -> Cell {
     let (mut cells, request) = session_candidate(acct, live);
     let (instance, session) = (CANDIDATE_INSTANCE, CANDIDATE_SESSION);
+    let before = acct.audit_sequence();
     cells.push(measure(acct, &format!("session CAS/{live}"), || {
         acct.post_json("session", &request)
     }));
+    assert_eq!(acct.audit_sequence() - before, 1);
     let cycle = total(&format!("session flush/{live}"), &cells);
     // Claim writes the state-indexed batch, directory, registers and
     // four tasks. CAS writes two set pages, the container, registers, indexed
@@ -2388,11 +2411,12 @@ fn v3_cost_session_flush_and_idle_day() {
     // writes). Five bounded sweep pages update retry/next deadlines, cursor
     // and mark state and remove temporary state (51). Terminal reservation
     // pruning stays scheduled through two expiry deadline updates (6);
-    // index expiry deletes one task (1). At $1 per million writes, 233 per
+    // index expiry deletes one task (1). Removing two named batches at scan
+    // completion advances the audit sequence twice. At $1 per million writes, 235 per
     // idle day is about $0.007 per month. No container flushes occur.
     idle.gate(
         "idle day including cleanup",
-        233,
+        235,
         None,
         None,
         Some(2),

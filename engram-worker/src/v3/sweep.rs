@@ -44,9 +44,13 @@ const OWNER_TABLES: &[(u8, &str)] = &[
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AuditFence {
+    // Keep the old fields readable during rollback. New snapshots use an
+    // impossible reservation count so the old Worker skips their audit.
     reservations: u64,
     batches: u64,
     open: u64,
+    #[serde(default)]
+    mutation_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,26 +229,43 @@ fn fresh(account: &EngramAccountDo, now: u64) -> u64 {
 }
 fn fence<B: SqlBackend>(rows: &SqlRows<B>) -> R<AuditFence> {
     #[derive(Deserialize)]
-    struct Count {
-        n: u64,
+    struct Snapshot {
+        mutation_seq: u64,
+        open: u64,
     }
-    let count = |sql| -> R<u64> {
-        Ok(query::<_, Count>(rows, sql, &[])?
-            .first()
-            .ok_or_else(|| error("set_corrupt"))?
-            .n)
-    };
+    let f = query::<_, Snapshot>(rows,
+        "SELECT audit_mutation_seq AS mutation_seq,
+            EXISTS(SELECT 1 FROM v3_reservations INDEXED BY v3_reservations_state_expires_at WHERE state=0)
+            OR EXISTS(SELECT 1 FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_expires_at WHERE state IN (0,2)) AS open
+         FROM v2_registers WHERE id=1", &[])?
+        .pop().ok_or_else(|| error("set_corrupt"))?;
     Ok(AuditFence {
-        reservations: count("SELECT COUNT(*) AS n FROM v3_reservations")?,
-        batches: count("SELECT COUNT(*) AS n FROM v3_claim_batches")?,
-        open: count("SELECT (SELECT COUNT(*) FROM v3_reservations WHERE state=0)+(SELECT COUNT(*) FROM v3_claim_batches WHERE state IN (0,2)) AS n")?,
+        reservations: u64::MAX,
+        batches: 0,
+        open: f.open,
+        mutation_seq: Some(f.mutation_seq),
     })
 }
 fn audit_observe<B: SqlBackend>(rows: &SqlRows<B>, p: &mut Progress) -> R<()> {
-    // Closed reservation and claim-batch rows survive until scan completion.
-    // A changed row count therefore detects a reservation or claim batch that
-    // was created and closed while the listing request was suspended.
-    p.audit_ok &= p.audit_fence == fence(rows)? && p.audit_fence.open == 0;
+    if p.audit_ok {
+        // A reservation or claim batch can open and close while an R2
+        // listing is in flight. Either mutation invalidates the comparison.
+        p.audit_ok = if let Some(expected) = p.audit_fence.mutation_seq {
+            #[derive(Deserialize)]
+            struct Sequence {
+                audit_mutation_seq: u64,
+            }
+            query::<_, Sequence>(
+                rows,
+                "SELECT audit_mutation_seq FROM v2_registers WHERE id=1",
+                &[],
+            )?
+            .first()
+            .is_some_and(|row| row.audit_mutation_seq == expected)
+        } else {
+            false
+        };
+    }
     Ok(())
 }
 fn halt<B: SqlBackend>(rows: &SqlRows<B>, reason: &str, now: u64) -> R<()> {

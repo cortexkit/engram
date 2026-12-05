@@ -39,6 +39,8 @@ const ADD_CLAIM_HIGH_WATER: &str =
     "ALTER TABLE v2_registers ADD COLUMN claim_expiry_high_water INTEGER NOT NULL DEFAULT 0";
 const ADD_PRUNE_SEED: &str =
     "ALTER TABLE v2_registers ADD COLUMN reservation_prune_seeded INTEGER NOT NULL DEFAULT 1";
+const ADD_AUDIT_MUTATION_SEQ: &str =
+    "ALTER TABLE v2_registers ADD COLUMN audit_mutation_seq INTEGER NOT NULL DEFAULT 0";
 
 fn schema_error(error: Refusal) -> RowsError {
     RowsError::Storage(format!("claim schema: {}", error.code()))
@@ -103,7 +105,7 @@ pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> 
     for sql in super::super::sessions::SCHEMA {
         store.exec(sql, &[]).map_err(schema_error)?;
     }
-    Ok(())
+    prepare_audit_schema(&store).map_err(schema_error)
 }
 
 pub(super) fn prepare_claim_schema<B: SqlBackend>(
@@ -166,7 +168,46 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
             })
             .map_err(schema_error)?;
     }
-    Ok(())
+    prepare_audit_schema(&store).map_err(schema_error)
+}
+
+fn prepare_audit_schema<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
+    // Resolve the column without reading the full register schema on genesis.
+    match store.rows.counting().query_typed::<serde::de::IgnoredAny>(
+        "SELECT audit_mutation_seq FROM v2_registers LIMIT 0",
+        &[],
+    ) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.contains("no such column: audit_mutation_seq") => {}
+        Err(error) => return Err(storage_error(error)),
+    }
+    // Install the sequence and its writers together. Triggers also see writes
+    // made by an older Worker if the deployment is rolled back.
+    store.transaction(|| {
+        store.exec(ADD_AUDIT_MUTATION_SEQ, &[])?;
+        for table in ["v3_reservations", "v3_claim_batches"] {
+            for operation in ["INSERT", "UPDATE", "DELETE"] {
+                // Backup wipe accounts for its bounded delete page once. A
+                // full purge deletes the register before these rows. The
+                // register's transition to purging already advances the fence.
+                let guard = if operation == "DELETE" {
+                    "WHEN (SELECT backup_wiping FROM v2_registers WHERE id=1)=0"
+                } else {
+                    ""
+                };
+                store.exec(&format!(
+                    "CREATE TRIGGER {table}_audit_{operation} AFTER {operation} ON {table} {guard}
+                     BEGIN UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1; END"
+                ), &[])?;
+            }
+        }
+        store.exec(
+            "CREATE TRIGGER v2_registers_audit_purge AFTER UPDATE OF purging ON v2_registers
+             WHEN OLD.purging=0 AND NEW.purging=1
+             BEGIN UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1; END",
+            &[],
+        )
+    })
 }
 
 fn has_column<B: SqlBackend>(store: &SqlStore<'_, B>, table: &str, column: &str) -> Result<bool> {

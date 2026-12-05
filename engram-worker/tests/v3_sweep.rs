@@ -386,6 +386,37 @@ fn v3_sweep_invalid_chunk_halts() {
 }
 
 #[test]
+fn v3_sweep_audit_reads_are_independent_of_claim_history() {
+    let scan_reads = |count| {
+        let (_h, t) = setup();
+        t.object(t.key(ID), vec![1; 7]);
+        t.fixture(json!({"action":"step_limit","steps":1}));
+        t.run("Mark");
+        t.fixture(json!({"action":"retained_batches","count":count}));
+        let response = t.phase("Scan");
+        expect(&response, 200);
+        response.headers["x-engram-rows-read"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert_eq!(scan_reads(1_000), scan_reads(1));
+}
+
+#[test]
+fn v3_sweep_audit_rejects_claim_opened_and_removed_between_pages() {
+    let (_h, t) = setup();
+    t.run("Mark");
+    t.sql("INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(0,x'01',x'02',zeroblob(16),zeroblob(16),0,1,0,x'',x'',0)");
+    t.sql("DELETE FROM v3_claim_batches WHERE owner=x'01'");
+    t.run("Scan");
+    let p = &t.inspect()["progress"];
+    assert_eq!(p["audit_ok"], false);
+    assert_eq!(p["audit"], Value::Null);
+}
+
+#[test]
 fn v3_sweep_quota_audit_reports_delta_and_excludes_uncharged() {
     let (_h, t) = setup();
     t.object(t.key(ID), vec![1; 7]);
