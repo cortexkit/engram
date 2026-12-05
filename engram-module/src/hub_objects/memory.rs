@@ -194,13 +194,19 @@ impl MemoryHubObjects {
 
 #[async_trait]
 impl HubObjects for MemoryHubObjects {
-    async fn publish_chunk(&self, token: &RecordedToken, bytes: Vec<u8>) -> Result<(), HubError> {
+    async fn queue_chunk(
+        &self,
+        token: &RecordedToken,
+        bytes: Vec<u8>,
+    ) -> Result<ChunkAck, HubError> {
         let token = token.0.clone();
+        let len = bytes.len() as u64;
         self.step(Operation::Chunk, move |state| {
             state.chunks.entry(token).or_default().push(bytes);
             Ok(())
         })
-        .await
+        .await?;
+        Ok(Box::pin(std::future::ready(Ok(len))))
     }
 
     async fn publish_meta(

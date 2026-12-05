@@ -422,13 +422,27 @@ async fn write_object(
     let mut writer = ObjectWriter::begin(hub, name.clone(), |name, token| {
         gate(store.record_hub_source_token(id, name, token.as_str())?)
     })?;
-    for frame in frames {
-        let frame = frame?;
-        gate(store.hub_source_upload_pending(id)?)?;
-        let len = frame.len() as u64;
-        writer.write_chunk(frame).await?;
-        gate(store.record_hub_source_chunk(id, &name, len)?)?;
+    let record_ack = |ack: Result<u64, HubError>| -> UploadResult<()> {
+        gate(store.record_hub_source_chunk(id, &name, ack?)?)
+    };
+    let mut result = async {
+        for frame in frames {
+            if writer.window_full() {
+                record_ack(writer.acknowledge_next().await.expect("full chunk window"))?;
+            }
+            gate(store.hub_source_upload_pending(id)?)?;
+            writer.queue_chunk(frame?).await?;
+        }
+        Ok(())
     }
+    .await;
+    // Let issued publishes settle before the driver allows deletion of this
+    // token's chunks. An error stops dispatch, but later frames can still land.
+    while let Some(ack) = writer.acknowledge_next().await {
+        let recorded = record_ack(ack);
+        result = result.and(recorded);
+    }
+    result?;
     gate(store.hub_source_upload_pending(id)?)?;
     writer.finish().await?;
     gate(store.complete_hub_source_object(id, &name)?)

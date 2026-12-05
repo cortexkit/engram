@@ -334,7 +334,13 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
     let status = source_status(store, ID).unwrap();
     assert_eq!(status["state"], "failed", "{status}");
     assert_eq!(status["failure"]["code"], code, "{status}");
-    assert_eq!(status["upload"]["bytes"], FRAME_WIRE_LEN, "{status}");
+    let accepted = match interrupt {
+        // The small last frame fits after the second full frame is refused.
+        // Both belong to the same incomplete object and its recorded token.
+        Interrupt::DiscardNew => FRAME_WIRE_LEN + 19 + FRAME_WIRE_LEN - FRAME_PLAIN_LEN,
+        Interrupt::LostConnection => FRAME_WIRE_LEN,
+    };
+    assert_eq!(status["upload"]["bytes"], accepted, "{status}");
     let deletes = store.hub_outstanding_deletes().unwrap();
     assert_eq!(deletes.len(), 1);
     assert_eq!(deletes[0].chunk_token, token.as_str());

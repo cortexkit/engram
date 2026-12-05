@@ -12,6 +12,46 @@ pub(super) const SESSION: [u8; 16] = [3; 16];
 pub(super) const ID: [u8; 16] = [4; 16];
 pub(super) const A: &str = "reserved:a";
 
+#[tokio::test]
+async fn delayed_hub_acks_fill_but_do_not_exceed_the_upload_window() {
+    use crate::hub_objects::tests::nats::{create_ready_stream, cuts_config, Federation};
+    use futures_util::StreamExt;
+
+    let federation = Federation::launch().await;
+    let (client, _) = federation.engram().await;
+    let _stream = create_ready_stream(&federation.admin, &client, cuts_config()).await;
+    let hub = NatsHubObjects::direct(client);
+    let probe = hub.delay_chunk_acks();
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    seal(&state, ID, &[]).unwrap();
+    let name = format!("{}/manifest", crate::hex16(&ID));
+
+    write_object(
+        store,
+        &hub,
+        ID,
+        name.clone(),
+        (0..17).map(|i| Ok(vec![i; FRAME_WIRE_LEN])),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(probe.peak(), 8, "peak outstanding publish acknowledgements");
+    let mut object = hub.get(&name).await.unwrap();
+    for i in 0..17 {
+        assert_eq!(
+            object.chunks.next().await.unwrap().unwrap(),
+            vec![i; FRAME_WIRE_LEN]
+        );
+    }
+    assert!(object.chunks.next().await.is_none());
+    assert_eq!(
+        source_status(store, ID).unwrap()["upload"]["bytes"],
+        17 * FRAME_WIRE_LEN
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn s14_delete_pass_backoff_doubles_caps_and_resets() {
     let wake = Arc::new(Notify::new());

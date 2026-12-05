@@ -546,10 +546,17 @@ async fn import_stream(
         spool::Spool::create(context.root, job_id, download.size(), &context.free_space)?;
     let mut opener = FrameOpener::new(key, &frame_id, ObjectIndex::Stream(index));
     let mut running = item.running_at_floor()?;
-    while let Some((wire, last)) = cancellable(cancel, download.next()).await?? {
-        live(store, job_id)?;
-        running.update(&opener.open_frame(&wire, last)?);
-        spool::write_frame(&mut file, &wire).await?;
+    let mut frame = cancellable(cancel, download.next()).await??;
+    while let Some((wire, last)) = frame {
+        // Start one ordered read while verifying and writing the previous
+        // frame. The next sequence is known only after its predecessor lands.
+        let next = async { cancellable(cancel, download.next()).await? };
+        let write = async {
+            live(store, job_id)?;
+            running.update(&opener.open_frame(&wire, last)?);
+            spool::write_frame(&mut file, &wire).await
+        };
+        (frame, ()) = tokio::try_join!(biased; next, write)?;
     }
     opener.finish()?;
     if running.len() != item.end_offset || running.finish() != item.digest {

@@ -84,6 +84,7 @@ worker_runtime_skips() {
 # Cargo directly still requires the binary; the Rust tests never skip.
 nats_runtime_skips() {
   for skip in \
+    hub_cut_jobs::tests::delayed_hub_acks_fill_but_do_not_exceed_the_upload_window \
     hub_cut_jobs::tests::real_nats::discard_new_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
     hub_cut_jobs::tests::real_nats::engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete \
     hub_cut_jobs::tests::real_nats::hub_upload_reports_client_payload_limit_distinctly_from_store_full \
