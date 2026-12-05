@@ -397,8 +397,10 @@ pub(in crate::v3) async fn page<B: SqlBackend + 'static>(
     }
     let mut state = cursor(rows).map_err(worker_error)?;
     let next = if state.remove {
+        crate::do_rows::route("retention-remove");
         remove_page(rows, account, now, state).await
     } else {
+        crate::do_rows::route("retention-advance");
         rows.atomic(|| advance(rows, now, &mut state))
     }
     .map_err(worker_error)?;

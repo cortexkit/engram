@@ -704,6 +704,9 @@ async fn run_inner<B: SqlBackend + 'static>(
         }
     }
     if requested == Some(SweepPhase::Mark) || progress(rows)?.is_none_or(|p| p.finished) {
+        if requested.is_none() {
+            crate::do_rows::route("sweep-mark");
+        }
         begin(rows, now)?;
         return Ok("sweep marked");
     }
@@ -737,8 +740,17 @@ async fn run_inner<B: SqlBackend + 'static>(
                 break;
             }
         }
+        let is_alarm = requested.is_none();
+        if is_alarm {
+            crate::do_rows::route(match p.phase {
+                SweepPhase::Mark => "sweep-mark",
+                SweepPhase::Scan => "sweep-scan",
+                SweepPhase::Delete => "sweep-delete",
+                SweepPhase::Verify => "sweep-orphan-intents",
+            });
+        }
         match p.phase {
-            SweepPhase::Scan => scan_step(rows, account, p, now).await?,
+            SweepPhase::Scan => scan_step(rows, account, p, now, is_alarm).await?,
             SweepPhase::Delete => delete_step(rows, account, p, now).await?,
             SweepPhase::Verify => {
                 orphan_intent_step(rows, account, p, now).await?;
@@ -842,6 +854,7 @@ async fn scan_step<B: SqlBackend + 'static>(
     account: &EngramAccountDo,
     mut p: Progress,
     now: u64,
+    is_alarm: bool,
 ) -> R<()> {
     let store = SqlStore::new(rows).map_err(core)?;
     let prefix = prefix(rows)?;
@@ -945,6 +958,9 @@ async fn scan_step<B: SqlBackend + 'static>(
     let range_end = candidates.last().map(|c| c.object.id);
     let missing = decide::missing_from(&store, candidates).map_err(core)?;
     if let Some(c) = missing.into_iter().next() {
+        if is_alarm {
+            crate::do_rows::route("sweep-scan-confirm-missing");
+        }
         let object = bucket
             .head(format!("{prefix}{}", crate::hex(&c.object.id)))
             .await
@@ -980,6 +996,9 @@ async fn scan_step<B: SqlBackend + 'static>(
         return save(rows, &p, now);
     }
     if let Some(d) = store.deletion_page(p.verified_after, true).map_err(core)? {
+        if is_alarm {
+            crate::do_rows::route("sweep-scan-verify-history");
+        }
         if d.members.len() > 1000 {
             return Err(error("set_corrupt"));
         }
@@ -1050,6 +1069,9 @@ async fn scan_step<B: SqlBackend + 'static>(
             save(rows, &p, now)
         })?;
         return Ok(());
+    }
+    if is_alarm {
+        crate::do_rows::route("sweep-scan-complete");
     }
     let orphan_set_counts = rows.atomic(|| {
         audit_observe(rows, &mut p)?;

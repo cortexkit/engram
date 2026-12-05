@@ -1257,6 +1257,38 @@ fn v3_sweep_meters_intent_replay_get() {
 }
 
 #[test]
+fn account_alarm_logs_the_sweep_task_and_executed_phase() {
+    let (h, t) = setup();
+    let now = t.now();
+    expect(&t.hook(json!({"operation":"freeze_clock","now":now})), 200);
+    t.sql("DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind<>110");
+    t.sql(format!("UPDATE v2_tasks SET deadline={now} WHERE kind=110"));
+    for _ in 0..6 {
+        let response = t
+            .client
+            .post_v2(
+                t.account,
+                "test-usage",
+                &json!({"op":"account_alarm"}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        expect(&response, 200);
+        if t.inspect()["progress"]["list_steps"].as_u64().unwrap_or(0) != 0 {
+            break;
+        }
+    }
+    assert_eq!(t.inspect()["progress"]["list_steps"], 1);
+    let logs = h.logs().replace("\\\"", "\"");
+    for route in ["sweep-mark", "sweep-scan"] {
+        assert!(
+            logs.contains(&format!("\"kind\":\"alarm\",\"route\":\"{route}\"")),
+            "missing alarm row log for {route}"
+        );
+    }
+}
+
+#[test]
 fn v3_sweep_d2_orphan_index_waits_for_completed_scan() {
     let (_h, t) = setup();
     t.fixture(json!({"action":"session_index","live":false}));
