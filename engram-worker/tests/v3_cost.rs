@@ -1824,6 +1824,51 @@ fn query_alarm_usage(acct: &Acct) -> Value {
 }
 
 #[test]
+fn session_index_expiry_reads_are_keyed() {
+    let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    let mut reads = Vec::new();
+    for (account, extra) in [(0xc1, 0), (0xc2, 5_000), (0xc3, 13_431)] {
+        let acct = open(&h, [account; 16], [account; 32]);
+        acct.fixture(json!({"action":"init"}));
+        acct.fixture(json!({"action":"session_index","live":true}));
+        let now = acct.fixture(json!({"action":"inspect"}))["now"]
+            .as_u64()
+            .unwrap();
+        if extra != 0 {
+            acct.fixture(json!({"action":"sql","sql":format!(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{extra}) \
+                 INSERT INTO v3_session_indexes SELECT CAST(printf('%016x',i) AS BLOB),session_ref,declared_at,payload \
+                 FROM v3_session_indexes CROSS JOIN n"
+            )}));
+        }
+        let index = hex_of(&[0xdd; 16]);
+        acct.fixture(json!({"action":"sql","sql":format!(
+            "INSERT INTO v3_session_indexes SELECT x'{index}',session_ref,{}, \
+             CAST(json_set(CAST(payload AS TEXT),'$.finalized',json('false')) AS BLOB) \
+             FROM v3_session_indexes LIMIT 1", now - 86_400_000
+        )}));
+        acct.fixture(json!({"action":"sql","sql":format!(
+            "INSERT INTO v2_tasks VALUES (121,'{index}','null',{now})"
+        )}));
+        let response = acct.run("IndexExpiry");
+        let read = header_u64(&response, "x-engram-rows-read").expect("read counter");
+        let status = response.status();
+        assert_eq!(status, 200, "{}", response.text().unwrap());
+        let counts = acct.fixture(json!({"action":"query","sql":format!(
+            "SELECT COUNT(*) AS remaining, SUM(index_id=x'{index}') AS expired FROM v3_session_indexes"
+        )}));
+        assert_eq!(counts[0]["remaining"], extra + 1);
+        assert_eq!(counts[0]["expired"], 0);
+        reads.push(read);
+    }
+    assert_eq!(
+        reads,
+        vec![reads[0]; 3],
+        "history must not add expiry reads"
+    );
+}
+
+#[test]
 fn alarm_session_expiry_precedes_unfinished_sweep() {
     let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
     for (id, batch, index, expiry_offset) in [
@@ -1918,14 +1963,16 @@ fn alarm_failed_session_expiry_yields_to_due_retention() {
     acct.fixture(
         json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 98 AND 129"}),
     );
-    // A corrupt index payload makes expiry fail after processing its task rows.
+    // The due index's corrupt payload rolls back processing of the due claim
+    // task in the same alarm attempt.
     acct.fixture(json!({"action":"sql","sql":"INSERT INTO v3_session_indexes(index_id,session_ref,declared_at,payload) VALUES(zeroblob(16),zeroblob(16),0,x'00')"}));
     let cursor = json!({"session_ref":hex_of(&[1; 16]),"client_key":hex_of(&[2; 16])});
     let future = now + 120_000;
+    let index = hex_of(&[0; 16]);
     acct.fixture(json!({"action":"sql","sql":format!(
         "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES \
          (100,'',NULL,{now}),(120,'due','{cursor}',{now}), \
-         (121,'due','null',{now}),(121,'future','null',{future})"
+          (121,'{index}','null',{now}),(121,'future','null',{future})"
     )}));
 
     let failed = acct.post_json(
@@ -1943,7 +1990,7 @@ fn alarm_failed_session_expiry_yields_to_due_retention() {
         deadlines,
         json!([
             {"kind":120,"task_key":"due","deadline":now + 60_000},
-            {"kind":121,"task_key":"due","deadline":now + 60_000},
+            {"kind":121,"task_key":index,"deadline":now + 60_000},
             {"kind":121,"task_key":"future","deadline":future}
         ])
     );

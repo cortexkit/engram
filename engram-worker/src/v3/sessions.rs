@@ -882,17 +882,63 @@ pub(crate) fn index_cleanup<B: SqlBackend>(
                     let b = store.owner_batches(Domain::Session,m.session_ref.0)?.into_iter().find(|b| b.batch_id == m.index.batch_id.0);
                     b.is_none_or(|b| b.claims.iter().position(|c| c.object_id == id).is_some_and(|p| b.settlements.get(p).is_some_and(|s| *s != Settlement::Pending)))
                 } else { false };
-                if remove {
-                    SetStore::prepared(rows).delete_set(OwnerKey::index(id))?;
-                    exec(rows,"DELETE FROM v3_index_sets WHERE index_id=?", &[blob(id)])?;
-                    exec(rows,"DELETE FROM v3_session_index_chunks WHERE index_id=?", &[blob(id)])?;
-                    exec(rows,"DELETE FROM v3_session_indexes WHERE index_id=?", &[blob(id)])?;
-                }
+                if remove { remove_index(rows, id)?; }
             }
             if page.len() < PAGE { return Ok(()); }
             cursor = page.last().ok_or(Refusal::SetCorrupt)?.index_id.clone();
         }
     })
+}
+
+fn remove_index<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
+    SetStore::prepared(rows).delete_set(OwnerKey::index(id))?;
+    exec(
+        rows,
+        "DELETE FROM v3_index_sets WHERE index_id=?",
+        &[blob(id)],
+    )?;
+    exec(
+        rows,
+        "DELETE FROM v3_session_index_chunks WHERE index_id=?",
+        &[blob(id)],
+    )?;
+    exec(
+        rows,
+        "DELETE FROM v3_session_indexes WHERE index_id=?",
+        &[blob(id)],
+    )
+}
+
+/// A stale deadline must not remove a newer declaration under the same key.
+fn expire_index<B: SqlBackend>(rows: &SqlRows<B>, key: &str, now: u64) -> Decision<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Declaration {
+        declared_at: u64,
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    }
+    let id = crate::decode_hex::<16>(key).ok_or(Refusal::SetCorrupt)?;
+    let Some(row) = query::<_, Declaration>(
+        rows,
+        "SELECT declared_at,payload FROM v3_session_indexes WHERE index_id=?",
+        &[blob(id)],
+    )?
+    .pop() else {
+        return Ok(None);
+    };
+    let meta: IndexMeta = serde_json::from_slice(&row.payload).map_err(storage_error)?;
+    if meta.finalized {
+        return Ok(None);
+    }
+    let deadline = row
+        .declared_at
+        .checked_add(DAY)
+        .ok_or(Refusal::SetCorrupt)?;
+    if deadline > now {
+        return Ok(Some(deadline));
+    }
+    remove_index(rows, id)?;
+    Ok(None)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -925,7 +971,7 @@ struct ExpiryTask {
     task_key: String,
     cursor: Option<String>,
 }
-fn expire_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
+pub(super) fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
     let store = SqlStore::new(rows)?;
     store.transaction(|| {
         let tasks = query::<_,ExpiryTask>(rows,"SELECT kind,task_key,cursor FROM v2_tasks WHERE kind IN (?,?) AND deadline<=? ORDER BY deadline,kind,task_key LIMIT 256", &[SESSION_BATCH_EXPIRY.into(),SESSION_INDEX_EXPIRY.into(),number(now)?])?;
@@ -945,25 +991,19 @@ fn expire_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
                         }
                     }
                 }
-                // The alarm cleans all expired declarations once after this
-                // page, rather than re-reading the directory for every task.
-                SESSION_INDEX_EXPIRY => {},
+                SESSION_INDEX_EXPIRY => {
+                    if let Some(deadline) = expire_index(rows, &task.task_key, now)? {
+                        exec(rows,"UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=?",
+                            &[number(deadline)?, SESSION_INDEX_EXPIRY.into(), task.task_key.into()])?;
+                        continue;
+                    }
+                },
                 _ => return Err(Refusal::SetCorrupt),
             }
             exec(rows,"DELETE FROM v2_tasks WHERE kind=? AND task_key=?", &[SqlParam::Integer(task.kind),SqlParam::Text(task.task_key)])?;
         }
         Ok(())
     })
-}
-
-pub(super) fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
-    // Keep the index deadlines available for retry if declaration cleanup fails.
-    rows.counting()
-        .atomic(|| {
-            expire_tasks(rows, now)?;
-            index_cleanup(rows, now, false)
-        })
-        .map_err(storage_error)?
 }
 
 #[cfg(test)]
@@ -1897,9 +1937,22 @@ mod tests {
             &[blob(INDEX), blob(OWNER)],
         )
         .unwrap();
+        schedule(
+            &rows,
+            SESSION_INDEX_EXPIRY,
+            crate::hex(&INDEX),
+            expiry,
+            serde_json::Value::Null,
+        )
+        .unwrap();
         assert!(expiry_page(&rows, expiry).is_err());
         assert_eq!(s.batch(b.key).unwrap().unwrap().state, BatchState::Open);
-        exec(&rows, "DELETE FROM v3_session_indexes", &[]).unwrap();
+        exec(
+            &rows,
+            "DELETE FROM v2_tasks WHERE kind=?",
+            &[SESSION_INDEX_EXPIRY.into()],
+        )
+        .unwrap();
         expiry_page(&rows, expiry).unwrap();
         assert_eq!(
             s.batch(b.key).unwrap().unwrap().state,
