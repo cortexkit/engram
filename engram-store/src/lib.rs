@@ -3407,14 +3407,17 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Unix seconds of the most recent recorded generation (0 = never)
-    /// — the scheduler's last-full-capture input.
+    /// Unix seconds of the newest completed generation by device sequence
+    /// (0 = never). Wall time may go backward between captures.
     pub fn latest_capture_unix(&self) -> Result<u64, EngramStoreError> {
         let v = self.inner.with_conn(|conn| {
             Ok(conn
-                .query_row("SELECT MAX(created_at) FROM generations", [], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })?
+                .query_row(
+                    "SELECT created_at FROM generations ORDER BY device_seq DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
                 .unwrap_or(0) as u64)
         })?;
         Ok(v)

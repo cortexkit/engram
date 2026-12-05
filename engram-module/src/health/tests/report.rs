@@ -1,6 +1,51 @@
 use crate::test_support::*;
 use crate::*;
 
+#[test]
+fn a_newer_capture_with_corrected_time_stops_catchup() {
+    let _kdf_slot = kdf();
+    let (path, state, first) = staged_local_publication();
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    db.execute(
+        "UPDATE generations SET created_at=unixepoch()+86400 WHERE device_seq=?1",
+        [i64::try_from(first.device_seq).unwrap()],
+    )
+    .unwrap();
+    let store = state.store.as_ref().unwrap();
+    let scheduler_would_capture = || {
+        let last = store.latest_capture_unix().unwrap() * 1000;
+        let inputs = engram_core::scheduler::SchedulerInputs {
+            now_ms: u64::try_from(unix_now_secs()).unwrap() * 1000,
+            last_full_capture_ms: last,
+            last_any_capture_ms: last,
+            ..due_capture_inputs()
+        };
+        prepare_scheduler_capture(&state, &inputs, |_| json!({})).is_some()
+    };
+    assert!(
+        scheduler_would_capture(),
+        "a future row warrants one catch-up"
+    );
+
+    let reply = state
+        .backup_run_management(&json!({
+            "descriptorPath": path.join("capture-catalog.json"),
+            "sourceRoot": path.join("capture-source"),
+            "captureOnly": true,
+        }))
+        .unwrap();
+    assert!(reply["generation"].as_u64().unwrap() > first.device_seq);
+    assert!(
+        !scheduler_would_capture(),
+        "a completed catch-up must supersede the future-dated row"
+    );
+    assert_eq!(state.status(&json!({}))["staleness"], "fresh");
+
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[tokio::test]
 async fn health_check_returns_store_backed_state() {
     let _kdf_slot = crate::test_support::kdf();
