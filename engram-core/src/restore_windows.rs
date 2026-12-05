@@ -6,7 +6,8 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
         CreateFileW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceW,
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     },
 };
 
@@ -19,16 +20,16 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(value)
 }
 
-pub(crate) fn probe(path: &Path) -> Result<(), (std::path::PathBuf, io::Error)> {
-    fn visit(path: &Path) -> io::Result<()> {
+pub(crate) fn probe(path: &Path, single_file: bool) -> Result<(), (std::path::PathBuf, io::Error)> {
+    fn visit(path: &Path, share: u32) -> io::Result<()> {
         let name = wide(path)?;
-        // SAFETY: name is terminated and live. DELETE with no sharing tests the
-        // exclusion needed to rename an entry root; OPEN_REPARSE_POINT avoids following.
+        // SAFETY: name is terminated and live. OPEN_REPARSE_POINT avoids
+        // following a link in the final component.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
                 DELETE,
-                0,
+                share,
                 std::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -48,11 +49,19 @@ pub(crate) fn probe(path: &Path) -> Result<(), (std::path::PathBuf, io::Error)> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err((path.into(), error)),
     };
-    visit(path).map_err(|error| (path.into(), error))?;
+    // A single-file rename is compatible with readers that grant delete
+    // sharing. Moving a tree retains the conservative exclusive checks for
+    // its root and all descendants.
+    let share = if single_file && metadata.is_file() && !crate::native_paths::is_link(&metadata) {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    } else {
+        0
+    };
+    visit(path, share).map_err(|error| (path.into(), error))?;
     if metadata.is_dir() && !crate::native_paths::is_link(&metadata) {
         for child in fs::read_dir(path).map_err(|error| (path.into(), error))? {
             let child = child.map_err(|error| (path.into(), error))?;
-            probe(&child.path())?;
+            probe(&child.path(), false)?;
         }
     }
     Ok(())

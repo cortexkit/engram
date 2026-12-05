@@ -1951,8 +1951,9 @@ impl RestoreRun<'_> {
                 "existing absence metadata must be recovered before another install".into(),
             ));
         }
+        let file_target = crate::repo_backup::file_basename(entry_id).is_some();
         #[cfg(windows)]
-        if let Err((path, source)) = crate::restore_windows::probe(&live) {
+        if let Err((path, source)) = crate::restore_windows::probe(&live, file_target) {
             return Err(if source.raw_os_error() == Some(32) {
                 RestoreError::TargetInUse {
                     path: live.clone(),
@@ -1993,7 +1994,7 @@ impl RestoreRun<'_> {
             }
             let original_was_absent = match fs::metadata(&live) {
                 Ok(metadata)
-                    if (if crate::repo_backup::file_basename(entry_id).is_some() {
+                    if (if file_target {
                         metadata.is_file()
                     } else {
                         metadata.is_dir()
@@ -2107,7 +2108,7 @@ impl RestoreRun<'_> {
                     let sharing = source.raw_os_error() == Some(32)
                         || (source.raw_os_error() == Some(5)
                             && fs::symlink_metadata(&live).is_ok_and(|metadata| metadata.is_dir())
-                            && crate::restore_windows::probe(&live)
+                            && crate::restore_windows::probe(&live, false)
                                 .is_err_and(|(_, source)| source.raw_os_error() == Some(32)));
                     if sharing {
                         return Err(RestoreError::TargetInUse {

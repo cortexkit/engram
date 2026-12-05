@@ -458,6 +458,60 @@ fn handle_opened_after_probe_rolls_back_before_target_in_use() {
 }
 
 #[test]
+fn file_target_probe_accepts_a_delete_sharing_reader() {
+    restore_file_with_reader(7, true);
+}
+
+#[test]
+fn file_target_probe_refuses_a_reader_without_delete_sharing() {
+    restore_file_with_reader(3, false);
+}
+
+fn restore_file_with_reader(share_mode: u32, should_install: bool) {
+    use std::io::Read as _;
+
+    let base = tempdir("file-target-share");
+    let live = base.join("tool.sh");
+    let id = "repo/2f7265706f/file/746f6f6c2e7368";
+    fs::write(&live, b"original").unwrap();
+    let (item, object) = item_for("tool.sh", b"restored", [37; 16]);
+    let source = MemSource(std::collections::HashMap::from([object]));
+    let run = RestoreRun {
+        work_dir: base.join("scratch"),
+        targets: BTreeMap::from([(id.into(), live.clone())]),
+        scratch_dirs: BTreeMap::new(),
+        source: &source,
+        retain_backup_dir: Some(base.join("copies")),
+        unconsented_backup_dir: None,
+    };
+    let mut journal = MemJournal::default();
+    run.prepare(&[entry(id, vec![item])], &mut journal).unwrap();
+    let plan = run.plan_entry(id).unwrap();
+    let mut handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .open(&live)
+        .unwrap();
+
+    let result = run.install_entry(id, &plan, &mut journal, &|_| Ok(()));
+    if should_install {
+        assert!(result.unwrap().cleanup_error.is_none());
+        assert_eq!(journal.0[id], RestoreState::Committed);
+        assert_eq!(fs::read(&live).unwrap(), b"restored");
+    } else {
+        assert!(matches!(result, Err(RestoreError::TargetInUse { path, .. }) if path == live));
+        assert_eq!(journal.0[id], RestoreState::Prepared);
+        assert_eq!(fs::read(&live).unwrap(), b"original");
+        assert!(!run.undo_root(id).unwrap().exists());
+    }
+    let mut old = Vec::new();
+    handle.read_to_end(&mut old).unwrap();
+    assert_eq!(old, b"original");
+    drop(handle);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn probe_requires_no_sharing_even_for_a_delete_sharing_reader() {
     let base = tempdir("probe-share-delete");
     let held = base.join("held");
@@ -467,11 +521,11 @@ fn probe_requires_no_sharing_even_for_a_delete_sharing_reader() {
         .share_mode(7)
         .open(&held)
         .unwrap();
-    let (path, error) = crate::restore_windows::probe(&base).unwrap_err();
+    let (path, error) = crate::restore_windows::probe(&base, false).unwrap_err();
     assert_eq!(path, held);
     assert_eq!(error.raw_os_error(), Some(32));
     drop(handle);
-    crate::restore_windows::probe(&base).unwrap();
+    crate::restore_windows::probe(&base, false).unwrap();
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -508,7 +562,7 @@ fn junction_probe_never_opens_an_external_descendant() {
         .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
         .open(&outside)
         .unwrap();
-    crate::restore_windows::probe(&live).unwrap();
+    crate::restore_windows::probe(&live, false).unwrap();
     let (item, object) = item_for("new", b"new", [36; 16]);
     let source = MemSource(std::collections::HashMap::from([object]));
     let run = RestoreRun {
@@ -562,7 +616,7 @@ fn deny_delete_is_permission_failure_not_target_in_use() {
     let user = String::from_utf8(user.stdout).unwrap();
     deny_delete(&denied, false);
     assert_eq!(fs::read(&denied).unwrap(), b"original");
-    let (denied_path, denied_error) = crate::restore_windows::probe(&live).unwrap_err();
+    let (denied_path, denied_error) = crate::restore_windows::probe(&live, false).unwrap_err();
     assert_eq!(denied_path, denied);
     assert_eq!(denied_error.raw_os_error(), Some(5));
     let mut command = std::process::Command::new("icacls.exe");
