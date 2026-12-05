@@ -1,0 +1,285 @@
+use std::ffi::OsStr;
+use std::fs::{File, Metadata};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use super::super::{SealRead, StageError};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum Kind {
+    File,
+    Directory,
+    Link,
+    Other,
+}
+
+impl Kind {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        if crate::native_paths::is_link(metadata) {
+            Self::Link
+        } else if metadata.is_file() {
+            Self::File
+        } else if metadata.is_dir() {
+            Self::Directory
+        } else {
+            Self::Other
+        }
+    }
+}
+
+fn bad_component() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "path is not beneath the capture base",
+    )
+}
+
+/// A filetree only opens components beneath its trusted base, never a joined
+/// pathname that can be redirected by a replaced descendant directory.
+pub(in super::super) struct FiletreeSource<'a> {
+    base: &'a Path,
+    #[cfg(unix)]
+    anchor: platform::Directory,
+    pub(in super::super) refused: Vec<PathBuf>,
+}
+
+impl<'a> FiletreeSource<'a> {
+    pub(in super::super) fn open(base: &'a Path) -> io::Result<Self> {
+        if base.as_os_str().is_empty() {
+            return Err(bad_component());
+        }
+        Ok(Self {
+            base,
+            #[cfg(unix)]
+            anchor: platform::Directory::open_base(base)?,
+            refused: Vec::new(),
+        })
+    }
+
+    fn with_parent<T>(
+        &self,
+        path: &Path,
+        action: impl FnOnce(&platform::Directory, &OsStr) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let relative = path.strip_prefix(self.base).map_err(|_| bad_component())?;
+        let parent = relative.parent().ok_or_else(bad_component)?;
+        let name = relative.file_name().ok_or_else(bad_component)?;
+        #[cfg(unix)]
+        let anchor = &self.anchor;
+        #[cfg(windows)]
+        let anchor = &platform::Directory::open_base(self.base)?;
+
+        // Windows opens by name, so none of the checked parents may be
+        // renamed or replaced while a child operation is using that name.
+        let mut parents = Vec::new();
+        for component in parent.components() {
+            let Component::Normal(component) = component else {
+                return Err(bad_component());
+            };
+            let directory = parents.last().unwrap_or(anchor).open_child_dir(component)?;
+            parents.push(directory);
+        }
+        action(parents.last().unwrap_or(anchor), name)
+    }
+
+    pub(in super::super) fn kind(&self, path: &Path) -> io::Result<Kind> {
+        self.with_parent(path, platform::Directory::child_kind)
+    }
+
+    pub(super) fn visit_dir(
+        &self,
+        path: &Path,
+        visit: impl FnMut(&OsStr, &platform::Directory) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.with_parent(path, |parent, name| {
+            parent.open_child_dir(name)?.visit(visit)
+        })
+    }
+
+    pub(in super::super) fn open_regular(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<(File, Metadata)>, StageError> {
+        let result = self.with_parent(path, |parent, name| {
+            let handle = parent.open_child_file(name)?;
+            let metadata = handle.metadata()?;
+            Ok((Kind::from_metadata(&metadata) == Kind::File).then_some((handle, metadata)))
+        });
+        match result {
+            Ok(Some(file)) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(None) => {
+                self.refused.push(path.to_path_buf());
+                Ok(None)
+            }
+            Err(error) if refused_open(&error) => {
+                self.refused.push(path.to_path_buf());
+                Ok(None)
+            }
+            Err(error) => Err(StageError::Io(error).at_source(path)),
+        }
+    }
+
+    pub(in super::super) fn read_for_sealing(
+        &mut self,
+        path: &Path,
+    ) -> Result<SealRead, StageError> {
+        match self.open_regular(path)? {
+            Some((handle, _)) => read_open_file(handle, path),
+            None => Ok(SealRead::Gone),
+        }
+    }
+}
+
+/// A checked regular file needs just one byte of lookahead to decide whether
+/// to pack its contents or continue reading that same handle as a stream.
+pub(in super::super) fn read_open_file(
+    mut handle: File,
+    path: &Path,
+) -> Result<SealRead, StageError> {
+    use std::io::Read as _;
+    let mut prefix = Vec::new();
+    (&mut handle)
+        .take(crate::filetree_pack::PACK_MEMBER_MAX + 1)
+        .read_to_end(&mut prefix)
+        .map_err(|error| StageError::Io(error).at_source(path))?;
+    if prefix.len() as u64 > crate::filetree_pack::PACK_MEMBER_MAX {
+        Ok(SealRead::Large(prefix, handle))
+    } else {
+        Ok(SealRead::Small(prefix))
+    }
+}
+
+pub(super) fn refused_open(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotADirectory || platform::refused_open(error)
+}
+
+#[cfg(unix)]
+mod platform {
+    use super::*;
+    use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    pub(in super::super) struct Directory(OwnedFd);
+
+    impl Directory {
+        pub(super) fn open_base(path: &Path) -> io::Result<Self> {
+            Ok(Self(open(path, DIRECTORY, Mode::empty())?))
+        }
+
+        pub(super) fn open_child_dir(&self, name: &OsStr) -> io::Result<Self> {
+            Ok(Self(openat(&self.0, name, DIRECTORY, Mode::empty())?))
+        }
+
+        pub(in super::super) fn child_kind(&self, name: &OsStr) -> io::Result<Kind> {
+            let metadata = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            Ok(match FileType::from_raw_mode(metadata.st_mode) {
+                FileType::RegularFile => Kind::File,
+                FileType::Directory => Kind::Directory,
+                FileType::Symlink => Kind::Link,
+                _ => Kind::Other,
+            })
+        }
+
+        pub(super) fn visit(
+            &self,
+            mut visit: impl FnMut(&OsStr, &Self) -> io::Result<()>,
+        ) -> io::Result<()> {
+            for entry in Dir::read_from(&self.0)? {
+                let entry = entry?;
+                let name = entry.file_name().to_bytes();
+                if name != b"." && name != b".." {
+                    visit(OsStr::from_bytes(name), self)?;
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn open_child_file(&self, name: &OsStr) -> io::Result<File> {
+            // A regular file can have become a FIFO since enumeration. Open
+            // nonblocking, then let the caller check the open descriptor.
+            Ok(File::from(openat(
+                &self.0,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        }
+    }
+
+    pub(super) fn refused_open(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    pub(in super::super) struct Directory {
+        path: PathBuf,
+        _pin: File,
+    }
+
+    impl Directory {
+        pub(super) fn open_base(path: &Path) -> io::Result<Self> {
+            let pin = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                // Deny delete sharing so path lookups stay beneath this directory.
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            if Kind::from_metadata(&pin.metadata()?) != Kind::Directory {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+                _pin: pin,
+            })
+        }
+
+        pub(super) fn open_child_dir(&self, name: &OsStr) -> io::Result<Self> {
+            Self::open_base(&self.path.join(name))
+        }
+
+        pub(in super::super) fn child_kind(&self, name: &OsStr) -> io::Result<Kind> {
+            Ok(Kind::from_metadata(&fs::symlink_metadata(
+                self.path.join(name),
+            )?))
+        }
+
+        pub(super) fn visit(
+            &self,
+            mut visit: impl FnMut(&OsStr, &Self) -> io::Result<()>,
+        ) -> io::Result<()> {
+            for entry in fs::read_dir(&self.path)? {
+                visit(&entry?.file_name(), self)?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn open_child_file(&self, name: &OsStr) -> io::Result<File> {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name))
+        }
+    }
+
+    pub(super) fn refused_open(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    }
+}
