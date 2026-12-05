@@ -65,7 +65,7 @@ async fn a_nonce_never_substitutes_for_a_missing_or_unavailable_registration_pip
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "must fail at startup: {stderr}");
         assert!(
-            stderr.contains("MissingRegistrationChannel"),
+            stderr.contains("missing subc registration channel"),
             "must name the missing registration channel: {stderr}"
         );
         assert!(daemon.registry.get_module(MODULE_ID).unwrap().is_none());

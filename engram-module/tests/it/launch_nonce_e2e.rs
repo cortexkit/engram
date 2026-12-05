@@ -187,7 +187,7 @@ async fn a_reserved_module_without_registration_channel_is_refused() {
     );
     let stderr = format!("{:?}", module.stderr_tail(None, None));
     assert!(
-        stderr.contains("MissingRegistrationChannel"),
+        stderr.contains("missing subc registration channel"),
         "the module should report the missing registration channel: {stderr}"
     );
 }
@@ -225,7 +225,7 @@ async fn a_registration_descriptor_with_the_wrong_inode_is_a_startup_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "must fail at startup: {stderr}");
     assert!(
-        stderr.contains("MissingRegistrationChannel"),
+        stderr.contains("missing subc registration channel"),
         "must name the registration channel: {stderr}"
     );
     assert!(daemon.registry.get_module(MODULE_ID).unwrap().is_none());
@@ -639,7 +639,7 @@ async fn without_registration_channel_engram_never_reaches_the_owner() {
     );
     let stderr = format!("{:?}", module.stderr_tail(None, None));
     assert!(
-        stderr.contains("MissingRegistrationChannel"),
+        stderr.contains("missing subc registration channel"),
         "the module should report the missing registration channel: {stderr}"
     );
     assert!(owner.calls().is_empty(), "{:?}", owner.calls());
