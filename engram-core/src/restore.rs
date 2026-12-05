@@ -98,6 +98,7 @@ pub use read_ahead::{ChunkSource, ObjectConsumer};
 mod install_handoff;
 #[path = "restore/planning.rs"]
 mod planning;
+pub(crate) use planning::validate_restore_item_paths;
 pub use planning::{plan_restore_preview, RestorePreview};
 #[path = "restore/rollback.rs"]
 mod rollback;
@@ -280,45 +281,6 @@ pub fn validate_restore_entry_ids<'a>(
                 first: first.to_string(),
                 second: entry_id.to_string(),
             });
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_restore_item_paths<'a>(
-    entry_id: &str,
-    item_paths: impl IntoIterator<Item = &'a str>,
-) -> Result<(), RestoreError> {
-    let mut paths_by_key = BTreeMap::new();
-    for item_path in item_paths {
-        if !path_ok(item_path) {
-            return Err(RestoreError::HostilePath(item_path.to_owned()));
-        }
-
-        // Compare the complete protocol path so separator placement remains part
-        // of its identity. Tombstones participate because absence at one spelling
-        // cannot coexist with a materialized alias on a folding filesystem. The
-        // folded key is only a collision predicate.
-        let comparison_key = crate::path_identity::filesystem_path_comparison_key(item_path);
-        if let Some(first) = paths_by_key.insert(comparison_key, item_path) {
-            return Err(RestoreError::ItemPathCollision {
-                entry_id: entry_id.to_owned(),
-                first: first.to_owned(),
-                second: item_path.to_owned(),
-            });
-        }
-    }
-    for (key, path) in &paths_by_key {
-        let mut prefix = key.as_str();
-        while let Some((parent, _)) = prefix.rsplit_once('/') {
-            if let Some(first) = paths_by_key.get(parent) {
-                return Err(RestoreError::ItemPathCollision {
-                    entry_id: entry_id.to_owned(),
-                    first: (*first).to_owned(),
-                    second: (*path).to_owned(),
-                });
-            }
-            prefix = parent;
         }
     }
     Ok(())
@@ -814,6 +776,27 @@ pub fn materialize_selected(
             }
         }
     }
+    let wanted = selected_paths.map(|paths| {
+        paths
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+    });
+    let is_selected = |item: &&crate::commit::Item| {
+        wanted
+            .as_ref()
+            .is_none_or(|paths| paths.contains(item.path.as_str()))
+    };
+    for entry in entries {
+        validate_restore_item_paths(
+            &entry.entry_id,
+            entry
+                .items
+                .iter()
+                .filter(is_selected)
+                .map(|item| item.path.as_str()),
+        )?;
+    }
     refuse_symlinks_beneath(destination, destination)?;
     match fs::symlink_metadata(destination) {
         Ok(metadata) if !metadata.is_dir() => {
@@ -831,12 +814,6 @@ pub fn materialize_selected(
     crate::private_fs::create_dir_all(destination)?;
     set_private_dir(destination)?;
 
-    let wanted = selected_paths.map(|paths| {
-        paths
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>()
-    });
     let mut copied = Vec::new();
     let mut slabs = SlabCache::default();
     for entry in entries {
@@ -844,11 +821,7 @@ pub fn materialize_selected(
         let items = order
             .iter()
             .map(|&index| &entry.items[index])
-            .filter(|item| {
-                wanted
-                    .as_ref()
-                    .is_none_or(|paths| paths.contains(item.path.as_str()))
-            });
+            .filter(is_selected);
         let mut ahead = ReadAhead::new(source, data_requests(items.clone()));
         for item in items {
             let dest = prepare_item_destination(destination, &item.path)?;
