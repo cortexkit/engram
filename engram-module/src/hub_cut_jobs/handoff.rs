@@ -154,7 +154,7 @@ fn release(step: &HubHandoffStep, binding: &mut impl Binding) -> (Outcome, Optio
 pub(crate) fn pass(
     state: &EngramState,
     store: &EngramStore,
-) -> Result<(), engram_store::EngramStoreError> {
+) -> Result<bool, engram_store::EngramStoreError> {
     pass_with(state, store, Instant::now, |step| {
         attempt(state, store, step)
     })
@@ -167,8 +167,9 @@ fn pass_with(
     mut attempt: impl FnMut(
         &HubHandoffStep,
     ) -> Result<(Outcome, Option<String>), engram_store::EngramStoreError>,
-) -> Result<(), engram_store::EngramStoreError> {
+) -> Result<bool, engram_store::EngramStoreError> {
     let steps = store.pending_hub_handoffs()?;
+    let had_work = !steps.is_empty();
     let pending: BTreeSet<_> = steps
         .iter()
         .map(|step| (step.cut_id, step.session_ref))
@@ -225,7 +226,7 @@ fn pass_with(
         }
         store.record_hub_handoff_result(&step, outcome)?;
     }
-    Ok(())
+    Ok(had_work)
 }
 
 fn attempt(
@@ -260,19 +261,23 @@ fn attempt(
 pub(super) async fn run(state: Arc<EngramState>) {
     loop {
         let task = Arc::clone(&state);
-        match tokio::task::spawn_blocking(move || {
+        let had_work = match tokio::task::spawn_blocking(move || {
             task.store.as_ref().map(|store| pass(&task, store))
         })
         .await
         {
-            Ok(Some(Err(error))) => eprintln!("engram: hub handoff journal: {error}"),
-            Ok(_) => {}
-            Err(error) => eprintln!("engram: hub handoff task: {error}"),
-        }
-        tokio::select! {
-            () = state.hub_cuts.handoff_wake.notified() => {},
-            () = tokio::time::sleep(Duration::from_secs(1)) => {},
-        }
+            Ok(Some(Ok(had_work))) => had_work,
+            Ok(None) => false,
+            Ok(Some(Err(error))) => {
+                eprintln!("engram: hub handoff journal: {error}");
+                true
+            }
+            Err(error) => {
+                eprintln!("engram: hub handoff task: {error}");
+                true
+            }
+        };
+        super::wait_for_work(&state.hub_cuts.handoff_wake, had_work).await;
     }
 }
 

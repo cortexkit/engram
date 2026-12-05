@@ -2548,6 +2548,7 @@ pub struct EngramStore {
     inner: std::sync::Arc<SqliteStore>,
     enrollment_generation: Option<i64>,
     session_changes: std::sync::Arc<session_changes::SessionChanges>,
+    renewable_lease_hint: std::sync::Arc<session_local_state::RenewableLeaseHint>,
 }
 
 mod session_changes;
@@ -2780,7 +2781,12 @@ impl EngramStore {
                         return Err(store_conflict("enrollment_changed"));
                     }
                 }
-                f(conn)
+                let result = f(conn);
+                if result.is_ok() {
+                    // This fence covers every lease mutation, including bulk clears.
+                    self.renewable_lease_hint.invalidate();
+                }
+                result
             })();
             if let Err(error) = &result {
                 conflict = find_conflict(error);
@@ -2854,6 +2860,7 @@ impl EngramStore {
             inner: std::sync::Arc::new(inner),
             enrollment_generation: None,
             session_changes: Default::default(),
+            renewable_lease_hint: Default::default(),
         })
     }
 
@@ -2877,6 +2884,7 @@ impl EngramStore {
             inner: std::sync::Arc::clone(&self.inner),
             enrollment_generation: Some(generation),
             session_changes: std::sync::Arc::clone(&self.session_changes),
+            renewable_lease_hint: std::sync::Arc::clone(&self.renewable_lease_hint),
         })
     }
 
@@ -12570,6 +12578,33 @@ mod tests {
                 .as_deref(),
             Some("running")
         );
+    }
+
+    #[test]
+    fn a_lease_write_through_an_enrollment_scope_invalidates_idle_renewal() {
+        let (_dir, store) = store();
+        let session = [7; 16];
+        store
+            .append_session_record(session, "reserved:a", Some(0), 1, esr("reserved:a", b"x"))
+            .unwrap();
+        let scoped = store.enrollment_scope().unwrap();
+        assert!(!store.session_renewal_maybe_busy(1_000_000, 30_000).unwrap());
+
+        scoped
+            .put_lease_state(&LeaseRow {
+                session_ref: session,
+                state: LeaseState::Active,
+                classification_term: Some(1),
+                classification_token_hash: None,
+                classification_cloud_durable: None,
+                pub_ok: LeasePubOk::Ok,
+                last_token_hash: None,
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: Some(1_060_000),
+            })
+            .unwrap();
+        assert!(store.session_renewal_maybe_busy(1_000_001, 30_000).unwrap());
     }
 
     #[test]

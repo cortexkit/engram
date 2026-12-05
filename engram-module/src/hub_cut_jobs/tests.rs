@@ -12,6 +12,112 @@ pub(super) const SESSION: [u8; 16] = [3; 16];
 pub(super) const ID: [u8; 16] = [4; 16];
 pub(super) const A: &str = "reserved:a";
 
+#[test]
+fn idle_daemon_with_600_settled_sessions_runs_under_50_statements_per_minute() {
+    use rusqlite::trace::TraceEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, _) = crate::test_support::enrolled_local_state();
+    let state = Arc::new(state);
+    let store = state.store.as_ref().unwrap();
+    let mut db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    for session in 0..600u16 {
+        let mut id = [0xaa; 16];
+        id[..2].copy_from_slice(&session.to_le_bytes());
+        tx.execute("INSERT INTO lease_state(session_ref,state,classification_term,updated_at) VALUES(?1,'inactive',1,0)", [id]).unwrap();
+        tx.execute(
+            "INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2)",
+            rusqlite::params![id, b"{\"idle_release_term\":1}".as_slice()],
+        )
+        .unwrap();
+    }
+    let now = crate::unix_now_secs();
+    for day in (0..365u16).rev() {
+        let mut id = [0xbb; 16];
+        id[..2].copy_from_slice(&day.to_le_bytes());
+        let captured = now - 60 - i64::from(day) * 86_400;
+        tx.execute("INSERT INTO generations(pub_id,commit_hash,manifest_object_id,entry_count,staged_bytes,published,created_at,published_at) VALUES(?1,zeroblob(32),zeroblob(16),40,0,1,?2,?2)", rusqlite::params![id, captured]).unwrap();
+    }
+    tx.commit().unwrap();
+    let verify = state
+        .scheduled_verify_tick(&json!({}), u64::try_from(now).unwrap(), false)
+        .expect("seed a skipped verify before the idle window");
+    assert_eq!(
+        verify.outcome,
+        engram_store::ScheduledVerifyOutcome::Skipped
+    );
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&count);
+    let duration = Duration::from_secs(605);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    store
+        .with_test_sql_trace(
+            move |event| {
+                if matches!(event, TraceEvent::Stmt(..)) {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                runtime.block_on(async {
+                    let tasks = [
+                        tokio::spawn(crate::scheduler_loop(Arc::clone(&state))),
+                        tokio::spawn(crate::session_scheduler_loop(Arc::clone(&state))),
+                        tokio::spawn(run(Arc::clone(&state), Some(path.clone()))),
+                        tokio::spawn(crate::archive::import::expiry_loop(Arc::clone(&state))),
+                    ];
+                    tokio::time::sleep(duration).await;
+                    for task in tasks {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                })
+            },
+        )
+        .unwrap();
+    let statements = count.load(Ordering::Relaxed);
+    println!("{statements} SQLite statements in 605 simulated idle seconds");
+    assert!(statements > 0, "the trace did not see daemon SQL");
+    assert!(statements * 60 < 50 * duration.as_secs() as usize);
+
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_source_cut_wakes_the_idle_uploader_before_the_safety_poll() {
+    let (_dir, _, state) = setup();
+    let state = Arc::new(state);
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { run_uploads(&state, state.store.as_ref().unwrap()).await }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let store = state.store.as_ref().unwrap();
+    seal(&state, ID, &[]).unwrap();
+    assert!(store.hub_source_upload_pending(ID).unwrap());
+
+    // This fixture has no hub registration. A failed cut proves the uploader
+    // attempted it, without needing a live key service or object store.
+    tokio::time::timeout(Duration::from_millis(900), async {
+        while store.hub_source_upload_pending(ID).unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a committed cut must wake the uploader before the safety poll");
+    assert_eq!(source_status(store, ID).unwrap()["state"], "failed");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test(start_paused = true)]
 async fn s14_delete_pass_backoff_doubles_caps_and_resets() {
     let wake = Arc::new(Notify::new());
@@ -24,7 +130,7 @@ async fn s14_delete_pass_backoff_doubles_caps_and_resets() {
                 tx.send(tokio::time::Instant::now()).unwrap();
                 pass += 1;
                 std::future::ready(if pass == 12 {
-                    Ok(())
+                    Ok(true)
                 } else {
                     Err(UploadStop::Failed("hub_unavailable"))
                 })
@@ -274,10 +380,11 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     let (tx, mut passes) = tokio::sync::mpsc::unbounded_channel();
     tokio::select! {
         () = run_delete_passes(&wake, || async {
-            let result = delete_objects(store, &access).await;
+            let mut changed = false;
+            let result = delete_objects_observed(store, &access, &mut changed).await;
             assert_hub_work(&descriptor);
             tx.send((tokio::time::Instant::now(), result.is_ok(), store.hub_outstanding_deletes().unwrap().len())).unwrap();
-            result
+            result.map(|()| changed)
         }) => unreachable!("the production delete loop does not exit"),
         () = async {
             let (first, false, 1) = passes.recv().await.unwrap() else { panic!("the first retry did not defer") };

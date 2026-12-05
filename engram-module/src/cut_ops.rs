@@ -292,6 +292,9 @@ fn seal(
         let sealed = store
             .seal_hub_session_cut(id, &items, author, receiver)
             .map_err(storage)?;
+        if matches!(sealed.outcome, CutOutcome::Row(_)) {
+            state.hub_cuts.wake_uploads();
+        }
         seal_reply(store, sealed)
     })
 }

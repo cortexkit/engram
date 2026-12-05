@@ -27,6 +27,8 @@ use crate::{
 };
 
 const STEP_UNAVAILABLE: &str = "hub_cut_step_unavailable";
+const ACTIVE_POLL: Duration = Duration::from_secs(1);
+const IDLE_POLL: Duration = Duration::from_secs(30);
 type DoorResult<T> = Result<T, Value>;
 type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
 
@@ -43,6 +45,7 @@ pub(crate) struct Runtime {
     // Neither holds this lock while waiting on the network.
     uploading: Mutex<Option<[u8; 16]>>,
     pub(crate) deletes_outstanding: AtomicU64,
+    upload_wake: Notify,
     delete_wake: Notify,
     handoff_wake: Notify,
     takeover_wake: Notify,
@@ -55,6 +58,10 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn wake_uploads(&self) {
+        self.upload_wake.notify_one();
+    }
+
     fn retry_handoff_now(&self, id: [u8; 16]) {
         self.handoff_retries.lock().unwrap().reset_cut(id);
         self.handoff_wake.notify_one();
@@ -507,7 +514,16 @@ async fn upload(
     )?)
 }
 
+#[cfg(test)]
 async fn delete_objects(store: &EngramStore, access: &impl HubAccess) -> Result<(), UploadStop> {
+    delete_objects_observed(store, access, &mut false).await
+}
+
+async fn delete_objects_observed(
+    store: &EngramStore,
+    access: &impl HubAccess,
+    changed: &mut bool,
+) -> Result<(), UploadStop> {
     let deletes = store.hub_outstanding_deletes()?;
     if deletes.is_empty() {
         return Ok(());
@@ -529,7 +545,10 @@ async fn delete_objects(store: &EngramStore, access: &impl HubAccess) -> Result<
             confirmed(hub.purge_meta(&delete.name).await)
         };
         match object.and(chunks).and(meta) {
-            Ok(()) => store.complete_hub_outstanding_delete(&delete)?,
+            Ok(()) => {
+                store.complete_hub_outstanding_delete(&delete)?;
+                *changed = true;
+            }
             Err(error) => {
                 failure.get_or_insert(error);
             }
@@ -552,7 +571,9 @@ impl Driver {
         if let Err(error) = delete_objects(store, access).await {
             eprintln!("hub cut deletes deferred: {error:?}");
         }
-        self.uploads(store, access, &Runtime::default()).await
+        self.uploads(store, access, &Runtime::default())
+            .await
+            .map(|_| ())
     }
 
     async fn uploads(
@@ -560,9 +581,11 @@ impl Driver {
         store: &EngramStore,
         access: &impl HubAccess,
         runtime: &Runtime,
-    ) -> UploadResult<()> {
+    ) -> UploadResult<bool> {
+        let retrying_write = !self.stopped.is_empty() || !self.failures.is_empty();
         for id in &self.stopped {
             store.unhold_hub_source_deletes(*id)?;
+            runtime.delete_wake.notify_one();
         }
         self.stopped.clear();
         for (id, code) in &self.failures {
@@ -570,7 +593,9 @@ impl Driver {
             runtime.delete_wake.notify_one();
         }
         self.failures.clear();
-        for source in store.pending_hub_source_cuts()? {
+        let pending = store.pending_hub_source_cuts()?;
+        let had_work = retrying_write || !pending.is_empty();
+        for source in pending {
             let id = source.row.cut_id;
             {
                 let mut live = runtime.uploading.lock().unwrap();
@@ -595,7 +620,7 @@ impl Driver {
                 runtime.delete_wake.notify_one();
             }
         }
-        Ok(())
+        Ok(had_work)
     }
 }
 
@@ -607,10 +632,14 @@ async fn run_uploads(state: &EngramState, store: &EngramStore) {
             consumer: OnceCell::new(),
             objects: OnceCell::new(),
         };
-        if let Err(error) = driver.uploads(store, &access, &state.hub_cuts).await {
-            eprintln!("hub cut driver: {error:?}");
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let had_work = match driver.uploads(store, &access, &state.hub_cuts).await {
+            Ok(had_work) => had_work,
+            Err(error) => {
+                eprintln!("hub cut driver: {error:?}");
+                true
+            }
+        };
+        wait_for_work(&state.hub_cuts.upload_wake, had_work).await;
     }
 }
 
@@ -622,14 +651,17 @@ async fn run_deletes(state: &EngramState, store: &EngramStore) {
             consumer: OnceCell::new(),
             objects: OnceCell::new(),
         };
-        let result = delete_objects(store, &access).await;
-        state.refresh_hub_cut_delete_count();
-        result
+        let mut changed = false;
+        let result = delete_objects_observed(store, &access, &mut changed).await;
+        if changed {
+            state.refresh_hub_cut_delete_count();
+        }
+        result.map(|()| changed)
     })
     .await;
 }
 
-async fn run_delete_passes<F: std::future::Future<Output = Result<(), UploadStop>>>(
+async fn run_delete_passes<F: std::future::Future<Output = Result<bool, UploadStop>>>(
     wake: &Notify,
     mut pass: impl FnMut() -> F,
 ) {
@@ -637,18 +669,26 @@ async fn run_delete_passes<F: std::future::Future<Output = Result<(), UploadStop
     const MAX: Duration = Duration::from_secs(5 * 60);
     let mut backoff = INITIAL;
     loop {
-        if let Err(error) = pass().await {
-            eprintln!("hub cut deletes deferred: {error:?}");
-            // New work stays queued; it must not bypass a failed pass's backoff.
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX);
-            continue;
+        match pass().await {
+            Ok(had_work) => {
+                backoff = INITIAL;
+                wait_for_work(wake, had_work).await;
+            }
+            Err(error) => {
+                eprintln!("hub cut deletes deferred: {error:?}");
+                // New work stays queued; it must not bypass a failed pass's backoff.
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX);
+            }
         }
-        backoff = INITIAL;
-        tokio::select! {
-            () = wake.notified() => {},
-            () = tokio::time::sleep(INITIAL) => {},
-        }
+    }
+}
+
+async fn wait_for_work(wake: &Notify, had_work: bool) {
+    let safety_poll = if had_work { ACTIVE_POLL } else { IDLE_POLL };
+    tokio::select! {
+        () = wake.notified() => {},
+        () = tokio::time::sleep(safety_poll) => {},
     }
 }
 
