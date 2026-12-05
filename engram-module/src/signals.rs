@@ -14,9 +14,8 @@
 //! outcome and assert the reported value and source without depending on
 //! the machine the tests run on.
 //!
-//! The crate forbids unsafe code. Windows power is the one OS call that needs
-//! raw Win32 (GetSystemPowerStatus), so `engram_core::windows_power` wraps it
-//! and this module only reads the answer.
+//! The crate forbids unsafe code. The Windows system power and connection-cost
+//! bindings live in engram-core; this module classifies their answers.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -41,10 +40,12 @@ pub const POWER_SOURCE: Option<&str> = if cfg!(target_os = "macos") {
 };
 
 /// The network-cost provider this OS has, or `None` where it has none.
-/// NetworkManager only exists on Linux; macOS has no command that reports the
-/// signal and Windows has no probe at all.
+/// Linux reads NetworkManager and Windows queries its Internet connection
+/// profile. macOS has no command that reports the signal.
 pub const NETWORK_COST_SOURCE: Option<&str> = if cfg!(target_os = "linux") {
     Some("networkmanager")
+} else if cfg!(windows) {
+    Some("NetworkInformation")
 } else {
     None
 };
@@ -279,6 +280,17 @@ fn network_cost_from_busctl(stdout: Option<&[u8]>) -> Network {
     }
 }
 
+/// WinRT's cost type is 0 for Unknown, 1 for Unrestricted, 2 for Fixed and
+/// 3 for Variable. Roaming is chargeable even if the cost type is unrestricted.
+#[cfg(any(windows, test))]
+fn network_cost_from_windows(sample: Option<(i32, bool)>) -> Network {
+    match sample {
+        Some((_, true) | (2 | 3, false)) => Network::Metered,
+        Some((1, false)) => Network::Unmetered,
+        _ => Network::Unknown,
+    }
+}
+
 /// Classify one macOS `pmset -g batt` outcome, with no probe of its own so a
 /// test can inject the outcome. `None` is a probe that failed or timed out.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -320,8 +332,9 @@ fn power_from_acl_inestatus(acl_line_status: Option<u8>) -> Power {
 /// macOS has no command that reports it: the signal lives on
 /// `NWPathMonitor` (`isExpensive`/`isConstrained`), which needs a
 /// Network.framework binding, so macOS reports Unknown until one exists.
-/// Windows has no local probe either. Those two OSes, and any host without
-/// NetworkManager, report Unknown from no provider at all.
+/// Windows: WinRT reports the cost and roaming status of the Internet
+/// connection profile. A missing profile reads Unknown, just like a Linux
+/// probe that cannot reach NetworkManager.
 pub fn sample_network_cost() -> Sourced<Network> {
     let Some(source) = NETWORK_COST_SOURCE else {
         return Sourced {
@@ -331,9 +344,9 @@ pub fn sample_network_cost() -> Sourced<Network> {
     };
     #[cfg(target_os = "linux")]
     let value = network_cost_from_busctl(probe_nm_metered().as_deref());
-    // NetworkManager is the only provider there is, so on every other OS no
-    // probe exists and the sample is Unknown.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let value = network_cost_from_windows(engram_core::windows_network::internet_cost());
+    #[cfg(not(any(target_os = "linux", windows)))]
     let value = Network::Unknown;
     Sourced {
         value,
@@ -415,6 +428,31 @@ mod tests {
         let _ = sample_power();
         let _ = sample_network_cost();
         let _ = sample_power_status();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_network_sampling_names_the_winrt_cost_provider() {
+        assert_eq!(sample_network_cost().source, Some("NetworkInformation"));
+        let roaming = network_cost_from_windows(Some((1, true)));
+        let flags = to_scheduler_flags(Power::Ac, roaming, false);
+        assert!(flags.network_metered && !flags.metered_upload_optin);
+    }
+
+    #[test]
+    fn windows_connection_cost_values_map_to_network_verdicts() {
+        for (sample, expected) in [
+            (None, Network::Unknown),
+            (Some((0, false)), Network::Unknown),
+            (Some((1, false)), Network::Unmetered),
+            (Some((2, false)), Network::Metered),
+            (Some((3, false)), Network::Metered),
+            (Some((12, false)), Network::Unknown),
+            (Some((0, true)), Network::Metered),
+            (Some((1, true)), Network::Metered),
+        ] {
+            assert_eq!(network_cost_from_windows(sample), expected, "{sample:?}");
+        }
     }
 
     #[test]
@@ -708,10 +746,16 @@ mod tests {
         }
     }
 
-    /// macOS and Windows have no network-cost provider: the pair is `none`
-    /// with `unknown`, and Unknown stays treated as unmetered below.
+    /// macOS doesn't have a native network-cost probe yet.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn windows_and_macos_network_cost_has_no_provider() {
-        assert_eq!(network_cost_pair(None, None), (Network::Unknown, "none"));
+    fn macos_network_cost_has_no_provider() {
+        assert_eq!(
+            sample_network_cost(),
+            Sourced {
+                value: Network::Unknown,
+                source: None
+            }
+        );
     }
 }
