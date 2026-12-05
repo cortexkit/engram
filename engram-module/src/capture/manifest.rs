@@ -566,6 +566,11 @@ pub(crate) fn base_piece_reuse_map(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_JOURNAL_RESUME_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl EngramState {
     pub(crate) fn resume_generation_journal(
         &self,
@@ -594,6 +599,8 @@ impl EngramState {
             key_epoch: row.key_epoch,
             dir: kf.data_dir().join("staging").join(hex16(&row.pub_id)),
         };
+        #[cfg(test)]
+        TEST_JOURNAL_RESUME_COUNT.with(|count| count.set(count.get() + 1));
         staging
             .resume_with_sizes()
             .map_err(|error| format!("latest staging journal is unavailable: {error:?}"))

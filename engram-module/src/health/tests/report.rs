@@ -2,6 +2,44 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn status_reads_each_distinct_generation_journal_once() {
+    let _kdf_slot = kdf();
+    let (path, state, _, latest) = staged_successor_after_published_head();
+    let store = state.store.as_ref().unwrap();
+    let published = store.newest_published_generation().unwrap().unwrap();
+    assert_ne!(latest.device_seq, published.device_seq);
+    let count_status_reads = |published_seq| {
+        let before = TEST_JOURNAL_RESUME_COUNT.with(std::cell::Cell::get);
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["pageDbFragmentation"]["generation"],
+            latest.device_seq
+        );
+        assert_eq!(status["pageDbVersionAges"]["generation"], published_seq);
+        TEST_JOURNAL_RESUME_COUNT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(count_status_reads(published.device_seq), 2);
+
+    store
+        .complete_publication(
+            latest.device_seq,
+            latest.staged_bytes,
+            latest.entry_count,
+            2,
+            [0xA2; 16],
+        )
+        .unwrap();
+    assert_eq!(
+        count_status_reads(latest.device_seq),
+        1,
+        "when the two views describe the same generation they need only one read"
+    );
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn a_newer_capture_with_corrected_time_stops_catchup() {
     let _kdf_slot = kdf();
     let (path, state, first) = staged_local_publication();
