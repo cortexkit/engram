@@ -641,6 +641,65 @@ fn health_refresh_keeps_the_previous_snapshot_when_the_store_is_unreadable() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+#[tokio::test(start_paused = true)]
+async fn continuous_store_refresh_failures_degrade_health_until_success() {
+    let (path, state) = ceremony_test_state();
+    state.refresh_health_cache();
+    assert_eq!(state.health_report().0, HealthStatus::Ok);
+    let raw = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    raw.execute_batch("ALTER TABLE generations RENAME TO unavailable_generations")
+        .unwrap();
+
+    state.refresh_health_cache();
+    tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+    state.refresh_health_cache();
+    assert_eq!(state.health_report().0, HealthStatus::Ok);
+
+    tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+    state.refresh_health_cache();
+    let (status, detail, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert!(
+        detail.contains("The backup store could not be read"),
+        "{detail}"
+    );
+    assert!(metrics["storeRefreshError"]
+        .as_str()
+        .unwrap()
+        .contains("generation stats unreadable"));
+
+    raw.execute_batch("ALTER TABLE unavailable_generations RENAME TO generations")
+        .unwrap();
+    state.refresh_health_cache();
+    let (status, _, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Ok);
+    assert!(metrics["storeRefreshError"].is_null());
+
+    drop(raw);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn an_old_health_snapshot_during_capture_is_not_a_refresh_failure() {
+    let state = EngramState::default();
+    state.refresh_health_cache();
+    state.health_cache.write().unwrap().computed_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(60 * 60));
+    state.active_run.store(
+        RunKind::Backup.metric_code(),
+        std::sync::atomic::Ordering::Release,
+    );
+
+    let (status, detail, metrics) = state.health_report();
+    assert!(metrics["snapshotAgeMs"].as_u64().unwrap() >= 60 * 60 * 1000);
+    assert_eq!(status, HealthStatus::Ok);
+    assert!(
+        !detail.contains("The backup store could not be read"),
+        "{detail}"
+    );
+}
+
 /// The total batch count is not stored in SQLite, so a restarted
 /// publisher reports a null denominator in metrics rather than inventing
 /// one. The summary can still name the generation being uploaded.
