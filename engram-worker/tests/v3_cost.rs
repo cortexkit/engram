@@ -1609,6 +1609,51 @@ fn v3_cost_cells_and_closure_read_bound() {
 }
 
 #[test]
+fn claim_uncharged_misses_reuse_the_predecessor_interval() {
+    let h =
+        WorkerHarness::start(runtime_or_skip().expect("claim costs require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xcb; 16], [0xcc; 32]);
+    acct.fixture(json!({"action":"init"}));
+    acct.fixture(
+        json!({"action":"candidate","id":id_at(1),"bytes":7,"first_seen":0,"uncharged":true}),
+    );
+    assert_eq!(
+        acct.publish(Request::Reserve {
+            pub_id: Hex([1; 16]),
+            bytes: 257 * WIRE,
+            expires_at: now_ms() + 60_000,
+            sources: vec![],
+        })
+        .status(),
+        200
+    );
+    let rejected = acct.publish(Request::ClaimBatch {
+        pub_id: Hex([1; 16]),
+        batch_seq: 1,
+        claims: claims(&[0, 1], 0),
+    });
+    assert_eq!(rejected.status(), 409, "{}", rejected.text().unwrap());
+    let cell = measure(&acct, "after uncharged page", || {
+        acct.publish(Request::ClaimBatch {
+            pub_id: Hex([1; 16]),
+            batch_seq: 1,
+            claims: claims(&(10..266).collect::<Vec<_>>(), 10),
+        })
+    });
+    let reads = cell.trace["reads_by_statement_calls_rows"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(sql, _)| sql.contains("FROM v3_uncharged WHERE first_id"))
+        .map(|(_, v)| v[0].as_u64().unwrap())
+        .sum::<u64>();
+    assert!(
+        reads <= 2,
+        "the same predecessor interval took {reads} queries"
+    );
+}
+
+#[test]
 fn v3_cost_claim_batch_reads_follow_batch_count() {
     let h = WorkerHarness::start(
         runtime_or_skip().expect("claim scale requires workerd"),
