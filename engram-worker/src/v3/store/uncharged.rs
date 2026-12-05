@@ -25,7 +25,8 @@ pub(super) struct Interval {
 
 impl Interval {
     fn membership(&self, id: Id) -> Option<bool> {
-        // The predecessor owns all keys until the next chunk starts, including
+        // This interval is the chunk at or before the looked-up key. It covers
+        // every key from its first entry until the next chunk starts, including
         // the gap after its last entry. An empty predecessor covers the keys
         // before the first chunk, or the whole key space when none exists.
         (self.entries.first().is_none_or(|(first, _)| id >= *first)

@@ -47,8 +47,11 @@ const OWNER_TABLES: &[(u8, &str)] = &[
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AuditFence {
-    // Keep the old fields readable during rollback. New snapshots use an
-    // impossible reservation count so the old Worker skips their audit.
+    // Keep the old count fields so a rolled-back Worker can still read a
+    // snapshot taken by this one. New snapshots set `reservations` to
+    // u64::MAX: the old Worker compares these counts with fresh table counts,
+    // no real table reaches that value, so it treats the audit as changed and
+    // skips it rather than trusting a fence it doesn't understand.
     reservations: u64,
     batches: u64,
     open: u64,
