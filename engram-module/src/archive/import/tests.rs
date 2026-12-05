@@ -7,6 +7,8 @@ use crate::test_support::{
 };
 use crate::{handle_frame, Flags, Frame, FrameType, Priority};
 use engram_core::archive_file::{write_archive, AccountKey, ArchiveManifest, SealProtection};
+use engram_core::hub_cut::{ManifestItem, Midstate};
+use engram_core::session_index::RunningSha256;
 use rusqlite::{params, Connection};
 use tokio::sync::mpsc;
 
@@ -18,9 +20,25 @@ fn fixture() -> (TestDirectory, EngramState) {
 }
 
 fn archive_bytes(id: Id, created_at: u64) -> Vec<u8> {
+    let payload = b"archived bytes";
+    let end = payload.len() as u64;
     let manifest = ArchiveManifest::new(
         id,
-        vec![],
+        vec![ManifestItem {
+            digest: Sha256::digest(payload).into(),
+            end_offset: end,
+            floor: 0,
+            index: 0,
+            midstate: Midstate {
+                chaining: RunningSha256::new().chaining_value(),
+                tail: Vec::new(),
+            },
+            plain_length: end,
+            records: vec![(1, end)],
+            seq_head: 1,
+            session_ref: [1; 16],
+            stream: "reserved:prefrontal".into(),
+        }],
         serde_json::from_value(json!({
             "agentId": "agent-1", "name": "Casey", "computerName": "Desk",
             "participants": [{"module": "prefrontal", "format": "prefrontal-agent/1"}],
@@ -37,7 +55,7 @@ fn archive_bytes(id: Id, created_at: u64) -> Vec<u8> {
             epoch: 5,
             master_key: &[0x27; 32],
         }),
-        |_, _| unreachable!("archive has no streams"),
+        |_, range| Ok(payload[range.start as usize..range.end as usize].to_vec()),
     )
     .unwrap();
     bytes
@@ -291,10 +309,16 @@ fn same_id_rejects_different_file_and_repairs_identical_file_without_resetting_s
     );
     assert_eq!(fs::read(&final_path).unwrap(), bytes);
 
-    for key in ["identical", "wrong size", "missing"] {
+    for key in ["identical", "wrong size", "missing", "same size damage"] {
         match key {
             "wrong size" => fs::write(&final_path, b"truncated").unwrap(),
             "missing" => fs::remove_file(&final_path).unwrap(),
+            "same size damage" => {
+                let mut damaged = bytes.clone();
+                let ciphertext = damaged.len() - 17;
+                damaged[ciphertext] ^= 1;
+                fs::write(&final_path, damaged).unwrap();
+            }
             _ => {}
         }
         let upload = stage(&state, key, &bytes);
@@ -486,6 +510,51 @@ fn startup_recovers_after_a_process_kill_at_each_upload_boundary() {
         assert_eq!(store.archive_records().unwrap().len(), 1);
         assert!(!path.exists());
     }
+}
+
+#[test]
+fn startup_retires_lost_parts_without_blocking_other_uploads() {
+    let (dir, state) = fixture();
+    let missing = stage(&state, "missing", b"ab");
+    let truncated = stage(&state, "truncated", b"abc");
+    let lost = stage(&state, "lost publishing", b"abcd");
+    let kept = stage(&state, "kept", b"abcde");
+    let store = state.store.as_ref().unwrap();
+    let missing_part = part(&dir.0, id(&missing));
+    let short_part = part(&dir.0, id(&truncated));
+    fs::remove_file(missing_part).unwrap();
+    fs::write(&short_part, b"a").unwrap();
+    store
+        .publish_archive_upload(id(&lost), [0x53; 16], Sha256::digest(b"abcd").into())
+        .unwrap();
+    fs::remove_file(part(&dir.0, id(&lost))).unwrap();
+    let lost_final = Paths::new(&dir.0, [0x53; 16]).published;
+    fs::write(&lost_final, b"bad!").unwrap();
+    let bytes = archive_bytes(ARCHIVE, 54);
+    let published = stage(&state, "record", &bytes);
+    commit(&state, &commit_params(&published, &bytes)).unwrap();
+
+    crate::hub_cut_jobs::archive::recover_startup(&state, store, &dir.0).unwrap();
+
+    for (old, key, size) in [
+        (missing, "missing", 2),
+        (truncated, "truncated", 3),
+        (lost, "lost publishing", 4),
+    ] {
+        assert!(store.archive_upload(id(&old)).unwrap().is_none());
+        assert_ne!(
+            begin(&state, &begin_params(key, size)).unwrap()["uploadId"],
+            old
+        );
+    }
+    assert!(!short_part.exists());
+    assert!(!lost_final.exists());
+    assert_eq!(store.archive_id_owner([0x53; 16]).unwrap(), None);
+    assert_eq!(status(&state, &status_params(&kept)).unwrap()["landed"], 5);
+    assert_eq!(
+        fs::read(Paths::new(&dir.0, ARCHIVE).published).unwrap(),
+        bytes
+    );
 }
 
 #[test]

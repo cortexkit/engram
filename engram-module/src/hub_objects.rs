@@ -10,7 +10,7 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use engram_core::hub_cut::{ObjectIndex, FRAME_WIRE_LEN};
-use futures_util::Stream;
+use futures_util::{future::BoxFuture, stream::FuturesOrdered, Stream, StreamExt};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -58,6 +58,8 @@ pub(crate) struct ObjectMeta {
 }
 
 pub(crate) type ObjectChunks = Pin<Box<dyn Stream<Item = Result<Vec<u8>, HubError>> + Send>>;
+pub(crate) type ChunkAck = BoxFuture<'static, Result<u64, HubError>>;
+pub(crate) const MAX_PENDING_CHUNKS: usize = 8;
 
 pub(crate) struct HubObject {
     /// Metadata from the version being streamed, not a second lookup by name.
@@ -73,7 +75,12 @@ pub(crate) struct StreamInfo {
 
 #[async_trait]
 pub(crate) trait HubObjects: Send + Sync {
-    async fn publish_chunk(&self, token: &RecordedToken, bytes: Vec<u8>) -> Result<(), HubError>;
+    /// Dispatch in caller order and return the separate acknowledgement.
+    async fn queue_chunk(
+        &self,
+        token: &RecordedToken,
+        bytes: Vec<u8>,
+    ) -> Result<ChunkAck, HubError>;
     async fn publish_meta(
         &self,
         name: &str,
@@ -129,7 +136,7 @@ impl ImportObjectSource for HubImportSource<'_> {
     }
 }
 
-/// Writes one object in order, keeping at most one frame in flight. Dropping
+/// Writes one object in order, with a bounded acknowledgement window. Dropping
 /// the writer or losing a publish ack leaves the token available for cleanup.
 pub(crate) struct ObjectWriter<'a> {
     hub: &'a dyn HubObjects,
@@ -138,6 +145,7 @@ pub(crate) struct ObjectWriter<'a> {
     size: u64,
     chunks: u64,
     sha256: Sha256,
+    pending: FuturesOrdered<ChunkAck>,
     failed: bool,
 }
 
@@ -158,25 +166,46 @@ impl<'a> ObjectWriter<'a> {
             size: 0,
             chunks: 0,
             sha256: Sha256::new(),
+            pending: FuturesOrdered::new(),
             failed: false,
         })
     }
 
-    pub(crate) async fn write_chunk(&mut self, bytes: Vec<u8>) -> Result<(), HubError> {
-        if self.failed || bytes.is_empty() || bytes.len() > FRAME_WIRE_LEN {
+    pub(crate) async fn queue_chunk(&mut self, bytes: Vec<u8>) -> Result<(), HubError> {
+        if self.failed || bytes.is_empty() || bytes.len() > FRAME_WIRE_LEN || self.window_full() {
             return Err(HubError::VerifyFailed);
         }
         self.failed = true;
         self.size += bytes.len() as u64;
         self.chunks += 1;
         self.sha256.update(&bytes);
-        self.hub.publish_chunk(&self.token, bytes).await?;
+        self.pending
+            .push_back(self.hub.queue_chunk(&self.token, bytes).await?);
         self.failed = false;
         Ok(())
     }
 
+    pub(crate) fn window_full(&self) -> bool {
+        self.pending.len() >= MAX_PENDING_CHUNKS
+    }
+
+    pub(crate) async fn acknowledge_next(&mut self) -> Option<Result<u64, HubError>> {
+        let ack = self.pending.next().await?;
+        self.failed |= ack.is_err();
+        Some(ack)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn write_chunk(&mut self, bytes: Vec<u8>) -> Result<(), HubError> {
+        self.queue_chunk(bytes).await?;
+        self.acknowledge_next()
+            .await
+            .expect("chunk queued")
+            .map(|_| ())
+    }
+
     pub(crate) async fn finish(self) -> Result<ObjectMeta, HubError> {
-        if self.failed || self.chunks == 0 {
+        if self.failed || self.chunks == 0 || !self.pending.is_empty() {
             return Err(HubError::VerifyFailed);
         }
         let meta = ObjectMeta {

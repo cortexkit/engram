@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
 };
 use std::{error::Error as _, sync::Arc, time::Duration};
@@ -33,12 +33,38 @@ const READ_DEADLINE: Duration = Duration::from_secs(10);
 #[cfg(test)]
 type PausedChunk = (ChunkToken, oneshot::Sender<()>);
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AckProbe {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+#[cfg(test)]
+impl AckProbe {
+    pub(crate) fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+struct DelayedAck(Arc<AckProbe>);
+
+#[cfg(test)]
+impl Drop for DelayedAck {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct NatsHubObjects {
     connection: Connection,
     #[cfg(test)]
     fail_after_tombstone: AtomicBool,
     #[cfg(test)]
     pause_chunk: Mutex<Option<oneshot::Sender<PausedChunk>>>,
+    #[cfg(test)]
+    ack_probe: Mutex<Option<Arc<AckProbe>>>,
 }
 
 enum Connection {
@@ -67,6 +93,8 @@ impl NatsHubObjects {
             fail_after_tombstone: AtomicBool::new(false),
             #[cfg(test)]
             pause_chunk: Mutex::new(None),
+            #[cfg(test)]
+            ack_probe: Mutex::new(None),
         })
     }
 
@@ -76,7 +104,28 @@ impl NatsHubObjects {
             connection: Connection::Direct(client),
             fail_after_tombstone: AtomicBool::new(false),
             pause_chunk: Mutex::new(None),
+            ack_probe: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_chunk_acks(&self) -> Arc<AckProbe> {
+        let probe = Arc::new(AckProbe::default());
+        assert!(self
+            .ack_probe
+            .lock()
+            .unwrap()
+            .replace(probe.clone())
+            .is_none());
+        probe
+    }
+
+    #[cfg(test)]
+    fn chunk_dispatched(&self) -> Option<DelayedAck> {
+        let probe = self.ack_probe.lock().unwrap().clone()?;
+        let active = probe.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        probe.peak.fetch_max(active, Ordering::Relaxed);
+        Some(DelayedAck(probe))
     }
 
     #[cfg(test)]
@@ -260,26 +309,42 @@ async fn purge_subject(js: &jetstream::Context, subject: String) -> Result<(), H
 
 #[async_trait]
 impl HubObjects for NatsHubObjects {
-    async fn publish_chunk(&self, token: &RecordedToken, bytes: Vec<u8>) -> Result<(), HubError> {
+    async fn queue_chunk(
+        &self,
+        token: &RecordedToken,
+        bytes: Vec<u8>,
+    ) -> Result<ChunkAck, HubError> {
         let (_, js) = self.snapshot()?;
-        js.publish(chunk_subject(&token.0), bytes.into())
-            .await
-            .map_err(map_publish)?
+        let len = bytes.len() as u64;
+        let ack = js
+            .publish(chunk_subject(&token.0), bytes.into())
             .await
             .map_err(map_publish)?;
         #[cfg(test)]
+        let probe = self.chunk_dispatched();
+        let ack: ChunkAck = Box::pin(async move {
+            #[cfg(test)]
+            if probe.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ack.await.map_err(map_publish)?;
+            Ok(len)
+        });
+        #[cfg(test)]
         {
-            // Let the fixture interrupt the next write only once the server
-            // has persisted this chunk and sent its real publish ack.
+            // These fixtures interrupt dispatch after the first real ack, so
+            // later chunks cannot reach the server before the fault is armed.
             let pause = self.pause_chunk.lock().unwrap().take();
             if let Some(pause) = pause {
+                let accepted = ack.await?;
                 let (resume, wait) = oneshot::channel();
                 if pause.send((token.0.clone(), resume)).is_ok() {
                     let _ = wait.await;
                 }
+                return Ok(Box::pin(std::future::ready(Ok(accepted))));
             }
         }
-        Ok(())
+        Ok(ack)
     }
 
     async fn publish_meta(

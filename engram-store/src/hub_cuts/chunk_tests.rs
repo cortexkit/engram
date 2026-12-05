@@ -225,6 +225,44 @@ fn assert_complete(stream: &Stream, store: &EngramStore, db: &rusqlite::Connecti
 }
 
 #[test]
+fn takeover_opens_spool_once_before_writing_for_fresh_and_matching_history() {
+    use std::cell::Cell;
+
+    for name in ["fresh-passes", "move-back-passes"] {
+        let (_dir, store, db) = fixture(name);
+        let stream = Stream::new(SESSION, 0, b"", 17, MIB);
+        if name == "move-back-passes" {
+            let payload = vec![0x91; MIB];
+            for record in 0..16 {
+                store
+                    .append_session_record(
+                        SESSION,
+                        STREAM,
+                        Some((record * MIB) as u64),
+                        MIB as u64,
+                        |at| Ok(encode_record_frame(STREAM, at, &payload).unwrap()),
+                    )
+                    .unwrap();
+            }
+        }
+        install(&store, ID, &[stream.item()]);
+        let passes = Cell::new(0);
+        assert!(stream
+            .import(&store, ID, |pass, _| {
+                passes.set(pass);
+                Ok(())
+            })
+            .unwrap());
+        assert_complete(&stream, &store, &db, ID);
+        assert_eq!(
+            passes.get(),
+            2,
+            "{name}: expected one preflight and one write pass"
+        );
+    }
+}
+
+#[test]
 fn takeover_retry_after_second_chunk_has_exact_rows_and_digest() {
     let (dir, store, db) = fixture("retry-after-chunk");
     let stream = Stream::new(SESSION, 0, b"", RECORDS, MIB);
@@ -301,8 +339,8 @@ fn takeover_last_chunk_conflict_checks_without_a_write_transaction_and_changes_n
     assert_eq!(store.hub_takeover(ID).unwrap().unwrap().imported, [false]);
     assert_eq!(
         unblocked.get(),
-        2,
-        "authentication and the last overlap chunk must not hold the write transaction"
+        1,
+        "the combined authentication/overlap pass must not hold a write transaction"
     );
 }
 

@@ -541,6 +541,30 @@ impl EngramStore {
         })
     }
 
+    /// Retire an upload whose durable bytes are lost. The caller holds the
+    /// upload lock, plus the archive ID lock if publication has reserved it.
+    pub fn retire_archive_upload(&self, upload: ArchiveUpload) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = match upload.state {
+                ArchiveUploadState::Open => conn.execute(
+                    "DELETE FROM session_archive_import_uploads WHERE upload_id=?1 AND state='open' AND landed=?2",
+                    params![upload.upload_id, sql_u64(upload.landed)?],
+                )?,
+                ArchiveUploadState::Publishing { archive_id, sha256 } => {
+                    if archive_id_owner(conn, archive_id)? != Some(ArchiveIdOwner::PublishingUpload { upload_id: upload.upload_id }) {
+                        return Err(index_error("archive upload does not own its final file"));
+                    }
+                    conn.execute(
+                        "DELETE FROM session_archive_import_uploads WHERE upload_id=?1 AND state='publishing' AND archive_id=?2 AND sha256=?3",
+                        params![upload.upload_id, archive_id, sha256],
+                    )?
+                }
+                ArchiveUploadState::Committed { .. } => 0,
+            };
+            expect_upload_change(changed)
+        })
+    }
+
     /// Reserve an unowned final filename under both the upload and archive ID locks.
     pub fn publish_archive_upload(
         &self,

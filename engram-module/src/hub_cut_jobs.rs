@@ -361,11 +361,13 @@ fn gate(open: bool) -> UploadResult<()> {
 }
 
 fn estimate(plain: u64) -> u64 {
+    const FRAME_OVERHEAD: u64 = (FRAME_WIRE_LEN - FRAME_PLAIN_LEN) as u64;
+    const MESSAGE_ALLOWANCE: u64 = 128;
+    const METADATA_ALLOWANCE: u64 = 1024;
+    let frames = plain.div_ceil(FRAME_PLAIN_LEN as u64).max(1);
     plain
-        .div_ceil(FRAME_PLAIN_LEN as u64)
-        .max(1)
-        .saturating_mul(FRAME_WIRE_LEN as u64 + 128)
-        .saturating_add(1024)
+        .saturating_add(frames.saturating_mul(FRAME_OVERHEAD + MESSAGE_ALLOWANCE))
+        .saturating_add(METADATA_ALLOWANCE)
 }
 
 fn read_manifest(
@@ -389,7 +391,7 @@ fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<Manifes
                 stream,
             } = item;
             let range = store
-                .read_hub_source_range(row, item, 0..0)?
+                .verify_hub_source_range(row, item)?
                 .ok_or(UploadStop::Failed("cut_range_not_local"))?;
             Ok(ManifestItem {
                 digest: *digest,
@@ -420,13 +422,27 @@ async fn write_object(
     let mut writer = ObjectWriter::begin(hub, name.clone(), |name, token| {
         gate(store.record_hub_source_token(id, name, token.as_str())?)
     })?;
-    for frame in frames {
-        let frame = frame?;
-        gate(store.hub_source_upload_pending(id)?)?;
-        let len = frame.len() as u64;
-        writer.write_chunk(frame).await?;
-        gate(store.record_hub_source_chunk(id, &name, len)?)?;
+    let record_ack = |ack: Result<u64, HubError>| -> UploadResult<()> {
+        gate(store.record_hub_source_chunk(id, &name, ack?)?)
+    };
+    let mut result = async {
+        for frame in frames {
+            if writer.window_full() {
+                record_ack(writer.acknowledge_next().await.expect("full chunk window"))?;
+            }
+            gate(store.hub_source_upload_pending(id)?)?;
+            writer.queue_chunk(frame?).await?;
+        }
+        Ok(())
     }
+    .await;
+    // Let issued publishes settle before the driver allows deletion of this
+    // token's chunks. An error stops dispatch, but later frames can still land.
+    while let Some(ack) = writer.acknowledge_next().await {
+        let recorded = record_ack(ack);
+        result = result.and(recorded);
+    }
+    result?;
     gate(store.hub_source_upload_pending(id)?)?;
     writer.finish().await?;
     gate(store.complete_hub_source_object(id, &name)?)

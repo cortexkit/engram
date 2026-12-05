@@ -244,6 +244,41 @@ fn read(state: &EngramState, id: [u8; 16], stream: &str, from: usize, limit: usi
     })).unwrap()
 }
 
+#[tokio::test]
+async fn many_one_byte_streams_fit_in_a_partly_filled_hub() {
+    let (federation, client, mut stream) = ready().await;
+    let access = NatsAccess(NatsHubObjects::direct(client));
+    let stock = federation.admin.get_object_store("cuts").await.unwrap();
+    let old_name = "e0131122223333444455556666777700/0";
+    stock
+        .put(old_name, &mut three_frames(2).as_slice())
+        .await
+        .unwrap();
+    let mut config = cuts_config();
+    config.max_bytes = stream.info().await.unwrap().state.bytes as i64 + 1024 * 1024;
+    federation.admin.update_stream(config).await.unwrap();
+
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let items = (0..512u128)
+        .map(|session| append_to(store, session.to_le_bytes(), A, b"a"))
+        .collect::<Vec<_>>();
+    assert_eq!(seal(&state, ID, &items).unwrap()["state"], "pending");
+    Driver::default().tick(store, &access).await.unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["state"], "sealed", "{status}");
+    assert_eq!(status["objectCount"], 513);
+    assert_eq!(
+        stock
+            .info(&format!("{}/511", crate::hex16(&ID)))
+            .await
+            .unwrap()
+            .size,
+        41
+    );
+    assert!(stock.info(old_name).await.is_ok());
+}
+
 #[derive(Clone, Copy)]
 enum Interrupt {
     DiscardNew,
@@ -299,7 +334,13 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
     let status = source_status(store, ID).unwrap();
     assert_eq!(status["state"], "failed", "{status}");
     assert_eq!(status["failure"]["code"], code, "{status}");
-    assert_eq!(status["upload"]["bytes"], FRAME_WIRE_LEN, "{status}");
+    let accepted = match interrupt {
+        // The small last frame fits after the second full frame is refused.
+        // Both belong to the same incomplete object and its recorded token.
+        Interrupt::DiscardNew => FRAME_WIRE_LEN + 19 + FRAME_WIRE_LEN - FRAME_PLAIN_LEN,
+        Interrupt::LostConnection => FRAME_WIRE_LEN,
+    };
+    assert_eq!(status["upload"]["bytes"], accepted, "{status}");
     let deletes = store.hub_outstanding_deletes().unwrap();
     assert_eq!(deletes.len(), 1);
     assert_eq!(deletes[0].chunk_token, token.as_str());

@@ -85,14 +85,6 @@ impl<'a, 'b, R: Read> SpoolRecords<'a, 'b, R> {
         Ok(())
     }
 
-    fn authenticate(mut self) -> rusqlite::Result<()> {
-        let mut raw = Vec::new();
-        for &(_, end) in self.item.records {
-            self.read_record(self.payload_len(end)?, &mut raw)?;
-        }
-        self.finish()
-    }
-
     fn chunk(&mut self) -> rusqlite::Result<(Vec<Record>, bool)> {
         let mut records = Vec::new();
         let mut bytes = 0usize;
@@ -509,35 +501,43 @@ impl EngramStore {
         Ok(self.inner.with_read(|conn| Ok(f(conn)))??)
     }
 
-    fn verify_import_overlap(
+    fn authenticate_and_check_overlap(
         &self,
         item: &HubImportItem<'_>,
         before: &Fingerprint,
         mut spool: SpoolRecords<'_, '_, impl Read>,
     ) -> Result<Overlap, EngramStoreError> {
         let mut overlap = Overlap::new(item, before);
-        let mut after = Some(-1);
-        while let Some(cursor) = after {
-            after = self.read_import(|conn| overlap.check_local_page(conn, item, cursor))?;
-        }
-        self.read_import(|conn| overlap.check_local_end(conn, item))?;
+        let mut checked = (|| {
+            let mut after = Some(-1);
+            while let Some(cursor) = after {
+                after = self.read_import(|conn| overlap.check_local_page(conn, item, cursor))?;
+            }
+            self.read_import(|conn| overlap.check_local_end(conn, item))
+        })();
+        // Even after a local conflict, finish authenticating the input. Bad
+        // ciphertext or digest is a different failure from a valid move that
+        // disagrees with the receiver's history.
         loop {
             let (records, last) = spool.chunk()?;
-            self.read_import(|conn| {
-                overlap.check_chunk(conn, item, before.floor.as_ref(), &records)
-            })?;
+            if checked.is_ok() {
+                checked = self.read_import(|conn| {
+                    overlap.check_chunk(conn, item, before.floor.as_ref(), &records)
+                });
+            }
             if last {
                 break;
             }
         }
+        checked?;
         if !overlap.found_floor || overlap.matches != before.count {
             return Err(overlap_conflict().into());
         }
         Ok(overlap)
     }
 
-    /// Authenticate a private, immutable ciphertext spool before any store
-    /// access. Reopen it for bounded preflight reads and then bounded writes.
+    /// Authenticate a private, immutable ciphertext spool while checking local
+    /// overlap. Reopen it for bounded writes only after both checks succeed.
     pub fn import_hub_takeover_stream<R: Read>(
         &self,
         id: [u8; 16],
@@ -576,7 +576,6 @@ impl EngramStore {
                 max_record_bytes,
             )
         };
-        open()?.authenticate()?;
         let Some(mut expected) = self.read_import(|conn| {
             is_pending(conn, id, item)?
                 .then(|| Fingerprint::read(conn, item))
@@ -585,7 +584,7 @@ impl EngramStore {
         else {
             return Ok(false);
         };
-        let overlap = match self.verify_import_overlap(item, &expected, open()?) {
+        let overlap = match self.authenticate_and_check_overlap(item, &expected, open()?) {
             Err(EngramStoreError::Conflict(conflict))
                 if conflict.reason == "cut_import_conflict" =>
             {

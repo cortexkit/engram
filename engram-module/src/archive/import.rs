@@ -365,7 +365,10 @@ fn commit_with(
                     if existing.sha256 != sha256 || existing.size != upload.size {
                         return Err(documented(COMMIT_OP, "id_reused"));
                     }
-                    if !sized_file(&paths.published, existing.size).map_err(internal)? {
+                    if matching_file(&paths.published, existing.size, existing.sha256)
+                        .map_err(internal)?
+                        .is_none()
+                    {
                         replace_with_link(&part, &paths).map_err(internal)?;
                     } else {
                         // A previous repair may have linked but not synced the directory.
@@ -380,7 +383,7 @@ fn commit_with(
             archive_id
         }
         ArchiveUploadState::Publishing { archive_id, sha256 } => {
-            finish_publishing(state, store, &data_dir, upload, archive_id, sha256)
+            finish_publishing(state, store, &data_dir, upload, archive_id, sha256, false)
                 .map_err(internal)?;
             archive_id
         }
@@ -461,6 +464,7 @@ fn finish_publishing(
     upload: ArchiveUpload,
     archive_id: Id,
     sha256: [u8; 32],
+    recovering: bool,
 ) -> std::result::Result<(), CleanupError> {
     let lock = state.hub_cuts.archive_locks.for_id(archive_id);
     let _guard = lock.lock().unwrap();
@@ -479,12 +483,17 @@ fn finish_publishing(
         record
     } else {
         let path = part(data_dir, upload.upload_id);
-        let file = matching_file(&path, upload.size, sha256)?.ok_or_else(|| {
-            io::Error::new(
+        let Some(file) = matching_file(&path, upload.size, sha256)? else {
+            if recovering {
+                store.retire_archive_upload(upload)?;
+                return cleanup::unlink_unowned(store, archive_id, &paths.published);
+            }
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "publishing upload lost its verified bytes",
             )
-        })?;
+            .into());
+        };
         let record = read_record(file, upload.size, sha256, Some(archive_id))?;
         replace_with_link(&path, &paths)?;
         record
@@ -506,12 +515,21 @@ pub(crate) fn recover(
         let _guard = lock.lock().unwrap();
         let path = part(data_dir, upload.upload_id);
         match upload.state {
-            ArchiveUploadState::Open => {
-                let file = private_fs::open_options().write(true).open(path)?;
-                truncate_part(&file, upload.landed)?;
-            }
+            ArchiveUploadState::Open => match private_fs::open_options().write(true).open(&path) {
+                Ok(file) if file.metadata()?.len() >= upload.landed => {
+                    truncate_part(&file, upload.landed)?;
+                }
+                Ok(_) => {
+                    store.retire_archive_upload(upload)?;
+                    cleanup::unlink(&path)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    store.retire_archive_upload(upload)?;
+                }
+                Err(error) => return Err(error.into()),
+            },
             ArchiveUploadState::Publishing { archive_id, sha256 } => {
-                finish_publishing(state, store, data_dir, upload, archive_id, sha256)?;
+                finish_publishing(state, store, data_dir, upload, archive_id, sha256, true)?;
                 cleanup::unlink(&path)?;
             }
             ArchiveUploadState::Committed { .. } => cleanup::unlink(&path)?,
