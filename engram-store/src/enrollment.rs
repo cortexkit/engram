@@ -116,6 +116,26 @@ fn empty_root_set_bytes() -> Vec<u8> {
 }
 
 impl EngramStore {
+    /// Remove the matching superseded reset only if no rekey is pending.
+    pub fn retire_pending_recovery_reset(
+        &self,
+        account_id: [u8; 16],
+        reset: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "DELETE FROM pending_recovery_confirm
+                 WHERE id=1 AND account_id=?1 AND reset_record=?2 AND rekey_record IS NULL",
+                params![account_id, reset],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("recovery witness changed before retirement"));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Replace only the exact witness that recovery has ruled out on the verified chain.
     pub fn replace_pending_recovery_rekey_record(
         &self,

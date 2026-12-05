@@ -1147,6 +1147,9 @@ impl EngramState {
             .map(|(pk, ps)| (*pk, *ps))
             .collect();
         ks.account_generation = synced_generation;
+        // A superseded reset cannot finish even if key installation is
+        // interrupted. Clear it before the new device can become operational.
+        lifecycle::retire_superseded_recovery_for_join(store, &cloud_chain, &cloud_roster)?;
         ceremony::promote_request(
             kf,
             store,

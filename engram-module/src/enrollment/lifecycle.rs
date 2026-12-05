@@ -630,7 +630,15 @@ impl EngramState {
         ))?;
 
         let pending_confirmation = store.pending_recovery_confirm().map_err(store_error)?;
-        let pending_reset = pending_confirmation
+        if pending_confirmation.as_ref().is_some_and(|pending| {
+            super::has_recovery_witness(pending) && pending.account_id != account_id
+        }) {
+            return Err((
+                "recovery_confirmation_pending".into(),
+                "A different account has an unfinished recovery on this computer.".into(),
+            ));
+        }
+        let mut pending_reset = pending_confirmation
             .as_ref()
             .and_then(|pending| pending.reset_record.as_ref())
             .and_then(|wire| {
@@ -659,6 +667,25 @@ impl EngramState {
         )?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+        if roster.account_id != account_id {
+            return Err((
+                "account_mismatch".into(),
+                "the recovery history belongs to another account".into(),
+            ));
+        }
+        let can_retire = existing_keystore.is_none()
+            && pending_confirmation
+                .as_ref()
+                .is_none_or(|pending| pending.rekey_record.is_none());
+        if let Some((_, wire)) = pending_reset
+            .as_ref()
+            .filter(|(reset, wire)| can_retire && reset_displaced(&chain, reset, wire))
+        {
+            store
+                .retire_pending_recovery_reset(account_id, wire)
+                .map_err(store_error)?;
+            pending_reset = None;
+        }
         let wrapper_wire = target
             .get_wrapper(&roster.wrapper_locator)
             .map_err(cloud_route_error)?
@@ -735,6 +762,12 @@ impl EngramState {
             chain = decode_verified_chain(&readback)?;
             roster = engram_core::control::verify_chain(&chain)
                 .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+            if roster.account_id != account_id {
+                return Err((
+                    "account_mismatch".into(),
+                    "the recovery history belongs to another account".into(),
+                ));
+            }
             let exact_landed = chain
                 .iter()
                 .any(|record| engram_core::control::record_to_bytes(record) == reset_wire);
@@ -742,6 +775,11 @@ impl EngramState {
                 let foreign_at_position = chain
                     .iter()
                     .any(|record| record.seq == recovered.reset_record.seq);
+                if can_retire && reset_displaced(&chain, &recovered.reset_record, &reset_wire) {
+                    store
+                        .retire_pending_recovery_reset(account_id, &reset_wire)
+                        .map_err(store_error)?;
+                }
                 return Err((
                     if foreign_at_position {
                         "recovery_reset_conflict"
@@ -839,4 +877,55 @@ impl EngramState {
             "otherDevicesNotice": OTHER_DEVICES_NOTICE,
         }))
     }
+}
+
+fn reset_displaced(
+    chain: &[engram_core::control::ControlRecord],
+    reset: &engram_core::control::ControlRecord,
+    wire: &[u8],
+) -> bool {
+    use engram_core::control::{record_hash, record_to_bytes, RecordBody};
+    let Ok(seq) = usize::try_from(reset.seq) else {
+        return false;
+    };
+    // Signed records bind their sequence; verifying the chain already proved
+    // there cannot be another record at that position.
+    matches!(reset.body, RecordBody::RecoveryReset { .. })
+        && seq > 0
+        && chain
+            .get(seq - 1)
+            .is_some_and(|parent| record_hash(parent) == reset.parent)
+        && chain
+            .get(seq)
+            .is_some_and(|record| record_to_bytes(record) != wire)
+}
+
+pub(super) fn retire_superseded_recovery_for_join(
+    store: &engram_store::EngramStore,
+    chain: &[engram_core::control::ControlRecord],
+    roster: &engram_core::control::RosterState,
+) -> Result<(), (String, String)> {
+    use engram_core::control::{record_from_bytes, record_to_bytes, RecordBody};
+    let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? else {
+        return Ok(());
+    };
+    let Some((reset, wire)) = pending
+        .reset_record
+        .as_deref()
+        .and_then(|wire| record_from_bytes(wire).map(|reset| (reset, wire)))
+    else {
+        return Ok(());
+    };
+    if pending.account_id == roster.account_id
+        && pending.rekey_record.is_none()
+        && (reset_displaced(chain, &reset, wire)
+            || (matches!(reset.body, RecordBody::RecoveryReset { .. })
+                && roster.key_epoch > pending.key_epoch
+                && chain.iter().any(|record| record_to_bytes(record) == wire)))
+    {
+        store
+            .retire_pending_recovery_reset(roster.account_id, wire)
+            .map_err(store_error)?;
+    }
+    Ok(())
 }
