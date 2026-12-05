@@ -2654,6 +2654,95 @@ fn check_restart_flush_retry(persistent_fault: bool) {
     }
 }
 
+#[test]
+fn writer_tick_sql_work_follows_actionable_sessions_not_settled_idle_rows() {
+    use rusqlite::trace::TraceEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, target, _)) = session_fix_worker([1; 16]) else {
+        return;
+    };
+    let store = state.store.as_ref().unwrap();
+    for id in (1..=20).map(|id| [id; 16]) {
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    }
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    let measure = |run: &mut dyn FnMut()| {
+        let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let observed = Arc::clone(&counts);
+        store
+            .with_test_sql_trace(
+                move |event| match event {
+                    TraceEvent::Stmt(_, _) => {
+                        observed[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                    TraceEvent::Row(stmt)
+                        if stmt.sql().contains("classification_cloud_durable") =>
+                    {
+                        observed[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                },
+                run,
+            )
+            .unwrap();
+        (
+            counts[0].load(Ordering::Relaxed),
+            counts[1].load(Ordering::Relaxed),
+        )
+    };
+    let mut writer_tick = || state.session_writer_scheduler_tick(&target, &mut scheduler);
+    let active_only = measure(&mut writer_tick);
+    let mut db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    let journal = serde_json::to_vec(&FoldRecoveryJournal {
+        idle_release_term: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    for number in 1..=570u16 {
+        let mut id = [0xaa; 16];
+        id[..2].copy_from_slice(&number.to_le_bytes());
+        tx.execute("INSERT INTO lease_state(session_ref,state,classification_term,updated_at) VALUES(?1,'inactive',1,0)", [id]).unwrap();
+        tx.execute(
+            "INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2)",
+            rusqlite::params![id, journal],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let with_settled = measure(&mut writer_tick);
+    let idle_renewal = measure(&mut || {
+        assert!(matches!(
+            state.session_renewal_tick_with_target(&mut None, || panic!(
+                "idle renewal reached the cloud"
+            )),
+            session::renewal::Outcome::Idle
+        ));
+    });
+    println!("(SQL statements, lease rows): writer {active_only:?} with 20 active, {with_settled:?} with 570 additional settled; idle renewal {idle_renewal:?}");
+    assert!(
+        active_only.0 > 20,
+        "the counter did not see per-session work"
+    );
+    assert!(
+        with_settled.0 <= active_only.0 + 5,
+        "settled rows added per-row SQL"
+    );
+    assert_eq!(with_settled.1, active_only.1, "settled rows were decoded");
+    assert_eq!(idle_renewal.1, 0, "idle renewal decoded lease rows");
+    assert!(idle_renewal.0 <= 2, "idle renewal did not use a bulk probe");
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// A cloud read that fails while takeover verification reads the head is
 /// not evidence against the head: the lease stays in TakeoverVerify and a
 /// later attempt verifies, with no operator repair.

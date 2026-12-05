@@ -301,10 +301,6 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return Outcome::Idle;
         };
-        let rows = match store.lease_states() {
-            Ok(rows) => rows,
-            Err(_) => return Outcome::RetrySetup,
-        };
         // A writer can wait on cloud reads before sending any lease-extending
         // mutation. Observe its activity without waiting for the per-session upload lock.
         let uploading = self
@@ -316,6 +312,17 @@ impl EngramState {
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
         let now = session_wall_now_ms();
+        if uploading.is_empty() {
+            match store.session_renewal_maybe_busy(now, session::device_lease::BUSY_WINDOW_MS) {
+                Ok(false) => return Outcome::Idle,
+                Err(_) => return Outcome::RetrySetup,
+                Ok(true) => {}
+            }
+        }
+        let rows = match store.session_renewable_leases() {
+            Ok(rows) => rows,
+            Err(_) => return Outcome::RetrySetup,
+        };
         if !rows.iter().any(|row| {
             matches!(
                 row.state,
@@ -1495,14 +1502,13 @@ impl EngramState {
         {
             eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
         }
-        let Ok(rows) = store.lease_states() else {
+        let Ok(rows) = store.session_writer_candidates() else {
             return;
         };
-        // Snapshot once: collecting errors scans every session's fold journal.
-        // This is only a scheduling shortcut: drive_session_writer_in_store
-        // rereads the session's stop marker before publication and returns on
-        // new writer defects; idle release also checks the session's journal.
-        let history_errors = self.session_history_errors();
+        // Share the candidate rows across recovery, dispatch and health.
+        // Before publishing, each job checks its current lease and whether
+        // the fold journal has since recorded an unrecoverable history error.
+        let history_errors = self.session_history_errors_in_rows(&rows);
         let sessions = rows
             .iter()
             .filter(|row| {
@@ -1570,7 +1576,8 @@ impl EngramState {
         };
         let ks = Arc::new(ks);
         let now = session_recovery_now_ms();
-        for mut row in rows {
+        for candidate in &rows {
+            let mut row = candidate.clone();
             if history_errors.contains_key(&row.session_ref)
                 || deferred.contains(&row.session_ref)
                 || self
@@ -1645,7 +1652,7 @@ impl EngramState {
                 }),
             );
         }
-        let session_backup = self.session_backup_status();
+        let session_backup = self.session_backup_status_in_rows(store, &rows);
         if let Ok(mut cache) = self.health_cache.write() {
             cache.session_backup = session_backup;
         }

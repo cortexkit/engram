@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-sql-trace = ["rusqlite/trace"]
+
 [dependencies]
 cortexkit-store = { workspace = true }
 # engram-core supplies session-record framing and resumable SHA-256 helpers

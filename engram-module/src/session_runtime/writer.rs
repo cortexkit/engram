@@ -587,18 +587,28 @@ impl EngramState {
     }
 
     pub(crate) fn session_history_errors(&self) -> std::collections::BTreeMap<[u8; 16], String> {
+        let rows = self
+            .store
+            .as_ref()
+            .and_then(|store| store.session_writer_candidates().ok())
+            .unwrap_or_default();
+        self.session_history_errors_in_rows(&rows)
+    }
+
+    pub(super) fn session_history_errors_in_rows(
+        &self,
+        rows: &[engram_store::LeaseRow],
+    ) -> std::collections::BTreeMap<[u8; 16], String> {
         let mut errors = self
             .health_cache
             .read()
             .map(|cache| cache.session_history_errors.clone())
             .unwrap_or_default();
         if let Some(store) = self.store.as_ref() {
-            if let Ok(rows) = store.lease_states() {
-                for row in rows {
-                    if let Ok(journal) = read_fold_journal(store, row.session_ref) {
-                        if let Some(message) = journal.history_unrepairable {
-                            errors.insert(row.session_ref, message);
-                        }
+            for row in rows {
+                if let Ok(journal) = read_fold_journal(store, row.session_ref) {
+                    if let Some(message) = journal.history_unrepairable {
+                        errors.insert(row.session_ref, message);
                     }
                 }
             }
@@ -613,22 +623,32 @@ impl EngramState {
     }
 
     pub(crate) fn session_backup_status(&self) -> SessionBackupStatus {
+        let Some(store) = self.store.as_ref() else {
+            return SessionBackupStatus::default();
+        };
+        let Ok(rows) = store.session_writer_candidates() else {
+            return SessionBackupStatus {
+                lease_read_failed: true,
+                ..Default::default()
+            };
+        };
+        self.session_backup_status_in_rows(store, &rows)
+    }
+
+    pub(super) fn session_backup_status_in_rows(
+        &self,
+        store: &engram_store::EngramStore,
+        rows: &[engram_store::LeaseRow],
+    ) -> SessionBackupStatus {
         use engram_store::{LeaseLossCause, LeaseState};
         let mut status = SessionBackupStatus::default();
-        let Some(store) = self.store.as_ref() else {
-            return status;
-        };
-        let Ok(rows) = store.lease_states() else {
-            status.lease_read_failed = true;
-            return status;
-        };
         let observed = self
             .session_progress_health
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .held_elsewhere
             .clone();
-        for row in &rows {
+        for row in rows {
             let session = row.session_ref;
             let handed_off = matches!(
                 store.session_hub_writer_refusal(session),

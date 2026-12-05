@@ -389,8 +389,10 @@ fn inactive() -> CloudError {
     CloudError::Rejected(409, "{\"code\":\"device_lease_not_active\"}".into())
 }
 
+pub(crate) const BUSY_WINDOW_MS: u64 = 30 * 60 * 1000;
+
 pub(crate) fn busy(unuploaded: u64, written_at: Option<u64>, now: u64) -> bool {
-    unuploaded > 0 || written_at.is_some_and(|at| now.saturating_sub(at) < 30 * 60 * 1000)
+    unuploaded > 0 || written_at.is_some_and(|at| now.saturating_sub(at) < BUSY_WINDOW_MS)
 }
 
 impl DeviceLease {

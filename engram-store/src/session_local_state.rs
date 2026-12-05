@@ -1,4 +1,7 @@
-use super::{cut_fence, get_unsigned, EngramStore, EngramStoreError};
+use super::{
+    cut_fence, decode_lease_row, get_unsigned, sql_u64, EngramStore, EngramStoreError, LeaseRow,
+    LEASE_SELECT,
+};
 use rusqlite::OptionalExtension;
 
 pub struct SessionWatchFence {
@@ -7,6 +10,108 @@ pub struct SessionWatchFence {
 }
 
 impl EngramStore {
+    /// Omit only idle releases with no durable recovery or retention work and
+    /// no handoff state to report. Keep unrecognized journals in the scan.
+    pub fn session_writer_candidates(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut query = conn.prepare(&format!("{LEASE_SELECT}
+                WHERE state <> 'inactive' OR acquire_id IS NOT NULL
+                    OR NOT EXISTS (
+                        SELECT 1 FROM writer_fold_state f WHERE f.session_ref=lease_state.session_ref
+                        AND f.pending_fold IS NULL AND f.compaction_cursor IS NULL
+                        AND CASE WHEN json_valid(CAST(f.fold_recovery_journal AS TEXT)) THEN
+                            json_extract(CAST(f.fold_recovery_journal AS TEXT), '$.idle_release_term')=lease_state.classification_term
+                            AND json_extract(CAST(f.fold_recovery_journal AS TEXT), '$.history_unrepairable') IS NULL
+                        ELSE 0 END
+                    )
+                    OR EXISTS (SELECT 1 FROM session_discard_requests d WHERE d.session_ref=lease_state.session_ref)
+                    OR EXISTS (SELECT 1 FROM session_cas_intents_v3 i WHERE i.session_ref=lease_state.session_ref)
+                    OR EXISTS (SELECT 1 FROM pending_tail_claims p WHERE p.session_ref=lease_state.session_ref)
+                    OR EXISTS (SELECT 1 FROM session_handed_off h WHERE h.session_ref=lease_state.session_ref)
+                    OR EXISTS (SELECT 1 FROM session_hub_latches h WHERE h.session_ref=lease_state.session_ref)
+                    OR EXISTS (SELECT 1 FROM session_hub_receiver_fences h WHERE h.session_ref=lease_state.session_ref)
+                    OR MAX(
+                        COALESCE((SELECT MAX(w.seq) FROM session_wal_records w WHERE w.session_ref=lease_state.session_ref),0),
+                        COALESCE((SELECT f.floor FROM session_sequence_floors f WHERE f.session_ref=lease_state.session_ref),0)
+                    ) > COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=lease_state.session_ref),0)
+                ORDER BY session_ref"))?;
+            let rows = query.query_map([], decode_lease_row)?;
+            rows.collect()
+        }).map_err(Into::into)
+    }
+
+    /// A cheap probe before loading any renewal rows. A local-only read floor
+    /// may be ahead of the signed floor; let the caller check those requests.
+    pub fn session_renewal_maybe_busy(
+        &self,
+        now: u64,
+        recent_ms: u64,
+    ) -> Result<bool, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM lease_state l
+                WHERE {RENEWABLE_STATES} AND (
+                    EXISTS (SELECT 1 FROM session_activity_v3 a WHERE a.session_ref=l.session_ref AND a.written_at_ms > ?1)
+                    OR EXISTS (SELECT 1 FROM writer_fold_state f WHERE f.session_ref=l.session_ref AND f.compaction_cursor IS NOT NULL)
+                    OR EXISTS (SELECT 1 FROM session_hub_receiver_fences h WHERE h.session_ref=l.session_ref)
+                    OR EXISTS (
+                        SELECT 1 FROM session_trim_requests t
+                        LEFT JOIN session_stream_floors f USING(session_ref,stream)
+                        WHERE t.session_ref=l.session_ref AND (
+                            t.requested_floor > COALESCE(f.floor,0)
+                            OR EXISTS (SELECT 1 FROM session_local_only_floors o WHERE o.session_ref=t.session_ref AND o.stream=t.stream)
+                        )
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM session_discard_requests d JOIN session_trim_requests t USING(session_ref,stream)
+                        WHERE d.session_ref=l.session_ref AND t.requested_floor >= d.target
+                    )
+                    OR MAX(
+                        COALESCE((SELECT MAX(w.seq) FROM session_wal_records w WHERE w.session_ref=l.session_ref),0),
+                        COALESCE((SELECT f.floor FROM session_sequence_floors f WHERE f.session_ref=l.session_ref),0),
+                        COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=l.session_ref),0)
+                    ) > l.ack_through_seq
+                ))"), [sql_u64(now)? - sql_u64(recent_ms)?], |row| row.get(0))
+        }).map_err(Into::into)
+    }
+
+    pub fn session_renewable_leases(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut query = conn.prepare(&format!(
+                    "{LEASE_SELECT} WHERE {RENEWABLE_STATES} ORDER BY session_ref"
+                ))?;
+                let rows = query.query_map([], decode_lease_row)?;
+                rows.collect()
+            })
+            .map_err(Into::into)
+    }
+
+    #[cfg(feature = "test-sql-trace")]
+    #[doc(hidden)]
+    pub fn with_test_sql_trace<T>(
+        &self,
+        trace: impl FnMut(rusqlite::trace::TraceEvent<'_>) + Send + 'static,
+        run: impl FnOnce() -> T,
+    ) -> Result<T, EngramStoreError> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes as Events};
+        struct ClearTrace<'a>(&'a EngramStore);
+        impl Drop for ClearTrace<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.inner.with_conn_mut(|conn| {
+                    conn.trace_v2(Events::empty(), None::<fn(TraceEvent<'_>)>)
+                });
+            }
+        }
+        self.inner.with_conn_mut(|conn| {
+            conn.trace_v2(
+                Events::SQLITE_TRACE_STMT | Events::SQLITE_TRACE_ROW,
+                Some(trace),
+            )
+        })?;
+        let _clear = ClearTrace(self);
+        Ok(run())
+    }
+
     /// Read the move fence, the inactive lease's term and its fold journal
     /// from one snapshot. A rebind changes both the lease and the journal.
     pub fn session_watch_fence(
@@ -72,3 +177,5 @@ impl EngramStore {
         })
     }
 }
+
+const RENEWABLE_STATES: &str = "state IN ('active', 'uncertain', 'takeover_verify')";
