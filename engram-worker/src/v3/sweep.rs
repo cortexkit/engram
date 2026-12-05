@@ -114,6 +114,14 @@ fn error(e: impl ToString) -> RowsError {
 fn core(e: Refusal) -> RowsError {
     error(e.code())
 }
+fn meter_class_b<B: SqlBackend>(rows: &SqlRows<B>) {
+    rows.counting()
+        .counters()
+        .add_usage(crate::metering::MeterDelta {
+            r2_class_b_ops: 1,
+            ..Default::default()
+        });
+}
 fn clock(account: &EngramAccountDo) -> u64 {
     let now = worker::Date::now().as_millis();
     #[cfg(feature = "test-hooks")]
@@ -941,6 +949,7 @@ async fn scan_step<B: SqlBackend + 'static>(
             .head(format!("{prefix}{}", crate::hex(&c.object.id)))
             .await
             .map_err(error)?;
+        meter_class_b(rows);
         #[cfg(feature = "test-hooks")]
         missing_head_race(rows, account, &bucket, &prefix, c.object.id).await?;
         if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))?
@@ -987,6 +996,7 @@ async fn scan_step<B: SqlBackend + 'static>(
                     .head(format!("{prefix}{}", crate::hex(&m.object.id)))
                     .await
                     .map_err(error)?;
+                meter_class_b(rows);
                 #[cfg(feature = "test-hooks")]
                 super::hooks::after_await(account, super::hooks::CrashPoint::VerificationHead)
                     .map_err(error)?;
@@ -1277,12 +1287,9 @@ async fn delete_step<B: SqlBackend + 'static>(
             return Ok(());
         }
         if written.is_none() {
-            let object = bucket
-                .get(&key)
-                .execute()
-                .await
-                .map_err(error)?
-                .ok_or_else(|| error("intent_mismatch"))?;
+            let object = bucket.get(&key).execute().await.map_err(error)?;
+            meter_class_b(rows);
+            let object = object.ok_or_else(|| error("intent_mismatch"))?;
             let existing = object
                 .body()
                 .ok_or_else(|| error("intent_mismatch"))?

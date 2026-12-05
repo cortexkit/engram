@@ -142,6 +142,11 @@ impl Test {
     fn reg(&self, name: &str) -> u64 {
         self.inspect()["registers"][0][name].as_u64().unwrap()
     }
+    fn class_b(&self) -> u64 {
+        self.query("SELECT COALESCE(SUM(r2_class_b_ops),0) AS n FROM v2_usage_open")[0]["n"]
+            .as_u64()
+            .unwrap()
+    }
     fn prepare_delete(&self) {
         self.object(self.key(ID), vec![1; 7]);
         self.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
@@ -1204,6 +1209,51 @@ fn v3_sweep_verification_retries_an_interrupted_page_and_keeps_reupload() {
     t.run("Scan");
     assert_eq!(t.count("v3_deletion_batches"), 0);
     assert_eq!(t.uploaded(&key), uploaded);
+}
+
+#[test]
+fn v3_sweep_meters_present_and_absent_verification_heads() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"verify_batch","count":3}));
+    t.object(t.key([0; 16]), vec![1; 7]);
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Mark");
+    t.run("Scan");
+    let before = t.class_b();
+    t.run("Scan");
+    assert_eq!(t.class_b() - before, 3);
+}
+
+#[test]
+fn v3_sweep_meters_missing_candidate_head() {
+    let (_h, t) = setup();
+    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.candidate(ID, false, false);
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Mark");
+    t.run("Scan");
+    let before = t.class_b();
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches WHERE state=2"), 1);
+    assert_eq!(t.class_b() - before, 1);
+}
+
+#[test]
+fn v3_sweep_meters_intent_replay_get() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Delete");
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"IntentPut"})),
+        200,
+    );
+    expect(&t.phase("Delete"), 500);
+    assert_eq!(t.count("v3_deletion_batches WHERE state=0"), 1);
+    let before = t.class_b();
+    t.run("Delete");
+    assert_eq!(t.count("v3_deletion_batches WHERE state=1"), 1);
+    assert_eq!(t.class_b() - before, 1);
 }
 
 #[test]
