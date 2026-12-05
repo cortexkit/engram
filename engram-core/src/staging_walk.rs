@@ -120,6 +120,37 @@ pub(super) struct WalkedFiles {
     pub(super) pruned: Vec<PathBuf>,
 }
 
+pub(super) fn non_regular_skip_reason(root: &Path, basename: &str, paths: &[PathBuf]) -> String {
+    const LIMIT: usize = 16 * 1024;
+    // Reserve room for the omission count even when the path list is full.
+    const COUNT_SPACE: usize = 64;
+    let mut reason = String::from(
+        "non-regular filesystem entries have no restorable file content and were skipped: ",
+    );
+    let mut listed = 0;
+    for path in paths {
+        let name = filetree_item_path(root, path, basename).unwrap_or_else(|| format!("{path:?}"));
+        if reason.len() + name.len() + 4 + COUNT_SPACE > LIMIT {
+            break;
+        }
+        if listed != 0 {
+            reason.push_str(", ");
+        }
+        reason.push('\'');
+        reason.push_str(&name);
+        reason.push('\'');
+        listed += 1;
+    }
+    if listed < paths.len() {
+        use std::fmt::Write as _;
+        if listed != 0 {
+            reason.push_str("; ");
+        }
+        let _ = write!(reason, "{} additional paths omitted", paths.len() - listed);
+    }
+    reason
+}
+
 /// Depth-first file walk. Symlinks are never followed, so a backup can't reach
 /// outside the tree it was asked to capture.
 ///

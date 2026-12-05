@@ -26,7 +26,9 @@ mod journal_codec;
 #[cfg(test)]
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
-use filetree_walk::{filetree_source_root, is_engram_settings, walk_files_pruning};
+use filetree_walk::{
+    filetree_source_root, is_engram_settings, non_regular_skip_reason, walk_files_pruning,
+};
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
 
@@ -1474,8 +1476,9 @@ impl Staging<'_> {
                     let root = filetree_source_root(base, &entry.rel_path)?;
                     let is_settings = is_engram_settings(plan, entry);
                     let prunes = roots.filetree_prunes(plan, &root);
+                    let report_links = is_settings || matches!(entry.root, EntryRoot::Workspace(_));
                     let walked =
-                        walk_files_pruning(&root, is_settings, &prunes).map_err(|error| {
+                        walk_files_pruning(&root, report_links, &prunes).map_err(|error| {
                             StageError::FiletreeSourceIo {
                                 path: root.clone(),
                                 error,
@@ -1492,24 +1495,10 @@ impl Staging<'_> {
                         );
                     }
                     if !walked.non_regular.is_empty() {
-                        let paths = walked
-                            .non_regular
-                            .iter()
-                            .map(|path| {
-                                filetree_item_path(&root, path, &declared_basename)
-                                    .unwrap_or_else(|| format!("{path:?}"))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("', '");
-                        // A file-only manifest cannot restore these nodes. For
-                        // settings this list also includes links that were not followed.
                         journal.record_skip(
                             entry.entry_id.clone(),
                             CaptureSkipCause::NonRegularFilesystemEntry,
-                            format!(
-                                "non-regular filesystem entries have no restorable file content and \
-                                 were skipped: '{paths}'"
-                            ),
+                            non_regular_skip_reason(&root, &declared_basename, &walked.non_regular),
                         );
                     }
                     let mut candidates = Vec::new();
