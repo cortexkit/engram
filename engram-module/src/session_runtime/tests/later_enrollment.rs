@@ -236,14 +236,24 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
 
 #[test]
 fn later_enrollment_first_copy_publishes_all_258_gaps() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [0x93; 16];
-    let Some((_worker, path, state, target, _)) = held_fixture(3, session) else {
+    let Some((worker, path, state, target, _)) = held_fixture(3, session) else {
         return;
     };
+    let _clock = super::scheduler::RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
     let keys = state.enrollment().unwrap();
     let (local_path, local) = ceremony_test_state();
     let store = local.store.as_ref().unwrap();
@@ -263,29 +273,76 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
     );
     while store.prune_session_discard_batch(session, A).unwrap() {}
     install_enrollment(&local, &keys);
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    let lost_reply = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::clone(&lost_reply);
+    proxy.set_fault(Some(Box::new(move |r| {
+        if r.json_body
+            .as_ref()
+            .is_some_and(|body| body["operation"] == "v3.session_cas")
+            && !dropped.swap(true, Ordering::Relaxed)
+        {
+            return Some(ProxyFault::DropResponse);
+        }
+        None
+    })));
+    // Interrupt local completion after the cloud accepted the first prefix.
+    WRITER_FOLD_CRASH.with(|point| point.set(Some("after_v3_cas")));
+    local.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+    WRITER_FOLD_CRASH.with(|point| point.set(None));
+    let journal = read_fold_journal(store, session).unwrap();
+    assert_eq!(journal.history_unrepairable, None);
+    assert!(
+        lost_reply.load(Ordering::Relaxed),
+        "the first CAS reply was not dropped"
+    );
+    let partial = store.pending_writer_fold_plan(session).unwrap().unwrap();
+    assert_eq!(partial.last_seq, 515);
+    assert_eq!(
+        read_current_session_token(&observed, &keys, session)
+            .unwrap()
+            .unwrap()
+            .1
+            .body
+            .last_seq,
+        partial.last_seq,
+    );
+    drop(local);
+
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
+    let (local_path, local) = ceremony_test_state_at(local_path);
+    let store = local.store.as_ref().unwrap();
     let mut scheduler = SessionWriterScheduler::default();
     let mut head = None;
-    for _ in 0..8 {
-        local.session_writer_scheduler_tick(&target, &mut scheduler);
+    for pass in 0..8 {
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000 + pass * 1_000));
+        local.session_writer_scheduler_tick(&observed, &mut scheduler);
         let journal = read_fold_journal(store, session).unwrap();
         assert_eq!(journal.history_unrepairable, None);
-        head = read_current_session_token(&target, &keys, session).unwrap();
-        if head.as_ref().is_some_and(|(_, token)| token.body.last_seq == 516) {
+        head = read_current_session_token(&observed, &keys, session).unwrap();
+        if head
+            .as_ref()
+            .is_some_and(|(_, token)| token.body.last_seq == 516)
+        {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
     }
     let (_, head) = head.expect("promotion published no head");
     assert_eq!(head.body.last_seq, 516);
     let confirmed = store.session_confirmed_state(session).unwrap().unwrap();
-    let floor = confirmed.streams.iter().find(|stream| stream.label == A).unwrap();
+    let floor = confirmed
+        .streams
+        .iter()
+        .find(|stream| stream.label == A)
+        .unwrap();
     let mut sha = RunningSha256::new();
     sha.update(&[b'a'; 258]);
     assert_eq!((floor.floor, floor.end), (258, 258));
     assert_eq!(floor.sha_chaining, sha.chaining_value());
     assert_eq!(floor.sha_tail, sha.tail());
     let mut offset = 0;
-    session::state::visit_records(&target, &keys, &head.body, None, |seq, record| {
+    session::state::visit_records(&observed, &keys, &head.body, None, |seq, record| {
         assert_eq!(record.stream, B);
         assert_eq!(seq, 2 * offset + 2);
         assert_eq!(record.offset, offset);
@@ -316,11 +373,16 @@ fn later_enrollment_first_copy_stops_on_a_missing_stream_prefix() {
     import_record(store, session, 71, A, 5, b"gap");
     state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
     assert_eq!(
-        read_fold_journal(store, session).unwrap().history_unrepairable.as_deref(),
+        read_fold_journal(store, session)
+            .unwrap()
+            .history_unrepairable
+            .as_deref(),
         Some("first_copy_floor_history_incomplete")
     );
     let keys = state.enrollment().unwrap();
-    assert!(read_current_session_token(&target, &keys, session).unwrap().is_none());
+    assert!(read_current_session_token(&target, &keys, session)
+        .unwrap()
+        .is_none());
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

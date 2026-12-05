@@ -557,12 +557,12 @@ pub enum FoldInput {
     UploadedTails,
     /// Preflighted durable records with no cloud copy to fall back to.
     LocalBacklog(super::writer::SealedIncrement),
-    /// A first copy seeded from local stream floors; seqs below those floors
-    /// need not have payloads, but the signed sequence head still covers them.
-    FirstCopy(Vec<(u64, super::records::Record)>),
+    /// Copy the retained WAL through the enrollment watermark in bounded
+    /// prefixes. Sequences below authenticated stream floors need no payloads.
+    FirstCopy {
+        through: u64,
+    },
 }
-
-pub(crate) use retention::first_copy_records;
 
 /// Preserve the existing fold result and also carry authenticated stream floors,
 /// ends and reservations for the driver to persist alongside the confirmed head.
@@ -628,6 +628,43 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
         .map(|c| c.history().clone())
         .unwrap_or_else(empty_state);
     let previous_folded_seq = state.folded_seq;
+    let first_copy_through = match source {
+        FoldInput::FirstCopy { through } => Some(through),
+        _ => None,
+    };
+    let seeds_local_floors = first_copy_through.is_some() && previous.is_none();
+    let mut sparse = None;
+    let bounded_body;
+    let body = if let Some(through) = first_copy_through {
+        if engram_core::session_plane::require_session_retention_plane(plane_version).is_err() {
+            return Err("first_copy_floor_plane_version_unsupported".into());
+        }
+        let previous = match previous.as_ref() {
+            None => None,
+            Some(DecodedSessionCommit::V2(commit)) if state.open_slab.is_none() => {
+                Some(&commit.body)
+            }
+            _ => return Err("first_copy_floor_unexpected_cloud_head".into()),
+        };
+        if !body.tails.is_empty() || state.folded_seq != body.last_seq || through < body.last_seq {
+            return Err("first_copy_floor_unexpected_cloud_head".into());
+        }
+        let (last_seq, records) = retention::first_copy_records(
+            store,
+            body.session_ref,
+            previous,
+            through,
+            limits.tail_byte_budget,
+        )?;
+        sparse = Some(records);
+        bounded_body = engram_core::cloud::token::TokenBody {
+            last_seq,
+            ..body.clone()
+        };
+        &bounded_body
+    } else {
+        body
+    };
     if state.folded_seq > body.last_seq {
         return Err("session_fold_sequence_invalid".into());
     }
@@ -664,11 +701,6 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
             .ok_or("session_sequence_overflow")?
     };
     let mut input = Vec::new();
-    let mut sparse = None;
-    let seeds_local_floors = matches!(&source, FoldInput::FirstCopy(_));
-    if seeds_local_floors && (previous.is_some() || !body.tails.is_empty()) {
-        return Err("first_copy_floor_nonempty_cloud_head".into());
-    }
     if let Some(reference) = &state.open_slab {
         let raw = store
             .read_session_wal(body.session_ref, first_seq, state.folded_seq)
@@ -697,10 +729,7 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
                 .read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq)
                 .ok()
                 .filter(|raw| tails_match(raw, &body.tails)),
-            FoldInput::FirstCopy(records) => {
-                sparse = Some(records);
-                Some(Vec::new())
-            }
+            FoldInput::FirstCopy { .. } => Some(Vec::new()),
         };
         match local {
             Some(raw) if input.is_empty() => input = raw,
@@ -711,13 +740,8 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
                 }
             }
         }
-    } else {
-        if !body.tails.is_empty() {
-            return Err("session_fold_sequence_invalid".into());
-        }
-        if let FoldInput::FirstCopy(records) = source {
-            sparse = Some(records);
-        }
+    } else if !body.tails.is_empty() {
+        return Err("session_fold_sequence_invalid".into());
     }
     let (sequences, records): (Option<Vec<_>>, Vec<_>) = if let Some(sparse) = sparse {
         let (sequences, records): (Vec<_>, Vec<_>) = sparse.into_iter().unzip();
@@ -751,20 +775,19 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
         seeds_local_floors,
     )?;
     let seqs = sequences.iter().flatten().copied();
-    let slabs = if seeds_local_floors {
+    let slabs = if first_copy_through.is_some() {
         repack(&records, seqs, limits.tail_byte_budget)?
     } else {
         repack(&records, first_seq..=body.last_seq, limits.tail_byte_budget)?
     };
     if slabs.len() > engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
-        if seeds_local_floors {
-            return Err("first_copy_floor_history_too_large".into());
-        }
         return Err("session_fold_input_exceeded".into());
     }
-    // Do not leave an open slab behind a trailing gap: a successor fold
-    // extends its open slab contiguously, starting after the signed head.
-    let has_open = slabs.last().is_some_and(|slab| slab.last == body.last_seq);
+    // Close all slabs in a partial first copy: the next sparse pass starts
+    // at the signed head and does not have to read or repack any of them.
+    // A trailing sequence gap also prevents leaving an open slab.
+    let has_open = first_copy_through.is_none_or(|through| body.last_seq == through)
+        && slabs.last().is_some_and(|slab| slab.last == body.last_seq);
     let full_count = slabs.len() - usize::from(has_open);
     // Refuse an exhausted super-slot budget before any side effects, leaving
     // the last published head and all its protection unchanged.

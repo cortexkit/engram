@@ -1069,9 +1069,23 @@ impl EngramState {
         );
         let base = read_current_session_token(target, ks, session_ref)
             .map_err(|error| ("writer_token_failed".into(), error))?;
-        let first_copy_floor = base.is_none()
-            && Self::session_has_nonzero_floor(store, session_ref).map_err(store_error)?;
         let head_last_seq = base.as_ref().map_or(0, |(_, token)| token.body.last_seq);
+        let first_copy_through = read_fold_journal(store, session_ref)
+            .map_err(|error| ("writer_fold_failed".into(), error))?
+            .first_copy_through;
+        let first_copy_through = if base.is_none()
+            && Self::session_has_nonzero_floor(store, session_ref).map_err(store_error)?
+        {
+            Some(
+                first_copy_through.unwrap_or(
+                    store
+                        .session_wal_watermark(session_ref)
+                        .map_err(store_error)?,
+                ),
+            )
+        } else {
+            first_copy_through.filter(|through| *through > head_last_seq)
+        };
         let no_completed_tails = !store
             .completed_tail_uploads(session_ref)
             .map_err(store_error)?
@@ -1089,7 +1103,7 @@ impl EngramState {
             .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
         writer.persist_watermark(store).map_err(store_error)?;
         let pending_tail = store.pending_tail_claim(session_ref).map_err(store_error)?;
-        let local_backlog = if !first_copy_floor
+        let local_backlog = if first_copy_through.is_none()
             && no_completed_tails
             && !pending_tail.is_some_and(|claim| claim.last_seq > head_last_seq)
         {
@@ -1097,7 +1111,7 @@ impl EngramState {
         } else {
             None
         };
-        let uploaded = if first_copy_floor || local_backlog.is_some() {
+        let uploaded = if first_copy_through.is_some() || local_backlog.is_some() {
             0
         } else {
             writer
@@ -1114,7 +1128,7 @@ impl EngramState {
         let fold_for_trim = writer.fold_due(now)
             && session_trim_pending(store, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
-        if !first_copy_floor
+        if first_copy_through.is_none()
             && local_backlog.is_none()
             && completed.is_empty()
             && !force_fold
@@ -1215,7 +1229,7 @@ impl EngramState {
         // for example after a takeover inherits a long interval or after a
         // crash before the counters were saved. The cloud refuses a header
         // past the limit unless it is a fold, so a full interval forces one.
-        let fold_due = first_copy_floor
+        let fold_due = first_copy_through.is_some()
             || local_backlog.is_some()
             || writer.fold_due(now)
             || force_fold
@@ -1223,9 +1237,13 @@ impl EngramState {
         if fold_due {
             // A direct local fold covers its bounded durable suffix, whereas a
             // tail-backed fold must stop at the uploaded-through position.
-            body.last_seq = local_backlog
-                .as_ref()
-                .map_or_else(|| writer.fold_last_seq(), |input| input.last_seq);
+            body.last_seq = if first_copy_through.is_some() {
+                head_last_seq
+            } else {
+                local_backlog
+                    .as_ref()
+                    .map_or_else(|| writer.fold_last_seq(), |input| input.last_seq)
+            };
             let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let archive = if header_interval.is_empty() {
@@ -1252,26 +1270,8 @@ impl EngramState {
             // the cloud plane to the retention version; until then the fold
             // stays ESC1 exactly as before.
             let plane_version = session_plane_version(target);
-            let input = if first_copy_floor {
-                if engram_core::session_plane::require_session_retention_plane(plane_version)
-                    .is_err()
-                {
-                    return Err((
-                        "writer_fold_failed".into(),
-                        "first_copy_floor_plane_version_unsupported".into(),
-                    ));
-                }
-                body.last_seq = store
-                    .session_wal_watermark(session_ref)
-                    .map_err(store_error)?;
-                let records = session::state::first_copy_records(
-                    store,
-                    session_ref,
-                    body.last_seq,
-                    writer_fold_limits().tail_byte_budget,
-                )
-                .map_err(|reason| ("writer_fold_failed".into(), reason))?;
-                session::state::FoldInput::FirstCopy(records)
+            let input = if let Some(through) = first_copy_through {
+                session::state::FoldInput::FirstCopy { through }
             } else {
                 local_backlog.map_or(
                     session::state::FoldInput::UploadedTails,
@@ -1290,6 +1290,7 @@ impl EngramState {
                 plane_version,
             )
             .map_err(session_fold_error)?;
+            body.last_seq = incremental.state.folded_seq;
             body.folded_commit = Some(incremental.commit_ref.clone());
             body.tails.clear();
             // Every older archive is already a leaf child. Only the archive
@@ -1364,6 +1365,9 @@ impl EngramState {
                 let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
                 let mut journal = read_fold_journal(store, session_ref)
                     .map_err(|error| ("writer_fold_failed".into(), error))?;
+                if first_copy_through.is_some_and(|through| plan.last_seq < through) {
+                    journal.first_copy_through = first_copy_through;
+                }
                 journal.publications.push(FoldPublication {
                     plan: plan.clone(),
                     cas_payload: payload,

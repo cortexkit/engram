@@ -51,6 +51,9 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) stale_cas_header: Option<[u8; 32]>,
     #[serde(default)]
     pub(crate) confirmed_last_seq: u64,
+    /// Keep a partial enrollment copy on the sparse path through its original WAL end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_copy_through: Option<u64>,
     #[serde(default)]
     pub(crate) idle_observation: Option<IdleSessionObservation>,
     #[serde(default)]
@@ -110,6 +113,12 @@ pub(crate) fn confirm_session_coverage(
     let _lane = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
     let mut journal = read_fold_journal(store, session_ref)?;
     journal.confirmed_last_seq = journal.confirmed_last_seq.max(last_seq);
+    if journal
+        .first_copy_through
+        .is_some_and(|through| last_seq >= through)
+    {
+        journal.first_copy_through = None;
+    }
     write_fold_journal(store, session_ref, &journal)
 }
 
