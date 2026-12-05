@@ -1170,6 +1170,23 @@ pub fn load_entries(
     mut fetch_piece: impl FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
     selection: Selection,
 ) -> Result<LoadedManifest, ManifestResolveError> {
+    load_entries_with_fetch_errors(
+        authenticated,
+        keys,
+        |id| fetch_piece(id).map_err(ManifestResolveError::PieceFetchFailed),
+        selection,
+    )
+}
+
+/// Like [`load_entries`], for callers that distinguish read errors from
+/// integrity failures in their reports.
+#[cfg(feature = "client")]
+pub fn load_entries_with_fetch_errors(
+    authenticated: &AuthenticatedManifest,
+    keys: &PieceKeys,
+    mut fetch_piece: impl FnMut([u8; 16]) -> Result<Option<Vec<u8>>, ManifestResolveError>,
+    selection: Selection,
+) -> Result<LoadedManifest, ManifestResolveError> {
     match authenticated {
         AuthenticatedManifest::Unpieced(verified) => {
             let root_ids: Vec<&str> = verified
@@ -1239,9 +1256,7 @@ pub fn load_entries(
                     continue;
                 }
                 let row = &root.pieces[piece_index];
-                let wire = fetch_piece(row.object_id)
-                    .map_err(ManifestResolveError::PieceFetchFailed)?
-                    .ok_or(ManifestResolveError::PieceMissing)?;
+                let wire = fetch_piece(row.object_id)?.ok_or(ManifestResolveError::PieceMissing)?;
                 if wire.len() as u64 != row.wire_len
                     || *blake3::hash(&wire).as_bytes() != row.wire_b3
                 {

@@ -1993,7 +1993,7 @@ impl CloudObjectReader for DirectoryCloud {
         match std::fs::read(self.dir.join(hex16(object_id))) {
             Ok(wire) => Ok(Some(wire)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(CloudReadError::Unavailable(error.to_string())),
+            Err(error) => Err(CloudReadError(error.to_string())),
         }
     }
 }
@@ -2141,9 +2141,11 @@ impl MixedGeneration {
             keystore: Arc::clone(&ks),
             local_reads: Default::default(),
             cloud_reads: Default::default(),
-            cloud_read_errors: Default::default(),
         };
-        let wire = source.read_wire(&self.row.manifest_object_id).unwrap();
+        let wire = source
+            .read_wire_optional(&self.row.manifest_object_id)
+            .unwrap()
+            .unwrap();
         let staging_root = self
             .state
             .keystore

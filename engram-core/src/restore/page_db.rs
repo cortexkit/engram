@@ -32,6 +32,9 @@ pub fn fetch_page_map(
         cache: SlabCache::default(),
     };
     materialize_page_map_with_reader(tip_ref, &reader, None).map_err(|error| {
+        if let PageMapError::ReadUnavailable(error) = error {
+            return RestoreError::ObjectReadUnavailable(error);
+        }
         reader
             .missing_epoch
             .get()
@@ -47,6 +50,9 @@ struct RestoreMapReader<'a> {
 
 impl RestoreMapReader<'_> {
     fn map_fetch_error(&self, error: RestoreError) -> PageMapError {
+        if let RestoreError::ObjectReadUnavailable(error) = error {
+            return PageMapError::ReadUnavailable(error);
+        }
         if let RestoreError::KeyUnavailable(epoch) = error {
             self.missing_epoch.set(Some(epoch));
         }

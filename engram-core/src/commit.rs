@@ -1054,6 +1054,9 @@ pub enum ManifestResolveError {
     /// auth, pin or a non-`NotFound` local read. Never reported as missing.
     #[error("index piece fetch failed: {0}")]
     PieceFetchFailed(String),
+    #[cfg(feature = "client")]
+    #[error("index piece fetch failed: {0}")]
+    PieceReadUnavailable(crate::restore::ObjectReadError),
     /// The piece fetcher reported absence (HTTP 404 or local `NotFound`).
     #[error("index piece is missing")]
     PieceMissing,

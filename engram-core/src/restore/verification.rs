@@ -10,6 +10,30 @@ use crate::{
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectReadSource {
+    Local,
+    Cloud,
+}
+
+impl ObjectReadSource {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Local => "local_read_error",
+            Self::Cloud => "cloud_read_error",
+        }
+    }
+}
+
+/// A read that could not establish absence or validate any object bytes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{detail}")]
+pub struct ObjectReadError {
+    pub from: ObjectReadSource,
+    pub object_id: [u8; 16],
+    pub detail: String,
+}
+
 /// One object a verification pass fetches and checks on its own.
 #[derive(Debug, Clone)]
 pub enum VerifyObject {
@@ -73,6 +97,34 @@ pub struct VerifyFailure {
     pub item_path: String,
     pub object_id: [u8; 16],
     pub problem: String,
+    pub read_source: Option<ObjectReadSource>,
+}
+
+impl VerifyFailure {
+    fn new(item_path: &str, object_id: [u8; 16], problem: impl Into<String>) -> Self {
+        Self {
+            item_path: item_path.to_owned(),
+            object_id,
+            problem: problem.into(),
+            read_source: None,
+        }
+    }
+
+    fn from_restore(item_path: &str, object_id: [u8; 16], error: &RestoreError) -> Self {
+        match error {
+            RestoreError::ObjectReadUnavailable(error) => Self::read_error(item_path, error),
+            _ => Self::new(item_path, object_id, describe_verify_error(error)),
+        }
+    }
+
+    pub fn read_error(item_path: &str, error: &ObjectReadError) -> Self {
+        Self {
+            item_path: item_path.to_owned(),
+            object_id: error.object_id,
+            problem: error.detail.clone(),
+            read_source: Some(error.from),
+        }
+    }
 }
 
 /// What verifying one manifest entry takes, once the page maps it names have
@@ -126,12 +178,11 @@ pub fn plan_entry_verification(entry: &Entry, source: &dyn ChunkSource) -> Entry
                     } = &mut plan.objects[position]
                     {
                         if first != object || first_type != &object_type {
-                            plan.failures.push(VerifyFailure {
-                                item_path: item.path.clone(),
-                                object_id: object.object_id,
-                                problem: "conflicting authenticated references for one object id"
-                                    .into(),
-                            });
+                            plan.failures.push(VerifyFailure::new(
+                                &item.path,
+                                object.object_id,
+                                "conflicting authenticated references for one object id",
+                            ));
                             continue;
                         }
                         ranges.push(range);
@@ -189,11 +240,7 @@ fn verify_reassembled_item(
     let cache = super::SlabCache::default();
     let mut hasher = blake3::Hasher::new();
     let mut len = 0u64;
-    let failure = |object_id, problem| VerifyFailure {
-        item_path: item.path.clone(),
-        object_id,
-        problem,
-    };
+    let failure = |object_id, problem: &str| VerifyFailure::new(&item.path, object_id, problem);
     for (object, kind, offset, length) in refs {
         let bytes = reads
             .next_verified(source, &cache, object, kind)
@@ -201,18 +248,18 @@ fn verify_reassembled_item(
                 Some(bytes) => Ok(bytes),
                 None => super::fetch_verified_object(source, object, kind).map(std::rc::Rc::new),
             })
-            .map_err(|error| failure(object.object_id, describe_verify_error(&error)))?;
+            .map_err(|error| VerifyFailure::from_restore(&item.path, object.object_id, &error))?;
         let range = data_piece_range(&bytes, offset, length, &item.path)
-            .map_err(|error| failure(object.object_id, describe_verify_error(&error)))?;
+            .map_err(|error| VerifyFailure::from_restore(&item.path, object.object_id, &error))?;
         len = len
             .checked_add(range.len() as u64)
-            .ok_or_else(|| failure(object.object_id, "reassembled item length overflows".into()))?;
+            .ok_or_else(|| failure(object.object_id, "reassembled item length overflows"))?;
         hasher.update(range);
     }
     if len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
         return Err(failure(
             data_ref_parts(&item.data[0]).0.object_id,
-            "reassembled item does not match its manifest length or digest".into(),
+            "reassembled item does not match its manifest length or digest",
         ));
     }
     Ok(())
@@ -228,14 +275,11 @@ fn plan_page_db_item(
     let map = match fetch_page_map(source, tip) {
         Ok(map) => map,
         Err(error) => {
-            plan.failures.push(VerifyFailure {
-                item_path: item_path.to_owned(),
-                object_id: tip.object_id,
-                problem: format!(
-                    "page map did not materialize: {}",
-                    describe_verify_error(&error)
-                ),
-            });
+            let mut failure = VerifyFailure::from_restore(item_path, tip.object_id, &error);
+            if failure.read_source.is_none() {
+                failure.problem = format!("page map did not materialize: {}", failure.problem);
+            }
+            plan.failures.push(failure);
             return;
         }
     };
@@ -245,11 +289,11 @@ fn plan_page_db_item(
         let (row, slab) = match page_map_row(&map, idx) {
             Ok(found) => found,
             Err(error) => {
-                plan.failures.push(VerifyFailure {
-                    item_path: item_path.to_owned(),
-                    object_id: tip.object_id,
-                    problem: describe_verify_error(&error),
-                });
+                plan.failures.push(VerifyFailure::from_restore(
+                    item_path,
+                    tip.object_id,
+                    &error,
+                ));
                 return;
             }
         };
@@ -323,10 +367,8 @@ fn verify_fetched_object(
     object: &VerifyObject,
     fetched: Result<Vec<u8>, RestoreError>,
 ) -> Result<(), VerifyFailure> {
-    let failure = |item_path: &str, problem: String| VerifyFailure {
-        item_path: item_path.to_owned(),
-        object_id: object.object_id(),
-        problem,
+    let failure = |item_path: &str, problem: String| {
+        VerifyFailure::new(item_path, object.object_id(), problem)
     };
     match object {
         VerifyObject::Data {
@@ -337,7 +379,9 @@ fn verify_fetched_object(
         } => {
             let bytes = fetched
                 .and_then(|bytes| check_object_bytes(object, bytes))
-                .map_err(|error| failure(item_path, describe_verify_error(&error)))?;
+                .map_err(|error| {
+                    VerifyFailure::from_restore(item_path, object.object_id, &error)
+                })?;
             for range in ranges {
                 let piece = data_piece_range(&bytes, range.offset, range.length, &range.item_path)
                     .map_err(|error| failure(&range.item_path, describe_verify_error(&error)))?;
@@ -365,7 +409,7 @@ fn verify_fetched_object(
         } => {
             let bytes = fetched
                 .and_then(|bytes| check_object_bytes(&slab.to_obj_ref(), bytes))
-                .map_err(|error| failure(item_path, describe_verify_error(&error)))?;
+                .map_err(|error| VerifyFailure::from_restore(item_path, slab.object_id, &error))?;
             // Rows that share a slot (every zeroed page of a database may name
             // one) need that slot hashed once: a slot already found to hold a
             // row's digest is not hashed again for the next row naming it.
@@ -390,6 +434,7 @@ pub fn describe_verify_error(error: &RestoreError) -> String {
             "object could not be read or failed authenticated decryption".into()
         }
         RestoreError::KeyUnavailable(epoch) => format!("no key is held for key epoch {epoch}"),
+        RestoreError::ObjectReadUnavailable(error) => error.to_string(),
         RestoreError::ValidationFailed(detail) => detail.clone(),
         RestoreError::Io(error) => error.to_string(),
         #[cfg(feature = "capture-db")]

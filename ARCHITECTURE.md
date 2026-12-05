@@ -389,8 +389,9 @@ verify also streams the ranges of every multi-reference item in manifest order
 and compares the combined length and digest with the item metadata. The
 scheduler runs a sampled cloud verify of the newest generation daily (8 data
 objects per entry). Missing or corrupt data is `integrity`; transport failures,
-including HTTP 401, 403 and 429, are `cloud_read_error`. A run whose failures are
-all read errors is `inconclusive`, not failed. Object reads retry server errors,
+including HTTP 401, 403, 408 and 429, are `cloud_read_error`, and local staging
+I/O failures are `local_read_error`. A run whose failures are all read errors
+is `inconclusive`, not failed. Object reads retry server errors,
 except a typed 503. `engram.export_generation` writes the encrypted closure
 and secret-free enrollment state with its recovery wrapper to a private
 directory. Export prefers the current wrapper named by the verified control

@@ -172,6 +172,8 @@ pub enum RestoreError {
     },
     /// Digest mismatch, missing object, length mismatch — §4.6 collapse.
     ObjectCorrupt([u8; 16]),
+    /// The source could not say whether the object is intact or absent.
+    ObjectReadUnavailable(ObjectReadError),
     /// The manifest names a key epoch this device does not hold.
     KeyUnavailable(u32),
     /// A manifest path is not a slash-separated canonical relative path.
@@ -773,7 +775,8 @@ fn page_map_row(
 mod verification;
 pub use verification::{
     describe_verify_error, plan_entry_verification, verify_multi_reference_items, verify_object,
-    verify_objects, EntryVerifyPlan, VerifyFailure, VerifyObject, VerifyRange,
+    verify_objects, EntryVerifyPlan, ObjectReadError, ObjectReadSource, VerifyFailure,
+    VerifyObject, VerifyRange,
 };
 
 /// Choose `count` of `len` positions spread evenly across the range: the
