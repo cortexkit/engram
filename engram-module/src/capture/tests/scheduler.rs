@@ -1147,6 +1147,79 @@ async fn scheduler_and_management_captures_are_attributed_to_different_callers()
 }
 
 #[test]
+fn warm_capture_reuses_worker_auth_and_control_history_real_worker() {
+    use engram_worker_harness::proxy::RecordingProxy;
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, path, state, mut params)) = upload_retry_fixture([0xf3; 16]) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    params["workerUrl"] = json!(proxy.url());
+    params.as_object_mut().unwrap().remove("accountJwt");
+    let capture = || {
+        state
+            .backup_run(
+                &params,
+                engram_store::CaptureCaller::Scheduler,
+                capture_environment_token(&state, &params),
+            )
+            .unwrap();
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            0
+        );
+        proxy.take_requests()
+    };
+    let first = capture();
+    let source = std::path::Path::new(params["sourceRoot"].as_str().unwrap());
+    std::fs::write(source.join("tree/data.bin"), vec![0x6B_u8; 96_000]).unwrap();
+    let warm = capture();
+    let counts = |requests: &[engram_worker_harness::proxy::ProxiedRequest]| {
+        let count = |method, suffix| {
+            requests
+                .iter()
+                .filter(|r| r.method == method && r.path.ends_with(suffix))
+                .count()
+        };
+        [
+            count("POST", "/auth"),
+            count("GET", "/chain?from=0"),
+            count("GET", "/state"),
+            count("POST", "/publish"),
+            requests
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.starts_with("/o/"))
+                .count(),
+        ]
+    };
+    assert_eq!(
+        counts(&warm),
+        [2, 2, 3, 5, 3],
+        "auth, history, state, publish, PUT"
+    );
+    assert_eq!(
+        counts(&first),
+        [1, 2, 2, 5, 3],
+        "first capture should not mint for a missing base"
+    );
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation_stats()
+            .unwrap()
+            .last_published,
+        Some(2)
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn exhausted_upload_is_transient_does_not_halt_and_next_tick_retries() {
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
     let _kdf_slot = crate::test_support::kdf();

@@ -91,6 +91,7 @@ fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
                     store,
                     staging_dir,
                     expected_head: None,
+                    head_checked_before_attempt: false,
                     new_head: cloud::WireRefOwned {
                         object_id: manifest_id,
                     },
@@ -231,6 +232,7 @@ fn v3_already_landed_head_ignores_expired_local_authority() {
             store,
             staging_dir: dir,
             expected_head: None,
+            head_checked_before_attempt: false,
             new_head: cloud::WireRefOwned {
                 object_id: manifest,
             },

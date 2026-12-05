@@ -192,7 +192,17 @@ impl EngramState {
             "keystore disappeared during backup preflight".into(),
         ))?;
         ks.require_current_bmks()?;
-        self.reconcile_capture_head(params, store, kf, &ks)?;
+        let capture_target = std::cell::OnceCell::new();
+        let capture_cloud = |ks: &keystore::Keystore| {
+            capture_target
+                .get_or_init(|| {
+                    self.cloud_worker_target(params, ks, Some(kf))
+                        .or_else(|| self.cloud_target(params))
+                })
+                .as_ref()
+        };
+        let capture_verifier = VerifierCell::new();
+        self.reconcile_capture_head(params, store, &ks, || capture_cloud(&ks))?;
         let ks = self.enrollment_checked()?.ok_or((
             "keystore_failed".into(),
             "keystore disappeared during head reconciliation".into(),
@@ -517,10 +527,7 @@ impl EngramState {
         // value can be threaded into capture — where a hit skips sealing — and
         // then into the publication build. The publication plan is built from
         // the very object that made the skips; nothing reloads the map between
-        // the skip decision and journal_to_entries. The cloud manifest read
-        // here mints a credential that is released when `rebuild_target`
-        // drops at the end of this preamble — capture never holds a credential
-        // handle that could expire while staging.
+        // the skip decision and journal_to_entries.
         // A store read failure here MUST refuse, not read as "never published".
         // The `if let Some` below is what routes a device with a head through
         // the dedup rebuild, and the rebuild's own refusal exists to stop a
@@ -535,27 +542,16 @@ impl EngramState {
             // wedged, because staging, the latch and the map all read exactly as
             // they do when nothing is running.
             note_capture_phase(store, "rebuilding_dedup_map");
-            // MINT, do not merely construct. `cloud_target_for_publish` carries
-            // only the account JWT, which on a device-auth deployment is
-            // normally absent or long expired -- so this read was the one
-            // remaining path whose success depended on a human login, in a
-            // system designed so that none do. Falling back to the un-minted
-            // target keeps a configured-but-unmintable device working exactly
-            // as before rather than turning a mint refusal into a capture
-            // refusal: the resolver's own arms report what is missing.
-            let rebuild_target = self
-                .cloud_worker_target(params, &ks, Some(kf))
-                .or_else(|| self.cloud_target(params));
             // Not persisted here: this capture seals its own map when it
             // finishes, so writing the rebuilt one first would seal and store
             // a PageDb-scale map twice per capture for nothing.
-            match self.rebuild_dedup_map_from_published(
+            match self.rebuild_dedup_map_with_capture_verifier(
                 store,
                 kf,
                 &ks,
                 newest,
-                rebuild_target.as_ref(),
-                false,
+                capture_cloud(&ks),
+                &capture_verifier,
             ) {
                 DedupRebuildOutcome::Resolved { map, tips } => {
                     eprintln!(
@@ -844,10 +840,7 @@ impl EngramState {
             "keystore_corrupt".to_string(),
             "epoch-zero BMK required for the page-map cache".to_string(),
         ))?;
-        let head_map_cloud = || {
-            self.cloud_worker_target(params, &ks, Some(kf))
-                .or_else(|| self.cloud_target(params))
-        };
+        let head_map_cloud = || capture_cloud(&ks).cloned();
         let mut published_head_maps = None;
         let mut no_published_head = engram_core::staging::NoPublishedHead;
         let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
@@ -1355,12 +1348,11 @@ impl EngramState {
                 other => (other.code().to_string(), other.to_string()),
             },
         )?;
-        let reuse_cloud = self
-            .cloud_worker_target(params, &ks, Some(kf))
-            .or_else(|| self.cloud_target(params));
         let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
             match published_head.as_ref() {
-                Some(base) => base_piece_reuse_map(kf, &ks, base, reuse_cloud.as_ref()),
+                Some(base) => {
+                    base_piece_reuse_map(kf, &ks, base, capture_cloud(&ks), &capture_verifier)
+                }
                 None => Default::default(),
             };
         // A refused piece must be sealed again, even when its plaintext digest
