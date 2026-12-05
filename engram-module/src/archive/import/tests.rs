@@ -489,6 +489,51 @@ fn startup_recovers_after_a_process_kill_at_each_upload_boundary() {
 }
 
 #[test]
+fn startup_retires_lost_parts_without_blocking_other_uploads() {
+    let (dir, state) = fixture();
+    let missing = stage(&state, "missing", b"ab");
+    let truncated = stage(&state, "truncated", b"abc");
+    let lost = stage(&state, "lost publishing", b"abcd");
+    let kept = stage(&state, "kept", b"abcde");
+    let store = state.store.as_ref().unwrap();
+    let missing_part = part(&dir.0, id(&missing));
+    let short_part = part(&dir.0, id(&truncated));
+    fs::remove_file(missing_part).unwrap();
+    fs::write(&short_part, b"a").unwrap();
+    store
+        .publish_archive_upload(id(&lost), [0x53; 16], Sha256::digest(b"abcd").into())
+        .unwrap();
+    fs::remove_file(part(&dir.0, id(&lost))).unwrap();
+    let lost_final = Paths::new(&dir.0, [0x53; 16]).published;
+    fs::write(&lost_final, b"bad!").unwrap();
+    let bytes = archive_bytes(ARCHIVE, 54);
+    let published = stage(&state, "record", &bytes);
+    commit(&state, &commit_params(&published, &bytes)).unwrap();
+
+    crate::hub_cut_jobs::archive::recover_startup(&state, store, &dir.0).unwrap();
+
+    for (old, key, size) in [
+        (missing, "missing", 2),
+        (truncated, "truncated", 3),
+        (lost, "lost publishing", 4),
+    ] {
+        assert!(store.archive_upload(id(&old)).unwrap().is_none());
+        assert_ne!(
+            begin(&state, &begin_params(key, size)).unwrap()["uploadId"],
+            old
+        );
+    }
+    assert!(!short_part.exists());
+    assert!(!lost_final.exists());
+    assert_eq!(store.archive_id_owner([0x53; 16]).unwrap(), None);
+    assert_eq!(status(&state, &status_params(&kept)).unwrap()["landed"], 5);
+    assert_eq!(
+        fs::read(Paths::new(&dir.0, ARCHIVE).published).unwrap(),
+        bytes
+    );
+}
+
+#[test]
 fn startup_unlinks_committed_and_orphan_parts_but_keeps_other_entries() {
     let (dir, state) = fixture();
     let bytes = archive_bytes(ARCHIVE, 54);
