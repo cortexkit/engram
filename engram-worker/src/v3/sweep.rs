@@ -423,40 +423,6 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts>
     // The Worker clock may report zero for synchronous work; the live-key
     // count still warns when the pass's working set grows.
     let started_at = wall_clock_ms();
-    #[derive(Deserialize)]
-    struct Record {
-        key: String,
-        #[serde(with = "serde_bytes")]
-        payload: Vec<u8>,
-    }
-    // Owner descriptors, including retained generations and unfinished index
-    // declarations, are the authority for a chunk's lifetime. Never infer an
-    // orphan from whether its objects happened to appear in the R2 listing.
-    let records = [
-        (
-            "v3_generations",
-            "hex(device)||printf('%016x',rank)",
-            "payload",
-        ),
-        ("v3_reservations", "hex(pub_id)", "payload"),
-        (
-            "v3_claim_batches",
-            "domain||hex(owner)||hex(seq_key)",
-            "claims",
-        ),
-        ("v3_open_batches", "CAST(id AS TEXT)", "payload"),
-        ("v3_sweep", "CAST(id AS TEXT)", "payload"),
-        (
-            "v3_deletion_batches",
-            "hex(epoch)||printf('%016x',seq)",
-            "members",
-        ),
-        ("v3_pin_events", "printf('%016x',event_seq)", "payload"),
-        ("v3_device_leases", "hex(device)", "payload"),
-        ("v3_containers", "hex(session_ref)", "payload"),
-        ("v3_index_sets", "hex(index_id)", "payload"),
-        ("v2_pins", "hex(pin_id)", "scope"),
-    ];
     let mut live = std::collections::BTreeSet::new();
     #[derive(Deserialize)]
     struct SetOwner {
@@ -486,7 +452,7 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts>
     let mut device = Vec::new();
     let mut rank = 0;
     loop {
-        let page=query::<_,GenerationOwner>(rows,"SELECT device,rank,set_version FROM v3_generations WHERE device>? OR (device=? AND rank>?) ORDER BY device,rank LIMIT 256",&[blob(&device),blob(&device),integer(rank)?])?;
+        let page=query::<_,GenerationOwner>(rows,"SELECT device,rank,set_version FROM v3_generations WHERE (device,rank)>(?,?) ORDER BY device,rank LIMIT 256",&[blob(&device),integer(rank)?])?;
         for generation in &page {
             live.insert(
                 OwnerKey::generation(
@@ -505,41 +471,35 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts>
         device.clone_from(&last.device);
         rank = last.rank;
     }
-    for (table, key, column) in records {
-        let mut cursor = String::new();
-        loop {
-            let page = query::<_, Record>(
-            rows,
-            &format!("SELECT {key} AS key,{column} AS payload FROM {table} WHERE length({column})>0 AND ({key})>? ORDER BY key LIMIT 256"),
-            &[SqlParam::Text(cursor.clone())],
-        )?;
-            for record in &page {
-                let payload = super::retention::record_payload(&record.payload).map_err(core)?;
-                match payload.first() {
-                    Some(0) => {}
-                    Some(1) if payload.len() >= 22 => {
-                        let id: Id = payload[2..18].try_into().map_err(error)?;
-                        let version =
-                            u32::from_le_bytes(payload[18..22].try_into().map_err(error)?);
-                        live.insert(
-                            OwnerKey {
-                                kind: payload[1],
-                                id,
-                                version,
-                            }
-                            .encode()
-                            .to_vec(),
-                        );
-                    }
-                    _ => return Err(error("set_corrupt")),
+    // The descriptors, including unfinished index declarations, are the
+    // authority on chunk ownership, not the result of the R2 listing.
+    SqlStore::existing(rows)
+        .visit_orphan_descriptors(|record| {
+            let payload = super::retention::record_payload(record)?;
+            match payload.first() {
+                Some(0) => {}
+                Some(1) if payload.len() >= 22 => {
+                    let id = payload[2..18].try_into().map_err(|_| Refusal::SetCorrupt)?;
+                    let version = u32::from_le_bytes(
+                        payload[18..22]
+                            .try_into()
+                            .map_err(|_| Refusal::SetCorrupt)?,
+                    );
+                    live.insert(
+                        OwnerKey {
+                            kind: payload[1],
+                            id,
+                            version,
+                        }
+                        .encode()
+                        .to_vec(),
+                    );
                 }
+                _ => return Err(Refusal::SetCorrupt),
             }
-            if page.len() < 256 {
-                break;
-            }
-            cursor = page.last().ok_or_else(|| error("set_corrupt"))?.key.clone();
-        }
-    }
+            Ok(())
+        })
+        .map_err(core)?;
     #[derive(Deserialize)]
     struct Owner {
         #[serde(with = "serde_bytes")]

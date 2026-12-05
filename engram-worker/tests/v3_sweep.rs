@@ -1080,6 +1080,35 @@ fn v3_sweep_ack_timestamp_follows_r2_acknowledgement() {
 }
 
 #[test]
+fn v3_sweep_orphan_descriptor_reads_are_linear() {
+    let completion_reads = |rows| {
+        let (_h, t) = setup();
+        t.fixture(json!({"action":"step_limit","steps":1}));
+        t.run("Mark");
+        t.run("Scan");
+        // The descriptors belong to completed reservations, which the scan
+        // leaves for the separate reservation pruning task.
+        t.sql(format!("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{rows}) \
+            INSERT INTO v3_reservations(pub_id,device,state,bytes,unspent_allotment,expires_at,sources,payload) \
+            SELECT CAST(printf('%016x',i) AS BLOB),zeroblob(16),1,0,0,1,x'00',x'00' FROM n"));
+        let response = t.phase("Scan");
+        expect(&response, 200);
+        assert_eq!(t.inspect()["progress"]["phase"], "Delete");
+        response.headers["x-engram-rows-read"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let small = completion_reads(1_000);
+    let large = completion_reads(5_000);
+    assert!(
+        large <= small + 2 * 4_000,
+        "orphan scan reads: {small} -> {large}"
+    );
+}
+
+#[test]
 fn v3_sweep_release_orphaned_sets_only_after_completed_scan() {
     let (_h, t) = setup();
     t.fixture(json!({"action":"orphan_set"}));
