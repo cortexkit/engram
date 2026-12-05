@@ -1937,7 +1937,33 @@ impl Staging<'_> {
             target: cap.target.saturating_sub(large_chunks),
             limit: cap.limit.saturating_sub(large_chunks),
         });
-        let selection = select_repack(&head, fresh, pack_cap).map_err(|over| {
+        let ordered = std::cell::OnceCell::new();
+        let selection = select_repack(&head, fresh, pack_cap, |selected| {
+            let members = ordered.get_or_init(|| {
+                let mut members: Vec<_> = to_pack
+                    .iter()
+                    .map(|member| (member.item_path.as_str(), member.class, member.len, None))
+                    .chain(reused.iter().map(|reuse| {
+                        (
+                            reuse.member.item_path.as_str(),
+                            reuse.member.class,
+                            reuse.row.len,
+                            Some(reuse.row.pack.object_id),
+                        )
+                    }))
+                    .collect();
+                members.sort_unstable_by_key(|member| member.0);
+                members
+            });
+            let kept = head.len() as u64 - selected.len() as u64;
+            kept + crate::filetree_pack::count_packs(members.iter().filter_map(
+                |&(_, class, len, old)| {
+                    old.is_none_or(|id| selected.contains(&id))
+                        .then_some((class, len))
+                },
+            ))
+        })
+        .map_err(|over| {
             let used = over.minimum.saturating_add(large_chunks);
             let limit = cap.map_or(over.limit, |cap| cap.limit);
             StageError::GenerationClosureOverCap(GenerationClosureOverCap {
@@ -1948,9 +1974,10 @@ impl Staging<'_> {
                     objects: used,
                 }],
                 detail: format!(
-                    "filetree entry {entry_id} needs {used} closure objects even with its packs \
-                     fully consolidated ({large_chunks} of them large-file chunks), and {limit} \
-                     remain for it after the generation's other entries"
+                    "filetree entry {entry_id} needs at least {used} closure objects in the \
+                     checked plans ({} packs unchanged, {} with selected repacks, {} fully \
+                     consolidated, plus {large_chunks} large-file chunks); {limit} remain",
+                    over.unchanged, over.advisory, over.consolidated,
                 ),
             })
         })?;

@@ -74,6 +74,22 @@ pub fn pack_bound(bytes: ClassBytes) -> u64 {
     bytes.iter().copied().map(class_pack_bound).sum()
 }
 
+/// Count new packs from path-ordered members using the same threshold as
+/// sealing. Reused packs are counted by the caller, not streamed here.
+pub fn count_packs(members: impl IntoIterator<Item = (Temperature, u64)>) -> u64 {
+    let mut pending = [0; 2];
+    let mut closed = 0;
+    for (class, len) in members {
+        let stream = &mut pending[class.index()];
+        *stream += len;
+        if *stream >= PACK_TARGET {
+            closed += 1;
+            *stream = 0;
+        }
+    }
+    closed + pending.iter().filter(|&&tail| tail != 0).count() as u64
+}
+
 /// One pack of the parent head that this capture would keep, with the bytes
 /// of its members still referenced by unchanged files, per the class those
 /// files have now.
@@ -126,12 +142,15 @@ fn projected(head: &[HeadPackLive], fresh: ClassBytes, selected: &BTreeSet<[u8; 
     kept.saturating_add(pack_bound(stream))
 }
 
-/// The refusal when even full consolidation cannot fit the cap: the fewest
-/// packs the entry can have.
+/// No tested packing plan fits the cap. `minimum` is the smallest of the exact
+/// counts for these plans, not a bound over every possible selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacksOverCap {
     pub minimum: u64,
     pub limit: u64,
+    pub unchanged: u64,
+    pub advisory: u64,
+    pub consolidated: u64,
 }
 
 /// Choose which packs of the parent head (the last published generation) to
@@ -150,15 +169,13 @@ pub struct PacksOverCap {
 /// live members need. It guarantees progress, not a post-capture bound: over
 /// captures the count converges toward `2C`.
 ///
-/// **Cap escalation.** With a `cap` (in packs), the selection is extended over
-/// the remaining head packs, emptiest first, until the projection is at most
-/// `cap.target`. When selecting everything (which reaches `C`) still exceeds
-/// `cap.limit`, the entry cannot fit and is refused.
-pub fn select_repack(
+/// **Cap escalation.** The byte bound proposes a selection beyond the ordinary
+/// rule. It is not proof that the actual path-ordered packing cannot fit.
+fn advise_repack(
     head: &[HeadPackLive],
     fresh: ClassBytes,
     cap: Option<PageDbClosureCap>,
-) -> Result<RepackSelection, PacksOverCap> {
+) -> RepackSelection {
     let mut total = fresh;
     for pack in head {
         for class in Temperature::ALL {
@@ -218,10 +235,8 @@ pub fn select_repack(
     }
     let mut escalated = false;
     if let Some(cap) = cap {
-        // `bound` is the pack count when every file is repacked into new
-        // packs, the fewest this pass can reach. A cap target below it is
-        // unreachable: selecting every old pack still projects `bound`, so
-        // aiming lower would rewrite full packs for nothing.
+        // Aiming lower than the bound in this approximate pass would
+        // rewrite every pack even if the exact count already fits.
         let target = cap.target.max(bound);
         if projected_packs > target {
             for pack in &order {
@@ -239,19 +254,82 @@ pub fn select_repack(
                 }
             }
         }
-        if projected_packs > cap.limit {
-            return Err(PacksOverCap {
-                minimum: bound,
-                limit: cap.limit,
-            });
-        }
     }
-    Ok(RepackSelection {
+    RepackSelection {
         selected,
         bound,
         unescalated_packs,
         projected_packs,
         escalated,
+    }
+}
+
+/// Select a repack plan without using the approximate count to refuse. The
+/// caller's exact counter simulates packing the selected members in path order.
+pub fn select_repack(
+    head: &[HeadPackLive],
+    fresh: ClassBytes,
+    cap: Option<PageDbClosureCap>,
+    exact_count: impl Fn(&BTreeSet<[u8; 16]>) -> u64,
+) -> Result<RepackSelection, PacksOverCap> {
+    let ordinary = advise_repack(head, fresh, None);
+    let Some(cap) = cap else { return Ok(ordinary) };
+    let target = cap.target.min(cap.limit);
+    if ordinary.projected_packs <= target {
+        // An upper bound can prove the plan fits; avoid sorting all of its
+        // members on a capture that has plenty of room.
+        return Ok(ordinary);
+    }
+    let none = BTreeSet::new();
+    let unchanged = exact_count(&none);
+    if ordinary.selected.is_empty() && unchanged <= target {
+        return Ok(RepackSelection {
+            projected_packs: unchanged,
+            unescalated_packs: unchanged,
+            ..ordinary
+        });
+    }
+
+    let mut advisory = advise_repack(head, fresh, Some(cap));
+    advisory.projected_packs = if advisory.selected.is_empty() {
+        unchanged
+    } else {
+        exact_count(&advisory.selected)
+    };
+    if advisory.projected_packs <= target {
+        return Ok(advisory);
+    }
+
+    if unchanged <= cap.limit {
+        return Ok(RepackSelection {
+            selected: none,
+            projected_packs: unchanged,
+            ..ordinary
+        });
+    }
+    if advisory.projected_packs <= cap.limit {
+        return Ok(advisory);
+    }
+    let full: BTreeSet<_> = head.iter().map(|pack| pack.object_id).collect();
+    let consolidated = if full == advisory.selected {
+        advisory.projected_packs
+    } else {
+        exact_count(&full)
+    };
+    if consolidated <= cap.limit {
+        return Ok(RepackSelection {
+            escalated: full != ordinary.selected,
+            selected: full,
+            projected_packs: consolidated,
+            ..ordinary
+        });
+    }
+    Err(PacksOverCap {
+        minimum: unchanged.min(advisory.projected_packs).min(consolidated),
+        limit: cap.limit,
+        unchanged,
+        advisory: advisory.projected_packs,
+        consolidated,
     })
 }
 
@@ -264,7 +342,7 @@ mod tests {
     #[test]
     fn repack_byte_totals_do_not_overflow() {
         let head = [pack(1, u64::MAX, u64::MAX), pack(2, 1, 1)];
-        let selection = select_repack(&head, [1, 1], None).unwrap();
+        let selection = advise_repack(&head, [1, 1], None);
         assert_eq!(selection.bound, pack_bound([u64::MAX, u64::MAX]));
         assert!(selection.selected.is_empty());
     }
@@ -272,15 +350,14 @@ mod tests {
     #[test]
     fn unreachable_target_does_not_rewrite_full_packs() {
         let head = vec![pack(1, T, 0), pack(2, T, 0)];
-        let selected = select_repack(
+        let selected = advise_repack(
             &head,
             [0, 0],
             Some(PageDbClosureCap {
                 target: 0,
                 limit: 4,
             }),
-        )
-        .unwrap();
+        );
         assert!(selected.selected.is_empty());
         assert_eq!(selected.projected_packs, 2);
     }
@@ -320,7 +397,7 @@ mod tests {
     #[test]
     fn nothing_is_selected_while_the_count_is_within_2c() {
         let head = vec![pack(1, T / 10, 0), pack(2, T / 10, 0)];
-        let selection = select_repack(&head, [0, 0], None).unwrap();
+        let selection = advise_repack(&head, [0, 0], None);
         assert!(selection.selected.is_empty());
         assert_eq!(selection.projected_packs, 2);
         assert_eq!(selection.bound, 1);
@@ -332,7 +409,7 @@ mod tests {
         let head: Vec<_> = (1..=5)
             .map(|id| pack(id, 100 * 1024 + id as u64, 0))
             .collect();
-        let selection = select_repack(&head, [0, 0], None).unwrap();
+        let selection = advise_repack(&head, [0, 0], None);
         // Two packs moved need one new pack: net progress of one.
         assert_eq!(selection.selected, BTreeSet::from([[1u8; 16], [2u8; 16]]));
         assert_eq!(selection.projected_packs, 4);
@@ -350,7 +427,7 @@ mod tests {
             pack(4, 0, 20),
             pack(5, T, 0),
         ];
-        let selection = select_repack(&head, [5, 5], None).unwrap();
+        let selection = advise_repack(&head, [5, 5], None);
         // Moving pack 1 (cold) joins the cold tail: saves one. The count must
         // be computed per class, so this must not claim more than it saves.
         assert_eq!(selection.selected, BTreeSet::from([[1u8; 16]]));
@@ -365,7 +442,7 @@ mod tests {
         let mut next_id = 100u8;
         let mut counts = Vec::new();
         for _ in 0..40 {
-            let selection = select_repack(&head, [0, 0], None).unwrap();
+            let selection = advise_repack(&head, [0, 0], None);
             let moved: u64 = head
                 .iter()
                 .filter(|pack| selection.selected.contains(&pack.object_id))
@@ -387,13 +464,13 @@ mod tests {
     fn escalation_selects_past_the_rule_until_the_cap_fits() {
         let head: Vec<_> = (1..=4).map(|id| pack(id, T * 6 / 10, 0)).collect();
         // C = floor(2.4) + 1 = 3; 4 <= 2C so the rule selects nothing.
-        let plain = select_repack(&head, [0, 0], None).unwrap();
+        let plain = advise_repack(&head, [0, 0], None);
         assert!(plain.selected.is_empty());
         let cap = PageDbClosureCap {
             target: 3,
             limit: 3,
         };
-        let escalated = select_repack(&head, [0, 0], Some(cap)).unwrap();
+        let escalated = advise_repack(&head, [0, 0], Some(cap));
         assert!(escalated.escalated);
         assert!(escalated.projected_packs <= 3);
         assert_eq!(escalated.unescalated_packs, 4);
@@ -401,17 +478,17 @@ mod tests {
 
     #[test]
     fn a_cap_below_full_consolidation_is_refused() {
-        let head: Vec<_> = (1..=4).map(|id| pack(id, T * 6 / 10, 0)).collect();
+        let head: Vec<_> = (1..=5).map(|id| pack(id, T / 2, 0)).collect();
         let cap = PageDbClosureCap {
             target: 2,
             limit: 2,
         };
-        assert_eq!(
-            select_repack(&head, [0, 0], Some(cap)),
-            Err(PacksOverCap {
-                minimum: 3,
-                limit: 2
-            })
-        );
+        let error = select_repack(&head, [0, 0], Some(cap), |selected| {
+            (head.len() - selected.len() + selected.len().div_ceil(2)) as u64
+        })
+        .unwrap_err();
+        assert_eq!(error.minimum, 3);
+        assert_eq!(error.limit, 2);
+        assert_eq!(error.consolidated, 3);
     }
 }

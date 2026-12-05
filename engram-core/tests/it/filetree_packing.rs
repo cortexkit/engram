@@ -17,7 +17,7 @@ use engram_core::catalog::{plan, CapturePlan};
 use engram_core::commit::{CommitHeader, CommitRef, DataRef, Entry, ItemKind, ObjRef};
 use engram_core::dedup::DedupMap;
 use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
-use engram_core::filetree_pack::{pack_bound, PACK_MEMBER_MAX};
+use engram_core::filetree_pack::{pack_bound, PACK_MEMBER_MAX, PACK_TARGET};
 use engram_core::publish::build_publication;
 use engram_core::restore::{
     materialize_selected, plan_entry_verification, verify_object, ChunkSource, RestoreError,
@@ -534,6 +534,45 @@ fn a_page_db_and_a_packed_filetree_publish_together_and_both_restore() {
     materialize_selected(std::slice::from_ref(db_entry), None, &device.source, &dest)
         .expect("the page-db entry restores beside the packed filetree");
     drop(conn);
+}
+
+#[test]
+fn one_full_small_file_fits_one_pack_slot() {
+    let device = Device::new("exact-pack-target");
+    fs::create_dir_all(device.tree()).unwrap();
+    fs::write(device.tree().join("only"), vec![3; PACK_TARGET as usize]).unwrap();
+    let plan = filetree_plan(&[("m/tree", "src")]);
+    let capture = device.try_capture(&plan, None, Some(1)).unwrap();
+    assert_eq!(capture.filetree["m/tree"].packs_written, 1);
+}
+
+#[test]
+fn path_ordered_threshold_crossings_fit_two_pack_slots() {
+    let device = Device::new("exact-pack-crossings");
+    fs::create_dir_all(device.tree()).unwrap();
+    for (name, byte) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+        fs::write(device.tree().join(name), vec![byte; 600 * 1024]).unwrap();
+    }
+    let plan = filetree_plan(&[("m/tree", "src")]);
+    let capture = device.try_capture(&plan, None, Some(2)).unwrap();
+    assert_eq!(capture.filetree["m/tree"].packs_written, 2);
+}
+
+#[test]
+fn a_full_new_pack_fits_beside_one_reused_pack_without_repacking() {
+    let device = Device::new("exact-pack-with-reuse");
+    fs::create_dir_all(device.tree()).unwrap();
+    fs::write(device.tree().join("z-kept"), vec![7; 10 * 1024]).unwrap();
+    let plan = filetree_plan(&[("m/tree", "src")]);
+    let mut head = DedupMap::default();
+    let first = device.capture(&plan, None);
+    head.warm_filetree_members(&publish(&first, &head));
+    fs::write(device.tree().join("a-new"), vec![9; PACK_TARGET as usize]).unwrap();
+    let capture = device.try_capture(&plan, Some(&head), Some(2)).unwrap();
+    let status = &capture.filetree["m/tree"];
+    assert_eq!(status.packs_reused, 1);
+    assert_eq!(status.packs_written, 1);
+    assert_eq!(status.repacked_packs, 0);
 }
 
 #[test]
