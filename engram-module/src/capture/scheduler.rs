@@ -103,7 +103,16 @@ pub(crate) fn hash_capture_plan_environment(
             engram_core::catalog::EntryRoot::Workspace(_) => None,
         };
         match root {
-            Some(root) => hash_capture_path_identity(hasher, &root.join(&entry.rel_path)),
+            Some(root) => {
+                let path = root.join(&entry.rel_path);
+                hash_capture_path_identity(hasher, &path);
+                if entry.mechanism == engram_core::catalog::CaptureMechanism::PageDb {
+                    // A restarted writer can recreate the WAL without replacing the
+                    // main database. Only presence matters; WAL growth is not a repair.
+                    let present = engram_core::capture_db::wal_companion_present(&path);
+                    hasher.update(&[u8::from(present)]);
+                }
+            }
             None => {
                 hasher.update(b"config-home-unavailable");
             }
