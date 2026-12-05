@@ -270,6 +270,23 @@ pub fn generation_closure_within(
     let checked = entries
         .values()
         .try_fold(0u64, |sum, &value| sum.checked_add(value));
+    check_generation_closure(entries, checked, limit)
+}
+
+/// Admit the distinct closure while keeping per-entry support counts for attribution.
+pub fn generation_distinct_closure_within(
+    entries: &BTreeMap<String, u64>,
+    used: u64,
+    limit: u64,
+) -> Result<GenerationClosureProjection, GenerationClosureOverCap> {
+    check_generation_closure(entries, Some(used), limit)
+}
+
+fn check_generation_closure(
+    entries: &BTreeMap<String, u64>,
+    checked: Option<u64>,
+    limit: u64,
+) -> Result<GenerationClosureProjection, GenerationClosureOverCap> {
     let used = checked.unwrap_or(u64::MAX);
     let mut ranked: Vec<ClosureConsumer> = entries
         .iter()

@@ -633,7 +633,7 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
 
     // Halfway between full consolidation and the ordinary rule: without
     // escalation the generation gate would refuse this capture.
-    let limit = minimum + (natural_closure - minimum) / 2;
+    let limit = minimum + (natural_closure - minimum) / 2 + 1; // Includes the root manifest.
     let mut pressured = params.clone();
     pressured["testGenerationClosureLimit"] = json!(limit);
     let run = state
@@ -657,8 +657,8 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
         "{escalation}"
     );
     // The escalation budget is the payload half: the pre-capture
-    // projection reserves one shared piece for the squeeze group.
-    assert_eq!(escalation["limit"], json!(limit - 1));
+    // projection reserves one shared piece for the squeeze group and the root manifest.
+    assert_eq!(escalation["limit"], json!(limit - 2));
     assert_eq!(escalation["projectedClosure"], json!(closure));
     assert_eq!(escalation["unescalatedClosure"], json!(natural_closure));
     // The generation's recorded closure is what the gate counted: payload
@@ -677,7 +677,7 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
     let piece_count = pressured_pieces.len() as u64;
     assert_eq!(
         status["generationClosure"]["used"],
-        json!(closure + piece_count),
+        json!(closure + piece_count + 1),
         "{status}"
     );
 

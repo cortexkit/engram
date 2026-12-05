@@ -222,20 +222,36 @@ pub(crate) fn page_db_timestamp(timestamp: Option<std::time::SystemTime>) -> Str
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Count the same full object support that publication resolves from the journal.
-pub(crate) fn generation_closure_by_entry(
-    journal: &engram_core::staging::Journal,
+/// Assign each additional payload object to one entry for budget planning.
+/// Module entries take precedence over repo entries: omitting a repo cannot
+/// make room for an object still required by a module.
+pub(crate) fn generation_payload_charges<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [engram_core::staging::StagedItem])>,
     dedup: &engram_core::dedup::DedupMap,
-) -> std::collections::BTreeMap<String, u64> {
+) -> (
+    std::collections::BTreeMap<String, u64>,
+    std::collections::HashSet<[u8; 16]>,
+) {
+    let entries: Vec<_> = entries.into_iter().collect();
+    let mut objects = std::collections::HashSet::new();
     let mut counts = std::collections::BTreeMap::new();
-    for (entry_id, references) in engram_core::publish::publication_closure(journal, dedup) {
-        let distinct: std::collections::BTreeSet<[u8; 16]> = references
-            .iter()
-            .map(|reference| reference.object_id)
-            .collect();
-        counts.insert(entry_id.clone(), distinct.len() as u64);
+    for (entry_id, items) in entries
+        .iter()
+        .filter(|(id, _)| !id.starts_with("repo/"))
+        .chain(entries.iter().filter(|(id, _)| id.starts_with("repo/")))
+    {
+        let added = engram_core::staging::entry_closure(items)
+            .filter(|reference| {
+                let id = (reference.object_type == engram_core::envelope::ObjectType::Chunk)
+                    .then(|| dedup.to_objref(&reference.digest))
+                    .flatten()
+                    .map_or(reference.object_id, |object| object.object_id);
+                objects.insert(id)
+            })
+            .count();
+        counts.insert((*entry_id).to_string(), added as u64);
     }
-    counts
+    (counts, objects)
 }
 
 /// `ms` (UTC milliseconds since the Unix epoch) as `YYYY-MM-DDTHH:MM:SSZ`,

@@ -404,10 +404,10 @@ impl HeadMapSource {
 /// has no map for the entry (no published head yet, or a new entry) and a Base
 /// is correct. An error refuses the capture: falling back to a Base would
 /// silently re-upload the whole database.
-#[cfg(feature = "capture-db")]
 pub trait PageDbHeadMaps {
     /// Durable death observations paired with the capture's millisecond clock.
     /// Without history, the current capture starts a new observation window.
+    #[cfg(feature = "capture-db")]
     fn page_version_age(
         &mut self,
         _entry_id: &str,
@@ -421,6 +421,7 @@ pub trait PageDbHeadMaps {
         })
     }
 
+    #[cfg(feature = "capture-db")]
     #[allow(clippy::type_complexity)]
     fn head_map(
         &mut self,
@@ -438,96 +439,35 @@ pub trait PageDbHeadMaps {
         None
     }
 
-    /// Called after `entry_id` was captured with the closure objects it
-    /// actually takes, so later shares are computed from what is left.
-    fn record_closure(&mut self, _entry_id: &str, _objects: u64) {}
+    fn nonempty_entry_cap(&mut self, entry_id: &str) -> Option<PageDbClosureCap> {
+        self.closure_cap(entry_id)
+    }
+
+    /// Object IDs charged before this entry. Large-file chunks can share these IDs.
+    fn charged_objects(&self) -> Option<&std::collections::HashSet<[u8; 16]>> {
+        None
+    }
+
+    /// Charge only the additional objects after an entry has been captured.
+    fn record_closure(
+        &mut self,
+        _entry_id: &str,
+        _items: &[StagedItem],
+    ) -> Result<(), GenerationClosureOverCap> {
+        Ok(())
+    }
 
     /// Called after the PageDb entry `entry_id` was captured, with the
     /// closure it took and its content minimum: the smallest closure the same
     /// pages could have had fully consolidated. The difference is the
     /// fragmentation the capture kept. Kept in memory only, never journaled.
+    #[cfg(feature = "capture-db")]
     fn record_page_db_minimum(&mut self, _entry_id: &str, _closure: u64, _content_minimum: u64) {}
 }
 
-/// Without the capture-db feature there are no PageDb captures to feed, but
-/// filetree packs are still captured under the closure budget.
-#[cfg(not(feature = "capture-db"))]
-pub trait PageDbHeadMaps {
-    /// The share of the generation closure the next capture of `entry_id`
-    /// must fit; `None`, the default, applies only the ordinary repack rule.
-    fn closure_cap(&mut self, _entry_id: &str) -> Option<PageDbClosureCap> {
-        None
-    }
-
-    /// Called after `entry_id` was captured with the closure objects it
-    /// actually takes, so later shares are computed from what is left.
-    fn record_closure(&mut self, _entry_id: &str, _objects: u64) {}
-}
-
-/// Head maps plus a [`PageDbClosureBudget`]: every budgeted capture is given
-/// its share of the generation closure, and its real closure is charged.
-pub struct BudgetedHeadMaps<'h> {
-    pub head_maps: &'h mut dyn PageDbHeadMaps,
-    pub budget: PageDbClosureBudget,
-    /// Per captured PageDb entry, its closure minus its content minimum: the
-    /// objects a full repack of that entry would have saved. Their sum is the
-    /// generation's fragmentation slack.
-    pub page_db_slack: BTreeMap<String, u64>,
-}
-
-impl<'h> BudgetedHeadMaps<'h> {
-    pub fn new(head_maps: &'h mut dyn PageDbHeadMaps, budget: PageDbClosureBudget) -> Self {
-        Self {
-            head_maps,
-            budget,
-            page_db_slack: BTreeMap::new(),
-        }
-    }
-
-    /// Objects every PageDb entry captured so far kept beyond its content
-    /// minimum, summed.
-    pub fn fragmentation_slack(&self) -> u64 {
-        self.page_db_slack
-            .values()
-            .fold(0u64, |sum, slack| sum.saturating_add(*slack))
-    }
-}
-
-impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
-    #[cfg(feature = "capture-db")]
-    fn page_version_age(
-        &mut self,
-        entry_id: &str,
-    ) -> Result<PageDbAge, crate::capture_db::PageMapError> {
-        self.head_maps.page_version_age(entry_id)
-    }
-    #[cfg(feature = "capture-db")]
-    fn head_map(
-        &mut self,
-        entry_id: &str,
-    ) -> Result<
-        Option<(crate::capture_db::MaterializedPageMap, HeadMapSource)>,
-        crate::capture_db::PageMapError,
-    > {
-        self.head_maps.head_map(entry_id)
-    }
-
-    fn closure_cap(&mut self, entry_id: &str) -> Option<PageDbClosureCap> {
-        Some(self.budget.cap_for(entry_id))
-    }
-
-    fn record_closure(&mut self, entry_id: &str, objects: u64) {
-        self.budget.record(entry_id, objects);
-    }
-
-    #[cfg(feature = "capture-db")]
-    fn record_page_db_minimum(&mut self, entry_id: &str, closure: u64, content_minimum: u64) {
-        self.page_db_slack.insert(
-            entry_id.to_string(),
-            closure.saturating_sub(content_minimum),
-        );
-    }
-}
+#[path = "staging_budget.rs"]
+mod budget;
+pub use budget::BudgetedHeadMaps;
 
 /// Which of a plan's entries one capture pass walks.
 ///
@@ -1480,14 +1420,18 @@ impl Staging<'_> {
                     CaptureSkipCause::SettingsSourceAbsent,
                     reason,
                 );
-                head_maps.record_closure(&entry.entry_id, 0);
+                head_maps
+                    .record_closure(&entry.entry_id, &[])
+                    .map_err(StageError::GenerationClosureOverCap)?;
                 continue;
             }
             match walked {
                 Err(error) if matches!(entry.root, EntryRoot::Workspace(_)) => {
                     if let Some((cause, reason)) = error.workspace_skip() {
                         journal.record_skip(entry.entry_id.clone(), cause, reason);
-                        head_maps.record_closure(&entry.entry_id, 0);
+                        head_maps
+                            .record_closure(&entry.entry_id, &[])
+                            .map_err(StageError::GenerationClosureOverCap)?;
                     } else {
                         return Err(error);
                     }
@@ -1624,7 +1568,8 @@ impl Staging<'_> {
                         journal.record_skip(entry.entry_id.clone(), CaptureSkipCause::UnrepresentableItemPath,
                             format!("files with names not representable by portable restore paths were skipped:{evidence} {omitted} additional paths omitted"));
                     }
-                    let cap = head_maps.closure_cap(&entry.entry_id);
+                    // A nonempty tree may need a piece; an empty tree uses no payload either.
+                    let cap = head_maps.nonempty_entry_cap(&entry.entry_id);
                     let (items, status) = self.capture_filetree_candidates(
                         &entry.entry_id,
                         &entry.rel_path,
@@ -1633,6 +1578,7 @@ impl Staging<'_> {
                         gear,
                         dedup,
                         cap,
+                        head_maps.charged_objects(),
                     )?;
                     if is_settings || matches!(entry.root, EntryRoot::Workspace(_)) {
                         // A vanished root must not become an empty restorable
@@ -1640,7 +1586,9 @@ impl Staging<'_> {
                         refuse_symlink_root(base, &entry.rel_path)
                             .map_err(|error| error.at_source(&root))?;
                     }
-                    head_maps.record_closure(&entry.entry_id, status.closure_objects);
+                    head_maps
+                        .record_closure(&entry.entry_id, &items)
+                        .map_err(StageError::GenerationClosureOverCap)?;
                     journal
                         .capture_cost
                         .merge(CaptureCost::from_staged_items(&items, 0));
@@ -1677,7 +1625,7 @@ impl Staging<'_> {
                             error,
                         }
                     })?;
-                    let cap = head_maps.closure_cap(&entry.entry_id);
+                    let cap = head_maps.nonempty_entry_cap(&entry.entry_id);
                     let age = head_maps
                         .page_version_age(&entry.entry_id)
                         .map_err(|error| StageError::HeadPageMapUnavailable {
@@ -1729,13 +1677,14 @@ impl Staging<'_> {
                             error: Box::new(error),
                         },
                     })?;
-                    // Charge the same count the generation closure gate makes:
-                    // distinct objects across the entry's items.
+                    // Attribute this entry's own footprint separately from the fleet-wide charge.
                     let closure_objects = entry_closure(&capture.items)
                         .map(|reference| reference.object_id)
                         .collect::<std::collections::BTreeSet<_>>()
                         .len() as u64;
-                    head_maps.record_closure(&entry.entry_id, closure_objects);
+                    head_maps
+                        .record_closure(&entry.entry_id, &capture.items)
+                        .map_err(StageError::GenerationClosureOverCap)?;
                     head_maps.record_page_db_minimum(
                         &entry.entry_id,
                         closure_objects,
@@ -1841,6 +1790,7 @@ impl Staging<'_> {
         gear: &Gear,
         dedup: Option<&DedupMap>,
         cap: Option<PageDbClosureCap>,
+        charged: Option<&std::collections::HashSet<[u8; 16]>>,
     ) -> Result<(Vec<StagedItem>, FiletreeStatus), StageError> {
         crate::restore::validate_restore_item_paths(
             entry_id,
@@ -1961,6 +1911,7 @@ impl Staging<'_> {
         }
         let large_chunks = entry_closure(&items)
             .map(|reference| reference.object_id)
+            .filter(|id| charged.is_none_or(|charged| !charged.contains(id)))
             .collect::<std::collections::BTreeSet<_>>()
             .len() as u64;
 
@@ -2102,19 +2053,23 @@ impl Staging<'_> {
             item.mode = modes[&item.path];
         }
         items.sort_by(|a, b| a.path.cmp(&b.path));
-        status.closure_objects = entry_closure(&items)
+        let closure = entry_closure(&items)
             .map(|reference| reference.object_id)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len() as u64;
+            .collect::<std::collections::BTreeSet<_>>();
+        status.closure_objects = closure.len() as u64;
         // The repack selection was sized from the hash pass; a file that grew
         // or appeared as a member only in the sealing pass can add objects. The
         // entry's closure share (`cap.limit`) is a hard bound, so the real
         // count is checked, not assumed.
         if let Some(cap) = cap {
-            if status.closure_objects > cap.limit {
+            let added = closure
+                .iter()
+                .filter(|id| charged.is_none_or(|charged| !charged.contains(*id)))
+                .count() as u64;
+            if added > cap.limit {
                 return Err(StageError::GenerationClosureOverCap(
                     GenerationClosureOverCap {
-                        used: status.closure_objects,
+                        used: added,
                         limit: cap.limit,
                         top_consumers: vec![ClosureConsumer {
                             entry_id: entry_id.to_string(),
@@ -2123,7 +2078,7 @@ impl Staging<'_> {
                         detail: format!(
                             "filetree entry {entry_id} projected {} closure objects but sealed {}",
                             selection.projected_packs.saturating_add(large_chunks),
-                            status.closure_objects
+                            added
                         ),
                     },
                 ));
@@ -4311,6 +4266,7 @@ mod sweep_tests {
                 &gear,
                 None,
                 None,
+                None,
             )
             .map(|(items, _)| items);
         (result, stage_dir)
@@ -5690,6 +5646,7 @@ mod regression_tests {
                 target: 2,
                 limit: 4,
             }),
+            None,
         );
         assert!(matches!(
             result,

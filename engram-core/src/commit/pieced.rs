@@ -198,7 +198,7 @@ pub fn index_piece_ref(row: &ObjRef) -> ManifestRef {
 /// Packing group of an entry id. Repo entries (`repo/<checkout>/...`) group
 /// by checkout; every other entry groups by its module, the text before the
 /// first `/`.
-fn group_key(entry_id: &str) -> (bool, &str) {
+pub fn pieced_group_key(entry_id: &str) -> (bool, &str) {
     match entry_id.strip_prefix("repo/") {
         Some(rest) => (true, rest.split('/').next().unwrap_or(rest)),
         None => (false, entry_id.split('/').next().unwrap_or(entry_id)),
@@ -244,7 +244,7 @@ pub fn pack_index_with_budget(
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let group = *group_index
-            .entry(group_key(&entry.entry_id))
+            .entry(pieced_group_key(&entry.entry_id))
             .or_insert_with(|| {
                 groups.push(Vec::new());
                 groups.len() - 1

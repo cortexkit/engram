@@ -650,34 +650,22 @@ impl EngramState {
             Some(limit) if cfg!(debug_assertions) => limit,
             _ => engram_core::staging::GENERATION_CLOSURE_LIMIT,
         };
-        // Pieces count toward the closure, but their count is unknown before
-        // capture packs entries. Reserve a baseline of one per packing group
-        // (one per module plus one per repo checkout); a large group can need
-        // more pieces, so the post-capture gate then checks the exact
-        // payload-plus-pieces total against the full limit.
-        fn pieced_group_key(entry_id: &str) -> (bool, &str) {
-            match entry_id.strip_prefix("repo/") {
-                Some(rest) => (true, rest.split('/').next().unwrap_or(rest)),
-                None => (false, entry_id.split('/').next().unwrap_or(entry_id)),
-            }
-        }
+        // Genuinely empty entries emit no piece. Before capture, charge the
+        // root and a piece for each group already known to contain items.
+        use engram_core::commit::pieced_group_key;
         let mut pieced_groups = std::collections::BTreeSet::new();
         let mut absent_settings = Vec::new();
         for (_, plan, source_root) in &mut capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
             absent_settings.extend(roots.take_absent_settings(plan));
-            for entry in &plan.include {
-                pieced_groups.insert(pieced_group_key(&entry.entry_id));
+        }
+        for (entry_id, (_, items)) in &carried.entries {
+            if !items.is_empty() {
+                pieced_groups.insert(pieced_group_key(entry_id));
             }
         }
-        for entry_id in carried.entries.keys() {
-            pieced_groups.insert(pieced_group_key(entry_id));
-        }
-        // Carried entries join the journal before capture, so their groups
-        // are already counted when they come from a rejected module.
-        let piece_reserve = pieced_groups.len() as u64;
-        let payload_closure_limit = closure_limit.saturating_sub(piece_reserve);
+        let carried_pieces = pieced_groups.len() as u64;
         // The generation this capture builds on: its PageDb statuses feed the
         // estimates, and its repo entries are the copies a repo omitted for
         // object pressure may carry forward. It is optional here: unreadable,
@@ -756,26 +744,22 @@ impl EngramState {
             .iter()
             .map(|(id, need)| (id.clone(), need.floor))
             .collect();
-        let mut carried_closure = std::collections::BTreeMap::new();
-        for (id, (_, items)) in &carried.entries {
-            carried_closure.insert(
-                id.clone(),
-                engram_core::staging::entry_closure(items)
-                    .map(|reference| reference.object_id)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len() as u64,
-            );
-        }
+        let (mut carried_closure, _) = generation_payload_charges(
+            carried
+                .entries
+                .iter()
+                .map(|(id, (_, items))| (id.as_str(), items.as_slice())),
+            &dedup,
+        );
+        carried_closure.insert("(manifest)".into(), 1);
+        carried_closure.insert("(index pieces)".into(), carried_pieces);
         budget_projection.extend(carried_closure.clone());
-        budget_projection.insert("(index pieces)".into(), piece_reserve);
         engram_core::staging::PageDbClosureBudget::new(
-            payload_closure_limit,
+            closure_limit,
             &carried_closure,
             budget_needs.clone(),
         )
-        .map_err(|mut error| {
-            error.used = error.used.saturating_add(piece_reserve);
-            error.limit = closure_limit;
+        .map_err(|error| {
             repo_budget.refusal(
                 repo_budget::RefusalGate::Preflight,
                 &budget_projection,
@@ -940,7 +924,13 @@ impl EngramState {
                         ),
                         engram_core::staging::StageError::GenerationClosureOverCap(mut refusal) => {
                             let mut projection = budget_projection.clone();
-                            let mut captured = generation_closure_by_entry(journal, &dedup);
+                            let (mut captured, _) = generation_payload_charges(
+                                journal
+                                    .entries
+                                    .iter()
+                                    .map(|(id, items)| (id.as_str(), items.as_slice())),
+                                &dedup,
+                            );
                             projection.extend(captured.clone());
                             for consumer in &refusal.top_consumers {
                                 projection.insert(consumer.entry_id.clone(), consumer.objects);
@@ -1006,17 +996,29 @@ impl EngramState {
         // Charge the closure of every entry captured so far, counted exactly as
         // the gate below counts it, and reserve every budgeted entry's floor
         // before any of them is captured.
-        let fixed_closure = generation_closure_by_entry(&journal, &dedup);
+        let (mut fixed_closure, charged) = generation_payload_charges(
+            journal
+                .entries
+                .iter()
+                .map(|(id, items)| (id.as_str(), items.as_slice())),
+            &dedup,
+        );
+        let fixed_groups = journal
+            .entries
+            .iter()
+            .filter(|(_, items)| !items.is_empty())
+            .map(|(entry_id, _)| pieced_group_key(entry_id))
+            .collect::<std::collections::BTreeSet<_>>();
+        fixed_closure.insert("(manifest)".into(), 1);
+        fixed_closure.insert("(index pieces)".into(), fixed_groups.len() as u64);
         let mut fixed_projection = budget_projection.clone();
         fixed_projection.extend(fixed_closure.clone());
         let budget = engram_core::staging::PageDbClosureBudget::new(
-            payload_closure_limit,
+            closure_limit,
             &fixed_closure,
             budget_needs,
         )
-        .map_err(|mut error| {
-            error.used = error.used.saturating_add(piece_reserve);
-            error.limit = closure_limit;
+        .map_err(|error| {
             repo_budget.refusal(
                 repo_budget::RefusalGate::AfterUnbudgeted,
                 &fixed_projection,
@@ -1024,7 +1026,9 @@ impl EngramState {
                 error,
             )
         })?;
-        let mut budgeted = engram_core::staging::BudgetedHeadMaps::new(&mut *head_maps, budget);
+        let mut budgeted = engram_core::staging::BudgetedHeadMaps::new(&mut *head_maps, budget)
+            .with_charged(charged)
+            .with_piece_groups(fixed_groups);
         // The named sequence's remaining passes include ordinary filetrees,
         // PageDb, and finally filetrees that declare `capture=after_databases`.
         for pass in fleet_passes {
@@ -1174,25 +1178,40 @@ impl EngramState {
         // count here is exact, so a repo entry that must go is omitted in
         // place, without recapturing the fleet: it leaves the journal, whose
         // closure is all that publication uploads and declares, and its last
-        // good copy takes its place when that copy fits. Each packing group
-        // left in the journal needs at least one index piece, so the gate
-        // charges one per group, leaving the exact piece gate below room to
-        // pass. Index piece and manifest size refusals remain independent hard
-        // limits.
+        // good copy takes its place when that copy fits. Count the root and
+        // one piece per group with items as a lower bound. The exact gate
+        // below uses the sealed generation's object inventory.
         let final_projection = |journal: &engram_core::staging::Journal| {
-            let mut projection = generation_closure_by_entry(journal, &dedup);
+            let (mut projection, _) = generation_payload_charges(
+                journal
+                    .entries
+                    .iter()
+                    .map(|(id, items)| (id.as_str(), items.as_slice())),
+                &dedup,
+            );
             let groups = journal
                 .entries
-                .keys()
-                .map(|entry_id| pieced_group_key(entry_id))
+                .iter()
+                .filter(|(_, items)| !items.is_empty())
+                .map(|(entry_id, _)| pieced_group_key(entry_id))
                 .collect::<std::collections::BTreeSet<_>>();
+            projection.insert("(manifest)".into(), 1);
             projection.insert("(index pieces)".into(), groups.len() as u64);
             projection
         };
         let projection = final_projection(&journal);
         let mut omitted_in_place = std::collections::BTreeSet::new();
-        if let Err(error) =
+        let repo_payload = projection
+            .iter()
+            .filter(|(id, _)| id.starts_with("repo/"))
+            .map(|(_, count)| count)
+            .sum::<u64>();
+        // If this cannot fit by dropping repo payload alone, wait for the
+        // exact piece inventory so that the omission accounts for pieces freed.
+        if let Some(error) =
             engram_core::staging::generation_closure_within(&projection, closure_limit)
+                .err()
+                .filter(|error| error.used.saturating_sub(error.limit) <= repo_payload)
         {
             let omitted = repo_budget.evict_in_place(&projection, error, fragmentation_slack)?;
             let mut carry_ids = Vec::new();
@@ -1549,32 +1568,37 @@ impl EngramState {
             closure_by_entry.insert(entry_id.clone(), distinct.len() as u64);
         }
         closure_by_entry.insert("(index pieces)".to_string(), piece_ids.len() as u64);
-        let closure_projection =
-            engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
-                .map_err(|error| {
-                    // Rank repo entries by all of their supporting objects,
-                    // including index pieces. Empty-file trees can exhaust the
-                    // object limit through metadata alone.
-                    let mut projection = closure_by_entry.clone();
-                    for (id, references) in &split.closure {
-                        if id.starts_with("repo/") {
-                            projection.insert(
-                                id.clone(),
-                                references
-                                    .iter()
-                                    .map(|reference| reference.object_id)
-                                    .collect::<std::collections::BTreeSet<_>>()
-                                    .len() as u64,
-                            );
-                        }
-                    }
-                    repo_budget.refusal(
-                        repo_budget::RefusalGate::IndexPieces,
-                        &projection,
-                        &projection,
-                        error,
-                    )
-                })?;
+        // The declaration already deduplicates payload and index piece IDs.
+        // The root counts toward the total, but it does not support a particular entry.
+        let closure_projection = engram_core::reference_budget::generation_distinct_closure_within(
+            &closure_by_entry,
+            declaration.closure.len() as u64 + 1,
+            closure_limit,
+        )
+        .map_err(|error| {
+            // Rank repo entries by all of their supporting objects,
+            // including index pieces. Empty-file trees can exhaust the
+            // object limit through metadata alone.
+            let mut projection = closure_by_entry.clone();
+            for (id, references) in split
+                .closure
+                .iter()
+                .filter(|(id, _)| id.starts_with("repo/"))
+            {
+                let support = references
+                    .iter()
+                    .map(|reference| reference.object_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                projection.insert(id.clone(), support as u64);
+            }
+            repo_budget.refusal(
+                repo_budget::RefusalGate::IndexPieces,
+                &projection,
+                &projection,
+                error,
+            )
+        })?;
         let entry_count = split.entries.len() as u64;
         // Keep only the scalar accounting and reusable map rows after finalizing
         // the index, not a second manifest/closure during journal serialization.

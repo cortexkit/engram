@@ -91,8 +91,8 @@ fn absent_settings_fit_the_exact_written_closure_budget() {
     write_fleet_module(&data_home, "notes", "notes/tree", 0x12);
     assert!(!config::config_home().unwrap().join("cortexkit").exists());
 
-    // The notes file takes one pack and its index takes one piece.
-    let limit = 2;
+    // The notes file takes one pack and its index takes one piece, plus the root manifest.
+    let limit = 3;
     let capture = state
         .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": limit}))
         .unwrap();
@@ -101,7 +101,7 @@ fn absent_settings_fit_the_exact_written_closure_budget() {
     let journal = run_journal(&state, &capture);
     assert_eq!(journal.entries.keys().collect::<Vec<_>>(), ["notes/tree"]);
     assert_eq!(
-        journal.publication.unwrap().declaration.closure.len(),
+        journal.publication.unwrap().declaration.closure.len() + 1,
         limit
     );
 

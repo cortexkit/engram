@@ -241,6 +241,10 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
     assert!(plan.pin_ids.is_empty());
     assert!(!plan.declaration.support.is_empty());
     assert_eq!(plan.declaration.entries.len(), 3);
+    assert_eq!(
+        row.generation_closure_objects,
+        Some(declared.len() as u64 + 1)
+    );
     // Three entries plus the one line that counts the shared pieces once.
     let closure_entries = row.generation_closure_entries.as_ref().unwrap();
     assert_eq!(closure_entries.len(), 4);
@@ -1139,7 +1143,8 @@ fn repo_over_backup_limit_many_repos_replan_per_proven_overflow_and_log() {
     write_fleet_module(&path, "critical", "critical/state", 0x42);
     params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
     params["sourceRoot"] = json!(path.join("critical"));
-    params["testGenerationClosureLimit"] = json!(5);
+    // The limit includes the root manifest.
+    params["testGenerationClosureLimit"] = json!(6);
     let root = repos::tests::unlinked_dir(&path).join("repo");
     repos::tests::init_repo(&root, "a\nb\nc\nd\n");
     for name in ["a", "b", "c", "d"] {
@@ -1193,7 +1198,7 @@ fn repo_over_backup_limit_many_repos_replan_per_proven_overflow_and_log() {
         for expected in [
             "restarting capture",
             attempt,
-            "limit=5",
+            "limit=6",
             "dropped_entries=1 dropped_objects=1",
             "gate=entry_capture evidence=proof",
             "critical/state:captured=",
@@ -1218,14 +1223,15 @@ fn repo_over_backup_limit_does_not_block_module_publication() {
     write_fleet_module(&path, "critical", "critical/state", 0x42);
     params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
     params["sourceRoot"] = json!(path.join("critical"));
-    params["testGenerationClosureLimit"] = json!(3);
+    // Both limits include the root manifest.
+    params["testGenerationClosureLimit"] = json!(4);
     let root = repos::tests::unlinked_dir(&path).join("repo");
     repos::tests::init_repo(&root, "docs\n");
     std::fs::create_dir_all(root.join("docs")).unwrap();
     std::fs::write(root.join("docs/note"), b"optional repo bytes").unwrap();
     register_test_roots(&state, vec![root.clone()]);
     let mut impossible = params.clone();
-    impossible["testGenerationClosureLimit"] = json!(1);
+    impossible["testGenerationClosureLimit"] = json!(2);
     assert_eq!(
         state.backup_run_management(&impossible).unwrap_err().0,
         "generation_closure_over_cap"
@@ -1248,7 +1254,7 @@ fn repo_over_backup_limit_does_not_block_module_publication() {
         .expect("the omitted repo must have a typed skip");
     assert_eq!(skip["entryId"], repos::entry_id(&root, "docs"));
     assert!(skip["projectedObjects"].as_u64().unwrap() > 0);
-    assert_eq!(skip["limit"], 3);
+    assert_eq!(skip["limit"], 4);
     assert_eq!(skip["carried"], false);
     assert_eq!(skip["checkoutPath"], root.to_string_lossy().as_ref());
     assert_eq!(skip["includedPath"], "docs");
@@ -1292,7 +1298,8 @@ fn repo_over_backup_limit_carries_published_copy_and_restores_it() {
         std::fs::write(root.join(format!("docs/grown-{i}")), vec![i as u8; 500_000]).unwrap();
     }
     std::fs::write(root.join("docs/note"), b"generation B").unwrap();
-    params["testGenerationClosureLimit"] = json!(4);
+    // Both limits include the root manifest.
+    params["testGenerationClosureLimit"] = json!(5);
     let second = state.backup_run_management(&params).unwrap();
     assert_eq!(second["published"], true);
     let journal = run_journal(&state, &second);
@@ -1324,7 +1331,7 @@ fn repo_over_backup_limit_carries_published_copy_and_restores_it() {
         b"generation A"
     );
     assert!(!target.join(&key).join("grown-0").exists());
-    params["testGenerationClosureLimit"] = json!(3);
+    params["testGenerationClosureLimit"] = json!(4);
     let third = state.backup_run_management(&params).unwrap();
     assert_eq!(third["published"], true);
     assert!(!run_journal(&state, &third).entries.contains_key(&id));
@@ -1340,9 +1347,10 @@ fn repo_over_backup_limit_never_omits_module_entries() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = fleet_backup_test_fixture();
     write_fleet_module(&path, "critical", "critical/state", 0x42);
+    // The limit includes the root manifest.
     let error = state
         .backup_run_management(&json!({
-            "captureOnly": true, "testGenerationClosureLimit": 1,
+            "captureOnly": true, "testGenerationClosureLimit": 2,
         }))
         .unwrap_err();
     assert_eq!(error.0, "generation_closure_over_cap");
@@ -1368,9 +1376,10 @@ fn repo_over_backup_limit_large_file_chunks_are_skipped_after_preflight() {
     std::fs::create_dir_all(root.join("docs")).unwrap();
     std::fs::write(root.join("docs/large"), noise(29, 8 * 1024 * 1024)).unwrap();
     register_test_roots(&state, vec![root.clone()]);
+    // The limit includes the root manifest.
     let run = state
         .backup_run_management(&json!({
-            "captureOnly": true, "testGenerationClosureLimit": 4,
+            "captureOnly": true, "testGenerationClosureLimit": 5,
         }))
         .unwrap();
     let journal = run_journal(&state, &run);
@@ -1391,6 +1400,125 @@ fn repo_over_backup_limit_large_file_chunks_are_skipped_after_preflight() {
 }
 
 #[test]
+fn generation_cap_counts_manifest_and_omits_repo_at_capture() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    write_fleet_module(&path, "critical", "critical/state", 0x42);
+    let root = repos::tests::unlinked_dir(&path).join("repo");
+    repos::tests::init_repo(&root, "docs\n");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/note"), b"new data").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let repo_id = repos::entry_id(&root, "docs");
+    let at = state
+        .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": 5}))
+        .unwrap();
+    assert!(run_journal(&state, &at).entries.contains_key(&repo_id));
+    let below = state
+        .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": 4}))
+        .unwrap();
+    let journal = run_journal(&state, &below);
+    assert!(journal.entries.contains_key("critical/state"));
+    assert!(
+        !journal.entries.contains_key(&repo_id),
+        "two packs, two pieces and the manifest cannot fit a four-object cap"
+    );
+    assert_eq!(
+        state.status(&json!({}))["repoBackup"]["skips"][0]["cause"],
+        json!("repo_over_backup_limit")
+    );
+    let row = state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(Some(at["generation"].as_u64().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.generation_closure_objects, Some(5));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn empty_filetree_groups_need_only_the_root_manifest() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    for module in ["alpha", "beta"] {
+        write_fleet_module(&path, module, &format!("{module}/state"), 0x42);
+        std::fs::remove_file(path.join(module).join("tree/data.bin")).unwrap();
+    }
+    let run = state
+        .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": 1}))
+        .unwrap();
+    let journal = run_journal(&state, &run);
+    assert!(journal.entries["alpha/state"].is_empty());
+    assert!(journal.entries["beta/state"].is_empty());
+    let row = state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.generation_closure_objects, Some(1));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn generation_cap_counts_shared_cdc_chunks_only_once() {
+    use engram_core::chunker::{Gear, MAX_CHUNK};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    write_fleet_module(&path, "alpha", "alpha/state", 0x42);
+    let gear = Gear::derive(&state.enrollment().unwrap().bmk_for_epoch(0).unwrap());
+    let mut bytes = vec![0; MAX_CHUNK + 17];
+    for byte in 0u8..=u8::MAX {
+        bytes.fill(byte);
+        if gear.chunk_lengths(&bytes) == [MAX_CHUNK, 17] {
+            break;
+        }
+    }
+    assert_eq!(gear.chunk_lengths(&bytes), [MAX_CHUNK, 17]);
+    std::fs::write(path.join("alpha/tree/data.bin"), &bytes).unwrap();
+    let first = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let first_journal = run_journal(&state, &first);
+    let objects = |items: &[engram_core::staging::StagedItem]| {
+        engram_core::staging::entry_closure(items)
+            .map(|r| r.object_id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let ids = objects(&first_journal.entries["alpha/state"]);
+    assert_eq!(ids.len(), 2);
+    let store = state.store.as_ref().unwrap();
+    store
+        .complete_publication(first["generation"].as_u64().unwrap(), 0, 0, 1, [0; 16])
+        .unwrap();
+    write_fleet_module(&path, "beta", "beta/state", 0x42);
+    std::fs::write(path.join("beta/tree/data.bin"), &bytes).unwrap();
+    // Both entries reference the same two chunks; two pieces and the root take the other slots.
+    let run = state
+        .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": 5}))
+        .unwrap();
+    let journal = run_journal(&state, &run);
+    assert_eq!(objects(&journal.entries["alpha/state"]), ids);
+    assert_eq!(objects(&journal.entries["beta/state"]), ids);
+    assert_eq!(
+        store
+            .generation(None)
+            .unwrap()
+            .unwrap()
+            .generation_closure_objects,
+        Some(5)
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn repo_over_backup_limit_counts_index_pieces_for_empty_files() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = fleet_backup_test_fixture();
@@ -1402,9 +1530,10 @@ fn repo_over_backup_limit_counts_index_pieces_for_empty_files() {
         std::fs::write(root.join(format!("docs/{i:04}-{}", "x".repeat(210))), b"").unwrap();
     }
     register_test_roots(&state, vec![root.clone()]);
+    // The limit includes the root manifest.
     let run = state
         .backup_run_management(&json!({
-            "captureOnly": true, "testGenerationClosureLimit": 3,
+            "captureOnly": true, "testGenerationClosureLimit": 4,
         }))
         .unwrap();
     let journal = run_journal(&state, &run);
@@ -1462,7 +1591,7 @@ fn repo_budget_content_estimates_keep_repos_that_geometric_reserves_evicted() {
     // and one pack per repo folder: two over this limit, so both folders
     // were omitted and the capture restarted. What the generation really
     // takes fits with room to spare.
-    let limit = geometric + 2;
+    let limit = geometric + 2 + 1; // Two index pieces and the root manifest.
 
     let params = json!({"captureOnly": true, "testGenerationClosureLimit": limit});
     let mut attempts = 0;
@@ -1514,7 +1643,8 @@ fn repo_over_backup_limit_module_only_overflow_fails_typed_without_a_restart() {
     std::fs::create_dir_all(root.join("docs")).unwrap();
     std::fs::write(root.join("docs/note"), b"optional repo bytes").unwrap();
     register_test_roots(&state, vec![root.clone()]);
-    let params = json!({"captureOnly": true, "testGenerationClosureLimit": 1});
+    // The limit includes the root manifest.
+    let params = json!({"captureOnly": true, "testGenerationClosureLimit": 2});
     let mut attempts = 0;
     let mut skipped = Vec::new();
     let mut log = Vec::new();
@@ -1685,8 +1815,8 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
 
     // Exactly room for the last good copy: the module, beta's carried copy,
     // the repo folder's last good copy, and one index piece for each of
-    // the three packing groups.
-    let limit = alpha + carried_beta + last_good.len() as u64 + 3;
+    // the three packing groups, plus the root manifest.
+    let limit = alpha + carried_beta + last_good.len() as u64 + 3 + 1;
     let (run, fresh, attempts, log) = run_at(limit);
     // The grown folder passes its own capture, whose limit holds back only
     // beta's floor of two, but not the final gate once beta's whole copy
