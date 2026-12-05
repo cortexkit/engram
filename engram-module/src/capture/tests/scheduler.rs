@@ -583,12 +583,43 @@ fn a_hand_driven_capture_failure_keeps_the_ceiling_armed() {
     let _ = std::fs::remove_dir_all(path);
 }
 
-/// The control for the test above, and the one that matters more: a ceiling
-/// that never clears is worse than one that clears too easily, because it
-/// blocks every unattended capture with no way back. Recovery is
-/// event-driven, so the real-world repair -- editing the capture contract --
-/// must open the gate, including when the latched row was written by a
-/// hand-driven attempt.
+#[cfg(windows)]
+#[test]
+fn replacing_a_windows_capture_source_at_the_same_path_rearms_the_gate() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (_cleanup, state, source, descriptor) = {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        (
+            crate::session::TestDirectory(path),
+            state,
+            source,
+            descriptor,
+        )
+    };
+    let root = source.join("tree");
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::write(&root, b"original").unwrap();
+    let params = json!({
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "captureOnly": true,
+    });
+    let original = arm_capture_ceiling(&state, &params);
+    assert_eq!(capture_failure_gate_holds(&state, original), Some(true));
+
+    // Editing an existing file is not a new identity, even when its size changes.
+    std::fs::write(&root, b"different bytes in the original file").unwrap();
+    assert_eq!(capture_environment_token(&state, &params), original);
+
+    let replacement = root.with_extension("replacement");
+    std::fs::write(&replacement, b"a new file").unwrap();
+    cortexkit_lease::durable_replace(&replacement, &root).unwrap();
+    let due = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone()).unwrap();
+    assert_eq!(due.gate.halted(), Some(false));
+}
+
+/// A repaired capture descriptor must reopen the gate, including when a manual
+/// backup was the most recent failed attempt.
 #[test]
 fn editing_the_capture_contract_clears_the_armed_ceiling() {
     let _kdf_slot = crate::test_support::kdf();
