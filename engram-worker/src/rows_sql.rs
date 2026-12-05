@@ -1325,6 +1325,18 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok((incarnation != [0; 16]).then_some(incarnation))
     }
 
+    pub(super) fn prune_nonces(&self, now: u64) -> R<()> {
+        // Token envelopes can outlive a sync challenge. Keep a nonce through
+        // both replay windows, including the boundary millisecond.
+        let window = engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS
+            .max(engram_core::cloud::sync::CHALLENGE_TTL_MS);
+        self.counting.exec_direct(
+            &format!("DELETE FROM v2_nonces WHERE rowid IN (SELECT rowid FROM v2_nonces INDEXED BY v2_nonces_expiry WHERE seen_at<? ORDER BY seen_at LIMIT {PAGE_CAP})"),
+            &[SqlParam::Integer(sql_i64(now.saturating_sub(window))?)],
+        ).map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
     fn register_row(&self) -> R<Option<V2RegistersSqlRow>> {
         self.counting.query_typed::<V2RegistersSqlRow>(
             "SELECT used_bytes,wrapper_bytes,v3_ready,backup_wiping,claimed_objects,pending_claim_objects,abandoned_kept_objects,deleting_objects,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id=1",&[])
@@ -1764,7 +1776,7 @@ impl<B: SqlBackend> SqlRows<B> {
         }
         if let Effect::RecordRate { timestamp, .. } = effect {
             self.counting.exec_direct(&format!("DELETE FROM v2_rates WHERE rowid IN (SELECT rowid FROM v2_rates WHERE timestamp<? ORDER BY timestamp LIMIT {PAGE_CAP})"), &[SqlParam::Integer(sql_i64(timestamp.saturating_sub(engram_core::cloud::sync::SYNC_FRESHNESS_MS))?)]).map_err(RowsError::Storage)?;
-            self.counting.exec_direct(&format!("DELETE FROM v2_nonces WHERE rowid IN (SELECT rowid FROM v2_nonces WHERE seen_at<? ORDER BY seen_at LIMIT {PAGE_CAP})"), &[SqlParam::Integer(sql_i64(timestamp.saturating_sub(engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS))?)]).map_err(RowsError::Storage)?;
+            self.prune_nonces(*timestamp)?;
         }
         let (sql, params) = match effect {
             Effect::AccountStateAttempt(hour) => ("INSERT INTO v2_account_state(id,attempt_hour) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET attempt_hour=MAX(attempt_hour,excluded.attempt_hour)", vec![SqlParam::Integer(sql_i64(*hour)?)]),

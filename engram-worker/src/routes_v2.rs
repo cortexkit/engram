@@ -187,6 +187,7 @@ async fn record_nonce_during_wipe<B: rows_sql::SqlBackend + 'static>(
 ) -> std::result::Result<(), rows_sql::RowsError> {
     account_do
         .in_wipe_admitted_transaction(rows, move |write_rows| {
+            write_rows.prune_nonces(seen_at)?;
             write_rows.apply(&[rows_sql::Effect::RecordNonce { nonce, seen_at }])
         })
         .await
