@@ -204,6 +204,7 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
         return Ok(None);
     };
     let Work::Singleton { kind, key, retry } = work else {
+        crate::do_rows::route("session-expiry");
         if let Err(error) = sessions::expiry_page(rows, now) {
             // The page rolled back. Defer both due expiry kinds separately so
             // the runtime's next wake can run other tasks even if expiry keeps failing.
@@ -218,6 +219,14 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
             incarnation: Some(incarnation),
         }));
     };
+    crate::do_rows::route(match kind {
+        task_kinds::PUBLISH_EXPIRY => "publish-expiry",
+        task_kinds::RESOLUTION => "resolve-abandoned",
+        task_kinds::RETENTION => "retention",
+        task_kinds::PIN_SWEEP => "pin-sweep",
+        task_kinds::SWEEP => "sweep",
+        _ => unreachable!("selected a maintenance task"),
+    });
     // Do not rely on a successful return to schedule the retry: the isolate
     // can disappear after consuming the deadline and before the task's I/O.
     account.rearm_publish_alarm(rows).await?;

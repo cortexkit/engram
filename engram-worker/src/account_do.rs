@@ -287,6 +287,12 @@ impl EngramAccountDo {
         rows: &rows_sql::SqlRows<B>,
         admitted: Option<[u8; 16]>,
     ) -> Result<()> {
+        // Read the runtime alarm before checking the durable obligations and
+        // whether this request still belongs to the current account. Awaiting
+        // after those checks could overwrite an earlier wake set by another
+        // request or schedule work for a purged account.
+        let storage = crate::do_rows::storage(&self.state);
+        let scheduled = storage.get_alarm().await?;
         let (followup, frozen) = self.purge_runtime_state().await?;
         // The purge-state read can suspend even after request bookkeeping committed.
         // Recheck before any schedule backfill or alarm write, with no intervening await.
@@ -367,9 +373,14 @@ impl EngramAccountDo {
             return Ok(());
         }
         if let Some(deadline) = deadline {
-            crate::do_rows::storage(&self.state)
-                .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
-                .await?;
+            let target = deadline.max(Date::now().as_millis().saturating_add(1)) as i64;
+            if scheduled != Some(target) {
+                storage
+                    .set_alarm(ScheduledTime::new(js_sys::Date::new(
+                        &worker::wasm_bindgen::JsValue::from_f64(target as f64),
+                    )))
+                    .await?;
+            }
         } else {
             crate::do_rows::storage(&self.state).delete_alarm().await?;
         }
@@ -1176,6 +1187,29 @@ impl EngramAccountDo {
         rows: &rows_sql::SqlRows<B>,
         mode: &str,
     ) -> Result<Response> {
+        #[cfg(feature = "test-hooks")]
+        if mode == "alarm_repeat" && crate::test_hooks_enabled(&self.env) {
+            let target = Date::now().as_millis() + 900_000;
+            rows.counting()
+                .exec_direct(
+                    "UPDATE v2_tasks SET deadline=? WHERE deadline<?",
+                    &[
+                        rows_sql::SqlParam::try_from(target)
+                            .map_err(|e| Error::RustError(e.to_string()))?,
+                        rows_sql::SqlParam::Integer(rows_sql::MAX_SQL_INTEGER),
+                    ],
+                )
+                .map_err(Error::RustError)?;
+            self.rearm_publish_alarm(rows).await?;
+            let scheduled = crate::do_rows::storage(&self.state).get_alarm().await?;
+            let before = crate::do_rows::alarm_sets();
+            self.rearm_publish_alarm(rows).await?;
+            let second_sets = crate::do_rows::alarm_sets() - before;
+            let after = crate::do_rows::storage(&self.state).get_alarm().await?;
+            return Response::from_json(
+                &serde_json::json!({"scheduled":scheduled,"after":after,"second_sets":second_sets}),
+            );
+        }
         if mode == "alarm_cost" {
             let statements = rows
                 .counting()

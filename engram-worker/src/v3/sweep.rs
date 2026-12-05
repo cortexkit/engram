@@ -18,6 +18,9 @@ const DAY: u64 = 24 * HOUR;
 // UTC 11:00 is outside the overnight capture window.
 const START_HOUR: u64 = 11 * HOUR;
 const STEPS: usize = 30;
+// HEADs are serial and do not overlap connections. One page uses at most 16
+// subrequests, well below the Workers Free limit of 50 per invocation.
+const VERIFY_HEAD_PAGE: usize = 16;
 // Warn well below the Durable Object's time and memory limits. The one-pass
 // check stays correct at any size; this only signals when to revisit it.
 const ORPHAN_LIVE_OWNER_WARNING: usize = 100_000;
@@ -44,9 +47,13 @@ const OWNER_TABLES: &[(u8, &str)] = &[
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AuditFence {
+    // Keep the old fields readable during rollback. New snapshots use an
+    // impossible reservation count so the old Worker skips their audit.
     reservations: u64,
     batches: u64,
     open: u64,
+    #[serde(default)]
+    mutation_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +67,8 @@ struct Progress {
     orphan_intent_cursor: Option<String>,
     missing_after: Option<Id>,
     verified_after: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_batch: Option<Id>,
     verified_members: Vec<(Id, Option<u64>)>,
     reconciled: bool,
     seq: u64,
@@ -104,6 +113,14 @@ fn error(e: impl ToString) -> RowsError {
 }
 fn core(e: Refusal) -> RowsError {
     error(e.code())
+}
+fn meter_class_b<B: SqlBackend>(rows: &SqlRows<B>) {
+    rows.counting()
+        .counters()
+        .add_usage(crate::metering::MeterDelta {
+            r2_class_b_ops: 1,
+            ..Default::default()
+        });
 }
 fn clock(account: &EngramAccountDo) -> u64 {
     let now = worker::Date::now().as_millis();
@@ -225,26 +242,43 @@ fn fresh(account: &EngramAccountDo, now: u64) -> u64 {
 }
 fn fence<B: SqlBackend>(rows: &SqlRows<B>) -> R<AuditFence> {
     #[derive(Deserialize)]
-    struct Count {
-        n: u64,
+    struct Snapshot {
+        mutation_seq: u64,
+        open: u64,
     }
-    let count = |sql| -> R<u64> {
-        Ok(query::<_, Count>(rows, sql, &[])?
-            .first()
-            .ok_or_else(|| error("set_corrupt"))?
-            .n)
-    };
+    let f = query::<_, Snapshot>(rows,
+        "SELECT audit_mutation_seq AS mutation_seq,
+            EXISTS(SELECT 1 FROM v3_reservations INDEXED BY v3_reservations_state_expires_at WHERE state=0)
+            OR EXISTS(SELECT 1 FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_expires_at WHERE state IN (0,2)) AS open
+         FROM v2_registers WHERE id=1", &[])?
+        .pop().ok_or_else(|| error("set_corrupt"))?;
     Ok(AuditFence {
-        reservations: count("SELECT COUNT(*) AS n FROM v3_reservations")?,
-        batches: count("SELECT COUNT(*) AS n FROM v3_claim_batches")?,
-        open: count("SELECT (SELECT COUNT(*) FROM v3_reservations WHERE state=0)+(SELECT COUNT(*) FROM v3_claim_batches WHERE state IN (0,2)) AS n")?,
+        reservations: u64::MAX,
+        batches: 0,
+        open: f.open,
+        mutation_seq: Some(f.mutation_seq),
     })
 }
 fn audit_observe<B: SqlBackend>(rows: &SqlRows<B>, p: &mut Progress) -> R<()> {
-    // Closed reservation and claim-batch rows survive until scan completion.
-    // A changed row count therefore detects a reservation or claim batch that
-    // was created and closed while the listing request was suspended.
-    p.audit_ok &= p.audit_fence == fence(rows)? && p.audit_fence.open == 0;
+    if p.audit_ok {
+        // A reservation or claim batch can open and close while an R2
+        // listing is in flight. Either mutation invalidates the comparison.
+        p.audit_ok = if let Some(expected) = p.audit_fence.mutation_seq {
+            #[derive(Deserialize)]
+            struct Sequence {
+                audit_mutation_seq: u64,
+            }
+            query::<_, Sequence>(
+                rows,
+                "SELECT audit_mutation_seq FROM v2_registers WHERE id=1",
+                &[],
+            )?
+            .first()
+            .is_some_and(|row| row.audit_mutation_seq == expected)
+        } else {
+            false
+        };
+    }
     Ok(())
 }
 fn halt<B: SqlBackend>(rows: &SqlRows<B>, reason: &str, now: u64) -> R<()> {
@@ -295,6 +329,7 @@ fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<
         orphan_intent_cursor: None,
         missing_after: None,
         verified_after: None,
+        verified_batch: None,
         verified_members: Vec::new(),
         reconciled: false,
         seq: 0,
@@ -402,40 +437,6 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts>
     // The Worker clock may report zero for synchronous work; the live-key
     // count still warns when the pass's working set grows.
     let started_at = wall_clock_ms();
-    #[derive(Deserialize)]
-    struct Record {
-        key: String,
-        #[serde(with = "serde_bytes")]
-        payload: Vec<u8>,
-    }
-    // Owner descriptors, including retained generations and unfinished index
-    // declarations, are the authority for a chunk's lifetime. Never infer an
-    // orphan from whether its objects happened to appear in the R2 listing.
-    let records = [
-        (
-            "v3_generations",
-            "hex(device)||printf('%016x',rank)",
-            "payload",
-        ),
-        ("v3_reservations", "hex(pub_id)", "payload"),
-        (
-            "v3_claim_batches",
-            "domain||hex(owner)||hex(seq_key)",
-            "claims",
-        ),
-        ("v3_open_batches", "CAST(id AS TEXT)", "payload"),
-        ("v3_sweep", "CAST(id AS TEXT)", "payload"),
-        (
-            "v3_deletion_batches",
-            "hex(epoch)||printf('%016x',seq)",
-            "members",
-        ),
-        ("v3_pin_events", "printf('%016x',event_seq)", "payload"),
-        ("v3_device_leases", "hex(device)", "payload"),
-        ("v3_containers", "hex(session_ref)", "payload"),
-        ("v3_index_sets", "hex(index_id)", "payload"),
-        ("v2_pins", "hex(pin_id)", "scope"),
-    ];
     let mut live = std::collections::BTreeSet::new();
     #[derive(Deserialize)]
     struct SetOwner {
@@ -465,7 +466,7 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts>
     let mut device = Vec::new();
     let mut rank = 0;
     loop {
-        let page=query::<_,GenerationOwner>(rows,"SELECT device,rank,set_version FROM v3_generations WHERE device>? OR (device=? AND rank>?) ORDER BY device,rank LIMIT 256",&[blob(&device),blob(&device),integer(rank)?])?;
+        let page=query::<_,GenerationOwner>(rows,"SELECT device,rank,set_version FROM v3_generations WHERE (device,rank)>(?,?) ORDER BY device,rank LIMIT 256",&[blob(&device),integer(rank)?])?;
         for generation in &page {
             live.insert(
                 OwnerKey::generation(
@@ -484,41 +485,35 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts>
         device.clone_from(&last.device);
         rank = last.rank;
     }
-    for (table, key, column) in records {
-        let mut cursor = String::new();
-        loop {
-            let page = query::<_, Record>(
-            rows,
-            &format!("SELECT {key} AS key,{column} AS payload FROM {table} WHERE length({column})>0 AND ({key})>? ORDER BY key LIMIT 256"),
-            &[SqlParam::Text(cursor.clone())],
-        )?;
-            for record in &page {
-                let payload = super::retention::record_payload(&record.payload).map_err(core)?;
-                match payload.first() {
-                    Some(0) => {}
-                    Some(1) if payload.len() >= 22 => {
-                        let id: Id = payload[2..18].try_into().map_err(error)?;
-                        let version =
-                            u32::from_le_bytes(payload[18..22].try_into().map_err(error)?);
-                        live.insert(
-                            OwnerKey {
-                                kind: payload[1],
-                                id,
-                                version,
-                            }
-                            .encode()
-                            .to_vec(),
-                        );
-                    }
-                    _ => return Err(error("set_corrupt")),
+    // The descriptors, including unfinished index declarations, are the
+    // authority on chunk ownership, not the result of the R2 listing.
+    SqlStore::existing(rows)
+        .visit_orphan_descriptors(|record| {
+            let payload = super::retention::record_payload(record)?;
+            match payload.first() {
+                Some(0) => {}
+                Some(1) if payload.len() >= 22 => {
+                    let id = payload[2..18].try_into().map_err(|_| Refusal::SetCorrupt)?;
+                    let version = u32::from_le_bytes(
+                        payload[18..22]
+                            .try_into()
+                            .map_err(|_| Refusal::SetCorrupt)?,
+                    );
+                    live.insert(
+                        OwnerKey {
+                            kind: payload[1],
+                            id,
+                            version,
+                        }
+                        .encode()
+                        .to_vec(),
+                    );
                 }
+                _ => return Err(Refusal::SetCorrupt),
             }
-            if page.len() < 256 {
-                break;
-            }
-            cursor = page.last().ok_or_else(|| error("set_corrupt"))?.key.clone();
-        }
-    }
+            Ok(())
+        })
+        .map_err(core)?;
     #[derive(Deserialize)]
     struct Owner {
         #[serde(with = "serde_bytes")]
@@ -709,6 +704,9 @@ async fn run_inner<B: SqlBackend + 'static>(
         }
     }
     if requested == Some(SweepPhase::Mark) || progress(rows)?.is_none_or(|p| p.finished) {
+        if requested.is_none() {
+            crate::do_rows::route("sweep-mark");
+        }
         begin(rows, now)?;
         return Ok("sweep marked");
     }
@@ -742,8 +740,17 @@ async fn run_inner<B: SqlBackend + 'static>(
                 break;
             }
         }
+        let is_alarm = requested.is_none();
+        if is_alarm {
+            crate::do_rows::route(match p.phase {
+                SweepPhase::Mark => "sweep-mark",
+                SweepPhase::Scan => "sweep-scan",
+                SweepPhase::Delete => "sweep-delete",
+                SweepPhase::Verify => "sweep-orphan-intents",
+            });
+        }
         match p.phase {
-            SweepPhase::Scan => scan_step(rows, account, p, now).await?,
+            SweepPhase::Scan => scan_step(rows, account, p, now, is_alarm).await?,
             SweepPhase::Delete => delete_step(rows, account, p, now).await?,
             SweepPhase::Verify => {
                 orphan_intent_step(rows, account, p, now).await?;
@@ -847,6 +854,7 @@ async fn scan_step<B: SqlBackend + 'static>(
     account: &EngramAccountDo,
     mut p: Progress,
     now: u64,
+    is_alarm: bool,
 ) -> R<()> {
     let store = SqlStore::new(rows).map_err(core)?;
     let prefix = prefix(rows)?;
@@ -950,10 +958,14 @@ async fn scan_step<B: SqlBackend + 'static>(
     let range_end = candidates.last().map(|c| c.object.id);
     let missing = decide::missing_from(&store, candidates).map_err(core)?;
     if let Some(c) = missing.into_iter().next() {
+        if is_alarm {
+            crate::do_rows::route("sweep-scan-confirm-missing");
+        }
         let object = bucket
             .head(format!("{prefix}{}", crate::hex(&c.object.id)))
             .await
             .map_err(error)?;
+        meter_class_b(rows);
         #[cfg(feature = "test-hooks")]
         missing_head_race(rows, account, &bucket, &prefix, c.object.id).await?;
         if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))?
@@ -984,25 +996,54 @@ async fn scan_step<B: SqlBackend + 'static>(
         return save(rows, &p, now);
     }
     if let Some(d) = store.deletion_page(p.verified_after, true).map_err(core)? {
-        if let Some(m) = d.members.get(p.verified_members.len()) {
-            let object = bucket
-                .head(format!("{prefix}{}", crate::hex(&m.object.id)))
-                .await
-                .map_err(error)?;
+        if is_alarm {
+            crate::do_rows::route("sweep-scan-verify-history");
+        }
+        if d.members.len() > 1000 {
+            return Err(error("set_corrupt"));
+        }
+        let resume = p.verified_batch == Some(d.batch_id);
+        let position = if resume { p.verified_members.len() } else { 0 };
+        let members = d
+            .members
+            .get(position..)
+            .ok_or_else(|| error("set_corrupt"))?;
+        if !members.is_empty() {
+            let mut observed = Vec::with_capacity(members.len().min(VERIFY_HEAD_PAGE));
+            for m in members.iter().take(VERIFY_HEAD_PAGE) {
+                let object = bucket
+                    .head(format!("{prefix}{}", crate::hex(&m.object.id)))
+                    .await
+                    .map_err(error)?;
+                meter_class_b(rows);
+                #[cfg(feature = "test-hooks")]
+                super::hooks::after_await(account, super::hooks::CrashPoint::VerificationHead)
+                    .map_err(error)?;
+                observed.push((m.object.id, object.map(|o| o.uploaded().as_millis())));
+            }
             if account.sweep_frozen().await.map_err(error)?
                 || !current(rows, &p, fresh(account, now))?
             {
                 return Ok(());
             }
             return rows.atomic(|| {
-                p.verified_members
-                    .push((m.object.id, object.map(|o| o.uploaded().as_millis())));
+                // Older cursors did not identify their batch. Restart them
+                // rather than applying observations to a different batch.
+                if !resume {
+                    p.verified_members.clear();
+                }
+                p.verified_batch = Some(d.batch_id);
+                p.verified_members.extend(observed);
                 audit_observe(rows, &mut p)?;
                 save(rows, &p, now)
             });
         }
-        let effects =
-            decide::verify_deletion(&store, d.batch_id, &p.verified_members).map_err(core)?;
+        let observations = if resume {
+            p.verified_members.as_slice()
+        } else {
+            &[]
+        };
+        let effects = decide::verify_deletion(&store, d.batch_id, observations).map_err(core)?;
         if !effects.is_empty() {
             // Keep the Deleted row until R2 acknowledges the intent delete.
             // If the alarm stops here, verification retries the idempotent delete.
@@ -1022,11 +1063,15 @@ async fn scan_step<B: SqlBackend + 'static>(
         rows.atomic(|| {
             store.apply(&effects).map_err(core)?;
             p.verified_after = Some(d.batch_id);
+            p.verified_batch = None;
             p.verified_members.clear();
             audit_observe(rows, &mut p)?;
             save(rows, &p, now)
         })?;
         return Ok(());
+    }
+    if is_alarm {
+        crate::do_rows::route("sweep-scan-complete");
     }
     let orphan_set_counts = rows.atomic(|| {
         audit_observe(rows, &mut p)?;
@@ -1264,12 +1309,9 @@ async fn delete_step<B: SqlBackend + 'static>(
             return Ok(());
         }
         if written.is_none() {
-            let object = bucket
-                .get(&key)
-                .execute()
-                .await
-                .map_err(error)?
-                .ok_or_else(|| error("intent_mismatch"))?;
+            let object = bucket.get(&key).execute().await.map_err(error)?;
+            meter_class_b(rows);
+            let object = object.ok_or_else(|| error("intent_mismatch"))?;
             let existing = object
                 .body()
                 .ok_or_else(|| error("intent_mismatch"))?

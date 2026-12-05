@@ -305,6 +305,15 @@ fn sql_page<B: SqlBackend>(
             V3_WIPE_ORDER[p.table - BACKUP_TABLES.len() - EMPTIED.len()]
         };
         deleted = crate::rows_sql::purge_rows::empty_page(rows, name, delete_limit)?;
+        if deleted != 0 && matches!(name, "v3_reservations" | "v3_claim_batches") {
+            // The row triggers skip backup wipe deletes so a page needs just
+            // one fence update and keeps its original deletion budget.
+            exec(
+                rows,
+                "UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1",
+                &[],
+            )?;
+        }
         if deleted < delete_limit {
             p.table += 1;
         }
@@ -765,6 +774,57 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_purge_invalidates_the_audit_before_removing_the_register() {
+        use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
+        use std::sync::Arc;
+
+        let mut rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("purge-audit".into()))),
+        ));
+        let store = super::super::store::SqlStore::new(&rows).unwrap();
+        store
+            .apply(&[engram_core::cloud::v3::store::Effect::Registers(
+                Default::default(),
+            )])
+            .unwrap();
+        exec(&rows,"INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(0,x'01',x'02',zeroblob(16),zeroblob(16),0,1,1,x'',x'',0)", &[]).unwrap();
+        let sequence = |rows: &SqlRows<crate::test_sqlite::Sqlite>| {
+            query::<_, serde_json::Value>(
+                rows,
+                "SELECT audit_mutation_seq AS n FROM v2_registers",
+                &[],
+            )
+            .unwrap()
+        };
+        let before = sequence(&rows)[0]["n"].as_u64().unwrap();
+        let mut registers = rows.registers().unwrap();
+        registers.purging = true;
+        rows.apply(&[crate::rows_sql::Effect::UpdateRegisters(registers)])
+            .unwrap();
+        assert_eq!(sequence(&rows)[0]["n"], before + 1);
+
+        let mut progress = crate::rows_sql::purge_rows::WipeProgress {
+            v3_tables: v3_tables().into_iter().map(str::to_owned).collect(),
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            rows.atomic(|| crate::rows_sql::purge_rows::wipe_sql_page(&rows, &mut progress))
+                .unwrap();
+            if progress.sql_done {
+                break;
+            }
+        }
+        assert!(progress.sql_done);
+        assert!(sequence(&rows).is_empty());
+        assert!(
+            query::<_, serde::de::IgnoredAny>(&rows, "SELECT 1 FROM v3_claim_batches", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn g3c_legacy_fixture_covers_the_retired_backup_inventory() {

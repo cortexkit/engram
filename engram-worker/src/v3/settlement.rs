@@ -466,6 +466,9 @@ mod tests {
         let counters = RequestCounters::new(Arc::new(InstanceGauge::new("settlement".into())));
         let rows = SqlRows::new(CountingSql::new(Arc::new(Sqlite::new()), counters));
         let store = SqlStore::new(&rows).unwrap();
+        store
+            .apply(&[Effect::Registers(Registers::default())])
+            .unwrap();
         let expires_at = 100;
         let prune_at = expires_at + RESERVATION_RETENTION_MS;
         let reservation = |id, state, expires_at| {
@@ -507,8 +510,20 @@ mod tests {
         };
 
         arm(&rows, prune_at - 1).unwrap();
+        let audit_sequence = || {
+            rows.counting()
+                .query_typed::<serde_json::Value>(
+                    "SELECT audit_mutation_seq AS n FROM v2_registers WHERE id=1",
+                    &[],
+                )
+                .unwrap()[0]["n"]
+                .as_u64()
+                .unwrap()
+        };
+        let before = audit_sequence();
         assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(prune_at));
         expire_due(&rows, prune_at).unwrap();
+        assert_eq!(audit_sequence() - before, 100);
         assert_eq!(count(), 3);
         assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(prune_at));
         expire_due(&rows, prune_at).unwrap();

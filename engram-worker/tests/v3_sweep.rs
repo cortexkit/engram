@@ -142,6 +142,11 @@ impl Test {
     fn reg(&self, name: &str) -> u64 {
         self.inspect()["registers"][0][name].as_u64().unwrap()
     }
+    fn class_b(&self) -> u64 {
+        self.query("SELECT COALESCE(SUM(r2_class_b_ops),0) AS n FROM v2_usage_open")[0]["n"]
+            .as_u64()
+            .unwrap()
+    }
     fn prepare_delete(&self) {
         self.object(self.key(ID), vec![1; 7]);
         self.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
@@ -383,6 +388,37 @@ fn v3_sweep_missing_chunk_halts() {
 #[test]
 fn v3_sweep_invalid_chunk_halts() {
     corrupt_chunk(true);
+}
+
+#[test]
+fn v3_sweep_audit_reads_are_independent_of_claim_history() {
+    let scan_reads = |count| {
+        let (_h, t) = setup();
+        t.object(t.key(ID), vec![1; 7]);
+        t.fixture(json!({"action":"step_limit","steps":1}));
+        t.run("Mark");
+        t.fixture(json!({"action":"retained_batches","count":count}));
+        let response = t.phase("Scan");
+        expect(&response, 200);
+        response.headers["x-engram-rows-read"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert_eq!(scan_reads(1_000), scan_reads(1));
+}
+
+#[test]
+fn v3_sweep_audit_rejects_claim_opened_and_removed_between_pages() {
+    let (_h, t) = setup();
+    t.run("Mark");
+    t.sql("INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(0,x'01',x'02',zeroblob(16),zeroblob(16),0,1,0,x'',x'',0)");
+    t.sql("DELETE FROM v3_claim_batches WHERE owner=x'01'");
+    t.run("Scan");
+    let p = &t.inspect()["progress"];
+    assert_eq!(p["audit_ok"], false);
+    assert_eq!(p["audit"], Value::Null);
 }
 
 #[test]
@@ -1049,6 +1085,35 @@ fn v3_sweep_ack_timestamp_follows_r2_acknowledgement() {
 }
 
 #[test]
+fn v3_sweep_orphan_descriptor_reads_are_linear() {
+    let completion_reads = |rows| {
+        let (_h, t) = setup();
+        t.fixture(json!({"action":"step_limit","steps":1}));
+        t.run("Mark");
+        t.run("Scan");
+        // The descriptors belong to completed reservations, which the scan
+        // leaves for the separate reservation pruning task.
+        t.sql(format!("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{rows}) \
+            INSERT INTO v3_reservations(pub_id,device,state,bytes,unspent_allotment,expires_at,sources,payload) \
+            SELECT CAST(printf('%016x',i) AS BLOB),zeroblob(16),1,0,0,1,x'00',x'00' FROM n"));
+        let response = t.phase("Scan");
+        expect(&response, 200);
+        assert_eq!(t.inspect()["progress"]["phase"], "Delete");
+        response.headers["x-engram-rows-read"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let small = completion_reads(1_000);
+    let large = completion_reads(5_000);
+    assert!(
+        large <= small + 2 * 4_000,
+        "orphan scan reads: {small} -> {large}"
+    );
+}
+
+#[test]
 fn v3_sweep_release_orphaned_sets_only_after_completed_scan() {
     let (_h, t) = setup();
     t.fixture(json!({"action":"orphan_set"}));
@@ -1091,23 +1156,136 @@ fn v3_sweep_release_unknown_owner_kind_is_never_collected() {
 }
 
 #[test]
-fn v3_sweep_release_verification_yields_between_heads() {
+fn v3_sweep_release_verification_yields_between_head_pages() {
     let (_h, t) = setup();
     t.fixture(json!({"action":"verify_batch","count":35}));
+    t.fixture(json!({"action":"step_limit","steps":1}));
     t.run("Mark");
     t.run("Scan");
-    assert_eq!(t.inspect()["progress"]["phase"], "Scan");
-    assert_eq!(
-        t.inspect()["progress"]["verified_members"]
-            .as_array()
-            .unwrap()
-            .len(),
-        29
-    );
-    assert_eq!(t.count("v3_deletion_batches"), 1);
+    for processed in [16, 32, 35] {
+        t.run("Scan");
+        let p = &t.inspect()["progress"];
+        assert_eq!(p["phase"], "Scan");
+        assert_eq!(p["verified_members"].as_array().unwrap().len(), processed);
+        assert_eq!(t.count("v3_deletion_batches"), 1);
+    }
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
     t.run("Scan");
     assert_eq!(t.inspect()["progress"]["phase"], "Delete");
+}
+
+#[test]
+fn v3_sweep_verification_retries_an_interrupted_page_and_keeps_reupload() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"verify_batch","count":35}));
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Mark");
+    t.run("Scan");
+    t.run("Scan");
+    let first_page = t.inspect()["progress"]["verified_members"].clone();
+    assert_eq!(first_page.as_array().unwrap().len(), 16);
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"VerificationHead"})),
+        200,
+    );
+    expect(&t.phase("Scan"), 500);
+    assert_eq!(t.inspect()["progress"]["verified_members"], first_page);
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+
+    let mut id = [0; 16];
+    id[15] = 17;
+    let key = t.key(id);
+    t.object(&key, vec![1; 7]);
+    let uploaded = t.uploaded(&key);
+    assert_ne!(
+        uploaded, 0,
+        "the new object must be newer than the confirmed deletion"
+    );
+    t.run("Scan");
+    let observed = t.inspect()["progress"]["verified_members"].clone();
+    assert_eq!(observed[17], json!([id, uploaded]));
+    t.run("Scan");
+    t.run("Scan");
     assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert_eq!(t.uploaded(&key), uploaded);
+}
+
+#[test]
+fn v3_sweep_meters_present_and_absent_verification_heads() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"verify_batch","count":3}));
+    t.object(t.key([0; 16]), vec![1; 7]);
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Mark");
+    t.run("Scan");
+    let before = t.class_b();
+    t.run("Scan");
+    assert_eq!(t.class_b() - before, 3);
+}
+
+#[test]
+fn v3_sweep_meters_missing_candidate_head() {
+    let (_h, t) = setup();
+    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.candidate(ID, false, false);
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Mark");
+    t.run("Scan");
+    let before = t.class_b();
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches WHERE state=2"), 1);
+    assert_eq!(t.class_b() - before, 1);
+}
+
+#[test]
+fn v3_sweep_meters_intent_replay_get() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    t.run("Delete");
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"IntentPut"})),
+        200,
+    );
+    expect(&t.phase("Delete"), 500);
+    assert_eq!(t.count("v3_deletion_batches WHERE state=0"), 1);
+    let before = t.class_b();
+    t.run("Delete");
+    assert_eq!(t.count("v3_deletion_batches WHERE state=1"), 1);
+    assert_eq!(t.class_b() - before, 1);
+}
+
+#[test]
+fn account_alarm_logs_the_sweep_task_and_executed_phase() {
+    let (h, t) = setup();
+    let now = t.now();
+    expect(&t.hook(json!({"operation":"freeze_clock","now":now})), 200);
+    t.sql("DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind<>110");
+    t.sql(format!("UPDATE v2_tasks SET deadline={now} WHERE kind=110"));
+    for _ in 0..6 {
+        let response = t
+            .client
+            .post_v2(
+                t.account,
+                "test-usage",
+                &json!({"op":"account_alarm"}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        expect(&response, 200);
+        if t.inspect()["progress"]["list_steps"].as_u64().unwrap_or(0) != 0 {
+            break;
+        }
+    }
+    assert_eq!(t.inspect()["progress"]["list_steps"], 1);
+    let logs = h.logs().replace("\\\"", "\"");
+    for route in ["sweep-mark", "sweep-scan"] {
+        assert!(
+            logs.contains(&format!("\"kind\":\"alarm\",\"route\":\"{route}\"")),
+            "missing alarm row log for {route}"
+        );
+    }
 }
 
 #[test]

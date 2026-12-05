@@ -101,7 +101,7 @@ pub struct SqlStore<'a, B: SqlBackend> {
 struct DecisionSnapshot {
     active: Option<BTreeSet<Id>>,
     batches: BTreeMap<BatchKey, Option<std::sync::Arc<Batch>>>,
-    uncharged_page: Option<Vec<(Id, u64)>>,
+    uncharged_page: Option<uncharged::Interval>,
     scan_uncharged: BTreeMap<Id, bool>,
 }
 

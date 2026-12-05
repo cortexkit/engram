@@ -209,6 +209,18 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         keys: &[(&str, KeyColumn)],
         predicate: &str,
         params: &[SqlParam],
+        visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_record_pages(table, keys, predicate, params, 4, visit)
+    }
+
+    fn visit_record_pages(
+        &self,
+        table: &str,
+        keys: &[(&str, KeyColumn)],
+        predicate: &str,
+        params: &[SqlParam],
+        limit: usize,
         mut visit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let columns = keys
@@ -230,11 +242,11 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             } else {
                 String::new()
             };
-            let page = self.query::<PageRow>(&format!("SELECT payload,{columns} FROM {table} WHERE {predicate}{after} ORDER BY {order} LIMIT 4"), &bindings)?;
+            let page = self.query::<PageRow>(&format!("SELECT payload,{columns} FROM {table} WHERE {predicate}{after} ORDER BY {order} LIMIT {limit}"), &bindings)?;
             for row in &page {
                 visit(&row.payload)?;
             }
-            if page.len() < 4 {
+            if page.len() < limit {
                 return Ok(());
             }
             let row = page.last().ok_or(Refusal::SetCorrupt)?;
@@ -244,6 +256,42 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                     .collect::<Result<_>>()?,
             );
         }
+    }
+
+    pub(crate) fn visit_orphan_descriptors(
+        &self,
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        use KeyColumn::{BlobA, BlobB, Number};
+        // Use the physical primary keys, not computed text keys that make
+        // SQLite scan and sort the descriptor table for every page.
+        type Source = (&'static str, &'static [(&'static str, KeyColumn)]);
+        let sources: &[Source] = &[
+            ("v3_generations", &[("device", BlobA), ("rank", Number)]),
+            ("v3_reservations", &[("pub_id", BlobA)]),
+            (
+                "(SELECT domain,owner,seq_key,claims AS payload FROM v3_claim_batches)",
+                &[("domain", Number), ("owner", BlobA), ("seq_key", BlobB)],
+            ),
+            ("v3_open_batches", &[("id", Number)]),
+            ("v3_sweep", &[("id", Number)]),
+            (
+                "(SELECT epoch,seq,members AS payload FROM v3_deletion_batches)",
+                &[("epoch", BlobA), ("seq", Number)],
+            ),
+            ("v3_pin_events", &[("event_seq", Number)]),
+            ("v3_device_leases", &[("device", BlobA)]),
+            ("v3_containers", &[("session_ref", BlobA)]),
+            ("v3_index_sets", &[("index_id", BlobA)]),
+            (
+                "(SELECT pin_id,scope AS payload FROM v2_pins)",
+                &[("pin_id", BlobA)],
+            ),
+        ];
+        for (table, keys) in sources {
+            self.visit_record_pages(table, keys, "length(payload)>0", &[], 256, &mut visit)?;
+        }
+        Ok(())
     }
 
     fn visit_generation(

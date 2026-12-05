@@ -808,8 +808,9 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     // v2_wrapper_deletes (3), v2_wrapper_backfill (2), and their indexes (1 each).
     // Keyed floors add v3_entry_floors and v3_floor_migration (2 each), and
     // the active-rank and active-entry indexes (1 each). The cold wrapper
-    // recovery probes also change the read count. Pin the measured totals.
-    assert_bounded(created.row_counters(), 18, 128, "lifecycle genesis")?;
+    // recovery probes also change the read count. The audit mutation sequence
+    // adds one column and seven triggers, installed once on genesis.
+    assert_bounded(created.row_counters(), 18, 136, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;
@@ -6207,7 +6208,23 @@ fn alarm_rearming_has_one_statement_and_no_schema_writes(
             "warm alarm re-arm does not rewrite schema or ensure obligations",
         )?;
     }
-    Ok(())
+    let repeat = test_usage(
+        &account,
+        serde_json::json!({"op":"atomicity_probe","mode":"alarm_repeat"}),
+    )?;
+    if repeat["scheduled"].as_i64().is_none() {
+        return Err(format!("expected a scheduled future alarm: {repeat}"));
+    }
+    assert_equal(
+        repeat["scheduled"].clone(),
+        repeat["after"].clone(),
+        "both rearms target the same timestamp",
+    )?;
+    assert_equal(
+        repeat["second_sets"].as_u64(),
+        Some(0),
+        "unchanged deadline must not call setAlarm again",
+    )
 }
 
 fn account_request_row_reads_are_invariant_across_restart(

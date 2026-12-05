@@ -292,6 +292,30 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
 }
 
 #[test]
+fn backup_wipe_audit_sequence_advances_once_per_claim_deletion_page() {
+    let h = harness();
+    let mut a = Account::new(&h);
+    a.fixture(json!({"action":"init"}));
+    const CLAIMS: u64 = 64;
+    a.sql(format!("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{CLAIMS}) \
+        INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) \
+        SELECT 0,randomblob(16),x'00',randomblob(16),zeroblob(16),0,1,1,x'',x'',0 FROM n"));
+    a.start();
+    let before = a.reg()["audit_mutation_seq"].as_u64().unwrap();
+    for _ in 0..96 {
+        let page = a.fixture(json!({"action":"benchmark_page","limit":256}));
+        if a.count("v3_claim_batches") == 0 {
+            assert_eq!(a.reg()["audit_mutation_seq"].as_u64().unwrap() - before, 1);
+            // The delete bills one row per batch; checkpointing and advancing
+            // the audit sequence add one write each for the entire page.
+            assert_eq!(page["rows_written"], CLAIMS + 2, "{page}");
+            return;
+        }
+    }
+    panic!("backup wipe did not delete the claim batch page");
+}
+
+#[test]
 fn g1a_wipe_sql_page_latency_and_write_amplification() {
     let h = harness();
     let mut a = Account::new(&h);

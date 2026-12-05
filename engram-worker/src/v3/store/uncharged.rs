@@ -18,6 +18,26 @@ struct Chunk {
 type Entry = (Id, u64);
 const PREDECESSOR_SQL: &str = "SELECT chunk,first_id,bytes,min_deadline FROM v3_uncharged WHERE first_id<=? ORDER BY first_id DESC LIMIT 1";
 
+pub(super) struct Interval {
+    entries: Vec<Entry>,
+    next_first: Option<Id>,
+}
+
+impl Interval {
+    fn membership(&self, id: Id) -> Option<bool> {
+        // The predecessor owns all keys until the next chunk starts, including
+        // the gap after its last entry. An empty predecessor covers the keys
+        // before the first chunk, or the whole key space when none exists.
+        (self.entries.first().is_none_or(|(first, _)| id >= *first)
+            && self.next_first.is_none_or(|next| id < next))
+        .then(|| {
+            self.entries
+                .binary_search_by_key(&id, |(key, _)| *key)
+                .is_ok()
+        })
+    }
+}
+
 fn expiry((_, at): &Entry) -> u64 {
     at.saturating_add(UNCHARGED_RETAIN_MS)
 }
@@ -83,27 +103,42 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         {
             return Ok(member);
         }
-        if let Some(page) = self
+        if let Some(member) = self
             .decision
             .borrow()
             .as_ref()
             .and_then(|s| s.uncharged_page.as_ref())
+            .and_then(|page| page.membership(id))
         {
-            if page
-                .first()
-                .zip(page.last())
-                .is_some_and(|(first, last)| first.0 <= id && id <= last.0)
-            {
-                return Ok(page.binary_search_by_key(&id, |entry| entry.0).is_ok());
-            }
+            return Ok(member);
         }
-        let Some(chunk) = self.query::<Chunk>(PREDECESSOR_SQL, &[blob(id)])?.pop() else {
-            return Ok(false);
-        };
-        let page = chunk.entries()?;
-        let found = page.binary_search_by_key(&id, |entry| entry.0).is_ok();
-        if let Some(snapshot) = self.decision.borrow_mut().as_mut() {
-            snapshot.uncharged_page = Some(page);
+        let entries = self
+            .query::<Chunk>(PREDECESSOR_SQL, &[blob(id)])?
+            .pop()
+            .map(|chunk| chunk.entries())
+            .transpose()?
+            .unwrap_or_default();
+        let found = entries.binary_search_by_key(&id, |entry| entry.0).is_ok();
+        if self.decision.borrow().is_some() {
+            #[derive(Deserialize)]
+            struct Bound {
+                #[serde(with = "serde_bytes")]
+                first_id: Vec<u8>,
+            }
+            let next_first = self
+                .query::<Bound>(
+                    "SELECT first_id FROM v3_uncharged WHERE first_id>? ORDER BY first_id LIMIT 1",
+                    &[blob(id)],
+                )?
+                .pop()
+                .map(|b| b.first_id.try_into().map_err(|_| Refusal::SetCorrupt))
+                .transpose()?;
+            if let Some(snapshot) = self.decision.borrow_mut().as_mut() {
+                snapshot.uncharged_page = Some(Interval {
+                    entries,
+                    next_first,
+                });
+            }
         }
         Ok(found)
     }
