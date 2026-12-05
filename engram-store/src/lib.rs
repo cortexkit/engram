@@ -3224,6 +3224,34 @@ impl EngramStore {
         previous_journal_object_id: [u8; 16],
         deaths: Option<&PageDbHeadDeaths>,
     ) -> Result<(), EngramStoreError> {
+        self.finish_publication(
+            device_seq,
+            Some((uploaded_bytes, uploaded_objects)),
+            (next_journal_seq, previous_journal_object_id),
+            deaths,
+        )
+    }
+
+    /// Adopt a generation confirmed by cloud readback when its staging is unusable.
+    /// Upload accounting is unknown if the durable reservation or receipts are missing.
+    pub fn complete_observed_publication(
+        &self,
+        device_seq: u64,
+        uploads: Option<(u64, u64)>,
+        cursor: (u64, [u8; 16]),
+    ) -> Result<(), EngramStoreError> {
+        self.finish_publication(device_seq, uploads, cursor, None)
+    }
+
+    fn finish_publication(
+        &self,
+        device_seq: u64,
+        uploads: Option<(u64, u64)>,
+        (next_journal_seq, previous_journal_object_id): (u64, [u8; 16]),
+        deaths: Option<&PageDbHeadDeaths>,
+    ) -> Result<(), EngramStoreError> {
+        let uploaded_bytes = uploads.map(|(bytes, _)| sql_u64(bytes)).transpose()?;
+        let uploaded_objects = uploads.map(|(_, objects)| sql_u64(objects)).transpose()?;
         self.with_conn_fenced(|conn| {
             let changed = conn.execute(
                 "UPDATE generations
@@ -3232,8 +3260,8 @@ impl EngramStore {
                      WHERE device_seq = ?1 AND published = 0",
                 params![
                     sql_u64(device_seq)?,
-                    sql_u64(uploaded_bytes)?,
-                    sql_u64(uploaded_objects)?
+                     uploaded_bytes,
+                     uploaded_objects
                 ],
             )?;
             if changed != 1 {

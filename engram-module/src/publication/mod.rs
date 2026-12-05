@@ -173,6 +173,7 @@ pub(crate) async fn drain_staged_backlog(
                 );
                 return true;
             }
+            Ok(Err((code, _))) if code == STAGED_GENERATION_RETIRED => continue,
             Ok(Err((code, message))) => {
                 eprintln!("engram scheduler: backlog drain gen {seq} failed [{code}]: {message}");
                 // CloudTarget uses reqwest's blocking client. Keep its quota
@@ -399,14 +400,24 @@ impl EngramState {
             .data_dir()
             .join("staging")
             .join(hex16(&generation.pub_id));
-        if !staging_dir.is_dir() {
-            return Err((
-                "staging_missing".into(),
-                format!(
-                    "staging for generation {} is missing or was swept; re-run backup.run to capture it again",
-                    generation.device_seq
-                ),
-            ));
+        match std::fs::metadata(&staging_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.recover_unusable_staging(
+                    params,
+                    generation,
+                    UnusableStaging::MissingDirectory,
+                );
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            other => {
+                return Err((
+                    "staging_missing".into(),
+                    format!(
+                        "staging for generation {} cannot be opened as a directory ({other:?})",
+                        generation.device_seq
+                    ),
+                ));
+            }
         }
         let staging = engram_core::staging::Staging {
             bmk: &bmk,
@@ -428,9 +439,7 @@ impl EngramState {
             )
         })?;
 
-        // Journals written before resume-publish persisted no cloud plan.
-        // Uploading every local chunk is the safe compatibility fallback;
-        // current journals reuse their immutable split and expected CAS head.
+        // Journals written before publication could be resumed do not have an immutable cloud plan.
         let (declaration, reused_object_ids, expected_head) = match &journal.publication {
             Some(plan) => (
                 plan.declaration.clone(),
@@ -440,10 +449,11 @@ impl EngramState {
                 }),
             ),
             None => {
-                return Err((
-                    "staging_incompatible".into(),
-                    "staged generation predates the v2 durable publication declaration; re-run backup.run".into(),
-                ));
+                return self.recover_unusable_staging(
+                    params,
+                    generation,
+                    UnusableStaging::LegacyJournal,
+                );
             }
         };
         // Debug builds only: grow the binary declaration with entries sharing
@@ -848,6 +858,21 @@ impl EngramState {
                 Some(&page_db_head_deaths(&journal)),
             )
             .map_err(store_error)?;
+        self.finish_landed_publication(kf, &ks, generation, &target);
+
+        Ok(Some(response))
+    }
+
+    fn finish_landed_publication(
+        &self,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+        target: &cloud::CloudTarget,
+    ) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
         // stale plan starts its bound from zero.
@@ -857,7 +882,7 @@ impl EngramState {
         // The head has LANDED (the publish's readback confirmed it), so its page
         // maps may now be cached. Done before the predecessors' staging below is
         // swept, while the older links of each chain are still on disk.
-        refresh_page_map_cache_after_landing(kf, &ks, generation, &target);
+        refresh_page_map_cache_after_landing(kf, ks, generation, target);
 
         // A published predecessor no longer needs its local cache. The newest
         // published generation remains warm for restore.
@@ -900,7 +925,7 @@ impl EngramState {
         // next capture rebuilds from the published head itself. The reason is
         // logged so a rebuild that keeps failing is visible before then.
         if let DedupRebuildOutcome::Unreadable(failure) =
-            self.rebuild_dedup_map_from_published(store, kf, &ks, generation, Some(&target), true)
+            self.rebuild_dedup_map_from_published(store, kf, ks, generation, Some(target), true)
         {
             eprintln!(
                 "engram: dedup map not rebuilt after publishing generation {}: {}",
@@ -908,8 +933,6 @@ impl EngramState {
                 failure.describe()
             );
         }
-
-        Ok(Some(response))
     }
 
     /// The staleness predicate (Bug 1). A staged UNPUBLISHED generation is

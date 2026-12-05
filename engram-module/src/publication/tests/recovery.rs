@@ -703,6 +703,130 @@ fn backup_publish_reports_missing_staging_with_recapture_guidance() {
 }
 
 #[test]
+fn backlog_drains_past_missing_staging_and_unblocks_capture() {
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, params)) = upload_retry_fixture([0xaf; 16]) else {
+        return;
+    };
+    let mut stage = params.clone();
+    stage["captureOnly"] = json!(true);
+    let store = state.store.as_ref().unwrap();
+    for _ in 0..3 {
+        state.backup_run_management(&stage).unwrap();
+    }
+    let rows = store.list_unpublished_generations().unwrap();
+    assert_eq!(rows.len(), 3);
+    let missing = &rows[2];
+    std::fs::remove_dir_all(path.join("staging").join(hex16(&missing.pub_id))).unwrap();
+
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(runtime.block_on(drain_staged_backlog(Arc::clone(&state), params.clone())));
+    let store = state.store.as_ref().unwrap();
+    assert!(store
+        .generation(Some(missing.device_seq))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .newest_published_generation()
+            .unwrap()
+            .unwrap()
+            .device_seq,
+        rows[1].device_seq
+    );
+    assert_eq!(store.unpublished_count().unwrap(), 0);
+    let (_, _, health) = state.health_report();
+    assert_eq!(health["captureBackpressureHalted"], json!(false));
+    assert_eq!(
+        health["lastStagedRetirement"]["generation"],
+        json!(missing.device_seq)
+    );
+    assert_eq!(health["lastPublishFailure"], serde_json::Value::Null);
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn missing_staging_does_not_retire_a_generation_that_landed() {
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, params)) = upload_retry_fixture([0xb0; 16]) else {
+        return;
+    };
+    let mut stage = params.clone();
+    stage["captureOnly"] = json!(true);
+    state.backup_run_management(&stage).unwrap();
+    let store = state.store.as_ref().unwrap();
+    let generation = store.unpublished_generation(None).unwrap().unwrap();
+    let local = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    local.execute_batch("CREATE TRIGGER interrupt_publish BEFORE UPDATE OF published ON generations BEGIN SELECT RAISE(ABORT,'interrupted after cloud commit'); END").unwrap();
+    state
+        .backup_publish(&params)
+        .expect_err("the ledger must not mark the generation published yet");
+    assert!(store
+        .publication_attempt(generation.device_seq)
+        .unwrap()
+        .is_some());
+    local
+        .execute_batch("DROP TRIGGER interrupt_publish")
+        .unwrap();
+    std::fs::remove_dir_all(path.join("staging").join(hex16(&generation.pub_id))).unwrap();
+
+    let landed = state
+        .backup_publish(&params)
+        .expect("cloud readback adopts the landed generation");
+    assert_eq!(landed["generation"], json!(generation.device_seq));
+    assert!(
+        store
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .unwrap()
+            .published
+    );
+    assert!(state.health_report().2["lastStagedRetirement"].is_null());
+
+    drop(local);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn backlog_keeps_staging_when_journal_read_fails() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let stage = json!({"captureOnly": true, "descriptorPath": descriptor, "sourceRoot": source});
+    state.backup_run_management(&stage).unwrap();
+    state.backup_run_management(&stage).unwrap();
+    let store = state.store.as_ref().unwrap();
+    let newest = store.unpublished_generation(None).unwrap().unwrap();
+    let journal = path
+        .join("staging")
+        .join(hex16(&newest.pub_id))
+        .join("journal.bin");
+    let moved = journal.with_extension("saved");
+    std::fs::rename(&journal, &moved).unwrap();
+    // Reading a directory as a journal fails without making its staging absent.
+    std::fs::create_dir(&journal).unwrap();
+
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(!runtime.block_on(drain_staged_backlog(Arc::clone(&state), json!({}))));
+    let store = state.store.as_ref().unwrap();
+    assert_eq!(store.unpublished_count().unwrap(), 2);
+    assert!(moved.is_file());
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn published_head_read_failure_preserves_staged_row_and_directory() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state, ks, generation) = staged_successor_after_published_head();

@@ -1,5 +1,130 @@
 use crate::*;
 
+pub(crate) const STAGED_GENERATION_RETIRED: &str = "staged_generation_retired";
+
+pub(crate) enum UnusableStaging {
+    MissingDirectory,
+    LegacyJournal,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct StagedRetirement {
+    pub(crate) generation: u64,
+    pub(crate) reason: &'static str,
+}
+
+impl EngramState {
+    pub(crate) fn recover_unusable_staging(
+        &self,
+        params: &serde_json::Value,
+        generation: &engram_store::GenerationRow,
+        staging: UnusableStaging,
+    ) -> Result<Option<serde_json::Value>, (String, String)> {
+        let (code, reason) = match staging {
+            UnusableStaging::MissingDirectory => {
+                ("staging_missing", "The staged backup directory is missing")
+            }
+            UnusableStaging::LegacyJournal => (
+                "staging_incompatible",
+                "The staged backup uses an older format that cannot be uploaded",
+            ),
+        };
+        let seq = generation.device_seq;
+        let Some(target) = self.cloud_target_for_publish(params)? else {
+            return Err((
+                code.into(),
+                format!("{reason} for generation {seq}; re-run backup.run"),
+            ));
+        };
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let attempt = store.publication_attempt(seq).map_err(store_error)?;
+        let pub_id = attempt
+            .as_ref()
+            .map_or(generation.pub_id, |attempt| attempt.pub_id);
+        if attempt.is_some()
+            || !store
+                .publication_claim_batches(pub_id)
+                .map_err(store_error)?
+                .is_empty()
+        {
+            let ks = self
+                .enrollment_checked()?
+                .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+            ensure_cloud_plane_version(&target)?;
+            sync_chain(&target, &ks, kf)?;
+            let observed = target
+                .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+                .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+            if observed
+                == (
+                    Some(generation.manifest_object_id),
+                    Some(generation.commit_hash),
+                )
+            {
+                let reservation = store.publication_reservation(pub_id).map_err(store_error)?;
+                let receipts = store
+                    .publication_upload_receipts(pub_id)
+                    .map_err(store_error)?;
+                let uploads = reservation
+                    .zip((!receipts.is_empty()).then_some(receipts.len() as u64))
+                    .map(|(reservation, count)| (reservation.bytes, count));
+                let cursor = store.journal_cursor().map_err(store_error)?;
+                store
+                    .complete_observed_publication(seq, uploads, cursor)
+                    .map_err(store_error)?;
+                self.finish_landed_publication(kf, &ks, generation, &target);
+                return Ok(Some(
+                    json!({"ok": "head_cas_committed", "uploadedBytes": uploads.map(|u| u.0), "uploadedObjects": uploads.map(|u| u.1)}),
+                ));
+            }
+            let local = store.newest_publication_head().map_err(store_error)?;
+            let expected = (
+                local.as_ref().map(|head| head.object_id),
+                local.as_ref().map(|head| head.commit_hash),
+            );
+            if observed != expected {
+                if let Some(known) = store
+                    .list_unpublished_generations()
+                    .map_err(store_error)?
+                    .into_iter()
+                    .find(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
+                {
+                    // The cloud head matches another unpublished row. Reconcile that row first.
+                    self.publish_generation(params, &known)?;
+                } else {
+                    return Err((
+                        "cloud_equivocation_detected".into(),
+                        "calling device head is not a known local publication".into(),
+                    ));
+                }
+            }
+        }
+
+        // Publishing the other generation may already have retired this one.
+        if store.generation(Some(seq)).map_err(store_error)?.is_some() {
+            store.delete_generation(seq, code).map_err(store_error)?;
+            finish_staged_plan_retirement(kf, seq, generation.pub_id, reason);
+        }
+        if let Ok(mut health) = self.health_cache.write() {
+            health.last_staged_retirement = Some(StagedRetirement {
+                generation: seq,
+                reason,
+            });
+        }
+        Err((
+            STAGED_GENERATION_RETIRED.into(),
+            format!("Generation {seq} was retired: {reason}"),
+        ))
+    }
+}
+
 /// How many consecutive stale-dedup-plan self-heal recaptures backup.run may
 /// take before it stops recapturing and reports a degraded state. Three rides
 /// out a transient reserve race (a pin momentarily delete-pending) while still
@@ -232,6 +357,7 @@ pub(crate) fn recover_stale_publish_plan(
 pub(crate) fn publish_phase_error(error: (String, String)) -> (String, String) {
     let (code, detail) = error;
     if code == "nothing_to_publish"
+        || code == STAGED_GENERATION_RETIRED
         || code == "keys_out_of_date"
         || code == "staging_missing"
         || code == "stale_dedup_plan"

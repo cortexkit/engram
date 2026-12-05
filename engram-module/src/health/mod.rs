@@ -204,6 +204,7 @@ pub(crate) struct HealthSnapshot {
     /// A failed attempt can leave a live reservation without an active upload.
     /// Cleared by later loop progress or a completed publication, not by refresh.
     pub(crate) last_publish_failure: Option<PublishFailure>,
+    pub(crate) last_staged_retirement: Option<crate::publication::recovery::StagedRetirement>,
     /// The newest scheduled cloud restorability check, of any outcome.
     pub(crate) last_verify: Option<engram_store::ScheduledVerifyRow>,
     /// The newest scheduled check that actually ran (not skipped).
@@ -777,6 +778,7 @@ pub(crate) fn install_health_refresh(
         if guard.last_publish_failure != prior_publish_failure {
             snapshot.last_publish_failure = guard.last_publish_failure.clone();
         }
+        snapshot.last_staged_retirement = guard.last_staged_retirement.clone();
         snapshot
             .session_history_errors
             .extend(guard.session_history_errors.clone());
@@ -1053,6 +1055,7 @@ impl EngramState {
             "publishAgeSeconds": publish_age_secs,
             "publishing": publish_metrics_json(&snap.publish, now_unix),
             "lastPublishFailure": snap.last_publish_failure,
+            "lastStagedRetirement": snap.last_staged_retirement,
             "publishStaleness": match publish_state {
                 engram_core::scheduler::PublishStaleness::NeverPublished => "never_published",
                 engram_core::scheduler::PublishStaleness::Fresh => "fresh",
@@ -1234,6 +1237,16 @@ impl EngramState {
         quota: Option<(u64, u64)>,
     ) {
         match result {
+            Err((code, _)) if code == crate::publication::recovery::STAGED_GENERATION_RETIRED => {
+                let was_failing = self.health_cache.read().is_ok_and(|snap| {
+                    snap.last_publish_failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.generation_seq == generation_seq)
+                });
+                if was_failing {
+                    self.update_last_publish_failure(None);
+                }
+            }
             Err(error) => {
                 let code = publish_phase_error(error.clone()).0;
                 let ready_at_ms = (code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE)
@@ -1584,6 +1597,7 @@ impl EngramState {
             computed_at: Some(std::time::Instant::now()),
             publish,
             last_publish_failure,
+            last_staged_retirement: None,
             last_verify,
             last_verify_run,
             descriptor_rejections,
