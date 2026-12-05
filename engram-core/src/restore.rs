@@ -109,7 +109,29 @@ pub trait ChunkSource {
             .map(|(object, kind)| self.fetch(object, *kind))
             .collect()
     }
+
+    /// Fetch objects with bounded lookahead and hand off each result once.
+    /// The consumer receives request indices and must accept completion order.
+    /// No background read may outlive this call, including on consumer error.
+    fn fetch_for_writer(
+        &self,
+        objects: &[(ObjRef, ObjectType)],
+        consume: &mut ObjectConsumer<'_>,
+    ) -> Result<(), RestoreError> {
+        let width = self.read_ahead_width().max(1);
+        for (window, group) in objects.chunks(width).enumerate() {
+            let results = self.fetch_batch(group);
+            assert_eq!(group.len(), results.len(), "one result per fetch request");
+            for (position, result) in results.into_iter().enumerate() {
+                consume(window * width + position, result)?;
+            }
+        }
+        Ok(())
+    }
 }
+
+pub type ObjectConsumer<'a> =
+    dyn FnMut(usize, Result<Vec<u8>, RestoreError>) -> Result<(), RestoreError> + 'a;
 
 #[path = "restore/read_ahead.rs"]
 mod read_ahead;

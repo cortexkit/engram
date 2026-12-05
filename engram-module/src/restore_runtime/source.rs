@@ -1,6 +1,9 @@
 use crate::*;
 use engram_core::{commit::ObjRef, envelope::ObjectType, restore::RestoreError};
 
+#[path = "rolling.rs"]
+mod rolling;
+
 /// Enough requests to overlap network round trips without buffering a
 /// large part of the database. Each lane can hold one object and its plaintext.
 pub(crate) const CLOUD_OBJECT_READS: usize = 8;
@@ -403,6 +406,22 @@ impl engram_core::restore::ChunkSource for StagingSource {
         ordered_cloud_reads(plan, |(object, kind)| {
             self.open_fetched(object, kind, self.find_cloud(&object.object_id))
         })
+    }
+
+    fn fetch_for_writer(
+        &self,
+        objects: &[(ObjRef, ObjectType)],
+        consume: &mut engram_core::restore::ObjectConsumer<'_>,
+    ) -> Result<(), RestoreError> {
+        rolling::read_while_consuming(
+            objects.len(),
+            self.read_ahead_width(),
+            |index| {
+                let (object, kind) = &objects[index];
+                self.fetch(object, *kind)
+            },
+            consume,
+        )
     }
 }
 

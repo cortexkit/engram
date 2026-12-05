@@ -20,6 +20,8 @@ use subc_protocol::FrameType;
 mod cloud_restore;
 #[path = "joined_export.rs"]
 mod joined_export;
+#[path = "cloud_restore/rolling.rs"]
+mod restore_rolling;
 #[path = "session_v3_f1.rs"]
 mod session_v3_f1;
 
