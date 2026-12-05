@@ -46,8 +46,10 @@ enum Kind {
 
 pub(super) fn repair(data: &Path, scratch_roots: &[std::path::PathBuf]) -> Repair {
     let mut repair = Repair::default();
-    repair_entry(data, Kind::Container, &mut repair);
-    for child in directory_children(data, &mut repair) {
+    let Some(children) = directory_children(data, &mut repair) else {
+        return repair;
+    };
+    for child in children {
         repair_entry(&child, Kind::Container, &mut repair);
     }
     for name in [
@@ -56,18 +58,29 @@ pub(super) fn repair(data: &Path, scratch_roots: &[std::path::PathBuf]) -> Repai
         "restore-backups",
         "restore-unconsented",
     ] {
-        for run in directory_children(&data.join(name), &mut repair) {
+        let container = data.join(name);
+        let Some(runs) = directory_children(&container, &mut repair) else {
+            continue;
+        };
+        for run in runs {
             repair_entry(&run, Kind::Container, &mut repair);
+        }
+        if name == "staging" {
+            if let Some(handoffs) = directory_children(&container.join("restore-unit"), &mut repair)
+            {
+                for handoff in handoffs {
+                    repair_entry(&handoff, Kind::Tree, &mut repair);
+                }
+            }
         }
     }
     repair_entry(&data.join("keystore.json"), Kind::File, &mut repair);
     repair_entry(&data.join("records"), Kind::Tree, &mut repair);
     repair_entry(&data.join("session-read-cache"), Kind::Tree, &mut repair);
-    for handoff in directory_children(&data.join("staging").join("restore-unit"), &mut repair) {
-        repair_entry(&handoff, Kind::Tree, &mut repair);
-    }
     for root in scratch_roots {
-        repair_entry(root, Kind::Container, &mut repair);
+        if !repair_entry(root, Kind::Container, &mut repair) {
+            continue;
+        }
         for name in ["restore-backups", "restore-unconsented"] {
             repair_entry(&root.join(name), Kind::Container, &mut repair);
         }
@@ -77,23 +90,17 @@ pub(super) fn repair(data: &Path, scratch_roots: &[std::path::PathBuf]) -> Repai
     repair
 }
 
-/// Directories directly inside `parent`. Links and junctions among them are
-/// reported, never followed; files are not containers and are skipped.
-fn directory_children(parent: &Path, repair: &mut Repair) -> Vec<std::path::PathBuf> {
+/// A successful read_dir can follow a junction, so vet the parent before
+/// listing it and don't use a refused parent to look up named descendants.
+fn directory_children(parent: &Path, repair: &mut Repair) -> Option<Vec<std::path::PathBuf>> {
+    if !repair_entry(parent, Kind::Container, repair) {
+        return None;
+    }
     let entries = match std::fs::read_dir(parent) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        // A link or a file at the container path was already reported.
-        Err(_)
-            if std::fs::symlink_metadata(parent).is_ok_and(|metadata| {
-                !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            }) =>
-        {
-            return Vec::new()
-        }
         Err(error) => {
             unrepairable(parent, format!("could not be listed: {error}"), repair);
-            return Vec::new();
+            return None;
         }
     };
     let mut children = Vec::new();
@@ -120,7 +127,7 @@ fn directory_children(parent: &Path, repair: &mut Repair) -> Vec<std::path::Path
         }
     }
     children.sort();
-    children
+    Some(children)
 }
 
 fn unrepairable(path: &Path, reason: String, repair: &mut Repair) {
@@ -130,66 +137,87 @@ fn unrepairable(path: &Path, reason: String, repair: &mut Repair) {
     }
 }
 
-fn repair_entry(path: &Path, kind: Kind, repair: &mut Repair) {
+fn repair_entry(path: &Path, kind: Kind, repair: &mut Repair) -> bool {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
         Err(error) => {
-            return unrepairable(path, format!("could not be inspected: {error}"), repair)
+            unrepairable(path, format!("could not be inspected: {error}"), repair);
+            return false;
         }
     };
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return unrepairable(
+        unrepairable(
             path,
             "is a symlink, junction or mount point, which engram never follows".into(),
             repair,
         );
+        return false;
     }
     match kind {
-        Kind::Container if metadata.is_dir() => {
-            ensure(path, cortexkit_lease::protect_dir_only, repair)
-        }
-        Kind::File if metadata.is_file() => ensure(path, cortexkit_lease::protect_file, repair),
-        Kind::Tree if metadata.is_dir() => {
-            ensure(path, cortexkit_lease::protect_dir_only, repair);
+        Kind::Container | Kind::Tree if metadata.is_dir() => {
+            if !ensure(path, cortexkit_lease::protect_dir_only, repair) {
+                return false;
+            }
+            if matches!(kind, Kind::Container) {
+                return true;
+            }
             let entries = match std::fs::read_dir(path) {
                 Ok(entries) => entries,
                 Err(error) => {
-                    return unrepairable(path, format!("could not be listed: {error}"), repair)
+                    unrepairable(path, format!("could not be listed: {error}"), repair);
+                    return false;
                 }
             };
             for entry in entries {
                 match entry {
-                    Ok(entry) => repair_entry(&entry.path(), Kind::Tree, repair),
+                    Ok(entry) => {
+                        repair_entry(&entry.path(), Kind::Tree, repair);
+                    }
                     Err(error) => {
                         unrepairable(path, format!("could not be listed: {error}"), repair)
                     }
                 }
             }
+            true
         }
-        Kind::Tree if metadata.is_file() => ensure(path, cortexkit_lease::protect_file, repair),
-        Kind::Container => unrepairable(path, "is not a directory".into(), repair),
-        Kind::File => unrepairable(path, "is not a regular file".into(), repair),
-        Kind::Tree => unrepairable(path, "is not a regular file or directory".into(), repair),
+        Kind::File | Kind::Tree if metadata.is_file() => {
+            ensure(path, cortexkit_lease::protect_file, repair)
+        }
+        kind => {
+            let reason = match kind {
+                Kind::Container => "is not a directory",
+                Kind::File => "is not a regular file",
+                Kind::Tree => "is not a regular file or directory",
+            };
+            unrepairable(path, reason.into(), repair);
+            false
+        }
     }
 }
 
 /// Reapply owner-only permissions only where verification fails, so the
 /// changed list names exactly the paths that were widened.
-fn ensure(path: &Path, protect: fn(&Path) -> std::io::Result<()>, repair: &mut Repair) {
+fn ensure(path: &Path, protect: fn(&Path) -> std::io::Result<()>, repair: &mut Repair) -> bool {
     if cortexkit_lease::verify_private(path).is_ok() {
-        return;
+        return true;
     }
     match protect(path)
         .map_err(|error| error.to_string())
         .and_then(|()| cortexkit_lease::verify_private(path).map_err(|error| error.to_string()))
     {
-        Ok(()) => repair.changed.push(path.to_path_buf()),
-        Err(error) => unrepairable(
-            path,
-            format!("could not be made owner-only: {error}"),
-            repair,
-        ),
+        Ok(()) => {
+            repair.changed.push(path.to_path_buf());
+            true
+        }
+        Err(error) => {
+            unrepairable(
+                path,
+                format!("could not be made owner-only: {error}"),
+                repair,
+            );
+            false
+        }
     }
 }
 

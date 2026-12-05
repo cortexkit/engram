@@ -128,6 +128,40 @@ fn private(path: &Path) -> bool {
     cortexkit_lease::verify_private(path).is_ok()
 }
 
+fn security_descriptor_bytes(path: &Path) -> Vec<u8> {
+    let mut program = std::process::Command::new("powershell");
+    program.env_clear();
+    program.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Convert]::ToBase64String((Get-Acl -LiteralPath $env:ENGRAM_ACL_PATH).GetSecurityDescriptorBinaryForm())",
+    ]);
+    keep_windows_runtime_environment(&mut program);
+    let output = program.env("ENGRAM_ACL_PATH", path).output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    assert!(!output.stdout.is_empty());
+    output.stdout
+}
+
+#[test]
+fn repair_does_not_enumerate_a_refused_staging_root() {
+    let data = crate::session::TestDirectory(unique_dir("staging-junction"));
+    let outside = crate::session::TestDirectory(unique_dir("staging-junction-target"));
+    let child = outside.0.join("foreign-child");
+    std::fs::create_dir(&child).unwrap();
+    grant_everyone(&child);
+    let original = security_descriptor_bytes(&child);
+    let staging = data.0.join("staging");
+    junction(&staging, &outside.0);
+
+    let repair = repair_inventory(&data.0, &[]).unwrap();
+    assert!(repair.unrepairable.iter().any(|entry| {
+        entry.starts_with(&format!("{}: ", staging.display())) && entry.contains("junction")
+    }));
+    assert_eq!(security_descriptor_bytes(&child), original);
+}
+
 #[test]
 fn repair_narrows_widened_inventory_reports_each_path_and_keeps_originals() {
     let data = unique_dir("repair");
