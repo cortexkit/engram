@@ -560,6 +560,54 @@ fn commit_rechecks_head_after_begin_and_recovers_after_mirror_crash() {
 }
 
 #[test]
+fn staged_publish_cannot_restage_after_backup_key_rotation() {
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+
+    let mut a = Account::new();
+    let manifest = object(&a, 5, ObjectType::Manifest);
+    a.reserve(1, manifest.0.wire_len, vec![]);
+    let uploads = a.upload(1, 0, &[manifest]);
+    let (begin, _) = a.staged(1, 1, [5; 16], None, vec![], uploads);
+
+    let signing_key = SigningKey::from_bytes(&[0x32; 32]);
+    let rotation = sign_record(
+        a.head,
+        1,
+        &signing_key,
+        RecordBody::KeyRotate {
+            new_key_epoch: 1,
+            new_wrapper_locator: [0x37; 32],
+            new_wrapper_ct_hash: [0x38; 32],
+            new_recovery_authority_pubkey: SigningKey::from_bytes(&[0x39; 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: [0x3a; 32],
+            ts: 2,
+        },
+    );
+    let new_head = record_hash(&rotation);
+    let reply = a
+        .client
+        .post_v2(
+            a.id,
+            "roster",
+            &serde_json::json!({
+                "operation":"control_head_cas", "expected_head":a.head, "new_head":new_head,
+                "seq":1, "record":record_to_bytes(&rotation), "devices":[a.device],
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.text());
+
+    refusal(a.post(Account::commit_request(&begin)), "head_conflict");
+    a.head = new_head;
+    let mut replacement = begin;
+    replacement.commitment = Hex([0x3b; 32]);
+    refusal(a.post(Request::CommitBegin(replacement)), "claim_expired");
+}
+
+#[test]
 fn commit_refuses_reservation_expiring_during_mirror_put() {
     let a = Account::new();
     a.hook(serde_json::json!({"operation":"manual_alarms","paused":true}));
