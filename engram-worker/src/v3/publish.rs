@@ -117,6 +117,38 @@ fn counts(begin: &Begin) -> Counts {
         uploads: begin.upload_count,
     }
 }
+
+fn may_replace_begin<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    old: &Header,
+    new: &Header,
+) -> Decision<bool> {
+    let mut old_begin = old.begin.clone();
+    // The commitment binds the control head in the page framing. Everything
+    // else identifies the same publication and must be unchanged.
+    old_begin.commitment = new.begin.commitment;
+    if old.control_head == new.control_head || old_begin != new.begin {
+        return Ok(false);
+    }
+
+    // The request fence already verified the latest head. On this uncommon
+    // replay path, check the bounded chain to prove the old head is an
+    // ancestor and no backup key was retired between the two heads.
+    use engram_core::control::{record_hash, RecordBody};
+    let mut found_old = false;
+    for record in crate::rows_sql::stored_control_chain(rows).map_err(corrupt)? {
+        if found_old && matches!(record.body, RecordBody::KeyRotate { .. }) {
+            return Ok(false);
+        }
+        let hash = record_hash(&record);
+        if hash == new.control_head.0 {
+            return Ok(found_old);
+        }
+        found_old |= hash == old.control_head.0;
+    }
+    Ok(false)
+}
+
 fn begin<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
@@ -155,25 +187,32 @@ fn begin<B: SqlBackend>(
         let bytes = serde_json::to_vec(&h).map_err(corrupt)?;
         if let Some(old) = existing.first() {
             let old: Header = serde_json::from_slice(&old.bytes).map_err(corrupt)?;
-            if old.begin != h.begin || old.control_head != h.control_head {
+            if old.begin == h.begin && old.control_head == h.control_head {
+                return Ok(Reply::Staged);
+            }
+            if !may_replace_begin(rows, &old, &h)? {
                 return Err(Refusal::ClaimBatchConflict);
             }
-        } else {
             exec(
                 rows,
-                "INSERT INTO v3_staging(pub_id,page,bytes,running_hash) VALUES(?,-1,?,?)",
-                &[
-                    blob(b.pub_id.0),
-                    blob(bytes),
-                    blob(publication::chain_start(
-                        b.pub_id.0,
-                        device,
-                        b.rank,
-                        counts(b),
-                    )),
-                ],
+                "DELETE FROM v3_staging WHERE pub_id=?",
+                &[blob(b.pub_id.0)],
             )?;
         }
+        exec(
+            rows,
+            "INSERT INTO v3_staging(pub_id,page,bytes,running_hash) VALUES(?,-1,?,?)",
+            &[
+                blob(b.pub_id.0),
+                blob(bytes),
+                blob(publication::chain_start(
+                    b.pub_id.0,
+                    device,
+                    b.rank,
+                    counts(b),
+                )),
+            ],
+        )?;
         Ok(Reply::Staged)
     })
 }

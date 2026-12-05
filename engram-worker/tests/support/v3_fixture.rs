@@ -308,6 +308,36 @@ impl Account {
         declaration: Declaration,
         head_hash: [u8; 32],
     ) -> Result<(), String> {
+        let (begin, page) =
+            self.declaration_page(pub_id, rank, manifest_id, expected, &declaration, head_hash)?;
+        assert_response(
+            &self.publish_v3(Request::CommitBegin(begin))?,
+            200,
+            "v3 fixture begin",
+        )?;
+        self.send_declaration_page(page)?;
+        assert_response(
+            &self.publish_v3(Request::Commit {
+                pub_id: Hex(pub_id),
+                device: Hex(self.pseudonym),
+                rank,
+                manifest_id: Hex(manifest_id),
+                head_hash: Hex(head_hash),
+            })?,
+            200,
+            "v3 fixture commit",
+        )
+    }
+
+    pub(super) fn declaration_page(
+        &self,
+        pub_id: [u8; 16],
+        rank: u64,
+        manifest_id: [u8; 16],
+        expected: Option<[u8; 16]>,
+        declaration: &Declaration,
+        head_hash: [u8; 32],
+    ) -> Result<(Begin, Vec<u8>), String> {
         let counts = Counts {
             entries: declaration.entries.len() as u64,
             members: declaration
@@ -325,7 +355,7 @@ impl Account {
         }
         .encode()
         .map_err(|e| format!("{e:?}"))?;
-        let b = Begin {
+        let begin = Begin {
             pub_id: Hex(pub_id),
             device: Hex(self.pseudonym),
             rank,
@@ -346,11 +376,10 @@ impl Account {
             )
             .map_err(|e| format!("{e:?}"))?),
         };
-        assert_response(
-            &self.publish_v3(Request::CommitBegin(b))?,
-            200,
-            "v3 fixture begin",
-        )?;
+        Ok((begin, page))
+    }
+
+    pub(super) fn send_declaration_page(&self, page: Vec<u8>) -> Result<(), String> {
         let started = std::time::Instant::now();
         let path = format!("/a/{}/publish", hex(&self.id));
         let r = real_worker::local_http_client()
@@ -363,18 +392,17 @@ impl Account {
             .body(page)
             .send()
             .map_err(|e| e.to_string())?;
-        assert_response(&response(r, "POST", path, started)?, 200, "v3 fixture page")?;
-        assert_response(
-            &self.publish_v3(Request::Commit {
-                pub_id: Hex(pub_id),
-                device: Hex(self.pseudonym),
-                rank,
-                manifest_id: Hex(manifest_id),
-                head_hash: Hex(head_hash),
-            })?,
-            200,
-            "v3 fixture commit",
-        )
+        assert_response(&response(r, "POST", path, started)?, 200, "v3 fixture page")
+    }
+
+    pub(super) fn upload_proof(&self, object_id: &[u8; 16]) -> Result<Upload, String> {
+        self.client
+            .uploads
+            .lock()
+            .unwrap()
+            .get(object_id)
+            .cloned()
+            .ok_or_else(|| "fixture has no recorded upload proof".into())
     }
     pub(super) fn publish_skipped_generation(
         &mut self,

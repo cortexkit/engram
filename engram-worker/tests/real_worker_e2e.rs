@@ -28,6 +28,16 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "v3_publish_resumes_after_roster_add_without_another_put",
+        v3_publish_resumes_after_roster_add_without_another_put,
+        &["publish", "object", "roster"],
+    ),
+    (
+        "v3_publish_commit_replay_still_refuses_after_key_rotation",
+        v3_publish_commit_replay_still_refuses_after_key_rotation,
+        &["publish", "object", "roster"],
+    ),
+    (
         "account_state_skips_unready_and_inconsistent_v3_counters",
         account_state_skips_unready_and_inconsistent_v3_counters,
         &[],
@@ -1628,6 +1638,131 @@ fn roster_append(
             "devices": devices,
         }),
         V2Credential::WorkerToken,
+    )
+}
+
+fn v3_publish_resumes_after_roster_add_without_another_put(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    v3_publish_control_change(harness, false)
+}
+
+fn v3_publish_commit_replay_still_refuses_after_key_rotation(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    v3_publish_control_change(harness, true)
+}
+
+fn v3_publish_control_change(
+    harness: &ScenarioMutex<WorkerHarness>,
+    rotate: bool,
+) -> Result<(), String> {
+    use engram_core::cloud::v3::{
+        publication::Declaration,
+        publish_wire::{Reply, Request},
+        session::Hex,
+    };
+    use engram_core::control::{record_hash, sign_record, RecordBody};
+
+    let harness = harness.lock()?;
+    let mut account_id = [0x51; 16];
+    account_id[1] = 0x7d;
+    account_id[2] = u8::from(rotate);
+    let peer = SigningKey::from_bytes(&[0x59; 32]);
+    let mut account = Account::create_with_id(
+        &harness,
+        0x51,
+        1_000_000,
+        peer.verifying_key().to_bytes(),
+        account_id,
+    )?;
+    let pub_id = [3; 16];
+    let manifest_id = [4; 16];
+    let head_hash = [5; 32];
+    let wire = object_wire(account.id, manifest_id, 0x51, ObjectType::Manifest);
+    let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &wire)];
+    let batch = account.reserve_and_claim(pub_id, now_ms() + 600_000, claims.clone())?;
+    assert_response(
+        &account
+            .client
+            .put_object(&hex(&manifest_id), &wire, Some((&batch, &claims)))?,
+        200,
+        "initial manifest PUT",
+    )?;
+    let declaration = Declaration {
+        entries: vec![],
+        uploads: vec![account.upload_proof(&manifest_id)?],
+    };
+    let (begin, page) =
+        account.declaration_page(pub_id, 1, manifest_id, None, &declaration, head_hash)?;
+    assert_response(
+        &account.publish_v3(Request::CommitBegin(begin))?,
+        200,
+        "first begin",
+    )?;
+    account.send_declaration_page(page)?;
+
+    let mut devices = vec![account.pseudonym];
+    let change = if rotate {
+        RecordBody::KeyRotate {
+            new_key_epoch: 1,
+            new_wrapper_locator: [0x71; 32],
+            new_wrapper_ct_hash: [0x74; 32],
+            new_recovery_authority_pubkey: peer.verifying_key().to_bytes(),
+            bmk_commitment: [0x72; 32],
+            ts: 2,
+        }
+    } else {
+        let pseudonym = [0x73; 16];
+        devices.push(pseudonym);
+        RecordBody::RosterAdd {
+            new_pubkey: peer.verifying_key().to_bytes(),
+            device_pseudonym: pseudonym,
+            ts: 2,
+        }
+    };
+    let record = sign_record(account.control_head, 1, &account.device, change);
+    assert_response(
+        &roster_append(&account, &record, &devices)?,
+        200,
+        "advance control head",
+    )?;
+    account.control_head = record_hash(&record);
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+
+    let (begin, page) =
+        account.declaration_page(pub_id, 1, manifest_id, None, &declaration, head_hash)?;
+    let reply = account.publish_v3(Request::CommitBegin(begin))?;
+    if rotate {
+        return assert_refusal(
+            &reply,
+            409,
+            "claim_batch_conflict",
+            "old-key publication after rotation",
+        );
+    }
+    assert_response(&reply, 200, "resume begin under the new control head")?;
+    account.send_declaration_page(page)?;
+    // The declaration still contains the original receipt; no object was PUT again.
+    let committed = account.publish_v3(Request::Commit {
+        pub_id: Hex(pub_id),
+        device: Hex(account.pseudonym),
+        rank: 1,
+        manifest_id: Hex(manifest_id),
+        head_hash: Hex(head_hash),
+    })?;
+    assert_response(&committed, 200, "commit with the original receipt")?;
+    let reply =
+        serde_json::from_slice::<Reply>(&committed.body).map_err(|error| error.to_string())?;
+    assert_equal(
+        reply,
+        Reply::HeadCasCommitted {
+            manifest_id: Hex(manifest_id),
+            rank: 1,
+        },
+        "landed generation",
     )
 }
 
