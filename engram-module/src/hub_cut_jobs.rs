@@ -389,7 +389,7 @@ fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<Manifes
                 stream,
             } = item;
             let range = store
-                .read_hub_source_range(row, item, 0..0)?
+                .verify_hub_source_range(row, item)?
                 .ok_or(UploadStop::Failed("cut_range_not_local"))?;
             Ok(ManifestItem {
                 digest: *digest,
