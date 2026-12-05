@@ -70,6 +70,40 @@ pub(crate) fn read_current_session_token_classified(
     )>,
     TokenReadError,
 > {
+    Ok(read_verified_session_head(target, ks, session_ref, cache)?.token)
+}
+
+type SessionToken = (
+    engram_core::cloud::token::TokenBlob,
+    engram_core::cloud::token::SignedToken,
+);
+
+pub(crate) struct VerifiedSessionHead {
+    pub(crate) status: serde_json::Value,
+    pub(crate) token: Option<SessionToken>,
+}
+
+impl VerifiedSessionHead {
+    pub(crate) fn matches_publication_base(&self, base: &Self) -> bool {
+        [
+            "currentObjectId",
+            "currentBlobB3",
+            "currentHeaderHash",
+            "term",
+            "holder",
+            "released",
+        ]
+        .into_iter()
+        .all(|field| self.status[field] == base.status[field])
+    }
+}
+
+pub(crate) fn read_verified_session_head(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    cache: Option<&session::read_cache::ReadCache>,
+) -> Result<VerifiedSessionHead, TokenReadError> {
     use TokenReadError::{Unavailable, Untrusted};
     let writer_cache = session::read_cache::writer_cache();
     let cache = cache.or(writer_cache.as_ref());
@@ -78,7 +112,10 @@ pub(crate) fn read_current_session_token_classified(
             .session_status(ks.account_id, session_ref)
             .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
         let Some(object_id) = value["currentObjectId"].as_str().and_then(hex_to_16) else {
-            return Ok(None);
+            return Ok(VerifiedSessionHead {
+                status: value,
+                token: None,
+            });
         };
         let cached = cache.get(object_id).map_err(Unavailable)?;
         let was_cached = cached.is_some();
@@ -101,7 +138,10 @@ pub(crate) fn read_current_session_token_classified(
             .session_token(ks.account_id, session_ref)
             .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
         let Some(encoded) = value["current"].as_str() else {
-            return Ok(None);
+            return Ok(VerifiedSessionHead {
+                status: value,
+                token: None,
+            });
         };
         let bytes = cloud::hex_decode_public(encoded)
             .ok_or_else(|| Untrusted("current token blob is not valid hex".into()))?;
@@ -168,7 +208,10 @@ pub(crate) fn read_current_session_token_classified(
             cache.put(blob.object_id, &blob.wire).map_err(Unavailable)?;
         }
     }
-    Ok(Some((blob, token)))
+    Ok(VerifiedSessionHead {
+        status,
+        token: Some((blob, token)),
+    })
 }
 
 pub(crate) fn verified_planned_token_hash(

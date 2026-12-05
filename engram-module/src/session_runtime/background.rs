@@ -1,12 +1,12 @@
-//! Session work the writer scheduler starts but does not wait for.
+//! Session verification and upload passes the writer scheduler starts without waiting.
 //!
 //! History verification can read a session's whole folded history from the
 //! cloud, one slab at a time. Each read is bounded, the walk as a whole is not:
 //! on a slow link it can run for many minutes. Run inside the writer tick, one
 //! such walk held every other session's recovery, the drain of sessions that
 //! waited for the previous instance's device lease, idle release and uploads.
-//! The tick therefore hands each verification to its own job, at most
-//! `RECOVERY_WIDTH` at a time, and goes on with the rest of its work.
+//! The tick hands each verification or upload to its own job, at most
+//! `JOB_WIDTH` at a time in each queue, and goes on with the rest of its work.
 //!
 //! A job owns the session's upload lane for its whole run, exactly as the tick
 //! did, so no upload, handoff or other lane holder can act on the session while
@@ -17,7 +17,8 @@ use crate::*;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
-pub(super) const RECOVERY_WIDTH: usize = 4;
+pub(super) const RECOVERY_WIDTH: usize = JOB_WIDTH;
+const JOB_WIDTH: usize = 4;
 
 /// The outcome of one session's recovery attempt, as the scheduler records it.
 pub(crate) enum RecoveryAttempt {
@@ -30,21 +31,36 @@ pub(crate) enum RecoveryAttempt {
     Verify(super::scheduler::VerificationPlan),
 }
 
-#[derive(Default)]
 pub(crate) struct SessionBackground {
-    pub(crate) verification: Arc<VerificationJobs>,
+    pub(crate) verification: Arc<SessionJobs>,
+    pub(crate) uploads: Arc<SessionJobs>,
     /// The cloud target the last successful renewal tick used. Renewal builds
     /// its target afresh on every tick; carrying this one over lets the next
     /// tick reuse its worker token instead of minting a new one each time.
     pub(crate) renewal_target: Mutex<Option<cloud::CloudTarget>>,
 }
 
-/// Verification jobs that are running, and the results of finished ones the
-/// scheduler has not yet applied.
-#[derive(Default)]
-pub(crate) struct VerificationJobs {
+impl Default for SessionBackground {
+    fn default() -> Self {
+        Self {
+            verification: Arc::new(SessionJobs::new(JobKind::Verify)),
+            uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
+            renewal_target: Mutex::new(None),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Verify,
+    Upload,
+}
+
+/// A bounded FIFO queue and the verification results the scheduler has yet to apply.
+pub(crate) struct SessionJobs {
     state: Mutex<JobsState>,
     changed: Condvar,
+    kind: JobKind,
 }
 
 #[derive(Default)]
@@ -58,10 +74,18 @@ struct JobsState {
 struct PendingJob {
     // The state owns the queue. Waiting jobs must not keep the state alive.
     state: Weak<EngramState>,
-    verify: VerificationJob,
+    run: VerificationJob,
 }
 
-impl VerificationJobs {
+impl SessionJobs {
+    fn new(kind: JobKind) -> Self {
+        Self {
+            state: Mutex::new(JobsState::default()),
+            changed: Condvar::new(),
+            kind,
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, JobsState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -87,11 +111,15 @@ impl VerificationJobs {
     }
 
     fn enqueue(self: &Arc<Self>, session: [u8; 16], job: PendingJob) {
+        self.enqueue_with_width(session, job, JOB_WIDTH);
+    }
+
+    fn enqueue_with_width(self: &Arc<Self>, session: [u8; 16], job: PendingJob, width: usize) {
         let mut state = self.state();
         if state.stopping || state.is_scheduled(session) {
             return;
         }
-        if state.running.len() >= RECOVERY_WIDTH {
+        if state.running.len() >= width {
             state.waiting.push_back((session, job));
         } else {
             state.running.insert(session);
@@ -126,7 +154,9 @@ impl VerificationJobs {
         let next = {
             let mut state = self.state();
             state.running.remove(&session);
-            state.finished.push((session, attempt));
+            if self.kind == JobKind::Verify {
+                state.finished.push((session, attempt));
+            }
             // Refill the slot before releasing the lock: the writer can be
             // blocked in cloud I/O and cannot be responsible for dispatch.
             let next = state.waiting.pop_front();
@@ -136,7 +166,8 @@ impl VerificationJobs {
             next
         };
         self.changed.notify_all();
-        // The writer still needs to apply the result before uploading or retrying.
+        // After freeing the slot the scheduler can apply a verification result
+        // or give a backlogged writer another turn.
         crate::SESSION_WRITER_WAKE.notify_one();
         next
     }
@@ -144,8 +175,12 @@ impl VerificationJobs {
     fn start(self: &Arc<Self>, mut session: [u8; 16], mut job: PendingJob) {
         loop {
             let jobs = Arc::clone(self);
+            let (thread, description) = match self.kind {
+                JobKind::Verify => ("engram-session-verify", "session verification"),
+                JobKind::Upload => ("engram-session-upload", "session upload"),
+            };
             let spawned = std::thread::Builder::new()
-                .name("engram-session-verify".into())
+                .name(thread.into())
                 .spawn(move || {
                     let reservation = Reservation {
                         jobs: Arc::clone(&jobs),
@@ -156,9 +191,9 @@ impl VerificationJobs {
                     // reservation first means a failed protection panics like
                     // any failed job: the slot is freed and the session retried
                     // later, never left marked as running.
-                    crate::thread_protection::protect_current_thread("session verification");
+                    crate::thread_protection::protect_current_thread(description);
                     let attempt = match job.state.upgrade() {
-                        Some(state) if !jobs.stopping() => run_job(&state, &jobs, job.verify),
+                        Some(state) if !jobs.stopping() => run_job(&state, &jobs, job.run),
                         _ => RecoveryAttempt::Deferred(None),
                     };
                     // Release the state, and with it the store, before the
@@ -168,7 +203,7 @@ impl VerificationJobs {
             let Err(error) = spawned else {
                 return;
             };
-            eprintln!("engram: could not start session verification: {error}");
+            eprintln!("engram: could not start {description}: {error}");
             let Some(next) = self.finish_and_reserve_next(session, retry_failed_job()) else {
                 return;
             };
@@ -201,11 +236,9 @@ impl VerificationJobs {
         assert!(state.running.is_empty(), "verification jobs did not drain");
     }
 
-    /// Refuse new jobs, ask running ones to stop at their next record, and wait
-    /// up to `budget` for them to end. Returns how many are still running.
-    /// A job blocked in one cloud request ends when that request does, which
-    /// the request timeout bounds; once stopping it will not activate its
-    /// session.
+    /// Cancel waiting jobs and wait up to `budget` for active jobs. Verification
+    /// stops at its next record; uploads finish their current journaled pass.
+    /// Returns how many jobs are still running when the budget expires.
     pub(crate) fn stop(&self, budget: std::time::Duration) -> usize {
         let mut state = self.state();
         state.stopping = true;
@@ -228,7 +261,7 @@ impl JobsState {
 /// without a result (the job panicked) records a retry in thirty seconds so the
 /// session is never left marked as running.
 pub(crate) struct Reservation {
-    jobs: Arc<VerificationJobs>,
+    jobs: Arc<SessionJobs>,
     session: [u8; 16],
     attempt: Option<RecoveryAttempt>,
 }
@@ -255,20 +288,24 @@ fn retry_failed_job() -> RecoveryAttempt {
 thread_local! {
     /// The job registry of the verification running on this thread, so deep
     /// verification code can see a shutdown without threading it through.
-    static RUNNING_JOB: std::cell::RefCell<Option<Arc<VerificationJobs>>> =
+    static RUNNING_JOB: std::cell::RefCell<Option<Arc<SessionJobs>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Whether the verification running on this thread has been asked to stop.
 /// Always false outside a verification job.
 pub(crate) fn verification_stopping() -> bool {
-    RUNNING_JOB.with(|job| job.borrow().as_ref().is_some_and(|jobs| jobs.stopping()))
+    RUNNING_JOB.with(|job| {
+        job.borrow()
+            .as_ref()
+            .is_some_and(|jobs| jobs.kind == JobKind::Verify && jobs.stopping())
+    })
 }
 
 struct RunningJobScope;
 
 impl RunningJobScope {
-    fn enter(jobs: &Arc<VerificationJobs>) -> Self {
+    fn enter(jobs: &Arc<SessionJobs>) -> Self {
         RUNNING_JOB.with(|job| *job.borrow_mut() = Some(Arc::clone(jobs)));
         Self
     }
@@ -282,20 +319,18 @@ impl Drop for RunningJobScope {
 
 /// The verification a job runs once it has its thread.
 pub(crate) type VerificationJob = Box<dyn FnOnce(&EngramState) -> RecoveryAttempt + Send>;
+pub(crate) type UploadJob = Box<dyn FnOnce(&EngramState) + Send>;
 
 /// Where the writer tick starts verification jobs.
 pub(crate) trait JobSpawner {
     fn schedule(&self, session: [u8; 16], job: VerificationJob);
+    fn schedule_upload(&self, session: [u8; 16], job: UploadJob);
     /// Wait for the jobs this spawner started. The daemon's spawner does not
     /// wait: its jobs outlive the tick.
     fn settle(&self);
 }
 
-fn run_job(
-    state: &EngramState,
-    jobs: &Arc<VerificationJobs>,
-    job: VerificationJob,
-) -> RecoveryAttempt {
+fn run_job(state: &EngramState, jobs: &Arc<SessionJobs>, job: VerificationJob) -> RecoveryAttempt {
     let _scope = RunningJobScope::enter(jobs);
     job(state)
 }
@@ -312,7 +347,20 @@ impl JobSpawner for DetachedSpawner {
             session,
             PendingJob {
                 state: Arc::downgrade(&self.state),
-                verify: job,
+                run: job,
+            },
+        );
+    }
+
+    fn schedule_upload(&self, session: [u8; 16], job: UploadJob) {
+        self.state.session_background.uploads.enqueue(
+            session,
+            PendingJob {
+                state: Arc::downgrade(&self.state),
+                run: Box::new(move |state| {
+                    job(state);
+                    RecoveryAttempt::Ready
+                }),
             },
         );
     }
@@ -348,6 +396,10 @@ impl JobSpawner for InlineSpawner<'_> {
         }
     }
 
+    fn schedule_upload(&self, _session: [u8; 16], job: UploadJob) {
+        job(self.state);
+    }
+
     fn settle(&self) {
         let state = self.state;
         let jobs = Arc::clone(&state.session_background.verification);
@@ -373,7 +425,7 @@ mod tests {
 
     #[test]
     fn stop_refuses_new_jobs_and_waits_for_running_ones() {
-        let jobs = Arc::new(VerificationJobs::default());
+        let jobs = Arc::new(SessionJobs::new(JobKind::Verify));
         let running = jobs.reserve([1; 16], 4).unwrap();
         assert!(
             jobs.reserve([1; 16], 4).is_none(),
@@ -405,7 +457,7 @@ mod tests {
 
     #[test]
     fn a_job_that_panics_frees_its_slot_and_retries_later() {
-        let jobs = Arc::new(VerificationJobs::default());
+        let jobs = Arc::new(SessionJobs::new(JobKind::Verify));
         let reservation = jobs.reserve([1; 16], 1).unwrap();
         assert!(jobs.reserve([2; 16], 1).is_none(), "the only slot is taken");
         let job = std::thread::spawn(move || {
@@ -419,5 +471,57 @@ mod tests {
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].0, [1; 16]);
         assert!(matches!(finished[0].1, RecoveryAttempt::Deferred(Some(_))));
+    }
+
+    #[test]
+    fn shutdown_waits_for_an_active_upload_without_starting_queued_uploads() {
+        use std::{sync::mpsc, time::Duration};
+
+        let state = Arc::new(EngramState::default());
+        let jobs = &state.session_background.uploads;
+        let (started, active) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        jobs.enqueue_with_width(
+            [1; 16],
+            PendingJob {
+                state: Arc::downgrade(&state),
+                run: Box::new(move |_| {
+                    started.send(()).unwrap();
+                    finish.recv().unwrap();
+                    RecoveryAttempt::Ready
+                }),
+            },
+            1,
+        );
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (unexpected, queued_started) = mpsc::channel();
+        for id in [[2; 16], [3; 16]] {
+            let unexpected = unexpected.clone();
+            jobs.enqueue_with_width(
+                id,
+                PendingJob {
+                    state: Arc::downgrade(&state),
+                    run: Box::new(move |_| {
+                        unexpected.send(id).unwrap();
+                        RecoveryAttempt::Ready
+                    }),
+                },
+                1,
+            );
+        }
+        assert_eq!(jobs.state().waiting.len(), 2);
+        let stopper = {
+            let jobs = Arc::clone(jobs);
+            std::thread::spawn(move || jobs.stop(Duration::from_secs(10)))
+        };
+        while !jobs.stopping() {
+            std::thread::yield_now();
+        }
+        assert_eq!(jobs.running_count(), 1);
+        assert!(jobs.state().waiting.is_empty());
+        assert!(!stopper.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(stopper.join().unwrap(), 0);
+        assert!(queued_started.try_recv().is_err());
     }
 }

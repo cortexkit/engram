@@ -92,20 +92,28 @@ fn stream(label: String, end: u64) -> SessionStream {
     }
 }
 
-/// Retain exactly the readable suffix of every stream. Use original WAL
-/// sequences rather than walking the (possibly very sparse) sequence space.
-pub(crate) fn first_copy_records(
+/// Select a bounded prefix of the readable suffix of every stream, using the
+/// original WAL sequences rather than walking the sparse sequence space.
+pub(super) fn first_copy_records(
     store: &engram_store::EngramStore,
     session: [u8; 16],
-    through: u64,
+    previous: Option<&SessionCommitV2>,
+    mut through: u64,
     budget: usize,
-) -> Result<Vec<(u64, super::super::records::Record)>, String> {
+) -> Result<(u64, Vec<(u64, super::super::records::Record)>), String> {
     let ends = store
         .session_stream_offsets(session)
         .map_err(|e| e.to_string())?;
     let mut offsets = ends
         .keys()
         .map(|label| {
+            if let Some(previous) = previous {
+                let stream = previous
+                    .streams
+                    .iter()
+                    .find(|stream| &stream.label == label);
+                return Ok((label.clone(), stream.map_or((0, 0), |s| (s.floor, s.end))));
+            }
             let floor = store
                 .session_stream_read_floor(session, label)
                 .map_err(|e| e.to_string())?
@@ -114,8 +122,10 @@ pub(crate) fn first_copy_records(
         })
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let mut records = Vec::new();
-    let mut first = 1;
-    let mut last = 0u64;
+    let mut last = previous.map_or(0, |commit| commit.history.folded_seq);
+    let mut first = last
+        .checked_add(1)
+        .ok_or("first_copy_floor_sequence_invalid")?;
     let mut slabs = 0;
     let mut slab_bytes = 0;
     // An active lease can take new appends during publication. The sequence
@@ -152,14 +162,20 @@ pub(crate) fn first_copy_records(
             if record.offset != *covered {
                 return Err("first_copy_floor_history_incomplete".into());
             }
-            *covered = end;
+            if raw.len() > budget {
+                return Err("first_copy_floor_record_too_large".into());
+            }
             if records.is_empty() || seq != last + 1 || slab_bytes + raw.len() > budget {
+                if slabs == engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
+                    // This record goes in the next pass. Check indexed ends
+                    // through only the prefix being published now.
+                    through = seq - 1;
+                    break 'pages;
+                }
                 slabs += 1;
                 slab_bytes = 0;
             }
-            if raw.len() > budget || slabs > engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
-                return Err("first_copy_floor_history_too_large".into());
-            }
+            *covered = end;
             slab_bytes += raw.len();
             last = seq;
             records.push((seq, record));
@@ -175,7 +191,7 @@ pub(crate) fn first_copy_records(
             return Err("first_copy_floor_history_incomplete".into());
         }
     }
-    Ok(records)
+    Ok((through, records))
 }
 
 pub(super) fn fold_state(

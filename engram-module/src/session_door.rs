@@ -1534,8 +1534,8 @@ fn copy_range(
     }
 }
 
-/// Copy `stream`'s bytes from `from` into `out`, up to `limit`, out of every WAL
-/// seq this device still holds through `through` (zero reads nothing).
+/// Copy a stream's held bytes through `through` (zero reads nothing). Start at
+/// the first unfilled offset so a verified cloud prefix can join a local suffix.
 ///
 /// A seq the store does not hold contributes nothing and is never an error: a
 /// completed fold deletes the seqs below its retention floor, and the WAL
@@ -1552,6 +1552,30 @@ fn copy_held_wal(
     limit: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let mut decoded = Ok(());
+    let indexed = store
+        .visit_indexed_session_wal_page(
+            session_ref,
+            through,
+            stream,
+            from.saturating_add(out.len() as u64)..from.saturating_add(limit as u64),
+            |raw| match session::records::decode(&raw) {
+                Ok(records) => {
+                    for record in &records {
+                        copy_range(record, stream, from, limit, out);
+                    }
+                    out.len() < limit
+                }
+                Err(error) => {
+                    decoded = Err(storage(error));
+                    false
+                }
+            },
+        )
+        .map_err(storage)?;
+    if indexed {
+        return decoded;
+    }
     let Some((first, last)) = store.session_wal_held_range(session_ref).map_err(storage)? else {
         return Ok(());
     };
@@ -3679,6 +3703,64 @@ mod tests {
             let untrimmed = read_range(&state, id, T, 0, 64).unwrap();
             assert_eq!(untrimmed["bytes"], crate::hex_bytes(b"ttuu"));
         }
+    }
+
+    #[test]
+    fn last_mib_page_reads_only_its_overlapping_wal_payload() {
+        use rusqlite::trace::TraceEvent;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let (_dir, state) = local_fixture();
+        let id = [64; 16];
+        let stream = "reserved:mc";
+        for offset in 0..1699 {
+            admit(&state, id, stream, offset, b"x");
+        }
+        let page = vec![b'y'; MAX_CALL_BYTES];
+        admit(&state, id, stream, 1699, &page);
+        let store = state.store.as_ref().unwrap();
+        let payloads = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&payloads);
+        let reply = store
+            .with_test_sql_trace(
+                move |event| {
+                    if let TraceEvent::Row(stmt) = event {
+                        let sql = stmt.sql();
+                        if sql.contains("session_wal_records") && sql.contains("bytes") {
+                            observed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                },
+                || read_range(&state, id, stream, 1699, MAX_CALL_BYTES),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["bytes"], crate::hex_bytes(&page));
+        assert_eq!(reply["endOffset"], 1699 + MAX_CALL_BYTES);
+        let read = payloads.load(Ordering::Relaxed);
+        println!("last page read {read} WAL payloads");
+        assert!((1..=2).contains(&read));
+    }
+
+    #[test]
+    fn local_page_read_falls_back_when_the_stream_predates_the_index() {
+        let (dir, state) = local_fixture();
+        let id = [65; 16];
+        let stream = "reserved:mc";
+        admit(&state, id, stream, 0, b"old");
+        admit(&state, id, stream, 3, b" WAL");
+        rusqlite::Connection::open(dir.0.join("store.db"))
+            .unwrap()
+            .execute(
+                "DELETE FROM session_record_index WHERE session_ref=?1",
+                [id],
+            )
+            .unwrap();
+        let reply = read_range(&state, id, stream, 2, 4).unwrap();
+        assert_eq!(reply["bytes"], crate::hex_bytes(b"d WA"));
     }
 
     #[test]

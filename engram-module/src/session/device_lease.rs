@@ -389,8 +389,10 @@ fn inactive() -> CloudError {
     CloudError::Rejected(409, "{\"code\":\"device_lease_not_active\"}".into())
 }
 
+pub(crate) const BUSY_WINDOW_MS: u64 = 30 * 60 * 1000;
+
 pub(crate) fn busy(unuploaded: u64, written_at: Option<u64>, now: u64) -> bool {
-    unuploaded > 0 || written_at.is_some_and(|at| now.saturating_sub(at) < 30 * 60 * 1000)
+    unuploaded > 0 || written_at.is_some_and(|at| now.saturating_sub(at) < BUSY_WINDOW_MS)
 }
 
 impl DeviceLease {
@@ -949,6 +951,8 @@ pub(crate) fn status(
     account: [u8; 16],
     session: [u8; 16],
 ) -> Result<serde_json::Value, CloudError> {
+    #[cfg(test)]
+    SESSION_STATUS_READS.set(SESSION_STATUS_READS.get() + 1);
     let (now, container) = read(target, account, session)?;
     let Some(c) = container else {
         return Ok(
@@ -958,6 +962,11 @@ pub(crate) fn status(
     Ok(
         serde_json::json!({"term":c.holder_term,"holder":c.holder_device,"released":c.released,"unexpired":!c.released && c.holder_lease_unexpired,"expiryDoMs":c.holder_lease_expires_at,"nowDoMs":now,"tokenSeq":c.head.seq,"currentBlobB3":c.head.token_digest,"currentObjectId":c.head.token_object_id,"currentHeaderHash":c.head.header_hash,"closureDigest":c.closure_digest,"headerInterval":c.header_interval,"cumulativeArchiveIndex":c.cumulative_archive_index,"lastCasWasFold":c.last_cas_was_fold,"plane":c.plane,"handoffTo":c.handoff_to,"cutId":c.cut_id,"parked":c.parked,"forked":c.forked}),
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SESSION_STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

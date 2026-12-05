@@ -51,6 +51,9 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) stale_cas_header: Option<[u8; 32]>,
     #[serde(default)]
     pub(crate) confirmed_last_seq: u64,
+    /// Keep a partial enrollment copy on the sparse path through its original WAL end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_copy_through: Option<u64>,
     #[serde(default)]
     pub(crate) idle_observation: Option<IdleSessionObservation>,
     #[serde(default)]
@@ -110,6 +113,12 @@ pub(crate) fn confirm_session_coverage(
     let _lane = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
     let mut journal = read_fold_journal(store, session_ref)?;
     journal.confirmed_last_seq = journal.confirmed_last_seq.max(last_seq);
+    if journal
+        .first_copy_through
+        .is_some_and(|through| last_seq >= through)
+    {
+        journal.first_copy_through = None;
+    }
     write_fold_journal(store, session_ref, &journal)
 }
 
@@ -210,10 +219,14 @@ pub(crate) fn read_fold_journal(
         .writer_fold_recovery_journal(session_ref)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    decode_fold_journal(&bytes)
+}
+
+pub(crate) fn decode_fold_journal(bytes: &[u8]) -> Result<FoldRecoveryJournal, String> {
     if bytes.is_empty() {
         return Ok(FoldRecoveryJournal::default());
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("fold recovery journal: {e}"))
+    serde_json::from_slice(bytes).map_err(|e| format!("fold recovery journal: {e}"))
 }
 
 pub(crate) fn write_fold_journal(

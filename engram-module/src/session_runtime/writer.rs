@@ -587,18 +587,28 @@ impl EngramState {
     }
 
     pub(crate) fn session_history_errors(&self) -> std::collections::BTreeMap<[u8; 16], String> {
+        let rows = self
+            .store
+            .as_ref()
+            .and_then(|store| store.session_writer_candidates().ok())
+            .unwrap_or_default();
+        self.session_history_errors_in_rows(&rows)
+    }
+
+    pub(super) fn session_history_errors_in_rows(
+        &self,
+        rows: &[engram_store::LeaseRow],
+    ) -> std::collections::BTreeMap<[u8; 16], String> {
         let mut errors = self
             .health_cache
             .read()
             .map(|cache| cache.session_history_errors.clone())
             .unwrap_or_default();
         if let Some(store) = self.store.as_ref() {
-            if let Ok(rows) = store.lease_states() {
-                for row in rows {
-                    if let Ok(journal) = read_fold_journal(store, row.session_ref) {
-                        if let Some(message) = journal.history_unrepairable {
-                            errors.insert(row.session_ref, message);
-                        }
+            for row in rows {
+                if let Ok(journal) = read_fold_journal(store, row.session_ref) {
+                    if let Some(message) = journal.history_unrepairable {
+                        errors.insert(row.session_ref, message);
                     }
                 }
             }
@@ -613,22 +623,32 @@ impl EngramState {
     }
 
     pub(crate) fn session_backup_status(&self) -> SessionBackupStatus {
+        let Some(store) = self.store.as_ref() else {
+            return SessionBackupStatus::default();
+        };
+        let Ok(rows) = store.session_writer_candidates() else {
+            return SessionBackupStatus {
+                lease_read_failed: true,
+                ..Default::default()
+            };
+        };
+        self.session_backup_status_in_rows(store, &rows)
+    }
+
+    pub(super) fn session_backup_status_in_rows(
+        &self,
+        store: &engram_store::EngramStore,
+        rows: &[engram_store::LeaseRow],
+    ) -> SessionBackupStatus {
         use engram_store::{LeaseLossCause, LeaseState};
         let mut status = SessionBackupStatus::default();
-        let Some(store) = self.store.as_ref() else {
-            return status;
-        };
-        let Ok(rows) = store.lease_states() else {
-            status.lease_read_failed = true;
-            return status;
-        };
         let observed = self
             .session_progress_health
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .held_elsewhere
             .clone();
-        for row in &rows {
+        for row in rows {
             let session = row.session_ref;
             let handed_off = matches!(
                 store.session_hub_writer_refusal(session),
@@ -962,9 +982,9 @@ impl EngramState {
         // A lost CAS response does not mean the cloud head stayed unchanged.
         // Read the confirmed token's last_seq before uploading local WAL records
         // again, or a landed replacement could make those records appear twice.
-        if let Some((blob, token)) = read_current_session_token(target, ks, session_ref)
-            .map_err(|error| ("writer_token_failed".into(), error))?
-        {
+        let base = read_verified_session_head(target, ks, session_ref, None)
+            .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        if let Some((blob, token)) = &base.token {
             let root_seq = store
                 .session_root(session_ref)
                 .map_err(store_error)?
@@ -1067,11 +1087,26 @@ impl EngramState {
             fold_state,
             writer_fold_limits().tail_byte_budget,
         );
-        let base = read_current_session_token(target, ks, session_ref)
-            .map_err(|error| ("writer_token_failed".into(), error))?;
-        let first_copy_floor = base.is_none()
-            && Self::session_has_nonzero_floor(store, session_ref).map_err(store_error)?;
-        let head_last_seq = base.as_ref().map_or(0, |(_, token)| token.body.last_seq);
+        let head_last_seq = base
+            .token
+            .as_ref()
+            .map_or(0, |(_, token)| token.body.last_seq);
+        let first_copy_through = read_fold_journal(store, session_ref)
+            .map_err(|error| ("writer_fold_failed".into(), error))?
+            .first_copy_through;
+        let first_copy_through = if base.token.is_none()
+            && Self::session_has_nonzero_floor(store, session_ref).map_err(store_error)?
+        {
+            Some(
+                first_copy_through.unwrap_or(
+                    store
+                        .session_wal_watermark(session_ref)
+                        .map_err(store_error)?,
+                ),
+            )
+        } else {
+            first_copy_through.filter(|through| *through > head_last_seq)
+        };
         let no_completed_tails = !store
             .completed_tail_uploads(session_ref)
             .map_err(store_error)?
@@ -1080,8 +1115,10 @@ impl EngramState {
         writer
             .begin_lease_term(
                 store,
-                base.as_ref().map_or(0, |(_, token)| token.body.last_seq),
-                base.as_ref().map_or(0, |(_, token)| token.body.tails.len()),
+                head_last_seq,
+                base.token
+                    .as_ref()
+                    .map_or(0, |(_, token)| token.body.tails.len()),
             )
             .map_err(|error| session_writer_error(error, "writer_upload_failed"))?;
         writer
@@ -1089,7 +1126,7 @@ impl EngramState {
             .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
         writer.persist_watermark(store).map_err(store_error)?;
         let pending_tail = store.pending_tail_claim(session_ref).map_err(store_error)?;
-        let local_backlog = if !first_copy_floor
+        let local_backlog = if first_copy_through.is_none()
             && no_completed_tails
             && !pending_tail.is_some_and(|claim| claim.last_seq > head_last_seq)
         {
@@ -1097,7 +1134,7 @@ impl EngramState {
         } else {
             None
         };
-        let uploaded = if first_copy_floor || local_backlog.is_some() {
+        let uploaded = if first_copy_through.is_some() || local_backlog.is_some() {
             0
         } else {
             writer
@@ -1114,7 +1151,7 @@ impl EngramState {
         let fold_for_trim = writer.fold_due(now)
             && session_trim_pending(store, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
-        if !first_copy_floor
+        if first_copy_through.is_none()
             && local_backlog.is_none()
             && completed.is_empty()
             && !force_fold
@@ -1138,15 +1175,24 @@ impl EngramState {
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
 
-        let status = target
-            .session_status(ks.account_id, session_ref)
-            .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
+        let current = read_verified_session_head(target, ks, session_ref, None)
+            .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        if !current.matches_publication_base(&base) || current.status["unexpired"] != true {
+            // Prepared tails extend the original base, not a head that moved
+            // while they were prepared. Reverify before uploading any of them.
+            return Err((
+                "lease_acquiring".into(),
+                "session head or lease changed during writer pass".into(),
+            ));
+        }
+        let VerifiedSessionHead {
+            status,
+            token: current,
+        } = current;
         let term = status["term"].as_u64().ok_or((
             "writer_cloud_failed".into(),
             "session status has no term".into(),
         ))?;
-        let current = read_current_session_token(target, ks, session_ref)
-            .map_err(|error| ("writer_token_failed".into(), error))?;
         let expected_blob_b3 = current
             .as_ref()
             .map_or([0; 32], |(blob, _)| blob.object_b3());
@@ -1215,7 +1261,7 @@ impl EngramState {
         // for example after a takeover inherits a long interval or after a
         // crash before the counters were saved. The cloud refuses a header
         // past the limit unless it is a fold, so a full interval forces one.
-        let fold_due = first_copy_floor
+        let fold_due = first_copy_through.is_some()
             || local_backlog.is_some()
             || writer.fold_due(now)
             || force_fold
@@ -1223,10 +1269,14 @@ impl EngramState {
         if fold_due {
             // A direct local fold covers its bounded durable suffix, whereas a
             // tail-backed fold must stop at the uploaded-through position.
-            body.last_seq = local_backlog
-                .as_ref()
-                .map_or_else(|| writer.fold_last_seq(), |input| input.last_seq);
-            let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
+            body.last_seq = if first_copy_through.is_some() {
+                head_last_seq
+            } else {
+                local_backlog
+                    .as_ref()
+                    .map_or_else(|| writer.fold_last_seq(), |input| input.last_seq)
+            };
+            let header_interval = session_header_interval(&status)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let archive = if header_interval.is_empty() {
                 None
@@ -1252,26 +1302,8 @@ impl EngramState {
             // the cloud plane to the retention version; until then the fold
             // stays ESC1 exactly as before.
             let plane_version = session_plane_version(target);
-            let input = if first_copy_floor {
-                if engram_core::session_plane::require_session_retention_plane(plane_version)
-                    .is_err()
-                {
-                    return Err((
-                        "writer_fold_failed".into(),
-                        "first_copy_floor_plane_version_unsupported".into(),
-                    ));
-                }
-                body.last_seq = store
-                    .session_wal_watermark(session_ref)
-                    .map_err(store_error)?;
-                let records = session::state::first_copy_records(
-                    store,
-                    session_ref,
-                    body.last_seq,
-                    writer_fold_limits().tail_byte_budget,
-                )
-                .map_err(|reason| ("writer_fold_failed".into(), reason))?;
-                session::state::FoldInput::FirstCopy(records)
+            let input = if let Some(through) = first_copy_through {
+                session::state::FoldInput::FirstCopy { through }
             } else {
                 local_backlog.map_or(
                     session::state::FoldInput::UploadedTails,
@@ -1290,6 +1322,7 @@ impl EngramState {
                 plane_version,
             )
             .map_err(session_fold_error)?;
+            body.last_seq = incremental.state.folded_seq;
             body.folded_commit = Some(incremental.commit_ref.clone());
             body.tails.clear();
             // Every older archive is already a leaf child. Only the archive
@@ -1364,6 +1397,9 @@ impl EngramState {
                 let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
                 let mut journal = read_fold_journal(store, session_ref)
                     .map_err(|error| ("writer_fold_failed".into(), error))?;
+                if first_copy_through.is_some_and(|through| plan.last_seq < through) {
+                    journal.first_copy_through = first_copy_through;
+                }
                 journal.publications.push(FoldPublication {
                     plan: plan.clone(),
                     cas_payload: payload,
@@ -1550,6 +1586,45 @@ mod tests {
     use crate::test_support::{session_fix_acquire, session_fix_pub, session_worker_fixture};
     use engram_core::control::{self, RecordBody};
     use engram_worker_harness::{proxy::RecordingProxy, HarnessBindings};
+
+    #[test]
+    fn normal_writer_pass_reads_a_base_and_a_fresh_verified_head() {
+        let _kdf = crate::test_support::kdf();
+        let _serial = crate::test_support::SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"writer-head-read";
+        let Some((_worker, path, state, target, _)) =
+            session_worker_fixture(id, HarnessBindings::default())
+        else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        crate::test_support::door_admit(&state, id, 0, b"base").unwrap();
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let base = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(base.body.last_seq, 1);
+        assert_eq!(base.body.tails.len(), 1);
+        crate::test_support::door_admit(&state, id, 4, b"suffix").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        session::device_lease::SESSION_STATUS_READS.set(0);
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let reads = session::device_lease::SESSION_STATUS_READS.get();
+        let head = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(head.body.last_seq, 2);
+        assert_eq!(head.body.tails.len(), 2);
+        println!("normal writer pass called session_status {reads} times");
+        assert_eq!(reads, 2);
+    }
 
     #[test]
     fn synced_missing_epoch_fences_session_uploads_real_worker() {

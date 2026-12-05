@@ -102,6 +102,93 @@ fn renewal_tick_writes_only_covered_lease_rows_real_worker() {
 }
 
 #[test]
+fn renewal_keeps_an_idle_holder_with_a_pending_discard_during_a_slow_read() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    use std::{sync::mpsc, time::Duration};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"renew-discard-v3";
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"already backed").unwrap();
+    session_idle_settle(&state, &target, id);
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    row.ack_through_seq = store.session_wal_watermark(id).unwrap();
+    let prior_deadline = session_wall_now_ms() + 10_000;
+    row.renewal_deadline_unix_ms = Some(prior_deadline);
+    store.put_lease_state(&row).unwrap();
+    rusqlite::Connection::open(path.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE session_activity_v3 SET written_at_ms=1 WHERE session_ref=?1",
+            [id],
+        )
+        .unwrap();
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    let renew = || state.session_renewal_tick_with_target(&mut None, || Some(observed.clone()));
+    assert!(matches!(renew(), session::renewal::Outcome::Idle));
+    session_door::execute(
+        &state,
+        "reserved:mc",
+        "session.discard",
+        &json!({"sessionRef":hex16(&id)}),
+    )
+    .unwrap();
+    assert!(store.session_discard_upload_pending(id).unwrap());
+
+    let (read_started, waiting_for_read) = mpsc::channel();
+    let mut read_started = Some(read_started);
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.method == "GET" && request.path.starts_with("/o/") {
+            if let Some(started) = read_started.take() {
+                started.send(()).unwrap();
+                return Some(ProxyFault::DelayResponse(Duration::from_secs(8)));
+            }
+        }
+        None
+    })));
+    std::thread::scope(|threads| {
+        let upload = threads.spawn(|| {
+            let lane = state.session_lane_for(id);
+            let _guard = lane.lock().unwrap();
+            state.drive_session_writer(&observed, &ks, id, false)
+        });
+        waiting_for_read
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(
+            renew(),
+            session::renewal::Outcome::Scheduled { .. }
+        ));
+        assert!(!upload.is_finished(), "renewal waited for the upload lane");
+        let renewed = store.get_lease_state(id).unwrap().unwrap();
+        assert_eq!(renewed.classification_term, row.classification_term);
+        assert!(renewed.renewal_deadline_unix_ms.unwrap() > prior_deadline);
+        upload.join().unwrap().unwrap();
+    });
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn successful_renewal_clears_an_earlier_renewal_failure_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
@@ -1075,6 +1162,67 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
         "the waiting sibling was not bound while one slab read was stalled; health then read: {health}"
     );
     assert_eq!(sibling_row.state, engram_store::LeaseState::Active);
+}
+
+#[test]
+fn writer_loop_serves_a_newly_ready_session_while_a_sibling_upload_waits() {
+    use engram_worker_harness::proxy::ProxyFault;
+    use std::{sync::mpsc, time::Duration};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slow = [1; 16];
+    let ready = [2; 16];
+    let Some((worker, path, state, target, _)) = session_fix_worker(slow) else {
+        return;
+    };
+    for id in [slow, ready] {
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    }
+    door_admit(&state, slow, 0, b"slow").unwrap();
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    let (slow_started, slow_request) = mpsc::channel();
+    let (ready_started, ready_request) = mpsc::channel();
+    let mut slow_started = Some(slow_started);
+    let slow_ref = hex16(&slow);
+    let ready_ref = hex16(&ready);
+    proxy.set_fault(Some(Box::new(move |request| {
+        let body = request.json_body.as_ref()?;
+        if body["operation"] == "v3.container_read" && body["session_ref"] == slow_ref {
+            if let Some(started) = slow_started.take() {
+                started.send(()).unwrap();
+                return Some(ProxyFault::DelayResponse(Duration::from_secs(8)));
+            }
+        }
+        if body["operation"] == "v3.session_cas" && body["session_ref"] == ready_ref {
+            let _ = ready_started.send(());
+        }
+        None
+    })));
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scheduler = runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
+    slow_request.recv_timeout(Duration::from_secs(10)).unwrap();
+    door_admit(&state, ready, 0, b"ready").unwrap();
+    SESSION_WRITER_WAKE.notify_one();
+    // The second session is due at this wake. Check it can send its CAS
+    // before the first head read responds, without waiting out a cadence.
+    let progressed = ready_request.recv_timeout(Duration::from_secs(5));
+    scheduler.abort();
+    for id in [slow, ready] {
+        drop(state.session_lane_for(id).lock().unwrap());
+    }
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+    progressed.expect("the next ready session missed its turn while the first pass was blocked");
 }
 
 /// The writer loop must keep ticking while one session's history walk waits on
@@ -2504,6 +2652,95 @@ fn check_restart_flush_retry(persistent_fault: bool) {
         let progress = state.session_progress_health.lock().unwrap();
         assert_eq!(progress.upload_failure_logged_at[&id], first_log);
     }
+}
+
+#[test]
+fn writer_tick_sql_work_follows_actionable_sessions_not_settled_idle_rows() {
+    use rusqlite::trace::TraceEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, target, _)) = session_fix_worker([1; 16]) else {
+        return;
+    };
+    let store = state.store.as_ref().unwrap();
+    for id in (1..=20).map(|id| [id; 16]) {
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    }
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    let measure = |run: &mut dyn FnMut()| {
+        let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let observed = Arc::clone(&counts);
+        store
+            .with_test_sql_trace(
+                move |event| match event {
+                    TraceEvent::Stmt(_, _) => {
+                        observed[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                    TraceEvent::Row(stmt)
+                        if stmt.sql().contains("classification_cloud_durable") =>
+                    {
+                        observed[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                },
+                run,
+            )
+            .unwrap();
+        (
+            counts[0].load(Ordering::Relaxed),
+            counts[1].load(Ordering::Relaxed),
+        )
+    };
+    let mut writer_tick = || state.session_writer_scheduler_tick(&target, &mut scheduler);
+    let active_only = measure(&mut writer_tick);
+    let mut db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    let journal = serde_json::to_vec(&FoldRecoveryJournal {
+        idle_release_term: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    for number in 1..=570u16 {
+        let mut id = [0xaa; 16];
+        id[..2].copy_from_slice(&number.to_le_bytes());
+        tx.execute("INSERT INTO lease_state(session_ref,state,classification_term,updated_at) VALUES(?1,'inactive',1,0)", [id]).unwrap();
+        tx.execute(
+            "INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2)",
+            rusqlite::params![id, journal],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let with_settled = measure(&mut writer_tick);
+    let idle_renewal = measure(&mut || {
+        assert!(matches!(
+            state.session_renewal_tick_with_target(&mut None, || panic!(
+                "idle renewal reached the cloud"
+            )),
+            session::renewal::Outcome::Idle
+        ));
+    });
+    println!("(SQL statements, lease rows): writer {active_only:?} with 20 active, {with_settled:?} with 570 additional settled; idle renewal {idle_renewal:?}");
+    assert!(
+        active_only.0 > 20,
+        "the counter did not see per-session work"
+    );
+    assert!(
+        with_settled.0 <= active_only.0 + 5,
+        "settled rows added per-row SQL"
+    );
+    assert_eq!(with_settled.1, active_only.1, "settled rows were decoded");
+    assert_eq!(idle_renewal.1, 0, "idle renewal decoded lease rows");
+    assert!(idle_renewal.0 <= 2, "idle renewal did not use a bulk probe");
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 /// A cloud read that fails while takeover verification reads the head is
