@@ -35,8 +35,20 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // capture, publish or restore can run while pending journal entries are
     // reconciled with the filesystem.
     if let Some(kf) = state.keystore.as_ref() {
-        remove_retired_claim_cache(&kf.data_dir())?;
-        remove_retired_cache(&kf.data_dir(), "records")?;
+        let data_dir = kf.data_dir();
+        let warnings: Vec<_> = [
+            remove_retired_claim_cache(&data_dir)?,
+            remove_retired_cache(&data_dir, "records")?,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !warnings.is_empty() {
+            for warning in &warnings {
+                eprintln!("engram: {warning}");
+            }
+            let _ = state.retired_cache_warnings.set(warnings);
+        }
     }
     for path in state.reclaim_preinstall_restore_work_dirs() {
         eprintln!(
@@ -141,13 +153,29 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     Ok(())
 }
 
-pub(crate) fn remove_retired_claim_cache(data_dir: &Path) -> Result<(), ModuleError> {
+pub(crate) fn remove_retired_claim_cache(data_dir: &Path) -> Result<Option<String>, ModuleError> {
     remove_retired_cache(data_dir, "claims")
 }
 
 // Agent identity and record data now live in the shared hub.
-fn remove_retired_cache(data_dir: &Path, name: &str) -> Result<(), ModuleError> {
+fn remove_retired_cache(data_dir: &Path, name: &str) -> Result<Option<String>, ModuleError> {
     let path = data_dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Ok(Some(format!(
+                "The retired cache path {} is not a directory. Move it aside, then restart Engram to clear this warning.",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ModuleError::Message(format!(
+                "read retired cache metadata {}: {error}",
+                path.display()
+            )))
+        }
+    }
     match std::fs::remove_dir_all(&path) {
         Ok(()) => eprintln!("engram: boot removed retired cache {}", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -158,7 +186,7 @@ fn remove_retired_cache(data_dir: &Path, name: &str) -> Result<(), ModuleError> 
             )))
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Startup repair of engram's private data. Each narrowed path is reported.

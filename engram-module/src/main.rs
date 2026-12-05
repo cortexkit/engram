@@ -338,6 +338,7 @@ where
         store,
         keystore,
         catalog_write_error,
+        retired_cache_warnings: Default::default(),
         connection_file_path: config.connection_file_path.clone(),
         #[cfg(test)]
         repo_roots_override: Default::default(),

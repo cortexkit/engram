@@ -926,6 +926,11 @@ impl EngramState {
         let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();
         let ambiguities = self.restore_recovery_ambiguity_detail();
+        let retired_cache_warnings = self
+            .retired_cache_warnings
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let otherwise_healthy = recovery_pending.is_none()
             && ambiguities.is_empty()
             && sweep_halted.is_none()
@@ -950,6 +955,7 @@ impl EngramState {
             && snap.repo_limit_skips.is_empty()
             && readiness_refusal.is_none()
             && config_error.is_none()
+            && retired_cache_warnings.is_empty()
             && self.catalog_write_error.is_none();
         let recovering = snap.session_phases.keys().any(|phase| {
             matches!(
@@ -994,6 +1000,9 @@ impl EngramState {
         }
         if let Some(reason) = &config_error {
             detail = format!("Settings are invalid: {reason}. {detail}");
+        }
+        if !retired_cache_warnings.is_empty() {
+            detail = format!("{} {detail}", retired_cache_warnings.join(" "));
         }
         if let Some((_, reason)) = recovery_pending {
             detail = format!("{reason}. {detail}");
@@ -1099,6 +1108,7 @@ impl EngramState {
             metrics["hubCutHandoffErrors"] = json!(handoff_defects);
         }
         metrics["readinessRefused"] = json!(readiness_refusal);
+        metrics["retiredCacheWarnings"] = json!(retired_cache_warnings);
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         metrics["restoreCleanupPending"] = self.restore_cleanup_pending_json();
         (

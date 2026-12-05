@@ -145,3 +145,45 @@ fn startup_removes_retired_records_and_accepts_an_absent_directory() {
     drop(state);
     std::fs::remove_dir_all(data_dir).unwrap();
 }
+
+#[test]
+fn startup_keeps_regular_files_at_both_retired_cache_paths() {
+    let (data_dir, state) = ceremony_test_state();
+    for name in ["claims", "records"] {
+        std::fs::write(data_dir.join(name), b"not a cache directory").unwrap();
+    }
+
+    assert!(boot_recovery_allows_work(&state, boot_recovery(&state)).unwrap());
+    state.refresh_health_cache();
+    let (status, detail, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert!(detail.contains("Move it aside"), "{detail}");
+    let warnings = metrics["retiredCacheWarnings"].as_array().unwrap();
+    for name in ["claims", "records"] {
+        let path = data_dir.join(name);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a cache directory");
+        assert!(warnings.iter().any(|message| message
+            .as_str()
+            .is_some_and(|text| text.contains(path.to_str().unwrap()))));
+    }
+
+    drop(state);
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn retired_cache_cleanup_does_not_remove_or_follow_a_link() {
+    let data_dir = ceremony_test_dir();
+    let target = data_dir.join("other");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep"), b"unrelated").unwrap();
+    let link = data_dir.join("claims");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert!(remove_retired_claim_cache(&data_dir).unwrap().is_some());
+    assert_eq!(std::fs::read_link(link).unwrap(), target);
+    assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"unrelated");
+
+    std::fs::remove_dir_all(data_dir).unwrap();
+}

@@ -2360,6 +2360,7 @@ pub(crate) fn ceremony_test_state_at(
             consecutive_stale_dedup_self_heals: Default::default(),
             readiness_refusal: Default::default(),
             catalog_write_error: None,
+            retired_cache_warnings: Default::default(),
         },
     )
 }
