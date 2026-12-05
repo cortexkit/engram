@@ -879,10 +879,21 @@ impl EngramState {
         self.consecutive_stale_dedup_self_heals
             .store(0, std::sync::atomic::Ordering::Release);
 
-        // The head has LANDED (the publish's readback confirmed it), so its page
-        // maps may now be cached. Done before the predecessors' staging below is
-        // swept, while the older links of each chain are still on disk.
-        refresh_page_map_cache_after_landing(kf, ks, generation, target);
+        // The head has landed. Use its authenticated entries to replace the
+        // reusable rows and find its map tips before sweeping predecessor
+        // staging, which may still hold index pieces and older map links.
+        match self.rebuild_dedup_map_from_published(store, kf, ks, generation, Some(target), true) {
+            DedupRebuildOutcome::Resolved { tips, .. } => {
+                refresh_page_map_cache_after_landing(kf, ks, generation, target, tips);
+            }
+            DedupRebuildOutcome::Unreadable(failure) => {
+                eprintln!(
+                    "engram: dedup and page-map caches not refreshed after publishing generation {}: {}",
+                    generation.device_seq,
+                    failure.describe()
+                );
+            }
+        }
 
         // A published predecessor no longer needs its local cache. The newest
         // published generation remains warm for restore.
@@ -914,25 +925,6 @@ impl EngramState {
         // longer matches (head CAS would refuse) and its pins may reference
         // objects that never reached the cloud. Sweep those rows + dirs now.
         self.sweep_stale_generations(store, kf);
-
-        // Post-publish dedup truth (Bug 2a): rebuild the dedup map from
-        // EXACTLY the just-published generation's manifest entries. Manifests
-        // are full snapshots, so the newest published generation's entries are
-        // the complete cloud-live reusable set. This REPLACES (not merges) the
-        // previous map, which was warmed at capture time from every staged
-        // generation — including ones that never publish.
-        // The publish has landed, so a failed rebuild does not fail it: the
-        // next capture rebuilds from the published head itself. The reason is
-        // logged so a rebuild that keeps failing is visible before then.
-        if let DedupRebuildOutcome::Unreadable(failure) =
-            self.rebuild_dedup_map_from_published(store, kf, ks, generation, Some(target), true)
-        {
-            eprintln!(
-                "engram: dedup map not rebuilt after publishing generation {}: {}",
-                generation.device_seq,
-                failure.describe()
-            );
-        }
     }
 
     /// The staleness predicate (Bug 1). A staged UNPUBLISHED generation is

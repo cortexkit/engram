@@ -461,7 +461,7 @@ mod module_reader_tests {
         let kf = state.keystore.as_ref().unwrap();
         let store = state.store.as_ref().unwrap();
         let entries = local_generation_manifest_entries(&fixture.row, kf, &ks).unwrap();
-        let (seq, staging) = stage_legacy_generation(&fixture, &entries);
+        let (seq, _) = stage_legacy_generation(&fixture, &entries);
         let row = store.generation(Some(seq)).unwrap().unwrap();
         assert_eq!(
             state.backup_verify(&json!({"generation": seq})).unwrap()["ok"],
@@ -480,20 +480,11 @@ mod module_reader_tests {
             export::export_generation(store, kf, &ks, &ExportObjectReader::default(), seq, &output)
                 .unwrap();
         assert!(exported.missing.is_empty());
-        assert!(matches!(
-            state.rebuild_dedup_map_from_published(store, kf, &ks, &row, None, false),
-            DedupRebuildOutcome::Resolved(_)
-        ));
-        let reader = MapObjectReader {
-            keystore: &ks,
-            staging_root: kf.data_dir().join("staging").into(),
-            preferred_dir: Some(staging),
-            cloud_factory: &|| None,
-            cloud: Default::default(),
-            manifest_verifier: VerifierCell::new(),
-            used_cloud: Default::default(),
+        let DedupRebuildOutcome::Resolved { tips, .. } =
+            state.rebuild_dedup_map_from_published(store, kf, &ks, &row, None, false)
+        else {
+            panic!("the legacy head must resolve reusable rows and PageDb tips");
         };
-        let tips = reader.manifest_tips(&generation_commit_ref(&row)).unwrap();
         assert_eq!(tips.len(), 1);
         assert!(tips.contains_key("mixed/pages"));
     }

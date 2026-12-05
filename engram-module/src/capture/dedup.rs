@@ -2,7 +2,10 @@ use crate::*;
 
 #[derive(Debug)]
 pub(crate) enum DedupRebuildOutcome {
-    Resolved(engram_core::dedup::DedupMap),
+    Resolved {
+        map: engram_core::dedup::DedupMap,
+        tips: HeadMapTips,
+    },
     /// Capture stops when the published manifest cannot rebuild the dedup map;
     /// this outcome records the specific reason it is unreadable.
     Unreadable(DedupRebuildFailure),
@@ -192,11 +195,8 @@ pub(crate) fn persist_dedup_map(
 }
 
 impl EngramState {
-    /// Rebuild reusable rows from exactly the just-published manifest. PageDb
-    /// regions are whole objects, so their `ObjRef` supplies identity, digest,
-    /// encoding, epoch, and raw length without fetching payload bytes.
-    /// `persist` stores the rebuilt map; a caller that seals its own map
-    /// afterwards passes false.
+    /// Resolve reusable rows and PageDb tips from the same authenticated head.
+    /// `persist` stores the rebuilt map; capture seals its own map later.
     pub(crate) fn rebuild_dedup_map_from_published(
         &self,
         store: &engram_store::EngramStore,
@@ -223,12 +223,11 @@ impl EngramState {
         let verifier = VerifierCell::new();
         let siblings = SiblingDirs::from(kf.data_dir().join("staging"));
         let generation_staging_dir = siblings.root.join(hex16(&generation.pub_id));
-        let piece_keys = pieced_keys_from_keystore(ks);
-        let decode = |wire: &[u8]| -> Result<Vec<engram_core::commit::Entry>, String> {
+        let authenticate = |wire: &[u8]| {
             let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire)
                 .map_err(|error| format!("opening: {error:?}"))?;
             let expected = generation_commit_ref(generation);
-            let authenticated = verify_root_with_available_chain(
+            verify_root_with_available_chain(
                 generation.manifest_object_id,
                 &plaintext,
                 &expected,
@@ -238,45 +237,19 @@ impl EngramState {
                 .map_err(|(code, detail)| format!("[{code}] {detail}"))?,
                 ks,
             )
-            .map_err(|(code, detail)| format!("[{code}] {detail}"))?;
-            let mut fetch_piece = |object_id| {
-                if let Some(wire) =
-                    siblings.read_optional(Some(&generation_staging_dir), &hex16(&object_id))?
-                {
-                    return Ok(Some(wire));
-                }
-                target
-                    .map(|cloud| {
-                        cloud
-                            .get_object(&object_id)
-                            .map_err(|error| format!("cloud read failed: {error:?}"))
-                    })
-                    .unwrap_or(Ok(None))
-            };
-            engram_core::commit::load_entries(
-                &authenticated,
-                &piece_keys,
-                &mut fetch_piece,
-                engram_core::commit::Selection::All,
-            )
-            .map(|loaded| loaded.entries)
-            .map_err(|error| format!("loading entries: {error}"))
+            .map_err(|(code, detail)| format!("[{code}] {detail}"))
         };
         // Local staging first: the just-published generation is normally still
         // staged, and reading it costs no download of a manifest that can be
         // tens of megabytes. The cloud copy is the fallback for a swept one.
-        let staged = std::fs::read(
-            kf.data_dir()
-                .join("staging")
-                .join(hex16(&generation.pub_id))
-                .join(hex16(&generation.manifest_object_id)),
-        );
-        let entries = match staged
+        let staged =
+            std::fs::read(generation_staging_dir.join(hex16(&generation.manifest_object_id)));
+        let authenticated = match staged
             .as_deref()
             .map_err(|error| error.to_string())
-            .map(decode)
+            .map(authenticate)
         {
-            Ok(Ok(entries)) => entries,
+            Ok(Ok(root)) => root,
             local => {
                 let local_problem = match local {
                     Ok(Err(problem)) => format!("staged copy does not verify: {problem}"),
@@ -303,8 +276,8 @@ impl EngramState {
                         );
                     }
                 };
-                match decode(&wire) {
-                    Ok(entries) => entries,
+                match authenticate(&wire) {
+                    Ok(root) => root,
                     Err(problem) => {
                         eprintln!(
                             "engram: dedup rebuild from generation {}: manifest does not \
@@ -318,20 +291,47 @@ impl EngramState {
                 }
             }
         };
+        // Once the root verifies, its piece rows are fixed by the ledger's
+        // CommitRef. Each piece already gets its own staging/cloud fallback.
+        let fetch_piece = |object_id| {
+            if let Some(wire) =
+                siblings.read_optional(Some(&generation_staging_dir), &hex16(&object_id))?
+            {
+                return Ok(Some(wire));
+            }
+            target
+                .map(|cloud| {
+                    cloud
+                        .get_object(&object_id)
+                        .map_err(|error| format!("cloud read failed: {error:?}"))
+                })
+                .unwrap_or(Ok(None))
+        };
+        #[cfg(test)]
+        FULL_HEAD_INDEX_LOADS.with(|loads| loads.set(loads.get() + 1));
+        let entries = match engram_core::commit::load_entries(
+            &authenticated,
+            &pieced_keys_from_keystore(ks),
+            fetch_piece,
+            engram_core::commit::Selection::All,
+        ) {
+            Ok(loaded) => loaded.entries,
+            Err(error) => {
+                eprintln!(
+                    "engram: loading head entries from generation {}: {error}",
+                    generation.device_seq
+                );
+                return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::ManifestUndecodable);
+            }
+        };
+        drop(authenticated);
+        drop(staged);
 
         // Build a fresh map from the published head. Constructing region rows
         // directly from its ObjRefs is the poison filter: no prior row survives
         // unless that exact object is named by this manifest.
-        let prior_wire_lengths = load_dedup_map(store, ks)
-            .map(|map| map.known_wire_lengths())
-            .unwrap_or_default();
-        let staging_dir = kf
-            .data_dir()
-            .join("staging")
-            .join(hex16(&generation.pub_id));
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
-        dedup.set_wire_lengths(&prior_wire_lengths);
         // Filetree pack members, vouched against this same head manifest.
         // They are never persisted (the save below skips them), so they exist
         // only for the capture this rebuild feeds.
@@ -343,52 +343,134 @@ impl EngramState {
             );
         }
 
-        // The manifest does not record object wire lengths. Preserve previously
-        // measured lengths and replace them when this generation still has a
-        // local staged copy.
-        let mut local_wire_lengths = std::collections::HashMap::new();
-        for entry in &entries {
-            for item in &entry.items {
-                for data in &item.data {
-                    let object_id = match data {
-                        engram_core::commit::DataRef::Whole { obj } => obj.object_id,
-                        engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
-                    };
-                    if let Ok(length) = std::fs::metadata(staging_dir.join(hex16(&object_id)))
-                        .map(|metadata| metadata.len())
-                    {
-                        local_wire_lengths.insert(object_id, length);
-                    }
-                }
-            }
-        }
-        dedup.set_wire_lengths(&local_wire_lengths);
+        let tips = head_page_map_tips(&entries);
+        drop(entries);
+        let prior = std::cell::OnceCell::new();
+        fill_missing_wire_lengths(&mut dedup, |id| {
+            std::fs::metadata(generation_staging_dir.join(hex16(&id)))
+                .ok()
+                .map(|metadata| metadata.len())
+                .filter(|&len| len != 0)
+                .or_else(|| {
+                    prior
+                        .get_or_init(|| {
+                            load_dedup_map(store, ks)
+                                .map(|map| map.known_wire_lengths())
+                                .unwrap_or_default()
+                        })
+                        .get(&id)
+                        .copied()
+                        .filter(|&len| len != 0)
+                })
+        });
 
-        if !persist {
-            return DedupRebuildOutcome::Resolved(dedup);
+        if persist {
+            persist_rebuilt_dedup_map(store, ks, &dedup);
         }
-        let map_body = serde_json::to_vec(&dedup).ok();
-        let mut map_object_id = [0u8; 16];
-        let mut map_nonce = [0u8; 24];
-        // Without randomness the rebuilt map cannot be sealed for reuse; it is
-        // still correct for this capture, so only the persist is skipped.
-        if let Err((_, error)) =
-            fill_random(&mut map_object_id).and_then(|()| fill_random(&mut map_nonce))
-        {
-            eprintln!("engram: rebuilt dedup map not persisted: {error}");
-            return DedupRebuildOutcome::Resolved(dedup);
+        DedupRebuildOutcome::Resolved { map: dedup, tips }
+    }
+}
+
+/// A nonzero authenticated length takes precedence over both disk and the old map.
+/// Cache failed fallback lookups too: many members can point at one missing pack.
+fn fill_missing_wire_lengths(
+    dedup: &mut engram_core::dedup::DedupMap,
+    mut fallback: impl FnMut([u8; 16]) -> Option<u64>,
+) {
+    let mut resolved = std::collections::HashMap::new();
+    let mut lookup = |id| *resolved.entry(id).or_insert_with(|| fallback(id));
+    for row in dedup
+        .rows
+        .values_mut()
+        .filter(|row| row.wire_len.unwrap_or(0) == 0)
+    {
+        row.wire_len = lookup(row.object_id).or(row.wire_len);
+    }
+    for row in dedup
+        .members
+        .values_mut()
+        .filter(|row| row.pack.wire_len == 0)
+    {
+        row.pack.wire_len = lookup(row.pack.object_id).unwrap_or(0);
+    }
+}
+
+fn persist_rebuilt_dedup_map(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    dedup: &engram_core::dedup::DedupMap,
+) {
+    let map_body = serde_json::to_vec(dedup).ok();
+    let mut map_object_id = [0u8; 16];
+    let mut map_nonce = [0u8; 24];
+    // A rebuild can still feed capture if randomness for persisting it fails.
+    if let Err((_, error)) =
+        fill_random(&mut map_object_id).and_then(|()| fill_random(&mut map_nonce))
+    {
+        eprintln!("engram: rebuilt dedup map not persisted: {error}");
+        return;
+    }
+    let map_ctx = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: map_object_id,
+        object_type: engram_core::envelope::ObjectType::DedupMap,
+        key_epoch: 0,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let _ = persist_dedup_map(store, ks, map_object_id, &map_ctx, &map_nonce, map_body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_only_looks_up_missing_lengths_once_per_object() {
+        use engram_core::dedup::{DedupMap, MapRow, MemberRow};
+
+        let mut map = DedupMap::default();
+        for (digest, object, wire_len) in [(1, 1, None), (2, 1, Some(0)), (3, 2, Some(75))] {
+            map.insert(
+                [digest; 32],
+                MapRow {
+                    object_id: [object; 16],
+                    wire_len,
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 1,
+                    slice: None,
+                    wire_b3: Some([0; 32]),
+                },
+            );
         }
-        let map_ctx = engram_core::envelope::ObjectContext {
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            object_id: map_object_id,
-            object_type: engram_core::envelope::ObjectType::DedupMap,
-            key_epoch: 0,
-            encoding: engram_core::envelope::Encoding::Zstd,
-        };
-        // A failed persist is logged inside and costs only a rebuild at the
-        // next capture; the rebuilt map is still correct for this one.
-        let _ = persist_dedup_map(store, ks, map_object_id, &map_ctx, &map_nonce, map_body);
-        DedupRebuildOutcome::Resolved(dedup)
+        for (digest, object, wire_len) in [(1, 3, 0), (2, 3, 0), (3, 4, 88)] {
+            map.members.insert(
+                ("m/tree".into(), [digest; 32]),
+                MemberRow {
+                    pack: engram_core::commit::ObjRef {
+                        object_id: [object; 16],
+                        wire_len,
+                        encoding_id: 1,
+                        key_epoch: 0,
+                        raw_len: 2,
+                        digest: [0; 32],
+                        wire_b3: [0; 32],
+                    },
+                    offset: 0,
+                    len: 1,
+                },
+            );
+        }
+        let mut visited = Vec::new();
+        fill_missing_wire_lengths(&mut map, |id| {
+            visited.push(id);
+            (id == [1; 16]).then_some(64)
+        });
+        assert_eq!(visited, [[1; 16], [3; 16]]);
+        assert_eq!(map.lookup(&[1; 32]).unwrap().wire_len, Some(64));
+        assert_eq!(map.lookup(&[2; 32]).unwrap().wire_len, Some(64));
+        assert_eq!(map.lookup(&[3; 32]).unwrap().wire_len, Some(75));
+        assert_eq!(map.member("m/tree", &[3; 32]).unwrap().pack.wire_len, 88);
     }
 }

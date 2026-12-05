@@ -274,10 +274,7 @@ impl DedupMap {
         }
     }
 
-    /// Attach wire lengths for objects present in the retained staging copy of
-    /// a newly published generation. The manifest supplies object identity but
-    /// not ciphertext length, so the local upload inventory is the independent
-    /// source for this metric.
+    /// Attach measured wire lengths to rows for the named objects.
     pub fn set_wire_lengths(&mut self, lengths: &std::collections::HashMap<[u8; 16], u64>) {
         for row in self.rows.values_mut() {
             if let Some(length) = lengths.get(&row.object_id) {

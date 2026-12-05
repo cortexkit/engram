@@ -284,14 +284,16 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
         .all(|value| payload_ids.contains(&value.object_id)));
     // Rebuild the reuse truth from the published head, including pack members,
     // rather than trusting only the persisted whole-object cache.
-    let DedupRebuildOutcome::Resolved(rebuilt) = state.rebuild_dedup_map_from_published(
-        store,
-        state.keystore.as_ref().unwrap(),
-        &ks,
-        &row,
-        None,
-        false,
-    ) else {
+    let DedupRebuildOutcome::Resolved { map: rebuilt, .. } = state
+        .rebuild_dedup_map_from_published(
+            store,
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &row,
+            None,
+            false,
+        )
+    else {
         panic!("published module head must rebuild");
     };
     assert!(rebuilt

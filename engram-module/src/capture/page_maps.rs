@@ -1,5 +1,10 @@
 use crate::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FULL_HEAD_INDEX_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where the materialised head page maps are cached, under engram's data dir.
 ///
 /// A file per entry rather than a store table: a `context.db`-sized map is
@@ -44,9 +49,8 @@ pub(crate) fn page_map_cache_write_status(
     }
 }
 
-/// Reads page-map objects (and the head manifest that names their tips) for
-/// materialising a published head's map: local staging first, the cloud last.
-/// It never reads a slab.
+/// Reads page-map objects to materialise a published head's map:
+/// local staging first, the cloud last. It never reads a slab.
 ///
 /// Local lookup tries the head generation's own staging directory, then every
 /// other one, because a Patch chain spans the generations that wrote it and
@@ -63,9 +67,6 @@ pub(crate) struct MapObjectReader<'a> {
     pub(crate) preferred_dir: Option<std::path::PathBuf>,
     pub(crate) cloud_factory: &'a dyn Fn() -> Option<cloud::CloudTarget>,
     pub(crate) cloud: std::cell::OnceCell<Option<cloud::CloudTarget>>,
-    /// The account's manifest verifier, fetched only for a head manifest
-    /// signed outside the current roster, and then once.
-    pub(crate) manifest_verifier: VerifierCell,
     pub(crate) used_cloud: std::cell::Cell<bool>,
 }
 
@@ -89,29 +90,6 @@ impl MapObjectReader<'_> {
                 "{what} {name} is in neither local staging nor the cloud"
             )),
             Err(error) => Err(format!("{what} {name}: cloud read failed: {error:?}")),
-        }
-    }
-
-    /// Read one object for pieced loading: staging first, then the cloud.
-    /// Absence from every source is `Ok(None)`; any other local read error
-    /// or a cloud transport failure is `Err`.
-    pub(crate) fn wire_optional(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
-        if let Some(wire) = self
-            .staging_root
-            .read_optional(self.preferred_dir.as_deref(), &hex16(object_id))?
-        {
-            return Ok(Some(wire));
-        }
-        let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
-            return Ok(None);
-        };
-        match cloud.get_object(object_id) {
-            Ok(Some(wire)) => {
-                self.used_cloud.set(true);
-                Ok(Some(wire))
-            }
-            Ok(None) => Ok(None),
-            Err(error) => Err(format!("cloud read failed: {error:?}")),
         }
     }
 
@@ -165,85 +143,25 @@ impl MapObjectReader<'_> {
         }
         Ok(plaintext)
     }
+}
 
-    /// The PageDb map tip of every entry in one published manifest, after
-    /// authenticating the manifest against the CommitRef that names it.
-    pub(crate) fn manifest_tips(
-        &self,
-        head: &engram_core::commit::CommitRef,
-    ) -> Result<
-        std::collections::BTreeMap<String, engram_core::commit::ObjRef>,
-        engram_core::capture_db::PageMapError,
-    > {
-        let broken = engram_core::capture_db::PageMapError::ChainBroken;
-        let manifest_object_id = head.object_id;
-        let wire = self
-            .wire(&manifest_object_id, "head manifest")
-            .map_err(broken)?;
-        let plaintext = self
-            .open(
-                manifest_object_id,
-                engram_core::envelope::ObjectType::Manifest,
-                head.key_epoch,
-                head.encoding_id,
-                &wire,
-            )
-            .map_err(broken)?;
-        // The head may have come from the cloud, so it is authenticated, not
-        // merely parsed, before its map tips are trusted. Both body formats
-        // load through the shared loader, reading pieces staging-first then cloud.
-        let authenticated = verify_root_with_available_chain(
-            manifest_object_id,
-            &plaintext,
-            head,
-            cached_verifier(&self.manifest_verifier, || {
-                fetch_manifest_verifier(
-                    self.cloud.get_or_init(|| (self.cloud_factory)()).as_ref(),
-                    &self.keystore.account_id,
-                )
-            })
-            .map_err(|(code, detail)| {
-                broken(format!(
-                    "head manifest {} verifier unavailable [{code}]: {detail}",
-                    hex16(&manifest_object_id)
-                ))
-            })?,
-            self.keystore,
-        )
-        .map_err(|(code, detail)| {
-            broken(format!(
-                "head manifest {} does not verify [{code}]: {detail}",
-                hex16(&manifest_object_id)
-            ))
-        })?;
-        let piece_keys = pieced_keys_from_keystore(self.keystore);
-        let entries = engram_core::commit::load_entries(
-            &authenticated,
-            &piece_keys,
-            |object_id| self.wire_optional(&object_id),
-            engram_core::commit::Selection::All,
-        )
-        .map(|loaded| loaded.entries)
-        .map_err(|error| {
-            broken(format!(
-                "head manifest {} entries do not load: {error}",
-                hex16(&manifest_object_id)
-            ))
-        })?;
-        let mut tips = std::collections::BTreeMap::new();
-        for entry in entries {
-            for item in &entry.items {
-                if let (
-                    engram_core::commit::ItemKind::Db,
-                    [engram_core::commit::DataRef::Whole { obj }],
-                ) = (item.kind, item.data.as_slice())
-                {
-                    tips.insert(entry.entry_id.clone(), obj.clone());
-                }
+pub(crate) type HeadMapTips = std::collections::BTreeMap<String, engram_core::commit::ObjRef>;
+
+/// Extract PageDb tips from entries already authenticated against the head.
+pub(crate) fn head_page_map_tips(entries: &[engram_core::commit::Entry]) -> HeadMapTips {
+    let mut tips = HeadMapTips::new();
+    for entry in entries {
+        for item in &entry.items {
+            if let (
+                engram_core::commit::ItemKind::Db,
+                [engram_core::commit::DataRef::Whole { obj }],
+            ) = (item.kind, item.data.as_slice())
+            {
+                tips.insert(entry.entry_id.clone(), obj.clone());
             }
         }
-        Ok(tips)
     }
+    tips
 }
 
 /// Materialise the map `key` names from map objects and cache it.
@@ -329,8 +247,8 @@ pub(crate) struct PublishedHeadMaps<'a> {
     pub(crate) capture_time_ms: u64,
     pub(crate) reader: MapObjectReader<'a>,
     pub(crate) cache: engram_core::capture_db::PageMapCache<'a>,
-    pub(crate) head: engram_core::commit::CommitRef,
-    pub(crate) tips: Option<std::collections::BTreeMap<String, engram_core::commit::ObjRef>>,
+    pub(crate) head_manifest_id: [u8; 16],
+    pub(crate) tips: HeadMapTips,
 }
 
 impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
@@ -357,30 +275,20 @@ impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
         )>,
         engram_core::capture_db::PageMapError,
     > {
-        // Read the head manifest on the first PageDb entry only, so a capture
-        // with no PageDb entries never needs it.
-        if self.tips.is_none() {
-            self.tips = Some(self.reader.manifest_tips(&self.head)?);
-        }
-        let Some(tip) = self
-            .tips
-            .as_ref()
-            .and_then(|tips| tips.get(entry_id))
-            .cloned()
-        else {
+        let Some(tip) = self.tips.get(entry_id) else {
             // The head has no map for this entry (a new entry): a Base is right.
             return Ok(None);
         };
         let key = engram_core::capture_db::PageMapCacheKey {
             entry_id: entry_id.to_string(),
-            head_manifest_id: self.head.object_id,
+            head_manifest_id: self.head_manifest_id,
             tip_digest: tip.digest,
         };
         if let Some(map) = self.cache.load(&key) {
             return Ok(Some((map, engram_core::staging::HeadMapSource::Cache)));
         }
         self.reader.used_cloud.set(false);
-        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, &tip)?;
+        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, tip)?;
         let source = if self.reader.used_cloud.get() {
             engram_core::staging::HeadMapSource::Cloud
         } else {
@@ -402,6 +310,7 @@ pub(crate) fn refresh_page_map_cache_after_landing(
     ks: &keystore::Keystore,
     generation: &engram_store::GenerationRow,
     target: &cloud::CloudTarget,
+    tips: HeadMapTips,
 ) {
     let Some(bmk_epoch0) = ks.bmk_for_epoch(0) else {
         eprintln!("engram: page-map cache not refreshed: the epoch-zero base key is not held");
@@ -419,18 +328,7 @@ pub(crate) fn refresh_page_map_cache_after_landing(
         ),
         cloud_factory: &cloud_factory,
         cloud: std::cell::OnceCell::new(),
-        manifest_verifier: VerifierCell::new(),
         used_cloud: std::cell::Cell::new(false),
-    };
-    let tips = match reader.manifest_tips(&generation_commit_ref(generation)) {
-        Ok(tips) => tips,
-        Err(error) => {
-            eprintln!(
-                "engram: page-map cache not refreshed for generation {}: {error}",
-                generation.device_seq
-            );
-            return;
-        }
     };
     for (entry_id, tip) in tips {
         let key = engram_core::capture_db::PageMapCacheKey {

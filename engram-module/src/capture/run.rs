@@ -488,6 +488,7 @@ impl EngramState {
         // a missing/corrupt cache costs duplicate uploads, never
         // correctness).
         let mut dedup = engram_core::dedup::DedupMap::default();
+        let mut published_tips = HeadMapTips::new();
         // Capture-time dedup truth: ALWAYS reset the map to the newest
         // published head's manifest entries before capture. The map is warmed
         // with this capture's own just-minted object ids and persisted BEFORE
@@ -556,13 +557,14 @@ impl EngramState {
                 rebuild_target.as_ref(),
                 false,
             ) {
-                DedupRebuildOutcome::Resolved(map) => {
+                DedupRebuildOutcome::Resolved { map, tips } => {
                     eprintln!(
                         "engram: reset dedup map to published generation {} ({} reusable objects)",
                         newest.device_seq,
                         map.rows.len()
                     );
                     dedup = map;
+                    published_tips = tips;
                 }
                 // Refusal is about RESOLUTION, not emptiness: a readable
                 // zero-object manifest legitimately produces an empty map, while
@@ -864,17 +866,11 @@ impl EngramState {
                         preferred_dir: head_staging_dir,
                         cloud_factory: &head_map_cloud,
                         cloud: std::cell::OnceCell::new(),
-                        manifest_verifier: VerifierCell::new(),
                         used_cloud: std::cell::Cell::new(false),
                     },
                     cache: page_map_cache(kf, &ks, &head_map_bmk),
-                    head: engram_core::commit::CommitRef {
-                        object_id: head.object_id,
-                        commit_hash: head.commit_hash,
-                        key_epoch: head.key_epoch,
-                        encoding_id: head.encoding_id,
-                    },
-                    tips: None,
+                    head_manifest_id: head.object_id,
+                    tips: published_tips,
                 })
             }
             None => &mut no_published_head,

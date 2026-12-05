@@ -386,6 +386,62 @@ fn a_refused_pack_is_purged_from_the_member_rows_and_its_files_packed_afresh() {
 }
 
 #[test]
+fn capture_and_publish_each_load_the_authenticated_head_index_once() {
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, _, cloud_params)) = session_v3_worker([0xad; 16]) else {
+        return;
+    };
+    let (connection, mut stage) = page_db_fixture(&path);
+    let source = std::path::Path::new(stage["sourceRoot"].as_str().unwrap());
+    std::fs::create_dir(source.join("files")).unwrap();
+    std::fs::write(source.join("files/small"), b"pack member").unwrap();
+    std::fs::write(source.join("files/large"), vec![3; 2 * 1024 * 1024]).unwrap();
+    let descriptor = std::path::Path::new(stage["descriptorPath"].as_str().unwrap());
+    let mut catalog: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(descriptor).unwrap()).unwrap();
+    catalog["entries"].as_array_mut().unwrap().push(json!({
+        "entry_id": "page-test/files", "class": "portable", "mechanism": "filetree", "path": "files"
+    }));
+    std::fs::write(descriptor, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    stage["workerUrl"] = cloud_params["workerUrl"].clone();
+    stage["accountJwt"] = cloud_params["accountJwt"].clone();
+    let first = state.backup_run_management(&stage).unwrap();
+    let journal = run_journal(&state, &first);
+    let mut expected = engram_core::dedup::DedupMap::default();
+    let entries = engram_core::publish::journal_to_entries(&journal, &expected, 0, 0)
+        .unwrap()
+        .entries;
+    expected.warm_from_entries(&entries);
+    assert!(!expected.rows.is_empty());
+
+    FULL_HEAD_INDEX_LOADS.with(|loads| loads.set(0));
+    let published = state.backup_publish(&cloud_params).unwrap();
+    assert_eq!(published["published"], json!(true));
+    let publish_loads = FULL_HEAD_INDEX_LOADS.with(|loads| loads.replace(0));
+    let store = state.store.as_ref().unwrap();
+    let ks = state.enrollment().unwrap();
+    let rebuilt = load_dedup_map(store, &ks).unwrap();
+    assert_eq!(
+        serde_json::to_value(rebuilt).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+
+    touch_a_few_pages(&connection, 0xad);
+    let second = state.backup_run_management(&stage).unwrap();
+    assert_eq!(second["pageDb"][0]["headMapSource"], json!("cache"));
+    assert_eq!(second["filetree"][0]["packsReused"], json!(1));
+    let capture_loads = FULL_HEAD_INDEX_LOADS.with(|loads| loads.replace(0));
+    assert_eq!((publish_loads, capture_loads), (1, 1));
+
+    drop(connection);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn a_pagedb_capture_patches_the_published_head_and_caches_only_its_map() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();
