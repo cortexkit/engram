@@ -219,10 +219,14 @@ pub(crate) fn read_fold_journal(
         .writer_fold_recovery_journal(session_ref)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    decode_fold_journal(&bytes)
+}
+
+pub(crate) fn decode_fold_journal(bytes: &[u8]) -> Result<FoldRecoveryJournal, String> {
     if bytes.is_empty() {
         return Ok(FoldRecoveryJournal::default());
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("fold recovery journal: {e}"))
+    serde_json::from_slice(bytes).map_err(|e| format!("fold recovery journal: {e}"))
 }
 
 pub(crate) fn write_fold_journal(

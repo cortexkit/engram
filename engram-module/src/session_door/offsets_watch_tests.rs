@@ -119,6 +119,36 @@ async fn offsets_watch_move_release_ends_but_idle_release_does_not() {
 }
 
 #[tokio::test]
+async fn offsets_watch_survives_rebind_after_reading_the_old_lease() {
+    let (dir, state) = fixture();
+    let state = Arc::new(state);
+    let id = [79; 16];
+    active(&state, id);
+    let store = state.store.as_ref().unwrap();
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    let mut journal = crate::read_fold_journal(store, id).unwrap();
+    journal.idle_release_term = row.classification_term;
+    crate::write_fold_journal(store, id, &journal).unwrap();
+    row.state = LeaseState::Inactive;
+    store.put_lease_state(&row).unwrap();
+    journal.idle_release_term = None;
+    let rebound_journal = serde_json::to_vec(&journal).unwrap();
+    let path = dir.0.join("store.db");
+    *crate::session_offsets_watch::AFTER_LEASE_READ.lock().unwrap() = Some((id, Box::new(move || {
+        // Complete the same writes as a successful rebind on a second connection.
+        let db = rusqlite::Connection::open(path).unwrap();
+        assert_eq!(db.execute("UPDATE lease_state SET state='active' WHERE session_ref=?1", [id]).unwrap(), 1);
+        assert_eq!(db.execute("UPDATE writer_fold_state SET fold_recovery_journal=?2 WHERE session_ref=?1", rusqlite::params![id, rebound_journal]).unwrap(), 1);
+    })));
+    let (tx, mut rx) = open(&state, id).await;
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":true}));
+    assert!(crate::session_offsets_watch::AFTER_LEASE_READ.lock().unwrap().is_none());
+    admit(&state, id, "reserved:mc", 0, b"wake");
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":4,"cloudOffset":0,"cloudBackup":true}));
+    cancel(&state, &tx, &mut rx).await;
+}
+
+#[tokio::test]
 async fn offsets_watch_handoff_ends_with_the_documented_stop_code() {
     let (_dir, state) = fixture();
     let state = Arc::new(state);

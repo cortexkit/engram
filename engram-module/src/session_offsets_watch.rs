@@ -101,31 +101,48 @@ pub(crate) fn is_request(frame: &Frame) -> bool {
         .is_ok_and(|request| request.method == session_door::OFFSETS_WATCH)
 }
 
+#[cfg(test)]
+type AfterLeaseRead = Mutex<Option<([u8; 16], Box<dyn FnOnce() + Send>)>>;
+
+#[cfg(test)]
+pub(crate) static AFTER_LEASE_READ: AfterLeaseRead = Mutex::new(None);
+
+#[cfg(test)]
+fn after_lease_read(session: [u8; 16]) {
+    let hook = {
+        let mut slot = AFTER_LEASE_READ.lock().unwrap();
+        if slot.as_ref().is_some_and(|(id, _)| *id == session) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, hook)) = hook {
+        hook();
+    }
+}
+
 fn snapshot(state: &EngramState, session: [u8; 16], stream: &str) -> Result<Value, Value> {
     let cloud_backup = session_door::checked_enrollment(state)?.is_some();
     let store = state
         .store
         .as_ref()
         .ok_or_else(|| json!({"error":"unavailable"}))?;
-    let moved = store
-        .session_cut_fence(session)
-        .map_err(storage)?
-        .is_some_and(|(_, handed_off)| handed_off);
-    let released = if cloud_backup {
-        store
-            .get_lease_state(session)
+    let fence = store
+        .session_watch_fence(session, cloud_backup, || {
+            #[cfg(test)]
+            after_lease_read(session);
+        })
+        .map_err(storage)?;
+    let released = if let Some((term, journal)) = fence.inactive_lease {
+        crate::decode_fold_journal(&journal)
             .map_err(storage)?
-            .filter(|row| {
-                row.state == engram_store::LeaseState::Inactive && row.classification_term.is_some()
-            })
-            .map(|row| crate::idle_released(store, &row).map(|idle| !idle))
-            .transpose()
-            .map_err(storage)?
-            .unwrap_or(false)
+            .idle_release_term
+            != Some(term)
     } else {
         false
     };
-    if moved || released {
+    if fence.handed_off || released {
         return Err(json!({"error":"container_handed_off"}));
     }
     session_door::offset_reply(state, session, stream, cloud_backup)
