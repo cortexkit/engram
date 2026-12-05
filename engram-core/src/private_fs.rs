@@ -5,6 +5,19 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+#[cfg(all(test, windows))]
+type ProtectionObserver = Box<dyn FnMut(&Path)>;
+
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static DIRECTORY_PROTECTION: std::cell::RefCell<Option<ProtectionObserver>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn set_directory_protection_observer(observer: Option<ProtectionObserver>) {
+    DIRECTORY_PROTECTION.with(|slot| *slot.borrow_mut() = observer);
+}
+
 /// Create missing ancestors owner-only without changing existing directories.
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     #[cfg(windows)]
@@ -71,6 +84,12 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn protect_directory(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        #[cfg(test)]
+        DIRECTORY_PROTECTION.with(|slot| {
+            if let Some(observer) = slot.borrow_mut().as_mut() {
+                observer(path);
+            }
+        });
         cortexkit_lease::protect_dir_only(path)?;
         verify_private(path)
     }

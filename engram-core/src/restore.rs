@@ -36,6 +36,11 @@ mod path_validation;
 mod restore_reparse;
 pub(crate) use path_validation::validate_restore_item_paths;
 use path_validation::{validate_restore_directory_prefixes, validate_run_item_paths};
+#[path = "restore/preparation_directories.rs"]
+mod preparation_directories;
+#[cfg(any(unix, feature = "capture-db"))]
+use preparation_directories::set_private_dir;
+use preparation_directories::PreparedDirectories;
 
 #[cfg(test)]
 const ABSENT_MARKER: &str = ".engram-was-absent";
@@ -345,33 +350,9 @@ fn refuse_symlinks_beneath(base: &Path, path: &Path) -> Result<(), RestoreError>
     }
 }
 
-/// Check one manifest item's destination beneath `root` for links, then create
-/// its private parent directories. Returns the destination path. Shared by both
-/// entrances so an item can never be written through a link by either.
-fn prepare_item_destination(root: &Path, item_path: &str) -> Result<PathBuf, RestoreError> {
-    let dest = root.join(item_path);
-    refuse_symlinks_beneath(root, &dest)?;
-    if let Some(parent) = dest.parent() {
-        crate::private_fs::create_dir_all(parent)?;
-        set_private_dir(parent)?;
-    }
-    Ok(dest)
-}
-
 fn entry_child_root(root: &Path, entry_id: &str) -> Result<PathBuf, RestoreError> {
     let key = restore_entry_key(entry_id)?;
     one_child_beneath(root, &key).ok_or_else(|| RestoreError::InvalidEntryId(entry_id.to_string()))
-}
-
-#[cfg(unix)]
-fn set_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir(path: &Path) -> std::io::Result<()> {
-    crate::private_fs::protect_directory(path)
 }
 
 #[cfg(unix)]
@@ -775,7 +756,8 @@ pub fn materialize_selected(
         }
     }
     crate::private_fs::create_dir_all(destination)?;
-    set_private_dir(destination)?;
+    let mut directories = PreparedDirectories::new(destination);
+    directories.protect_root()?;
 
     let mut copied = Vec::new();
     let mut slabs = SlabCache::default();
@@ -787,7 +769,7 @@ pub fn materialize_selected(
             .filter(|item| is_selected(item));
         let mut ahead = ReadAhead::new(source, data_requests(items.clone()));
         for item in items {
-            let dest = prepare_item_destination(destination, &item.path)?;
+            let dest = directories.item_destination(&item.path)?;
             match fs::metadata(&dest) {
                 Ok(_) => {
                     return Err(RestoreError::ValidationFailed(format!(
@@ -1691,8 +1673,9 @@ impl RestoreRun<'_> {
             }
             // This private root prevents access to decrypted content while the
             // files beneath it receive the modes they will have after install.
+            let mut directories = PreparedDirectories::new(&tmp);
             if !file_root {
-                set_private_dir(&tmp)?;
+                directories.protect_root()?;
             }
             let mut slabs = SlabCache::default();
             let order = pack_grouped_order(&entry.items);
@@ -1704,7 +1687,7 @@ impl RestoreRun<'_> {
                 let dest = if file_root {
                     tmp.clone()
                 } else {
-                    prepare_item_destination(&tmp, &item.path)?
+                    directories.item_destination(&item.path)?
                 };
                 if item.kind == crate::commit::ItemKind::Symlink {
                     let target = &item.symlink_target;
