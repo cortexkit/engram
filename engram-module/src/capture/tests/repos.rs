@@ -472,6 +472,153 @@ fn pieced_small_limit_uploads_all_entries_and_pieces() {
 }
 
 #[test]
+fn published_piece_cache_keeps_reused_index_available_offline() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, path, state, mut params)) = upload_retry_fixture([0xd4; 16]) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    params["workerUrl"] = json!(proxy.url());
+    let store = state.store.as_ref().unwrap();
+    assert_eq!(
+        state.backup_run_management(&params).unwrap()["published"],
+        true
+    );
+    let first = store.newest_published_generation().unwrap().unwrap();
+    let first_rows = pieced_root_rows(&state, &first);
+    assert!(!first_rows.is_empty());
+    let second_run = state.backup_run_management(&params).unwrap();
+    assert_eq!(second_run["published"], true);
+    let second = store.newest_published_generation().unwrap().unwrap();
+    let second_rows = pieced_root_rows(&state, &second);
+    assert_eq!(second_rows, first_rows, "unchanged entries reuse piece IDs");
+    assert!(!staging_dir_of(&state, &first).exists());
+
+    proxy.take_requests();
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "GET" && request.path.starts_with("/o/"))
+            .then_some(ProxyFault::InternalError)
+    })));
+    let mut offline = params.clone();
+    offline["stageOnly"] = json!(true);
+    let third_run = state.backup_run_management(&offline).unwrap();
+    assert_eq!(third_run["published"], false);
+    assert!(proxy
+        .take_requests()
+        .iter()
+        .all(|request| { request.method != "GET" || !request.path.starts_with("/o/") }));
+
+    let second_dir = staging_dir_of(&state, &second);
+    let journal = run_journal(&state, &second_run);
+    let (_, complete, payload_bytes) = capture_manifest::wire_inventory(&journal, &second_dir);
+    assert!(complete);
+    let manifest_bytes = std::fs::metadata(second_dir.join(hex16(&second.manifest_object_id)))
+        .unwrap()
+        .len();
+    let piece_bytes: u64 = second_rows.iter().map(|piece| piece.wire_len).sum();
+    assert_eq!(
+        second.staged_bytes,
+        payload_bytes + manifest_bytes + piece_bytes
+    );
+
+    state.backup_publish(&params).unwrap();
+    let third = store.newest_published_generation().unwrap().unwrap();
+    assert_eq!(pieced_root_rows(&state, &third), first_rows);
+    assert!(!second_dir.exists());
+    for row in first_rows {
+        assert!(staging_dir_of(&state, &third)
+            .join(hex16(&row.object_id))
+            .is_file());
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn published_piece_cache_read_outage_does_not_halt_capture() {
+    use engram_store::CaptureCaller;
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, path, state, mut params)) = upload_retry_fixture([0xd5; 16]) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    params["workerUrl"] = json!(proxy.url());
+    assert_eq!(
+        state.backup_run_management(&params).unwrap()["published"],
+        true
+    );
+    let store = state.store.as_ref().unwrap();
+    let head = store.newest_published_generation().unwrap().unwrap();
+    let piece = pieced_root_rows(&state, &head)[0].object_id;
+    std::fs::remove_file(staging_dir_of(&state, &head).join(hex16(&piece))).unwrap();
+    let route = format!("/o/{}", hex16(&piece));
+    proxy.take_requests();
+    proxy.set_fault(Some(Box::new(move |request| {
+        (request.method == "GET" && request.path == route).then_some(ProxyFault::InternalError)
+    })));
+    let environment = capture_environment_token(&state, &params);
+    for _ in 0..2 {
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                Some("previous failure"),
+                None,
+                Some(environment),
+                CaptureCaller::Scheduler,
+            )
+            .unwrap();
+    }
+    let error = state
+        .backup_run(&params, CaptureCaller::Scheduler, environment)
+        .unwrap_err();
+    assert_eq!(error.0, "dedup_cloud_read_unavailable");
+    assert!(proxy.take_requests().iter().any(|request| {
+        request.method == "GET" && request.fault == Some(ProxyFault::InternalError)
+    }));
+    let mut offline = params.clone();
+    offline["stageOnly"] = json!(true);
+    let error = state
+        .backup_run(&offline, CaptureCaller::Scheduler, environment)
+        .unwrap_err();
+    assert_eq!(error.0, "dedup_cloud_read_unavailable");
+    assert_eq!(
+        store
+            .capture_attempt()
+            .unwrap()
+            .unwrap()
+            .consecutive_failures,
+        2
+    );
+    assert_eq!(capture_failure_gate_holds(&state, environment), Some(false));
+    assert_eq!(store.unpublished_count().unwrap(), 0);
+
+    proxy.set_fault(None);
+    state
+        .backup_run(&params, CaptureCaller::Scheduler, environment)
+        .unwrap();
+    assert_eq!(
+        store
+            .capture_attempt()
+            .unwrap()
+            .unwrap()
+            .consecutive_failures,
+        0
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn pieced_two_generation_reuse_restores_from_cloud_alone() {
     let _kdf_slot = crate::test_support::kdf();
     let _serial = SESSION_FIX_TESTS
@@ -526,8 +673,8 @@ fn pieced_two_generation_reuse_restores_from_cloud_alone() {
         !fresh.is_empty(),
         "the changed repo group must seal fresh pieces"
     );
-    // Reused pieces stay in the generation that sealed them and are never
-    // copied: B's staging holds only its fresh pieces plus its manifest.
+    // The local cache must keep these bytes even when B reused pieces from
+    // the cloud, not from a surviving local predecessor.
     let staging_b = state
         .keystore
         .as_ref()
@@ -537,8 +684,8 @@ fn pieced_two_generation_reuse_restores_from_cloud_alone() {
         .join(hex16(&row_b.pub_id));
     for id in &reused {
         assert!(
-            !staging_b.join(hex16(id)).exists(),
-            "reused piece must not be copied into B's staging"
+            staging_b.join(hex16(id)).is_file(),
+            "reused piece must be cached in B's staging after it lands"
         );
     }
     for id in &fresh {
@@ -1770,6 +1917,14 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
     // the generation's closure.
     let assert_left_out = |run: &serde_json::Value, fresh: &[engram_core::staging::StagedItem]| {
         let journal = run_journal(&state, run);
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(run["generation"].as_u64())
+            .unwrap()
+            .unwrap();
+        let staging = staging_dir_of(&state, &row);
         let staged: Vec<[u8; 16]> = engram_core::staging::entry_closure(fresh)
             .filter(|reference| reference.staged_locally)
             .map(|reference| reference.object_id)
@@ -1788,6 +1943,11 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
         for object_id in staged {
             assert!(!uploads.contains(&object_id), "{}", hex16(&object_id));
             assert!(!closure.contains(&object_id), "{}", hex16(&object_id));
+            assert!(
+                !staging.join(hex16(&object_id)).exists(),
+                "orphan {}",
+                hex16(&object_id)
+            );
         }
         journal
     };

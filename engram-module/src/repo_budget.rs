@@ -1,7 +1,40 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use engram_core::staging::GenerationClosureOverCap;
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
+
+mod exact;
+pub(crate) use exact::{fit_index, PackedCaptureIndex};
+
+/// A fresh object can be shared by an omitted entry and a retained one. Only
+/// remove staged files absent from every retained entry, including copies
+/// carried forward from the previous head.
+pub(crate) fn prune_evicted_objects(
+    staging_dir: &Path,
+    journal: &engram_core::staging::Journal,
+    mut evicted: BTreeSet<[u8; 16]>,
+) -> std::io::Result<()> {
+    for items in journal.entries.values() {
+        for reference in engram_core::staging::entry_closure(items) {
+            evicted.remove(&reference.object_id);
+        }
+    }
+    for id in evicted {
+        let path = staging_dir.join(crate::hex16(&id));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn run<T>(
     log: &mut dyn std::io::Write,
@@ -63,8 +96,6 @@ pub(crate) enum RefusalGate {
     EntryCapture,
     /// The captured journal, every count exact.
     FinalPayload,
-    /// The captured journal plus the index pieces actually sealed.
-    IndexPieces,
 }
 
 impl RefusalGate {
@@ -74,7 +105,6 @@ impl RefusalGate {
             RefusalGate::AfterUnbudgeted => "after_unbudgeted",
             RefusalGate::EntryCapture => "entry_capture",
             RefusalGate::FinalPayload => "final_payload",
-            RefusalGate::IndexPieces => "index_pieces",
         }
     }
 }
@@ -89,6 +119,19 @@ struct Omissions {
 }
 
 impl RepoBudget {
+    pub(crate) fn record_exact_omission(&mut self, entries: &[(String, u64)], saving: u64) {
+        for (id, support) in entries {
+            self.skipped
+                .entry(id.clone())
+                .and_modify(|(_, carry)| *carry = false)
+                .or_insert((*support, false));
+        }
+        self.in_place.push(format!(
+            "gate=index_pieces evidence=proof dropped_entries={} freed_objects={saving}",
+            entries.len()
+        ));
+    }
+
     /// Omit repo entries until `projection` fits `error.limit`, with a
     /// restart: the capture is refused, and [`run`] captures again without
     /// them. `projection` holds exact counts for captured entries and proven

@@ -30,8 +30,14 @@ impl CloudTarget {
         declaration
             .validate()
             .map_err(|e| CloudError::Http(e.into()))?;
-        let manifest_wire = std::fs::read(p.staging_dir.join(hex(&p.new_head.object_id)))
-            .map_err(|e| CloudError::StagingMissing(e.to_string()))?;
+        let manifest_wire =
+            std::fs::read(p.staging_dir.join(hex(&p.new_head.object_id))).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    CloudError::StagingRootMissing
+                } else {
+                    CloudError::StagingMissing(error.to_string())
+                }
+            })?;
         let mut all_claims = declaration.closure.clone();
         all_claims.push(client_ops::PublishClaim {
             object_id: p.new_head.object_id,
@@ -79,6 +85,7 @@ impl CloudTarget {
             log_success(&counts);
             return Ok((publish_success_response(p.rank, counts), p.journal_cursor));
         }
+        (p.authenticate_manifest)(&manifest_wire)?;
         let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
         let once = |body: Bytes, binary: bool| -> Result<Reply, AttemptError> {
             let mut request = self.client().post(&url).bearer_auth(self.bearer()?);
@@ -155,16 +162,16 @@ impl CloudTarget {
                 sources
             }
         };
+        let mut receipts = p
+            .store
+            .publication_upload_receipts(p.pub_id)
+            .map_err(|e| invalid(&e))?;
         let reservation = match p
             .store
             .publication_reservation(p.pub_id)
             .map_err(|e| invalid(&e))?
         {
             Some(r) => {
-                let uploaded = p
-                    .store
-                    .publication_uploaded_claim_batches(p.pub_id)
-                    .map_err(|e| invalid(&e))?;
                 let at = if p.test_lapse_stored_reservation {
                     r.expires_at
                 } else {
@@ -173,7 +180,7 @@ impl CloudTarget {
                 replayable_publication_reservation(
                     r,
                     at,
-                    unuploaded_claim_batches(batches, &uploaded),
+                    unconfirmed_publication_objects(&claims, &receipts),
                     head_pages,
                 )?
             }
@@ -184,7 +191,7 @@ impl CloudTarget {
                     expires_at: now_ms().saturating_add(if p.test_expire_after_reserve {
                         100
                     } else {
-                        publication_reservation_lifetime_ms(batches, head_pages)?
+                        publication_reservation_lifetime_ms(claims.len() as u64, head_pages)?
                     }),
                 };
                 p.store
@@ -230,10 +237,6 @@ impl CloudTarget {
             .into_iter()
             .map(|b| (b.batch_seq, b))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let mut receipts = p
-            .store
-            .publication_upload_receipts(p.pub_id)
-            .map_err(|e| invalid(&e))?;
         let mut uploads = Vec::new();
         for (seq, batch) in claims.chunks(V3_PUBLISH_CLAIM_CAP).enumerate() {
             let seq = seq as u64;

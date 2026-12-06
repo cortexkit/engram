@@ -17,8 +17,12 @@ pub(crate) enum DedupRebuildFailure {
     KeyEpochMissing,
     /// Neither the cloud object nor the staged copy could be read.
     ManifestUnavailable,
+    /// The cloud could not answer a read, not a verdict about the bytes.
+    CloudReadUnavailable,
     /// The manifest bytes were read but did not decode or authenticate.
     ManifestUndecodable,
+    /// The index verified but the head's local copy could not be made durable.
+    PieceCacheWriteFailed,
 }
 
 impl DedupRebuildFailure {
@@ -32,11 +36,66 @@ impl DedupRebuildFailure {
             Self::ManifestUnavailable => {
                 "its manifest object could not be fetched from the cloud or read from local staging"
             }
+            Self::CloudReadUnavailable => "the cloud could not serve its manifest or index",
             Self::ManifestUndecodable => {
                 "its manifest object was read but did not decode or verify (wrong key epoch, a corrupt or truncated object, or a commit that does not match the ledger)"
             }
+            Self::PieceCacheWriteFailed => "its verified index could not be kept in local staging",
         }
     }
+}
+
+fn read_unavailable(error: &cloud::CloudError) -> bool {
+    matches!(
+        error,
+        cloud::CloudError::Http(_)
+            | cloud::CloudError::Rejected(401 | 403 | 408 | 429 | 500..=599, _)
+    )
+}
+
+pub(crate) fn fetch_capture_manifest_verifier(
+    target: Option<&cloud::CloudTarget>,
+    account_id: &[u8; 16],
+) -> Result<Option<engram_core::commit::ManifestVerifier>, (String, String)> {
+    target
+        .map(|target| {
+            let wires = target.get_chain(account_id, 0).map_err(|error| {
+                let code = if read_unavailable(&error) {
+                    engram_store::TRANSIENT_DEDUP_READ_CODE
+                } else {
+                    "cloud_unreachable"
+                };
+                (code.into(), format!("{error:?}"))
+            })?;
+            manifest_verifier(&decode_verified_chain(&wires)?)
+        })
+        .transpose()
+}
+
+fn cache_verified_pieces(
+    dir: &Path,
+    wires: std::collections::BTreeMap<[u8; 16], Vec<u8>>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    let temp = dir.join("index-piece.tmp");
+    let mut wrote = false;
+    for (id, wire) in wires {
+        let dest = dir.join(hex16(&id));
+        if dest.try_exists()? {
+            continue;
+        }
+        if !wrote {
+            // A crash before replacement may leave the unpublished temporary.
+            match std::fs::remove_file(&temp) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        engram_core::durability::replace(&temp, &dest, |file| file.write_all(&wire))?;
+        wrote = true;
+    }
+    Ok(())
 }
 
 /// Load the chunked dedup map, or `None` when it is absent, torn, or does not
@@ -196,7 +255,8 @@ pub(crate) fn persist_dedup_map(
 
 impl EngramState {
     /// Resolve reusable rows and PageDb tips from the same authenticated head.
-    /// `persist` stores the rebuilt map; capture seals its own map later.
+    /// `persist` stores the rebuilt map and keeps its verified pieces in the
+    /// head's staging. Capture itself seals its own map later.
     pub(crate) fn rebuild_dedup_map_from_published(
         &self,
         store: &engram_store::EngramStore,
@@ -251,7 +311,7 @@ impl EngramState {
         let generation_staging_dir = siblings.root.join(hex16(&generation.pub_id));
         let authenticate = |wire: &[u8]| {
             let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire)
-                .map_err(|error| format!("opening: {error:?}"))?;
+                .map_err(|error| ("object_corrupt".into(), format!("opening: {error:?}")))?;
             let expected = generation_commit_ref(generation);
             if let Some(verifier) = capture_verifier {
                 verify_capture_base_root(
@@ -268,19 +328,20 @@ impl EngramState {
                     &plaintext,
                     &expected,
                     cached_verifier(&verifier, || {
-                        fetch_manifest_verifier(target, &ks.account_id)
-                    })
-                    .map_err(|(code, detail)| format!("[{code}] {detail}"))?,
+                        fetch_capture_manifest_verifier(target, &ks.account_id)
+                    })?,
                     ks,
                 )
             }
-            .map_err(|(code, detail)| format!("[{code}] {detail}"))
         };
         // Local staging first: the just-published generation is normally still
         // staged, and reading it costs no download of a manifest that can be
         // tens of megabytes. The cloud copy is the fallback for a swept one.
         let staged =
             std::fs::read(generation_staging_dir.join(hex16(&generation.manifest_object_id)));
+        let local_absent = staged
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         let authenticated = match staged
             .as_deref()
             .map_err(|error| error.to_string())
@@ -289,17 +350,38 @@ impl EngramState {
             Ok(Ok(root)) => root,
             local => {
                 let local_problem = match local {
-                    Ok(Err(problem)) => format!("staged copy does not verify: {problem}"),
+                    Ok(Err((code, problem))) => {
+                        if code == engram_store::TRANSIENT_DEDUP_READ_CODE {
+                            eprintln!("engram: dedup rebuild could not verify the control chain: {problem}");
+                            return DedupRebuildOutcome::Unreadable(
+                                DedupRebuildFailure::CloudReadUnavailable,
+                            );
+                        }
+                        format!("staged copy does not verify: [{code}] {problem}")
+                    }
                     Err(problem) => format!("staged copy unreadable: {problem}"),
                     Ok(Ok(_)) => unreachable!("matched above"),
                 };
-                let cloud_wire =
-                    match target.map(|cloud| cloud.get_object(&generation.manifest_object_id)) {
-                        Some(Ok(Some(wire))) => Ok(wire),
-                        Some(Ok(None)) => Err("the cloud has no such object".to_string()),
-                        Some(Err(error)) => Err(format!("cloud read failed: {error:?}")),
-                        None => Err("no cloud target".to_string()),
-                    };
+                let cloud_wire = match target
+                    .map(|cloud| cloud.get_object(&generation.manifest_object_id))
+                {
+                    Some(Ok(Some(wire))) => Ok(wire),
+                    Some(Ok(None)) => Err("the cloud has no such object".to_string()),
+                    Some(Err(error)) if read_unavailable(&error) => {
+                        eprintln!("engram: dedup rebuild from generation {}: manifest read unavailable ({local_problem}; {error:?})", generation.device_seq);
+                        return DedupRebuildOutcome::Unreadable(
+                            DedupRebuildFailure::CloudReadUnavailable,
+                        );
+                    }
+                    Some(Err(error)) => Err(format!("cloud read failed: {error:?}")),
+                    None if ks.is_cloud_enrollment() && local_absent => {
+                        eprintln!("engram: dedup rebuild cannot read generation {}'s manifest offline ({local_problem})", generation.device_seq);
+                        return DedupRebuildOutcome::Unreadable(
+                            DedupRebuildFailure::CloudReadUnavailable,
+                        );
+                    }
+                    None => Err("no cloud target".to_string()),
+                };
                 let wire = match cloud_wire {
                     Ok(wire) => wire,
                     Err(cloud_problem) => {
@@ -315,14 +397,18 @@ impl EngramState {
                 };
                 match authenticate(&wire) {
                     Ok(root) => root,
-                    Err(problem) => {
+                    Err((code, problem)) => {
                         eprintln!(
                             "engram: dedup rebuild from generation {}: manifest does not \
-                             verify ({local_problem}; cloud copy: {problem})",
+                             verify ({local_problem}; cloud copy: [{code}] {problem})",
                             generation.device_seq
                         );
                         return DedupRebuildOutcome::Unreadable(
-                            DedupRebuildFailure::ManifestUndecodable,
+                            if code == engram_store::TRANSIENT_DEDUP_READ_CODE {
+                                DedupRebuildFailure::CloudReadUnavailable
+                            } else {
+                                DedupRebuildFailure::ManifestUndecodable
+                            },
                         );
                     }
                 }
@@ -330,37 +416,65 @@ impl EngramState {
         };
         // Once the root verifies, its piece rows are fixed by the ledger's
         // CommitRef. Each piece already gets its own staging/cloud fallback.
-        let fetch_piece = |object_id| {
+        let mut cloud_unavailable = false;
+        let mut fetch_piece = |object_id| {
             if let Some(wire) =
                 siblings.read_optional(Some(&generation_staging_dir), &hex16(&object_id))?
             {
                 return Ok(Some(wire));
             }
-            target
-                .map(|cloud| {
-                    cloud
-                        .get_object(&object_id)
-                        .map_err(|error| format!("cloud read failed: {error:?}"))
-                })
-                .unwrap_or(Ok(None))
+            match target {
+                Some(cloud) => cloud.get_object(&object_id).map_err(|error| {
+                    cloud_unavailable = read_unavailable(&error);
+                    format!("cloud read failed: {error:?}")
+                }),
+                None if ks.is_cloud_enrollment() => {
+                    cloud_unavailable = true;
+                    Err("no cloud target while the piece is absent from staging".into())
+                }
+                None => Ok(None),
+            }
         };
         #[cfg(test)]
         FULL_HEAD_INDEX_LOADS.with(|loads| loads.set(loads.get() + 1));
-        let entries = match engram_core::commit::load_entries(
+        use engram_core::commit::{ManifestResolveError, PieceLoadOptions};
+        let loaded = match engram_core::commit::load_entries_batched(
             authenticated,
             &pieced_keys_from_keystore(ks),
-            fetch_piece,
+            |ids| {
+                ids.iter()
+                    .map(|&id| fetch_piece(id).map_err(ManifestResolveError::PieceFetchFailed))
+                    .collect()
+            },
             engram_core::commit::Selection::All,
+            PieceLoadOptions {
+                width: 1,
+                keep_piece_wires: persist,
+            },
         ) {
-            Ok(loaded) => loaded.entries,
+            Ok(loaded) => loaded,
             Err(error) => {
                 eprintln!(
                     "engram: loading head entries from generation {}: {error}",
                     generation.device_seq
                 );
-                return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::ManifestUndecodable);
+                return DedupRebuildOutcome::Unreadable(if cloud_unavailable {
+                    DedupRebuildFailure::CloudReadUnavailable
+                } else {
+                    DedupRebuildFailure::ManifestUndecodable
+                });
             }
         };
+        if persist {
+            if let Err(error) = cache_verified_pieces(&generation_staging_dir, loaded.piece_wires) {
+                eprintln!(
+                    "engram: keeping verified index pieces in {} failed: {error}",
+                    generation_staging_dir.display()
+                );
+                return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::PieceCacheWriteFailed);
+            }
+        }
+        let entries = loaded.entries;
         drop(staged);
 
         // Build a fresh map from the published head. Constructing region rows

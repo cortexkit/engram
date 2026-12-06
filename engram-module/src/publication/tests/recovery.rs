@@ -826,6 +826,150 @@ fn backlog_keeps_staging_when_journal_read_fails() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+fn damage_pending_generation(dir: &Path, generation: &engram_store::GenerationRow, journal: bool) {
+    if journal {
+        let path = dir.join("journal.bin");
+        let mut wire = std::fs::read(&path).unwrap();
+        *wire.last_mut().unwrap() ^= 1;
+        std::fs::write(path, wire).unwrap();
+    } else {
+        std::fs::remove_file(dir.join(hex16(&generation.manifest_object_id))).unwrap();
+    }
+}
+
+fn damaged_publication_backlog(marker: [u8; 16], journal: bool) {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, path, state, mut params)) = upload_retry_fixture(marker) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    params["workerUrl"] = json!(proxy.url());
+    state.backup_run_management(&params).unwrap();
+    let mut stage = params.clone();
+    stage["captureOnly"] = json!(true);
+    let store = state.store.as_ref().unwrap();
+    for _ in 0..3 {
+        state.backup_run_management(&stage).unwrap();
+    }
+    let rows = store.list_unpublished_generations().unwrap();
+    let damaged = &rows[2];
+    let mut interrupt = params.clone();
+    interrupt["testStopAfterFirstUpload"] = json!(true);
+    assert!(state.backup_publish(&interrupt).is_err());
+    let attempt = store
+        .publication_attempt(damaged.device_seq)
+        .unwrap()
+        .unwrap();
+    assert!(!store
+        .publication_upload_receipts(attempt.pub_id)
+        .unwrap()
+        .is_empty());
+    let dir = staging_dir_of(&state, damaged);
+    damage_pending_generation(&dir, damaged, journal);
+
+    proxy.set_fault(Some(Box::new(|r| {
+        r.path
+            .split('?')
+            .next()
+            .unwrap()
+            .ends_with("/state")
+            .then_some(ProxyFault::InternalError)
+    })));
+    assert!(state.backup_publish(&params).is_err());
+    assert!(dir.is_dir());
+    assert_eq!(
+        store.unpublished_count().unwrap(),
+        3,
+        "unknown head never authorizes retirement"
+    );
+    proxy.set_fault(None);
+
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(runtime.block_on(drain_staged_backlog(Arc::clone(&state), params)));
+    let store = state.store.as_ref().unwrap();
+    assert_eq!(
+        store
+            .newest_published_generation()
+            .unwrap()
+            .unwrap()
+            .device_seq,
+        rows[1].device_seq
+    );
+    assert!(store
+        .generation(Some(damaged.device_seq))
+        .unwrap()
+        .is_none());
+    assert!(!dir.exists());
+    assert_eq!(store.unpublished_count().unwrap(), 0);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn damaged_publication_retires_bad_journal_after_head_check() {
+    damaged_publication_backlog([0xb4; 16], true);
+}
+
+#[test]
+fn damaged_publication_retires_missing_root_after_head_check() {
+    damaged_publication_backlog([0xb5; 16], false);
+}
+
+#[test]
+fn damaged_publication_adopts_landed_head_without_local_bytes() {
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, path, state, mut params)) = upload_retry_fixture([0xb6; 16]) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    params["workerUrl"] = json!(proxy.url());
+    let mut stage = params.clone();
+    stage["captureOnly"] = json!(true);
+    state.backup_run_management(&stage).unwrap();
+    let store = state.store.as_ref().unwrap();
+    let generation = store.unpublished_generation(None).unwrap().unwrap();
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER interrupt_publish BEFORE UPDATE OF published ON generations BEGIN SELECT RAISE(ABORT,'interrupted after cloud commit'); END").unwrap();
+    assert!(state.backup_publish(&params).is_err());
+    db.execute_batch("DROP TRIGGER interrupt_publish").unwrap();
+    let dir = staging_dir_of(&state, &generation);
+    damage_pending_generation(&dir, &generation, true);
+    damage_pending_generation(&dir, &generation, false);
+    proxy.take_requests();
+
+    let landed = state.backup_publish(&params).unwrap();
+    assert_eq!(landed["generation"], json!(generation.device_seq));
+    assert!(
+        store
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .unwrap()
+            .published
+    );
+    let requests = proxy.take_requests();
+    assert!(requests
+        .iter()
+        .any(|r| r.path.split('?').next().unwrap().ends_with("/state")));
+    assert!(!requests
+        .iter()
+        .any(|r| r.method == "PUT" || r.path.ends_with("/publish")));
+    assert!(state.health_report().2["lastStagedRetirement"].is_null());
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn published_head_read_failure_preserves_staged_row_and_directory() {
     let _kdf_slot = crate::test_support::kdf();

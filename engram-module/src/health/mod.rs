@@ -745,6 +745,7 @@ pub(crate) fn capture_outcome_class(code: &str) -> &'static str {
         // the live-producer proof that the capture loop is reaching the funnel.
         engram_store::NOTHING_TO_CAPTURE_CODE => "routine",
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => "transient",
+        engram_store::TRANSIENT_DEDUP_READ_CODE => "transient",
         // The account is finishing a backup wipe; the capture staged locally
         // and publishes once the cloud reopens backups.
         engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => "transient",

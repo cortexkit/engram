@@ -765,9 +765,11 @@ const PUBLICATION_RESERVATION_SAFETY_FACTOR: u64 = 2;
 /// paging is measured; until then it deliberately overbudgets.
 const MEASURED_PAGE_REQUESTS_IN_CEILING: u64 = 168;
 
-/// In production on 2026-09-25, a publication's 256-object claim batches
-/// averaged about 220 seconds each, including PUT readbacks.
-const UPLOAD_BATCH_REPLAY_COST_MS: u64 = 220_000;
+/// A v3 local Worker run timed 257 serial PUT intervals, including receipt
+/// writes: 9.63 ms at the 95th percentile, rounded up to 10 ms. For network
+/// transit and service delays, add 860 ms per PUT: on 2026-09-25 a production
+/// run took about 220 s for 256 objects, including PUT readbacks.
+const UPLOAD_OBJECT_REPLAY_COST_MS: u64 = 10 + 860;
 
 /// Time one head-commit request may take (HeadCasBegin, each HeadCasPage of up
 /// to 256 declaration records, HeadCasCommit). These carry no object bytes, so
@@ -790,14 +792,11 @@ const COMMIT_REQUEST_REPLAY_COST_MS: u64 =
 /// before the replay actually starts.
 const PUBLICATION_REPLAY_FLOOR_MS: u64 = 10 * EDGE_UPLOAD_ADMISSION_MARGIN_MS;
 
-/// How much reservation time a resumed publish still needs: every claim batch
-/// not yet marked uploaded costs a full upload batch, and the head commit costs
-/// one request each for HeadCasBegin, every declaration page and
-/// HeadCasCommit. Resume does not persist the head-pagination cursor, so the
-/// commit is always costed in full. A fully uploaded publication therefore
-/// needs only the commit allowance plus the floor.
-const fn publication_replay_required_ms(unuploaded_batches: u64, head_pages: u64) -> u64 {
-    let upload_ms = unuploaded_batches.saturating_mul(UPLOAD_BATCH_REPLAY_COST_MS);
+/// Each object without a durable upload receipt needs one serial PUT. The
+/// commit still costs a begin, every declaration page, and a final commit,
+/// because the publisher does not persist a declaration page cursor.
+const fn publication_replay_required_ms(unconfirmed_objects: u64, head_pages: u64) -> u64 {
+    let upload_ms = unconfirmed_objects.saturating_mul(UPLOAD_OBJECT_REPLAY_COST_MS);
     let commit_ms = head_pages
         .saturating_add(2)
         .saturating_mul(COMMIT_REQUEST_REPLAY_COST_MS);
@@ -808,8 +807,8 @@ const fn publication_replay_required_ms(unuploaded_batches: u64, head_pages: u64
 
 /// Budget the whole publication with the same pricing used to admit resume.
 /// Refuse impossible estimates before writing a reservation or claiming bytes.
-fn publication_reservation_lifetime_ms(batches: u64, pages: u64) -> Result<u64, CloudError> {
-    let estimate_ms = publication_replay_required_ms(batches, pages);
+fn publication_reservation_lifetime_ms(objects: u64, pages: u64) -> Result<u64, CloudError> {
+    let estimate_ms = publication_replay_required_ms(objects, pages);
     let lifetime_ms = estimate_ms
         .saturating_mul(PUBLICATION_RESERVATION_SAFETY_FACTOR)
         .max(PUBLICATION_RESERVATION_MIN_TTL_MS);
@@ -819,7 +818,7 @@ fn publication_reservation_lifetime_ms(batches: u64, pages: u64) -> Result<u64, 
             status: 400,
             code: "reservation_lifetime_exceeds_ceiling".into(),
             detail: format!(
-                "publication requires {estimate_ms}ms for {batches} upload batches and {pages} commit pages; lifetime {lifetime_ms}ms exceeds {}ms ceiling",
+                "publication requires {estimate_ms}ms for {objects} object PUTs and {pages} commit pages; lifetime {lifetime_ms}ms exceeds {}ms ceiling",
                 PUBLICATION_RESERVATION_MAX_TTL_MS
             ),
             candidate_object_ids: Vec::new(),
@@ -892,6 +891,7 @@ pub enum PublishProgress {
 }
 
 type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudError> + 'a;
+type AuthenticateManifest<'a> = dyn Fn(&[u8]) -> Result<(), CloudError> + 'a;
 
 pub struct PublishArgs<'a> {
     pub account_id: [u8; 16],
@@ -908,6 +908,8 @@ pub struct PublishArgs<'a> {
     pub staging_dir: std::path::PathBuf,
     pub expected_head: Option<WireRefOwned>,
     pub new_head: WireRefOwned,
+    /// Authenticate the exact bytes that will be claimed and uploaded.
+    pub authenticate_manifest: &'a AuthenticateManifest<'a>,
     /// The caller just checked that the cloud still names the expected base.
     pub head_checked_before_attempt: bool,
     /// Test-only clock arm: expire the initial reservation before its first claim.
@@ -1970,7 +1972,9 @@ pub enum CloudError {
     /// no parseable version, which is how the pre-v2 plaintext health reply
     /// presents). This variant is intentionally distinct from the DO-side
     /// pre-cutover marker refusal.
-    CloudPlaneVersionMismatch { found: Option<u64> },
+    CloudPlaneVersionMismatch {
+        found: Option<u64>,
+    },
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
@@ -2006,6 +2010,9 @@ pub enum CloudError {
     /// us, swept, or never written). Caller maps this to the typed
     /// `staging_missing` route error so the operator re-runs capture.
     StagingMissing(#[allow(dead_code)] String),
+    /// The staged manifest file does not exist.
+    StagingRootMissing,
+    StagingRootInvalid(String),
     /// A publish operation was refused for a known reason; the module uses this
     /// classification to refresh a reservation, re-plan stale object IDs, or stop.
     PublishRefusal(PublishRefusal),
@@ -2822,12 +2829,16 @@ fn now_ms() -> u64 {
     crate::session_wall_now_ms()
 }
 
-/// Claim batches of a `total_batches`-batch publication that still lack an
-/// upload marker, counting never-claimed batches as unuploaded. A marker at or
-/// beyond `total_batches` cannot belong to this declaration's batches, so it
-/// is ignored rather than allowed to shrink the estimate.
-fn unuploaded_claim_batches(total_batches: u64, uploaded: &std::collections::BTreeSet<u64>) -> u64 {
-    total_batches.saturating_sub(uploaded.range(..total_batches).count() as u64)
+/// Only a durable receipt for an object in this plan saves a PUT on resume.
+/// Neither an unfinished batch nor stray receipts change what is still owed.
+fn unconfirmed_publication_objects(
+    claims: &[client_ops::PublishClaim],
+    receipts: &std::collections::BTreeMap<[u8; 16], [u8; 16]>,
+) -> u64 {
+    claims
+        .iter()
+        .filter(|claim| !receipts.contains_key(&claim.object_id))
+        .count() as u64
 }
 
 /// The claims a publication PUTs, and the byte total its reservation needs.
@@ -2912,18 +2923,18 @@ fn publication_upload_plan(
 fn replayable_publication_reservation(
     reservation: engram_store::PublicationReservationRow,
     now_ms: u64,
-    unuploaded_batches: u64,
+    unconfirmed_objects: u64,
     head_pages: u64,
 ) -> Result<engram_store::PublicationReservationRow, CloudError> {
     let remaining_ms = reservation.expires_at.saturating_sub(now_ms);
-    let required_ms = publication_replay_required_ms(unuploaded_batches, head_pages);
+    let required_ms = publication_replay_required_ms(unconfirmed_objects, head_pages);
     if remaining_ms < required_ms {
         return Err(CloudError::PublishRefusal(PublishRefusal {
             kind: PublishRefusalKind::ReservationExpired,
             status: 400,
             code: "reservation_expired".into(),
             detail: format!(
-                "stored publication reservation has {remaining_ms}ms remaining; at least {required_ms}ms is required for {unuploaded_batches} unuploaded claim batches and {head_pages} head pages"
+                "stored publication reservation has {remaining_ms}ms remaining; at least {required_ms}ms is required for {unconfirmed_objects} unconfirmed object PUTs and {head_pages} head pages"
             ),
             candidate_object_ids: Vec::new(),
         }));
@@ -3541,6 +3552,7 @@ mod tests {
             expected_head: None,
             head_checked_before_attempt: false,
             new_head: WireRefOwned { object_id: [0; 16] },
+            authenticate_manifest: &|_| Ok(()),
             test_expire_after_reserve: false,
             test_lapse_stored_reservation: false,
             test_stop_after_first_upload: false,
@@ -3551,7 +3563,7 @@ mod tests {
         // intentionally absent manifest; no credentials or network are needed.
         assert!(matches!(
             target.publish(&args),
-            Err(CloudError::StagingMissing(_))
+            Err(CloudError::StagingRootMissing)
         ));
         args.declaration.entries[0].object_count += 1;
         args.declaration.closure.push(PublishClaim {
@@ -4241,14 +4253,9 @@ mod tests {
         assert_eq!(refusal.candidate_object_ids, vec![[0xA1; 16], [0xA2; 16]]);
     }
 
-    /// Shape of a real production generation whose finished upload was once
-    /// discarded because its stored reservation was refused for replay: 29,245 claims
-    /// (29,244 closure objects plus the manifest) is ceil(29,245 / 256) = 115
-    /// claim batches. The head commit pages the whole declaration: assuming
-    /// 19 entries (the current fleet) and one support edge per object, that is
-    /// 19 + 29,244 + 29,244 = 58,507 records, ceil(58,507 / 256) = 229 pages.
-    const PRODUCTION_BATCHES: u64 = 115;
-    const PRODUCTION_PAGES: u64 = 229;
+    // Keep a generous declaration to make the commit allowance visible in
+    // these replay tests even when all object PUTs are already confirmed.
+    const MANY_HEAD_PAGES: u64 = 229;
     const HOUR_MS: u64 = 60 * 60 * 1_000;
 
     fn stored_reservation(expires_at: u64) -> engram_store::PublicationReservationRow {
@@ -4274,45 +4281,52 @@ mod tests {
 
     #[test]
     fn fully_uploaded_publication_with_hours_left_is_replayed_not_condemned() {
-        // 2.5 h left and every batch uploaded: only the commit remains, which
+        // 2.5 h left and every object confirmed: only the commit remains, which
         // needs 231 commit requests x 21,429 ms + 30 min floor = 6,750,099 ms
         // (about 1 h 52 min). A flat three-hour margin refused this and threw
         // away a finished 15 GB upload.
         let now = 1_000;
         let reservation = stored_reservation(now + 5 * HOUR_MS / 2);
         assert_eq!(
-            publication_replay_required_ms(0, PRODUCTION_PAGES),
+            publication_replay_required_ms(0, MANY_HEAD_PAGES),
             6_750_099
         );
         assert_eq!(
-            replayable_publication_reservation(reservation.clone(), now, 0, PRODUCTION_PAGES)
+            replayable_publication_reservation(reservation.clone(), now, 0, MANY_HEAD_PAGES)
                 .unwrap(),
             reservation
         );
     }
 
     #[test]
-    fn unclaimed_batches_count_as_unuploaded_and_foreign_markers_are_ignored() {
-        let uploaded: std::collections::BTreeSet<u64> = (0..PRODUCTION_BATCHES).collect();
-        assert_eq!(unuploaded_claim_batches(PRODUCTION_BATCHES, &uploaded), 0);
-        // 15 batches marked, 100 never marked (claimed or not).
-        let partial: std::collections::BTreeSet<u64> = (0..15).collect();
-        assert_eq!(unuploaded_claim_batches(PRODUCTION_BATCHES, &partial), 100);
-        // Markers past the declaration's batch count must not offset real work.
-        let stray: std::collections::BTreeSet<u64> = (100..200).collect();
-        assert_eq!(unuploaded_claim_batches(PRODUCTION_BATCHES, &stray), 100);
+    fn reservation_replay_counts_unconfirmed_objects_and_ignores_stray_receipts() {
+        let claims: Vec<_> = (0..3)
+            .map(|id| client_ops::PublishClaim {
+                object_id: [id; 16],
+                object_type: 0,
+                wire_len: 1,
+                wire_b3: [0; 32],
+            })
+            .collect();
+        let mut receipts = std::collections::BTreeMap::new();
+        assert_eq!(unconfirmed_publication_objects(&claims, &receipts), 3);
+        receipts.insert([0; 16], [1; 16]);
+        receipts.insert([3; 16], [1; 16]);
+        assert_eq!(unconfirmed_publication_objects(&claims, &receipts), 2);
+        receipts.insert([1; 16], [1; 16]);
+        receipts.insert([2; 16], [1; 16]);
+        assert_eq!(unconfirmed_publication_objects(&claims, &receipts), 0);
     }
 
     #[test]
     fn mostly_unuploaded_publication_with_too_little_time_is_refused() {
-        // With 2.5 h left and 100 of 115 batches still to upload, the
-        // remaining batches alone need over 5 h, so replay would lapse.
+        // With 2.5 h left, the 25,600 remaining PUTs alone need over 6 h.
         let now = 1_000;
         assert_refused_as_expired(replayable_publication_reservation(
             stored_reservation(now + 5 * HOUR_MS / 2),
             now,
-            100,
-            PRODUCTION_PAGES,
+            25_600,
+            MANY_HEAD_PAGES,
         ));
     }
 
@@ -4337,10 +4351,10 @@ mod tests {
         // less refuses.
         let now = 1_000;
         let unuploaded = 7;
-        let required = publication_replay_required_ms(unuploaded, PRODUCTION_PAGES);
+        let required = publication_replay_required_ms(unuploaded, MANY_HEAD_PAGES);
         let exact = stored_reservation(now + required);
         assert_eq!(
-            replayable_publication_reservation(exact.clone(), now, unuploaded, PRODUCTION_PAGES)
+            replayable_publication_reservation(exact.clone(), now, unuploaded, MANY_HEAD_PAGES)
                 .unwrap(),
             exact
         );
@@ -4348,42 +4362,60 @@ mod tests {
             stored_reservation(now + required - 1),
             now,
             unuploaded,
-            PRODUCTION_PAGES,
+            MANY_HEAD_PAGES,
         ));
     }
 
     #[test]
+    fn near_cap_all_new_publication_budgets_the_v3_put_loop() {
+        use engram_core::cloud::v3::{publication, publish_wire::MAX_CLOSURE};
+
+        // Claim the root too, but do not count it as a member of any entry.
+        let declaration_bytes = 8 + 40 * 21 + (MAX_CLOSURE - 1) * 16 + MAX_CLOSURE * 89;
+        let pages =
+            declaration_bytes.div_ceil((publication::PAGE_MAX - publication::PAGE_HEADER) as u64);
+        assert_eq!(pages, 7);
+        let required = publication_replay_required_ms(MAX_CLOSURE, pages);
+        let lifetime = publication_reservation_lifetime_ms(MAX_CLOSURE, pages).unwrap();
+        assert!(
+            required > PUBLICATION_RESERVATION_MIN_TTL_MS,
+            "required {required}ms for {MAX_CLOSURE} serial PUTs"
+        );
+        assert_eq!(required, 59_009_181);
+        assert!(lifetime > required && lifetime <= PUBLICATION_RESERVATION_MAX_TTL_MS);
+    }
+
+    #[test]
     fn admission_cap_publication_outlives_its_whole_work_estimate() {
-        // 65,536 closure objects make 256 upload batches and at least one
-        // support edge per object makes 512 declaration pages.
-        let batches = 256;
+        // The size cap includes the root. Exercise a generous head-page cost
+        // on top of charging every object as unconfirmed.
+        let objects = engram_core::cloud::v3::publish_wire::MAX_CLOSURE;
         let pages = 512;
-        let estimate = publication_replay_required_ms(batches, pages);
-        let lifetime = publication_reservation_lifetime_ms(batches, pages).unwrap();
+        let estimate = publication_replay_required_ms(objects, pages);
+        let lifetime = publication_reservation_lifetime_ms(objects, pages).unwrap();
         assert!(estimate > PUBLICATION_RESERVATION_MIN_TTL_MS);
         assert!(lifetime > estimate);
         assert!(lifetime <= PUBLICATION_RESERVATION_MAX_TTL_MS);
-        // The manifest adds one more claim batch to the actual publish loop.
-        assert!(publication_reservation_lifetime_ms(257, pages).unwrap() > estimate);
+        assert!(publication_replay_required_ms(objects - 1, pages) < estimate);
         let now = 1_000;
         assert!(replayable_publication_reservation(
             stored_reservation(now + lifetime),
             now,
-            batches,
+            objects,
             pages
         )
         .is_ok());
         assert_refused_as_expired(replayable_publication_reservation(
             stored_reservation(now + estimate - 1),
             now,
-            batches,
+            objects,
             pages,
         ));
     }
 
     #[test]
     fn oversized_publication_is_refused_before_reservation() {
-        let error = publication_reservation_lifetime_ms(400, 800).unwrap_err();
+        let error = publication_reservation_lifetime_ms(1_000_000, 800).unwrap_err();
         let CloudError::PublishRefusal(refusal) = error else {
             panic!("expected named admission refusal");
         };

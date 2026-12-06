@@ -2196,6 +2196,9 @@ pub struct RotationWalRow {
 /// attempt. The latch retains this diagnosis without counting a capture strike.
 pub const TRANSIENT_PUBLISH_UPLOAD_CODE: &str = "publish_upload_transient";
 
+/// A capture could not read its published reuse base from the cloud.
+pub const TRANSIENT_DEDUP_READ_CODE: &str = "dedup_cloud_read_unavailable";
+
 /// The cloud finished a repeat backup wipe's pages but keeps v3 backup routes
 /// closed until upload receipts issued before the wipe expire. Captures keep
 /// staging locally; the attempt is not a capture failure.
@@ -3500,10 +3503,11 @@ impl EngramStore {
             // it adds no strike; it is not a success either, so it does not
             // clear the strikes real failures already earned. The streak and
             // its accumulated cost pass through it unchanged, and only the
-            // outcome, detail and time move. A stale dedup plan is recorded
-            // the same way (see `STALE_DEDUP_PLAN_CODE`).
+            // outcome, detail and time move. A stale dedup plan or a cloud
+            // read outage also has not completed a fresh capture.
             let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE)
-                || outcome_code == Some(STALE_DEDUP_PLAN_CODE);
+                || outcome_code == Some(STALE_DEDUP_PLAN_CODE)
+                || outcome_code == Some(TRANSIENT_DEDUP_READ_CODE);
             let failed = failed && !idle;
             let carry_streak = idle && previous_streak > 0;
             let streak = if failed {

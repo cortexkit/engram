@@ -1,5 +1,6 @@
 mod config_home;
 mod dedup;
+mod exact_budget;
 mod limits;
 mod manifest;
 mod page_maps;

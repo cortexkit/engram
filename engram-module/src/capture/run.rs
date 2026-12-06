@@ -567,8 +567,13 @@ impl EngramState {
                 // an unresolved manifest leaves the reusable set unknown even if
                 // an old cache happens to contain rows.
                 DedupRebuildOutcome::Unreadable(cause) => {
+                    let code = if cause == DedupRebuildFailure::CloudReadUnavailable {
+                        engram_store::TRANSIENT_DEDUP_READ_CODE
+                    } else {
+                        "dedup_map_unreadable"
+                    };
                     return Err((
-                        "dedup_map_unreadable".to_string(),
+                        code.into(),
                         format!(
                             "published generation {} exists but {}. Refusing to capture, which \
                              would re-upload the entire catalog.",
@@ -1213,8 +1218,15 @@ impl EngramState {
         {
             let omitted = repo_budget.evict_in_place(&projection, error, fragmentation_slack)?;
             let mut carry_ids = Vec::new();
+            let mut evicted_objects = std::collections::BTreeSet::new();
             for (entry_id, carry) in &omitted {
-                journal.entries.remove(entry_id);
+                if let Some(items) = journal.entries.remove(entry_id) {
+                    evicted_objects.extend(
+                        engram_core::staging::entry_closure(&items)
+                            .filter(|reference| reference.staged_locally)
+                            .map(|reference| reference.object_id),
+                    );
+                }
                 journal.filetree.remove(entry_id);
                 journal.skip_reports.remove(entry_id);
                 omitted_in_place.insert(entry_id.clone());
@@ -1256,11 +1268,15 @@ impl EngramState {
                     )
                 },
             )?;
+            repo_budget::prune_evicted_objects(&staging_dir, &journal, evicted_objects).map_err(
+                |error| {
+                    (
+                        "capture_failed".into(),
+                        format!("pruning evicted repo objects: {error}"),
+                    )
+                },
+            )?;
         }
-        // A repo entry omitted above is not in this generation, so only its
-        // object-limit skip describes it.
-        capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
-        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         // Reserve the signed identity before building the commit. The same
         // fenced read snapshots the newest surviving parent, while the durable
         // watermark retains sequences of swept generations. A swept manifest
@@ -1346,17 +1362,63 @@ impl EngramState {
         // Member reuse is capture-only and is not serialized in the dedup map.
         // Release the previous head's per-file rows before index packing.
         dedup.members.clear();
-        let mut split =
-            engram_core::publish::journal_to_entries(&journal, &dedup, staging.key_epoch, ts)
+        let repo_budget::PackedCaptureIndex {
+            mut split,
+            packed,
+            payload_ids: mut seen_piece_ids,
+        } = repo_budget::fit_index(
+            &mut journal,
+            repo_budget,
+            closure_limit,
+            |journal| {
+                let split = engram_core::publish::journal_to_entries(
+                    journal,
+                    &dedup,
+                    staging.key_epoch,
+                    ts,
+                )
                 .map_err(|error| ("publication_invalid".to_string(), error))?;
-        let packed = engram_core::commit::pack_index(&split.entries).map_err(
-            |error: engram_core::commit::PiecedIndexError| match error {
-                engram_core::commit::PiecedIndexError::BodyLimit(code) => {
-                    ("publication_invalid".to_string(), code.to_string())
-                }
-                other => (other.code().to_string(), other.to_string()),
+                let packed =
+                    engram_core::commit::pack_index(&split.entries).map_err(
+                        |error| match error {
+                            engram_core::commit::PiecedIndexError::BodyLimit(code) => {
+                                ("publication_invalid".to_string(), code.to_string())
+                            }
+                            other => (other.code().to_string(), other.to_string()),
+                        },
+                    )?;
+                let payload_ids = split
+                    .closure
+                    .values()
+                    .flatten()
+                    .map(|reference| reference.object_id)
+                    .collect();
+                Ok(repo_budget::PackedCaptureIndex {
+                    split,
+                    packed,
+                    payload_ids,
+                })
             },
+            |ids| match self.carry_base_journal(store, &ks, published_head.as_ref(), ids) {
+                Ok(Some(base)) => base
+                    .journal
+                    .entries
+                    .iter()
+                    .filter(|(id, _)| ids.contains(&id.as_str()))
+                    .map(|(id, items)| (id.clone(), carried_items(items, base.key_epoch)))
+                    .collect(),
+                Ok(None) => Default::default(),
+                Err((_, reason)) => {
+                    eprintln!("engram: omitting oversized repo paths: {reason}");
+                    Default::default()
+                }
+            },
+            &staging_dir,
+            &mut omitted_in_place,
         )?;
+        // An omitted entry's object-limit skip replaces its capture-time skips.
+        capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
+        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
             match published_head.as_ref() {
                 Some(base) => {
@@ -1372,12 +1434,6 @@ impl EngramState {
         let mut new_piece_ids: Vec<[u8; 16]> = Vec::new();
         let mut reused_piece_ids: Vec<[u8; 16]> = Vec::new();
         let mut new_piece_bytes: u64 = 0;
-        let mut seen_piece_ids: std::collections::BTreeSet<[u8; 16]> = split
-            .closure
-            .values()
-            .flatten()
-            .map(|reference| reference.object_id)
-            .collect();
         seen_piece_ids.insert(manifest_object_id);
         for plaintext in &packed.pieces {
             let digest = engram_core::commit::piece_digest(plaintext);
@@ -1524,26 +1580,17 @@ impl EngramState {
             manifest_upload_limit,
         )
         .map_err(manifest_seal_refusal)?;
-        let (payload_staged_wire, payload_complete, payload_bytes) =
+        let (_, payload_complete, payload_bytes) =
             capture_manifest::wire_inventory(&journal, &staging_dir);
-        let mut staged_wire = payload_staged_wire;
-        for object_id in &new_piece_ids {
-            let len = std::fs::metadata(staging_dir.join(hex16(object_id)))
-                .map(|metadata| metadata.len())
-                .map_err(|error| {
-                    (
-                        "capture_failed".to_string(),
-                        format!("reading staged piece length: {error}"),
-                    )
-                })?;
-            staged_wire.push((*object_id, len));
-        }
         let staged_accounting_complete = payload_complete;
-        // Staged bytes count payload plus new pieces; the manifest joins
-        // below with the shared accounting that also handles incomplete
-        // inventories.
+        // A landed head keeps reused pieces locally as well as fresh ones.
+        // Count their authenticated wire lengths without charging them as uploads.
+        let piece_bytes = pieced_root
+            .pieces
+            .iter()
+            .fold(0u64, |total, piece| total.saturating_add(piece.wire_len));
         let mut staged_bytes = if staged_accounting_complete {
-            payload_bytes.saturating_add(new_piece_bytes)
+            payload_bytes.saturating_add(piece_bytes)
         } else {
             0
         };
@@ -1572,30 +1619,7 @@ impl EngramState {
             declaration.closure.len() as u64 + 1,
             closure_limit,
         )
-        .map_err(|error| {
-            // Rank repo entries by all of their supporting objects,
-            // including index pieces. Empty-file trees can exhaust the
-            // object limit through metadata alone.
-            let mut projection = closure_by_entry.clone();
-            for (id, references) in split
-                .closure
-                .iter()
-                .filter(|(id, _)| id.starts_with("repo/"))
-            {
-                let support = references
-                    .iter()
-                    .map(|reference| reference.object_id)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len();
-                projection.insert(id.clone(), support as u64);
-            }
-            repo_budget.refusal(
-                repo_budget::RefusalGate::IndexPieces,
-                &projection,
-                &projection,
-                error,
-            )
-        })?;
+        .map_err(|error| ("generation_closure_over_cap".into(), error.to_string()))?;
         let entry_count = split.entries.len() as u64;
         // Keep only the scalar accounting and reusable map rows after finalizing
         // the index, not a second manifest/closure during journal serialization.
@@ -1724,8 +1748,7 @@ impl EngramState {
         journal.complete = true;
         // Durable local commit order (completing the staged-object barrier):
         // 1. every locally staged chunk, every new piece and the manifest are
-        // synced as one batch; reused pieces stay in the generation that sealed
-        // them and are never copied;
+        //    synced as one batch; reused pieces are not copied at capture time;
         // 2. the final journal bytes and id are written and synced;
         // 3. the staging directory is synced so every new name is durable;
         // 4. only then may the SQLite row make this generation selectable.
