@@ -1218,8 +1218,15 @@ impl EngramState {
         {
             let omitted = repo_budget.evict_in_place(&projection, error, fragmentation_slack)?;
             let mut carry_ids = Vec::new();
+            let mut evicted_objects = std::collections::BTreeSet::new();
             for (entry_id, carry) in &omitted {
-                journal.entries.remove(entry_id);
+                if let Some(items) = journal.entries.remove(entry_id) {
+                    evicted_objects.extend(
+                        engram_core::staging::entry_closure(&items)
+                            .filter(|reference| reference.staged_locally)
+                            .map(|reference| reference.object_id),
+                    );
+                }
                 journal.filetree.remove(entry_id);
                 journal.skip_reports.remove(entry_id);
                 omitted_in_place.insert(entry_id.clone());
@@ -1258,6 +1265,14 @@ impl EngramState {
                         &projection,
                         &projection,
                         error,
+                    )
+                },
+            )?;
+            repo_budget::prune_evicted_objects(&staging_dir, &journal, evicted_objects).map_err(
+                |error| {
+                    (
+                        "capture_failed".into(),
+                        format!("pruning evicted repo objects: {error}"),
                     )
                 },
             )?;

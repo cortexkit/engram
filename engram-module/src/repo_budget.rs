@@ -1,7 +1,37 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use engram_core::staging::GenerationClosureOverCap;
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
+
+/// A fresh object can be shared by an omitted entry and a retained one. Only
+/// remove staged files absent from every retained entry, including copies
+/// carried forward from the previous head.
+pub(crate) fn prune_evicted_objects(
+    staging_dir: &Path,
+    journal: &engram_core::staging::Journal,
+    mut evicted: BTreeSet<[u8; 16]>,
+) -> std::io::Result<()> {
+    for items in journal.entries.values() {
+        for reference in engram_core::staging::entry_closure(items) {
+            evicted.remove(&reference.object_id);
+        }
+    }
+    for id in evicted {
+        let path = staging_dir.join(crate::hex16(&id));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn run<T>(
     log: &mut dyn std::io::Write,

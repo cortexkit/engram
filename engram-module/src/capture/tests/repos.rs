@@ -1917,6 +1917,14 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
     // the generation's closure.
     let assert_left_out = |run: &serde_json::Value, fresh: &[engram_core::staging::StagedItem]| {
         let journal = run_journal(&state, run);
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(run["generation"].as_u64())
+            .unwrap()
+            .unwrap();
+        let staging = staging_dir_of(&state, &row);
         let staged: Vec<[u8; 16]> = engram_core::staging::entry_closure(fresh)
             .filter(|reference| reference.staged_locally)
             .map(|reference| reference.object_id)
@@ -1935,6 +1943,11 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
         for object_id in staged {
             assert!(!uploads.contains(&object_id), "{}", hex16(&object_id));
             assert!(!closure.contains(&object_id), "{}", hex16(&object_id));
+            assert!(
+                !staging.join(hex16(&object_id)).exists(),
+                "orphan {}",
+                hex16(&object_id)
+            );
         }
         journal
     };
