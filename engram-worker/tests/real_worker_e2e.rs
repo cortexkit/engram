@@ -819,8 +819,8 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     // v2_wrapper_deletes (3), v2_wrapper_backfill (2), and their indexes (1 each).
     // Keyed floors add v3_entry_floors and v3_floor_migration (2 each), and
     // the active-rank and active-entry indexes (1 each). The cold wrapper
-    // recovery probes also change the read count. The audit mutation sequence
-    // adds one column and seven triggers, installed once on genesis.
+    // recovery probes also change the read count. The quota-audit sequence
+    // adds one column and its purge trigger, installed once on genesis.
     assert_bounded(created.row_counters(), 18, 136, "lifecycle genesis")?;
 
     let state = client.state(account)?;

@@ -413,8 +413,10 @@ fn v3_sweep_audit_reads_are_independent_of_claim_history() {
 fn v3_sweep_audit_rejects_claim_opened_and_removed_between_pages() {
     let (_h, t) = setup();
     t.run("Mark");
-    t.sql("INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(0,x'01',x'02',zeroblob(16),zeroblob(16),0,1,0,x'',x'',0)");
-    t.sql("DELETE FROM v3_claim_batches WHERE owner=x'01'");
+    // Open and close a claim through the store's own write path, which is
+    // what advances the audit sequence.
+    t.contributor("C4");
+    t.fixture(json!({"action":"close_claim"}));
     t.run("Scan");
     let p = &t.inspect()["progress"];
     assert_eq!(p["audit_ok"], false);

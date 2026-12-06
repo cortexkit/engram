@@ -144,7 +144,15 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         }
     }
 
-    pub(super) fn apply_registers(&self, r: &Registers, issued_until: u64) -> Result<()> {
+    /// `audit_step` advances the audit sequence in this same row write (see
+    /// `ADVANCE_AUDIT_SEQUENCE`), so a batch that already writes the registers
+    /// pays no extra row for it.
+    pub(super) fn apply_registers(
+        &self,
+        r: &Registers,
+        issued_until: u64,
+        audit_step: bool,
+    ) -> Result<()> {
         let mut args = vec![
             number(r.used_bytes)?,
             number(r.quota_bytes)?,
@@ -175,13 +183,22 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 ",claim_expiry_high_water=MAX(claim_expiry_high_water,excluded.claim_expiry_high_water)",
             )
         };
+        let (audit_column, audit_value, audit_update) = if audit_step {
+            (
+                ",audit_mutation_seq",
+                ",1",
+                ",audit_mutation_seq=audit_mutation_seq+1",
+            )
+        } else {
+            ("", "", "")
+        };
         self.exec(
             &format!("INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,
                 delete_episode_seq,purging,retention_keep_generations,retention_keep_days,wrapper_bytes,
                 event_seq,watermark,halted,unspent_allotment,claimed_bytes,claimed_objects,pending_claim_bytes,
                 pending_claim_objects,abandoned_kept_bytes,abandoned_kept_objects,deleting_bytes,
-                deleting_objects,uploaded_bytes,open_claim_count,in_flight_deletion_count{column})
-                VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?{value}) ON CONFLICT(id) DO UPDATE SET
+                deleting_objects,uploaded_bytes,open_claim_count,in_flight_deletion_count{column}{audit_column})
+                VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?{value}{audit_value}) ON CONFLICT(id) DO UPDATE SET
                 used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,wrapper_bytes=excluded.wrapper_bytes,
                 event_seq=excluded.event_seq,watermark=excluded.watermark,halted=excluded.halted,
                 unspent_allotment=excluded.unspent_allotment,claimed_bytes=excluded.claimed_bytes,
@@ -189,7 +206,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 pending_claim_objects=excluded.pending_claim_objects,abandoned_kept_bytes=excluded.abandoned_kept_bytes,
                 abandoned_kept_objects=excluded.abandoned_kept_objects,deleting_bytes=excluded.deleting_bytes,
                 deleting_objects=excluded.deleting_objects,uploaded_bytes=excluded.uploaded_bytes,
-                open_claim_count=excluded.open_claim_count,in_flight_deletion_count=excluded.in_flight_deletion_count{update}"),
+                open_claim_count=excluded.open_claim_count,in_flight_deletion_count=excluded.in_flight_deletion_count{update}{audit_update}"),
             &args,
         )
     }

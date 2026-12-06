@@ -235,20 +235,28 @@ fn prune_reservations<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R
     let Some(cutoff) = now.checked_sub(RESERVATION_RETENTION_MS) else {
         return Ok(());
     };
-    exec(
-        rows,
-        "DELETE FROM v3_reservations WHERE pub_id IN (
-            SELECT pub_id FROM v3_reservations INDEXED BY v3_reservations_state_expires_at
-            WHERE state IN (?,?) AND expires_at<=?
-            ORDER BY state,expires_at,pub_id LIMIT ?
-        )",
-        &[
-            COMMITTED_RESERVATION.into(),
-            EXPIRED_RESERVATION.into(),
-            number(cutoff)?,
-            RESERVATION_PRUNE_PAGE.into(),
-        ],
-    )
+    rows.atomic(|| {
+        exec(
+            rows,
+            "DELETE FROM v3_reservations WHERE pub_id IN (
+                SELECT pub_id FROM v3_reservations INDEXED BY v3_reservations_state_expires_at
+                WHERE state IN (?,?) AND expires_at<=?
+                ORDER BY state,expires_at,pub_id LIMIT ?
+            )",
+            &[
+                COMMITTED_RESERVATION.into(),
+                EXPIRED_RESERVATION.into(),
+                number(cutoff)?,
+                RESERVATION_PRUNE_PAGE.into(),
+            ],
+        )?;
+        // This page writes reservation rows outside `SqlStore::apply`, so it
+        // advances the audit sequence itself: once for the page, not per row.
+        if rows.logical_changes()? != 0 {
+            exec(rows, super::store::ADVANCE_AUDIT_SEQUENCE, &[])?;
+        }
+        Ok(())
+    })
 }
 
 fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
@@ -523,10 +531,12 @@ mod tests {
         let before = audit_sequence();
         assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(prune_at));
         expire_due(&rows, prune_at).unwrap();
-        assert_eq!(audit_sequence() - before, 100);
+        // One step for the whole 100-row page, not one per deleted row.
+        assert_eq!(audit_sequence() - before, 1);
         assert_eq!(count(), 3);
         assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(prune_at));
         expire_due(&rows, prune_at).unwrap();
+        assert_eq!(audit_sequence() - before, 2);
         assert_eq!(count(), 2);
         assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(prune_at + 1));
         expire_due(&rows, prune_at + 1).unwrap();
