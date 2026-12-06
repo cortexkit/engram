@@ -209,7 +209,8 @@ const AUDIT_ROW_TRIGGERS: [&str; 6] = [
 ];
 
 /// Remove the per-row audit triggers that accounts may still carry. Each
-/// added one register write for every reservation or claim-batch row written;
+/// added one write of `v2_registers.audit_mutation_seq` (the quota-audit
+/// sequence) for every reservation or claim-batch row written;
 /// `SqlStore::apply` and the pruning pages now advance the sequence once per
 /// transaction instead. A Worker version that relied on these triggers finds
 /// the column present and does not reinstall them, so if one is redeployed its
