@@ -905,7 +905,7 @@ can include its original code as `detail.vaultCode`.
 | Job | Code | Class | Meaning | Caller action |
 | --- | --- | --- | --- | --- |
 | Source upload | `cut_range_not_local` | Stop | The WAL no longer holds a frozen range. | Call `cut.abort`; do not reseal. |
-| Source upload | `cut_store_full` | Retry | The hub store cannot hold the cut now. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `cut_store_full` | Retry | The hub store cannot hold the cut now. A cut larger than the whole store gets this code too, and waiting never helps it. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_message_too_large` | Stop | A hub or stream message-size limit rejected the upload. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_upload_interrupted` | Retry | A restart interrupted the upload. | Call `cut.abort`, then seal with a new cut ID. |
 | Source upload | `hub_unavailable` | Retry | The hub link is unavailable or a hub object exchange failed. | Call `cut.abort`, then wait before sealing with a new cut ID. |
