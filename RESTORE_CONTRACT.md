@@ -315,6 +315,11 @@ unrecovered run or a boot recovery error takes precedence. Boot only reclaims
 `staging/restore-unit/<run>` when the run is no longer pending and all its
 journal entries are `Prepared`, `RolledBack` or `Committed` with undo retired.
 
+When an install fails and Engram rolls the entry back, proving that live holds
+the original again, it removes that entry's prepared temp tree before the
+reply; a retry is a fresh restore that prepares again. If rollback cannot be
+proven, every tree is kept for recovery.
+
 If installation stopped before parking the original, recovery can leave the
 verified temp tree in place for an immediate retry. Boot recovery abandons that
 retry: it retires staging that matches the durable preparation after a proven

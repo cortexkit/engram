@@ -22,6 +22,11 @@ std::thread_local! {
     // Runs after the swap and can reject the replacement during validation.
     pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreAfterSwapHook>> =
         const { std::cell::RefCell::new(None) };
+    // Runs when the verified prepared tree hands cleanup over to the install,
+    // just before Installing is recorded, so a test can change the live target
+    // after the final revalidation scan.
+    pub(crate) static RESTORE_AT_CLEANUP_HANDOFF: std::cell::RefCell<Option<RestoreEntryHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The `target_in_use` refusal: another program holds the named restore target
@@ -1011,6 +1016,12 @@ impl EngramState {
                         if let Some(cleanup) = scratch_cleanup.get_mut(&entry.entry_id) {
                             cleanup.disarm();
                         }
+                        #[cfg(test)]
+                        RESTORE_AT_CLEANUP_HANDOFF.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook(&entry.entry_id, &run.targets[&entry.entry_id]);
+                            }
+                        });
                     },
                     &|_| {
                         #[cfg(test)]

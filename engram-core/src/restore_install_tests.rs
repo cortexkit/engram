@@ -127,7 +127,9 @@ fn failed_initial_rename_rolls_back_only_with_matching_live_preimage() {
         );
         assert!(!live.join("new").exists());
         assert!(!undo.exists());
-        assert!(run.temp_root("m").unwrap().exists());
+        // Only a proven rollback discards the decrypted prepared tree; an
+        // ambiguous one keeps every tree for recovery.
+        assert_eq!(run.temp_root("m").unwrap().exists(), changed_preimage);
         if changed_preimage {
             assert!(
                 matches!(error, RestoreError::UndoUnavailable { entry_id, path }
@@ -144,10 +146,16 @@ fn failed_initial_rename_rolls_back_only_with_matching_live_preimage() {
             assert!(matches!(error, RestoreError::Io(source)
                 if source.to_string() == "initial rename refused"));
             assert_eq!(journal.0["m"], RestoreState::RolledBack);
-            run.install_entry("m", &plan, &mut journal, &|_| Ok(()))
-                .unwrap();
-            assert_eq!(fs::read(live.join("new")).unwrap(), b"replacement");
-            assert_eq!(journal.0["m"], RestoreState::Committed);
+            // The prepared tree is gone, so the same run cannot install it
+            // again; a fresh restore prepares from the backup.
+            let retry = run.install_entry("m", &plan, &mut journal, &|_| Ok(()));
+            assert!(
+                matches!(retry, Err(RestoreError::PreparedContentChanged { .. })),
+                "{retry:?}"
+            );
+            assert_eq!(fs::read(live.join("original")).unwrap(), b"original");
+            assert!(!live.join("new").exists());
+            assert_eq!(journal.0["m"], RestoreState::RolledBack);
         }
         fs::remove_dir_all(work).unwrap();
     }

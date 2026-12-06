@@ -52,6 +52,24 @@ impl RestoreRun<'_> {
         move_for_rollback(live, &tmp, "move prepared live to temp")?;
         self.restore_parked_preimage(entry_id, live, &undo, original_was_absent)
     }
+
+    /// Remove the prepared tree of an install that has just been rolled back.
+    /// Rollback proved that live holds the original again, so the prepared
+    /// tree is only a decrypted copy of backup content; left in place it would
+    /// sit beside the target until start-up recovery. Only the temp tree is
+    /// removed, never undo. A failed removal keeps the install's own error:
+    /// start-up recovery still retires staging after a proven rollback.
+    pub(super) fn discard_rolled_back_temp(&self, entry_id: &str) {
+        let Ok(tmp) = self.temp_root(entry_id) else {
+            return;
+        };
+        if refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp).is_err() {
+            return;
+        }
+        if fs::symlink_metadata(&tmp).is_ok() {
+            let _ = remove_entry_path(&tmp);
+        }
+    }
 }
 
 pub(super) fn record_post_swap_state(

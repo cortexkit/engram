@@ -252,8 +252,9 @@ resume.
   trees of every entry that had not begun installing are removed, so a retry
   is a fresh `restore.run` that prepares again (use `paths` to name only the
   entries still to restore). If a sharing conflict appears during the swap
-  itself, the entry is first rolled back to its original; if that rollback
-  fails, the reply is `restore_failed` instead and boot recovery finishes it.
+  itself, the entry is first rolled back to its original and its prepared tree
+  is removed; if that rollback fails, the reply is `restore_failed` instead and
+  boot recovery finishes it.
   A permission failure (access denied) keeps its existing error code unless
   probing the target again finds it held open.
 - `restore.unit` never installs into a live target itself; the owners import

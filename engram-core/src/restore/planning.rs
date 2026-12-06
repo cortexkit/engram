@@ -134,6 +134,14 @@ impl RestoreRun<'_> {
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
         let tmp = self.temp_root(entry_id)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
+        // A prepared tree that is gone (for example, discarded after a
+        // rolled-back install) cannot be planned or installed again.
+        if fs::symlink_metadata(&tmp).is_err() {
+            return Err(RestoreError::PreparedContentChanged {
+                entry_id: entry_id.into(),
+                path: tmp,
+            });
+        }
         let mut nodes: BTreeMap<_, _> = preparation
             .nodes
             .iter()

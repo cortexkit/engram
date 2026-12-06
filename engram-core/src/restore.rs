@@ -2036,6 +2036,7 @@ impl RestoreRun<'_> {
                     installed,
                     journal,
                 )?;
+                self.discard_rolled_back_temp(entry_id);
                 #[cfg(windows)]
                 if let RestoreError::Io(source) = &error {
                     let sharing = source.raw_os_error() == Some(32)
@@ -4705,7 +4706,10 @@ mod tests {
         assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
         assert!(!live.exists(), "refusal must preserve the owner's deletion");
         assert!(!work.join("undo/configs_tree").exists());
-        assert!(work.join("tmp/configs_tree/a.toml").exists());
+        assert!(
+            !work.join("tmp/configs_tree").exists(),
+            "a rolled-back install removes its decrypted prepared tree"
+        );
     }
 
     #[test]
@@ -4740,7 +4744,10 @@ mod tests {
         assert!(live.is_dir());
         assert!(!live.join("a.toml").exists());
         assert!(!work.join("undo/configs_tree").exists());
-        assert!(work.join("tmp/configs_tree/a.toml").exists());
+        assert!(
+            !work.join("tmp/configs_tree").exists(),
+            "a rolled-back install removes its decrypted prepared tree"
+        );
     }
 
     #[test]
@@ -4777,7 +4784,10 @@ mod tests {
             b"late owner write"
         );
         assert!(!work.join("undo/configs_tree").exists());
-        assert!(work.join("tmp/configs_tree/a.toml").exists());
+        assert!(
+            !work.join("tmp/configs_tree").exists(),
+            "a rolled-back install removes its decrypted prepared tree"
+        );
     }
 
     #[test]
