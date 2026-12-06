@@ -173,40 +173,65 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
 
 fn prepare_audit_schema<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
     // Resolve the column without reading the full register schema on genesis.
-    match store.rows.counting().query_typed::<serde::de::IgnoredAny>(
+    let installed = match store.rows.counting().query_typed::<serde::de::IgnoredAny>(
         "SELECT audit_mutation_seq FROM v2_registers LIMIT 0",
         &[],
     ) {
-        Ok(_) => return Ok(()),
-        Err(error) if error.contains("no such column: audit_mutation_seq") => {}
+        Ok(_) => true,
+        Err(error) if error.contains("no such column: audit_mutation_seq") => false,
         Err(error) => return Err(storage_error(error)),
+    };
+    if !installed {
+        store.transaction(|| {
+            store.exec(ADD_AUDIT_MUTATION_SEQ, &[])?;
+            // A full purge deletes the register row before the reservation and
+            // claim-batch rows, so its own transition to purging is the step
+            // that tells an in-flight audit the account changed.
+            store.exec(
+                "CREATE TRIGGER v2_registers_audit_purge AFTER UPDATE OF purging ON v2_registers
+                 WHEN OLD.purging=0 AND NEW.purging=1
+                 BEGIN UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1; END",
+                &[],
+            )
+        })?;
     }
-    // Install the sequence and its writers together. Triggers also see writes
-    // made by an older Worker if the deployment is rolled back.
-    store.transaction(|| {
-        store.exec(ADD_AUDIT_MUTATION_SEQ, &[])?;
-        for table in ["v3_reservations", "v3_claim_batches"] {
-            for operation in ["INSERT", "UPDATE", "DELETE"] {
-                // Backup wipe accounts for its bounded delete page once. A
-                // full purge deletes the register before these rows. The
-                // register's transition to purging already advances the fence.
-                let guard = if operation == "DELETE" {
-                    "WHEN (SELECT backup_wiping FROM v2_registers WHERE id=1)=0"
-                } else {
-                    ""
-                };
-                store.exec(&format!(
-                    "CREATE TRIGGER {table}_audit_{operation} AFTER {operation} ON {table} {guard}
-                     BEGIN UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1; END"
-                ), &[])?;
-            }
-        }
-        store.exec(
-            "CREATE TRIGGER v2_registers_audit_purge AFTER UPDATE OF purging ON v2_registers
-             WHEN OLD.purging=0 AND NEW.purging=1
-             BEGIN UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1; END",
+    drop_audit_row_triggers(store)
+}
+
+const AUDIT_ROW_TRIGGERS: [&str; 6] = [
+    "v3_reservations_audit_INSERT",
+    "v3_reservations_audit_UPDATE",
+    "v3_reservations_audit_DELETE",
+    "v3_claim_batches_audit_INSERT",
+    "v3_claim_batches_audit_UPDATE",
+    "v3_claim_batches_audit_DELETE",
+];
+
+/// Remove the per-row audit triggers an earlier Worker installed. They added
+/// one register write for every reservation or claim-batch row written;
+/// `SqlStore::apply` and the pruning pages now advance the sequence once per
+/// transaction instead. A Worker rolled back to the trigger version finds the
+/// column present and does not reinstall them, so until the next deploy its
+/// writes leave the sequence unchanged and its quota audit can compare a
+/// listing that a concurrent write moved.
+fn drop_audit_row_triggers<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
+    let names = AUDIT_ROW_TRIGGERS.map(|name| format!("'{name}'")).join(",");
+    if store
+        .query::<serde::de::IgnoredAny>(
+            &format!(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN ({names}) LIMIT 1"
+            ),
             &[],
-        )
+        )?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    store.transaction(|| {
+        for name in AUDIT_ROW_TRIGGERS {
+            store.exec(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
+        }
+        Ok(())
     })
 }
 

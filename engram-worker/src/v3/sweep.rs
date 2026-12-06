@@ -45,6 +45,10 @@ const OWNER_TABLES: &[(u8, &str)] = &[
     (134, "v3_deletion_batches"),
 ];
 
+/// Snapshot taken when a listing starts, for the quota audit only. If any
+/// reservation or claim batch is written before the listing completes, the
+/// listed bytes and the registers are not comparable and the audit is skipped.
+/// No deletion decision reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AuditFence {
     // Keep the old count fields so a rolled-back Worker can still read a

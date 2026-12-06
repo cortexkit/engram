@@ -22,6 +22,8 @@ const MEMBERS_PER_CHUNK: usize = 8192;
 const UNCHARGED_RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 mod activation;
+#[cfg(test)]
+mod audit_tests;
 mod claims;
 mod cleanup;
 #[cfg(test)]
@@ -89,6 +91,46 @@ pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_index_sets (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, kind INTEGER NOT NULL, finalized INTEGER NOT NULL, declared_at INTEGER NOT NULL DEFAULT 0, expected_digest BLOB, expected_count INTEGER NOT NULL, last_named_at INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
 ];
+
+/// Advances the sequence the sweep's quota audit compares across an R2
+/// listing. A changed value means a reservation or claim batch was written
+/// while the listing was in flight, so the listed bytes cannot be compared with
+/// the registers. Every writer of `v3_reservations` or `v3_claim_batches` runs
+/// it once per transaction: `SqlStore::apply`, the settlement prune page and
+/// the backup wipe page.
+pub(crate) const ADVANCE_AUDIT_SEQUENCE: &str =
+    "UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1";
+
+/// Whether an effect writes `v3_reservations` or `v3_claim_batches` rows. No
+/// wildcard arm: a new effect must decide here before it compiles, because a
+/// missed step lets the quota audit compare a listing against registers that
+/// moved under it.
+fn changes_audited_rows(effect: &Effect) -> bool {
+    match effect {
+        Effect::Reservation(_) | Effect::Batches { .. } => true,
+        Effect::Registers(_)
+        | Effect::Generation(_)
+        | Effect::RemoveGenerationFloors { .. }
+        | Effect::Head(_, _)
+        | Effect::Container(_)
+        | Effect::Index(_, _)
+        | Effect::Pin(_)
+        | Effect::PinEvent(_)
+        | Effect::PrunePinEvents(_)
+        | Effect::Uncharged(_, _)
+        | Effect::RemoveUncharged(_)
+        | Effect::Candidate(_)
+        | Effect::ScanCandidate(_)
+        | Effect::CompleteCandidates
+        | Effect::RemoveCandidate(_)
+        | Effect::Deletion(_)
+        | Effect::RemoveDeletion(_)
+        | Effect::Mark(_)
+        | Effect::MarkReset
+        | Effect::MarkChunk { .. }
+        | Effect::MarkStored { .. } => false,
+    }
+}
 
 /// Borrows the account's counting backend, including its transactionSync bridge.
 /// Call `transaction` around a load/decide/apply sequence; it cannot suspend.
@@ -1244,6 +1286,10 @@ impl<B: SqlBackend> SqlStore<'_, B> {
 
     pub fn apply(&self, effects: &[Effect]) -> Result<()> {
         self.transaction(|| {
+            // One audit-sequence step per effect batch that writes reservation
+            // or claim-batch rows. It rides on this batch's register write when
+            // there is one, so the common admission paths pay no extra row.
+            let mut audit_pending = effects.iter().any(changes_audited_rows);
             let uploaded_before = if effects.iter().any(|e|matches!(e,Effect::Registers(_))) { Some(self.registers()?.uploaded_bytes) } else { None };
             // An active batch keeps the expiry of its original receipt. Fold
             // that expiry into the register write regardless of effect order.
@@ -1284,8 +1330,15 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                         chunks.write(&mut payload); len.write(&mut payload); digest.write(&mut payload);
                         self.exec("INSERT INTO v3_sweep(id,mark_time,mark_seq,payload) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET mark_time=excluded.mark_time,mark_seq=excluded.mark_seq,payload=excluded.payload", &[number(*at)?,number(*seq)?,blob(payload)])?;
                     }
-                    _=>self.apply_row(effect, issued_until)?,
+                    _=>{
+                        let audit_step = audit_pending && matches!(effect, Effect::Registers(_));
+                        self.apply_row(effect, issued_until, audit_step)?;
+                        audit_pending &= !audit_step;
+                    }
                 }
+            }
+            if audit_pending {
+                self.exec(ADVANCE_AUDIT_SEQUENCE, &[])?;
             }
             self.apply_candidates(effects)?;
             self.apply_uncharged(uncharged)?;
@@ -1351,7 +1404,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         }
         self.exec(&format!("DELETE FROM {table} WHERE {predicate}"), params)
     }
-    fn apply_row(&self, effect: &Effect, issued_until: u64) -> Result<()> {
+    fn apply_row(&self, effect: &Effect, issued_until: u64, audit_step: bool) -> Result<()> {
         if let Effect::Registers(registers) = effect {
             // Fold the previous gauge before changing it, inside the register
             // transaction, so each completed storage hour has the right bytes.
@@ -1363,7 +1416,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             .map_err(storage_error)?;
         }
         match effect {
-            Effect::Registers(r)=>self.apply_registers(r, issued_until),
+            Effect::Registers(r)=>self.apply_registers(r, issued_until, audit_step),
             Effect::Reservation(r)=>{
                 let payload=self.encode_record(owner(15,r.pub_id),r,false)?;
                 self.exec("INSERT INTO v3_reservations(pub_id,device,state,bytes,unspent_allotment,expires_at,sources,payload) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pub_id) DO UPDATE SET device=excluded.device,state=excluded.state,bytes=excluded.bytes,unspent_allotment=excluded.unspent_allotment,expires_at=excluded.expires_at,sources=excluded.sources,payload=excluded.payload",&[blob(r.pub_id),blob(r.device),SqlParam::Integer(match r.state{ReservationState::Open=>0,ReservationState::Committed=>1,ReservationState::Expired=>2}),number(r.unspent)?,number(r.unspent)?,number(r.expires_at)?,blob(encode(&r.sources)),blob(payload)])

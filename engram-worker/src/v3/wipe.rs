@@ -306,13 +306,9 @@ fn sql_page<B: SqlBackend>(
         };
         deleted = crate::rows_sql::purge_rows::empty_page(rows, name, delete_limit)?;
         if deleted != 0 && matches!(name, "v3_reservations" | "v3_claim_batches") {
-            // The row triggers skip backup wipe deletes so a page needs just
-            // one fence update and keeps its original deletion budget.
-            exec(
-                rows,
-                "UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1",
-                &[],
-            )?;
+            // These deletes bypass `SqlStore::apply`, so the page advances
+            // the quota-audit sequence itself, once for the whole page.
+            exec(rows, crate::v3::store::ADVANCE_AUDIT_SEQUENCE, &[])?;
         }
         if deleted < delete_limit {
             p.table += 1;
