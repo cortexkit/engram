@@ -59,7 +59,11 @@ fn page_db_restore_starts_the_next_slab_while_a_slow_slab_is_in_flight() {
         assert!(slabs.len() > 8, "the fixture must exceed the concurrency limit");
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let arrivals_seen_by_proxy = arrivals.clone();
-        let slow_delay = Duration::from_secs(2);
+        // Hold the first slab far longer than decrypting and writing seven 4 MiB
+        // slabs takes on a slow debug-build runner (a 2 s hold was exceeded on
+        // GitHub's runner). A queue that waits for the first slab still fails:
+        // its ninth request cannot start until this hold ends.
+        let slow_delay = Duration::from_secs(10);
         let slab_paths = slabs.clone();
         proxy.set_fault(Some(Box::new(move |request| {
             if !object_read(request) || !slab_paths.contains(&request.path) { return None; }
