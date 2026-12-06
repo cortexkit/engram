@@ -221,20 +221,85 @@ pub(crate) async fn handle_control_request(
     send(writer, response).await
 }
 
-/// Decode a management request body. For `archive.ticket`, wipe the raw body
-/// and move the password out of `params` into zeroizing storage at once, so
-/// every refusal before the ticket handler drops only zeroized copies.
+/// Request fields that hold a secret, by method: the archive ticket's
+/// password and the recovery code.
+fn secret_fields(method: &str) -> &'static [&'static str] {
+    match method {
+        archive::tickets::TICKET_OP => &["password"],
+        RECOVER_OP => &["recoveryCode"],
+        RECOVERY_CONFIRM_OP => &["code", "recoveryCode"],
+        _ => &[],
+    }
+}
+
+/// A request's secret fields, moved out of its params into zeroizing storage.
+#[derive(Default)]
+pub(crate) struct RequestSecrets(Vec<(&'static str, zeroize::Zeroizing<String>)>);
+
+impl RequestSecrets {
+    /// Move each secret field that holds a string out of `params`, leaving
+    /// `null` there. The string's buffer moves; nothing is copied.
+    fn take_from(method: &str, params: &mut serde_json::Value) -> Self {
+        let mut secrets = Vec::new();
+        for field in secret_fields(method) {
+            if let Some(serde_json::Value::String(secret)) = params
+                .get_mut(*field)
+                .filter(|value| value.is_string())
+                .map(serde_json::Value::take)
+            {
+                secrets.push((*field, zeroize::Zeroizing::new(secret)));
+            }
+        }
+        Self(secrets)
+    }
+
+    /// Hand one secret to a caller that takes it directly.
+    pub(crate) fn take(&mut self, field: &str) -> Option<zeroize::Zeroizing<String>> {
+        let index = self.0.iter().position(|(name, _)| *name == field)?;
+        Some(self.0.swap_remove(index).1)
+    }
+
+    /// Run `f` with each secret moved back into its field of `params`, then
+    /// move them out again, so only `Zeroizing` ever frees a buffer that held
+    /// one. The handlers read these fields from params like any other.
+    pub(crate) fn lend<T>(
+        &mut self,
+        params: &mut serde_json::Value,
+        f: impl FnOnce(&serde_json::Value) -> T,
+    ) -> T {
+        if let Some(object) = params.as_object_mut() {
+            for (field, secret) in &mut self.0 {
+                object.insert(
+                    (*field).to_owned(),
+                    serde_json::Value::String(std::mem::take(&mut **secret)),
+                );
+            }
+        }
+        let result = f(params);
+        for (field, secret) in &mut self.0 {
+            if let Some(serde_json::Value::String(lent)) =
+                params.get_mut(*field).map(serde_json::Value::take)
+            {
+                **secret = lent;
+            }
+        }
+        result
+    }
+}
+
+/// Decode a management request body. For a method that carries a secret
+/// (the archive ticket's password, the recovery code), wipe the raw body and
+/// move the secret out of `params` into zeroizing storage at once, so every
+/// refusal before the handler drops only zeroized copies.
 pub(crate) fn decode_request(
     body: &mut Vec<u8>,
-) -> Result<(ManagementRequest, Option<zeroize::Zeroizing<String>>), serde_json::Error> {
+) -> Result<(ManagementRequest, RequestSecrets), serde_json::Error> {
     let mut request: ManagementRequest = serde_json::from_slice(body)?;
-    let password = if request.method == archive::tickets::TICKET_OP {
+    if !secret_fields(&request.method).is_empty() {
         zeroize::Zeroize::zeroize(body);
-        archive::tickets::take_password(&mut request.params)
-    } else {
-        None
-    };
-    Ok((request, password))
+    }
+    let secrets = RequestSecrets::take_from(&request.method, &mut request.params);
+    Ok((request, secrets))
 }
 
 /// A management request body: `{ "method": "...", "params": {...} }`.
@@ -282,7 +347,7 @@ pub(crate) async fn handle_management_request(
     let epoch = frame.header.epoch;
     let ver = frame.header.ver;
 
-    let (request, ticket_password) = match decode_request(&mut frame.body) {
+    let (mut request, mut secrets) = match decode_request(&mut frame.body) {
         Ok(decoded) => decoded,
         Err(e) => {
             return send_route_error(
@@ -357,15 +422,17 @@ pub(crate) async fn handle_management_request(
     let _in_flight = InFlightOp::track(state, corr, &request.method);
 
     let result = if archive_ticket {
-        archive::tickets::handle(Arc::clone(state), request.params, ticket_password).await
+        archive::tickets::handle(Arc::clone(state), request.params, secrets.take("password")).await
     } else if MANAGEMENT_OPS.contains(&request.method.as_str()) {
         // Validation reads the keystore, SQLite and credential files. Keep it
         // off the async workers just like execution, so slow local I/O cannot
         // prevent the module connection from answering health probes.
         let validation_state = Arc::clone(state);
         let prepared = tokio::task::spawn_blocking(move || {
-            approval::prepare_call(&validation_state, &request.method, &request.params)
-                .map(|approval| (request, approval))
+            let approval = secrets.lend(&mut request.params, |params| {
+                approval::prepare_call(&validation_state, &request.method, params)
+            });
+            approval.map(|approval| (request, secrets, approval))
         })
         .await
         .unwrap_or_else(|error| {
@@ -376,7 +443,7 @@ pub(crate) async fn handle_management_request(
         });
         match prepared {
             Err(refusal) => Err(refusal),
-            Ok((request, mut approval)) => {
+            Ok((request, secrets, mut approval)) => {
                 let permission = match approval.summary.take() {
                     Some(summary) => state.operator.confirm(writer, &frame, summary).await,
                     None => Ok(()),
@@ -389,6 +456,7 @@ pub(crate) async fn handle_management_request(
                             request.method,
                             request.params,
                             approval,
+                            secrets,
                         )
                         .await
                     }
@@ -475,15 +543,19 @@ pub(crate) async fn run_management_op(
     method: String,
     params: serde_json::Value,
     approval: approval::PreparedApproval,
+    mut secrets: RequestSecrets,
 ) -> Result<serde_json::Value, (String, String)> {
     let op = method.clone();
+    let mut params = params;
     match tokio::task::spawn_blocking(move || {
-        match (approval.release, approval.revoke, approval.unenroll) {
-            (Some(plan), _, _) => plan.apply(&state),
-            (_, Some(plan), _) => state.revoke_prepared(&params, Some(&plan)),
-            (_, _, Some(plan)) => state.unenroll_prepared(&params, Some(&plan)),
-            _ => dispatch_management_op(&state, &op, &params),
-        }
+        secrets.lend(&mut params, |params| {
+            match (approval.release, approval.revoke, approval.unenroll) {
+                (Some(plan), _, _) => plan.apply(&state),
+                (_, Some(plan), _) => state.revoke_prepared(params, Some(&plan)),
+                (_, _, Some(plan)) => state.unenroll_prepared(params, Some(&plan)),
+                _ => dispatch_management_op(&state, &op, params),
+            }
+        })
     })
     .await
     {

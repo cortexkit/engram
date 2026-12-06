@@ -512,14 +512,10 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut writer = BufWriter::new(write_half);
-    while let Some(frame) = rx.recv().await {
-        write_frame(&mut writer, &frame)
-            .await
-            .map_err(|e| ModuleError::Message(e.to_string()))?;
-        while let Ok(frame) = rx.try_recv() {
-            write_frame(&mut writer, &frame)
-                .await
-                .map_err(|e| ModuleError::Message(e.to_string()))?;
+    while let Some(mut frame) = rx.recv().await {
+        write_one(&mut writer, &mut frame).await?;
+        while let Ok(mut frame) = rx.try_recv() {
+            write_one(&mut writer, &mut frame).await?;
         }
         writer
             .flush()
@@ -531,6 +527,59 @@ where
         .await
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     Ok(())
+}
+
+/// Replies whose body carries a recovery code, by channel and correlation id.
+/// The writer sends each one past its buffer and wipes the body once written.
+static SECRET_REPLIES: std::sync::Mutex<Vec<(u16, u64)>> = std::sync::Mutex::new(Vec::new());
+/// How many entries `SECRET_REPLIES` holds, so ordinary frames skip its lock.
+static SECRET_REPLIES_PENDING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn mark_secret_reply(channel: u16, corr: u64) {
+    SECRET_REPLIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((channel, corr));
+    SECRET_REPLIES_PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn take_secret_reply(frame: &Frame) -> bool {
+    if SECRET_REPLIES_PENDING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let mut pending = SECRET_REPLIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (frame.header.channel, frame.header.corr);
+    let Some(index) = pending.iter().position(|entry| *entry == key) else {
+        return false;
+    };
+    pending.swap_remove(index);
+    SECRET_REPLIES_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// Write one frame. A reply marked by `mark_secret_reply` goes straight to the
+/// connection, so the buffer never holds a copy of it, and its body is wiped
+/// as soon as it is written.
+pub(crate) async fn write_one<W>(
+    writer: &mut BufWriter<W>,
+    frame: &mut Frame,
+) -> Result<(), ModuleError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let failed = |e: std::io::Error| ModuleError::Message(e.to_string());
+    if !take_secret_reply(frame) {
+        return write_frame(writer, frame)
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()));
+    }
+    writer.flush().await.map_err(failed)?;
+    let written = write_frame(writer.get_mut(), frame).await;
+    zeroize::Zeroize::zeroize(&mut frame.body);
+    written.map_err(|e| ModuleError::Message(e.to_string()))
 }
 
 /// The private registration channel proves the supervised spawn's identity;
@@ -809,7 +858,13 @@ pub(crate) async fn send_route_result(
             return send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
         }
     };
-    let (ty, body) = reply::body(FrameType::Response, &json!({ "result": value }))?;
+    let mut reply = json!({ "result": value });
+    let serialized = reply::body(FrameType::Response, &reply);
+    // A reply that returns a recovery code (enable, rotation, revoke) must not
+    // leave the code in freed memory: wipe the value now, and have the writer
+    // wipe the framed body once it is sent.
+    let secret = scrub_recovery_code(&mut reply["result"]);
+    let (ty, body) = serialized?;
     match Frame::build_with_version(
         ver,
         ty,
@@ -819,7 +874,12 @@ pub(crate) async fn send_route_result(
         corr,
         body,
     ) {
-        Ok(response) => send(writer, response).await,
+        Ok(response) => {
+            if secret {
+                mark_secret_reply(channel, corr);
+            }
+            send(writer, response).await
+        }
         Err(error) => {
             send_route_error(
                 writer,
@@ -832,6 +892,18 @@ pub(crate) async fn send_route_result(
             )
             .await
         }
+    }
+}
+
+/// Wipe a reply's `recoveryCode` in place once its body has been serialized,
+/// and say whether there was one.
+pub(crate) fn scrub_recovery_code(result: &mut serde_json::Value) -> bool {
+    match result.get_mut("recoveryCode") {
+        Some(serde_json::Value::String(code)) => {
+            zeroize::Zeroize::zeroize(code);
+            true
+        }
+        _ => false,
     }
 }
 

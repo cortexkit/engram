@@ -200,15 +200,6 @@ struct Request {
     password: Option<Zeroizing<String>>,
 }
 
-/// Move a ticket request's password out of `params`, leaving `null` there.
-/// The string's buffer moves into the zeroizing wrapper without a copy.
-pub(crate) fn take_password(params: &mut Value) -> Option<Zeroizing<String>> {
-    match params.get_mut("password").map(Value::take) {
-        Some(Value::String(password)) => Some(Zeroizing::new(password)),
-        _ => None,
-    }
-}
-
 impl Request {
     fn parse(params: Value, password: Option<Zeroizing<String>>) -> Result<Self> {
         let purpose = match params["purpose"].as_str() {
@@ -388,7 +379,8 @@ mod tests {
             "purpose": "archive", "password": "correct horse battery"
         }}))
         .unwrap();
-        let (request, password) = crate::management::decode_request(&mut body).unwrap();
+        let (request, mut secrets) = crate::management::decode_request(&mut body).unwrap();
+        let password = secrets.take("password");
         // Every refusal before the ticket handler drops `request`; it must no
         // longer hold the password, and the raw body must already be wiped.
         assert!(body.is_empty());
@@ -403,7 +395,8 @@ mod tests {
             "password": "not a ticket"
         }}))
         .unwrap();
-        let (request, password) = crate::management::decode_request(&mut other).unwrap();
+        let (request, mut secrets) = crate::management::decode_request(&mut other).unwrap();
+        let password = secrets.take("password");
         assert!(password.is_none());
         assert_eq!(request.params["password"], "not a ticket");
     }
