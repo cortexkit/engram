@@ -74,11 +74,13 @@ Adding a computer links it to the same backup account. You need both computers, 
 4. Approve on the computer that already backs up. A person must confirm at that computer.
 5. Copy the approval to the new computer and finish there. A person must confirm at this computer too.
 
+If another account change displaced the approved join, start a new challenge and compare the new short code before approving again. Do not retry the displaced challenge.
+
 ### Keep your recovery code safe
 
 The recovery code is 28 letters and digits, shown in seven groups of four. Case, spaces and hyphens don't matter, and `I` and `L` read as `1` and `O` as `0`. The code has a built-in check, so most typos are caught right away.
 
-After setup, you need the code again if you lose every computer on the account, or if this computer's keys go missing from the Credential Vault. When you remove a computer, the account gets new keys and a new recovery code, and older codes stop working.
+After setup, you need the code again if you lose every computer on the account, or if this computer's keys go missing from the Credential Vault. Removing a computer normally rotates the keys, and older recovery codes stop working once rotation commits. If you explicitly remove the computer without rotating, the current recovery code still works and that computer may still have the old keys.
 
 ### Recover after losing every computer
 
@@ -156,12 +158,16 @@ These actions ask the person at the computer to confirm before they start:
 - purging the backup account and all cloud backups
 - wiping cloud backups for a fresh start
 - changing retention or the storage limit
-- exporting a backup, which includes private keys
+- exporting a backup with its encrypted recovery copy
 - releasing old backups
 - restoring, except a trial run
 - recording retired backup history by hand, and two repair steps for stuck session uploads
 
 Checking status, running a backup, checking a backup and normal session saving need no confirmation.
+
+If another computer removed this one, sign in with the backup account again before leaving locally. Backup and Restore verifies the removal before it asks you to confirm local erasure. This does not purge the backup account or remove local session history. If this computer is still enrolled, signing in alone does not permit the erasure.
+
+An export prefers the account's current encrypted recovery copy even for an older backup. If the cloud is unavailable and a usable local recovery copy exists, it can use that copy instead. Check the recovery copy listed in the export result rather than assuming it matches the date or keys of the backup you selected.
 
 ### What it stores on this computer
 
@@ -199,9 +205,9 @@ Every setting applies live, with no restart. If a change is invalid, Backup and 
 
 ### `/workerUrl`
 
-The address of the cloud backup service this computer uploads to. Leave it empty to turn cloud backup off. Session saving, agent moves and archive files keep working.
+The address of the cloud backup service this computer uploads to. Leaving it empty removes the cloud target but does not unenroll this computer. An enrolled session needs a writer lease: time-limited permission from the cloud for this computer to write the session. Clearing the address can block writes that need to obtain or renew that permission. Agent moves and archive files do not use this address for transport.
 
-The address must start with `https://`. The only exception is plain `http://` to `localhost`, `127.0.0.1` or `[::1]`, for local testing. It can't contain a query or a fragment.
+Use an absolute HTTPS URL with a host. Plain HTTP is accepted only with the host `localhost`, `127.0.0.1` or `[::1]`, for local testing. The URL cannot contain a query or a fragment. Trailing slashes are removed when the address is used.
 
 Default: empty. Applies live.
 
@@ -237,13 +243,13 @@ Default: none. Every entry must set it. Applies live.
 
 ### `/restoreKinds/participants/paths`
 
-Optional. The files this module owns in a backup, as relative paths. A path may contain `{id}`, which stands for the item being restored. Paths can't be absolute or contain `..`. If you set the list, it must not be empty.
+Optional. The files this module owns in a backup, as relative paths. A path may contain `{id}`, which stands for the item being restored. Use `/` as the separator on every system. Paths cannot be empty, absolute, or contain a `..` or empty component. If you set the list, it must not be empty.
 
 Default: not set. Applies live.
 
 ### `/restoreKinds/participants/source`
 
-Optional. The relative path the module imports from. It may contain `{id}`. It can't be empty or absolute, or contain `..`.
+Optional. The relative path the module imports from. It follows the same `/` separator and template rules as `paths`.
 
 Default: not set. Applies live.
 
@@ -293,6 +299,7 @@ The health summary is one line. It may show these sentences:
 - **"The vault has no backup keys. Recover this computer with your recovery code."** This computer is set up for backup, but its keys are gone from the Credential Vault. Recover this computer with your recovery code, as in "Recover after losing every computer".
 - **"The backup keystore could not be read."** The setup file in the data folder can't be read. The verbose output gives the reason.
 - **"Settings are invalid: …"** A setting is wrong. Backup and Restore keeps using the last valid settings. Fix the setting named in the sentence.
+- **"The backup store could not be read for at least 10 minutes. Backup status may be out of date."** Check local store access before relying on the reported backup state.
 - **"… restore runs need recovery before backups can run …"** A restore was interrupted, and backups wait until it is repaired. Look at the restore named in the sentence, then restart.
 - **"Restore … needs inspection at live path …"** An interrupted restore left files that need a person to check. The sentence names the live, original and temporary paths.
 - **"Cloud cleanup stopped: …; it needs an operator."** or **"The cloud's daily cleanup check is getting large; tell the engram maintainers."** Something in the cloud needs attention from the people who run the backup service.
