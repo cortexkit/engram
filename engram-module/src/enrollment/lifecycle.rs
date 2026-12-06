@@ -534,6 +534,7 @@ impl EngramState {
     pub(crate) fn quota_set(
         &self,
         params: &serde_json::Value,
+        raise_only: bool,
     ) -> Result<serde_json::Value, (String, String)> {
         let new_quota = params["quotaBytes"].as_u64().ok_or((
             "invalid_request".into(),
@@ -556,9 +557,23 @@ impl EngramState {
             "keystore disappeared during quota_set preflight".into(),
         ))?;
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let result = target
-            .quota_adjust(ks.account_id, &signer, new_quota)
-            .map_err(cloud_route_error)?;
+        let result = if raise_only {
+            target.quota_raise(ks.account_id, &signer, new_quota)
+        } else {
+            target.quota_adjust(ks.account_id, &signer, new_quota)
+        }
+        .map_err(|error| {
+            if raise_only
+                && matches!(&error, cloud::CloudError::Rejected(409, body)
+                    if cloud::typed_refusal_code(body).as_deref() == Some("quota_raise_must_not_lower"))
+            {
+                return (
+                    "gateway_refused".into(),
+                    "The backup storage quota is already higher than requested; no quota was lowered. Refresh the current quota and try again.".into(),
+                );
+            }
+            cloud_route_error(error)
+        })?;
         // Either act appends a signed record, which moves the cloud's control
         // head; the Worker refuses to mint a worker token for any other head,
         // so sync before reporting success.

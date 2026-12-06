@@ -32,6 +32,17 @@ cannot ask for operator presence, the method refuses with
 refuses with `operator_confirm_failed` and `detail.daemonCode`
 `unsupported_control_frame`.
 
+The manifest's `confirm_operations` lists `engram.quota_set`,
+`engram.generation_retirement_backfill`, and `session.park_repair`. For these
+routine requests, Engram adds `"kind":"operation"` and `"operation":"<method>"`
+to `operator.confirm`; the daemon skips the prompt only on trusted routes from
+CortexKit's Alfonso desktop app (`alfonso-desktop`). For `engram.quota_set`,
+Engram sends those fields only when an authenticated cloud read shows the
+requested limit is strictly higher, and the call can then only submit a signed
+quota raise. A quota lowering, an unchanged or unknown quota, and other gated
+requests omit those fields and still require a prompt even in the desktop app.
+The terminal and agent shells cannot skip prompts.
+
 Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.retention_set`,
 `engram.release_entry_floors`,
 `engram.quota_set`, `engram.enroll`, `engram.recover`,

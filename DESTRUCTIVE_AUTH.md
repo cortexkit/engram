@@ -233,14 +233,12 @@ person approved that exact recorded act. See
 caller timeout. `ReseedOverride` tooling still requires the recovery code as
 well.
 
-Presence is macOS-only today, but the locked daemon advertises
-`operator.confirm` on every system. On Windows its provider reports no
-presence, so every gated method refuses before it enters the operation with
-`operator_presence_unavailable`. On Linux it refuses the same way: polkit
-agents may show only a fixed message, and a person must see what they approve.
-Both refusals name a reason in `detail.daemonCode`, such as `no_presence`.
-These operations stay refused on both systems until the daemon ships a
-presence provider there. An older daemon that does not advertise
+For Engram, the daemon may answer `operator.confirm` without prompting only on
+a trusted route from the Alfonso desktop app, and only for the three routine
+requests identified in `SCHEMAS.stage2.md`. A quota lowering cannot use that
+path. If the daemon cannot prompt when presence is required, it refuses with
+`operator_presence_unavailable` and a reason in `detail.daemonCode`, such as
+`no_presence`. An older daemon that does not advertise
 `operator.confirm` refuses with `operator_confirm_failed` and
 `detail.daemonCode` `unsupported_control_frame`. Every branch refuses before
 the operation is entered, and every refusal fails closed.

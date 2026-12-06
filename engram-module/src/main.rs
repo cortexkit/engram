@@ -1260,6 +1260,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // authoritative empty list.
     .provenance(Some(manifest_provenance()))
     .registration_channel(true)
+    .confirm_operations(Some(approval::ROUTINE_CONFIRM_OPERATIONS.iter().map(|name| (*name).into()).collect()))
     .operation_delivery(std::collections::BTreeMap::from([(
         session_door::OFFSETS_WATCH.to_string(),
         subc_protocol::manifest::OperationDelivery::WATCH,

@@ -941,6 +941,7 @@ pub fn publish_blocking(
 }
 
 mod publish;
+mod quota;
 mod session_request;
 mod wrapper_put;
 
@@ -1368,43 +1369,6 @@ impl CloudTarget {
             &account_id,
             signer,
             engram_core::control::LifecycleAct::BackupWipe,
-        )
-    }
-
-    pub fn quota_adjust(
-        &self,
-        account_id: [u8; 16],
-        signer: &ed25519_dalek::SigningKey,
-        new_quota_bytes: u64,
-    ) -> Result<serde_json::Value, CloudError> {
-        // Both directions are device-signed acts sent under this device's
-        // worker token, so an enrolled machine needs no account login. Lowering
-        // can stop every publish, so the Worker takes it only as `QuotaLower`;
-        // raising (or keeping) the quota is `QuotaRaise`.
-        let current = self
-            .get_state(&account_id)?
-            .get("quota_bytes")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| CloudError::Http("state response has no quota_bytes".into()))?;
-        let act = if new_quota_bytes < current {
-            engram_core::control::LifecycleAct::QuotaLower {
-                quota_bytes: new_quota_bytes,
-            }
-        } else {
-            engram_core::control::LifecycleAct::QuotaRaise {
-                quota_bytes: new_quota_bytes,
-            }
-        };
-        let mutation = self.post_lifecycle_act(&account_id, signer, act);
-        settle_by_readback(
-            "quota mutation",
-            "/state",
-            mutation,
-            self.get_state(&account_id),
-            |state| {
-                state.get("quota_bytes").and_then(serde_json::Value::as_u64)
-                    == Some(new_quota_bytes)
-            },
         )
     }
 

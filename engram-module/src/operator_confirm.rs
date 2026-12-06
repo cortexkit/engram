@@ -65,6 +65,7 @@ impl Connection {
         writer: &mpsc::Sender<Frame>,
         request: &Frame,
         summary: String,
+        routine_operation: Option<&str>,
     ) -> Result<(), Refusal> {
         if !self.supported {
             return Err(failed("unsupported_control_frame"));
@@ -92,10 +93,11 @@ impl Connection {
             sent: false,
             terminal: false,
         };
-        let body = serde_json::to_vec(&OperatorConfirmRequest::new(
+        let body = serde_json::to_vec(&confirmation_request(
             summary,
             request.header.channel,
             request.header.epoch,
+            routine_operation,
         ))
         .map_err(|_| failed("encode_failed"))?;
         let frame = Frame::build_with_version(
@@ -147,6 +149,21 @@ impl Connection {
             },
             _ => Err(unavailable("invalid_confirmation_frame")),
         }
+    }
+}
+
+fn confirmation_request(
+    summary: String,
+    channel: u16,
+    epoch: u32,
+    routine_operation: Option<&str>,
+) -> OperatorConfirmRequest {
+    let request = OperatorConfirmRequest::new(summary, channel, epoch);
+    match routine_operation {
+        Some(operation) => request
+            .with_kind(Some(subc_protocol::session::OperatorConfirmKind::Operation))
+            .with_operation(Some(operation.into())),
+        None => request,
     }
 }
 
@@ -239,6 +256,60 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn confirmation_wire_classifies_every_gated_operation() {
+        use crate::approval::routine_confirmation_operation;
+        use std::collections::BTreeSet;
+
+        let cases = [
+            ("engram.backup_wipe", false, false),
+            ("engram.enroll", false, false),
+            ("engram.enroll_approve", false, false),
+            ("engram.enroll_complete", false, false),
+            ("engram.export_generation", false, false),
+            ("engram.generation_retirement_backfill", false, true),
+            ("engram.purge", false, false),
+            ("engram.quota_set", false, false),
+            ("engram.quota_set", true, true),
+            ("engram.recover", false, false),
+            ("engram.recovery_confirm", false, false),
+            ("engram.release_entry_floors", false, false),
+            ("engram.retention_set", false, false),
+            ("engram.revoke", false, false),
+            ("engram.unenroll", false, false),
+            ("restore.run", false, false),
+            ("restore.unit", false, false),
+            ("session.force_take", false, false),
+            ("session.park_repair", false, true),
+        ];
+        // Backup wipe and entry-floor release are gated but absent from GATED_METHOD_NAMES.
+        let gated = crate::test_support::GATED_METHOD_NAMES
+            .into_iter()
+            .chain([crate::BACKUP_WIPE_OP, crate::RELEASE_ENTRY_FLOORS_OP])
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            cases.iter().map(|case| case.0).collect::<BTreeSet<_>>(),
+            gated
+        );
+
+        for (method, raise_only, routine) in cases {
+            let request = confirmation_request(
+                "describe the effect".into(),
+                7,
+                3,
+                routine_confirmation_operation(method, raise_only),
+            );
+            let wire = serde_json::to_value(request).unwrap();
+            if routine {
+                assert_eq!(wire["kind"], "operation", "{method}: {wire}");
+                assert_eq!(wire["operation"], method, "{wire}");
+            } else {
+                assert!(wire.get("kind").is_none(), "{method}: {wire}");
+                assert!(wire.get("operation").is_none(), "{method}: {wire}");
+            }
+        }
+    }
+
     fn request() -> Frame {
         Frame::build(
             FrameType::Request,
@@ -255,7 +326,8 @@ mod tests {
         let connection = Connection::new(&["operator.confirm".into()]);
         let (writer, mut outgoing) = mpsc::channel::<Frame>(2);
         let request = request();
-        let confirm = connection.confirm(&writer, &request, "purge the backup account".into());
+        let confirm =
+            connection.confirm(&writer, &request, "purge the backup account".into(), None);
         let daemon = async {
             let sent = outgoing.recv().await.unwrap();
             assert_eq!(sent.header.ty, FrameType::Request);
@@ -350,7 +422,7 @@ mod tests {
         let (writer, mut outgoing) = mpsc::channel::<Frame>(2);
         assert_eq!(
             connection
-                .confirm(&writer, &request(), "purge the backup account".into())
+                .confirm(&writer, &request(), "purge the backup account".into(), None)
                 .await,
             Err((
                 "operator_confirm_failed".into(),
@@ -382,7 +454,7 @@ mod tests {
                 assert!(connection.reply(&reply));
             };
             let (result, ()) = tokio::join!(
-                connection.confirm(&writer, &request, "purge the backup account".into()),
+                connection.confirm(&writer, &request, "purge the backup account".into(), None),
                 daemon
             );
             result.unwrap();
@@ -413,7 +485,7 @@ mod tests {
             assert!(!connection.reply(&late));
         };
         let (result, ()) = tokio::join!(
-            connection.confirm(&writer, &request, "purge the backup account".into()),
+            connection.confirm(&writer, &request, "purge the backup account".into(), None),
             daemon
         );
         assert_eq!(result.unwrap_err().0, "operator_presence_unavailable");
@@ -429,14 +501,14 @@ mod tests {
             connection.close();
         };
         let (result, ()) = tokio::join!(
-            connection.confirm(&writer, &request, "purge the backup account".into()),
+            connection.confirm(&writer, &request, "purge the backup account".into(), None),
             daemon
         );
         assert_eq!(result.unwrap_err().0, "operator_presence_unavailable");
         assert_eq!(outgoing.recv().await.unwrap().header.ty, FrameType::Cancel);
         assert_eq!(
             connection
-                .confirm(&writer, &request, "purge the backup account".into())
+                .confirm(&writer, &request, "purge the backup account".into(), None)
                 .await
                 .unwrap_err()
                 .0,

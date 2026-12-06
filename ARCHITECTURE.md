@@ -147,9 +147,11 @@ Worker.
    (`restore.run`, `restore.unit`),
   retirement backfill and session force-take or park repair first ask the
   daemon for operator confirmation (`operator_confirm.rs`; the summaries are
-  in `approval.rs`). On macOS that is Touch ID; daemons on other systems have
-  no confirmation provider yet and refuse. One operation asks once: resuming a
-  recorded backup wipe or purge does not ask again.
+  in `approval.rs`). Only CortexKit's trusted Alfonso desktop app skips the
+  prompt for `engram.quota_set` when raising the limit,
+  `engram.generation_retirement_backfill`, and `session.park_repair`.
+  One operation asks once: resuming a recorded backup wipe or purge does not
+  ask again.
 
 ## Capture
 

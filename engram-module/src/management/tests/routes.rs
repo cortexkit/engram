@@ -183,6 +183,28 @@ async fn a_panicking_management_op_still_answers_its_caller() {
 }
 
 #[test]
+fn manifest_lists_only_routine_confirmation_operations() {
+    let manifest = manifest(DEFAULT_MODULE_ID);
+    manifest.validate_confirm_operations().unwrap();
+    let wire = serde_json::to_value(manifest).unwrap();
+    let mut names = wire["confirm_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "engram.generation_retirement_backfill",
+            "engram.quota_set",
+            "session.park_repair",
+        ]
+    );
+}
+
+#[test]
 fn every_served_management_op_is_declared_in_the_manifest() {
     let _kdf_slot = crate::test_support::kdf();
     let declared: std::collections::BTreeSet<String> = manifest(DEFAULT_MODULE_ID)

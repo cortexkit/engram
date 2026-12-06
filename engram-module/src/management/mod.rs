@@ -445,7 +445,16 @@ pub(crate) async fn handle_management_request(
             Err(refusal) => Err(refusal),
             Ok((request, secrets, mut approval)) => {
                 let permission = match approval.summary.take() {
-                    Some(summary) => state.operator.confirm(writer, &frame, summary).await,
+                    Some(summary) => {
+                        let routine = approval::routine_confirmation_operation(
+                            &request.method,
+                            approval.quota_raise_only,
+                        );
+                        state
+                            .operator
+                            .confirm(writer, &frame, summary, routine)
+                            .await
+                    }
                     None => Ok(()),
                 };
                 match permission {
@@ -553,6 +562,9 @@ pub(crate) async fn run_management_op(
                 (Some(plan), _, _) => plan.apply(&state),
                 (_, Some(plan), _) => state.revoke_prepared(params, Some(&plan)),
                 (_, _, Some(plan)) => state.unenroll_prepared(params, Some(&plan)),
+                _ if op == QUOTA_SET_OP && approval.quota_raise_only => {
+                    state.quota_set(params, true)
+                }
                 _ => dispatch_management_op(&state, &op, params),
             }
         })
@@ -618,7 +630,7 @@ pub(crate) fn dispatch_management_op(
         PURGE_OP => state.purge(params),
         BACKUP_WIPE_OP => backup_wipe::handle(state, params),
         UNENROLL_OP => state.unenroll(params),
-        QUOTA_SET_OP => state.quota_set(params),
+        QUOTA_SET_OP => state.quota_set(params, false),
         VERIFY_OP => state.backup_verify(params),
         SESSION_STATUS_OP => state.session_status(params),
         ROOTS_OP => state.roots(params),

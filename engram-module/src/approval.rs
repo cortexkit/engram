@@ -9,11 +9,30 @@ use crate::{
 
 type Refusal = (String, String);
 
+pub(crate) const ROUTINE_CONFIRM_OPERATIONS: &[&str] = &[
+    QUOTA_SET_OP,
+    GENERATION_RETIREMENT_BACKFILL_OP,
+    SESSION_PARK_REPAIR_OP,
+];
+
 pub(crate) struct PreparedApproval {
     pub(crate) summary: Option<String>,
+    pub(crate) quota_raise_only: bool,
     pub(crate) release: Option<entry_floors::ReleasePlan>,
     pub(crate) revoke: Option<RevokePlan>,
     pub(crate) unenroll: Option<enrollment::unenroll::UnenrollPlan>,
+}
+
+pub(crate) fn routine_confirmation_operation(
+    method: &str,
+    quota_raise_only: bool,
+) -> Option<&'static str> {
+    match method {
+        QUOTA_SET_OP if quota_raise_only => Some(QUOTA_SET_OP),
+        GENERATION_RETIREMENT_BACKFILL_OP => Some(GENERATION_RETIREMENT_BACKFILL_OP),
+        SESSION_PARK_REPAIR_OP => Some(SESSION_PARK_REPAIR_OP),
+        _ => None,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +126,7 @@ pub(crate) fn prepare_call(
         )?;
         return Ok(PreparedApproval {
             summary: Some(summary),
+            quota_raise_only: false,
             release: Some(plan),
             revoke: None,
             unenroll: None,
@@ -118,6 +138,7 @@ pub(crate) fn prepare_call(
         preflight(state, method, params)?;
         return Ok(PreparedApproval {
             summary: Some(summary(revoke.description())?),
+            quota_raise_only: false,
             release: None,
             revoke: Some(revoke),
             unenroll: None,
@@ -127,17 +148,36 @@ pub(crate) fn prepare_call(
         let plan = prepare_unenroll(state, params)?;
         return Ok(PreparedApproval {
             summary: Some(summary(plan.description())?),
+            quota_raise_only: false,
             release: None,
             revoke: None,
             unenroll: Some(plan),
         });
     }
+    let summary = prepare(state, method, params)?;
+    let quota_raise_only =
+        method == QUOTA_SET_OP && summary.is_some() && quota_raises_current_limit(state, params);
     Ok(PreparedApproval {
-        summary: prepare(state, method, params)?,
+        summary,
+        quota_raise_only,
         release: None,
         revoke: None,
         unenroll: None,
     })
+}
+
+fn quota_raises_current_limit(state: &EngramState, params: &Value) -> bool {
+    let current = || {
+        let enrollment = state.enrollment_checked().ok()??;
+        let target = state.cloud_target(params)?;
+        target.ensure_worker_token(&enrollment).ok()?;
+        target.current_quota(&enrollment.account_id).ok()
+    };
+    // Unknown (including a failed read) and unchanged quotas must still prompt.
+    number(params, "quotaBytes")
+        .ok()
+        .zip(current())
+        .is_some_and(|(requested, current)| requested > current)
 }
 
 fn prepare_unenroll(
@@ -265,7 +305,7 @@ fn hex16_field(params: &Value, field: &str) -> Result<String, Refusal> {
         .ok_or_else(|| invalid(format!("{field} must be 32 hex chars")))
 }
 
-/// Only management's destructive or secret-bearing effects produce a summary.
+/// Only management effects gated by operator confirmation produce a summary.
 /// The request stays owned by its serving task while confirmation is pending;
 /// neither the summary nor an approval is stored for a subsequent call.
 pub(crate) fn prepare(
@@ -879,6 +919,17 @@ mod tests {
             .iter()
             .map(|(method, _)| *method)
             .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            gated
+                .iter()
+                .copied()
+                .chain([ENROLL_COMPLETE_OP])
+                .collect::<std::collections::BTreeSet<_>>(),
+            crate::test_support::GATED_METHOD_NAMES
+                .into_iter()
+                .chain([BACKUP_WIPE_OP])
+                .collect(),
+        );
         for (method, params) in requests {
             let effect = describe(&state, method, &params).unwrap().unwrap();
             assert!(!effect.is_empty(), "{method}");
