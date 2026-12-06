@@ -200,12 +200,17 @@ struct Request {
     password: Option<Zeroizing<String>>,
 }
 
+/// Move a ticket request's password out of `params`, leaving `null` there.
+/// The string's buffer moves into the zeroizing wrapper without a copy.
+pub(crate) fn take_password(params: &mut Value) -> Option<Zeroizing<String>> {
+    match params.get_mut("password").map(Value::take) {
+        Some(Value::String(password)) => Some(Zeroizing::new(password)),
+        _ => None,
+    }
+}
+
 impl Request {
-    fn parse(mut params: Value) -> Result<Self> {
-        let password = match params.get_mut("password").map(Value::take) {
-            Some(Value::String(password)) => Some(Zeroizing::new(password)),
-            _ => None,
-        };
+    fn parse(params: Value, password: Option<Zeroizing<String>>) -> Result<Self> {
         let purpose = match params["purpose"].as_str() {
             Some("archive") => Purpose::Archive,
             Some("restore") => Purpose::Restore(
@@ -286,8 +291,9 @@ fn open_restore_file(state: &EngramState, id: Id) -> Result<File> {
 pub(crate) async fn handle(
     state: Arc<EngramState>,
     params: Value,
+    password: Option<Zeroizing<String>>,
 ) -> std::result::Result<Value, (String, String)> {
-    let result = match Request::parse(params) {
+    let result = match Request::parse(params, password) {
         Err(refusal) => Err(refusal),
         Ok(request) => tokio::task::spawn_blocking(move || {
             let purpose = request.purpose;
@@ -374,6 +380,32 @@ mod tests {
 
     async fn local_ticket(state: &Arc<EngramState>, params: Value) -> (FrameType, Value) {
         call_ticket(state, desktop_management_bind_frame(), params).await
+    }
+
+    #[test]
+    fn a_ticket_request_keeps_its_password_only_in_zeroizing_storage() {
+        let mut body = serde_json::to_vec(&json!({"method": TICKET_OP, "params": {
+            "purpose": "archive", "password": "correct horse battery"
+        }}))
+        .unwrap();
+        let (request, password) = crate::management::decode_request(&mut body).unwrap();
+        // Every refusal before the ticket handler drops `request`; it must no
+        // longer hold the password, and the raw body must already be wiped.
+        assert!(body.is_empty());
+        assert!(request.params["password"].is_null());
+        assert!(!request.params.to_string().contains("correct horse"));
+        assert_eq!(
+            password.as_deref().map(String::as_str),
+            Some("correct horse battery")
+        );
+
+        let mut other = serde_json::to_vec(&json!({"method": "archive.list", "params": {
+            "password": "not a ticket"
+        }}))
+        .unwrap();
+        let (request, password) = crate::management::decode_request(&mut other).unwrap();
+        assert!(password.is_none());
+        assert_eq!(request.params["password"], "not a ticket");
     }
 
     #[tokio::test]

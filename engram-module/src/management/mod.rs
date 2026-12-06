@@ -221,6 +221,22 @@ pub(crate) async fn handle_control_request(
     send(writer, response).await
 }
 
+/// Decode a management request body. For `archive.ticket`, wipe the raw body
+/// and move the password out of `params` into zeroizing storage at once, so
+/// every refusal before the ticket handler drops only zeroized copies.
+pub(crate) fn decode_request(
+    body: &mut Vec<u8>,
+) -> Result<(ManagementRequest, Option<zeroize::Zeroizing<String>>), serde_json::Error> {
+    let mut request: ManagementRequest = serde_json::from_slice(body)?;
+    let password = if request.method == archive::tickets::TICKET_OP {
+        zeroize::Zeroize::zeroize(body);
+        archive::tickets::take_password(&mut request.params)
+    } else {
+        None
+    };
+    Ok((request, password))
+}
+
 /// A management request body: `{ "method": "...", "params": {...} }`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ManagementRequest {
@@ -266,8 +282,8 @@ pub(crate) async fn handle_management_request(
     let epoch = frame.header.epoch;
     let ver = frame.header.ver;
 
-    let request: ManagementRequest = match serde_json::from_slice(&frame.body) {
-        Ok(r) => r,
+    let (request, ticket_password) = match decode_request(&mut frame.body) {
+        Ok(decoded) => decoded,
         Err(e) => {
             return send_route_error(
                 writer,
@@ -283,9 +299,6 @@ pub(crate) async fn handle_management_request(
     };
 
     let archive_ticket = request.method == archive::tickets::TICKET_OP;
-    if archive_ticket {
-        zeroize::Zeroize::zeroize(&mut frame.body);
-    }
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
@@ -344,7 +357,7 @@ pub(crate) async fn handle_management_request(
     let _in_flight = InFlightOp::track(state, corr, &request.method);
 
     let result = if archive_ticket {
-        archive::tickets::handle(Arc::clone(state), request.params).await
+        archive::tickets::handle(Arc::clone(state), request.params, ticket_password).await
     } else if MANAGEMENT_OPS.contains(&request.method.as_str()) {
         // Validation reads the keystore, SQLite and credential files. Keep it
         // off the async workers just like execution, so slow local I/O cannot
