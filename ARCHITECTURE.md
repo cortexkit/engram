@@ -634,7 +634,8 @@ route and no implemented server reconstruction from R2 mirrors. See
   upload is signed by the worker token's active roster device, binding its
   account, locator, ciphertext hash and next key epoch. A byte-identical
   retry at the same locator is allowed; account-JWT bootstrap PUTs retain
-  their attestation path.
+  their attestation path, and only before genesis: once the account has a
+  control head, an unsigned PUT is refused 403 `wrapper_signature_required`.
 - **Out-of-date keys.** Rotation, revoke, approval and capture sealing refuse
   `keys_out_of_date` if the vault lacks any committed BMK, using the last
   verified roster for offline capture. Publication syncs and checks before

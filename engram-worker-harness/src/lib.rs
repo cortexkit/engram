@@ -2474,6 +2474,27 @@ impl WorkerClient {
         self.send_with_v2_credential(request, credential)
     }
 
+    /// PUT a recovery wrapper the way an enrolled device does once the account
+    /// has a control head: under this client's worker token, signed by
+    /// `device` for `epoch`, the account's committed key epoch plus one.
+    pub fn put_device_wrapper(
+        &self,
+        account_id: [u8; 16],
+        device: &SigningKey,
+        locator: &[u8; 32],
+        wire: &[u8],
+        epoch: u64,
+    ) -> Result<HttpResponse, String> {
+        let mut request = self
+            .http
+            .put(format!("{}/wrapper/{}", self.base_url, hex(locator)))
+            .body(wire.to_vec());
+        for (name, value) in signed_wrapper_headers(account_id, device, locator, wire, epoch) {
+            request = request.header(name, value);
+        }
+        self.send_with_v2_credential(request, V2Credential::WorkerToken)
+    }
+
     pub fn get_wrapper(
         &self,
         locator: &[u8; 32],
@@ -2684,6 +2705,30 @@ fn transport_failure(context: &str, error: &reqwest::Error, destination: &str) -
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The epoch and signature headers of a device-signed wrapper PUT, for a test
+/// that builds its own request.
+pub fn signed_wrapper_headers(
+    account_id: [u8; 16],
+    device: &SigningKey,
+    locator: &[u8; 32],
+    wire: &[u8],
+    epoch: u64,
+) -> [(&'static str, String); 2] {
+    let message = engram_core::wrapper_put::signing_message(
+        &account_id,
+        locator,
+        blake3::hash(wire).as_bytes(),
+        epoch,
+    );
+    [
+        (engram_core::wrapper_put::EPOCH_HEADER, epoch.to_string()),
+        (
+            engram_core::wrapper_put::SIGNATURE_HEADER,
+            engram_core::jwt::b64url_encode(&device.sign(&message).to_bytes()),
+        ),
+    ]
 }
 
 fn mint_account_jwt(account_id: [u8; 16]) -> String {

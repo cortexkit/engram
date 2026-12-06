@@ -399,10 +399,12 @@ impl Account {
     fn wrapper(&self) -> u64 {
         let mut wrapper = vec![7; 96];
         wrapper[..4].copy_from_slice(b"ENGW");
+        // The account's device; `Account::new` enrolls it from this seed.
+        let key = SigningKey::from_bytes(&[42; 32]);
         for _ in 0..2 {
             let r = self
                 .client
-                .put_wrapper(&[55; 32], &wrapper, V2Credential::AccountJwt)
+                .put_device_wrapper(self.id, &key, &[55; 32], &wrapper, 1)
                 .unwrap();
             assert_eq!(r.status, 200, "{}", r.text());
             self.assert_quota(0, 0, 96);

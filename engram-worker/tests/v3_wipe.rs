@@ -730,7 +730,7 @@ fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_wrapper() {
     wrapper[..4].copy_from_slice(b"ENGW");
     expect(
         &a.client
-            .put_wrapper(&[0x56; 32], &wrapper, V2Credential::AccountJwt)
+            .put_device_wrapper(a.id, &a.key, &[0x56; 32], &wrapper, 1)
             .unwrap(),
         200,
     );

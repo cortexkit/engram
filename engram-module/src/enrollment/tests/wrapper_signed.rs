@@ -253,12 +253,18 @@ fn rotating_revoke_at_wrapper_limit_does_not_append_or_leave_a_journal() {
     };
     let lost = fold_scale_worker::second_device(&worker, &state);
     let ks = state.enrollment().unwrap();
-    let client = worker.client_for_account(account).unwrap();
+    // Fill the table as this device's own signed uploads for the next key
+    // epoch: the Worker refuses an unsigned upload once the account exists.
+    let mut client = worker.client_for_account(account).unwrap();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    client
+        .mint_worker_token(account, &signer, ks.control_head, ks.account_generation)
+        .unwrap();
     for i in 1..=63 {
         let locator = [i; 32];
         assert_ne!(locator, ks.wrapper_locator);
         let reply = client
-            .put_wrapper(&locator, &ks.wrapper_wire, V2Credential::AccountJwt)
+            .put_device_wrapper(account, &signer, &locator, &ks.wrapper_wire, 1)
             .unwrap();
         assert_eq!(reply.status, 200, "{}", reply.text());
     }

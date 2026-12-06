@@ -187,3 +187,123 @@ fn public_key_challenge_flood_cannot_block_a_device_sync() {
         "a limited address does not limit another address"
     );
 }
+
+fn wrapper_body(marker: u8) -> Vec<u8> {
+    let mut body = vec![marker; 96];
+    body[..4].copy_from_slice(b"ENGW");
+    body
+}
+
+fn put_wrapper_with_jwt(
+    worker: &WorkerHarness,
+    jwt: &str,
+    locator: &[u8; 32],
+    body: &[u8],
+) -> (u16, String) {
+    code(
+        http()
+            .put(format!("{}/wrapper/{}", worker.base_url(), hex(locator)))
+            .bearer_auth(jwt)
+            .body(body.to_vec())
+            .send()
+            .unwrap(),
+    )
+}
+
+fn test_pause(
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    jwt: &str,
+    stage: &str,
+    armed: Option<bool>,
+) -> bool {
+    let mut body = json!({"op": "purge_pause", "stage": stage});
+    if let Some(armed) = armed {
+        body["armed"] = armed.into();
+    }
+    let reply = http()
+        .post(format!(
+            "{}/a/{}/test-usage",
+            worker.base_url(),
+            hex(&account)
+        ))
+        .bearer_auth(jwt)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    serde_json::from_slice::<serde_json::Value>(&reply.bytes().unwrap()).unwrap()["entered"]
+        .as_bool()
+        .unwrap()
+}
+
+/// Once the account has a control head, only a roster device's signed upload
+/// may add a recovery wrapper. An unsigned account sign-in upload is the
+/// bootstrap path and stops at genesis, including one that was admitted
+/// before genesis and commits after it.
+#[test]
+fn unsigned_wrapper_upload_is_refused_once_the_account_has_a_control_head() {
+    let Some(worker) = runtime() else { return };
+    let device = SigningKey::from_bytes(&[0x51; 32]);
+
+    let bootstrap = [0xc2; 16];
+    let jwt = worker
+        .client_for_account(bootstrap)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    assert_eq!(
+        put_wrapper_with_jwt(&worker, &jwt, &[4; 32], &wrapper_body(1)),
+        (200, "stored".into()),
+        "the bootstrap upload before genesis keeps working"
+    );
+    let (client, _) = enroll(&worker, bootstrap, &device);
+    assert_eq!(
+        put_wrapper_with_jwt(&worker, &jwt, &[5; 32], &wrapper_body(2)),
+        (403, "wrapper_signature_required".into()),
+        "an unsigned upload after genesis is refused"
+    );
+    assert_eq!(
+        put_wrapper_with_jwt(&worker, &jwt, &[4; 32], &wrapper_body(1)),
+        (403, "wrapper_signature_required".into()),
+        "even a byte-identical repeat of the bootstrap upload is refused"
+    );
+    let reply = client
+        .get_wrapper(&[5; 32], V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(reply.status, 404, "the refused upload stored no bytes");
+
+    // Admitted before genesis, paused before its bytes reach storage, then
+    // genesis lands: the commit must check the control head again.
+    let racing = [0xc3; 16];
+    let jwt = worker
+        .client_for_account(racing)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    test_pause(&worker, racing, &jwt, "wrapper_put", Some(true));
+    std::thread::scope(|scope| {
+        let upload =
+            scope.spawn(|| put_wrapper_with_jwt(&worker, &jwt, &[6; 32], &wrapper_body(3)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !test_pause(&worker, racing, &jwt, "wrapper_put", None) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "upload never reached the pause"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (client, _) = enroll(&worker, racing, &device);
+        test_pause(&worker, racing, &jwt, "wrapper_put", Some(false));
+        assert_eq!(
+            upload.join().unwrap(),
+            (403, "wrapper_signature_required".into()),
+            "an upload admitted before genesis cannot commit after it"
+        );
+        let reply = client
+            .get_wrapper(&[6; 32], V2Credential::WorkerToken)
+            .unwrap();
+        assert_eq!(reply.status, 404, "the refused upload's bytes were removed");
+    });
+}
