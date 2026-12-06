@@ -27,6 +27,7 @@ use tokio::{net::TcpStream, time::Instant};
 const WAIT: Duration = Duration::from_secs(30);
 const DESKTOP_HARNESS: &str = "engram-archive-samples-desktop";
 const UNSTAMPED_HARNESS: &str = "engram-archive-samples";
+const MODULE_LOGS_DIR: &str = "archive-sample-participants";
 const PASSWORD: &str = "ckagent-v1-fixture-password";
 const ACCOUNT_VECTOR: &[u8] =
     include_bytes!("../../engram-core/tests/fixtures/archive-v1/account_keys.ckagent");
@@ -236,7 +237,7 @@ impl SampleDaemon {
             .with_storage_config(Some(subc_daemon::daemon_config::StorageConfig::Sqlite {
                 data_home: temp_dir.join("data"),
             }))
-            .with_capture_logs_dir(temp_dir.join("archive-sample-participants"))
+            .with_capture_logs_dir(temp_dir.join(MODULE_LOGS_DIR))
             .with_configured_modules([engram, participant]);
         #[cfg(target_os = "macos")]
         {
@@ -266,7 +267,7 @@ impl SampleDaemon {
         }
     }
 
-    async fn control(&self, request: Value) {
+    async fn control(&self, request: Value) -> Value {
         let mut stream = support::connect_consumer(&self.connection_file).await;
         let frame = support::control_rpc(&mut stream, 1, request.clone()).await;
         assert_eq!(
@@ -275,6 +276,18 @@ impl SampleDaemon {
             "{request}: {}",
             String::from_utf8_lossy(&frame.body)
         );
+        serde_json::from_slice(&frame.body).unwrap()
+    }
+
+    async fn engram_status(&self) -> Value {
+        let reply = self.control(json!({"op":"supervisor.list"})).await;
+        reply["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module_id"] == "engram")
+            .unwrap_or_else(|| panic!("engram not in supervisor.list: {reply}"))
+            .clone()
     }
 
     async fn routes(&self, identity: &Value) -> (Route, Route) {
@@ -373,9 +386,27 @@ impl Device {
     }
 
     async fn restart(mut self) -> Self {
+        let status = self.daemon.engram_status().await;
+        let generation = spawn_generation(&status);
         self.daemon
             .control(json!({"op":"supervisor.restart","module_id":"engram"}))
             .await;
+        // The daemon acknowledges restart before draining the old process.
+        // Wait for a new spawn before opening routes, which separately wait
+        // for the replacement to register and declare readiness.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let status = self.daemon.engram_status().await;
+            if spawn_generation(&status) > generation {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "engram did not replace generation {generation}: {status}\n{}",
+                engram_stderr(&self.daemon.connection_file),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         (self.mgmt, self.door) = self.daemon.routes(&self.identity).await;
         self
     }
@@ -384,6 +415,20 @@ impl Device {
         drop((self.mgmt, self.door));
         self.daemon.stop().await;
     }
+}
+
+fn spawn_generation(status: &Value) -> u64 {
+    status["spawn_generation"].as_u64().unwrap_or_else(|| {
+        panic!("supervisor.list did not report engram's spawn generation: {status}")
+    })
+}
+
+fn engram_stderr(connection_file: &Path) -> String {
+    let log = connection_file
+        .with_file_name(MODULE_LOGS_DIR)
+        .join("engram.stderr.log");
+    let stderr = fs::read_to_string(&log).unwrap_or_else(|error| error.to_string());
+    format!("ck-engram stderr ({}): {stderr}", log.display())
 }
 
 async fn open_route(
@@ -416,7 +461,13 @@ async fn open_route(
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
         }
-        assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+        if frame.header.ty != FrameType::Response {
+            panic!(
+                "{service} route via {}: {body}\n{}",
+                connection_file.display(),
+                engram_stderr(connection_file),
+            );
+        }
         break body;
     };
     Route(
@@ -433,7 +484,7 @@ async fn participant(
     handle: &subc_daemon::SupervisorHandle,
     module: &str,
 ) -> (subc_daemon::SupervisedModule, Value) {
-    let logs = daemon.temp_dir.join("archive-sample-participants");
+    let logs = daemon.temp_dir.join(MODULE_LOGS_DIR);
     let (args, env) = participant_command(&daemon.temp_dir, module);
     let child = support::test_supervisor(
         daemon.registry.clone(),
@@ -486,7 +537,7 @@ fn participant_command(temp_dir: &Path, module: &str) -> (Vec<String>, Vec<(Stri
 
 async fn await_participant(temp_dir: &Path, module: &str) -> Value {
     let mailbox = temp_dir.join(format!("{module}.identity"));
-    let logs = temp_dir.join("archive-sample-participants");
+    let logs = temp_dir.join(MODULE_LOGS_DIR);
     let deadline = Instant::now() + WAIT;
     loop {
         if let Ok(bytes) = fs::read(&mailbox) {
