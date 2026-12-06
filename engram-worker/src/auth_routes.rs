@@ -1,7 +1,7 @@
 use super::*;
 use crate::typed_error;
-use engram_core::cloud::gateway::{mint_device_auth, verify_device_auth_fences};
-use engram_core::signed_req::{req_from_bytes, Operation};
+use engram_core::cloud::gateway::{mint_device_auth, verify_device_auth_fences, GatewayError};
+use engram_core::signed_req::{req_from_bytes, verify_req_signature, Operation};
 use rows_sql::{AccountRows, RowsError};
 use worker::{Method, Request, Response, Result};
 
@@ -80,6 +80,19 @@ fn prepare_auth<B: rows_sql::SqlBackend + 'static>(
         rows.session_reseed_unacked()?,
     )
     .map_err(|error| RowsError::Conflict(format!("device_auth_fence:{error:?}")))?;
+    // Check the signature against the key the request names before looking
+    // that key up, so a request forged without the private key gets the
+    // bad-signature refusal whether or not the key is enrolled, and naming a
+    // public key reveals nothing. A correctly signed request from a key the
+    // roster does not list still gets `device_not_enrolled` below.
+    // `mint_device_auth` repeats the check with the roster, head and
+    // generation.
+    verify_req_signature(&signed, &wire[signed_end..]).map_err(|error| {
+        RowsError::Conflict(format!(
+            "device_auth_refused:{:?}",
+            GatewayError::Req(error)
+        ))
+    })?;
     // The token names the pseudonym the chain bound to this key, so a
     // recovered or rekeyed device mints under its own roster identity.
     let Some(pseudonym) = rows.resolve_bound_device(&signed.signer_pubkey)? else {

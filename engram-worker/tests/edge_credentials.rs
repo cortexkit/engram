@@ -448,3 +448,69 @@ fn object_read_needs_a_device_worker_token() {
     );
     assert_eq!(status, 404, "a device token reaches the object store");
 }
+
+/// Byte offset of the signer key in a device sign-in body: the four-byte
+/// request length, then format, account, operation, resource, body digest,
+/// idempotency key, nonce, expiry, control head and generation.
+const SIGNER_OFFSET: usize = 4 + 1 + 16 + 1 + 32 + 32 + 16 + 24 + 8 + 32 + 4;
+
+fn device_auth_body(key: &SigningKey, account: [u8; 16], head: [u8; 32], nonce: u8) -> Vec<u8> {
+    engram_core::client_ops::device_auth(
+        key,
+        &engram_core::client_ops::OpContext {
+            account_id: account,
+            control_head: head,
+            account_generation: 1,
+            expiry_do_ms: now_ms() + 120_000,
+        },
+        "engram-worker",
+        900,
+        [nonce; 16],
+        [nonce; 24],
+    )
+    .unwrap()
+}
+
+/// Naming a public key without its private key must not reveal whether the
+/// key is enrolled: a forged sign-in gets the bad-signature refusal whichever
+/// key it names. A correctly signed request from an unenrolled key still
+/// gets `device_not_enrolled`, which the daemon treats as removal.
+#[test]
+fn forged_device_sign_in_does_not_reveal_key_enrollment() {
+    let Some(worker) = runtime() else { return };
+    let account = [0xc6; 16];
+    let device = SigningKey::from_bytes(&[0x81; 32]);
+    let stranger = SigningKey::from_bytes(&[0x82; 32]);
+    let unenrolled = SigningKey::from_bytes(&[0x83; 32]);
+    let (_client, head) = enroll(&worker, account, &device);
+    let send = |body: Vec<u8>| {
+        code(
+            http()
+                .post(format!("{}/a/{}/auth", worker.base_url(), hex(&account)))
+                .body(body)
+                .send()
+                .unwrap(),
+        )
+    };
+    let forged = |named: &SigningKey, nonce: u8| {
+        let mut body = device_auth_body(&stranger, account, head, nonce);
+        body[SIGNER_OFFSET..SIGNER_OFFSET + 32].copy_from_slice(&named.verifying_key().to_bytes());
+        body
+    };
+    let enrolled_reply = send(forged(&device, 1));
+    let unenrolled_reply = send(forged(&unenrolled, 2));
+    assert_eq!(
+        enrolled_reply,
+        (409, "device_auth_refused:Req(BadSignature)".into()),
+        "forged request naming the enrolled key"
+    );
+    assert_eq!(
+        unenrolled_reply, enrolled_reply,
+        "forged requests get one refusal whichever key they name"
+    );
+    assert_eq!(
+        send(device_auth_body(&unenrolled, account, head, 3)),
+        (403, "device_not_enrolled".into()),
+        "a correctly signed request from an unenrolled key"
+    );
+}
