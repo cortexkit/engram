@@ -747,6 +747,38 @@ impl EngramState {
                 && latest.verified_key_epoch.unwrap_or(0) == ks.verified_key_epoch.unwrap_or(0))
             .then_some(latest.control_head))
         };
+        let expected_manifest = generation_commit_ref(generation);
+        let manifest_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let verifier = VerifierCell::new();
+        let authenticate_manifest = |wire: &[u8]| {
+            let plaintext =
+                engram_core::envelope::open(&bmk, &manifest_ctx, wire).map_err(|error| {
+                    cloud::CloudError::StagingRootInvalid(format!("opening manifest: {error:?}"))
+                })?;
+            verify_capture_base_root(
+                generation.manifest_object_id,
+                &plaintext,
+                &expected_manifest,
+                &ks,
+                Some(&target),
+                &verifier,
+            )
+            .map(|_| ())
+            .map_err(|(code, detail)| {
+                if code == "object_corrupt" {
+                    cloud::CloudError::StagingRootInvalid(detail)
+                } else {
+                    cloud::CloudError::Http(format!("[{code}] {detail}"))
+                }
+            })
+        };
         // Keep local staged rows until reading the cloud head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
         // plans only after that confirmation.
@@ -798,6 +830,7 @@ impl EngramState {
                     new_head: cloud::WireRefOwned {
                         object_id: generation.manifest_object_id,
                     },
+                    authenticate_manifest: &authenticate_manifest,
                     test_expire_after_reserve: expire_initial_reservation,
                     test_lapse_stored_reservation: lapse_stored_reservation,
                     test_stop_after_first_upload: cfg!(debug_assertions)
@@ -862,6 +895,17 @@ impl EngramState {
                 params,
                 generation,
                 UnusableStaging::MissingManifest,
+            );
+        }
+        if let Err(cloud::CloudError::StagingRootInvalid(detail)) = &result {
+            eprintln!(
+                "engram: staged manifest for generation {} failed verification: {detail}",
+                generation.device_seq
+            );
+            return self.recover_unusable_staging(
+                params,
+                generation,
+                UnusableStaging::DamagedManifest,
             );
         }
         if result.is_err() {

@@ -7,6 +7,7 @@ pub(crate) enum UnusableStaging {
     LegacyJournal,
     DamagedJournal,
     MissingManifest,
+    DamagedManifest,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -37,6 +38,10 @@ impl EngramState {
             UnusableStaging::MissingManifest => {
                 ("staging_missing", "The staged backup manifest is missing")
             }
+            UnusableStaging::DamagedManifest => (
+                "staging_missing",
+                "The staged backup manifest could not be authenticated",
+            ),
         };
         let seq = generation.device_seq;
         let Some(target) = self.cloud_target_for_publish(params)? else {

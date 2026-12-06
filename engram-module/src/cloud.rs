@@ -892,6 +892,7 @@ pub enum PublishProgress {
 }
 
 type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudError> + 'a;
+type AuthenticateManifest<'a> = dyn Fn(&[u8]) -> Result<(), CloudError> + 'a;
 
 pub struct PublishArgs<'a> {
     pub account_id: [u8; 16],
@@ -908,6 +909,8 @@ pub struct PublishArgs<'a> {
     pub staging_dir: std::path::PathBuf,
     pub expected_head: Option<WireRefOwned>,
     pub new_head: WireRefOwned,
+    /// Authenticate the exact bytes that will be claimed and uploaded.
+    pub authenticate_manifest: &'a AuthenticateManifest<'a>,
     /// The caller just checked that the cloud still names the expected base.
     pub head_checked_before_attempt: bool,
     /// Test-only clock arm: expire the initial reservation before its first claim.
@@ -1970,7 +1973,9 @@ pub enum CloudError {
     /// no parseable version, which is how the pre-v2 plaintext health reply
     /// presents). This variant is intentionally distinct from the DO-side
     /// pre-cutover marker refusal.
-    CloudPlaneVersionMismatch { found: Option<u64> },
+    CloudPlaneVersionMismatch {
+        found: Option<u64>,
+    },
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
@@ -2008,6 +2013,7 @@ pub enum CloudError {
     StagingMissing(#[allow(dead_code)] String),
     /// The staged manifest file does not exist.
     StagingRootMissing,
+    StagingRootInvalid(String),
     /// A publish operation was refused for a known reason; the module uses this
     /// classification to refresh a reservation, re-plan stale object IDs, or stop.
     PublishRefusal(PublishRefusal),
@@ -3543,6 +3549,7 @@ mod tests {
             expected_head: None,
             head_checked_before_attempt: false,
             new_head: WireRefOwned { object_id: [0; 16] },
+            authenticate_manifest: &|_| Ok(()),
             test_expire_after_reserve: false,
             test_lapse_stored_reservation: false,
             test_stop_after_first_upload: false,

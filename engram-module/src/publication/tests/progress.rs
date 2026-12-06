@@ -95,6 +95,7 @@ fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
                     new_head: cloud::WireRefOwned {
                         object_id: manifest_id,
                     },
+                    authenticate_manifest: &|_| Ok(()),
                     test_expire_after_reserve: false,
                     test_lapse_stored_reservation: false,
                     test_stop_after_first_upload: false,
@@ -236,6 +237,9 @@ fn v3_already_landed_head_ignores_expired_local_authority() {
             head_checked_before_attempt: false,
             new_head: cloud::WireRefOwned {
                 object_id: manifest,
+            },
+            authenticate_manifest: &|_| {
+                panic!("a landed publication needs no local authentication")
             },
             test_expire_after_reserve: false,
             test_lapse_stored_reservation: false,

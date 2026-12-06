@@ -85,6 +85,7 @@ impl CloudTarget {
             log_success(&counts);
             return Ok((publish_success_response(p.rank, counts), p.journal_cursor));
         }
+        (p.authenticate_manifest)(&manifest_wire)?;
         let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
         let once = |body: Bytes, binary: bool| -> Result<Reply, AttemptError> {
             let mut request = self.client().post(&url).bearer_auth(self.bearer()?);
