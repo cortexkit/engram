@@ -1743,16 +1743,15 @@ mod tests {
             .map(|n| item(&format!("dir/file-{n:08}"), n as u8))
             .collect();
         let large = vec![entry("m/big", items), entry("m/small", vec![item("z", 3)])];
-        let encoded_kib = encode_body(&large).unwrap().len() as u64 / 1024;
+        let encoded = encode_body(&large).unwrap().len();
         let expected = buffered_state_root(&large);
-        let (root, growth) = crate::test_peak_rss::peak_growth_kib(|| state_root(&large));
+        let (root, heap) = crate::test_heap::measure(|| state_root(&large));
         assert_eq!(root, expected);
-        if let Some(growth) = growth {
-            assert!(
-                growth < encoded_kib / 8,
-                "state_root grew peak memory by {growth} KiB for {encoded_kib} KiB of entries"
-            );
-        }
+        assert!(
+            heap.peak < 1 << 20,
+            "state_root used {} bytes of heap for {encoded} bytes of entries",
+            heap.peak
+        );
     }
 
     /// Different writers signing identical content produce distinct

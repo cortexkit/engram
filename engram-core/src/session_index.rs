@@ -301,22 +301,21 @@ mod tests {
     }
 
     /// Hashing must not allocate a copy of its input: a 64 MiB update used to
-    /// grow peak memory by the full 64 MiB before compressing a block.
+    /// allocate the full 64 MiB on the heap before compressing a block.
     #[test]
     fn update_hashes_without_copying_its_input_to_the_heap() {
         let data = bytes(64 << 20);
-        let (digest, growth) = crate::test_peak_rss::peak_growth_kib(|| {
+        let (digest, heap) = crate::test_heap::measure(|| {
             let mut running = RunningSha256::new();
             running.update(&data);
             running.finish()
         });
         assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&data)));
-        if let Some(growth) = growth {
-            assert!(
-                growth < 16 * 1024,
-                "hashing 64 MiB grew peak memory by {growth} KiB"
-            );
-        }
+        assert!(
+            heap.peak < 1 << 20,
+            "hashing 64 MiB used {} bytes of heap",
+            heap.peak
+        );
     }
 
     #[test]

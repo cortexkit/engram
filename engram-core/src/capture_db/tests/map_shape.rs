@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 struct MapStore {
     objects: RefCell<HashMap<[u8; 16], Vec<u8>>>,
-    next_id: RefCell<u8>,
+    next_id: RefCell<u32>,
 }
 
 impl MapStore {
@@ -20,9 +20,14 @@ impl MapStore {
     }
 
     fn put(&self, map: &PageMap) -> ObjRef {
-        let bytes = map.encode().unwrap();
+        self.put_bytes(&map.encode().unwrap())
+    }
+
+    fn put_bytes(&self, bytes: &[u8]) -> ObjRef {
+        let bytes = bytes.to_vec();
         let mut id = self.next_id.borrow_mut();
-        let object_id = [*id; 16];
+        let mut object_id = [0x5a; 16];
+        object_id[..4].copy_from_slice(&id.to_le_bytes());
         *id += 1;
         let reference = ObjRef {
             object_id,
@@ -181,4 +186,41 @@ fn patches_still_override_rows_of_earlier_maps() {
     assert_eq!(materialized.map_object_count, 5);
     let base_only = store.materialize(&base_ref).unwrap();
     assert_eq!(base_only.rows.len(), 3);
+}
+
+/// Materializing a chunked map applies each leaf's rows as it is read instead
+/// of first gathering every row of the map into one list. With 400,000 pages
+/// that list was about 19 MB (48 bytes a row) on top of the result.
+#[test]
+fn chunked_maps_apply_leaves_without_a_map_sized_row_list() {
+    const PAGES: u32 = 400_000;
+    let store = MapStore::new();
+    let slabs: Vec<Arc<SlabRef>> = (0..PAGES.div_ceil(1024))
+        .map(|n| {
+            let mut slab = SlabRef::clone(&slab());
+            slab.object_id[..4].copy_from_slice(&n.to_le_bytes());
+            Arc::new(slab)
+        })
+        .collect();
+    let mut base = map(PageMapKind::Base, PAGES, 0, None);
+    base.rows = (0..PAGES)
+        .map(|page_index| PageMapRow {
+            page_index,
+            page_digest: [page_index as u8; 32],
+            slab: Some(Arc::clone(&slabs[page_index as usize / 1024])),
+            offset: (page_index % 1024) as u16,
+        })
+        .collect();
+    let expected = base.rows.clone();
+    let root = split_page_map(base, |chunk| Ok(store.put_bytes(chunk))).unwrap();
+    assert!(root.rows.is_empty() && !root.header.chunks.is_empty());
+    let tip = store.put(&root);
+    let (materialized, heap) = crate::test_heap::measure(|| store.materialize(&tip).unwrap());
+    assert!(materialized.rows.values().eq(expected.iter()));
+    // One decoded leaf is about 100 KB of rows plus its fetched bytes.
+    assert!(
+        heap.transient < 4 << 20,
+        "materializing held {} bytes beyond its result",
+        heap.transient
+    );
 }

@@ -247,10 +247,11 @@ fn old_and_new_journal_capture_have_identical_uploaded_bytes_and_declaration() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Run `resume` and return its result with how much the peak resident set grew
-/// while it ran, where that can be measured (Linux only).
-fn resume_measured(st: &Staging<'_>) -> (Result<Journal, StageError>, Option<u64>) {
-    crate::test_peak_rss::peak_growth_kib(|| st.resume())
+/// Run `resume` and return its result with the peak heap bytes it used on
+/// this thread.
+fn resume_measured(st: &Staging<'_>) -> (Result<Journal, StageError>, usize) {
+    let (result, heap) = crate::test_heap::measure(|| st.resume());
+    (result, heap.peak)
 }
 
 /// A journal file far beyond the envelope cap must be refused after reading at
@@ -261,7 +262,7 @@ fn resume_measured(st: &Staging<'_>) -> (Result<Journal, StageError>, Option<u64
 fn oversized_journal_files_are_refused_without_reading_them() {
     const OVERSIZED: u64 = 1 << 30;
     // Far below OVERSIZED and far above anything these small journals need.
-    const GROWTH_LIMIT_KIB: u64 = 64 * 1024;
+    const PEAK_LIMIT: usize = 4 << 20;
     let extend = |path: &Path, len: u64| {
         fs::OpenOptions::new()
             .write(true)
@@ -286,17 +287,15 @@ fn oversized_journal_files_are_refused_without_reading_them() {
     let original = fs::read(&jf).unwrap();
     let exact = original.len() as u64;
     extend(&jf, OVERSIZED);
-    let (result, growth) = resume_measured(&st);
+    let (result, peak) = resume_measured(&st);
     assert!(
         matches!(result, Err(StageError::Envelope(EnvelopeError::Malformed))),
         "trailing data must be refused, got {result:?}"
     );
-    if let Some(growth) = growth {
-        assert!(
-            growth < GROWTH_LIMIT_KIB,
-            "resume read the oversized journal: peak memory grew {growth} KiB"
-        );
-    }
+    assert!(
+        peak < PEAK_LIMIT,
+        "resume read the oversized journal: peak heap {peak} bytes"
+    );
     // One byte short of the declared length is refused too.
     extend(&jf, exact - 1);
     assert!(matches!(
@@ -319,17 +318,15 @@ fn oversized_journal_files_are_refused_without_reading_them() {
     fs::write(&idf, object_id).unwrap();
     assert_eq!(st.resume().unwrap(), journal);
     extend(&idf, OVERSIZED);
-    let (result, growth) = resume_measured(&st);
+    let (result, peak) = resume_measured(&st);
     assert!(
         matches!(result, Err(StageError::Incomplete)),
         "an oversized id sidecar must be refused, got {result:?}"
     );
-    if let Some(growth) = growth {
-        assert!(
-            growth < GROWTH_LIMIT_KIB,
-            "resume read the oversized id sidecar: peak memory grew {growth} KiB"
-        );
-    }
+    assert!(
+        peak < PEAK_LIMIT,
+        "resume read the oversized id sidecar: peak heap {peak} bytes"
+    );
 
     // A missing journal is incomplete; an unreadable one stays an I/O error.
     fs::remove_file(&jf).unwrap();
