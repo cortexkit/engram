@@ -2303,15 +2303,17 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
     let cas = measure(acct, &format!("session CAS/{live}"), || {
         acct.post_json("session", &request)
     });
-    cas.gate_session_statements("session CAS", 33, 8);
+    cas.gate_session_statements("session CAS", 33, 9);
     cells.push(cas);
     assert_eq!(acct.audit_sequence() - before, 1);
     let cycle = total(&format!("session flush/{live}"), &cells);
     // Claim writes the state-indexed batch (2), directory, registers and its
     // expiry task with three index entries (4). CAS writes two set pages, the
-    // container, registers, indexed batch (2), directory, and ancestry header.
-    // The audit sequence rides on each register write, so it adds no row.
-    cycle.gate("session flush", 16, Some(2), Some(4), Some(2), None);
+    // container, registers, indexed batch (2), directory and ancestry header,
+    // and deletes the expiry task of the batch it commits (1), which saves
+    // the alarm wake that would otherwise delete it. The audit sequence rides
+    // on each register write, so it adds no row.
+    cycle.gate("session flush", 17, Some(2), Some(4), Some(2), None);
     // The indexed MIN(deadline) alarm rearm on claim and CAS each reads one
     // more row: the scheduled task that drops the removed agent-move record
     // service's tables.
@@ -2326,6 +2328,30 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
     );
     assert_eq!(released.status(), 200, "{}", released.text().unwrap());
     cycle
+}
+
+/// A CAS that commits its session batch has settled it. The batch's expiry
+/// task must not survive to wake the alarm fifteen minutes later only to
+/// delete itself.
+#[test]
+fn v3_cost_committed_session_batch_needs_no_expiry_wake() {
+    let h = WorkerHarness::start(
+        runtime_or_skip().expect("session costs require workerd"),
+        &[],
+    )
+    .unwrap();
+    let acct = open(&h, [0x55; 16], [0x65; 32]);
+    let (_, request) = session_candidate(&acct, 100);
+    let cas = acct.post_json("session", &request);
+    assert_eq!(cas.status(), 200, "{}", cas.text().unwrap());
+    acct.offset(16 * 60 * 1000);
+    let expiry = measure(&acct, "session expiry after CAS", || {
+        acct.run("IndexExpiry")
+    });
+    expiry.gate("session expiry after CAS", 0, Some(1), None, None, None);
+    let tasks = acct.fixture(json!({"action":"query",
+        "sql":"SELECT COUNT(*) AS n FROM v2_tasks WHERE kind BETWEEN 120 AND 129"}));
+    assert_eq!(tasks[0]["n"], 0, "no session expiry task outlives its CAS");
 }
 
 #[test]
@@ -2481,13 +2507,15 @@ fn idle_day(acct: &Acct) -> Cell {
         Some(&1),
         "one terminal reservation expiry pass"
     );
+    // The session flush before this day committed its claim batch, and that
+    // CAS deleted the batch's expiry task, so no session expiry wakes.
     assert_eq!(
         fired.get(&120).copied().unwrap_or(0) + fired.get(&121).copied().unwrap_or(0),
-        1
+        0
     );
     assert_eq!(
         alarms.len(),
-        retention + 7,
+        retention + 6,
         "every idle-day alarm is explained by its cadence: {fired:?}"
     );
     say(format!(
@@ -2520,21 +2548,21 @@ fn v3_cost_session_flush_and_idle_day() {
     // Up to 25 retention passes update retry, cursor and next deadlines (175
     // writes). Five bounded sweep pages update retry/next deadlines, cursor
     // and mark state and remove temporary state (51). Terminal reservation
-    // pruning stays scheduled through two expiry deadline updates (6);
-    // index expiry deletes one task (1). Removing two named batches at scan
-    // completion advances the audit sequence once. At $1 per million writes,
-    // 233 per idle day is about $0.007 per month. No container flushes occur.
+    // pruning stays scheduled through two expiry deadline updates (6).
+    // Removing two named batches at scan completion advances the audit
+    // sequence once. At $1 per million writes, 232 per idle day is about
+    // $0.007 per month. No container flushes occur.
     idle.gate(
         "idle day including cleanup",
-        233,
+        232,
         None,
         None,
         Some(2),
         Some(0),
     );
     assert!(
-        idle.do_requests <= 32,
-        "at most two expiry, five sweep and 25 retention firings"
+        idle.do_requests <= 31,
+        "at most one expiry, five sweep and 25 retention firings"
     );
     assert!(
         idle.rows_read <= 1185,
