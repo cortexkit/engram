@@ -471,6 +471,9 @@ async fn upload(
     let plaintext = manifest
         .encode()
         .map_err(|_| UploadStop::Failed("unavailable"))?;
+    // Every length here comes from the record index (`end_offset - floor`)
+    // and the manifest encoding, so a cut that cannot fit is refused before
+    // any payload is read.
     let estimate = manifest
         .items
         .iter()
