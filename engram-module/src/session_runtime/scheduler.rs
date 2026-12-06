@@ -714,6 +714,7 @@ impl EngramState {
                 since_unix_ms: now,
             });
             journal.idle_release_term = None;
+            journal.idle_release_retry = None;
             write_fold_journal(store, session_ref, &journal)?;
             return Ok(None);
         }
@@ -905,16 +906,34 @@ impl EngramState {
                 session_ref,
                 holder: ks.device_pseudonym,
             };
-            let mut driver =
-                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
-                    .map_err(|e| format!("idle release driver: {e:?}"))?;
-            driver
-                .release_idle()
-                .map_err(|e| format!("idle release: {e:?}"))?;
+            let released = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                .map_err(|e| format!("idle release driver: {e:?}"))
+                .and_then(|mut driver| {
+                    driver
+                        .release_idle()
+                        .map_err(|e| format!("idle release: {e:?}"))
+                });
+            if let Err(reason) = released {
+                // The row usually stays Handoff or Ambiguous with the same
+                // idle term, so the next tick would retry at once. Persist a
+                // backoff that the tick waits out.
+                update_idle_release_retry(store, session_ref, |previous| {
+                    Some(WriterRetry::after_failure(
+                        previous,
+                        false,
+                        session_recovery_now_ms(),
+                    ))
+                })
+                .map_err(|error| {
+                    format!("{reason}; could not persist idle release retry: {error}")
+                })?;
+                return Err(reason);
+            }
             self.session_background
                 .verification
                 .cancel_waiting(session_ref);
         }
+        update_idle_release_retry(store, session_ref, |_| None)?;
         self.clear_released_session_health(session_ref);
         Ok(IdleSessionRelease::Released)
     }
@@ -1703,6 +1722,11 @@ impl EngramState {
                 self.clear_released_session_health(row.session_ref);
                 continue;
             }
+            if idle && idle_release_backing_off(store, row.session_ref, now) {
+                // A finished upload job wakes this loop, so without this wait a
+                // release that keeps failing would be rescheduled immediately.
+                continue;
+            }
             // An inline recovery or an early completion can have changed
             // the lease since the tick selected its candidates.
             row = match store.get_lease_state(row.session_ref) {
@@ -1794,6 +1818,32 @@ impl EngramState {
             self.log_session_recovery_failure(session_ref, &reason);
         }
     }
+}
+
+/// Whether a failed idle release is still waiting out its backoff. An
+/// unreadable journal does not hold the release back: the release reads the
+/// journal itself and reports that failure.
+fn idle_release_backing_off(store: &engram_store::EngramStore, id: [u8; 16], now: u64) -> bool {
+    read_fold_journal(store, id)
+        .ok()
+        .and_then(|journal| journal.idle_release_retry)
+        .is_some_and(|retry| now < retry.not_before_unix_ms)
+}
+
+/// Replace the idle release backoff, writing the journal only if it changes.
+fn update_idle_release_retry(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    next: impl FnOnce(Option<WriterRetry>) -> Option<WriterRetry>,
+) -> Result<(), String> {
+    let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+    let mut journal = read_fold_journal(store, session_ref)?;
+    let previous = journal.idle_release_retry;
+    journal.idle_release_retry = next(previous);
+    if previous.is_none() && journal.idle_release_retry.is_none() {
+        return Ok(());
+    }
+    write_fold_journal(store, session_ref, &journal)
 }
 
 fn writer_ready(store: &engram_store::EngramStore, id: [u8; 16], now: u64) -> Option<bool> {

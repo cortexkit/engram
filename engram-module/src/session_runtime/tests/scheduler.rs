@@ -2831,3 +2831,146 @@ fn takeover_verification_retries_a_transient_head_read_failure_real_worker() {
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// An idle release whose cloud release and readback both fail leaves the row
+/// in Handoff or Ambiguous with the same idle term. Each finished upload job
+/// wakes the writer loop, so without a persisted backoff the loop retried the
+/// release hundreds of times a second.
+#[test]
+fn a_failing_idle_release_waits_out_its_backoff_real_worker() {
+    use engram_worker_harness::proxy::ProxyFault;
+    use std::time::Duration;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = RecoveryClock;
+    let id = [0x5a; 16];
+    let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"idle").unwrap();
+    state.drive_session_writer(&target, &ks, id, true).unwrap();
+    let store = state.store.as_ref().unwrap();
+    // The state an interrupted idle release leaves behind.
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    let term = row.classification_term;
+    row.state = engram_store::LeaseState::Handoff;
+    store.put_lease_state(&row).unwrap();
+    {
+        let _journal = FOLD_RECOVERY_LANE.lock().unwrap();
+        let mut journal = read_fold_journal(store, id).unwrap();
+        journal.idle_release_term = term;
+        write_fold_journal(store, id, &journal).unwrap();
+    }
+
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    let reference = hex16(&id);
+    let faulted = reference.clone();
+    proxy.set_fault(Some(Box::new(move |request| {
+        let body = request.json_body.as_ref()?;
+        (body["session_ref"] == faulted).then_some(ProxyFault::InternalError)
+    })));
+    let session_reads = |proxy: &engram_worker_harness::proxy::RecordingProxy| {
+        proxy
+            .take_requests()
+            .iter()
+            .filter(|r| {
+                r.json_body.as_ref().is_some_and(|b| {
+                    b["session_ref"] == reference && b["operation"] == "v3.container_read"
+                })
+            })
+            .count()
+    };
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scheduler = runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
+    std::thread::sleep(Duration::from_secs(5));
+    scheduler.abort();
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let reads = session_reads(&proxy);
+    let store = state.store.as_ref().unwrap();
+    let retry = read_fold_journal(store, id)
+        .unwrap()
+        .idle_release_retry
+        .expect("the failed release persists a backoff");
+    assert!(
+        (1..=3).contains(&reads),
+        "the writer loop retried a failing idle release {reads} times in five seconds"
+    );
+    assert_eq!(retry.consecutive_failures as usize, reads);
+
+    // A tick inside the backoff does not try again, even with the fault gone.
+    proxy.set_fault(None);
+    let scheduled = state.cloud_target(&json!({})).unwrap();
+    let mut writer = SessionWriterScheduler::default();
+    cloud::SESSION_TEST_NOW_MS.set(Some(retry.not_before_unix_ms - 1));
+    state.session_writer_scheduler_tick(&scheduled, &mut writer);
+    assert_eq!(session_reads(&proxy), 0, "the tick ignored the backoff");
+
+    // Once it has passed, the release completes and clears the backoff.
+    cloud::SESSION_TEST_NOW_MS.set(Some(retry.not_before_unix_ms));
+    state.session_writer_scheduler_tick(&scheduled, &mut writer);
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        engram_store::LeaseState::Inactive
+    );
+    assert!(read_fold_journal(store, id)
+        .unwrap()
+        .idle_release_retry
+        .is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn idle_release_backoff_doubles_to_five_minutes_and_a_newer_lease_clears_it() {
+    let mut retry = None;
+    let mut delays = Vec::new();
+    for _ in 0..6 {
+        let next = WriterRetry::after_failure(retry, false, 1_000);
+        delays.push(next.not_before_unix_ms - 1_000);
+        retry = Some(next);
+    }
+    assert_eq!(delays, [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]);
+    assert_eq!(retry.unwrap().consecutive_failures, 6);
+
+    let (path, state) = ceremony_test_state();
+    let store = state.store.as_ref().unwrap();
+    let id = [0x5b; 16];
+    store
+        .put_lease_state(&engram_store::LeaseRow {
+            session_ref: id,
+            state: engram_store::LeaseState::Active,
+            classification_term: Some(2),
+            classification_token_hash: None,
+            classification_cloud_durable: None,
+            pub_ok: engram_store::LeasePubOk::Ok,
+            last_token_hash: None,
+            acquire_id: None,
+            ack_through_seq: 0,
+            renewal_deadline_unix_ms: None,
+        })
+        .unwrap();
+    let mut journal = read_fold_journal(store, id).unwrap();
+    journal.idle_release_term = Some(1);
+    journal.idle_release_retry = retry;
+    write_fold_journal(store, id, &journal).unwrap();
+
+    // The session holds a newer lease, so the failed release's backoff no
+    // longer applies to anything.
+    assert!(state.idle_session_release_candidate(id).unwrap().is_none());
+    let journal = read_fold_journal(store, id).unwrap();
+    assert!(journal.idle_release_term.is_none());
+    assert!(journal.idle_release_retry.is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}

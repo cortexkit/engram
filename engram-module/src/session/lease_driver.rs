@@ -390,6 +390,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
                 .map_err(engram_store::EngramStoreError::InvalidData)?;
             journal.idle_observation = None;
             journal.idle_release_term = None;
+            journal.idle_release_retry = None;
             journal.cycle_started_unix_ms = None;
             crate::write_fold_journal(&self.store, self.session_ref, &journal)
                 .map_err(engram_store::EngramStoreError::InvalidData)?;
