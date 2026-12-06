@@ -76,6 +76,17 @@ total-loss recovery (`engram.recover`) take a fresh `accountJwt` in the call.
 Cloud enrollment without it refuses with `account_jwt_required`;
 `localOnly:true` enrolls without an account token.
 
+A removed device cannot mint its own worker token. To erase that device's
+local enrollment without purging the live account, call `engram.unenroll`
+with `confirmPhrase:"delete my local engram enrollment"`, a fresh
+`accountJwt`, and the configured Worker (or an explicit `workerUrl`). Before
+confirmation Engram verifies matching account history, including that the
+device was enrolled and is no longer active. Without a usable sign-in or if
+the device is still active, the refusal is `account_still_live`. This proof is
+not needed when the local enrollment already records that the account was
+purged or the call is finishing local key erasure. Engram records the account
+and keyset before deleting secrets so a later call can finish that erasure.
+
 | Refusal code | Meaning |
 | --- | --- |
 | `operator_declined` | The person declined, the daemon withdrew the request, or decline backoff refused it. |
@@ -105,6 +116,13 @@ again for the same challenge, then retry completion with the new `approveBlob`.
 | --- | --- |
 | `approval_out_of_date` | The approval does not provide a backup key for every committed epoch. No enrollment is installed. |
 
+`engram.enroll_approve` can refuse `enrollment_conflict` when verified history
+shows that another record took the confirmed roster add's place. Engram then
+retires the displaced approval intent; start a new challenge and compare its
+new short code. In contrast, an out-of-date approval can be replaced with a
+fresh approval blob for the same challenge. An ambiguous append does not prove
+the intent can be retired; follow the returned message.
+
 ## Worker roster and recovery appends
 
 `POST /a/:id/roster` takes an enrolled device's worker token and appends only
@@ -120,18 +138,26 @@ bootstrap device's worker token to confirm with a `RosterRekey`.
 
 ## Removing a computer and recovery
 
-`engram.revoke` uploads the next epoch's recovery copy before it appends the
-revoke, so the key rotation that follows never waits for a free copy slot.
+By default, `engram.revoke` uploads the next epoch's recovery copy before it
+appends the revoke, so the key rotation that follows never waits for a free copy slot.
 The rotation's own upload is then a byte-identical retry. When the rotation
 commits, the Worker deletes recovery copies that no current control record
 names and refunds their bytes, clamping at zero and logging any mismatch.
-After a computer is removed, older recovery codes stop working.
+Older recovery codes stop working when rotation commits, not when the revoke
+alone commits. `declineRotation:true` explicitly removes the device without
+changing the keys or current recovery code. A successful reply for that choice
+includes `revoked:true`, `rotationDeclined:true` and `complete:true`; the
+removed device may still hold the old keys. A retry of a recorded revoke uses
+the choice saved in its journal, even if the request supplies a different one.
+A landed rotation that awaits recovery-code confirmation reports
+`rotation:"landed"`, `complete:false` and `recoveryConfirmationRequired:true`.
 
 | Refusal code | Operation | Meaning |
 | --- | --- | --- |
 | `recovery_copy_limit` | `engram.revoke` | The account has no free recovery copy slot (the Worker answered `wrapper_count_limit`). The revoke was not appended and its journal entry is dropped, so nothing is left half done. |
 | `wrapper_count_limit` | recovery copy upload | The Worker's typed refusal for a recovery copy PUT when the account already holds the maximum number of copies. |
 | `recovery_epoch_advanced` | `engram.recover` | Another computer changed the account keys while recovery ran. Recovery stops before it installs older keys under the newer roster. Add this computer from that computer through normal enrollment; the unfinished recovery entry can be removed from there. |
+| `recovery_reset_conflict` | `engram.recover` | Another record occupied the sequence saved for the proposed reset, or the reset landed but its bootstrap device is no longer active. If verified history proves the proposed reset did not land and another record took its place, Engram can retire its saved reset request. An ambiguous read is not proof. |
 
 ## Retired entry floors
 
@@ -153,12 +179,14 @@ shared objects may make the space actually freed smaller.
 `engram.release_entry_floors {entries:[{device, entryId, rank}]}` releases
 exactly the listed floors. Use the device, entry ID and rank from the list.
 The selectors must be nonempty and unique by device and entry ID; one act
-allows at most 1,024 selectors and the approval summary must fit without
-truncation. Optional `workerUrl` works as above. A live entry refuses with
+allows at most 1,024 selectors. Optional `workerUrl` works as above. A live entry refuses with
 `floor_entry_live`; a missing, already released or changed floor refuses with
 `floor_rank_stale`. A refusal does not release any floors. The daemon asks
-once for operator confirmation naming the entries by device and their total
-logical size, then submits a single device-signed `ReleaseEntryFloors` act
+once for operator confirmation summarizing the number of selected entries and
+their total logical size. It groups by device status and includes module names
+when they fit; it does not list exact entry IDs or device pseudonyms. The
+initiating UI should show the full selection before asking for confirmation.
+Engram then submits a single device-signed `ReleaseEntryFloors` act
 under its own worker token. The Worker checks that each entry is still retired
 in the same transaction that applies the act.
 
@@ -189,7 +217,7 @@ file is left alone and reported in health without preventing startup.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `workerUrl` | `""` | No cloud worker when empty. Use HTTPS, or HTTP with exactly `localhost`, `127.0.0.1` or `[::1]`. Queries and fragments are refused; trailing slashes are removed when used. |
+| `workerUrl` | `""` | No cloud target when empty; clearing it does not unenroll the device or waive session lease requirements. Use HTTPS, or HTTP with exactly `localhost`, `127.0.0.1` or `[::1]`. Queries and fragments are refused; trailing slashes are removed when used. |
 | `meteredUploadOptin` | `false` | Allow scheduled uploads on metered networks. |
 | `restoreKinds` | `[]` | Ordered array of `{ "kind": "session", "participants": [{ "module": "broca", "paths": ["wal/{id}.wal"], "source": "wal/{id}.wal" }] }` entries. Kind names are unique and nonempty, participants are nonempty and run in order, and each module name is nonempty. `paths` and `source` may be omitted; templates must be relative without traversal. |
 
@@ -291,13 +319,21 @@ Windows gaps of restore:
 
 ### `session.admit`
 
-Request: `{ "sessionRef": "<32 hex>" }`
+Request: `{ "sessionRef": "<32 hex>", "walBytes"?: "<hex>",
+"stream"?: string, "fromOffset"?: u64 }`. With no `walBytes` the call polls
+the writer. The operator stream defaults to `host` and cannot use a label
+starting with `reserved:`. When appending, an omitted `fromOffset` uses the
+stream's current end.
 
 Response:
 `{ "sessionRef": "<32 hex>", "classification": { "term": u64,
 "baseTokenHash": "<64 hex>", "cloudDurable": bool },
-"durableWatermark": u64|null, "tokenSeq": u64 }`.
-The classification is committed to the store before the response is sent.
+"durableWatermark": u64|null, "tokenSeq": u64, "admittedWalSeq": u64|null,
+"stream": string, "durableOffset": u64, "writerUpload": object }`.
+The classification is committed before the response is sent. `admittedWalSeq`
+identifies an appended record and is null on a poll. `durableOffset` is the
+local end. `writerUpload` reports upload progress, deferral or an `error`
+separately from local admission. Do not append again to retry an upload.
 
 The separate `session-door` internal service uses
 `session.admit {sessionRef, fromOffset, bytes}` (hex payload) and
@@ -308,6 +344,13 @@ the caller's stream label. Oversized calls return `record_too_large` with
 room for doubled hex bytes and JSON fields in the daemon's 4 MiB frame,
 separately from the writer's 3 MiB stored-record ceiling including framing.
 See `SESSION_WRITER_CONTRACT.md`, "Participant door", for the full contract.
+
+### `session.read`
+
+Management request: `{ "sessionRef": "<32 hex>", "stream"?: string }`.
+Response: `{sessionRef, durableOffsets, records: [{stream, offset, walBytes}]}`
+from the authenticated cloud copy. The optional stream filter applies only
+to the records; `durableOffsets` describes all streams in the copy.
 
 ### `session.stop_eval`
 
@@ -337,7 +380,7 @@ string, "pubOk": string, "term": u64, "tokenLastSeq": u64,
 Request: `{ "sessionRef": "<32 hex>" }`
 
 Response: `{ "sessionRef": "<32 hex>", "registered": true,
-"publication": "pending_cloud_registration" }`.
+"publication": "local_registered" }`.
 
 ### `session.handoff`
 
@@ -350,8 +393,12 @@ Response: `{ "sessionRef": "<32 hex>", "leaseState": "handoff",
 
 Request: `{ "sessionRef": "<32 hex>", "confirm": true }`
 
-Response: `{ "sessionRef": "<32 hex>", "leaseState": "takeover_verify",
-"acquireId": "<32 hex>", "force": true }`.
+Without a cloud target the response is `{ "sessionRef": "<32 hex>",
+"leaseState": "takeover_verify", "acquireId": "<32 hex>", "force": true,
+"publication": "pending_cloud_takeover" }`. With a usable target, the
+operation runs takeover verification and replies `{ "sessionRef": "<32 hex>",
+"leaseState": string, "term": u64, "force": true }` with the resulting
+local lease state and no `acquireId`.
 `confirm` must be exactly boolean `true`.
 
 ### `session.park_repair`
@@ -371,13 +418,6 @@ Response: `{ "sessionRef": "<32 hex>", "forkSessionRef": "<32 hex>",
 "publication": string }`. The nonce is stored before any publication side
  effect, so retrying the same base returns the same identity.
 
-### `session.retire`
-
-Request: `{ "sessionRef": "<32 hex>" }`
-
-Response: `{ "sessionRef": "<32 hex>", "retired": true,
-"terminalRootPreserved": true }`.
-
 ## Root gossip
 
 ### `engram.roots`
@@ -389,9 +429,9 @@ set monotonically before returning local roots.
 Response: `{ "version": 1, "encoded": "<hex>", "live": [{ "sessionRef":
 "<32 hex>", "tokenHash": "<64 hex>", "tokenSeq": u64 }], "retired":
 [{ "sessionRef": "<32 hex>", "terminalHeaderHash": "<64 hex>",
-"terminalTokenSeq": u64 }] }`. The retired root is derived by the session
-DO from its current ancestry-header hash and terminal token sequence; clients
-cannot supply or replace it. Its canonical 48-byte form is the 32-byte
+"terminalTokenSeq": u64 }] }`. The retired-root representation is retained
+for compatibility; newly computed local roots have no retirement producer.
+The canonical 48-byte form is the 32-byte
 header hash, eight zero bytes, and the terminal sequence as a big-endian u64.
 A regression or continuation past a retired root returns
 `root_equivocation`.
@@ -441,6 +481,21 @@ for its whole timeout, and a status read must not wait on one.
 appears only where the OS has no provider, and then `value` is always
 `unknown`. An unknown network class is still treated as unmetered for
 uploading, so a missing answer never stops a scheduled upload on its own.
+
+## Exporting a generation
+
+`engram.export_generation {generationSeq, dir, workerUrl?, accountJwt?, device?}`
+exports this device's generation to a new directory and requires operator
+confirmation. `workerUrl` can override the configured Worker; the device can
+use its own worker token without an account JWT. Success is `{objects, bytes,
+missing, wrapperEpoch, wrapperSource}` with an empty `missing` array. The
+export contains encrypted objects, secret-free enrollment state and an
+encrypted recovery copy. `wrapperSource` is `cloud` when using the recovery
+copy named by the verified current account history, or `localFallback` when
+cloud access is unavailable and a local copy covers the selected generation.
+`wrapperEpoch` identifies that copy, not the generation's epoch. A credential
+refusal is not a reason to fall back. `export_incomplete` means the output
+directory was retained for inspection but is not a complete export.
 
 ## Agent archives
 
@@ -495,12 +550,17 @@ digits); changing the size refuses `id_reused`. Append up to 1 MiB of raw bytes
 per call. Appending at `landed` or overlapping with matching bytes can extend
 the landed prefix; an exact replay does not duplicate bytes. Status reports
 `open`, `publishing` or `committed`. Commit verifies the declared size,
-ciphertext hash and header, then publishes the file. An identical re-import
-keeps the existing record and its `spent` flag; a different file under the same
-archive ID refuses `id_reused`. A committed upload replays its archive ID
-without publishing again. Idle open uploads expire after 24 hours; committed
-uploads do not expire. Delete refuses `archive_in_use` while a writing or
-restore cut still references the archive and has not aborted or released.
+ciphertext hash and header, then publishes the file. For a `publishing` or
+`committed` upload, the commit retry must use the saved hash; a different hash
+refuses `invalid_request` with `detail.reason:"digest"`. A matching commit
+resumes publication if needed or returns the recorded archive ID without
+publishing again. To repair a missing or damaged published file, begin a new
+upload with a new caller key and the original ciphertext. An identical
+re-import repairs the file even when the damage did not change its size, and
+keeps the existing record and `spent` flag. A different file under the same
+archive ID refuses `id_reused`. Idle open uploads expire after 24 hours; committed
+uploads do not expire. Delete refuses `archive_in_use` while a write or restore
+still references the archive and its cut has not aborted or released.
 
 ## Agent identity and records
 
