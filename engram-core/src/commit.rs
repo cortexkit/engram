@@ -368,29 +368,79 @@ pub struct CommitHeader {
 #[derive(Default)]
 struct Enc(Vec<u8>);
 
-impl Enc {
+/// Destination of the canonical encoding. `Enc` collects the bytes; a
+/// `HashSink` hashes the same bytes without holding them, so a digest over a
+/// large entry needs no entry-sized buffer.
+trait Sink {
+    fn put(&mut self, v: &[u8]);
     fn u8(&mut self, v: u8) {
-        self.0.push(v);
+        self.put(&[v]);
     }
     fn u16(&mut self, v: u16) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
     fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
     fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
     fn bytes_fixed(&mut self, v: &[u8]) {
-        self.0.extend_from_slice(v);
+        self.put(v);
     }
     fn bytes(&mut self, v: &[u8]) {
         self.u32(v.len() as u32);
+        self.put(v);
+    }
+}
+
+impl Sink for Enc {
+    fn put(&mut self, v: &[u8]) {
         self.0.extend_from_slice(v);
     }
 }
 
-fn enc_objref(e: &mut Enc, r: &ObjRef) {
+/// Bytes gathered before each BLAKE3 update. Large updates let BLAKE3 hash
+/// several 1 KiB chunks in parallel; feeding it field by field would not.
+const HASH_SINK_BATCH: usize = 64 * 1024;
+
+/// A BLAKE3 hasher fed through one bounded, reusable buffer.
+struct HashSink {
+    hasher: blake3::Hasher,
+    pending: Vec<u8>,
+}
+
+impl HashSink {
+    fn new() -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
+            // One canonical field is at most a 4 KiB string plus its prefix.
+            pending: Vec::with_capacity(HASH_SINK_BATCH + 4096 + 4),
+        }
+    }
+
+    /// The digest of everything put since the last call; the sink is then
+    /// empty and ready for the next input.
+    fn finish(&mut self) -> [u8; 32] {
+        self.hasher.update(&self.pending);
+        self.pending.clear();
+        let digest = *self.hasher.finalize().as_bytes();
+        self.hasher.reset();
+        digest
+    }
+}
+
+impl Sink for HashSink {
+    fn put(&mut self, v: &[u8]) {
+        self.pending.extend_from_slice(v);
+        if self.pending.len() >= HASH_SINK_BATCH {
+            self.hasher.update(&self.pending);
+            self.pending.clear();
+        }
+    }
+}
+
+fn enc_objref(e: &mut impl Sink, r: &ObjRef) {
     e.bytes_fixed(&r.object_id);
     e.bytes_fixed(&r.digest);
     e.u8(r.encoding_id);
@@ -407,7 +457,7 @@ fn enc_commitref(e: &mut Enc, r: &CommitRef) {
     e.u8(r.encoding_id);
 }
 
-fn enc_item(e: &mut Enc, i: &Item) {
+fn enc_item(e: &mut impl Sink, i: &Item) {
     e.bytes(i.path.as_bytes());
     e.u8(i.kind as u8);
     e.u16(i.mode);
@@ -543,19 +593,17 @@ pub fn entries_hash(body_bytes: &[u8]) -> [u8; 32] {
 /// Entry ids remain unprefixed because this is the frozen v1 root format;
 /// entries_hash independently binds the length-prefixed complete entry body.
 pub fn state_root(entries: &[Entry]) -> [u8; 32] {
+    let mut sink = HashSink::new();
     let mut level: Vec<[u8; 32]> = entries
         .iter()
         .map(|en| {
-            let mut e = Enc::default();
-            e.u32(en.items.len() as u32);
+            sink.put(CTX_ROOT_LEAF.as_bytes());
+            sink.put(en.entry_id.as_bytes());
+            sink.u32(en.items.len() as u32);
             for i in &en.items {
-                enc_item(&mut e, i);
+                enc_item(&mut sink, i);
             }
-            let mut h = blake3::Hasher::new();
-            h.update(CTX_ROOT_LEAF.as_bytes());
-            h.update(en.entry_id.as_bytes());
-            h.update(&e.0);
-            *h.finalize().as_bytes()
+            sink.finish()
         })
         .collect();
     if level.is_empty() {
@@ -1628,6 +1676,67 @@ mod tests {
             entry("b", vec![item("y", 3)]),
         ];
         assert_ne!(state_root(&a), state_root(&c));
+    }
+
+    /// The frozen root formula written out with a whole-entry buffer, as the
+    /// encoder computed it before streaming: leaf = BLAKE3(ctx || entry id ||
+    /// u32 item count || items), then the pairwise node reduction.
+    fn buffered_state_root(entries: &[Entry]) -> [u8; 32] {
+        let mut level: Vec<[u8; 32]> = entries
+            .iter()
+            .map(|en| {
+                let mut e = Enc::default();
+                e.u32(en.items.len() as u32);
+                for i in &en.items {
+                    enc_item(&mut e, i);
+                }
+                ctx_hash(CTX_ROOT_LEAF, &[en.entry_id.as_bytes(), &e.0].concat())
+            })
+            .collect();
+        if level.is_empty() {
+            return ctx_hash(CTX_ROOT_NODE, b"");
+        }
+        while level.len() > 1 {
+            level = level
+                .chunks(2)
+                .map(|pair| match pair {
+                    [left, right] => ctx_hash(CTX_ROOT_NODE, &[*left, *right].concat()),
+                    [only] => *only,
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
+        level[0]
+    }
+
+    /// Streaming the canonical bytes into the hasher gives the same roots as
+    /// the buffered formula, across the hash sink's batch boundary, and does
+    /// not hold an entry-sized buffer: a 200,000-item entry is about 40 MB of
+    /// canonical bytes that used to be serialized in one piece first.
+    #[test]
+    fn state_root_streams_entries_and_matches_the_buffered_formula() {
+        let small = [
+            entry("a", vec![item("x", 1)]),
+            entry("b", vec![item(&"p".repeat(4096), 2); 40]),
+            entry("c", vec![]),
+        ];
+        for n in 0..=small.len() {
+            assert_eq!(state_root(&small[..n]), buffered_state_root(&small[..n]));
+        }
+        let items: Vec<Item> = (0..200_000u32)
+            .map(|n| item(&format!("dir/file-{n:08}"), n as u8))
+            .collect();
+        let large = vec![entry("m/big", items), entry("m/small", vec![item("z", 3)])];
+        let encoded_kib = encode_body(&large).unwrap().len() as u64 / 1024;
+        let expected = buffered_state_root(&large);
+        let (root, growth) = crate::test_peak_rss::peak_growth_kib(|| state_root(&large));
+        assert_eq!(root, expected);
+        if let Some(growth) = growth {
+            assert!(
+                growth < encoded_kib / 8,
+                "state_root grew peak memory by {growth} KiB for {encoded_kib} KiB of entries"
+            );
+        }
     }
 
     /// Different writers signing identical content produce distinct
