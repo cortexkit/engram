@@ -159,7 +159,9 @@ impl Drop for RestoreParentCleanup {
     }
 }
 
-fn restore_target_root(params: &serde_json::Value) -> Result<Option<&str>, (String, String)> {
+pub(crate) fn restore_target_root(
+    params: &serde_json::Value,
+) -> Result<Option<&str>, (String, String)> {
     match params.get("targetRoot") {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(value) => {
