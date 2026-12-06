@@ -626,6 +626,41 @@ fn a_returning_page_db_wal_reopens_the_capture_gate() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn replacing_a_windows_capture_source_at_the_same_path_rearms_the_gate() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (_cleanup, state, source, descriptor) = {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        (
+            crate::session::TestDirectory(path),
+            state,
+            source,
+            descriptor,
+        )
+    };
+    let root = source.join("tree");
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::write(&root, b"original").unwrap();
+    let params = json!({
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "captureOnly": true,
+    });
+    let original = arm_capture_ceiling(&state, &params);
+    assert_eq!(capture_failure_gate_holds(&state, original), Some(true));
+
+    // Editing an existing file is not a new identity, even when its size changes.
+    std::fs::write(&root, b"different bytes in the original file").unwrap();
+    assert_eq!(capture_environment_token(&state, &params), original);
+
+    let replacement = root.with_extension("replacement");
+    std::fs::write(&replacement, b"a new file").unwrap();
+    cortexkit_lease::durable_replace(&replacement, &root).unwrap();
+    let due = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone()).unwrap();
+    assert_eq!(due.gate.halted(), Some(false));
+}
+
 /// A repaired capture contract opens the gate, even when the latched row
 /// was written by a hand-driven attempt.
 #[test]

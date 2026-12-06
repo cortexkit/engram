@@ -16,24 +16,21 @@ or a smaller page) before retrying; do not blindly repeat a mutation.
 ## Operator approval
 
 Destructive and secret-bearing management requests require a fresh approval
-from the person at the machine through the daemon's operator confirmation
-(Touch ID on macOS). Arguments
-are validated before confirmation, and a refusal never enters the operation.
+from the person at the machine through the daemon's operator confirmation.
+Arguments are validated before confirmation, and a refusal never enters the
+operation.
 `confirm:true` and confirmation phrases remain required where documented;
 they do not replace operator presence. Callers must allow **at least 300 s**
 for a gated call (the confirmation exchange alone may take 290 s).
 
-Presence is macOS-only today, but the locked daemon advertises
-`operator.confirm` on every system. On Windows its provider reports no
-presence, so every gated method below refuses before it enters the operation
-with `operator_presence_unavailable`. On Linux it refuses the same way,
-because polkit agents may show only a fixed message and a person must
-see what they approve. Both refusals carry `detail.daemonCode` with a reason
-such as `no_presence`. These operations stay refused on both systems until the
-daemon ships a presence provider there. An older daemon that does not
-advertise `operator.confirm` refuses with `operator_confirm_failed` and
-`detail.daemonCode` `unsupported_control_frame`. Every branch refuses before
-the operation is entered.
+The daemon uses Touch ID on macOS, Windows Hello (or a secure-desktop
+credential prompt) on Windows, and polkit on Linux. Engram sends the operation
+summary to the daemon and uses its confirmation result. When the daemon
+cannot ask for operator presence, the method refuses with
+`operator_presence_unavailable` and a `detail.daemonCode` such as
+`no_presence`. An older daemon that does not advertise `operator.confirm`
+refuses with `operator_confirm_failed` and `detail.daemonCode`
+`unsupported_control_frame`.
 
 Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.retention_set`,
 `engram.release_entry_floors`,
@@ -476,7 +473,7 @@ for its whole timeout, and a status read must not wait on one.
 | --- | --- | --- |
 | macOS | `pmset` (unknown when it fails, times out or is unparsable) | `none` |
 | Linux | `power_supply_class` (unknown when unreadable or empty) | `networkmanager` (unknown when busctl fails, or `Metered` is 0 or malformed) |
-| Windows | `GetSystemPowerStatus` (unknown on `ACLineStatus` 255 or an API failure) | `none` |
+| Windows | `GetSystemPowerStatus` (unknown on `ACLineStatus` 255 or an API failure) | `NetworkInformation` (metered for fixed or variable cost or roaming; unknown without an Internet profile or network-cost determination) |
 
 `source` names the provider the OS attempted, whatever the outcome; `none`
 appears only where the OS has no provider, and then `value` is always

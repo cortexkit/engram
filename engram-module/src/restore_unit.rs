@@ -1558,6 +1558,54 @@ mod tests {
         assert!(!staging.join("restore-unit").exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_unit_restore_rejects_folded_parent_collisions_before_import() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (mut entries, source) = fixture();
+        entries[0].items[0].path = "Foo/x".into();
+        entries[1].items[0].path = "foo/y".into();
+        entries[1].entry_id = "subconscious-broca/other".into();
+        let mut cfg = broca_only_config();
+        let participant = &mut cfg.restore_kinds.get_mut("session").unwrap()[0];
+        participant.paths = None;
+        participant.source = None;
+        let mut owners = SimOwners::with([]);
+        let error = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("distinct parents must not merge in the owner handoff");
+        assert_eq!(error.0, "materialization_failed");
+        assert!(
+            error.1.contains("Foo") && error.1.contains("foo"),
+            "{error:?}"
+        );
+        assert!(owners.calls.is_empty());
+
+        cfg.restore_kinds.get_mut("session").unwrap()[0].paths = Some(vec!["Foo/x".into()]);
+        let result = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect("the unselected colliding parent is not part of the handoff");
+        assert_eq!(result["owners"][0]["status"], "imported");
+        assert_eq!(owners.calls.len(), 1);
+        drop(store);
+        fs::remove_dir_all(store_dir).unwrap();
+    }
+
     #[test]
     fn explicit_path_collision_between_participants_is_refused_before_owner_calls() {
         let (store_dir, store) = store();

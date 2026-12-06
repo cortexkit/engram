@@ -66,27 +66,12 @@ impl RestoreRun<'_> {
             return Ok(None);
         }
         if let Some(dir) = &self.backup_dir(entry_id, false) {
-            let kept = entry_child_root(dir, entry_id)?;
-            // Install already checked this before Installing, but recovery
-            // reaches here without install. A refusal leaves the undo tree
-            // parked in the work directory, where it is never deleted.
-            refuse_symlinks_beneath(dir, &kept)?;
-            if let Some(parent) = kept.parent() {
-                changed
-                    .create_dir_all(parent)
-                    .map_err(CommitCleanupError::retire)?;
-            }
-            if kept.exists() {
-                return Ok(Some(RetainedUnconsentedData {
-                    entry_id: entry_id.into(),
-                    path: undo,
-                    unconsented_paths: Vec::new(),
-                }));
-            }
-            crate::restore_fs::rename(&undo, &kept).map_err(CommitCleanupError::retire)?;
-            changed.renamed(&undo, &kept);
-            changed.flush().map_err(CommitCleanupError::retire)?;
-            return Ok(None);
+            let retained = self.retain_committed_undo(entry_id, &undo, dir, false)?;
+            return Ok((retained == undo).then(|| RetainedUnconsentedData {
+                entry_id: entry_id.into(),
+                path: retained,
+                unconsented_paths: Vec::new(),
+            }));
         }
 
         // If the plan recorded no displaced nodes, try removing an empty undo
@@ -134,23 +119,7 @@ impl RestoreRun<'_> {
         }
 
         let retained = if let Some(dir) = &self.backup_dir(entry_id, true) {
-            let kept = entry_child_root(dir, entry_id)?;
-            refuse_symlinks_beneath(dir, &kept)?;
-            if kept.exists() {
-                // Never make room by deleting one safety copy for another. The
-                // still-journaled undo path remains durable and reportable.
-                undo.clone()
-            } else {
-                if let Some(parent) = kept.parent() {
-                    changed
-                        .create_dir_all(parent)
-                        .map_err(CommitCleanupError::retire)?;
-                }
-                crate::restore_fs::rename(&undo, &kept).map_err(CommitCleanupError::retire)?;
-                changed.renamed(&undo, &kept);
-                changed.flush().map_err(CommitCleanupError::retire)?;
-                kept
-            }
+            self.retain_committed_undo(entry_id, &undo, dir, true)?
         } else {
             undo
         };
@@ -159,6 +128,61 @@ impl RestoreRun<'_> {
             path: retained,
             unconsented_paths,
         }))
+    }
+
+    pub(super) fn sibling_backup_dir(&self, entry_id: &str, safety: bool) -> PathBuf {
+        self.scratch_dir(entry_id).join(if safety {
+            "restore-unconsented"
+        } else {
+            "restore-backups"
+        })
+    }
+
+    fn retain_committed_undo(
+        &self,
+        entry_id: &str,
+        undo: &Path,
+        dir: &Path,
+        safety: bool,
+    ) -> Result<PathBuf, CommitCleanupError> {
+        let fallback = self.sibling_backup_dir(entry_id, safety);
+        let mut dir = dir;
+        loop {
+            let kept = entry_child_root(dir, entry_id)?;
+            // Recovery may reach a destination never checked during install.
+            refuse_symlinks_beneath(dir, &kept)?;
+            // If the destination cannot be opened, leave the original in undo
+            // and let startup retry retention without blocking other work.
+            let mut changed = ChangedDirectories::default();
+            changed
+                .create_dir_all(dir)
+                .map_err(CommitCleanupError::retire)?;
+            if metadata(&kept)
+                .map_err(CommitCleanupError::retire)?
+                .is_some()
+            {
+                // Don't replace another retained copy. Keep the parked undo
+                // reachable by its original journal path.
+                return Ok(undo.to_path_buf());
+            }
+            match crate::restore_fs::rename(undo, &kept) {
+                Ok(()) => {
+                    changed.renamed(undo, &kept);
+                    changed.flush().map_err(CommitCleanupError::retire)?;
+                    return Ok(kept);
+                }
+                Err(error) if error.kind() == ErrorKind::CrossesDevices && dir != fallback => {
+                    // Distinct mounts can report the same device ID. Retry
+                    // beside the target only while the parked original is intact.
+                    refuse_symlinks_beneath(self.scratch_dir(entry_id), undo)?;
+                    if metadata(undo)?.is_none() {
+                        return Err(CommitCleanupError::retire(error));
+                    }
+                    dir = &fallback;
+                }
+                Err(error) => return Err(CommitCleanupError::retire(error)),
+            }
+        }
     }
 
     /// Reconcile interrupted restores, preserving verified pre-swap staging for retry.

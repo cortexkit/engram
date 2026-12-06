@@ -93,6 +93,67 @@ mod windows {
     use super::*;
 
     #[test]
+    fn windows_restore_protects_each_flat_parent_once() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let base = tempdir("flat-protection-count");
+        let (items, blobs): (Vec<_>, HashMap<_, _>) = (1..=16)
+            .map(|index| item_for(&format!("flat/file-{index}"), b"content", [index; 16]))
+            .unzip();
+        let entries = [entry("m", items)];
+        let source = MemSource(blobs);
+        let run = RestoreRun {
+            targets: BTreeMap::from([("m".into(), base.join("live"))]),
+            scratch_dirs: BTreeMap::new(),
+            work_dir: base.join("scratch"),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        for (root, install) in [
+            (base.join("handoff"), false),
+            (run.temp_root("m").unwrap(), true),
+        ] {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let observed = calls.clone();
+            crate::private_fs::set_directory_protection_observer(Some(Box::new(move |path| {
+                observed.borrow_mut().push(path.to_path_buf());
+            })));
+            let result = if install {
+                run.prepare(&entries, &mut MemJournal::default())
+            } else {
+                materialize_selected(&entries, None, &source, &root)
+            };
+            crate::private_fs::set_directory_protection_observer(None);
+            result.unwrap();
+            assert_eq!(*calls.borrow(), [root.clone(), root.join("flat")]);
+            assert_eq!(fs::read_dir(root.join("flat")).unwrap().count(), 16);
+        }
+        crate::restore_fs::remove(&base).unwrap();
+    }
+
+    #[test]
+    fn windows_restore_refuses_a_replaced_preparation_parent() {
+        use cortexkit_lease::test_support::read_acl;
+
+        let base = tempdir("replaced-preparation-parent");
+        let root = base.join("handoff");
+        let mut directories = PreparedDirectories::new(&root);
+        directories.protect_root().unwrap();
+        directories.item_destination("flat/first").unwrap();
+        let parent = root.join("flat");
+        fs::rename(&parent, base.join("moved-original")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let before = read_acl(&parent);
+
+        assert!(matches!(directories.item_destination("flat/second"),
+            Err(RestoreError::Io(error)) if error.to_string().contains("changed during restore preparation")));
+        assert_eq!(read_acl(&parent), before);
+        assert!(!parent.join("second").exists());
+        crate::restore_fs::remove(&base).unwrap();
+    }
+
+    #[test]
     fn unsafe_names_are_aggregated_before_any_restore_write() {
         let base = tempdir("name-preflight");
         let entries = vec![

@@ -29,9 +29,17 @@ use crate::commit::{DataRef, Entry, ObjRef};
 use crate::envelope::ObjectType;
 use crate::private_fs::hex as hex_id;
 
+#[path = "restore/path_validation.rs"]
+mod path_validation;
 #[cfg(windows)]
 #[path = "restore_reparse.rs"]
 mod restore_reparse;
+use path_validation::{validate_restore_directory_prefixes, validate_run_item_paths};
+#[path = "restore/preparation_directories.rs"]
+mod preparation_directories;
+#[cfg(any(unix, feature = "capture-db"))]
+use preparation_directories::set_private_dir;
+use preparation_directories::PreparedDirectories;
 
 #[cfg(test)]
 const ABSENT_MARKER: &str = ".engram-was-absent";
@@ -286,39 +294,6 @@ pub fn validate_restore_entry_ids<'a>(
     Ok(())
 }
 
-fn validate_run_item_paths(entries: &[Entry]) -> Result<(), RestoreError> {
-    // Protocol syntax is host independent and precedes host name restrictions.
-    for entry in entries {
-        for item in &entry.items {
-            if !path_ok(&item.path) || (!cfg!(windows) && item.path.contains('\0')) {
-                return Err(RestoreError::HostilePath(item.path.clone()));
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let offenses: Vec<_> = entries
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        !item
-                            .path
-                            .split('/')
-                            .all(crate::native_paths::windows_component_ok)
-                    })
-                    .map(|item| format!("{}: {}", entry.entry_id, item.path))
-            })
-            .collect();
-        if !offenses.is_empty() {
-            return Err(RestoreError::HostilePath(offenses.join("; ")));
-        }
-    }
-    Ok(())
-}
-
 fn one_child_beneath(root: &Path, child: &str) -> Option<PathBuf> {
     let relative = Path::new(child);
     let mut components = relative.components();
@@ -375,33 +350,9 @@ fn refuse_symlinks_beneath(base: &Path, path: &Path) -> Result<(), RestoreError>
     }
 }
 
-/// Check one manifest item's destination beneath `root` for links, then create
-/// its private parent directories. Returns the destination path. Shared by both
-/// entrances so an item can never be written through a link by either.
-fn prepare_item_destination(root: &Path, item_path: &str) -> Result<PathBuf, RestoreError> {
-    let dest = root.join(item_path);
-    refuse_symlinks_beneath(root, &dest)?;
-    if let Some(parent) = dest.parent() {
-        crate::private_fs::create_dir_all(parent)?;
-        set_private_dir(parent)?;
-    }
-    Ok(dest)
-}
-
 fn entry_child_root(root: &Path, entry_id: &str) -> Result<PathBuf, RestoreError> {
     let key = restore_entry_key(entry_id)?;
     one_child_beneath(root, &key).ok_or_else(|| RestoreError::InvalidEntryId(entry_id.to_string()))
-}
-
-#[cfg(unix)]
-fn set_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir(path: &Path) -> std::io::Result<()> {
-    crate::private_fs::protect_directory(path)
 }
 
 #[cfg(unix)]
@@ -797,6 +748,13 @@ pub fn materialize_selected(
                 .map(|item| item.path.as_str()),
         )?;
     }
+    validate_restore_directory_prefixes(entries.iter().flat_map(|entry| {
+        entry
+            .items
+            .iter()
+            .filter(is_selected)
+            .map(|item| (entry.entry_id.as_str(), item.path.as_str()))
+    }))?;
     refuse_symlinks_beneath(destination, destination)?;
     match fs::symlink_metadata(destination) {
         Ok(metadata) if !metadata.is_dir() => {
@@ -812,7 +770,8 @@ pub fn materialize_selected(
         }
     }
     crate::private_fs::create_dir_all(destination)?;
-    set_private_dir(destination)?;
+    let mut directories = PreparedDirectories::new(destination);
+    directories.protect_root()?;
 
     let mut copied = Vec::new();
     let mut slabs = SlabCache::default();
@@ -824,7 +783,7 @@ pub fn materialize_selected(
             .filter(is_selected);
         let mut ahead = ReadAhead::new(source, data_requests(items.clone()));
         for item in items {
-            let dest = prepare_item_destination(destination, &item.path)?;
+            let dest = directories.item_destination(&item.path)?;
             match fs::metadata(&dest) {
                 Ok(_) => {
                     return Err(RestoreError::ValidationFailed(format!(
@@ -1728,8 +1687,9 @@ impl RestoreRun<'_> {
             }
             // This private root prevents access to decrypted content while the
             // files beneath it receive the modes they will have after install.
+            let mut directories = PreparedDirectories::new(&tmp);
             if !file_root {
-                set_private_dir(&tmp)?;
+                directories.protect_root()?;
             }
             let mut slabs = SlabCache::default();
             let order = pack_grouped_order(&entry.items);
@@ -1741,7 +1701,7 @@ impl RestoreRun<'_> {
                 let dest = if file_root {
                     tmp.clone()
                 } else {
-                    prepare_item_destination(&tmp, &item.path)?
+                    directories.item_destination(&item.path)?
                 };
                 if item.kind == crate::commit::ItemKind::Symlink {
                     let target = &item.symlink_target;
@@ -1924,8 +1884,9 @@ impl RestoreRun<'_> {
                 "existing absence metadata must be recovered before another install".into(),
             ));
         }
+        let file_target = crate::repo_backup::file_basename(entry_id).is_some();
         #[cfg(windows)]
-        if let Err((path, source)) = crate::restore_windows::probe(&live) {
+        if let Err((path, source)) = crate::restore_windows::probe(&live, file_target) {
             return Err(if source.raw_os_error() == Some(32) {
                 RestoreError::TargetInUse {
                     path: live.clone(),
@@ -1966,7 +1927,7 @@ impl RestoreRun<'_> {
             }
             let original_was_absent = match fs::metadata(&live) {
                 Ok(metadata)
-                    if (if crate::repo_backup::file_basename(entry_id).is_some() {
+                    if (if file_target {
                         metadata.is_file()
                     } else {
                         metadata.is_dir()
@@ -2080,7 +2041,7 @@ impl RestoreRun<'_> {
                     let sharing = source.raw_os_error() == Some(32)
                         || (source.raw_os_error() == Some(5)
                             && fs::symlink_metadata(&live).is_ok_and(|metadata| metadata.is_dir())
-                            && crate::restore_windows::probe(&live)
+                            && crate::restore_windows::probe(&live, false)
                                 .is_err_and(|(_, source)| source.raw_os_error() == Some(32)));
                     if sharing {
                         return Err(RestoreError::TargetInUse {
@@ -2448,11 +2409,7 @@ impl RestoreRun<'_> {
             // An unreadable device is not evidence of same-device safety. The
             // default work directory needs this check just as an override does.
             if ensure_same_filesystem(scratch, dir).is_err() {
-                scratch.join(if safety {
-                    "restore-unconsented"
-                } else {
-                    "restore-backups"
-                })
+                self.sibling_backup_dir(entry_id, safety)
             } else {
                 dir.clone()
             }

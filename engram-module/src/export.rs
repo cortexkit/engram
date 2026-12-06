@@ -151,7 +151,7 @@ pub fn export_generation(
         return Err(ExportError::InsideStaging);
     }
     let wrapper = export_wrapper(keystore, target, &generation)?;
-    create_private_directory(dir)?;
+    let directories_to_flush = create_private_directory(dir)?;
     let mut unfinished = UnfinishedExport(Some(dir));
 
     let staging_dir = staging_root.join(hex16(&generation.pub_id));
@@ -398,7 +398,7 @@ pub fn export_generation(
     let digest = sha256(&manifest_wire);
     let record = format!("{}  {}\n", hex(&digest), manifest_name);
     write_new_file(&dir.join(MANIFEST_SHA256_RECORD), record.as_bytes())?;
-    confirm_export_directory(dir)?;
+    confirm_export_directory(&directories_to_flush)?;
 
     unfinished.0 = None;
     Ok(ExportResult {
@@ -1023,25 +1023,45 @@ fn resolves_inside(dir: &Path, root: &Path) -> bool {
     resolve(&absolute(dir)).starts_with(resolve(&absolute(root)))
 }
 
-fn create_private_directory(dir: &Path) -> Result<(), ExportError> {
+fn create_private_directory(dir: &Path) -> Result<Vec<PathBuf>, ExportError> {
     if dir.exists() {
         return Err(ExportError::DirectoryExists(dir.to_path_buf()));
     }
+    let mut directories = vec![dir.to_path_buf()];
     if let Some(parent) = dir.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        // For each new name, flush the directory containing it. Capture the
+        // missing ancestors before mkdir, ending at their first existing parent.
+        for ancestor in parent.ancestors() {
+            let ancestor = if ancestor.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                ancestor
+            };
+            directories.push(ancestor.to_path_buf());
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io(ancestor, error)),
+            }
+        }
         engram_core::private_fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
     }
     // Owner-only from creation: 0700 on Unix, a protected owner-only DACL on
     // Windows. An existing destination is refused, never reused.
     engram_core::private_fs::create_dir(dir).map_err(|error| io(dir, error))?;
-    Ok(())
+    Ok(directories)
 }
 
 /// Persist the export's names before reporting success. An unconfirmed
 /// barrier fails the export, whose guard then removes the directory.
-fn confirm_export_directory(dir: &Path) -> Result<(), ExportError> {
-    engram_core::durability::directory_barrier(dir).map_err(|error| io(dir, error))?;
-    if let Some(parent) = dir.parent() {
-        engram_core::durability::directory_barrier(parent).map_err(|error| io(parent, error))?;
+fn confirm_export_directory(deepest_first: &[PathBuf]) -> Result<(), ExportError> {
+    for dir in deepest_first {
+        engram_core::durability::directory_barrier(dir).map_err(|error| io(dir, error))?;
     }
     Ok(())
 }
@@ -1128,7 +1148,7 @@ mod windows_permission_tests {
         let base = unique_dir("export");
         grant_users_read_inherited(&base);
         let dir = base.join("parent/export");
-        create_private_directory(&dir).unwrap();
+        let directories_to_flush = create_private_directory(&dir).unwrap();
         let path = dir.join("secret");
         write_new_file(&path, b"secret").unwrap();
         for path in [&base.join("parent"), &dir, &path] {
@@ -1142,7 +1162,7 @@ mod windows_permission_tests {
             ),
             "an existing destination is never reused"
         );
-        confirm_export_directory(&dir).unwrap();
+        confirm_export_directory(&directories_to_flush).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"secret");
         fs::remove_dir_all(base).unwrap();
     }
@@ -2089,6 +2109,35 @@ mod transport_tests {
         drop(state);
         fs::remove_dir_all(path).unwrap();
     }
+    #[test]
+    fn export_flushes_nested_destination_parents_deepest_first() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let (path, state, generation) = fixture();
+        let first = path.join("new");
+        let second = first.join("nested");
+        let output = second.join("export");
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let observed = recorded.clone();
+        engram_core::durability::set_test_barrier(Some(Box::new(move |directory| {
+            observed.borrow_mut().push(directory.to_path_buf());
+            Ok(())
+        })));
+        let result = export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &state.enrollment().unwrap(),
+            &Offline,
+            generation.device_seq,
+            &output,
+        );
+        engram_core::durability::set_test_barrier(None);
+        assert!(result.unwrap().missing.is_empty());
+        assert_eq!(*recorded.borrow(), [output, second, first, path.clone()]);
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn failed_manifest_export_leaves_destination_rerunnable() {
         let (path, state, generation) = fixture();

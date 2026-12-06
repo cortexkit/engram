@@ -83,6 +83,17 @@ pub(crate) fn hash_capture_path_identity(hasher: &mut blake3::Hasher, path: &std
                 hasher.update(&metadata.ino().to_le_bytes());
                 hasher.update(&metadata.mode().to_le_bytes());
             }
+            #[cfg(windows)]
+            match engram_core::windows_file::identity(path) {
+                Ok((volume, index)) => {
+                    hasher.update(b"windows-file-id");
+                    hasher.update(&volume.to_le_bytes());
+                    hasher.update(&index.to_le_bytes());
+                }
+                Err(_) => {
+                    hasher.update(b"windows-file-id-unavailable");
+                }
+            }
         }
         Err(error) => {
             hasher.update(format!("missing:{:?}", error.kind()).as_bytes());
