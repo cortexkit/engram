@@ -51,6 +51,29 @@ impl BindingRepairBatch {
     }
 }
 
+/// The enrollment and target a renewal mint refusal is recorded against. A
+/// refusal recorded for one identity is not retried until this changes.
+fn renewal_identity(base_url: &str, ks: &keystore::Keystore) -> [u8; 32] {
+    let mut identity = blake3::Hasher::new();
+    identity.update(base_url.as_bytes());
+    identity.update(&ks.account_id);
+    identity.update(&ks.device_pseudonym);
+    identity.update(&ks.control_head);
+    identity.update(&ks.account_generation.to_le_bytes());
+    *identity.finalize().as_bytes()
+}
+
+/// Whether the Worker would refuse the same renewal mint again, so renewal
+/// should wait until the enrollment or the target changes. A 5xx or a 429
+/// describes the Worker at that moment, and a stale-head 409 is repaired by
+/// syncing; any other 4xx, `device_not_enrolled` among them, is about the
+/// credentials themselves. Transport losses are not refusals at all.
+fn renewal_mint_refusal_is_final(error: &cloud::CloudError) -> bool {
+    matches!(error, cloud::CloudError::Rejected(status, _)
+        if (400..500).contains(status) && *status != 429)
+        && !error.is_stale_head_mint_refusal()
+}
+
 fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::LeaseRow) -> bool {
     use engram_store::{LeaseLossCause, LeaseState};
     matches!(
@@ -349,6 +372,45 @@ impl EngramState {
         result
     }
 
+    /// Sync the persisted control head up to the cloud's after the Worker
+    /// refused a renewal mint at the old one, and return the synced
+    /// enrollment. Only a `device_not_enrolled` refusal of the sync keeps its
+    /// own identity; any other failure reads as a transport problem, so the
+    /// renewal lane retries instead of recording a refusal.
+    fn resync_renewal_keystore(
+        &self,
+        target: &cloud::CloudTarget,
+    ) -> Result<keystore::Keystore, cloud::CloudError> {
+        let unavailable = cloud::CloudError::Http;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| unavailable("no keystore file to record a renewal sync in".into()))?;
+        // The keystore on disk, not the tick's copy: another thread may have
+        // synced since the tick loaded it.
+        let current = kf
+            .load()
+            .ok()
+            .flatten()
+            .ok_or_else(|| unavailable("keystore unreadable before the renewal sync".into()))?;
+        if let Err(failure) = sync_chain_settling_with_cause(target, &current, kf) {
+            if let Some(error) = failure
+                .cloud
+                .filter(|error| error.is_device_not_enrolled_refusal())
+            {
+                return Err(*error);
+            }
+            let (code, detail) = failure.reason;
+            return Err(unavailable(format!(
+                "the sync after a stale-head renewal mint refusal failed [{code}]: {detail}"
+            )));
+        }
+        kf.load()
+            .ok()
+            .flatten()
+            .ok_or_else(|| unavailable("keystore unreadable after the renewal sync".into()))
+    }
+
     pub(crate) fn session_has_nonzero_floor(
         store: &engram_store::EngramStore,
         session: [u8; 16],
@@ -453,14 +515,7 @@ impl EngramState {
         };
         // A definite mint refusal cannot be repaired by sending the same
         // credentials again. Reconsider only after enrollment or target changes.
-        let mut identity = blake3::Hasher::new();
-        identity.update(target.base_url.as_bytes());
-        identity.update(&ks.account_id);
-        identity.update(&ks.device_pseudonym);
-        identity.update(&ks.control_head);
-        identity.update(&ks.account_generation.to_le_bytes());
-        let identity = *identity.finalize().as_bytes();
-        if *refused_identity == Some(identity) {
+        if *refused_identity == Some(renewal_identity(&target.base_url, &ks)) {
             return Outcome::Refused;
         }
         // Mint a device token using this machine's enrolled signing key, then
@@ -476,11 +531,26 @@ impl EngramState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .filter(|previous| previous.base_url == target.base_url && previous.jwt == target.jwt);
-        let renewal_target = match previous
+        let built = previous
             .as_ref()
             .unwrap_or(target)
-            .session_renewal_target(&ks)
-        {
+            .session_renewal_target(&ks);
+        // Another computer may have appended to the account history since this
+        // one last synced, and the Worker mints only at its current head. Sync
+        // once, as the writer and the door do, and mint again at the synced head.
+        let (ks, built) = match built {
+            Err(error) if error.is_stale_head_mint_refusal() => {
+                match self.resync_renewal_keystore(target) {
+                    Ok(synced) => {
+                        let built = target.session_renewal_target(&synced);
+                        (synced, built)
+                    }
+                    Err(error) => (ks, Err(error)),
+                }
+            }
+            built => (ks, built),
+        };
+        let renewal_target = match built {
             Ok(renewal) => {
                 *self
                     .session_background
@@ -507,8 +577,8 @@ impl EngramState {
                         );
                     }
                 }
-                if matches!(error, cloud::CloudError::Rejected(_, _)) {
-                    *refused_identity = Some(identity);
+                if renewal_mint_refusal_is_final(&error) {
+                    *refused_identity = Some(renewal_identity(&target.base_url, &ks));
                     return Outcome::Refused;
                 }
                 return Outcome::RetrySetup;

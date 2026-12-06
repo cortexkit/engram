@@ -60,6 +60,9 @@ pub enum ProxyFault {
     DropRequest,
     DropResponse,
     DelayResponse(Duration),
+    /// Answer with this status and a typed `injected_fault` body without
+    /// forwarding the request.
+    Status(u16),
 }
 
 pub type FaultRule = Box<dyn FnMut(&ProxiedRequest) -> Option<ProxyFault> + Send>;
@@ -320,6 +323,12 @@ fn serve_one(
         let body = r#"{"code":"claim_expired"}"#;
         record_response(body.len());
         write_simple(&mut stream, 409, "Conflict", body);
+        return Ok(());
+    }
+    if let Some(ProxyFault::Status(status)) = record.fault {
+        let body = r#"{"code":"injected_fault"}"#;
+        record_response(body.len());
+        write_simple(&mut stream, status, "Injected Fault", body);
         return Ok(());
     }
     let method = match reqwest::Method::from_bytes(record.method.as_bytes()) {
