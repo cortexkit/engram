@@ -295,16 +295,11 @@ impl EngramState {
         }
         if let Err((code, reason)) = &result {
             if !lease_handover {
-                let failures = previous_retry.map_or(0, |retry| retry.consecutive_failures);
-                let delay = SESSION_WRITER_INTERVAL
-                    .saturating_mul(2u32.saturating_pow(failures.into()))
-                    .min(std::time::Duration::from_secs(5 * 60));
-                let retry = WriterRetry {
-                    not_before_unix_ms: super::scheduler::session_recovery_now_ms()
-                        .saturating_add(delay.as_millis() as u64),
+                let retry = WriterRetry::after_failure(
+                    previous_retry,
                     force_fold,
-                    consecutive_failures: failures.saturating_add(1),
-                };
+                    super::scheduler::session_recovery_now_ms(),
+                );
                 // Other sessions can wake the scheduler before its regular tick.
                 // Persist the deadline without waking it so those ticks wait too.
                 update_writer_retry(store, session_ref, Some(retry)).map_err(|error| {

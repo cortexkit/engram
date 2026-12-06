@@ -58,6 +58,13 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) idle_observation: Option<IdleSessionObservation>,
     #[serde(default)]
     pub(crate) idle_release_term: Option<u64>,
+    /// When the idle release recorded in `idle_release_term` may next be
+    /// attempted after a failure. Without it, a release whose request and
+    /// readback keep failing was retried as soon as its upload job finished,
+    /// hundreds of times a second. Cleared by a successful release and by
+    /// anything that clears `idle_release_term`. Older binaries ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) idle_release_retry: Option<WriterRetry>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -65,6 +72,22 @@ pub(crate) struct WriterRetry {
     pub(crate) not_before_unix_ms: u64,
     pub(crate) force_fold: bool,
     pub(crate) consecutive_failures: u8,
+}
+
+impl WriterRetry {
+    /// The retry after another failure: the writer cadence, doubled for each
+    /// earlier consecutive failure, capped at five minutes.
+    pub(crate) fn after_failure(previous: Option<Self>, force_fold: bool, now: u64) -> Self {
+        let failures = previous.map_or(0, |retry| retry.consecutive_failures);
+        let delay = SESSION_WRITER_INTERVAL
+            .saturating_mul(2u32.saturating_pow(failures.into()))
+            .min(std::time::Duration::from_secs(5 * 60));
+        Self {
+            not_before_unix_ms: now.saturating_add(delay.as_millis() as u64),
+            force_fold,
+            consecutive_failures: failures.saturating_add(1),
+        }
+    }
 }
 
 pub(crate) static SESSION_WRITER_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
