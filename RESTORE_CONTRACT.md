@@ -131,6 +131,13 @@ pending, so a retry resumes it. `restore.run` uses the same two codes. Neither
 code claims the backup is damaged; a missing or unauthenticated object still
 is (see `SCHEMAS.stage2.md`, Restore replies and refusals).
 
+With a reachable cloud and at least one owner still to import, `restore.unit`
+holds a generation restore pin, as `restore.run` does, from before its first
+object read until the call returns; a pin the cloud refuses fails the call
+with `restore_pin_failed` before anything is materialized. If the control
+chain cannot be reached, the unit is served from staged objects alone,
+verified against the current roster.
+
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 
 Recorded early by the three seats for the orchestrator draft:

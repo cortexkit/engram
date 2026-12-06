@@ -434,6 +434,54 @@ mod module_reader_tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// With a reachable cloud and an owner still to import, `restore.unit`
+    /// pins the generation before reading any object, as `restore.run` does.
+    /// A pin the cloud does not grant refuses the call before plaintext is
+    /// materialized or an owner is called.
+    #[test]
+    fn restore_unit_pins_the_generation_before_reading_objects() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, mut state, row) = two_groups();
+        let config_path = home.join("unit-config.json");
+        std::fs::write(
+            &config_path,
+            json!({"restoreKinds": [{"kind": "fixture", "participants": [
+                {"module": "alpha", "paths": ["data.bin"]}
+            ]}]})
+            .to_string(),
+        )
+        .unwrap();
+        state.settings = settings::Current::for_test(config::load(&config_path).unwrap().unwrap());
+        let ks = state.enrollment().unwrap();
+        // The server serves the chain, so the cloud is reachable, and refuses
+        // everything else, including the pin and worker-token minting.
+        let server = ChainOnlyServer::start(vec![ks.genesis_wire.clone()]);
+        let error = state
+            .restore_unit(&json!({
+                "generation": row.device_seq,
+                "kind": "fixture",
+                "id": "test",
+                "workerUrl": server.url,
+            }))
+            .unwrap_err();
+        assert_eq!(error.0, "restore_pin_failed", "{error:?}");
+        let requests = server.requests.lock().unwrap().clone();
+        assert!(
+            requests.iter().all(|request| !request.contains("/o/")),
+            "no object may be read before the pin: {requests:?}"
+        );
+        let handoff = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging/restore-unit");
+        assert!(!handoff.exists(), "nothing was materialized");
+        drop(server);
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn shared_generation_decoder_uses_caller_selection_and_piece_source() {
         let _kdf_slot = crate::test_support::kdf();

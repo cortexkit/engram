@@ -157,14 +157,6 @@ impl SiblingDirs {
 /// A generation manifest's sealed bytes: the staged copy, else the cloud's.
 /// Both failures are named, so a cloud that refused or could not be reached
 /// does not read as a manifest that simply does not exist.
-pub(crate) fn read_manifest_wire(
-    staged: &std::path::Path,
-    cloud: Option<&cloud::CloudTarget>,
-    manifest_object_id: &[u8; 16],
-) -> Result<Vec<u8>, (String, String)> {
-    read_manifest_wire_pinned(staged, cloud, manifest_object_id, None)
-}
-
 pub(crate) fn read_manifest_wire_pinned(
     staged: &std::path::Path,
     cloud: Option<&cloud::CloudTarget>,

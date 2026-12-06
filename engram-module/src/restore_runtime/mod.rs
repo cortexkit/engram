@@ -272,18 +272,47 @@ impl EngramState {
             .data_dir()
             .join("staging")
             .join(hex16(&generation.pub_id));
-        let cloud = self
+        let mut cloud = self
             .cloud_worker_target(params, &ks, Some(kf))
             .or_else(|| self.cloud_target(params));
         // The generation is in the local ledger, so its staged objects may
         // serve the whole unit; an unreachable cloud is not a reason to refuse.
-        let control_chain =
-            manifest_verifier_for_local_read(cloud.as_ref(), &ks.account_id, RESTORE_UNIT_OP)?;
+        // As in restore.run, such a unit is then served from staging alone,
+        // verified against the current roster, rather than by cloud reads
+        // that no restore pin protects.
+        let control_chain = match fetch_manifest_verifier(cloud.as_ref(), &ks.account_id) {
+            Err((code, detail)) if code == "cloud_unreachable" => {
+                eprintln!(
+                    "engram: {RESTORE_UNIT_OP}: the cloud is unreachable ({detail}); restoring \
+                     from staged objects, verified against the current roster"
+                );
+                cloud = None;
+                None
+            }
+            other => other?,
+        };
+        // Pin the generation before the first object read while an owner
+        // still needs artifacts, so retention cannot delete objects under a
+        // running unit restore. Reads renew the pin. A replay whose owners all
+        // finished reads only the manifest root and takes no pin.
+        let restore_pin = match cloud.as_ref() {
+            Some(target) if !participant_modules.is_empty() => Some(
+                cloud::CloudRestorePin::acquire_generation(
+                    target.clone(),
+                    ks.account_id,
+                    ks.device_pseudonym,
+                    generation.device_seq,
+                )
+                .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?,
+            ),
+            _ => None,
+        };
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
-        let manifest_wire = read_manifest_wire(
+        let manifest_wire = read_manifest_wire_pinned(
             &staging_dir.join(hex16(&generation.manifest_object_id)),
             cloud.as_ref(),
             &generation.manifest_object_id,
+            restore_pin.as_ref(),
         )?;
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
@@ -312,7 +341,7 @@ impl EngramState {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging").into(),
             cloud,
-            restore_pin: None,
+            restore_pin,
             keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
