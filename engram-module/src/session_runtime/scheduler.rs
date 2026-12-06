@@ -25,6 +25,10 @@ pub(crate) struct SessionWriterScheduler {
     pub(crate) deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
     pub(crate) retry_after: std::collections::HashMap<[u8; 16], u64>,
     hub_retry_delay_ms: std::collections::HashMap<[u8; 16], u64>,
+    /// Hub sessions whose bind this tick skipped because another holder had
+    /// the session's upload lane. Only these may keep an already-due hub
+    /// retry asking for a prompt wake; rebuilt on every tick.
+    hub_bind_blocked: std::collections::HashSet<[u8; 16]>,
     binding_repair_after: Option<[u8; 16]>,
     binding_repair_rescan_at: Option<std::time::Instant>,
     binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
@@ -148,6 +152,11 @@ impl SessionWriterScheduler {
             .and_then(|due| due.checked_sub(elapsed));
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_hub_retry_delay(&mut self, session: [u8; 16], delay_ms: u64) {
+        self.hub_retry_delay_ms.insert(session, delay_ms);
+    }
+
     fn pending_binding_repairs(
         &mut self,
         store: &engram_store::EngramStore,
@@ -200,8 +209,13 @@ impl SessionWriterScheduler {
 
     pub(crate) fn next_retry_at(&self) -> Option<tokio::time::Instant> {
         let now = session_wall_now_ms();
-        self.hub_retry_delay_ms
-            .keys()
+        // An already-due hub retry asks for a prompt wake only while a busy
+        // lane held its bind back. A tick that stopped before binding (no
+        // network for a token, an unfinished wipe, a failed control sync)
+        // waits for the regular tick instead of retrying every second.
+        self.hub_bind_blocked
+            .iter()
+            .filter(|session| self.hub_retry_delay_ms.contains_key(*session))
             .filter_map(|session| self.retry_after.get(session))
             .chain(
                 self.retry_after
@@ -960,6 +974,7 @@ impl EngramState {
         for session in held {
             let lane = self.session_lane_for(session);
             let Ok(lane) = lane.try_lock() else {
+                scheduler.hub_bind_blocked.insert(session);
                 continue;
             };
             if lane.queued_verification().is_some() {
@@ -1534,6 +1549,7 @@ impl EngramState {
         spawner: &dyn background::JobSpawner,
     ) {
         let mut finished = std::collections::HashSet::new();
+        scheduler.hub_bind_blocked.clear();
         self.apply_finished_verifications(scheduler, &mut finished);
         let Some(mut ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
             scheduler.hub_retry_delay_ms.clear();

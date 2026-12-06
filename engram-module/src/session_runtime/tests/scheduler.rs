@@ -3094,3 +3094,41 @@ fn a_failed_scheduled_verification_waits_for_its_retry_deadline_real_worker() {
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// A hub session waiting for its source device keeps an already-due retry
+/// deadline when a tick stops before it reaches the bind step. Without a
+/// network the tick stops at the Worker token, so that deadline must not make
+/// the writer loop wake every second; the regular tick is soon enough.
+#[test]
+fn an_offline_tick_does_not_wake_every_second_for_a_due_hub_retry_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"offline-hub-wait";
+    let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+        return;
+    };
+    // A live lease gives the tick work that needs a Worker token.
+    session_fix_acquire(&state, &target, id);
+    let waiting = [0x48; 16];
+    let mut scheduler = SessionWriterScheduler::default();
+    scheduler.set_hub_retry_delay(waiting, 1_000);
+    scheduler
+        .retry_after
+        .insert(waiting, session_wall_now_ms().saturating_sub(1));
+    // Nothing listens on the discard port, so minting a token fails.
+    let offline = cloud::CloudTarget::new("http://127.0.0.1:9".into(), target.jwt.clone(), None);
+    state.session_writer_scheduler_tick(&offline, &mut scheduler);
+    let soonest =
+        tokio::time::Instant::now() + SESSION_WRITER_INTERVAL - std::time::Duration::from_secs(1);
+    assert!(
+        scheduler.next_retry_at().is_none_or(|wake| wake >= soonest),
+        "an offline tick asked for a wake before the regular tick: {:?}",
+        scheduler
+            .next_retry_at()
+            .map(|wake| wake.saturating_duration_since(tokio::time::Instant::now()))
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
