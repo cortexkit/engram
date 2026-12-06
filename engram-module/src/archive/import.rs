@@ -382,12 +382,26 @@ fn commit_with(
             }
             archive_id
         }
-        ArchiveUploadState::Publishing { archive_id, sha256 } => {
-            finish_publishing(state, store, &data_dir, upload, archive_id, sha256, false)
+        ArchiveUploadState::Publishing {
+            archive_id,
+            sha256: saved,
+        } => {
+            if sha256 != saved {
+                return Err(invalid("digest"));
+            }
+            finish_publishing(state, store, &data_dir, upload, archive_id, saved, false)
                 .map_err(internal)?;
             archive_id
         }
-        ArchiveUploadState::Committed { archive_id } => archive_id,
+        ArchiveUploadState::Committed {
+            archive_id,
+            sha256: saved,
+        } => {
+            if sha256 != saved {
+                return Err(invalid("digest"));
+            }
+            archive_id
+        }
     };
     cleanup::unlink(&part).map_err(internal)?;
     Ok(json!({"archiveId": hex16(&archive_id)}))

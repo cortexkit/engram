@@ -190,6 +190,7 @@ pub enum ArchiveUploadState {
     },
     Committed {
         archive_id: [u8; 16],
+        sha256: [u8; 32],
     },
 }
 
@@ -213,6 +214,7 @@ fn read_archive_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveUploa
         },
         "committed" => ArchiveUploadState::Committed {
             archive_id: archive_id()?,
+            sha256: fixed_bytes(row.get(5)?, "invalid archive upload hash")?,
         },
         _ => return Err(index_error("invalid archive upload state")),
     };
