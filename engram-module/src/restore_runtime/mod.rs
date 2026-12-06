@@ -718,7 +718,7 @@ impl EngramState {
         };
         let piece_keys = pieced_keys_from_keystore(&ks);
         let loaded = engram_core::commit::load_entries_batched(
-            &authenticated,
+            authenticated,
             &piece_keys,
             |ids| source.find_manifest_pieces(ids),
             selection,

@@ -338,8 +338,66 @@ fn invalid(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
 }
 
+/// Length of the EJ02/EJ03 frame (magic plus the 16-byte journal object id)
+/// that precedes the sealed envelope in `journal.bin`.
+const JOURNAL_FRAME_LEN: usize = 20;
+
+/// Read a committed `journal.bin` without trusting its file length.
+///
+/// The frame and envelope header are read first. When the header parses, the
+/// read stops one byte past the length it declares, so an oversized file costs
+/// at most the envelope cap plus one byte, and the extra byte still makes the
+/// envelope opener refuse the trailing data. When the frame or header does not
+/// parse, only those first bytes are returned and the opener reports the same
+/// error it would for the whole file.
+pub(super) fn read_journal_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take((JOURNAL_FRAME_LEN + crate::fmt::OBJECT_HEADER_LEN) as u64)
+        .read_to_end(&mut bytes)?;
+    let envelope_at = if bytes.starts_with(b"EJ03") || bytes.starts_with(b"EJ02") {
+        JOURNAL_FRAME_LEN
+    } else {
+        // Journals committed before framing hold only the envelope.
+        0
+    };
+    let Some(Ok(header)) = bytes.get(envelope_at..).map(crate::envelope::parse_header) else {
+        return Ok(bytes);
+    };
+    // `parse_header` has already bounded `ct_len` by the type's wire cap.
+    let limit = (envelope_at + crate::fmt::OBJECT_HEADER_LEN) as u64 + header.ct_len + 1;
+    let remaining = limit - bytes.len() as u64;
+    bytes.reserve(usize::try_from(remaining).map_err(invalid)?);
+    file.take(remaining).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read the legacy `journal.id` sidecar, which holds exactly one 16-byte object
+/// id. One byte more is read so the caller can refuse an oversized file
+/// without loading it.
+pub(super) fn read_id_sidecar(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(17);
+    fs::File::open(path)?.take(17).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub(super) fn decode(body: &[u8]) -> std::io::Result<Journal> {
-    let layout: Layout<Reference> = rmp_serde::from_slice(body).map_err(invalid)?;
+    // `rmp_serde::from_slice` stops after one value and ignores what follows,
+    // so read from a slice cursor and require that it is fully consumed: one
+    // journal has exactly one accepted body.
+    let mut rest = body;
+    let mut deserializer = rmp_serde::Deserializer::new(&mut rest);
+    let layout: Layout<Reference> = Deserialize::deserialize(&mut deserializer).map_err(invalid)?;
+    drop(deserializer);
+    if !rest.is_empty() {
+        return Err(invalid(format_args!(
+            "{} trailing bytes after the journal body",
+            rest.len()
+        )));
+    }
     let expand = |r: Reference| {
         layout
             .records

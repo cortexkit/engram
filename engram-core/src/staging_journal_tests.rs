@@ -246,3 +246,131 @@ fn old_and_new_journal_capture_have_identical_uploaded_bytes_and_declaration() {
     assert_ne!(outputs[0].2, outputs[1].2);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Run `resume` and return its result with the peak heap bytes it used on
+/// this thread.
+fn resume_measured(st: &Staging<'_>) -> (Result<Journal, StageError>, usize) {
+    let (result, heap) = crate::test_heap::measure(|| st.resume());
+    (result, heap.peak)
+}
+
+/// A journal file far beyond the envelope cap must be refused after reading at
+/// most the length its header declares. The files are extended with `set_len`,
+/// so they are sparse and use no real disk space; reading one whole would
+/// still fill a gigabyte of memory with zeros.
+#[test]
+fn oversized_journal_files_are_refused_without_reading_them() {
+    const OVERSIZED: u64 = 1 << 30;
+    // Far below OVERSIZED and far above anything these small journals need.
+    const PEAK_LIMIT: usize = 4 << 20;
+    let extend = |path: &Path, len: u64| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    };
+    let dir = tempdir("oversized");
+    let st = staging(dir.clone());
+    let journal = Journal {
+        module_id: "m".into(),
+        complete: true,
+        ..Default::default()
+    };
+    let jf = dir.join("journal.bin");
+    let idf = dir.join("journal.id");
+
+    // A framed journal with a valid header, extended far past its declared length.
+    st.write_journal(&journal, &mut || [5; 16], &[]).unwrap();
+    assert_eq!(st.resume().unwrap(), journal);
+    let original = fs::read(&jf).unwrap();
+    let exact = original.len() as u64;
+    extend(&jf, OVERSIZED);
+    let (result, peak) = resume_measured(&st);
+    assert!(
+        matches!(result, Err(StageError::Envelope(EnvelopeError::Malformed))),
+        "trailing data must be refused, got {result:?}"
+    );
+    assert!(
+        peak < PEAK_LIMIT,
+        "resume read the oversized journal: peak heap {peak} bytes"
+    );
+    // One byte short of the declared length is refused too.
+    extend(&jf, exact - 1);
+    assert!(matches!(
+        st.resume(),
+        Err(StageError::Envelope(EnvelopeError::Malformed))
+    ));
+    fs::write(&jf, &original).unwrap();
+    assert_eq!(st.resume().unwrap(), journal);
+
+    // A journal from before framing names its object id in an oversized sidecar.
+    let object_id = [99; 16];
+    let wire = seal(
+        st.bmk,
+        &st.ctx(object_id, ObjectType::StagingJournal),
+        &[42; 24],
+        &serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    fs::write(&jf, &wire).unwrap();
+    fs::write(&idf, object_id).unwrap();
+    assert_eq!(st.resume().unwrap(), journal);
+    extend(&idf, OVERSIZED);
+    let (result, peak) = resume_measured(&st);
+    assert!(
+        matches!(result, Err(StageError::Incomplete)),
+        "an oversized id sidecar must be refused, got {result:?}"
+    );
+    assert!(
+        peak < PEAK_LIMIT,
+        "resume read the oversized id sidecar: peak heap {peak} bytes"
+    );
+
+    // A missing journal is incomplete; an unreadable one stays an I/O error.
+    fs::remove_file(&jf).unwrap();
+    assert!(matches!(st.resume(), Err(StageError::Incomplete)));
+    fs::create_dir(&jf).unwrap();
+    assert!(matches!(st.resume(), Err(StageError::Io(_))));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// An EJ03 body with bytes after its MessagePack value is refused, even when
+/// the envelope around it is sealed correctly.
+#[test]
+fn ej03_body_with_trailing_bytes_is_refused() {
+    let dir = tempdir("trailing");
+    let st = staging(dir.clone());
+    let journal = Journal {
+        module_id: "m".into(),
+        complete: true,
+        ..Default::default()
+    };
+    let object_id = [6; 16];
+    let write_ej03 = |body: &[u8]| {
+        let wire = seal(
+            st.bmk,
+            &st.ctx(object_id, ObjectType::StagingJournal),
+            &[43; 24],
+            body,
+        )
+        .unwrap();
+        let mut frame = b"EJ03".to_vec();
+        frame.extend(object_id);
+        frame.extend(wire);
+        fs::write(dir.join("journal.bin"), frame).unwrap();
+    };
+    let body = journal_codec::encode(&journal).unwrap();
+    write_ej03(&body);
+    assert_eq!(st.resume().unwrap(), journal);
+    for trailing in [&[0u8][..], &[0xc0], &body] {
+        write_ej03(&[&body[..], trailing].concat());
+        let result = st.resume();
+        assert!(
+            matches!(&result, Err(StageError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData),
+            "trailing {trailing:?} must be refused, got {result:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

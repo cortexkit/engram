@@ -368,29 +368,79 @@ pub struct CommitHeader {
 #[derive(Default)]
 struct Enc(Vec<u8>);
 
-impl Enc {
+/// Destination of the canonical encoding. `Enc` collects the bytes; a
+/// `HashSink` hashes the same bytes without holding them, so a digest over a
+/// large entry needs no entry-sized buffer.
+trait Sink {
+    fn put(&mut self, v: &[u8]);
     fn u8(&mut self, v: u8) {
-        self.0.push(v);
+        self.put(&[v]);
     }
     fn u16(&mut self, v: u16) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
     fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
     fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
     fn bytes_fixed(&mut self, v: &[u8]) {
-        self.0.extend_from_slice(v);
+        self.put(v);
     }
     fn bytes(&mut self, v: &[u8]) {
         self.u32(v.len() as u32);
+        self.put(v);
+    }
+}
+
+impl Sink for Enc {
+    fn put(&mut self, v: &[u8]) {
         self.0.extend_from_slice(v);
     }
 }
 
-fn enc_objref(e: &mut Enc, r: &ObjRef) {
+/// Bytes gathered before each BLAKE3 update. Large updates let BLAKE3 hash
+/// several 1 KiB chunks in parallel; feeding it field by field would not.
+const HASH_SINK_BATCH: usize = 64 * 1024;
+
+/// A BLAKE3 hasher fed through one bounded, reusable buffer.
+struct HashSink {
+    hasher: blake3::Hasher,
+    pending: Vec<u8>,
+}
+
+impl HashSink {
+    fn new() -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
+            // One canonical field is at most a 4 KiB string plus its prefix.
+            pending: Vec::with_capacity(HASH_SINK_BATCH + 4096 + 4),
+        }
+    }
+
+    /// The digest of everything put since the last call; the sink is then
+    /// empty and ready for the next input.
+    fn finish(&mut self) -> [u8; 32] {
+        self.hasher.update(&self.pending);
+        self.pending.clear();
+        let digest = *self.hasher.finalize().as_bytes();
+        self.hasher.reset();
+        digest
+    }
+}
+
+impl Sink for HashSink {
+    fn put(&mut self, v: &[u8]) {
+        self.pending.extend_from_slice(v);
+        if self.pending.len() >= HASH_SINK_BATCH {
+            self.hasher.update(&self.pending);
+            self.pending.clear();
+        }
+    }
+}
+
+fn enc_objref(e: &mut impl Sink, r: &ObjRef) {
     e.bytes_fixed(&r.object_id);
     e.bytes_fixed(&r.digest);
     e.u8(r.encoding_id);
@@ -407,7 +457,7 @@ fn enc_commitref(e: &mut Enc, r: &CommitRef) {
     e.u8(r.encoding_id);
 }
 
-fn enc_item(e: &mut Enc, i: &Item) {
+fn enc_item(e: &mut impl Sink, i: &Item) {
     e.bytes(i.path.as_bytes());
     e.u8(i.kind as u8);
     e.u16(i.mode);
@@ -472,6 +522,8 @@ pub fn validate_body_limits(entries: &[Entry]) -> Result<(), &'static str> {
 /// Encode canonical body bytes; callers supply sorted, unique entry ids.
 /// Collection and string bounds are enforced in all build profiles.
 pub fn encode_body(entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
+    #[cfg(test)]
+    work_counts::BODY_ENCODES.with(|count| count.set(count.get() + 1));
     validate_body_limits(entries)?;
     if !entries.windows(2).all(|w| w[0].entry_id < w[1].entry_id) {
         return Err("manifest_entries_not_canonical");
@@ -482,6 +534,18 @@ pub fn encode_body(entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
         enc_entry(&mut e, en);
     }
     Ok(e.0)
+}
+
+/// Per-thread counts of whole-body encodes and state-root computations, so
+/// tests can show that verifying and loading a manifest does each at most
+/// as often as it must.
+#[cfg(test)]
+mod work_counts {
+    use std::cell::Cell;
+    std::thread_local! {
+        pub static BODY_ENCODES: Cell<usize> = const { Cell::new(0) };
+        pub static STATE_ROOTS: Cell<usize> = const { Cell::new(0) };
+    }
 }
 
 pub fn encode_header(h: &CommitHeader) -> Result<Vec<u8>, &'static str> {
@@ -543,19 +607,19 @@ pub fn entries_hash(body_bytes: &[u8]) -> [u8; 32] {
 /// Entry ids remain unprefixed because this is the frozen v1 root format;
 /// entries_hash independently binds the length-prefixed complete entry body.
 pub fn state_root(entries: &[Entry]) -> [u8; 32] {
+    #[cfg(test)]
+    work_counts::STATE_ROOTS.with(|count| count.set(count.get() + 1));
+    let mut sink = HashSink::new();
     let mut level: Vec<[u8; 32]> = entries
         .iter()
         .map(|en| {
-            let mut e = Enc::default();
-            e.u32(en.items.len() as u32);
+            sink.put(CTX_ROOT_LEAF.as_bytes());
+            sink.put(en.entry_id.as_bytes());
+            sink.u32(en.items.len() as u32);
             for i in &en.items {
-                enc_item(&mut e, i);
+                enc_item(&mut sink, i);
             }
-            let mut h = blake3::Hasher::new();
-            h.update(CTX_ROOT_LEAF.as_bytes());
-            h.update(en.entry_id.as_bytes());
-            h.update(&e.0);
-            *h.finalize().as_bytes()
+            sink.finish()
         })
         .collect();
     if level.is_empty() {
@@ -1630,6 +1694,66 @@ mod tests {
         assert_ne!(state_root(&a), state_root(&c));
     }
 
+    /// The frozen root formula written out with a whole-entry buffer, as the
+    /// encoder computed it before streaming: leaf = BLAKE3(ctx || entry id ||
+    /// u32 item count || items), then the pairwise node reduction.
+    fn buffered_state_root(entries: &[Entry]) -> [u8; 32] {
+        let mut level: Vec<[u8; 32]> = entries
+            .iter()
+            .map(|en| {
+                let mut e = Enc::default();
+                e.u32(en.items.len() as u32);
+                for i in &en.items {
+                    enc_item(&mut e, i);
+                }
+                ctx_hash(CTX_ROOT_LEAF, &[en.entry_id.as_bytes(), &e.0].concat())
+            })
+            .collect();
+        if level.is_empty() {
+            return ctx_hash(CTX_ROOT_NODE, b"");
+        }
+        while level.len() > 1 {
+            level = level
+                .chunks(2)
+                .map(|pair| match pair {
+                    [left, right] => ctx_hash(CTX_ROOT_NODE, &[*left, *right].concat()),
+                    [only] => *only,
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
+        level[0]
+    }
+
+    /// Streaming the canonical bytes into the hasher gives the same roots as
+    /// the buffered formula, across the hash sink's batch boundary, and does
+    /// not hold an entry-sized buffer: a 200,000-item entry is about 40 MB of
+    /// canonical bytes that used to be serialized in one piece first.
+    #[test]
+    fn state_root_streams_entries_and_matches_the_buffered_formula() {
+        let small = [
+            entry("a", vec![item("x", 1)]),
+            entry("b", vec![item(&"p".repeat(4096), 2); 40]),
+            entry("c", vec![]),
+        ];
+        for n in 0..=small.len() {
+            assert_eq!(state_root(&small[..n]), buffered_state_root(&small[..n]));
+        }
+        let items: Vec<Item> = (0..200_000u32)
+            .map(|n| item(&format!("dir/file-{n:08}"), n as u8))
+            .collect();
+        let large = vec![entry("m/big", items), entry("m/small", vec![item("z", 3)])];
+        let encoded = encode_body(&large).unwrap().len();
+        let expected = buffered_state_root(&large);
+        let (root, heap) = crate::test_heap::measure(|| state_root(&large));
+        assert_eq!(root, expected);
+        assert!(
+            heap.peak < 1 << 20,
+            "state_root used {} bytes of heap for {encoded} bytes of entries",
+            heap.peak
+        );
+    }
+
     /// Different writers signing identical content produce distinct
     /// commit hashes (writer is in the header) — equivocation evidence
     /// requires SAME writer+seq, different content; that pair is what
@@ -2252,6 +2376,133 @@ mod decode_tests {
         (sc, root, entries)
     }
 
+    fn reset_work_counts() {
+        work_counts::BODY_ENCODES.with(|count| count.set(0));
+        work_counts::STATE_ROOTS.with(|count| count.set(0));
+    }
+
+    /// (whole-body encodes, state-root computations) since the last reset.
+    fn work_counts() -> (usize, usize) {
+        (
+            work_counts::BODY_ENCODES.with(std::cell::Cell::get),
+            work_counts::STATE_ROOTS.with(std::cell::Cell::get),
+        )
+    }
+
+    fn no_piece_keys() -> PieceKeys {
+        PieceKeys {
+            bmks: std::collections::BTreeMap::new(),
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+        }
+    }
+
+    /// Verifying an unpieced manifest and then loading all of it computes the
+    /// state root once (during verification) and never re-encodes the body;
+    /// the load returns the references verification already walked.
+    #[test]
+    fn unpieced_verify_and_full_load_do_the_canonical_work_once() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let (sc, entries) = full_commit();
+        let wire = sc.to_manifest_plaintext(&entries).unwrap();
+        let expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        reset_work_counts();
+        let authenticated =
+            verify_manifest_root_plaintext(&wire, &expected, None, &[key.verifying_key()]).unwrap();
+        let loaded = load_entries(
+            &authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            Selection::All,
+        )
+        .unwrap();
+        assert_eq!(work_counts(), (0, 1), "(body encodes, state roots)");
+        let AuthenticatedManifest::Unpieced(verified) = &authenticated else {
+            panic!("unpieced plaintext must verify as unpieced");
+        };
+        assert_eq!(loaded.entries, entries);
+        assert_eq!(loaded.commit, sc);
+        assert_eq!(loaded.references, verified.references);
+    }
+
+    /// Loading a verified unpieced manifest by value moves its entries into
+    /// the result instead of copying them, and returns the same result as a
+    /// load by reference.
+    #[test]
+    fn unpieced_load_by_value_moves_the_verified_entries() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let (sc, entries) = full_commit();
+        let wire = sc.to_manifest_plaintext(&entries).unwrap();
+        let expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let authenticated =
+            verify_manifest_root_plaintext(&wire, &expected, None, &[key.verifying_key()]).unwrap();
+        let borrowed = load_entries(
+            &authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            Selection::All,
+        )
+        .unwrap();
+        let AuthenticatedManifest::Unpieced(verified) = &authenticated else {
+            panic!("unpieced plaintext must verify as unpieced");
+        };
+        let items = verified.entries[0].items.as_ptr();
+        let owned = load_entries(
+            authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            Selection::All,
+        )
+        .unwrap();
+        assert_eq!(
+            owned.entries[0].items.as_ptr(),
+            items,
+            "entries were copied"
+        );
+        assert_eq!(owned, borrowed);
+
+        // A subset returns only its entries and the references they and the
+        // header name, whether loaded by reference or by value.
+        let mut second = entries[0].clone();
+        second.entry_id = "e/two".into();
+        second.items[0].data.truncate(1);
+        let two = vec![entries[0].clone(), second.clone()];
+        let sc = SignedCommit::build(sc.header.clone(), &two, &key).unwrap();
+        let wire = sc.to_manifest_plaintext(&two).unwrap();
+        let expected = CommitRef {
+            commit_hash: sc.commit_hash(),
+            ..expected
+        };
+        let authenticated =
+            verify_manifest_root_plaintext(&wire, &expected, None, &[key.verifying_key()]).unwrap();
+        let subset = Selection::Subset(["e/two".to_string()].into());
+        let borrowed = load_entries(
+            &authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            subset.clone(),
+        )
+        .unwrap();
+        let mut references = Vec::new();
+        visit_refs(&sc, &[], std::slice::from_ref(&second), |reference| {
+            references.push(reference)
+        })
+        .unwrap();
+        assert_eq!(borrowed.entries, vec![second]);
+        assert_eq!(borrowed.references, references);
+        let owned = load_entries(authenticated, &no_piece_keys(), |_| Ok(None), subset).unwrap();
+        assert_eq!(owned, borrowed);
+    }
     /// Authentication round-trips and every truncation or trailing byte is
     /// refused, for both body formats. The re-encoded wire is byte-identical.
     #[test]

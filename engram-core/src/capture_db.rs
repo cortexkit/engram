@@ -966,12 +966,44 @@ impl PageMapReader for SerialMapReader<'_> {
     }
 }
 
+/// Apply one logical map's rows, in wire order, on top of the older maps of
+/// its chain. Every writer since format version 2 emits one row per page,
+/// sorted by page index, and splits a large map into leaves in that order, so
+/// rows must strictly increase across the whole map (`last` carries the
+/// previous page index from leaf to leaf). A repeated page inside one map would
+/// otherwise let a later row silently replace an earlier claim. Overrides
+/// between maps of the chain are the point of a Patch and stay allowed.
+fn apply_map_rows(
+    rows_map: &mut BTreeMap<u32, PageMapRow>,
+    last: &mut Option<u32>,
+    seq: u32,
+    rows: Vec<PageMapRow>,
+) -> Result<(), PageMapError> {
+    for row in rows {
+        if last.is_some_and(|last| last >= row.page_index) {
+            return Err(PageMapError::ChainBroken(format!(
+                "page map seq {seq} repeats or reorders page {}",
+                row.page_index
+            )));
+        }
+        *last = Some(row.page_index);
+        if row.slab.is_none() {
+            rows_map.remove(&row.page_index);
+        } else {
+            rows_map.insert(row.page_index, row);
+        }
+    }
+    Ok(())
+}
+
+/// Walk a chunk tree depth first and hand each validated leaf's rows to
+/// `apply` as soon as the leaf is decoded, so no map-sized row list is built.
 fn read_page_map_tree(
     bytes: &[u8],
     root: &PageMapHeader,
     reader: &impl PageMapReader,
     objects: &mut BTreeMap<[u8; 16], ObjRef>,
-    rows: &mut Vec<PageMapRow>,
+    apply: &mut dyn FnMut(Vec<PageMapRow>) -> Result<(), PageMapError>,
     depth: usize,
 ) -> Result<(), PageMapError> {
     if depth > 8 {
@@ -991,14 +1023,14 @@ fn read_page_map_tree(
             "chunk header disagrees with root".into(),
         ));
     }
-    rows.extend(node.rows);
+    apply(node.rows)?;
     let mut reads = reader.chunks(&node.header.chunks);
     for child in &node.header.chunks {
         if objects.insert(child.object_id, child.clone()).is_some() {
             return Err(PageMapError::ChainBroken("duplicate chunk or cycle".into()));
         }
         let child_bytes = reads.next().expect("one read per chunk")?;
-        read_page_map_tree(&child_bytes, root, reader, objects, rows, depth + 1)?;
+        read_page_map_tree(&child_bytes, root, reader, objects, apply, depth + 1)?;
     }
     Ok(())
 }
@@ -1144,46 +1176,51 @@ pub(crate) fn materialize_page_map_with_reader(
         }
     }
 
+    let tip_header = tip.header.clone();
     let mut rows_map: BTreeMap<u32, PageMapRow> = known
         .take()
         .filter(|_| anchored)
         .map(|known| known.rows)
         .unwrap_or_default();
-    for map in chain.iter().rev() {
-        let rows = if !map.header.chunks.is_empty() {
-            let mut chunk_rows = Vec::new();
-            let mut reads = reader.chunks(&map.header.chunks);
-            for chunk_ref in &map.header.chunks {
-                map_objects.insert(chunk_ref.object_id, chunk_ref.clone());
-                let chunk_bytes = reads.next().expect("one read per chunk")?;
-                if map.header.format_version == LEGACY_PAGE_MAP_FORMAT_VERSION {
-                    chunk_rows.extend(decode_page_map_rows(&chunk_bytes, &map.header.slabs)?);
-                } else {
-                    read_page_map_tree(
-                        &chunk_bytes,
-                        &map.header,
-                        reader,
-                        &mut map_objects,
-                        &mut chunk_rows,
-                        0,
-                    )?;
-                }
-            }
-            chunk_rows
-        } else {
-            map.rows.clone()
-        };
-
-        for row in rows {
-            if row.slab.is_none() {
-                rows_map.remove(&row.page_index);
+    // Oldest map first, so each newer map's rows override older ones. Rows are
+    // applied leaf by leaf and inline rows are moved, so no second map-sized
+    // row list is held; on any error the partial `rows_map` is dropped.
+    for mut map in chain.into_iter().rev() {
+        // Writers move every row of a chunked map into its leaves, so a root
+        // with both would have one of the two sets silently ignored.
+        if !map.header.chunks.is_empty() && !map.rows.is_empty() {
+            return Err(PageMapError::ChainBroken(format!(
+                "page map seq {} has both chunks and inline rows",
+                map.header.seq
+            )));
+        }
+        let seq = map.header.seq;
+        let mut last = None;
+        let mut apply = |rows| apply_map_rows(&mut rows_map, &mut last, seq, rows);
+        if map.header.chunks.is_empty() {
+            apply(std::mem::take(&mut map.rows))?;
+            continue;
+        }
+        let mut reads = reader.chunks(&map.header.chunks);
+        for chunk_ref in &map.header.chunks {
+            map_objects.insert(chunk_ref.object_id, chunk_ref.clone());
+            let chunk_bytes = reads.next().expect("one read per chunk")?;
+            if map.header.format_version == LEGACY_PAGE_MAP_FORMAT_VERSION {
+                apply(decode_page_map_rows(&chunk_bytes, &map.header.slabs)?)?;
             } else {
-                rows_map.insert(row.page_index, row);
+                read_page_map_tree(
+                    &chunk_bytes,
+                    &map.header,
+                    reader,
+                    &mut map_objects,
+                    &mut apply,
+                    0,
+                )?;
             }
         }
     }
 
-    let expected_count = tip.header.page_count as usize;
+    let expected_count = tip_header.page_count as usize;
     if rows_map.len() != expected_count {
         return Err(PageMapError::Incomplete(format!(
             "page count mismatch: expected {}, got {}",
@@ -1194,17 +1231,17 @@ pub(crate) fn materialize_page_map_with_reader(
     // A sorted map with exactly page_count distinct nonnegative indices and no
     // index beyond page_count is total; a second lookup per page adds no proof.
     if let Some((&max_idx, _)) = rows_map.iter().next_back() {
-        if max_idx >= tip.header.page_count {
+        if max_idx >= tip_header.page_count {
             return Err(PageMapError::Incomplete(format!(
                 "stray high row at index {max_idx} >= page_count {}",
-                tip.header.page_count
+                tip_header.page_count
             )));
         }
     }
 
     Ok(MaterializedPageMap {
         tip_ref: tip_ref.clone(),
-        header: tip.header.clone(),
+        header: tip_header,
         rows: rows_map,
         map_object_count: map_objects.len() as u64,
         map_objects: map_objects.into_values().collect(),

@@ -881,7 +881,9 @@ pub fn seal_index_piece(
 /// [`Selection`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthenticatedManifest {
-    /// A root without the [`PIECED_INDEX`] bit: entries are already present.
+    /// A root without the [`PIECED_INDEX`] bit: entries are already present,
+    /// with their `state_root` and reference conflicts checked. Loaders trust
+    /// those checks, so build this only through the verify functions.
     Unpieced(VerifiedManifest),
     /// A root with the [`PIECED_INDEX`] bit: items live in index pieces.
     Pieced(AuthenticatedRoot),
@@ -955,7 +957,14 @@ pub fn verify_manifest_root_plaintext(
         }))
     } else {
         let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
-        if encode_body(&entries).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
+        // The strict decoder reads only fixed-width fields, closed tags and
+        // length-checked UTF-8, and refuses trailing bytes, so decoding is
+        // one-to-one except for the two rules the encoder adds: entry ids
+        // strictly increasing, and the body limits. Checking those directly
+        // proves the body canonical without re-encoding it.
+        if !entries.windows(2).all(|w| w[0].entry_id < w[1].entry_id)
+            || validate_body_limits(&entries).is_err()
+        {
             return Err(ManifestResolveError::NonCanonicalBody);
         }
         if state_root(&entries) != header.state_root {
@@ -1174,8 +1183,8 @@ pub struct PieceLoadOptions {
 /// returned entries for [`ManifestResolveError::ConflictingReference`], and
 /// returns the entries with their references.
 #[cfg(feature = "client")]
-pub fn load_entries(
-    authenticated: &AuthenticatedManifest,
+pub fn load_entries<'a>(
+    authenticated: impl AuthenticatedInput<'a>,
     keys: &PieceKeys,
     mut fetch_piece: impl FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
     selection: Selection,
@@ -1196,56 +1205,117 @@ pub fn load_entries(
     )
 }
 
+/// How a loader receives an [`AuthenticatedManifest`]: by reference, when the
+/// caller keeps using it (unpieced entries are then cloned into the result),
+/// or by value, when it does not (they are moved).
+pub trait AuthenticatedInput<'a> {
+    fn into_cow(self) -> std::borrow::Cow<'a, AuthenticatedManifest>;
+}
+
+impl<'a> AuthenticatedInput<'a> for &'a AuthenticatedManifest {
+    fn into_cow(self) -> std::borrow::Cow<'a, AuthenticatedManifest> {
+        std::borrow::Cow::Borrowed(self)
+    }
+}
+
+impl AuthenticatedInput<'static> for AuthenticatedManifest {
+    fn into_cow(self) -> std::borrow::Cow<'static, AuthenticatedManifest> {
+        std::borrow::Cow::Owned(self)
+    }
+}
+
+/// Return the selected entries of an unpieced manifest.
+///
+/// [`verify_manifest_root_plaintext`] already checked this manifest's
+/// `state_root` and walked every reference for conflicts, and an
+/// [`AuthenticatedManifest::Unpieced`] value is only produced there. A full
+/// selection therefore returns exactly the verified entries and references;
+/// repeating the root hash and the walk would only redo that work. A partial
+/// selection walks just its own entries: their references are a subset of the
+/// verified, conflict-free set.
+#[cfg(feature = "client")]
+fn load_unpieced(
+    verified: std::borrow::Cow<'_, VerifiedManifest>,
+    selection: Selection,
+) -> Result<LoadedManifest, ManifestResolveError> {
+    let root_ids: Vec<&str> = verified
+        .entries
+        .iter()
+        .map(|e| e.entry_id.as_str())
+        .collect();
+    let root_set: BTreeSet<String> = root_ids.iter().map(|s| s.to_string()).collect();
+    let wanted = selection.wanted_ids(&root_ids);
+    if !wanted.is_subset(&root_set) {
+        return Err(ManifestResolveError::Malformed);
+    }
+    let full = wanted == root_set;
+    if full {
+        let VerifiedManifest {
+            commit,
+            entries,
+            references,
+        } = verified.into_owned();
+        return Ok(LoadedManifest {
+            commit,
+            entries,
+            references,
+            piece_wires: BTreeMap::new(),
+        });
+    }
+    let (commit, entries): (SignedCommit, Vec<Entry>) = match verified {
+        std::borrow::Cow::Owned(verified) => (
+            verified.commit,
+            verified
+                .entries
+                .into_iter()
+                .filter(|e| wanted.contains(&e.entry_id))
+                .collect(),
+        ),
+        std::borrow::Cow::Borrowed(verified) => (
+            verified.commit.clone(),
+            verified
+                .entries
+                .iter()
+                .filter(|e| wanted.contains(&e.entry_id))
+                .cloned()
+                .collect(),
+        ),
+    };
+    let mut references = Vec::new();
+    visit_refs(&commit, &[], &entries, |reference| {
+        references.push(reference);
+    })?;
+    Ok(LoadedManifest {
+        commit,
+        entries,
+        references,
+        piece_wires: BTreeMap::new(),
+    })
+}
+
 /// Like [`load_entries`], reading bounded windows of independent pieces. A
 /// fetch returns one result per input ID, in that order. Authentication and
 /// the first refusal are still in root-table order.
 #[cfg(feature = "client")]
-pub fn load_entries_batched(
-    authenticated: &AuthenticatedManifest,
+pub fn load_entries_batched<'a>(
+    authenticated: impl AuthenticatedInput<'a>,
     keys: &PieceKeys,
     mut fetch_pieces: impl FnMut(&[[u8; 16]]) -> Vec<PieceReadResult>,
     selection: Selection,
     options: PieceLoadOptions,
 ) -> Result<LoadedManifest, ManifestResolveError> {
-    match authenticated {
-        AuthenticatedManifest::Unpieced(verified) => {
-            let root_ids: Vec<&str> = verified
-                .entries
-                .iter()
-                .map(|e| e.entry_id.as_str())
-                .collect();
-            let root_set: BTreeSet<String> = root_ids.iter().map(|s| s.to_string()).collect();
-            let wanted = selection.wanted_ids(&root_ids);
-            if !wanted.is_subset(&root_set) {
-                return Err(ManifestResolveError::Malformed);
-            }
-            let full = wanted == root_set;
-            if full && state_root(&verified.entries) != verified.commit.header.state_root {
-                return Err(ManifestResolveError::StateRootMismatch);
-            }
-            let entries: Vec<Entry> = if full {
-                verified.entries.clone()
-            } else {
-                verified
-                    .entries
-                    .iter()
-                    .filter(|e| wanted.contains(&e.entry_id))
-                    .cloned()
-                    .collect()
-            };
-            let mut references = Vec::new();
-            visit_refs(&verified.commit, &[], &entries, |reference| {
-                references.push(reference);
-            })?;
-            check_reference_conflicts(&references)?;
-            Ok(LoadedManifest {
-                commit: verified.commit.clone(),
-                entries,
-                references,
-                piece_wires: BTreeMap::new(),
-            })
+    use std::borrow::Cow;
+    match authenticated.into_cow() {
+        Cow::Owned(AuthenticatedManifest::Unpieced(verified)) => {
+            load_unpieced(Cow::Owned(verified), selection)
         }
-        AuthenticatedManifest::Pieced(authenticated) => {
+        Cow::Borrowed(AuthenticatedManifest::Unpieced(verified)) => {
+            load_unpieced(Cow::Borrowed(verified), selection)
+        }
+        authenticated => {
+            let AuthenticatedManifest::Pieced(authenticated) = &*authenticated else {
+                unreachable!("unpieced manifests are handled above");
+            };
             let root = &authenticated.root;
             let root_ids: Vec<&str> = root.entries.iter().map(|e| e.entry_id.as_str()).collect();
             let root_set: BTreeSet<String> = root_ids.iter().map(|s| s.to_string()).collect();

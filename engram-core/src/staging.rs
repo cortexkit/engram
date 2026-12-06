@@ -2499,8 +2499,8 @@ impl Staging<'_> {
     pub fn resume_with_sizes(&self) -> Result<(Journal, JournalSizes), StageError> {
         let jf = self.dir.join("journal.bin");
         let idf = self.dir.join("journal.id");
-        let read_committed = |path: &Path| {
-            fs::read(path).map_err(|error| {
+        let committed = |read: std::io::Result<Vec<u8>>| {
+            read.map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     StageError::Incomplete
                 } else {
@@ -2508,7 +2508,7 @@ impl Staging<'_> {
                 }
             })
         };
-        let framed = read_committed(&jf)?;
+        let framed = committed(journal_codec::read_journal_file(&jf))?;
         let compact = framed.starts_with(b"EJ03");
         let (object_id, wire): ([u8; 16], &[u8]) = if compact || framed.starts_with(b"EJ02") {
             (
@@ -2522,7 +2522,7 @@ impl Staging<'_> {
         } else {
             // Read-only compatibility with journals committed before framing.
             (
-                read_committed(&idf)?
+                committed(journal_codec::read_id_sidecar(&idf))?
                     .try_into()
                     .map_err(|_| StageError::Incomplete)?,
                 &framed,

@@ -62,6 +62,8 @@ pub mod session_plane;
 pub mod signed_req;
 #[cfg(feature = "client")]
 pub mod staging;
+#[cfg(test)]
+mod test_heap;
 pub mod ulid;
 #[cfg(all(feature = "client", any(windows, test)))]
 mod volume_identity;

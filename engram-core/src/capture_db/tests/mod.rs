@@ -3566,3 +3566,5 @@ fn a_refused_exclusion_stages_nothing_and_names_the_refusal() {
 
 include!("dedup.rs");
 include!("slab_target.rs");
+
+mod map_shape;
