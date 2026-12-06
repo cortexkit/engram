@@ -24,6 +24,11 @@ struct Verification {
     /// invalidates it (handoff, forced or foreign loss, import, trim, prune,
     /// clear, wipe) deletes it, so a stale mark falls back to a full walk.
     restart_resume: bool,
+    /// Set by the writer scheduler when it skipped this session because
+    /// another holder had the lane while the session had work due. The
+    /// holder's release then wakes the scheduler instead of leaving the work
+    /// for the next periodic tick.
+    wake_on_release: bool,
 }
 
 #[derive(Default)]
@@ -43,13 +48,14 @@ impl Drop for UploadGuard<'_> {
     fn drop(&mut self) {
         // Publish the unlock under the same mutex a door waiter uses, so it
         // cannot miss either the unlock or a verification starting next.
-        let verification = self.lane.verification();
+        let mut verification = self.lane.verification();
+        let wake = std::mem::take(&mut verification.wake_on_release) || self.wake_scheduler.get();
         drop(self.upload.take());
         self.lane.changed.notify_all();
         drop(verification);
         // Recovery uses try_lock: waking it before unlocking could defer the
         // session until the next periodic scheduler tick.
-        if self.wake_scheduler.get() {
+        if wake {
             crate::SESSION_WRITER_WAKE.notify_one();
         }
     }
@@ -97,6 +103,20 @@ impl SessionLane {
 
     pub(crate) fn clear_poison(&self) {
         self.upload.clear_poison();
+    }
+
+    /// For a scheduler that found the lane held while the session had work
+    /// due: wake the scheduler when the holder releases the lane, or at once
+    /// if it already has. The check and the request share the mutex the
+    /// release takes before unlocking, so a release cannot slip between them.
+    pub(crate) fn wake_scheduler_when_released(&self) {
+        let mut verification = self.verification();
+        if !matches!(self.upload.try_lock(), Err(TryLockError::WouldBlock)) {
+            drop(verification);
+            crate::SESSION_WRITER_WAKE.notify_one();
+        } else {
+            verification.wake_on_release = true;
+        }
     }
 
     pub(crate) fn verification_pending(&self) -> bool {

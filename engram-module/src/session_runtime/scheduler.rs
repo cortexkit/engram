@@ -1753,7 +1753,16 @@ impl EngramState {
             let lane = self.session_lane_for(row.session_ref);
             let _lane = match lane.try_lock() {
                 Ok(guard) => guard,
-                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    // A door call (an admit, a handoff) has the lane. Its
+                    // release does not wake this loop by itself, so ask for a
+                    // wake when the skipped session has a pass due; otherwise
+                    // that pass would wait for the next periodic tick.
+                    if writer_ready(store, row.session_ref, now).is_some() {
+                        lane.wake_scheduler_when_released();
+                    }
+                    continue;
+                }
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     eprintln!("engram: recovering poisoned per-session upload lane");
                     lane.clear_poison();

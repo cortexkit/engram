@@ -3132,3 +3132,53 @@ fn an_offline_tick_does_not_wake_every_second_for_a_due_hub_retry_real_worker() 
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// A session with a flush due is skipped when a door call (here an admit)
+/// holds its upload lane as the writer tick reaches it. The admit's release
+/// must wake the writer loop, so the flush runs then rather than at the next
+/// periodic tick.
+#[test]
+fn a_due_flush_skipped_for_a_held_lane_runs_when_the_lane_is_released_real_worker() {
+    use std::future::Future;
+    fn take_wake() -> bool {
+        let mut wake = std::pin::pin!(SESSION_WRITER_WAKE.notified());
+        wake.as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_ready()
+    }
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"held-lane-flush!";
+    let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+        return;
+    };
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"due").unwrap();
+    request_session_flush(&state, id).unwrap();
+    let mut scheduler = SessionWriterScheduler::default();
+    let lane = state.session_lane_for(id);
+    {
+        let admit = lane.lock().unwrap();
+        while take_wake() {}
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        assert!(
+            read_fold_journal(store, id).unwrap().flush_requested,
+            "the tick cannot run the flush while the admit holds the lane"
+        );
+        while take_wake() {}
+        drop(admit);
+    }
+    assert!(take_wake(), "releasing the lane must wake the writer loop");
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert!(!read_fold_journal(store, id).unwrap().flush_requested);
+    assert_eq!(
+        store.writer_uploaded_through(id).unwrap(),
+        Some(store.session_wal_watermark(id).unwrap())
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
