@@ -315,9 +315,12 @@ fn plans_include_sockets_and_empty_directory_modes() {
     fs::remove_dir_all(work).unwrap();
 }
 
+/// Install gives an existing directory its parked original's mode, so a mode
+/// difference between the live and prepared directory changes nothing and
+/// must not be planned (or consented) as a replacement.
 #[cfg(unix)]
 #[test]
-fn directory_mode_changes_are_destructive_plan_nodes() {
+fn directory_mode_differences_are_unchanged_plan_nodes() {
     use std::os::unix::fs::PermissionsExt;
     let work = tempdir("directory-mode");
     let source = MemSource(Default::default());
@@ -329,7 +332,7 @@ fn directory_mode_changes_are_destructive_plan_nodes() {
     let plan = run.plan_entry("e").unwrap();
     assert!(plan
         .iter()
-        .any(|c| c.path == "empty" && c.action == PlannedAction::Replace));
+        .any(|c| c.path == "empty" && c.action == PlannedAction::Unchanged));
     fs::remove_dir_all(work).unwrap();
 }
 

@@ -1162,6 +1162,9 @@ struct PathFingerprint {
     digest: [u8; 32],
     bytes: u64,
     content: Option<([u8; 32], bool)>,
+    /// A real directory, not a link to one. Install gives a directory the
+    /// parked original's mode, so planning compares directories by kind.
+    directory: bool,
 }
 
 fn fingerprint_bytes(domain: &[u8], content: &[u8]) -> [u8; 32] {
@@ -1236,6 +1239,7 @@ fn fingerprint_node(
             digest: *hasher.finalize().as_bytes(),
             bytes,
             content: content.map(|hash| (*hash.finalize().as_bytes(), false)),
+            directory: false,
         });
     } else {
         // Special nodes have no readable payload. Identify their kind and mode
@@ -1260,6 +1264,7 @@ fn fingerprint_node(
         digest: fingerprint_bytes(domain, &content),
         bytes: content.len() as u64,
         content: (is_link && include_content).then(|| (*blake3::hash(&content).as_bytes(), true)),
+        directory: !is_link && metadata.is_dir(),
     })
 }
 
@@ -2176,7 +2181,12 @@ impl RestoreRun<'_> {
             let target = target_nodes.get(path);
             let action = match target {
                 None => PlannedAction::Add,
-                Some(existing) if existing.digest == staged.digest => PlannedAction::Unchanged,
+                Some(existing)
+                    if existing.digest == staged.digest
+                        || (existing.directory && staged.directory) =>
+                {
+                    PlannedAction::Unchanged
+                }
                 Some(_) => PlannedAction::Replace,
             };
             plan.push(PlannedChange {

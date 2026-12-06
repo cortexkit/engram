@@ -300,7 +300,10 @@ planner does not read through them.
 On Unix, a restored directory inherits the mode of its counterpart in the
 parked original if there was one, otherwise it uses `0755` masked by the
 startup umask. Files keep their manifest modes. Windows keeps inherited
-permissions. After `restore.run` commits an entry, an undo cleanup failure
+permissions. Because install keeps an existing directory's mode, a plan and a
+`dryRun` preview report a live directory where the backup has one as
+`unchanged`; a file or link in its place is `replace`, and live-only children
+are `delete`. After `restore.run` commits an entry, an undo cleanup failure
 does not undo the restore: the optional reply field `cleanupPending` lists its
 entry id alongside the ordinary `restored` list. Boot retries that cleanup.
 `restore.unit` hands private staged artifacts to owners and has no swap or
