@@ -430,7 +430,8 @@ Response: `{ "version": 1, "encoded": "<hex>", "live": [{ "sessionRef":
 "<32 hex>", "tokenHash": "<64 hex>", "tokenSeq": u64 }], "retired":
 [{ "sessionRef": "<32 hex>", "terminalHeaderHash": "<64 hex>",
 "terminalTokenSeq": u64 }] }`. The retired-root representation is retained
-for compatibility; newly computed local roots have no retirement producer.
+for compatibility; this build never creates retired-root entries, so newly
+computed local roots list only live sessions.
 The canonical 48-byte form is the 32-byte
 header hash, eight zero bytes, and the terminal sequence as a big-endian u64.
 A regression or continuation past a retired root returns
@@ -560,7 +561,8 @@ re-import repairs the file even when the damage did not change its size, and
 keeps the existing record and `spent` flag. A different file under the same
 archive ID refuses `id_reused`. Idle open uploads expire after 24 hours; committed
 uploads do not expire. Delete refuses `archive_in_use` while a write or restore
-still references the archive and its cut has not aborted or released.
+still references the archive and the agent move or archive operation using it
+(its cut) has not been aborted or released.
 
 ## Agent identity and records
 

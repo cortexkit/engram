@@ -137,7 +137,7 @@ Recorded early by the three seats for the orchestrator draft:
   tree, no symlink traversal, placement is a COPY; the temp tree must
   survive until broca's ack returns (engram's deletion is
   unconditional after).
-- SUBC [#10]: Engram opens each owner's management route. The daemon stamps
+- Daemon routing: Engram opens each owner's management route. The daemon stamps
   Engram's reserved principal on the bind; the owner checks it. The exact
   Request and reply bodies are shown below.
 - MC [#11]: import_unit carries a command_id (modeled on their
