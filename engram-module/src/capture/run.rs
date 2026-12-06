@@ -1277,10 +1277,6 @@ impl EngramState {
                 },
             )?;
         }
-        // A repo entry omitted above is not in this generation, so only its
-        // object-limit skip describes it.
-        capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
-        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         // Reserve the signed identity before building the commit. The same
         // fenced read snapshots the newest surviving parent, while the durable
         // watermark retains sequences of swept generations. A swept manifest
@@ -1366,17 +1362,63 @@ impl EngramState {
         // Member reuse is capture-only and is not serialized in the dedup map.
         // Release the previous head's per-file rows before index packing.
         dedup.members.clear();
-        let mut split =
-            engram_core::publish::journal_to_entries(&journal, &dedup, staging.key_epoch, ts)
+        let repo_budget::PackedCaptureIndex {
+            mut split,
+            packed,
+            payload_ids: mut seen_piece_ids,
+        } = repo_budget::fit_index(
+            &mut journal,
+            repo_budget,
+            closure_limit,
+            |journal| {
+                let split = engram_core::publish::journal_to_entries(
+                    journal,
+                    &dedup,
+                    staging.key_epoch,
+                    ts,
+                )
                 .map_err(|error| ("publication_invalid".to_string(), error))?;
-        let packed = engram_core::commit::pack_index(&split.entries).map_err(
-            |error: engram_core::commit::PiecedIndexError| match error {
-                engram_core::commit::PiecedIndexError::BodyLimit(code) => {
-                    ("publication_invalid".to_string(), code.to_string())
-                }
-                other => (other.code().to_string(), other.to_string()),
+                let packed =
+                    engram_core::commit::pack_index(&split.entries).map_err(
+                        |error| match error {
+                            engram_core::commit::PiecedIndexError::BodyLimit(code) => {
+                                ("publication_invalid".to_string(), code.to_string())
+                            }
+                            other => (other.code().to_string(), other.to_string()),
+                        },
+                    )?;
+                let payload_ids = split
+                    .closure
+                    .values()
+                    .flatten()
+                    .map(|reference| reference.object_id)
+                    .collect();
+                Ok(repo_budget::PackedCaptureIndex {
+                    split,
+                    packed,
+                    payload_ids,
+                })
             },
+            |ids| match self.carry_base_journal(store, &ks, published_head.as_ref(), ids) {
+                Ok(Some(base)) => base
+                    .journal
+                    .entries
+                    .iter()
+                    .filter(|(id, _)| ids.contains(&id.as_str()))
+                    .map(|(id, items)| (id.clone(), carried_items(items, base.key_epoch)))
+                    .collect(),
+                Ok(None) => Default::default(),
+                Err((_, reason)) => {
+                    eprintln!("engram: omitting oversized repo paths: {reason}");
+                    Default::default()
+                }
+            },
+            &staging_dir,
+            &mut omitted_in_place,
         )?;
+        // An omitted entry's object-limit skip replaces its capture-time skips.
+        capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
+        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
             match published_head.as_ref() {
                 Some(base) => {
@@ -1392,12 +1434,6 @@ impl EngramState {
         let mut new_piece_ids: Vec<[u8; 16]> = Vec::new();
         let mut reused_piece_ids: Vec<[u8; 16]> = Vec::new();
         let mut new_piece_bytes: u64 = 0;
-        let mut seen_piece_ids: std::collections::BTreeSet<[u8; 16]> = split
-            .closure
-            .values()
-            .flatten()
-            .map(|reference| reference.object_id)
-            .collect();
         seen_piece_ids.insert(manifest_object_id);
         for plaintext in &packed.pieces {
             let digest = engram_core::commit::piece_digest(plaintext);
@@ -1583,30 +1619,7 @@ impl EngramState {
             declaration.closure.len() as u64 + 1,
             closure_limit,
         )
-        .map_err(|error| {
-            // Rank repo entries by all of their supporting objects,
-            // including index pieces. Empty-file trees can exhaust the
-            // object limit through metadata alone.
-            let mut projection = closure_by_entry.clone();
-            for (id, references) in split
-                .closure
-                .iter()
-                .filter(|(id, _)| id.starts_with("repo/"))
-            {
-                let support = references
-                    .iter()
-                    .map(|reference| reference.object_id)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len();
-                projection.insert(id.clone(), support as u64);
-            }
-            repo_budget.refusal(
-                repo_budget::RefusalGate::IndexPieces,
-                &projection,
-                &projection,
-                error,
-            )
-        })?;
+        .map_err(|error| ("generation_closure_over_cap".into(), error.to_string()))?;
         let entry_count = split.entries.len() as u64;
         // Keep only the scalar accounting and reusable map rows after finalizing
         // the index, not a second manifest/closure during journal serialization.
