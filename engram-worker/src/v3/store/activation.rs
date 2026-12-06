@@ -207,11 +207,11 @@ const AUDIT_ROW_TRIGGERS: [&str; 6] = [
     "v3_claim_batches_audit_DELETE",
 ];
 
-/// Remove the per-row audit triggers an earlier Worker installed. They added
-/// one register write for every reservation or claim-batch row written;
+/// Remove the per-row audit triggers that accounts may still carry. Each
+/// added one register write for every reservation or claim-batch row written;
 /// `SqlStore::apply` and the pruning pages now advance the sequence once per
-/// transaction instead. A Worker rolled back to the trigger version finds the
-/// column present and does not reinstall them, so until the next deploy its
+/// transaction instead. A Worker version that relied on these triggers finds
+/// the column present and does not reinstall them, so if one is redeployed its
 /// writes leave the sequence unchanged and its quota audit can compare a
 /// listing that a concurrent write moved.
 fn drop_audit_row_triggers<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
