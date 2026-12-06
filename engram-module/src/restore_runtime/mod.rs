@@ -63,6 +63,40 @@ fn unsupported_reparse_point_refusal(path: &Path, tag: u32) -> (String, String) 
     )
 }
 
+/// The refusal for an object restore could not read from staging or the
+/// cloud. The backup is not known to be damaged, and the same call can run
+/// again once the source is reachable. The message travels as JSON so
+/// `send_route_error` can lift the object and the retry hint into `detail`.
+pub(crate) fn object_read_refusal(
+    error: &engram_core::restore::ObjectReadError,
+    context: &str,
+) -> (String, String) {
+    let object = hex16(&error.object_id);
+    let message = format!(
+        "{context}: object {object} could not be read ({}); the backup is not known to be \
+         damaged, so run the call again once the source is reachable",
+        error.detail
+    );
+    (
+        error.from.code().into(),
+        json!({ "message": message, "object": object, "retryable": true }).to_string(),
+    )
+}
+
+/// Map an index-piece loading failure: a read failure is retryable, anything
+/// else means the authenticated manifest cannot be rebuilt.
+fn manifest_entries_refusal(error: engram_core::commit::ManifestResolveError) -> (String, String) {
+    match error {
+        engram_core::commit::ManifestResolveError::PieceReadUnavailable(error) => {
+            object_read_refusal(&error, "manifest entries")
+        }
+        other => (
+            "object_corrupt".into(),
+            format!("manifest entries: {other}"),
+        ),
+    }
+}
+
 fn restore_plan_error(error: engram_core::restore::RestoreError) -> (String, String) {
     match error {
         engram_core::restore::RestoreError::UnsupportedReparsePoint { path, tag } => {
@@ -310,12 +344,7 @@ impl EngramState {
                     keep_piece_wires: false,
                 },
             )
-            .map_err(|error| {
-                (
-                    "object_corrupt".into(),
-                    format!("manifest entries: {error}"),
-                )
-            })?
+            .map_err(manifest_entries_refusal)?
             .entries
         };
         let origin = restore_origin(
@@ -732,12 +761,7 @@ impl EngramState {
                 keep_piece_wires: false,
             },
         )
-        .map_err(|error| {
-            (
-                "object_corrupt".into(),
-                format!("manifest entries: {error}"),
-            )
-        })?;
+        .map_err(manifest_entries_refusal)?;
         let verified_commit = loaded.commit.clone();
         let entries = loaded.entries;
         if entries.is_empty() {
@@ -909,8 +933,16 @@ impl EngramState {
                     format!("prepare: {error}"),
                 ));
             }
-            Err(error) => {
+            Err(engram_core::restore::RestoreError::ObjectReadUnavailable(error)) => {
+                return Err(object_read_refusal(&error, "prepare"));
+            }
+            // Plain I/O errors at this stage come from writing the scratch
+            // tree beside the target; reads of backup objects are typed.
+            Err(error @ engram_core::restore::RestoreError::Io(_)) => {
                 return Err(("restore_failed".to_string(), format!("prepare target-local sibling scratch (target parent must be writable): {error:?}")));
+            }
+            Err(error) => {
+                return Err(("restore_failed".to_string(), format!("prepare: {error:?}")));
             }
         };
 

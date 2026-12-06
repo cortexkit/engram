@@ -338,6 +338,102 @@ mod module_reader_tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// A staged object that cannot be read is a read failure for restore too,
+    /// not damage: `restore.run` and `restore.unit` name the source, the
+    /// object and that the call can be retried.
+    #[test]
+    fn restore_reports_unreadable_staged_objects_as_retryable_read_errors() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, mut state, row) = two_groups();
+        let root = pieced_root_for_row(&state, &row);
+        let staging = staging_dir_of(&state, &row);
+        let alpha_piece = root
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "alpha/state")
+            .map(|entry| root.pieces[entry.spans[0].piece as usize].object_id)
+            .unwrap();
+        let index_objects: Vec<_> = root
+            .pieces
+            .iter()
+            .map(|piece| piece.object_id)
+            .chain([row.manifest_object_id])
+            .collect();
+        let data_objects: Vec<_> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|file| file.unwrap())
+            .filter(|file| file.file_type().unwrap().is_file())
+            .filter_map(|file| hex_to_16(file.file_name().to_str()?))
+            .filter(|id| !index_objects.contains(id))
+            .collect();
+        assert!(!data_objects.is_empty());
+        // A directory where a staged object should be is an I/O failure that
+        // is not absence, on every platform.
+        let make_unreadable = |ids: &[[u8; 16]]| {
+            ids.iter()
+                .map(|id| {
+                    let path = staging.join(hex16(id));
+                    let wire = std::fs::read(&path).unwrap();
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                    (path, wire)
+                })
+                .collect::<Vec<_>>()
+        };
+        let make_readable = |saved: Vec<(PathBuf, Vec<u8>)>| {
+            for (path, wire) in saved {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(&path, wire).unwrap();
+            }
+        };
+        let assert_read_error = |error: (String, String), object: [u8; 16]| {
+            assert_eq!(error.0, "local_read_error", "{error:?}");
+            let body: serde_json::Value = serde_json::from_str(&error.1).unwrap();
+            assert_eq!(body["retryable"], true, "{body}");
+            assert!(
+                !body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("must be writable"),
+                "{body}"
+            );
+            if object != [0; 16] {
+                assert_eq!(body["object"], hex16(&object), "{body}");
+            } else {
+                assert!(data_objects.iter().any(|id| body["object"] == hex16(id)));
+            }
+        };
+        let target = home.join("read-error-target");
+        let params =
+            json!({"generation": row.device_seq, "targetRoot": target, "paths": ["alpha/state"]});
+
+        let saved = make_unreadable(&[alpha_piece]);
+        assert_read_error(state.restore_run(&params).unwrap_err(), alpha_piece);
+        make_readable(saved);
+
+        let saved = make_unreadable(&data_objects);
+        assert_read_error(state.restore_run(&params).unwrap_err(), [0; 16]);
+        assert!(!target.join("alpha_state").exists());
+
+        let config_path = home.join("unit-config.json");
+        std::fs::write(
+            &config_path,
+            json!({"restoreKinds": [{"kind": "fixture", "participants": [
+                {"module": "alpha", "paths": ["data.bin"]}
+            ]}]})
+            .to_string(),
+        )
+        .unwrap();
+        state.settings = settings::Current::for_test(config::load(&config_path).unwrap().unwrap());
+        let error = state
+            .restore_unit(&json!({"generation": row.device_seq, "kind": "fixture", "id": "test"}))
+            .unwrap_err();
+        assert_read_error(error, [0; 16]);
+        make_readable(saved);
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn shared_generation_decoder_uses_caller_selection_and_piece_source() {
         let _kdf_slot = crate::test_support::kdf();

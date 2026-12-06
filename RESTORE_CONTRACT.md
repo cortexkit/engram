@@ -124,6 +124,13 @@ is terminal; `refused` carries `refusal` and is retryable for `session_live`;
 `transport_error` carries `error` and is retryable. A successful response
 envelope can therefore report that one or more owners did not import.
 
+If Engram cannot read an object it needs from staging or the cloud, the call
+fails with `cloud_read_error` or `local_read_error` before any further owner
+is invoked, with `detail.object` and `detail.retryable: true`. The run stays
+pending, so a retry resumes it. `restore.run` uses the same two codes. Neither
+code claims the backup is damaged; a missing or unauthenticated object still
+is (see `SCHEMAS.stage2.md`, Restore replies and refusals).
+
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 
 Recorded early by the three seats for the orchestrator draft:

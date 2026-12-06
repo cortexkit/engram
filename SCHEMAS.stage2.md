@@ -266,6 +266,24 @@ resume.
   in the message. A handoff tree that cannot be removed after an owner's
   import returns `cleanup_failed`, as before.
 
+### `cloud_read_error` and `local_read_error`
+
+`restore.run` and `restore.unit` return these codes when an object they need
+(an index piece, page-map object or data object) could not be read: a cloud
+transport, auth or restore-pin failure is `cloud_read_error`, and a local
+staging I/O failure is `local_read_error`. The backup is not known to be
+damaged. `detail.object` names the object (32 hex) and `detail.retryable` is
+`true`: run the same call again once the source is reachable. A
+`restore.run` refused this way has changed no live target. A `restore.unit`
+refused this way keeps the run pending with the outcomes already recorded, so
+a retry with the same `runId` (or none) resumes it.
+
+An object that no source holds, or whose bytes fail authentication, is still
+reported as damage: `object_corrupt` for index pieces, `restore_failed` from
+`restore.run` and `materialization_failed` from `restore.unit` for data
+objects. `restore_failed` mentions the target parent only when writing the
+scratch tree beside the target failed.
+
 ## What capture does not record
 
 Capture does not record every kind of file metadata on any OS:

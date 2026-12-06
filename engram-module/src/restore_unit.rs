@@ -916,11 +916,14 @@ fn execute_with_recovery(
             source,
             &root,
         )
-        .map_err(|error| {
-            (
+        .map_err(|error| match error {
+            restore::RestoreError::ObjectReadUnavailable(error) => {
+                crate::object_read_refusal(&error, &participant.module)
+            }
+            error => (
                 "materialization_failed".into(),
                 format!("{}: {error:?}", participant.module),
-            )
+            ),
         })?;
         let source = match participant.source.as_deref() {
             Some(path) => root.join(path),
