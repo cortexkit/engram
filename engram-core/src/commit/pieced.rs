@@ -957,7 +957,7 @@ pub fn verify_manifest_root_plaintext(
         }))
     } else {
         let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
-        // The strict decoder reads only fixed-width fields, closed tags and
+        // The strict decoder reads only fixed-width fields, tags with a fixed set of valid values, and
         // length-checked UTF-8, and refuses trailing bytes, so decoding is
         // one-to-one except for the two rules the encoder adds: entry ids
         // strictly increasing, and the body limits. Checking those directly
