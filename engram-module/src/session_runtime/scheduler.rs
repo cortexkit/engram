@@ -1088,6 +1088,12 @@ impl EngramState {
             }
             Err(_) => return RecoveryAttempt::Deferred(retry_after),
         }
+        // A failed attempt's deadline holds on every path, before any cloud
+        // work. The job that failed wakes this loop as it finishes, so a path
+        // that ignored the deadline would retry a lasting failure at once.
+        if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
+            return RecoveryAttempt::Deferred(retry_after);
+        }
         let row = match store.get_lease_state(session) {
             Ok(Some(row)) => row,
             Ok(None) => {
@@ -1104,8 +1110,6 @@ impl EngramState {
             .filter(|&job| door_verification_applies(job, store, &row));
         if queued.is_none() {
             lane.clear_queued_verification();
-        } else if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
-            return RecoveryAttempt::Deferred(retry_after);
         }
         if matches!(queued, Some(DoorVerification::ForeignHolder)) {
             return VerificationPlan::read(store, &row, queued).map_or(
@@ -1122,12 +1126,12 @@ impl EngramState {
             session_ref: session,
             holder: ks.device_pseudonym,
         };
-        let acquisition = (|| -> Result<Option<bool>, DriverError> {
+        let acquisition = (|| -> Result<bool, DriverError> {
             let bound = transport
                 .has_live_binding(row.classification_term.unwrap_or(0))
                 .map_err(DriverError::Transport)?;
             if bound && matches!(row.state, LeaseState::Active | LeaseState::Uncertain) {
-                return Ok(Some(false));
+                return Ok(false);
             }
             let _lease = session_door::VERIFY_LEASE_LANE
                 .lock()
@@ -1138,24 +1142,21 @@ impl EngramState {
                 && bound
                 && driver.takeover_lease_is_live()?
             {
-                return Ok(Some(true));
-            }
-            if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
-                return Ok(None);
+                return Ok(true);
             }
             if row.state == LeaseState::Inactive {
                 driver.acquire(false)?;
             } else {
                 driver.recover_binding()?;
             }
-            Ok(Some(true))
+            Ok(true)
         })();
         match acquisition {
-            Ok(Some(false)) => {
+            Ok(false) => {
                 lane.clear_queued_verification();
                 RecoveryAttempt::Ready
             }
-            Ok(Some(true)) => store
+            Ok(true) => store
                 .get_lease_state(session)
                 .ok()
                 .flatten()
@@ -1164,7 +1165,6 @@ impl EngramState {
                     RecoveryAttempt::Deferred(retry_after),
                     RecoveryAttempt::Verify,
                 ),
-            Ok(None) => RecoveryAttempt::Deferred(retry_after),
             Err(DriverError::Transport(TransportError::PreviousInstance)) => {
                 // The acquisition is left ambiguous until the previous
                 // instance's device lease lapses. A participant's admit may
@@ -1202,18 +1202,25 @@ impl EngramState {
         session: [u8; 16],
         plan: VerificationPlan,
     ) -> RecoveryAttempt {
+        // The tick checked all of this before it started the job; a change since
+        // is usually brief (a door call holding the lane, a newly queued door
+        // job). Retry shortly, not at once: this job's completion wakes the
+        // scheduler, which would otherwise start the same job again straight
+        // away for as long as the change lasts.
+        let retry_soon =
+            || RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)));
         let Some(ks) = self.enrollment().filter(|ks| {
             !ks.cloud_purged && (ks.account_id, ks.device_pseudonym, ks.control_head) == identity
         }) else {
-            return RecoveryAttempt::Deferred(None);
+            return retry_soon();
         };
         let Some(store) = self.store.as_ref() else {
-            return RecoveryAttempt::Deferred(None);
+            return retry_soon();
         };
         let lane = self.session_lane_for(session);
         let lane = match lane.try_lock() {
             Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => return RecoveryAttempt::Deferred(None),
+            Err(std::sync::TryLockError::WouldBlock) => return retry_soon(),
             Err(std::sync::TryLockError::Poisoned(error)) => {
                 eprintln!("engram: recovering poisoned per-session upload lane");
                 lane.clear_poison();
@@ -1223,7 +1230,7 @@ impl EngramState {
         if !matches!(store.backup_wipe_unfinished(), Ok(false))
             || !matches!(store.session_hub_writer_refusal(session), Ok(None))
         {
-            return RecoveryAttempt::Deferred(None);
+            return retry_soon();
         }
         let row = match store.get_lease_state(session) {
             Ok(Some(row)) => row,
@@ -1233,14 +1240,14 @@ impl EngramState {
             }
             Err(error) => {
                 self.log_session_recovery_failure(session, &format!("lease state read: {error}"));
-                return RecoveryAttempt::Deferred(None);
+                return retry_soon();
             }
         };
         let queued = lane
             .queued_verification()
             .filter(|&job| door_verification_applies(job, store, &row));
         if VerificationPlan::read(store, &row, queued).as_ref() != Some(&plan) {
-            return RecoveryAttempt::Deferred(None);
+            return retry_soon();
         }
         if queued.is_none() {
             lane.clear_queued_verification();

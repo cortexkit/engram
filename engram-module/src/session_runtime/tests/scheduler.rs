@@ -2974,3 +2974,123 @@ fn idle_release_backoff_doubles_to_five_minutes_and_a_newer_lease_clears_it() {
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// A session in TakeoverVerify after a completed acquisition, with no door
+/// verification queued (the state restart recovery leaves once it rebinds a
+/// lease), whose verification job then failed, must wait out the 30 s retry
+/// deadline the job reported before it is verified again. The job's completion
+/// wakes the writer loop at once, so without the wait a lasting failure retried
+/// in a tight loop. The clock is pinned, so the second tick runs at the same
+/// instant.
+#[test]
+fn a_failed_scheduled_verification_waits_for_its_retry_deadline_real_worker() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let marker = *b"verify-retry-due";
+    let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, marker);
+    session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+    door_admit(&state, marker, 0, b"aa").unwrap();
+    session_idle_settle(&state, &target, marker);
+    session_idle_age(&state, marker);
+    {
+        let lane = state.session_lane_for(marker);
+        let _lane = lane.lock().unwrap();
+        assert_eq!(
+            state.release_idle_session(&target, &ks, marker).unwrap(),
+            IdleSessionRelease::Released
+        );
+    }
+    let mut driver = session::lease_driver::LeaseDriver::load(
+        store,
+        marker,
+        session::lease_driver::CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: marker,
+            holder: ks.device_pseudonym,
+        },
+    )
+    .unwrap();
+    driver.acquire(false).unwrap();
+    drop(driver);
+    assert_eq!(
+        store.get_lease_state(marker).unwrap().unwrap().state,
+        engram_store::LeaseState::TakeoverVerify
+    );
+    let _clock = RecoveryClock;
+    let now = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(now));
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(
+        proxy.url(),
+        params["accountJwt"].as_str().unwrap().into(),
+        None,
+    );
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    // Fail the verification's head read (the first container read made
+    // outside the verify lease lane), as a transient Worker error would.
+    let mut armed = true;
+    proxy.set_fault(Some(Box::new(move |request| {
+        let read = request
+            .json_body
+            .as_ref()
+            .is_some_and(|b| b["operation"] == "v3.container_read");
+        (read && session_door::VERIFY_LEASE_LANE.try_lock().is_ok() && std::mem::take(&mut armed))
+            .then_some(ProxyFault::InternalError)
+    })));
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    let first = proxy.take_requests();
+    assert!(
+        first.iter().any(|r| r.fault.is_some()),
+        "the verification head read must fail"
+    );
+    assert_eq!(
+        store.get_lease_state(marker).unwrap().unwrap().state,
+        engram_store::LeaseState::TakeoverVerify
+    );
+    assert_eq!(
+        scheduler.retry_after.get(&marker).copied(),
+        Some(now + 30_000),
+        "the failed job reports a 30 s retry deadline"
+    );
+    proxy.set_fault(None);
+    // Same pinned clock: the deadline is still 30 s away. In the daemon this
+    // tick is the one the failed job's own completion wakes.
+    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    let second = proxy.take_requests();
+    let ops: Vec<String> = second
+        .iter()
+        .filter_map(|r| r.json_body.as_ref().map(|b| b["operation"].to_string()))
+        .collect();
+    let after = store.get_lease_state(marker).unwrap().unwrap().state;
+    eprintln!(
+        "second tick at +0 ms made {} requests {ops:?}; lease state {:?}",
+        second.len(),
+        after
+    );
+    assert_eq!(
+        after,
+        engram_store::LeaseState::TakeoverVerify,
+        "verification ran again before its retry deadline: {ops:?}"
+    );
+    // Once the deadline passes, the next tick verifies the session.
+    cloud::SESSION_TEST_NOW_MS.set(Some(now + 30_000));
+    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    assert_eq!(
+        store.get_lease_state(marker).unwrap().unwrap().state,
+        engram_store::LeaseState::Active,
+        "the session verifies once its retry deadline has passed"
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
