@@ -30,8 +30,14 @@ impl CloudTarget {
         declaration
             .validate()
             .map_err(|e| CloudError::Http(e.into()))?;
-        let manifest_wire = std::fs::read(p.staging_dir.join(hex(&p.new_head.object_id)))
-            .map_err(|e| CloudError::StagingMissing(e.to_string()))?;
+        let manifest_wire =
+            std::fs::read(p.staging_dir.join(hex(&p.new_head.object_id))).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    CloudError::StagingRootMissing
+                } else {
+                    CloudError::StagingMissing(error.to_string())
+                }
+            })?;
         let mut all_claims = declaration.closure.clone();
         all_claims.push(client_ops::PublishClaim {
             object_id: p.new_head.object_id,

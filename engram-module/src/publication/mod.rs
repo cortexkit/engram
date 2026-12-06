@@ -356,9 +356,9 @@ impl EngramState {
         }))
     }
 
-    /// Run the single cloud publication pipeline shared by backup.run and
-    /// backup.publish. The cloud target is constructed once,
-    /// after all local staging validation has completed.
+    /// Run the cloud publication pipeline shared by backup.run and
+    /// backup.publish. New attempts check staging before contacting the cloud;
+    /// recorded attempts check whether the head landed first.
     pub(crate) fn publish_generation(
         &self,
         params: &serde_json::Value,
@@ -397,6 +397,60 @@ impl EngramState {
         let mut ks = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let staging_dir = kf
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generation.pub_id));
+        let attempt_before = store
+            .publication_attempt(generation.device_seq)
+            .map_err(store_error)?;
+        let attempted_target = if attempt_before.is_some() {
+            self.cloud_target_for_publish(params)?
+        } else {
+            None
+        };
+        let observed_attempt = if let (Some(attempt), Some(target)) =
+            (&attempt_before, &attempted_target)
+        {
+            if ks.cloud_purged {
+                return Err((
+                    "cloud_purged".into(),
+                    "cloud backups were purged; captureOnly remains available for local staging"
+                        .into(),
+                ));
+            }
+            // A prior attempt may have committed just before losing its reply.
+            // The cloud verdict is authoritative even when staging is gone.
+            ensure_cloud_plane_version(target)?;
+            sync_chain(target, &ks, kf)?;
+            ks = self.enrollment_checked()?.ok_or((
+                "keystore_corrupt".into(),
+                "keystore vanished during v3 cloud sync".into(),
+            ))?;
+            let observed = target
+                .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+                .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+            if observed
+                == (
+                    Some(generation.manifest_object_id),
+                    Some(generation.commit_hash),
+                )
+            {
+                let journal = ks.bmk_for_epoch(generation.key_epoch).and_then(|bmk| {
+                    resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir).ok()
+                });
+                return self.adopt_landed_publication(
+                    generation,
+                    attempt.pub_id,
+                    &ks,
+                    target,
+                    journal.as_ref(),
+                );
+            }
+            Some(observed)
+        } else {
+            None
+        };
         let Some(bmk) = ks.bmk_for_epoch(generation.key_epoch) else {
             ks.require_current_bmks()?;
             return Err((
@@ -404,10 +458,6 @@ impl EngramState {
                 format!("generation {} BMK is unavailable", generation.device_seq),
             ));
         };
-        let staging_dir = kf
-            .data_dir()
-            .join("staging")
-            .join(hex16(&generation.pub_id));
         match std::fs::metadata(&staging_dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return self.recover_unusable_staging(
@@ -427,25 +477,19 @@ impl EngramState {
                 ));
             }
         }
-        let staging = engram_core::staging::Staging {
-            bmk: &bmk,
-            // Only `resume` runs on this staging, which reads the journal and
-            // never chunks, so the chunker key is not consulted.
-            chunker_bmk_epoch0: &bmk,
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            key_epoch: generation.key_epoch,
-            dir: staging_dir.clone(),
-        };
-        let journal = staging.resume().map_err(|error| {
-            (
+        let journal = match resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir) {
+            Ok(journal) => journal,
+            Err(engram_core::staging::StageError::Envelope(_)) => {
+                return self.recover_unusable_staging(params, generation, UnusableStaging::DamagedJournal);
+            }
+            Err(error) => return Err((
                 "staging_missing".into(),
                 format!(
                     "staging for generation {} cannot be resumed ({error:?}); re-run backup.run to capture it again",
                     generation.device_seq
                 ),
-            )
-        })?;
+            )),
+        };
 
         // Journals written before publication could be resumed do not have an immutable cloud plan.
         let (declaration, reused_object_ids, expected_head) = match &journal.publication {
@@ -508,9 +552,13 @@ impl EngramState {
             _ => declaration,
         };
 
-        // This is the credential cutover point. Everything above is local;
-        // the attestation below is the first possible HTTP request.
-        let Some(target) = self.cloud_target_for_publish(params)? else {
+        // A fresh attempt starts cloud work only after validating its staging.
+        // An interrupted attempt reuses the target that checked its remote head.
+        let target = match attempted_target {
+            Some(target) => Some(target),
+            None => self.cloud_target_for_publish(params)?,
+        };
+        let Some(target) = target else {
             return Ok(None);
         };
         if ks.cloud_purged {
@@ -535,8 +583,13 @@ impl EngramState {
             );
             return Err(("stale_publication_base".into(), "staged publication was based on an older head; recapture from the newest published generation".into()));
         }
-        ensure_cloud_plane_version(&target)?;
-        if let Err(failure) = sync_chain_settling_with_cause(&target, &ks, kf) {
+        if observed_attempt.is_none() {
+            ensure_cloud_plane_version(&target)?;
+        }
+        if let Some(Err(failure)) = observed_attempt
+            .is_none()
+            .then(|| sync_chain_settling_with_cause(&target, &ks, kf))
+        {
             // The account object answers "account not found" before routing
             // sync when its registers are absent (account_do.rs:635-641).
             // This also happens after purge, so require local evidence that
@@ -605,15 +658,13 @@ impl EngramState {
         }
 
         let mut head_checked_before_attempt = false;
-        if newest.is_some()
-            || store
-                .publication_attempt(generation.device_seq)
-                .map_err(store_error)?
-                .is_some()
-        {
-            let observed = target
-                .read_publish_head(&ks.account_id, &ks.device_pseudonym)
-                .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+        if newest.is_some() || attempt_before.is_some() {
+            let observed = match observed_attempt {
+                Some(observed) => observed,
+                None => target
+                    .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+                    .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?,
+            };
             let local = newest
                 .as_ref()
                 .map(|head| (head.object_id, head.commit_hash));
@@ -806,6 +857,13 @@ impl EngramState {
             break result;
         };
 
+        if matches!(result, Err(cloud::CloudError::StagingRootMissing)) {
+            return self.recover_unusable_staging(
+                params,
+                generation,
+                UnusableStaging::MissingManifest,
+            );
+        }
         if result.is_err() {
             match target.get_state(&ks.account_id) {
                 Ok(st) => match (
@@ -1006,6 +1064,24 @@ impl EngramState {
             },
         }
     }
+}
+
+fn resume_publication_journal(
+    ks: &keystore::Keystore,
+    bmk: &[u8; 32],
+    key_epoch: u32,
+    dir: &Path,
+) -> Result<engram_core::staging::Journal, engram_core::staging::StageError> {
+    engram_core::staging::Staging {
+        bmk,
+        // Resume authenticates the journal but never chunks source bytes.
+        chunker_bmk_epoch0: bmk,
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        key_epoch,
+        dir: dir.to_path_buf(),
+    }
+    .resume()
 }
 
 #[cfg(test)]

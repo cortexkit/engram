@@ -2006,6 +2006,8 @@ pub enum CloudError {
     /// us, swept, or never written). Caller maps this to the typed
     /// `staging_missing` route error so the operator re-runs capture.
     StagingMissing(#[allow(dead_code)] String),
+    /// The staged manifest file does not exist.
+    StagingRootMissing,
     /// A publish operation was refused for a known reason; the module uses this
     /// classification to refresh a reservation, re-plan stale object IDs, or stop.
     PublishRefusal(PublishRefusal),
@@ -3551,7 +3553,7 @@ mod tests {
         // intentionally absent manifest; no credentials or network are needed.
         assert!(matches!(
             target.publish(&args),
-            Err(CloudError::StagingMissing(_))
+            Err(CloudError::StagingRootMissing)
         ));
         args.declaration.entries[0].object_count += 1;
         args.declaration.closure.push(PublishClaim {

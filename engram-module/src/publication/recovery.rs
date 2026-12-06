@@ -5,6 +5,8 @@ pub(crate) const STAGED_GENERATION_RETIRED: &str = "staged_generation_retired";
 pub(crate) enum UnusableStaging {
     MissingDirectory,
     LegacyJournal,
+    DamagedJournal,
+    MissingManifest,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -28,6 +30,13 @@ impl EngramState {
                 "staging_incompatible",
                 "The staged backup uses an older format that cannot be uploaded",
             ),
+            UnusableStaging::DamagedJournal => (
+                "staging_missing",
+                "The staged backup journal could not be authenticated",
+            ),
+            UnusableStaging::MissingManifest => {
+                ("staging_missing", "The staged backup manifest is missing")
+            }
         };
         let seq = generation.device_seq;
         let Some(target) = self.cloud_target_for_publish(params)? else {
@@ -68,21 +77,7 @@ impl EngramState {
                     Some(generation.commit_hash),
                 )
             {
-                let reservation = store.publication_reservation(pub_id).map_err(store_error)?;
-                let receipts = store
-                    .publication_upload_receipts(pub_id)
-                    .map_err(store_error)?;
-                let uploads = reservation
-                    .zip((!receipts.is_empty()).then_some(receipts.len() as u64))
-                    .map(|(reservation, count)| (reservation.bytes, count));
-                let cursor = store.journal_cursor().map_err(store_error)?;
-                store
-                    .complete_observed_publication(seq, uploads, cursor)
-                    .map_err(store_error)?;
-                self.finish_landed_publication(kf, &ks, generation, &target);
-                return Ok(Some(
-                    json!({"ok": "head_cas_committed", "uploadedBytes": uploads.map(|u| u.0), "uploadedObjects": uploads.map(|u| u.1)}),
-                ));
+                return self.adopt_landed_publication(generation, pub_id, &ks, &target, None);
             }
             let local = store.newest_publication_head().map_err(store_error)?;
             let expected = (
@@ -122,6 +117,64 @@ impl EngramState {
             STAGED_GENERATION_RETIRED.into(),
             format!("Generation {seq} was retired: {reason}"),
         ))
+    }
+
+    /// An exact remote head is sufficient to finish an attempted publication.
+    /// A readable journal also preserves the recorded age of outdated database pages.
+    pub(crate) fn adopt_landed_publication(
+        &self,
+        generation: &engram_store::GenerationRow,
+        pub_id: [u8; 16],
+        ks: &keystore::Keystore,
+        target: &cloud::CloudTarget,
+        journal: Option<&engram_core::staging::Journal>,
+    ) -> Result<Option<serde_json::Value>, (String, String)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let reservation = store.publication_reservation(pub_id).map_err(store_error)?;
+        let receipts = store
+            .publication_upload_receipts(pub_id)
+            .map_err(store_error)?;
+        let uploads = reservation
+            .filter(|_| !receipts.is_empty())
+            .map(|reservation| (reservation.bytes, receipts.len() as u64));
+        let cursor = store.journal_cursor().map_err(store_error)?;
+        if let Some(((bytes, objects), journal)) = uploads.zip(journal) {
+            store
+                .complete_publication_with_page_db_deaths(
+                    generation.device_seq,
+                    bytes,
+                    objects,
+                    cursor.0,
+                    cursor.1,
+                    Some(&page_db_head_deaths(journal)),
+                )
+                .map_err(store_error)?;
+        } else {
+            store
+                .complete_observed_publication(generation.device_seq, uploads, cursor)
+                .map_err(store_error)?;
+        }
+        self.finish_landed_publication(kf, ks, generation, target);
+        Ok(Some(json!({
+            "ok": "head_cas_committed",
+            "rank": generation.device_seq,
+            "uploadedBytes": uploads.map(|u| u.0),
+            "uploadedObjects": uploads.map(|u| u.1),
+            "resumedBytes": uploads.map(|u| u.0),
+            "resumedObjects": uploads.map(|u| u.1),
+            "reusedObjects": journal.and_then(|j| j.publication.as_ref()).map(|plan| plan.pin_ids.len()),
+            "transferredObjects": 0,
+            "transferredBytes": 0,
+            "objectUploadRetries": 0,
+            "reservationRetries": 0,
+        })))
     }
 }
 
