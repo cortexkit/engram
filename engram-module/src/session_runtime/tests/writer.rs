@@ -1384,3 +1384,116 @@ fn session_v3_f1_admit_answers_during_scheduler_upload_real_worker() {
 fn session_v3_f2_handoff_admit_is_covered_or_refused_real_worker() {
     handoff_admit_race();
 }
+
+/// A session with an upload due whose container another computer has just
+/// force-taken.
+fn taken_over_elsewhere(marker: [u8; 16]) -> Option<SessionFixFixture> {
+    use session::lease_driver::LeaseTransport;
+    let (worker, path, state, target, params) = session_fix_worker(marker)?;
+    session_fix_acquire(&state, &target, marker);
+    session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+    door_admit(&state, marker, 0, b"taken").unwrap();
+    request_session_flush(&state, marker).unwrap();
+    let other = fold_scale_worker::second_device(&worker, &state);
+    let elsewhere = cloud::CloudTarget::new(
+        worker.base_url(),
+        params["accountJwt"].as_str().unwrap().to_owned(),
+        None,
+    );
+    elsewhere.ensure_worker_token(&other).unwrap();
+    session::lease_driver::CloudLeaseTransport {
+        target: elsewhere,
+        account_id: other.account_id,
+        session_ref: marker,
+        holder: other.device_pseudonym,
+    }
+    .acquire(marker, [0x7a; 16], true)
+    .unwrap();
+    Some((worker, path, state, target, params))
+}
+
+/// A scheduled pass that finds its container taken by another computer
+/// records the foreign-holder loss and leaves the check of that computer's
+/// history to the verification queue, instead of walking its headers inside
+/// the upload slot. The next tick's recovery runs the queued check as a job.
+#[test]
+fn a_scheduled_pass_queues_the_foreign_history_check_real_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let marker = *b"foreign-queued!!";
+    let Some((_worker, path, state, target, _params)) = taken_over_elsewhere(marker) else {
+        return;
+    };
+    let store = state.store.as_ref().unwrap();
+    let jobs = std::sync::Arc::new(AtomicUsize::new(0));
+    let mut scheduler = SessionWriterScheduler::default();
+    scheduler.before_verification = Some({
+        let jobs = std::sync::Arc::clone(&jobs);
+        std::sync::Arc::new(move || {
+            jobs.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    let row = store.get_lease_state(marker).unwrap().unwrap();
+    assert_eq!(
+        (row.state, store.lease_loss_cause(marker).unwrap()),
+        (
+            engram_store::LeaseState::LocalOnly,
+            Some(engram_store::LeaseLossCause::ForeignHolder)
+        ),
+        "the pass records the foreign-holder loss"
+    );
+    assert!(
+        state.session_lane_for(marker).has_queued_verification(),
+        "the foreign history check waits on the lane for the queue"
+    );
+    assert_eq!(jobs.load(Ordering::SeqCst), 0, "no job ran in the upload");
+
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert_eq!(jobs.load(Ordering::SeqCst), 1, "the queue runs the check");
+    assert!(!state.session_lane_for(marker).has_queued_verification());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// When the lease row changes between the signed read and the guarded loss
+/// record, the scheduled pass records nothing and queues nothing; the row is
+/// left as the concurrent change wrote it, for the next recovery to handle.
+#[test]
+fn a_changed_row_leaves_the_foreign_loss_to_recovery_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let marker = *b"foreign-changed!";
+    let Some((_worker, path, state, target, _params)) = taken_over_elsewhere(marker) else {
+        return;
+    };
+    let store = state.store.as_ref().unwrap();
+    let mut changed = store.get_lease_state(marker).unwrap().unwrap();
+    changed.renewal_deadline_unix_ms = Some(changed.renewal_deadline_unix_ms.unwrap_or(0) + 1);
+    let changed_deadline = changed.renewal_deadline_unix_ms;
+    let racing = state.store.as_ref().unwrap().clone();
+    BEFORE_FOREIGN_LOSS_RECORD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || racing.put_lease_state(&changed).unwrap()))
+    });
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert!(
+        BEFORE_FOREIGN_LOSS_RECORD.with(|hook| hook.borrow().is_none()),
+        "the pass reached the guarded loss record"
+    );
+    assert!(!state.session_lane_for(marker).has_queued_verification());
+    let row = store.get_lease_state(marker).unwrap().unwrap();
+    assert_eq!(
+        (row.state, row.renewal_deadline_unix_ms),
+        (engram_store::LeaseState::Active, changed_deadline),
+        "the concurrent change stands"
+    );
+    assert_eq!(store.lease_loss_cause(marker).unwrap(), None);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}

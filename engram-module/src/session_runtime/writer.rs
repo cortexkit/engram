@@ -15,6 +15,15 @@ pub(crate) struct SessionBackupStatus {
 
 const STALE_CAS_CONTEXT: &str = "stale_cas_context";
 
+#[cfg(test)]
+thread_local! {
+    /// Runs in a scheduled pass after the signed read that establishes a
+    /// foreign takeover and before the loss is recorded, so a test can change
+    /// the lease row in between.
+    pub(crate) static BEFORE_FOREIGN_LOSS_RECORD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn update_writer_retry(
     store: &engram_store::EngramStore,
     session_ref: [u8; 16],
@@ -202,7 +211,26 @@ impl EngramState {
         force_fold: bool,
         store: &engram_store::EngramStore,
     ) -> Result<session::WriterOutcome, (String, String)> {
-        self.run_session_writer_pass(target, ks, session_ref, force_fold, store)
+        self.run_session_writer_pass(target, ks, session_ref, force_fold, store, None)
+            .inspect_err(|(code, reason)| {
+                self.log_session_writer_failure(session_ref, code, reason)
+            })
+    }
+
+    /// A pass the writer scheduler runs in an upload job, holding `lane`. If
+    /// the container turns out to be held by another computer, the check of
+    /// that computer's history goes to the verification queue instead of
+    /// running in this upload slot.
+    pub(crate) fn drive_scheduled_session_writer(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        force_fold: bool,
+        store: &engram_store::EngramStore,
+        lane: &super::lane::UploadGuard<'_>,
+    ) -> Result<session::WriterOutcome, (String, String)> {
+        self.run_session_writer_pass(target, ks, session_ref, force_fold, store, Some(lane))
             .inspect_err(|(code, reason)| {
                 self.log_session_writer_failure(session_ref, code, reason)
             })
@@ -215,6 +243,7 @@ impl EngramState {
         session_ref: [u8; 16],
         force_fold: bool,
         store: &engram_store::EngramStore,
+        scheduled_lane: Option<&super::lane::UploadGuard<'_>>,
     ) -> Result<session::WriterOutcome, (String, String)> {
         // Session uploads wait for an unfinished backup wipe, as publication
         // does: a resumed wipe may still clear this device's session state,
@@ -270,7 +299,12 @@ impl EngramState {
                     .invalidate(session_ref);
                 if code == "lease_held_elsewhere" {
                     self.note_session_held_elsewhere(session_ref);
-                    self.verify_foreign_session(target, ks, session_ref)?;
+                    match scheduled_lane {
+                        Some(lane) => {
+                            self.queue_foreign_verification(target, ks, session_ref, store, lane)
+                        }
+                        None => self.verify_foreign_session(target, ks, session_ref)?,
+                    }
                 }
                 if previous_retry.is_some() {
                     update_writer_retry(store, session_ref, None).map_err(|error| {
@@ -385,6 +419,56 @@ impl EngramState {
             }
         }
         result
+    }
+
+    /// After a scheduled pass learns that another computer took the
+    /// container over, record the loss from a signed read, as a failed lease
+    /// renewal does, and queue the check of that computer's history on the
+    /// lane for the verification queue. The queued check runs only for a
+    /// recorded foreign-holder loss. If the read fails, the lease has merely
+    /// expired, or the row changed meanwhile, nothing is queued: the next
+    /// recovery reads the lease again and handles the loss itself.
+    fn queue_foreign_verification(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+        lane: &super::lane::UploadGuard<'_>,
+    ) {
+        use session::lease_driver::LeaseTransport;
+        let Ok(Some(row)) = store.get_lease_state(session_ref) else {
+            return;
+        };
+        if !matches!(
+            row.state,
+            engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
+        ) {
+            return;
+        }
+        let mut transport = session::lease_driver::CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref,
+            holder: ks.device_pseudonym,
+        };
+        let Ok(read) = transport.signed_read(session_ref) else {
+            return;
+        };
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_FOREIGN_LOSS_RECORD.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+        let foreign = read.unexpired && read.holder != ks.device_pseudonym;
+        if (!read.unexpired || read.holder != ks.device_pseudonym)
+            && matches!(
+                store.record_cut_lease_loss(&row, read.term, read.token_hash, foreign),
+                Ok(true)
+            )
+            && foreign
+        {
+            lane.queue_verification(super::lane::DoorVerification::ForeignHolder);
+        }
     }
 
     fn finish_session_writer_pass(

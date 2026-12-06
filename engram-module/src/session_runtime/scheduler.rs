@@ -1845,7 +1845,7 @@ impl EngramState {
         session_ref: [u8; 16],
     ) {
         let lane = self.session_lane_for(session_ref);
-        let _lane = match lane.try_lock() {
+        let guard = match lane.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return,
             Err(std::sync::TryLockError::Poisoned(error)) => {
@@ -1879,7 +1879,7 @@ impl EngramState {
             return;
         };
         if let Err((code, detail)) =
-            self.drive_session_writer_in_store(target, ks, session_ref, force_fold, store)
+            self.drive_scheduled_session_writer(target, ks, session_ref, force_fold, store, &guard)
         {
             self.log_session_recovery_failure(session_ref, &format!("writer: {code}: {detail}"));
         } else if let Err(reason) =
