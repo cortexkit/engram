@@ -372,7 +372,7 @@ impl EngramState {
         result
     }
 
-    /// Sync the persisted control head up to the cloud's after the Worker
+    /// Sync the persisted control head to the cloud's current head after the Worker
     /// refused a renewal mint at the old one, and return the synced
     /// enrollment. Only a `device_not_enrolled` refusal of the sync keeps its
     /// own identity; any other failure reads as a transport problem, so the
