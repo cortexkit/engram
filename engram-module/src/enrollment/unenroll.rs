@@ -58,8 +58,10 @@ impl EngramState {
             ("account_still_live".into(), "This computer is still enrolled, or its removal has not been verified. If another computer removed it, retry with a fresh account sign-in.".into())
         };
         if !enrollment.cloud_purged {
-            // A removed device can no longer mint a worker token. The read-only
-            // account credential lets us verify the history without its old key.
+            // A removed device can no longer mint a worker token (the short-lived
+            // device sign-in used for routine cloud calls), because the account
+            // no longer lists its key. The person's account sign-in can still read
+            // the history, so we verify the removal with that instead.
             let target = self
                 .cloud_target_for_publish(params)?
                 .filter(|target| !target.jwt.is_empty())
