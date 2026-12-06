@@ -106,8 +106,8 @@ fn challenge(
         .unwrap()
 }
 
-/// The device's whole sealed sync from `source`, as the daemon runs it:
-/// challenge, signed request, and the opened state view's control head.
+/// The device's whole sealed sync from `source`: challenge, signed request,
+/// and the opened state view's control head.
 fn device_sync(
     worker: &WorkerHarness,
     account: [u8; 16],

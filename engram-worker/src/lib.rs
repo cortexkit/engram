@@ -1234,8 +1234,8 @@ async fn forward_to_account_do(
     };
     if unauthenticated_sync {
         // This isolate-local abuse bound is separate from account admission:
-        // it stops a source before DO/SQL work without consuming any enrolled
-        // device's per-account capacity.
+        // it stops a source before any account-object or SQL work, without
+        // consuming any enrolled device's per-account capacity.
         let source = sync_source(&req)?;
         let challenge = route == "sync-challenge";
         if source.is_some_and(|source| {

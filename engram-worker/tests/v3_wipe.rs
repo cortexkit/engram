@@ -235,10 +235,11 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     let h = harness();
     // The warm 18-read path covers the checks that the calling device is
     // enrolled (its roster membership, one row per enrolled device, checked on
-    // reads as well as writes so a removed device's unexpired token reads
-    // nothing) and that the account is not purging and is still the same
-    // incarnation (a random id per account life, so a request that started
-    // before a purge and re-creation cannot write into the new account); the
+    // reads as well as writes, so a removed device's unexpired token is
+    // refused instead of reading account data) and that the account is not
+    // purging and is still the same incarnation (a random id per account life,
+    // so a request that started before a purge and re-creation cannot write
+    // into the new account); the
     // state registers, roster, control head and pending reseed acknowledgments;
     // and bookkeeping plus alarm rearming. Bookkeeping reads one account
     // snapshot; alarm rearm rechecks the incarnation after reading runtime
