@@ -1066,6 +1066,9 @@ pub struct InstallOutcome {
     pub retained_unconsented_data: Option<RetainedUnconsentedData>,
     /// The entry is committed, but boot must retry retiring its undo data.
     pub cleanup_error: Option<String>,
+    /// The directory holding this entry's kept pre-restore copy, under the
+    /// entry's key, when one was kept.
+    pub pre_restore_copy: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2109,13 +2112,14 @@ impl RestoreRun<'_> {
         // finished by recovery if it is interrupted.
         record(RestoreState::Committed, journal)?;
         Ok(match self.finish_commit(entry_id, consented_plan) {
-            Ok(retained_unconsented_data) => InstallOutcome {
-                retained_unconsented_data,
+            Ok(retention) => InstallOutcome {
+                retained_unconsented_data: retention.unconsented,
                 cleanup_error: None,
+                pre_restore_copy: retention.pre_restore_copy,
             },
             Err(error) => InstallOutcome {
-                retained_unconsented_data: None,
                 cleanup_error: Some(format!("{:?}", error.into_error())),
+                ..InstallOutcome::default()
             },
         })
     }

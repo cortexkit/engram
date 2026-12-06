@@ -20,6 +20,17 @@ enum Action {
     RollBackSwap,
 }
 
+/// What retiring a committed entry's undo tree kept, and where.
+#[derive(Default)]
+pub(super) struct CommitRetention {
+    /// Displaced content kept outside the consented retention.
+    pub(super) unconsented: Option<RetainedUnconsentedData>,
+    /// The directory that now holds the entry's consented pre-restore copy,
+    /// under the entry's key. It differs from the configured backup directory
+    /// when a cross-mount rename fell back to the target-local scratch.
+    pub(super) pre_restore_copy: Option<PathBuf>,
+}
+
 impl RestoreRun<'_> {
     /// Retire the undo tree for a committed entry. Configured backups retain it
     /// unconditionally. Without normal retention, delete it only when every
@@ -33,7 +44,7 @@ impl RestoreRun<'_> {
         &self,
         entry_id: &str,
         consented_plan: &[PlannedChange],
-    ) -> Result<Option<RetainedUnconsentedData>, CommitCleanupError> {
+    ) -> Result<CommitRetention, CommitCleanupError> {
         let undo = self.undo_root(entry_id)?;
         // Boot recovery has not passed the install guard. Check the parked
         // tree's whole path before reading, retiring, or renaming anything.
@@ -55,7 +66,7 @@ impl RestoreRun<'_> {
             // A crash can retire undo before removing its separate absence
             // marker. Committed recovery must finish that bookkeeping as well.
             self.try_clear_absence_marker(entry_id)?;
-            return Ok(None);
+            return Ok(CommitRetention::default());
         };
         if self.original_was_absent(entry_id)? {
             if fs::read_dir(&undo)?.next().transpose()?.is_some() {
@@ -63,15 +74,24 @@ impl RestoreRun<'_> {
             }
             retire_committed_undo(&undo).map_err(CommitCleanupError::retire)?;
             self.try_clear_absence_marker(entry_id)?;
-            return Ok(None);
+            return Ok(CommitRetention::default());
         }
         if let Some(dir) = &self.backup_dir(entry_id, false) {
             let retained = self.retain_committed_undo(entry_id, &undo, dir, false)?;
-            return Ok((retained == undo).then(|| RetainedUnconsentedData {
-                entry_id: entry_id.into(),
-                path: retained,
-                unconsented_paths: Vec::new(),
-            }));
+            if retained == undo {
+                return Ok(CommitRetention {
+                    unconsented: Some(RetainedUnconsentedData {
+                        entry_id: entry_id.into(),
+                        path: retained,
+                        unconsented_paths: Vec::new(),
+                    }),
+                    pre_restore_copy: None,
+                });
+            }
+            return Ok(CommitRetention {
+                unconsented: None,
+                pre_restore_copy: retained.parent().map(Path::to_path_buf),
+            });
         }
 
         // If the plan recorded no displaced nodes, try removing an empty undo
@@ -86,7 +106,7 @@ impl RestoreRun<'_> {
                 .any(|change| change.entry_id == entry_id && change.target_fingerprint.is_some())
         {
             match fs::remove_dir(&undo) {
-                Ok(()) => return Ok(None),
+                Ok(()) => return Ok(CommitRetention::default()),
                 Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
                 Err(error) => return Err(CommitCleanupError::retire(error)),
             }
@@ -115,7 +135,7 @@ impl RestoreRun<'_> {
                 retire_committed_undo(&retiring)
             };
             publish_and_retire().map_err(CommitCleanupError::retire)?;
-            return Ok(None);
+            return Ok(CommitRetention::default());
         }
 
         let retained = if let Some(dir) = &self.backup_dir(entry_id, true) {
@@ -123,11 +143,14 @@ impl RestoreRun<'_> {
         } else {
             undo
         };
-        Ok(Some(RetainedUnconsentedData {
-            entry_id: entry_id.to_string(),
-            path: retained,
-            unconsented_paths,
-        }))
+        Ok(CommitRetention {
+            unconsented: Some(RetainedUnconsentedData {
+                entry_id: entry_id.to_string(),
+                path: retained,
+                unconsented_paths,
+            }),
+            pre_restore_copy: None,
+        })
     }
 
     pub(super) fn sibling_backup_dir(&self, entry_id: &str, safety: bool) -> PathBuf {
@@ -178,6 +201,10 @@ impl RestoreRun<'_> {
                     if metadata(undo)?.is_none() {
                         return Err(CommitCleanupError::retire(error));
                     }
+                    // Leave no empty configured directory that reads as the
+                    // place of a copy that went to the fallback instead. A
+                    // directory another entry already used is not empty.
+                    let _ = fs::remove_dir(dir);
                     dir = &fallback;
                 }
                 Err(error) => return Err(CommitCleanupError::retire(error)),
@@ -228,8 +255,11 @@ impl RestoreRun<'_> {
                         }
                     }
                     Committed => match self.finish_commit(&entry_id, plan) {
-                        Ok(Some(retained)) => outcome.retained_unconsented_data.push(retained),
-                        Ok(None) => {}
+                        Ok(CommitRetention {
+                            unconsented: Some(retained),
+                            ..
+                        }) => outcome.retained_unconsented_data.push(retained),
+                        Ok(_) => {}
                         Err(CommitCleanupError::Retire(error)) if abandon_temp => {
                             outcome
                                 .cleanup_pending

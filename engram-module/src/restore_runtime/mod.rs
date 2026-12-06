@@ -1056,6 +1056,7 @@ impl EngramState {
         let mut installed = Vec::new();
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
+        let mut kept_copies = std::collections::BTreeMap::new();
         for entry in &entries {
             // Final verification leaves the scratch guards armed to reclaim
             // prepared plaintext on refusal. Once verification passes, the
@@ -1129,6 +1130,9 @@ impl EngramState {
                 self.record_restore_cleanup_pending(&restore_hex, &entry.entry_id, &error);
                 cleanup_pending.push(entry.entry_id.clone());
             }
+            if let Some(copy) = outcome.pre_restore_copy {
+                kept_copies.insert(entry.entry_id.clone(), copy);
+            }
             installed.push(entry.entry_id.clone());
         }
         // Keep the work directory available for boot recovery when undo is
@@ -1144,10 +1148,17 @@ impl EngramState {
             }
         }
 
+        // Name the directory a copy actually went to: a cross-mount rename can
+        // fall back from the configured directory to the target-local scratch.
         let backup_locations: std::collections::BTreeMap<_, _> = run
             .targets
             .keys()
-            .filter_map(|id| run.backup_dir(id, false).map(|dir| (id.clone(), dir)))
+            .filter_map(|id| {
+                kept_copies
+                    .remove(id)
+                    .or_else(|| run.backup_dir(id, false))
+                    .map(|dir| (id.clone(), dir))
+            })
             .collect();
         self.sweep_restore_retention(unix_now_secs())
             .log("restore completion");

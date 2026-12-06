@@ -61,7 +61,14 @@ fn retention_rename_exdev(recovering: bool) {
         fault(libc::EXDEV);
         let outcome = run.install_entry("m", &plan, &mut journal, &|_| Ok(()));
         crate::restore_fs::set_fault(None);
-        assert!(outcome.unwrap().cleanup_error.is_none());
+        let outcome = outcome.unwrap();
+        assert!(outcome.cleanup_error.is_none());
+        // The reported location is where the copy went, not the configured
+        // directory the rename could not reach.
+        assert_eq!(
+            outcome.pre_restore_copy,
+            Some(scratch.join("restore-backups"))
+        );
     }
     assert_eq!(journal.0["m"], RestoreState::Committed);
     assert_eq!(fs::read(live.join("new")).unwrap(), b"replacement");
@@ -70,7 +77,10 @@ fn retention_rename_exdev(recovering: bool) {
         b"original"
     );
     assert!(!undo.exists());
-    assert!(!configured.join("m").exists());
+    assert!(
+        !configured.exists(),
+        "no empty configured directory is left to name a copy kept elsewhere"
+    );
     fs::remove_dir_all(work).unwrap();
 }
 
