@@ -415,3 +415,36 @@ fn removed_device_token_is_refused_on_account_reads() {
         "the account sign-in still reads the chain"
     );
 }
+
+/// Object reads need a device worker token, like every other backup read.
+#[test]
+fn object_read_needs_a_device_worker_token() {
+    let Some(worker) = runtime() else { return };
+    let account = [0xc5; 16];
+    let device = SigningKey::from_bytes(&[0x71; 32]);
+    let (client, _) = enroll(&worker, account, &device);
+    let url = format!(
+        "{}/o/{}",
+        worker.base_url(),
+        "0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(
+        code(
+            http()
+                .get(&url)
+                .bearer_auth(client.account_jwt())
+                .send()
+                .unwrap()
+        ),
+        (403, "device_token_required".into()),
+        "the account sign-in cannot read objects"
+    );
+    let (status, _) = code(
+        http()
+            .get(&url)
+            .bearer_auth(client.worker_token().unwrap())
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(status, 404, "a device token reaches the object store");
+}

@@ -105,7 +105,7 @@ Worker.
   `genesis_create` and the unsigned `quota_set` stay account-JWT only, so an
   enrolled machine never needs a login for its own signed acts. Account JWTs
    are refused on publish, roster, restore, session, generations, purge,
-   and session-index, which need a device worker token. `/chain` admits
+   session-index and object GET, which need a device worker token. `/chain` admits
    both, because a machine recovering after losing every device has only the
    account JWT. The edge forwards the device pseudonym only from a verified
    worker token. The account object checks that device’s roster membership on

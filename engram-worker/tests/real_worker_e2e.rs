@@ -3413,7 +3413,12 @@ fn pinned_object_get(
         .map_err(|e| e.to_string())?;
     send_http(
         http.get(format!("{}/o/{}", harness.base_url(), hex(object_id)))
-            .bearer_auth(account.client.account_jwt())
+            .bearer_auth(
+                account
+                    .client
+                    .worker_token()
+                    .ok_or("worker token missing")?,
+            )
             .header("x-engram-restore-pin", hex(pin)),
     )
 }
@@ -6754,7 +6759,12 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
         ] {
             let mut get = http
                 .get(format!("{}/o/{}", harness.base_url(), hex(&chunk.id)))
-                .bearer_auth(uploads.client.account_jwt());
+                .bearer_auth(
+                    uploads
+                        .client
+                        .worker_token()
+                        .ok_or("worker token missing")?,
+                );
             if let Some(pin) = header {
                 get = get.header("x-engram-restore-pin", hex(&pin));
             }
