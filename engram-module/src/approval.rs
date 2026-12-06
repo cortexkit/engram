@@ -126,7 +126,7 @@ pub(crate) fn prepare_call(
     if method == UNENROLL_OP {
         let plan = prepare_unenroll(state, params)?;
         return Ok(PreparedApproval {
-            summary: Some(summary(plan.description().into())?),
+            summary: Some(summary(plan.description())?),
             release: None,
             revoke: None,
             unenroll: Some(plan),
@@ -274,7 +274,7 @@ pub(crate) fn prepare(
     params: &Value,
 ) -> Result<Option<String>, Refusal> {
     if method == UNENROLL_OP {
-        return summary(prepare_unenroll(state, params)?.description().into()).map(Some);
+        return summary(prepare_unenroll(state, params)?.description()).map(Some);
     }
     let effect = describe(state, method, params)?;
     if effect.is_none() {

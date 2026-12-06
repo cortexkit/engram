@@ -8,6 +8,9 @@ pub(crate) struct UnenrollPlan {
     keyset_id: [u8; 16],
     device: Option<[u8; 16]>,
     account_stays_live: bool,
+    /// Generations staged on this computer and not yet uploaded, which
+    /// unenrolling deletes with the rest of the staging folder.
+    staged_unpublished: u64,
 }
 
 impl UnenrollPlan {
@@ -17,14 +20,24 @@ impl UnenrollPlan {
             keyset_id: marker.keyset_id,
             device: None,
             account_stays_live: false,
+            // The interrupted unenroll already cleared the store and the
+            // staging folder before it wrote the erasure marker.
+            staged_unpublished: 0,
         }
     }
 
-    pub(crate) fn description(&self) -> &'static str {
+    /// The confirmation prompt. It names the staged backups that unenrolling
+    /// deletes, which are the only copy of work that has not reached the cloud.
+    pub(crate) fn description(&self) -> String {
+        let staged = match self.staged_unpublished {
+            0 => "any staged backups".to_owned(),
+            1 => "its 1 staged backup".to_owned(),
+            count => format!("its {count} staged backups"),
+        };
         if self.account_stays_live {
-            "remove this computer's local engram enrollment; the account stays live and local session data is kept"
+            format!("remove this computer's local engram enrollment and delete {staged} not yet uploaded; the account stays live and local session data is kept")
         } else {
-            "erase this computer's local engram enrollment and keys; local session data is kept"
+            format!("erase this computer's local engram enrollment and keys and delete {staged} not yet uploaded; local session data is kept")
         }
     }
 
@@ -104,11 +117,18 @@ impl EngramState {
                 return Err(still_live());
             }
         }
+        let staged_unpublished = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?
+            .unpublished_count()
+            .map_err(store_error)?;
         Ok(UnenrollPlan {
             account_id: enrollment.account_id,
             keyset_id: enrollment.keyset_id,
             device: Some(enrollment.device_pseudonym),
             account_stays_live: !enrollment.cloud_purged,
+            staged_unpublished,
         })
     }
 
@@ -128,5 +148,39 @@ impl EngramState {
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
         self.unenroll_candidate(file, params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every unenroll prompt must pass the daemon's check: at most 200
+    /// printable ASCII characters, including the largest staged count.
+    #[test]
+    fn every_unenroll_prompt_fits_the_confirmation_limit() {
+        let marker = ErasureMarker {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+        };
+        let mut plans = vec![UnenrollPlan::resuming(&marker)];
+        for account_stays_live in [true, false] {
+            for staged_unpublished in [0, 1, 2, u64::MAX] {
+                plans.push(UnenrollPlan {
+                    account_id: [1; 16],
+                    keyset_id: [2; 16],
+                    device: Some([3; 16]),
+                    account_stays_live,
+                    staged_unpublished,
+                });
+            }
+        }
+        for plan in plans {
+            let prompt = plan.description();
+            assert!(prompt.contains("not yet uploaded"), "{prompt}");
+            crate::operator_confirm::summary(prompt.clone()).unwrap_or_else(|refusal| {
+                panic!("{prompt:?} ({} chars): {refusal:?}", prompt.len())
+            });
+        }
     }
 }

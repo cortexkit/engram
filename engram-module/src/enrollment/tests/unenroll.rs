@@ -15,6 +15,42 @@ fn confirmed() -> serde_json::Value {
     json!({"confirmPhrase": "delete my local engram enrollment"})
 }
 
+/// The prompt says that staged backups not yet uploaded are deleted, and how
+/// many, because unenrolling removes the staging folder with them.
+#[test]
+fn unenroll_prompt_counts_the_staged_backups_it_deletes() {
+    let _slot = kdf();
+    let (path, state, source, descriptor) = crate::test_support::backup_test_fixture();
+    for _ in 0..2 {
+        state
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+    }
+    assert_eq!(
+        state.store.as_ref().unwrap().unpublished_count().unwrap(),
+        2
+    );
+    state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .mark_cloud_purged()
+        .unwrap();
+    let prompt = crate::approval::prepare(&state, "engram.unenroll", &confirmed())
+        .unwrap()
+        .unwrap();
+    assert!(
+        prompt.contains("its 2 staged backups not yet uploaded"),
+        "{prompt}"
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn removed_device_can_unenroll_and_request_to_rejoin_real_worker() {
     let _slot = kdf();
