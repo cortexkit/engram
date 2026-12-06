@@ -812,16 +812,49 @@ thread_local! {
 }
 
 /// The cloud target this device would probe, or `None` when no cloud is
-/// configured.
-fn plane_target(
-    state: &EngramState,
-    ks: &crate::keystore::Keystore,
-) -> Option<crate::cloud::CloudTarget> {
+/// configured. It carries no credentials: the plane version is read from the
+/// Worker's public `/health`, which needs no sign-in.
+fn plane_target(state: &EngramState) -> Option<crate::cloud::CloudTarget> {
     #[cfg(test)]
     if let Some(target) = TEST_CLOUD.with(|c| c.borrow().as_ref().map(|c| c().0)) {
         return Some(target);
     }
-    state.cloud_worker_target(&Value::Null, ks, state.keystore.as_ref())
+    state.cloud_target(&Value::Null)
+}
+
+/// Worker URLs whose `/health` has already reported a plane that enables
+/// session retention, with the version reported. The plane is never lowered,
+/// so one such answer stands for the rest of the process.
+static RETENTION_PLANE_CONFIRMED: std::sync::Mutex<Vec<(String, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn confirmed_retention_plane(base_url: &str) -> Option<u64> {
+    RETENTION_PLANE_CONFIRMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find_map(|(url, version)| (url == base_url).then_some(*version))
+}
+
+/// Ask the Worker for its plane version once. A door caller is waiting, and
+/// when the Worker cannot be reached the local mirror can still answer, so a
+/// lost connection is not retried here.
+fn probe_retention_plane(
+    target: &crate::cloud::CloudTarget,
+) -> std::result::Result<u64, crate::cloud::CloudError> {
+    if let Some(version) = confirmed_retention_plane(&target.base_url) {
+        return Ok(version);
+    }
+    let version = target.cloud_plane_version_once()?;
+    if engram_core::session_plane::require_session_retention_plane(version).is_ok() {
+        let mut confirmed = RETENTION_PLANE_CONFIRMED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !confirmed.iter().any(|(url, _)| *url == target.base_url) {
+            confirmed.push((target.base_url.clone(), version));
+        }
+    }
+    Ok(version)
 }
 
 /// The cloud plane version that gates `session.checkpoint` and `session.trim`.
@@ -837,8 +870,8 @@ fn retention_plane(
     store: &engram_store::EngramStore,
     session_ref: [u8; 16],
 ) -> Result<u64> {
-    let ks = checked_enrollment(state)?.ok_or_else(|| refusal("cloud_backup_off"))?;
-    let version = match plane_target(state, &ks).map(|t| t.ensure_cloud_plane_version()) {
+    checked_enrollment(state)?.ok_or_else(|| refusal("cloud_backup_off"))?;
+    let version = match plane_target(state).map(|target| probe_retention_plane(&target)) {
         Some(Ok(version)) => version,
         Some(Err(crate::cloud::CloudError::CloudPlaneVersionMismatch { found })) => {
             found.unwrap_or(0)
@@ -3594,6 +3627,87 @@ mod tests {
         assert_eq!(code(trim(4)), "cut_pending_handoff");
         store.start_cut_handoff([7; 16]).unwrap();
         assert_eq!(code(trim(4)), "container_handed_off");
+    }
+
+    /// The plane version is public, so checkpoint and trim read it without a
+    /// worker token, and a Worker that has reported plane 3 is not asked again.
+    #[test]
+    fn checkpoint_and_trim_read_the_plane_without_signing_in() {
+        let (_dir, state) = fixture();
+        let id = [25; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"aaaa");
+        admit(&state, id, S, 4, b"bbbb");
+        let server = crate::cloud::object_test_server::Server::new();
+        report_plane(&server, 3);
+        // The configured Worker, not the stand-in: this is the production path.
+        state.settings.test_worker_url(&server.target.base_url);
+        assert_eq!(
+            execute(
+                &state,
+                S,
+                CHECKPOINT,
+                &json!({"sessionRef":crate::hex16(&id),"start":4,"end":8}),
+            )
+            .unwrap(),
+            json!({"start":4,"end":8})
+        );
+        let error = execute(
+            &state,
+            S,
+            TRIM,
+            &json!({"sessionRef":crate::hex16(&id),"floor":4}),
+        )
+        .unwrap_err();
+        assert_eq!(documented_code(TRIM, error), "trim_unavailable_legacy");
+        let requests = server.requests.lock().unwrap().clone();
+        assert!(
+            !requests.iter().any(|(_, path, _)| path.ends_with("/auth")),
+            "checkpoint or trim minted a worker token: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| method == "GET" && path == "/health")
+                .count(),
+            1,
+            "plane 3 is read once per process: {requests:?}"
+        );
+    }
+
+    /// With the configured Worker unreachable, trim answers from the local
+    /// mirror after one connection attempt, not after a retried token mint.
+    #[test]
+    fn an_offline_trim_answers_from_the_mirror_after_one_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, state) = fixture();
+        let id = [26; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"aaaa");
+        admit(&state, id, S, 4, b"bbbb");
+        mirror(&state, id, 1, vec![signed_stream(T, b"", 0)]);
+        // A Worker address that accepts connections and closes them at once,
+        // as an unreachable network does to every attempt.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        state.settings.test_worker_url(&format!("http://{address}"));
+        let error = execute(
+            &state,
+            S,
+            TRIM,
+            &json!({"sessionRef":crate::hex16(&id),"floor":4}),
+        )
+        .unwrap_err();
+        assert_eq!(documented_code(TRIM, error), "trim_checkpoint_unknown");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[test]

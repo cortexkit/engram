@@ -639,21 +639,26 @@ impl CloudTarget {
     /// mutation. `/health` is deliberately unauthenticated, so this check does
     /// not need to mutate cloud state merely to learn whether mutation is safe.
     pub fn ensure_cloud_plane_version(&self) -> Result<u64, CloudError> {
+        let reply = retrying("health read", || self.health_reply())?;
+        cloud_plane_version(&reply)
+    }
+
+    /// One `/health` read with no retry, for a caller that has a local answer
+    /// to fall back on and should not wait through the transport backoff.
+    pub fn cloud_plane_version_once(&self) -> Result<u64, CloudError> {
+        let reply = self
+            .health_reply()
+            .map_err(AttemptError::into_cloud_error)?;
+        cloud_plane_version(&reply)
+    }
+
+    fn health_reply(&self) -> Result<HttpReply, AttemptError> {
         let url = format!("{}/health", self.base_url);
-        let reply = retrying("health read", || {
-            let reply = exchange(self.client().get(&url))?;
-            if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-            }
-            Ok(reply)
-        })?;
-        let body: serde_json::Value = serde_json::from_slice(&reply.body)
-            .map_err(|_| CloudError::CloudPlaneVersionMismatch { found: None })?;
-        let found = body.get("version").and_then(serde_json::Value::as_u64);
-        match found {
-            Some(version) if version >= MIN_CLOUD_PLANE_VERSION => Ok(version),
-            found => Err(CloudError::CloudPlaneVersionMismatch { found }),
+        let reply = exchange(self.client().get(&url))?;
+        if reply.status != 200 {
+            return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
         }
+        Ok(reply)
     }
 
     /// Probe at the point of a retention operation, rather than caching a
@@ -2544,6 +2549,18 @@ impl HttpReply {
     /// The body as an error detail, bounded like every error body.
     fn error_text(&self) -> String {
         bounded_error_text(self.text())
+    }
+}
+
+/// The cloud plane version a `/health` reply reports, refused below the
+/// version this client needs.
+fn cloud_plane_version(reply: &HttpReply) -> Result<u64, CloudError> {
+    let body: serde_json::Value = serde_json::from_slice(&reply.body)
+        .map_err(|_| CloudError::CloudPlaneVersionMismatch { found: None })?;
+    let found = body.get("version").and_then(serde_json::Value::as_u64);
+    match found {
+        Some(version) if version >= MIN_CLOUD_PLANE_VERSION => Ok(version),
+        found => Err(CloudError::CloudPlaneVersionMismatch { found }),
     }
 }
 
