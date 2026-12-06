@@ -245,6 +245,9 @@ pub(crate) async fn session_scheduler_loop(state: Arc<EngramState>) {
 
 pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
     let mut ticker = tokio::time::interval(SESSION_WRITER_INTERVAL);
+    // A tick can run long. Catching up on the ticks it missed would only
+    // repeat the same scan back to back.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
     let mut retry_at = None;
     loop {
@@ -959,14 +962,17 @@ impl EngramState {
         }
     }
 
+    /// Bind containers held under local authority. Returns whether it handed
+    /// any session's verification to the recovery step.
     fn bind_locally_held_sessions(
         &self,
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
         store: &engram_store::EngramStore,
         scheduler: &mut SessionWriterScheduler,
-    ) -> Result<(), (String, String)> {
+    ) -> Result<bool, (String, String)> {
         let now = session_wall_now_ms();
+        let mut handed_to_verification = false;
         let held = store.locally_held_containers().map_err(store_error)?;
         scheduler
             .hub_retry_delay_ms
@@ -983,14 +989,14 @@ impl EngramState {
             // A clear may have run since the tick took its enrollment and
             // local-authority snapshots. Recheck before making a cloud call.
             let Some(current) = self.enrollment_checked()?.filter(|ks| !ks.cloud_purged) else {
-                return Ok(());
+                return Ok(handed_to_verification);
             };
             if current.account_id != ks.account_id
                 || current.device_pseudonym != ks.device_pseudonym
                 || current.control_head != ks.control_head
                 || store.backup_wipe_unfinished().map_err(store_error)?
             {
-                return Ok(());
+                return Ok(handed_to_verification);
             }
             if store
                 .session_cut_fence(session)
@@ -1014,12 +1020,31 @@ impl EngramState {
                     continue;
                 }
                 // The door asks the participant to retry even when its slow
-                // path successfully acquired and verified the lease.
+                // path successfully acquired the lease. Any verification the
+                // acquisition needs goes onto this lane for the recovery step
+                // below to run as a job: a history walk here would hold every
+                // other session's work for as long as it took.
                 let result = {
                     let _verification = lane.begin_verification();
-                    session_door::require_writable_lease(self, session, Some(target.clone()))
+                    session_door::bind_held_lease(self, session, target.clone(), &lane)
                 };
                 if !active().map_err(store_error)? {
+                    if lane.queued_verification().is_some()
+                        || store
+                            .get_lease_state(session)
+                            .map_err(store_error)?
+                            .is_some_and(|row| {
+                                row.state == engram_store::LeaseState::TakeoverVerify
+                            })
+                    {
+                        // Recovery starts the verification in this tick and
+                        // keeps its own retry deadline if it fails; a bind
+                        // deadline here would hold that job back.
+                        scheduler.retry_after.remove(&session);
+                        scheduler.hub_retry_delay_ms.remove(&session);
+                        handed_to_verification = true;
+                        continue;
+                    }
                     let waiting_for_source = result
                         .as_ref()
                         .is_err_and(|error| error["error"] == "lease_acquiring")
@@ -1062,7 +1087,7 @@ impl EngramState {
             scheduler.retry_after.remove(&session);
             scheduler.hub_retry_delay_ms.remove(&session);
         }
-        Ok(())
+        Ok(handed_to_verification)
     }
 
     fn recover_scheduled_session(
@@ -1621,10 +1646,14 @@ impl EngramState {
         if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
             return;
         }
-        if let Err((code, reason)) = self.bind_locally_held_sessions(target, &ks, store, scheduler)
-        {
-            eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
-        }
+        let handed_to_verification =
+            match self.bind_locally_held_sessions(target, &ks, store, scheduler) {
+                Ok(handed) => handed,
+                Err((code, reason)) => {
+                    eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
+                    false
+                }
+            };
         let Ok(rows) = store.session_writer_candidates() else {
             return;
         };
@@ -1696,6 +1725,15 @@ impl EngramState {
         // the sessions they verified upload now.
         spawner.settle();
         self.apply_finished_verifications(scheduler, &mut deferred);
+        if handed_to_verification {
+            // A held session whose verification has already finished can
+            // complete its bind now rather than on the next tick.
+            if let Err((code, reason)) =
+                self.bind_locally_held_sessions(target, &ks, store, scheduler)
+            {
+                eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
+            }
+        }
         let Ok(upload_store) = store.enrollment_scope() else {
             return;
         };

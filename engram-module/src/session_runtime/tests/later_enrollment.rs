@@ -1444,3 +1444,85 @@ fn hub_and_unknown_cut_reads_do_not_contact_the_worker() {
     std::fs::remove_dir_all(path).unwrap();
     std::fs::remove_dir_all(source_path).unwrap();
 }
+
+/// Binding containers held under local authority runs any history
+/// verification as a job on the verification queue, never on the writer tick:
+/// a walk on the tick would hold every other session's recovery and uploads.
+/// The verification hook blocks every job, so a tick that returns while the
+/// jobs wait proves it did not verify on its own thread.
+#[test]
+fn binding_held_sessions_verifies_through_the_queue_not_on_the_tick() {
+    use std::sync::{Arc, Condvar, Mutex};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, source_path, source, target, _params)) = held_fixture(3, [0x9a; 16]) else {
+        return;
+    };
+    let (path, receiver) = ceremony_test_state();
+    let held = [[0x9b; 16], [0x9c; 16]];
+    let store = receiver.store.as_ref().unwrap();
+    for id in held {
+        import_floor(&path, store, id, A, b"held", 3);
+    }
+    let receiver_keys = fold_scale_worker::second_device(&worker, &source);
+    install_enrollment(&receiver, &receiver_keys);
+    let receiver = Arc::new(receiver);
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut scheduler = SessionWriterScheduler::default();
+    scheduler.before_verification = Some({
+        let gate = Arc::clone(&gate);
+        Arc::new(move || {
+            let (open, changed) = &*gate;
+            let _open = changed
+                .wait_while(open.lock().unwrap(), |open| !*open)
+                .unwrap();
+        })
+    });
+    receiver.session_writer_scheduler_tick_detached(&target, &mut scheduler);
+    let store = receiver.store.as_ref().unwrap();
+    let jobs = &receiver.session_background.verification;
+    let queued: Vec<bool> = held.iter().map(|id| jobs.is_scheduled(*id)).collect();
+    let states: Vec<_> = held
+        .iter()
+        .map(|id| store.get_lease_state(*id).unwrap().map(|row| row.state))
+        .collect();
+    {
+        let (open, changed) = &*gate;
+        *open.lock().unwrap() = true;
+        changed.notify_all();
+    }
+    jobs.wait_until_idle();
+    receiver.session_background.uploads.wait_until_idle();
+    assert_eq!(
+        queued,
+        [true, true],
+        "the tick must hand each held session's verification to the queue; lease states {states:?}"
+    );
+    assert_eq!(
+        states,
+        [
+            Some(LeaseState::TakeoverVerify),
+            Some(LeaseState::TakeoverVerify)
+        ],
+        "no session may finish verifying on the tick thread"
+    );
+
+    // The queued jobs verified the sessions; the next tick completes the bind.
+    scheduler.before_verification = None;
+    receiver.session_writer_scheduler_tick(&target, &mut scheduler);
+    for id in held {
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            LeaseState::Active
+        );
+    }
+    assert!(store.locally_held_containers().unwrap().is_empty());
+    receiver.session_background.uploads.wait_until_idle();
+    drop(receiver);
+    drop(source);
+    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(source_path).unwrap();
+}

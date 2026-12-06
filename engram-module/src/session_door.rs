@@ -939,7 +939,10 @@ fn discard(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<V
 /// Acquire or resume `Inactive`, `LocalOnly` and `AcquireAmbiguous` leases;
 /// `Active` and `Uncertain` holders remain writable under live device authority. When an
 /// acquired session has a cloud token, the scheduler verifies and imports its
-/// records before allowing new appends.
+/// records before allowing new appends. Only tests call this; production code
+/// goes through `require_admit_lease` or, for the scheduler's bind,
+/// `bind_held_lease`.
+#[cfg(test)]
 pub(crate) fn require_writable_lease(
     state: &EngramState,
     session_ref: [u8; 16],
@@ -968,10 +971,25 @@ fn require_writable_using(
     }
 }
 
+/// The writer scheduler's bind of a container this computer holds locally.
+/// It holds the session's upload lane, so the door queues any verification
+/// the acquisition needs on that lane and returns `lease_acquiring`; the
+/// scheduler's recovery step then runs it as a job instead of on the tick.
+pub(crate) fn bind_held_lease(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    target: crate::cloud::CloudTarget,
+    lane: &crate::session_runtime::lane::UploadGuard<'_>,
+) -> Result<()> {
+    require_writable_using(state, session_ref, LeaseAccess::Bind(target), Some(lane))
+}
+
 enum LeaseAccess {
     CheckOnly,
     Acquire(Option<crate::cloud::CloudTarget>),
     Admit(Option<crate::cloud::CloudTarget>),
+    /// See `bind_held_lease`.
+    Bind(crate::cloud::CloudTarget),
 }
 
 enum WriteAuthority {
@@ -1024,10 +1042,14 @@ fn writable_using(
         }
         false
     };
+    // A participant's door call answers at once rather than retrying an
+    // acquisition; the scheduler's bind has no one waiting on it.
+    let retry_acquire = door_lane.is_none() || matches!(access, LeaseAccess::Bind(_));
     let (supplied, from_admit) = match access {
         LeaseAccess::CheckOnly => return Ok(None),
         LeaseAccess::Acquire(supplied) => (supplied, false),
         LeaseAccess::Admit(supplied) => (supplied, true),
+        LeaseAccess::Bind(target) => (Some(target), false),
     };
     if store.backup_wipe_unfinished().map_err(storage)? {
         return Err(refusal("lease_acquiring"));
@@ -1132,7 +1154,7 @@ fn writable_using(
     // lease term, but a released or expired lease still leaves the container
     // free. The driver records foreign_holder only for another device's
     // unexpired lease, so retry once when no such loss was recorded.
-    if door_lane.is_none()
+    if retry_acquire
         && acquired.is_err()
         && driver.state().lease == engram_core::cloud::session_lease::LeaseState::LocalOnly
         && store
