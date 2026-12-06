@@ -385,7 +385,19 @@ pub(super) fn read_id_sidecar(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 pub(super) fn decode(body: &[u8]) -> std::io::Result<Journal> {
-    let layout: Layout<Reference> = rmp_serde::from_slice(body).map_err(invalid)?;
+    // `rmp_serde::from_slice` stops after one value and ignores what follows,
+    // so read from a slice cursor and require that it is fully consumed: one
+    // journal has exactly one accepted body.
+    let mut rest = body;
+    let mut deserializer = rmp_serde::Deserializer::new(&mut rest);
+    let layout: Layout<Reference> = Deserialize::deserialize(&mut deserializer).map_err(invalid)?;
+    drop(deserializer);
+    if !rest.is_empty() {
+        return Err(invalid(format_args!(
+            "{} trailing bytes after the journal body",
+            rest.len()
+        )));
+    }
     let expand = |r: Reference| {
         layout
             .records

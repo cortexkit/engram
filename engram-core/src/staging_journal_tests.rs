@@ -359,3 +359,42 @@ fn oversized_journal_files_are_refused_without_reading_them() {
     assert!(matches!(st.resume(), Err(StageError::Io(_))));
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// An EJ03 body with bytes after its MessagePack value is refused, even when
+/// the envelope around it is sealed correctly.
+#[test]
+fn ej03_body_with_trailing_bytes_is_refused() {
+    let dir = tempdir("trailing");
+    let st = staging(dir.clone());
+    let journal = Journal {
+        module_id: "m".into(),
+        complete: true,
+        ..Default::default()
+    };
+    let object_id = [6; 16];
+    let write_ej03 = |body: &[u8]| {
+        let wire = seal(
+            st.bmk,
+            &st.ctx(object_id, ObjectType::StagingJournal),
+            &[43; 24],
+            body,
+        )
+        .unwrap();
+        let mut frame = b"EJ03".to_vec();
+        frame.extend(object_id);
+        frame.extend(wire);
+        fs::write(dir.join("journal.bin"), frame).unwrap();
+    };
+    let body = journal_codec::encode(&journal).unwrap();
+    write_ej03(&body);
+    assert_eq!(st.resume().unwrap(), journal);
+    for trailing in [&[0u8][..], &[0xc0], &body] {
+        write_ej03(&[&body[..], trailing].concat());
+        let result = st.resume();
+        assert!(
+            matches!(&result, Err(StageError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData),
+            "trailing {trailing:?} must be refused, got {result:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
