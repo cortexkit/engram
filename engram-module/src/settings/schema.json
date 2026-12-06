@@ -7,7 +7,7 @@
     "workerUrl": {
       "title": "Cloud backup address",
       "type": "string",
-      "description": "Address of the cloud backup service. Leave empty to turn cloud backup off.",
+      "description": "Address of the cloud backup service. An empty address removes the cloud target but does not unenroll this computer or waive session lease requirements.",
       "default": "",
       "x-ck-apply": "live",
       "x-ck-layers": ["user"]
@@ -39,6 +39,7 @@
           "kind": {
             "title": "Name",
             "type": "string",
+            "minLength": 1,
             "description": "Unique, nonempty restore kind name.",
             "x-ck-required": true,
             "x-ck-apply": "live",
@@ -64,6 +65,7 @@
                 "module": {
                   "title": "Module",
                   "type": "string",
+                  "minLength": 1,
                   "description": "Nonempty module identifier.",
                   "x-ck-required": true,
                   "x-ck-apply": "live",
@@ -72,6 +74,7 @@
                 "paths": {
                   "title": "Paths",
                   "type": "array",
+                  "minItems": 1,
                   "description": "Optional nonempty list of relative artifact path templates. Omit to leave paths unspecified.",
                   "x-ck-required": false,
                   "x-ck-apply": "live",
@@ -79,6 +82,7 @@
                   "items": {
                     "title": "Path",
                     "type": "string",
+                    "minLength": 1,
                     "description": "Relative artifact path template, optionally containing {id}.",
                     "x-ck-required": true,
                     "x-ck-apply": "live",
@@ -88,6 +92,7 @@
                 "source": {
                   "title": "Source path",
                   "type": "string",
+                  "minLength": 1,
                   "description": "Optional relative source path template, optionally containing {id}. Omit to leave the source unspecified.",
                   "x-ck-required": false,
                   "x-ck-apply": "live",
