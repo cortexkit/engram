@@ -101,7 +101,7 @@ pub enum RestoreState {
 #[path = "restore/read_ahead.rs"]
 mod read_ahead;
 use read_ahead::{data_requests, ReadAhead};
-pub use read_ahead::{ChunkSource, ObjectConsumer};
+pub use read_ahead::{ChunkSource, ObjectConsumer, OrderedReads};
 #[path = "restore/install_handoff.rs"]
 mod install_handoff;
 #[path = "restore/planning.rs"]
@@ -448,10 +448,11 @@ fn slice_data_piece(
 
 fn restore_bytes<T>(object: &ObjRef, result: Result<T, RestoreError>) -> Result<T, RestoreError> {
     // Restore reports unreadable and mismatched objects as corrupt, but keeps
-    // a missing-key error as is, so the caller can tell "this machine lacks
-    // the key for that object's epoch" apart from damaged data.
+    // a missing-key error and a source read failure as they are, so the caller
+    // can tell "this machine lacks the key" and "the source could not be read"
+    // apart from damaged data.
     result.map_err(|error| match error {
-        RestoreError::KeyUnavailable(_) => error,
+        RestoreError::KeyUnavailable(_) | RestoreError::ObjectReadUnavailable(_) => error,
         _ => RestoreError::ObjectCorrupt(object.object_id),
     })
 }
@@ -1065,6 +1066,9 @@ pub struct InstallOutcome {
     pub retained_unconsented_data: Option<RetainedUnconsentedData>,
     /// The entry is committed, but boot must retry retiring its undo data.
     pub cleanup_error: Option<String>,
+    /// The directory holding this entry's kept pre-restore copy, under the
+    /// entry's key, when one was kept.
+    pub pre_restore_copy: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1161,6 +1165,9 @@ struct PathFingerprint {
     digest: [u8; 32],
     bytes: u64,
     content: Option<([u8; 32], bool)>,
+    /// A real directory, not a link to one. Install gives a directory the
+    /// parked original's mode, so planning compares directories by kind.
+    directory: bool,
 }
 
 fn fingerprint_bytes(domain: &[u8], content: &[u8]) -> [u8; 32] {
@@ -1235,6 +1242,7 @@ fn fingerprint_node(
             digest: *hasher.finalize().as_bytes(),
             bytes,
             content: content.map(|hash| (*hash.finalize().as_bytes(), false)),
+            directory: false,
         });
     } else {
         // Special nodes have no readable payload. Identify their kind and mode
@@ -1259,6 +1267,7 @@ fn fingerprint_node(
         digest: fingerprint_bytes(domain, &content),
         bytes: content.len() as u64,
         content: (is_link && include_content).then(|| (*blake3::hash(&content).as_bytes(), true)),
+        directory: !is_link && metadata.is_dir(),
     })
 }
 
@@ -2036,6 +2045,7 @@ impl RestoreRun<'_> {
                     installed,
                     journal,
                 )?;
+                self.discard_rolled_back_temp(entry_id);
                 #[cfg(windows)]
                 if let RestoreError::Io(source) = &error {
                     let sharing = source.raw_os_error() == Some(32)
@@ -2102,13 +2112,14 @@ impl RestoreRun<'_> {
         // finished by recovery if it is interrupted.
         record(RestoreState::Committed, journal)?;
         Ok(match self.finish_commit(entry_id, consented_plan) {
-            Ok(retained_unconsented_data) => InstallOutcome {
-                retained_unconsented_data,
+            Ok(retention) => InstallOutcome {
+                retained_unconsented_data: retention.unconsented,
                 cleanup_error: None,
+                pre_restore_copy: retention.pre_restore_copy,
             },
             Err(error) => InstallOutcome {
-                retained_unconsented_data: None,
                 cleanup_error: Some(format!("{:?}", error.into_error())),
+                ..InstallOutcome::default()
             },
         })
     }
@@ -2174,7 +2185,12 @@ impl RestoreRun<'_> {
             let target = target_nodes.get(path);
             let action = match target {
                 None => PlannedAction::Add,
-                Some(existing) if existing.digest == staged.digest => PlannedAction::Unchanged,
+                Some(existing)
+                    if existing.digest == staged.digest
+                        || (existing.directory && staged.directory) =>
+                {
+                    PlannedAction::Unchanged
+                }
                 Some(_) => PlannedAction::Replace,
             };
             plan.push(PlannedChange {
@@ -4705,7 +4721,10 @@ mod tests {
         assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
         assert!(!live.exists(), "refusal must preserve the owner's deletion");
         assert!(!work.join("undo/configs_tree").exists());
-        assert!(work.join("tmp/configs_tree/a.toml").exists());
+        assert!(
+            !work.join("tmp/configs_tree").exists(),
+            "a rolled-back install removes its decrypted prepared tree"
+        );
     }
 
     #[test]
@@ -4740,7 +4759,10 @@ mod tests {
         assert!(live.is_dir());
         assert!(!live.join("a.toml").exists());
         assert!(!work.join("undo/configs_tree").exists());
-        assert!(work.join("tmp/configs_tree/a.toml").exists());
+        assert!(
+            !work.join("tmp/configs_tree").exists(),
+            "a rolled-back install removes its decrypted prepared tree"
+        );
     }
 
     #[test]
@@ -4777,7 +4799,10 @@ mod tests {
             b"late owner write"
         );
         assert!(!work.join("undo/configs_tree").exists());
-        assert!(work.join("tmp/configs_tree/a.toml").exists());
+        assert!(
+            !work.join("tmp/configs_tree").exists(),
+            "a rolled-back install removes its decrypted prepared tree"
+        );
     }
 
     #[test]

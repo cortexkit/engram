@@ -22,6 +22,11 @@ std::thread_local! {
     // Runs after the swap and can reject the replacement during validation.
     pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreAfterSwapHook>> =
         const { std::cell::RefCell::new(None) };
+    // Runs when the verified prepared tree hands cleanup over to the install,
+    // just before Installing is recorded, so a test can change the live target
+    // after the final revalidation scan.
+    pub(crate) static RESTORE_AT_CLEANUP_HANDOFF: std::cell::RefCell<Option<RestoreEntryHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The `target_in_use` refusal: another program holds the named restore target
@@ -56,6 +61,40 @@ fn unsupported_reparse_point_refusal(path: &Path, tag: u32) -> (String, String) 
         "target_unsupported_reparse_point".into(),
         json!({"message": message, "path": path}).to_string(),
     )
+}
+
+/// The refusal for an object restore could not read from staging or the
+/// cloud. The backup is not known to be damaged, and the same call can run
+/// again once the source is reachable. The message travels as JSON so
+/// `send_route_error` can lift the object and the retry hint into `detail`.
+pub(crate) fn object_read_refusal(
+    error: &engram_core::restore::ObjectReadError,
+    context: &str,
+) -> (String, String) {
+    let object = hex16(&error.object_id);
+    let message = format!(
+        "{context}: object {object} could not be read ({}); the backup is not known to be \
+         damaged, so run the call again once the source is reachable",
+        error.detail
+    );
+    (
+        error.from.code().into(),
+        json!({ "message": message, "object": object, "retryable": true }).to_string(),
+    )
+}
+
+/// Map an index-piece loading failure: a read failure is retryable, anything
+/// else means the authenticated manifest cannot be rebuilt.
+fn manifest_entries_refusal(error: engram_core::commit::ManifestResolveError) -> (String, String) {
+    match error {
+        engram_core::commit::ManifestResolveError::PieceReadUnavailable(error) => {
+            object_read_refusal(&error, "manifest entries")
+        }
+        other => (
+            "object_corrupt".into(),
+            format!("manifest entries: {other}"),
+        ),
+    }
 }
 
 fn restore_plan_error(error: engram_core::restore::RestoreError) -> (String, String) {
@@ -233,18 +272,47 @@ impl EngramState {
             .data_dir()
             .join("staging")
             .join(hex16(&generation.pub_id));
-        let cloud = self
+        let mut cloud = self
             .cloud_worker_target(params, &ks, Some(kf))
             .or_else(|| self.cloud_target(params));
         // The generation is in the local ledger, so its staged objects may
         // serve the whole unit; an unreachable cloud is not a reason to refuse.
-        let control_chain =
-            manifest_verifier_for_local_read(cloud.as_ref(), &ks.account_id, RESTORE_UNIT_OP)?;
+        // As in restore.run, such a unit is then served from staging alone,
+        // verified against the current roster, rather than by cloud reads
+        // that no restore pin protects.
+        let control_chain = match fetch_manifest_verifier(cloud.as_ref(), &ks.account_id) {
+            Err((code, detail)) if code == "cloud_unreachable" => {
+                eprintln!(
+                    "engram: {RESTORE_UNIT_OP}: the cloud is unreachable ({detail}); restoring \
+                     from staged objects, verified against the current roster"
+                );
+                cloud = None;
+                None
+            }
+            other => other?,
+        };
+        // Pin the generation before the first object read while an owner
+        // still needs artifacts, so retention cannot delete objects under a
+        // running unit restore. Reads renew the pin. A replay whose owners all
+        // finished reads only the manifest root and takes no pin.
+        let restore_pin = match cloud.as_ref() {
+            Some(target) if !participant_modules.is_empty() => Some(
+                cloud::CloudRestorePin::acquire_generation(
+                    target.clone(),
+                    ks.account_id,
+                    ks.device_pseudonym,
+                    generation.device_seq,
+                )
+                .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?,
+            ),
+            _ => None,
+        };
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
-        let manifest_wire = read_manifest_wire(
+        let manifest_wire = read_manifest_wire_pinned(
             &staging_dir.join(hex16(&generation.manifest_object_id)),
             cloud.as_ref(),
             &generation.manifest_object_id,
+            restore_pin.as_ref(),
         )?;
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
@@ -273,7 +341,7 @@ impl EngramState {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging").into(),
             cloud,
-            restore_pin: None,
+            restore_pin,
             keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -305,12 +373,7 @@ impl EngramState {
                     keep_piece_wires: false,
                 },
             )
-            .map_err(|error| {
-                (
-                    "object_corrupt".into(),
-                    format!("manifest entries: {error}"),
-                )
-            })?
+            .map_err(manifest_entries_refusal)?
             .entries
         };
         let origin = restore_origin(
@@ -727,12 +790,7 @@ impl EngramState {
                 keep_piece_wires: false,
             },
         )
-        .map_err(|error| {
-            (
-                "object_corrupt".into(),
-                format!("manifest entries: {error}"),
-            )
-        })?;
+        .map_err(manifest_entries_refusal)?;
         let verified_commit = loaded.commit.clone();
         let entries = loaded.entries;
         if entries.is_empty() {
@@ -904,8 +962,16 @@ impl EngramState {
                     format!("prepare: {error}"),
                 ));
             }
-            Err(error) => {
+            Err(engram_core::restore::RestoreError::ObjectReadUnavailable(error)) => {
+                return Err(object_read_refusal(&error, "prepare"));
+            }
+            // Plain I/O errors at this stage come from writing the scratch
+            // tree beside the target; reads of backup objects are typed.
+            Err(error @ engram_core::restore::RestoreError::Io(_)) => {
                 return Err(("restore_failed".to_string(), format!("prepare target-local sibling scratch (target parent must be writable): {error:?}")));
+            }
+            Err(error) => {
+                return Err(("restore_failed".to_string(), format!("prepare: {error:?}")));
             }
         };
 
@@ -990,6 +1056,7 @@ impl EngramState {
         let mut installed = Vec::new();
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
+        let mut kept_copies = std::collections::BTreeMap::new();
         for entry in &entries {
             // Final verification leaves the scratch guards armed to reclaim
             // prepared plaintext on refusal. Once verification passes, the
@@ -1011,6 +1078,12 @@ impl EngramState {
                         if let Some(cleanup) = scratch_cleanup.get_mut(&entry.entry_id) {
                             cleanup.disarm();
                         }
+                        #[cfg(test)]
+                        RESTORE_AT_CLEANUP_HANDOFF.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook(&entry.entry_id, &run.targets[&entry.entry_id]);
+                            }
+                        });
                     },
                     &|_| {
                         #[cfg(test)]
@@ -1057,6 +1130,9 @@ impl EngramState {
                 self.record_restore_cleanup_pending(&restore_hex, &entry.entry_id, &error);
                 cleanup_pending.push(entry.entry_id.clone());
             }
+            if let Some(copy) = outcome.pre_restore_copy {
+                kept_copies.insert(entry.entry_id.clone(), copy);
+            }
             installed.push(entry.entry_id.clone());
         }
         // Keep the work directory available for boot recovery when undo is
@@ -1072,10 +1148,17 @@ impl EngramState {
             }
         }
 
+        // Name the directory a copy actually went to: a cross-mount rename can
+        // fall back from the configured directory to the target-local scratch.
         let backup_locations: std::collections::BTreeMap<_, _> = run
             .targets
             .keys()
-            .filter_map(|id| run.backup_dir(id, false).map(|dir| (id.clone(), dir)))
+            .filter_map(|id| {
+                kept_copies
+                    .remove(id)
+                    .or_else(|| run.backup_dir(id, false))
+                    .map(|dir| (id.clone(), dir))
+            })
             .collect();
         self.sweep_restore_retention(unix_now_secs())
             .log("restore completion");

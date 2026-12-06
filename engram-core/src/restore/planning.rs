@@ -1,5 +1,5 @@
 use super::{
-    fingerprint_bytes, fingerprint_entry, fingerprint_node, path_ok, refuse_symlinks_beneath,
+    fingerprint_entry, fingerprint_node, path_ok, refuse_symlinks_beneath,
     validate_restore_entry_ids, validate_run_item_paths, PlannedAction, PlannedChange,
     PreparedEntry, RestoreError, RestoreRun,
 };
@@ -102,7 +102,10 @@ enum ExpectedDigest {
         digest: [u8; 32],
         symlink: bool,
     },
-    Native([u8; 32]),
+    /// An implicit directory. Install gives it the parked original's mode,
+    /// so any live directory at that path is unchanged; a file or link in
+    /// its place is replaced.
+    Directory,
     #[cfg(feature = "capture-db")]
     UnconfirmedPageDb,
 }
@@ -121,8 +124,8 @@ fn ancestors<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str> {
 
 impl RestoreRun<'_> {
     /// Plan file differences from the verified preparation, not by reading
-    /// the prepared file contents again. Keep directory metadata in the
-    /// comparison, since a directory can differ even with the same leaves.
+    /// the prepared file contents again. Prepared directories must still
+    /// exist as directories; they are compared with live by kind only.
     pub fn plan_prepared_entry(
         &self,
         entry_id: &str,
@@ -134,6 +137,14 @@ impl RestoreRun<'_> {
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
         let tmp = self.temp_root(entry_id)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
+        // A prepared tree that is gone (for example, discarded after a
+        // rolled-back install) cannot be planned or installed again.
+        if fs::symlink_metadata(&tmp).is_err() {
+            return Err(RestoreError::PreparedContentChanged {
+                entry_id: entry_id.into(),
+                path: tmp,
+            });
+        }
         let mut nodes: BTreeMap<_, _> = preparation
             .nodes
             .iter()
@@ -163,7 +174,7 @@ impl RestoreRun<'_> {
             nodes.insert(
                 dir.to_owned(),
                 ExpectedNode {
-                    digest: ExpectedDigest::Native(actual.digest),
+                    digest: ExpectedDigest::Directory,
                     bytes: actual.bytes,
                 },
             );
@@ -191,7 +202,7 @@ fn compare_live(
             None => PlannedAction::Add,
             Some(target) => {
                 let unchanged = match node.digest {
-                    ExpectedDigest::Native(digest) => target.digest == digest,
+                    ExpectedDigest::Directory => target.directory,
                     ExpectedDigest::Content { digest, symlink } => {
                         target.content == Some((digest, symlink)) && target.bytes == node.bytes
                     }
@@ -316,16 +327,15 @@ pub fn plan_restore_preview(
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
+        // The byte count matches what fingerprinting a prepared directory
+        // reports: its mode word on Unix, two attribute bytes elsewhere.
+        let directory_bytes = if cfg!(unix) { 4 } else { 2 };
         for dir in directories {
-            #[cfg(unix)]
-            let attributes = 0o40700_u32.to_le_bytes();
-            #[cfg(not(unix))]
-            let attributes = [1, 0];
             nodes.insert(
                 dir,
                 ExpectedNode {
-                    digest: ExpectedDigest::Native(fingerprint_bytes(b"node\0", &attributes)),
-                    bytes: attributes.len() as u64,
+                    digest: ExpectedDigest::Directory,
+                    bytes: directory_bytes,
                 },
             );
         }

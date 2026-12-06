@@ -51,6 +51,9 @@ fn cold_page_db_preview_only_fetches_signed_manifest_metadata_and_writes_nothing
         assert_eq!(names(&data.join("restore")), scratch_before);
         let plan = result["result"]["plan"].as_array().unwrap();
         assert_eq!(plan.iter().find(|row| row["path"] == "configs/pages").unwrap()["action"], "replace");
+        // The existing live directory keeps its mode on install, so it is not
+        // a replacement.
+        assert_eq!(plan.iter().find(|row| row["path"] == "configs").unwrap()["action"], "unchanged");
         assert!(result["result"]["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "page_db_preview_identity_unconfirmed"));
     });
 }

@@ -687,6 +687,58 @@ fn assert_changed_live_is_preserved(temp_present: bool) {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// A writer that changes live after the final revalidation makes the parked
+/// preimage disagree with consent, so the install rolls back. Rollback has
+/// then proven live is the original, and the decrypted prepared tree must not
+/// stay beside the target until the next daemon start.
+#[test]
+fn rolled_back_install_removes_the_prepared_plaintext_tree() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+    RESTORE_AT_CLEANUP_HANDOFF.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_: &str, live: &Path| {
+            std::fs::write(live.join("late.txt"), b"late owner write").unwrap();
+        }));
+    });
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "captureOnly": true,
+        }))
+        .unwrap_err();
+    RESTORE_AT_CLEANUP_HANDOFF.with(|hook| *hook.borrow_mut() = None);
+
+    assert_eq!(error.0, "restore_plan_changed", "{}", error.1);
+    assert_eq!(
+        std::fs::read(live_entry.join("late.txt")).unwrap(),
+        b"late owner write"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        vec![0x5a; 96_000]
+    );
+    let scratch = journal_failure_scratch(&target_root);
+    let mut pending = vec![scratch.clone()];
+    while let Some(dir) = pending.pop() {
+        for child in std::fs::read_dir(&dir).unwrap() {
+            let child = child.unwrap();
+            let kind = child.file_type().unwrap();
+            assert!(
+                kind.is_dir(),
+                "rolled-back restore left {} in its scratch",
+                child.path().display()
+            );
+            pending.push(child.path());
+        }
+    }
+    assert!(!scratch.join("tmp/configs_tree").exists());
+    assert!(state.recovery_request_refusal().is_none());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 fn assert_single_file(root: &Path, name: &str, bytes: &[u8]) {
     let entries = std::fs::read_dir(root)
         .unwrap()

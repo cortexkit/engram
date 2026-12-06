@@ -124,6 +124,20 @@ is terminal; `refused` carries `refusal` and is retryable for `session_live`;
 `transport_error` carries `error` and is retryable. A successful response
 envelope can therefore report that one or more owners did not import.
 
+If Engram cannot read an object it needs from staging or the cloud, the call
+fails with `cloud_read_error` or `local_read_error` before any further owner
+is invoked, with `detail.object` and `detail.retryable: true`. The run stays
+pending, so a retry resumes it. `restore.run` uses the same two codes. Neither
+code claims the backup is damaged; a missing or unauthenticated object still
+is (see `SCHEMAS.stage2.md`, Restore replies and refusals).
+
+With a reachable cloud and at least one owner still to import, `restore.unit`
+holds a generation restore pin, as `restore.run` does, from before its first
+object read until the call returns; a pin the cloud refuses fails the call
+with `restore_pin_failed` before anything is materialized. If the control
+chain cannot be reached, the unit is served from staged objects alone,
+verified against the current roster.
+
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 
 Recorded early by the three seats for the orchestrator draft:
@@ -286,7 +300,10 @@ planner does not read through them.
 On Unix, a restored directory inherits the mode of its counterpart in the
 parked original if there was one, otherwise it uses `0755` masked by the
 startup umask. Files keep their manifest modes. Windows keeps inherited
-permissions. After `restore.run` commits an entry, an undo cleanup failure
+permissions. Because install keeps an existing directory's mode, a plan and a
+`dryRun` preview report a live directory where the backup has one as
+`unchanged`; a file or link in its place is `replace`, and live-only children
+are `delete`. After `restore.run` commits an entry, an undo cleanup failure
 does not undo the restore: the optional reply field `cleanupPending` lists its
 entry id alongside the ordinary `restored` list. Boot retries that cleanup.
 `restore.unit` hands private staged artifacts to owners and has no swap or
@@ -314,6 +331,11 @@ path, not the owner's private destination. The global refusal for an in-run
 unrecovered run or a boot recovery error takes precedence. Boot only reclaims
 `staging/restore-unit/<run>` when the run is no longer pending and all its
 journal entries are `Prepared`, `RolledBack` or `Committed` with undo retired.
+
+When an install fails and Engram rolls the entry back, proving that live holds
+the original again, it removes that entry's prepared temp tree before the
+reply; a retry is a fresh restore that prepares again. If rollback cannot be
+proven, every tree is kept for recovery.
 
 If installation stopped before parking the original, recovery can leave the
 verified temp tree in place for an immediate retry. Boot recovery abandons that

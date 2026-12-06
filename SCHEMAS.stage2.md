@@ -252,8 +252,9 @@ resume.
   trees of every entry that had not begun installing are removed, so a retry
   is a fresh `restore.run` that prepares again (use `paths` to name only the
   entries still to restore). If a sharing conflict appears during the swap
-  itself, the entry is first rolled back to its original; if that rollback
-  fails, the reply is `restore_failed` instead and boot recovery finishes it.
+  itself, the entry is first rolled back to its original and its prepared tree
+  is removed; if that rollback fails, the reply is `restore_failed` instead and
+  boot recovery finishes it.
   A permission failure (access denied) keeps its existing error code unless
   probing the target again finds it held open.
 - `restore.unit` never installs into a live target itself; the owners import
@@ -264,6 +265,24 @@ resume.
   that already imported in earlier attempts keep their import and are listed
   in the message. A handoff tree that cannot be removed after an owner's
   import returns `cleanup_failed`, as before.
+
+### `cloud_read_error` and `local_read_error`
+
+`restore.run` and `restore.unit` return these codes when an object they need
+(an index piece, page-map object or data object) could not be read: a cloud
+transport, auth or restore-pin failure is `cloud_read_error`, and a local
+staging I/O failure is `local_read_error`. The backup is not known to be
+damaged. `detail.object` names the object (32 hex) and `detail.retryable` is
+`true`: run the same call again once the source is reachable. A
+`restore.run` refused this way has changed no live target. A `restore.unit`
+refused this way keeps the run pending with the outcomes already recorded, so
+a retry with the same `runId` (or none) resumes it.
+
+An object that no source holds, or whose bytes fail authentication, is still
+reported as damage: `object_corrupt` for index pieces, `restore_failed` from
+`restore.run` and `materialization_failed` from `restore.unit` for data
+objects. `restore_failed` mentions the target parent only when writing the
+scratch tree beside the target failed.
 
 ## What capture does not record
 

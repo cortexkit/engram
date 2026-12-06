@@ -450,10 +450,17 @@ fn handle_opened_after_probe_rolls_back_before_target_in_use() {
     assert_eq!(fs::read(&held).unwrap(), b"original");
     assert!(!live.join("new").exists());
     assert!(!run.undo_root("m").unwrap().exists());
-    assert!(run.temp_root("m").unwrap().exists());
+    // The proven rollback discards the decrypted prepared tree, so the same
+    // run cannot install it again; a fresh restore prepares from the backup.
+    assert!(!run.temp_root("m").unwrap().exists());
     drop(handle);
-    run.install_entry("m", &plan, &mut journal, &|_| Ok(()))
-        .unwrap();
+    let retry = run.install_entry("m", &plan, &mut journal, &|_| Ok(()));
+    assert!(
+        matches!(retry, Err(RestoreError::PreparedContentChanged { .. })),
+        "{retry:?}"
+    );
+    assert_eq!(fs::read(&held).unwrap(), b"original");
+    assert_eq!(journal.0["m"], RestoreState::RolledBack);
     fs::remove_dir_all(base).unwrap();
 }
 

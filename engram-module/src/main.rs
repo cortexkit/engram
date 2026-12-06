@@ -873,6 +873,17 @@ pub(crate) async fn send_route_error(
             error["detail"] = json!({ "path": refusal["path"].clone() });
         }
     }
+    // Restore read failures travel as JSON; verify still sends plain text
+    // under the same codes, which stays as it is.
+    if matches!(code, "cloud_read_error" | "local_read_error") {
+        if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
+            error["message"] = refusal["message"].clone();
+            error["detail"] = json!({
+                "object": refusal["object"].clone(),
+                "retryable": refusal["retryable"].clone(),
+            });
+        }
+    }
     if code == "restore_recovery_pending" {
         if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
             error["message"] = refusal["message"].clone();

@@ -2,7 +2,7 @@ use crate::*;
 use engram_core::{
     commit::{ManifestResolveError, ObjRef, PieceReadResult},
     envelope::ObjectType,
-    restore::RestoreError,
+    restore::{ObjectReadError, ObjectReadSource, RestoreError},
 };
 
 #[path = "rolling.rs"]
@@ -68,6 +68,10 @@ pub(crate) fn ordered_cloud_reads<I: Send, R: Send>(
 /// publication, so misses walk the sibling staging dirs; a configured
 /// cloud target then serves anything local staging no longer holds —
 /// which is the entire inventory on a fresh machine.
+///
+/// A clone shares the pin, keystore and missing-object record, so the
+/// rolling read pool's threads read through the same source.
+#[derive(Clone)]
 pub(crate) struct StagingSource {
     pub(crate) staging_dir: std::path::PathBuf,
     pub(crate) staging_root: SiblingDirs,
@@ -81,6 +85,7 @@ pub(crate) struct StagingSource {
 /// directories under it. Object lookups that miss the preferred directory
 /// walk these; listing the root again for every missing object made a
 /// restore or verify cost a directory read per object.
+#[derive(Clone)]
 pub(crate) struct SiblingDirs {
     pub(crate) root: std::path::PathBuf,
     pub(crate) dirs: std::sync::OnceLock<Result<Vec<std::path::PathBuf>, String>>,
@@ -157,14 +162,6 @@ impl SiblingDirs {
 /// A generation manifest's sealed bytes: the staged copy, else the cloud's.
 /// Both failures are named, so a cloud that refused or could not be reached
 /// does not read as a manifest that simply does not exist.
-pub(crate) fn read_manifest_wire(
-    staged: &std::path::Path,
-    cloud: Option<&cloud::CloudTarget>,
-    manifest_object_id: &[u8; 16],
-) -> Result<Vec<u8>, (String, String)> {
-    read_manifest_wire_pinned(staged, cloud, manifest_object_id, None)
-}
-
 pub(crate) fn read_manifest_wire_pinned(
     staged: &std::path::Path,
     cloud: Option<&cloud::CloudTarget>,
@@ -220,38 +217,47 @@ pub(crate) fn open_object_wire(
 
 impl StagingSource {
     pub(crate) fn find_manifest_pieces(&self, ids: &[[u8; 16]]) -> Vec<PieceReadResult> {
+        use ManifestResolveError::PieceReadUnavailable;
         let plan = ids
             .iter()
-            .map(|id| match self.find_staged(&hex16(id)) {
+            .map(|id| match self.find_staged(id) {
                 Ok(None) => ObjectRead::Cloud(id),
-                result => ObjectRead::Ready(result.map_err(ManifestResolveError::PieceFetchFailed)),
+                result => ObjectRead::Ready(result.map_err(PieceReadUnavailable)),
             })
             .collect();
-        ordered_cloud_reads(plan, |id| {
-            self.find_cloud(id)
-                .map_err(ManifestResolveError::PieceFetchFailed)
-        })
+        ordered_cloud_reads(plan, |id| self.find_cloud(id).map_err(PieceReadUnavailable))
     }
 
     /// `Ok(None)` when no source holds the object; local I/O, cloud and pin
-    /// failures are errors, not evidence that the object is missing.
-    pub(crate) fn find(&self, object_id: &[u8; 16], name: &str) -> Result<Option<Vec<u8>>, String> {
-        match self.find_staged(name)? {
+    /// failures are read errors naming their source, never evidence that the
+    /// object is missing or damaged.
+    pub(crate) fn find(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
+        match self.find_staged(object_id)? {
             Some(wire) => Ok(Some(wire)),
             None => self.find_cloud(object_id),
         }
     }
 
-    fn find_staged(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+    fn find_staged(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
         if let Some(pin) = &self.restore_pin {
-            pin.ensure_valid()
-                .map_err(|error| format!("restore pin renewal failed: {error:?}"))?;
+            // The pin is held cloud-side, so a failed renewal is a cloud read
+            // failure even when the object itself is staged locally.
+            pin.ensure_valid().map_err(|error| ObjectReadError {
+                from: ObjectReadSource::Cloud,
+                object_id: *object_id,
+                detail: format!("restore pin renewal failed: {error:?}"),
+            })?;
         }
         self.staging_root
-            .read_optional(Some(&self.staging_dir), name)
+            .read_optional(Some(&self.staging_dir), &hex16(object_id))
+            .map_err(|detail| ObjectReadError {
+                from: ObjectReadSource::Local,
+                object_id: *object_id,
+                detail,
+            })
     }
 
-    fn find_cloud(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+    fn find_cloud(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
         let Some(cloud) = self.cloud.as_ref() else {
             return Ok(None);
         };
@@ -266,7 +272,11 @@ impl StagingSource {
                 }
                 Ok(None)
             }
-            Err(error) => Err(format!("cloud read failed: {error:?}")),
+            Err(error) => Err(ObjectReadError {
+                from: ObjectReadSource::Cloud,
+                object_id: *object_id,
+                detail: format!("cloud read failed: {error:?}"),
+            }),
         }
     }
 }
@@ -399,7 +409,7 @@ pub(crate) fn echo_restore_paths(
 
 impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
-        let wire = self.find(&object.object_id, &hex16(&object.object_id));
+        let wire = self.find(&object.object_id);
         self.open_fetched(object, object_type, wire)
     }
 
@@ -414,16 +424,22 @@ impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch_batch(&self, objects: &[(ObjRef, ObjectType)]) -> Vec<Result<Vec<u8>, RestoreError>> {
         let plan = objects
             .iter()
-            .map(
-                |(object, kind)| match self.find_staged(&hex16(&object.object_id)) {
-                    Ok(None) => ObjectRead::Cloud((object, *kind)),
-                    read => ObjectRead::Ready(self.open_fetched(object, *kind, read)),
-                },
-            )
+            .map(|(object, kind)| match self.find_staged(&object.object_id) {
+                Ok(None) => ObjectRead::Cloud((object, *kind)),
+                read => ObjectRead::Ready(self.open_fetched(object, *kind, read)),
+            })
             .collect();
         ordered_cloud_reads(plan, |(object, kind)| {
             self.open_fetched(object, kind, self.find_cloud(&object.object_id))
         })
+    }
+
+    fn ordered_reads(&self) -> Option<Box<dyn engram_core::restore::OrderedReads>> {
+        let source = Arc::new(self.clone());
+        Some(Box::new(rolling::PoolReads::new(
+            self.read_ahead_width(),
+            Arc::new(move |object: &ObjRef, kind| source.fetch(object, kind)),
+        )))
     }
 
     fn fetch_for_writer(
@@ -444,16 +460,18 @@ impl engram_core::restore::ChunkSource for StagingSource {
 }
 
 impl StagingSource {
+    /// A read failure stays a read failure: `ObjectReadUnavailable` names its
+    /// source, so a transport outage is not reported as a damaged backup.
+    /// An object no source holds is missing from the backup, which restore
+    /// reports with the corruption verdict as before.
     fn open_fetched(
         &self,
         object: &ObjRef,
         kind: ObjectType,
-        wire: Result<Option<Vec<u8>>, String>,
+        wire: Result<Option<Vec<u8>>, ObjectReadError>,
     ) -> Result<Vec<u8>, RestoreError> {
         let wire = wire
-            .map_err(|problem| {
-                std::io::Error::other(format!("object {}: {problem}", hex16(&object.object_id)))
-            })?
+            .map_err(RestoreError::ObjectReadUnavailable)?
             .ok_or(RestoreError::ObjectCorrupt(object.object_id))?;
         open_object_wire(&self.keystore, object, kind, &wire)
     }

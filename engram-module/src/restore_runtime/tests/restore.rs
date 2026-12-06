@@ -184,10 +184,7 @@ fn mixed_epoch_deduplicated_generation_restores_and_verifies_after_rotation() {
         (old_id, b"reused-old".as_slice()),
         (new_id, b"new-epoch".as_slice()),
     ] {
-        let wire = source
-            .find(&object_id, &hex16(&object_id))
-            .unwrap()
-            .unwrap();
+        let wire = source.find(&object_id).unwrap().unwrap();
         let header = engram_core::envelope::parse_header(&wire).unwrap();
         let context = engram_core::envelope::ObjectContext {
             account_id: keystore.account_id,
