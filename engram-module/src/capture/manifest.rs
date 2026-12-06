@@ -87,7 +87,7 @@ pub(crate) fn decode_generation_manifest_with_chain(
     )
     .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?;
     let piece_keys = pieced_keys_from_keystore(ks);
-    engram_core::commit::load_entries(&authenticated, &piece_keys, fetch_piece, selection)
+    engram_core::commit::load_entries(authenticated, &piece_keys, fetch_piece, selection)
         .map(|loaded| loaded.entries)
         .map_err(|error| format!("loading entries: {error}"))
 }

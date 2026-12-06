@@ -86,7 +86,7 @@ fn export_refuses_a_manifest_with_a_forged_signer() {
                 }
             };
             let loaded = engram_core::commit::load_entries(
-                &engram_core::commit::AuthenticatedManifest::Pieced(authenticated.clone()),
+                engram_core::commit::AuthenticatedManifest::Pieced(authenticated.clone()),
                 &piece_keys,
                 &mut fetch_piece,
                 engram_core::commit::Selection::All,

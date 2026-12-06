@@ -522,6 +522,8 @@ pub fn validate_body_limits(entries: &[Entry]) -> Result<(), &'static str> {
 /// Encode canonical body bytes; callers supply sorted, unique entry ids.
 /// Collection and string bounds are enforced in all build profiles.
 pub fn encode_body(entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
+    #[cfg(test)]
+    work_counts::BODY_ENCODES.with(|count| count.set(count.get() + 1));
     validate_body_limits(entries)?;
     if !entries.windows(2).all(|w| w[0].entry_id < w[1].entry_id) {
         return Err("manifest_entries_not_canonical");
@@ -532,6 +534,18 @@ pub fn encode_body(entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
         enc_entry(&mut e, en);
     }
     Ok(e.0)
+}
+
+/// Per-thread counts of whole-body encodes and state-root computations, so
+/// tests can show that verifying and loading a manifest does each at most
+/// as often as it must.
+#[cfg(test)]
+mod work_counts {
+    use std::cell::Cell;
+    std::thread_local! {
+        pub static BODY_ENCODES: Cell<usize> = const { Cell::new(0) };
+        pub static STATE_ROOTS: Cell<usize> = const { Cell::new(0) };
+    }
 }
 
 pub fn encode_header(h: &CommitHeader) -> Result<Vec<u8>, &'static str> {
@@ -593,6 +607,8 @@ pub fn entries_hash(body_bytes: &[u8]) -> [u8; 32] {
 /// Entry ids remain unprefixed because this is the frozen v1 root format;
 /// entries_hash independently binds the length-prefixed complete entry body.
 pub fn state_root(entries: &[Entry]) -> [u8; 32] {
+    #[cfg(test)]
+    work_counts::STATE_ROOTS.with(|count| count.set(count.get() + 1));
     let mut sink = HashSink::new();
     let mut level: Vec<[u8; 32]> = entries
         .iter()
@@ -2361,6 +2377,133 @@ mod decode_tests {
         (sc, root, entries)
     }
 
+    fn reset_work_counts() {
+        work_counts::BODY_ENCODES.with(|count| count.set(0));
+        work_counts::STATE_ROOTS.with(|count| count.set(0));
+    }
+
+    /// (whole-body encodes, state-root computations) since the last reset.
+    fn work_counts() -> (usize, usize) {
+        (
+            work_counts::BODY_ENCODES.with(std::cell::Cell::get),
+            work_counts::STATE_ROOTS.with(std::cell::Cell::get),
+        )
+    }
+
+    fn no_piece_keys() -> PieceKeys {
+        PieceKeys {
+            bmks: std::collections::BTreeMap::new(),
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+        }
+    }
+
+    /// Verifying an unpieced manifest and then loading all of it computes the
+    /// state root once (during verification) and never re-encodes the body;
+    /// the load returns the references verification already walked.
+    #[test]
+    fn unpieced_verify_and_full_load_do_the_canonical_work_once() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let (sc, entries) = full_commit();
+        let wire = sc.to_manifest_plaintext(&entries).unwrap();
+        let expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        reset_work_counts();
+        let authenticated =
+            verify_manifest_root_plaintext(&wire, &expected, None, &[key.verifying_key()]).unwrap();
+        let loaded = load_entries(
+            &authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            Selection::All,
+        )
+        .unwrap();
+        assert_eq!(work_counts(), (0, 1), "(body encodes, state roots)");
+        let AuthenticatedManifest::Unpieced(verified) = &authenticated else {
+            panic!("unpieced plaintext must verify as unpieced");
+        };
+        assert_eq!(loaded.entries, entries);
+        assert_eq!(loaded.commit, sc);
+        assert_eq!(loaded.references, verified.references);
+    }
+
+    /// Loading a verified unpieced manifest by value moves its entries into
+    /// the result instead of copying them, and returns the same result as a
+    /// load by reference.
+    #[test]
+    fn unpieced_load_by_value_moves_the_verified_entries() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let (sc, entries) = full_commit();
+        let wire = sc.to_manifest_plaintext(&entries).unwrap();
+        let expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let authenticated =
+            verify_manifest_root_plaintext(&wire, &expected, None, &[key.verifying_key()]).unwrap();
+        let borrowed = load_entries(
+            &authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            Selection::All,
+        )
+        .unwrap();
+        let AuthenticatedManifest::Unpieced(verified) = &authenticated else {
+            panic!("unpieced plaintext must verify as unpieced");
+        };
+        let items = verified.entries[0].items.as_ptr();
+        let owned = load_entries(
+            authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            Selection::All,
+        )
+        .unwrap();
+        assert_eq!(
+            owned.entries[0].items.as_ptr(),
+            items,
+            "entries were copied"
+        );
+        assert_eq!(owned, borrowed);
+
+        // A subset returns only its entries and the references they and the
+        // header name, whether loaded by reference or by value.
+        let mut second = entries[0].clone();
+        second.entry_id = "e/two".into();
+        second.items[0].data.truncate(1);
+        let two = vec![entries[0].clone(), second.clone()];
+        let sc = SignedCommit::build(sc.header.clone(), &two, &key).unwrap();
+        let wire = sc.to_manifest_plaintext(&two).unwrap();
+        let expected = CommitRef {
+            commit_hash: sc.commit_hash(),
+            ..expected
+        };
+        let authenticated =
+            verify_manifest_root_plaintext(&wire, &expected, None, &[key.verifying_key()]).unwrap();
+        let subset = Selection::Subset(["e/two".to_string()].into());
+        let borrowed = load_entries(
+            &authenticated,
+            &no_piece_keys(),
+            |_| Ok(None),
+            subset.clone(),
+        )
+        .unwrap();
+        let mut references = Vec::new();
+        visit_refs(&sc, &[], std::slice::from_ref(&second), |reference| {
+            references.push(reference)
+        })
+        .unwrap();
+        assert_eq!(borrowed.entries, vec![second]);
+        assert_eq!(borrowed.references, references);
+        let owned = load_entries(authenticated, &no_piece_keys(), |_| Ok(None), subset).unwrap();
+        assert_eq!(owned, borrowed);
+    }
     /// Authentication round-trips and every truncation or trailing byte is
     /// refused, for both body formats. The re-encoded wire is byte-identical.
     #[test]

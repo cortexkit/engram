@@ -271,7 +271,7 @@ pub fn export_generation(
         use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS};
         use engram_core::commit::ManifestResolveError::PieceFetchFailed;
         engram_core::commit::load_entries_batched(
-            &authenticated,
+            authenticated,
             &piece_keys,
             |ids| {
                 let plan = ids
@@ -857,7 +857,7 @@ pub fn open_export(dir: &Path, recovery_code: &str) -> Result<OpenedExport, Open
     };
 
     let loaded = engram_core::commit::load_entries(
-        &authenticated,
+        authenticated,
         &opened.keys,
         |object_id| match fs::read(dir.join(hex16(&object_id))) {
             Ok(wire) => Ok(Some(wire)),

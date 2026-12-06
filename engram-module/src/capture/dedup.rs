@@ -347,7 +347,7 @@ impl EngramState {
         #[cfg(test)]
         FULL_HEAD_INDEX_LOADS.with(|loads| loads.set(loads.get() + 1));
         let entries = match engram_core::commit::load_entries(
-            &authenticated,
+            authenticated,
             &pieced_keys_from_keystore(ks),
             fetch_piece,
             engram_core::commit::Selection::All,
@@ -361,7 +361,6 @@ impl EngramState {
                 return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::ManifestUndecodable);
             }
         };
-        drop(authenticated);
         drop(staged);
 
         // Build a fresh map from the published head. Constructing region rows
