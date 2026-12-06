@@ -11,7 +11,7 @@
 //! writes into the WAL, so the store can index a record it is handed as
 //! opaque framed bytes.
 
-use sha2::digest::generic_array::GenericArray;
+use sha2::digest::generic_array::{typenum::U64, GenericArray};
 
 /// SHA-256 compression block length.
 pub const BLOCK_LEN: usize = 64;
@@ -106,11 +106,7 @@ impl RunningSha256 {
             self.tail.clear();
         }
         let (whole, rest) = bytes.as_chunks::<BLOCK_LEN>();
-        let blocks: Vec<_> = whole
-            .iter()
-            .map(|block| GenericArray::clone_from_slice(block))
-            .collect();
-        sha2::compress256(&mut self.state, &blocks);
+        compress_blocks(&mut self.state, whole);
         self.tail.extend_from_slice(rest);
     }
 
@@ -123,14 +119,25 @@ impl RunningSha256 {
             last.push(0);
         }
         last.extend_from_slice(&self.len.wrapping_mul(8).to_be_bytes());
-        let blocks: Vec<_> = last
-            .as_chunks::<BLOCK_LEN>()
-            .0
-            .iter()
-            .map(|block| GenericArray::clone_from_slice(block))
-            .collect();
-        sha2::compress256(&mut state, &blocks);
+        compress_blocks(&mut state, last.as_chunks::<BLOCK_LEN>().0);
         words_to_bytes(state)
+    }
+}
+
+/// Blocks copied onto the stack per `compress256` call.
+const STACK_BATCH_BLOCKS: usize = 16;
+
+/// Compress whole blocks through a small stack buffer. `compress256` takes a
+/// slice of `GenericArray` blocks, and copying the whole input into a heap
+/// vector of them first doubled the memory traffic and allocated an
+/// input-sized buffer on every update.
+fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; BLOCK_LEN]]) {
+    let mut batch: [GenericArray<u8, U64>; STACK_BATCH_BLOCKS] = Default::default();
+    for chunk in blocks.chunks(STACK_BATCH_BLOCKS) {
+        for (slot, block) in batch.iter_mut().zip(chunk) {
+            slot.copy_from_slice(block);
+        }
+        sha2::compress256(state, &batch[..chunk.len()]);
     }
 }
 
@@ -291,6 +298,25 @@ mod tests {
         assert!(RunningSha256::from_parts(cv, running.tail(), 71).is_none());
         assert!(RunningSha256::from_parts(cv, &[0; 64], 128).is_none());
         assert!(RunningSha256::from_parts(cv, &[], 64).is_some());
+    }
+
+    /// Hashing must not allocate a copy of its input: a 64 MiB update used to
+    /// grow peak memory by the full 64 MiB before compressing a block.
+    #[test]
+    fn update_hashes_without_copying_its_input_to_the_heap() {
+        let data = bytes(64 << 20);
+        let (digest, growth) = crate::test_peak_rss::peak_growth_kib(|| {
+            let mut running = RunningSha256::new();
+            running.update(&data);
+            running.finish()
+        });
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&data)));
+        if let Some(growth) = growth {
+            assert!(
+                growth < 16 * 1024,
+                "hashing 64 MiB grew peak memory by {growth} KiB"
+            );
+        }
     }
 
     #[test]

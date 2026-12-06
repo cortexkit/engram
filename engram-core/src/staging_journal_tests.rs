@@ -247,31 +247,10 @@ fn old_and_new_journal_capture_have_identical_uploaded_bytes_and_declaration() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Reset this process's peak resident set size and report whether that worked.
-/// Only Linux exposes a resettable peak, so elsewhere the memory half of the
-/// oversized-file test is skipped and only the refusals are checked.
-fn reset_peak_rss() -> bool {
-    cfg!(target_os = "linux") && fs::write("/proc/self/clear_refs", "5").is_ok()
-}
-
-/// The process's peak resident set size in KiB since the last reset.
-fn peak_rss_kib() -> u64 {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .expect("Linux reports VmHWM");
-    line.trim().trim_end_matches("kB").trim().parse().unwrap()
-}
-
 /// Run `resume` and return its result with how much the peak resident set grew
-/// while it ran, when that can be measured.
+/// while it ran, where that can be measured (Linux only).
 fn resume_measured(st: &Staging<'_>) -> (Result<Journal, StageError>, Option<u64>) {
-    let measured = reset_peak_rss();
-    let before = measured.then(peak_rss_kib);
-    let result = st.resume();
-    let growth = before.map(|before| peak_rss_kib().saturating_sub(before));
-    (result, growth)
+    crate::test_peak_rss::peak_growth_kib(|| st.resume())
 }
 
 /// A journal file far beyond the envelope cap must be refused after reading at
