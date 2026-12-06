@@ -289,9 +289,10 @@ both forever.
   `manifest_exceeds_upload_limit`; neither drops entries.
 - *Reuse.* A piece whose digest matches a row in the newest published
   generation's authenticated root reuses that row unchanged (object id, key
-  epoch, encoding, lengths, wire BLAKE3), with no re-seal and no upload. A
-  reused piece stays in the staging directory of the generation that sealed
-  it. An unpieced base seals every piece fresh.
+  epoch, encoding, lengths, wire BLAKE3), with no re-seal and no upload. After
+  publication, verified piece bytes are kept in the new head's staging
+  directory before older staging is removed, so the next capture can read its
+  full index offline. An unpieced base seals every piece fresh.
 - *Loading.* Readers authenticate the root (header, signature, commit hash,
   key epoch, control head, `entries_hash`, then the root tables, refusing
   `PieceLayoutMismatch`). They then call the one loader, `load_entries`, with
@@ -302,8 +303,8 @@ both forever.
   and digest (`PieceDigestMismatch`), and segments against spans
   (`PieceLayoutMismatch`). A selection naming every entry also checks
   `state_root`. Cloud reads of selected pieces use ordered windows of at most
-  eight. Only the export writer retains verified ciphertext. No caller decodes
-  pieces outside the loader.
+  eight. Export and the post-publish index cache retain verified ciphertext.
+  No caller decodes pieces outside the loader.
 - *Sources.* Restore, `restore.unit`, capture reuse and local-source verify
   read pieces from the generation's staging directory, then other staging
   directories, then the cloud. Cloud-source verify reads every piece from the

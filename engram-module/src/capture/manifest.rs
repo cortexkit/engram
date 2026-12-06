@@ -430,8 +430,9 @@ pub(crate) fn verify_capture_base_root(
 ) -> Result<engram_core::commit::AuthenticatedManifest, (String, String)> {
     match verify_root_with_available_chain(object_id, plaintext, expected, None, ks) {
         Err((code, _)) if code == "authorization_unavailable_offline" && target.is_some() => {
-            let verifier =
-                cached_verifier(verifier, || fetch_manifest_verifier(target, &ks.account_id))?;
+            let verifier = cached_verifier(verifier, || {
+                fetch_capture_manifest_verifier(target, &ks.account_id)
+            })?;
             verify_root_with_available_chain(object_id, plaintext, expected, verifier, ks)
         }
         other => other,

@@ -914,9 +914,17 @@ impl EngramState {
         // The head has landed. Use its authenticated entries to replace the
         // reusable rows and find its map tips before sweeping predecessor
         // staging, which may still hold index pieces and older map links.
-        match self.rebuild_dedup_map_from_published(store, kf, ks, generation, Some(target), true) {
+        let index_kept = match self.rebuild_dedup_map_from_published(
+            store,
+            kf,
+            ks,
+            generation,
+            Some(target),
+            true,
+        ) {
             DedupRebuildOutcome::Resolved { tips, .. } => {
                 refresh_page_map_cache_after_landing(kf, ks, generation, target, tips);
+                true
             }
             DedupRebuildOutcome::Unreadable(failure) => {
                 eprintln!(
@@ -924,15 +932,16 @@ impl EngramState {
                     generation.device_seq,
                     failure.describe()
                 );
+                false
             }
-        }
+        };
 
         // A published predecessor no longer needs its local cache. The newest
         // published generation remains warm for restore.
         // The publish has landed, so a cleanup failure here costs disk, not
         // correctness: it is logged, and the next publish retries the sweep.
-        match store.published_pub_ids_before(generation.device_seq) {
-            Ok(old) => {
+        match index_kept.then(|| store.published_pub_ids_before(generation.device_seq)) {
+            Some(Ok(old)) => {
                 for pub_id in old {
                     let dir = kf.data_dir().join("staging").join(hex16(&pub_id));
                     if let Err(error) = std::fs::remove_dir_all(&dir) {
@@ -945,9 +954,11 @@ impl EngramState {
                     }
                 }
             }
-            Err(error) => eprintln!(
+            Some(Err(error)) => eprintln!(
                 "engram: published predecessors not listed, their staging is kept: {error}"
             ),
+            // Some reused pieces may exist only in predecessor staging.
+            None => {}
         }
 
         // Post-publish hygiene (Bug 1): every OTHER unpublished generation is

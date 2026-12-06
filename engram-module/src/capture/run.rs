@@ -567,8 +567,13 @@ impl EngramState {
                 // an unresolved manifest leaves the reusable set unknown even if
                 // an old cache happens to contain rows.
                 DedupRebuildOutcome::Unreadable(cause) => {
+                    let code = if cause == DedupRebuildFailure::CloudReadUnavailable {
+                        engram_store::TRANSIENT_DEDUP_READ_CODE
+                    } else {
+                        "dedup_map_unreadable"
+                    };
                     return Err((
-                        "dedup_map_unreadable".to_string(),
+                        code.into(),
                         format!(
                             "published generation {} exists but {}. Refusing to capture, which \
                              would re-upload the entire catalog.",
@@ -1524,26 +1529,17 @@ impl EngramState {
             manifest_upload_limit,
         )
         .map_err(manifest_seal_refusal)?;
-        let (payload_staged_wire, payload_complete, payload_bytes) =
+        let (_, payload_complete, payload_bytes) =
             capture_manifest::wire_inventory(&journal, &staging_dir);
-        let mut staged_wire = payload_staged_wire;
-        for object_id in &new_piece_ids {
-            let len = std::fs::metadata(staging_dir.join(hex16(object_id)))
-                .map(|metadata| metadata.len())
-                .map_err(|error| {
-                    (
-                        "capture_failed".to_string(),
-                        format!("reading staged piece length: {error}"),
-                    )
-                })?;
-            staged_wire.push((*object_id, len));
-        }
         let staged_accounting_complete = payload_complete;
-        // Staged bytes count payload plus new pieces; the manifest joins
-        // below with the shared accounting that also handles incomplete
-        // inventories.
+        // A landed head keeps reused pieces locally as well as fresh ones.
+        // Count their authenticated wire lengths without charging them as uploads.
+        let piece_bytes = pieced_root
+            .pieces
+            .iter()
+            .fold(0u64, |total, piece| total.saturating_add(piece.wire_len));
         let mut staged_bytes = if staged_accounting_complete {
-            payload_bytes.saturating_add(new_piece_bytes)
+            payload_bytes.saturating_add(piece_bytes)
         } else {
             0
         };
@@ -1724,8 +1720,7 @@ impl EngramState {
         journal.complete = true;
         // Durable local commit order (completing the staged-object barrier):
         // 1. every locally staged chunk, every new piece and the manifest are
-        // synced as one batch; reused pieces stay in the generation that sealed
-        // them and are never copied;
+        //    synced as one batch; reused pieces are not copied at capture time;
         // 2. the final journal bytes and id are written and synced;
         // 3. the staging directory is synced so every new name is durable;
         // 4. only then may the SQLite row make this generation selectable.
