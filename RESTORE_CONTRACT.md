@@ -15,9 +15,8 @@ verbs over the established reserved-principal module-to-module
 transport (owner-export pattern, opposite direction). Content-blindness
 survives: kind/id are opaque pass-through strings; engram never opens
 an artifact; owners do all merging. The kind→participating-modules
-mapping is CONFIG (engram.jsonc `restore_kinds: {session: [broca,
-magic-context]}`) or caller-supplied — deliberately not content
-knowledge. CLI reach: none of its own; `restore.unit` is a management
+mapping comes from the `restoreKinds` array in `engram.jsonc`, not the caller
+or backup contents. CLI reach: none of its own; `restore.unit` is a management
 operation, with no `ck` command.
 Broca + MC halves relayed by SUBC from the ratifying seat.
 
@@ -87,22 +86,43 @@ and neither broca nor MC can see the other's data.
    kind registry; session id is the fleet-common key.
 
 3. ENGRAM — the orchestrating verb (revised per SUBC counter):
-   `restore.unit {kind: "session", id, generation}` on engram's own
+   `restore.unit {kind: "session", id, generation, runId?, mode?, device?, targetRoot?}` on engram's own
    management surface: materialize every participating module's
    artifacts FROM THE SAME GENERATION → invoke each owner's
    import_unit over the reserved-principal consumer connection → clean
    the temp. The same-generation rule lives where the generation
    authority lives. Participating modules per kind come from
-   engram.jsonc (`restore_kinds`) or the caller — never from content.
+   the effective `restoreKinds` setting, in configured order. An unconfigured
+   kind refuses `unknown_kind`; there is no request-level participant override.
+   The supported owner envelopes are those of Broca and Magic Context (see
+   below). The generation number refers to this device's ledger. An explicit
+   `device` other than this device refuses `device_not_local`; use `restore.run`
+   to recover files from another device's generation. `targetRoot`, if supplied,
+   must not overlap a path blocked by an unresolved restore; it does not
+   relocate the private handoff.
    A participant module `M` owns exactly the manifest entries whose ids start
    with `M/`: absent `paths`, restore selects all its entries and refuses if
    none exist; explicit paths may select only items in its own entries. Engram
     selects those entries before fetching their manifest pieces. Missing pieces
     belonging only to nonparticipants do not stop the unit restore.
-    A retry reads pieces only for owners without a terminal outcome. Replaying a
-    completed `runId` reads only the signed manifest root to identify its signer
-    for the reply's `origin` field (see below), then returns recorded outcomes
-    without invoking owners.
+   A retry reads pieces only for owners without a terminal outcome. A retained
+   completed `runId` replay with the same kind, ID, generation, resolved
+   participant plan and mode reads the signed manifest root for `origin`, then
+   returns the recorded outcomes without invoking owners. Engram retains the
+   100 newest completed run records (ordered by creation time, then ID), and
+   does not evict pending runs through that limit. An evicted `runId` starts a
+   new run with a new owner `commandId`; do not replay an old ID assuming it is
+   still an idempotency key. A changed plan for an ID still present refuses
+   `run_mismatch`. Without `runId`, Engram resumes a matching pending run or
+   allocates a new ID.
+
+A successful management reply carries `{generation, kind, id, runId,
+commandId, owners, origin, warnings}` under `result`. `runId` identifies the
+Engram run; `commandId` is the distinct owner idempotency key reused for that
+run. Each `owners` row includes `module`, `status` and `retryable`. `imported`
+is terminal; `refused` carries `refusal` and is retryable for `session_live`;
+`transport_error` carries `error` and is retryable. A successful response
+envelope can therefore report that one or more owners did not import.
 
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 
@@ -117,15 +137,9 @@ Recorded early by the three seats for the orchestrator draft:
   tree, no symlink traversal, placement is a COPY; the temp tree must
   survive until broca's ack returns (engram's deletion is
   unconditional after).
-- SUBC [#10]: wire shape = ordinary management-op pattern — consumer
-  connection route.opens each owner (management_surface, module_id
-  from restore_kinds), Request frame with {op/method, kind, id,
-  source}. PIN EACH OWNER'S ENVELOPE EXACTLY (op vs method, wrapped
-  {result:...} vs flat responses differ across owners) with a
-  fail-first test per owner. Reserved principal is stamped by the
-  daemon at route.bind; owners gate on it as in owner-export.
-  restore_kinds = {kind: [module_id]}, order = call order; unknown
-  kinds refused at the orchestrator BEFORE any materialization.
+- SUBC [#10]: Engram opens each owner's management route. The daemon stamps
+  Engram's reserved principal on the bind; the owner checks it. The exact
+  Request and reply bodies are shown below.
 - MC [#11]: import_unit carries a command_id (modeled on their
   state.import) — idempotent retry; a same-command replay returns the
   recorded outcome, never re-copies (response loss is safe). The
@@ -141,8 +155,30 @@ Recorded early by the three seats for the orchestrator draft:
   mismatched-content replay fails loud (ImportIdReuse semantics). A
   blind retry after a lost response is safe — `lineage_exists` then
   means genuinely occupied by DIFFERENT content, distinguished by
-  digest. Envelope pin: broca's surface is the wrapped {result:...}
-  convention (same as session.import).
+  digest.
+
+### Owner frames on the management route
+
+The Request body is `{"method":"import_unit","params":{"kind":"session",
+"id":"s-1","source":"/private/handoff/wal/s-1.wal","commandId":"<32 hex>"}}`.
+Engram forwards `mode` inside `params` only when it was supplied to
+`restore.unit` (for example `"mode":"replace"`). The following are complete
+JSON body shapes; the outer `result` belongs to the management route:
+
+| Owner | Frame | JSON body |
+| --- | --- | --- |
+| Broca | Response, import accepted | `{"result":{"result":{}}}` (the inner object may carry owner fields) |
+| Broca | Response, import refused | `{"result":{"result":{"refusal":{"code":"session_live"}}}}` (also accepts an inner object with `"status":"refused"`) |
+| Magic Context | Response, import accepted | `{"result":{"ok":true}}` |
+| Magic Context | Response, import refused | `{"result":{"ok":false,"conflict":{"live_rows":3}}}` (also accepts `refusal` or fields next to `ok`) |
+| Broca | Error, writer still live | `{"code":"session_live","message":"the session has a live writer"}` |
+| Magic Context | Error, live rows conflict | `{"code":"state_conflict","message":"live rows conflict","detail":{"live_rows":3,"live_coverage_ordinal":10,"artifact_coverage_ordinal":7}}` |
+
+For typed Error frames the wire `code` determines the refusal classification;
+any wire `detail` is preserved under `owners[].refusal.detail`. Legacy JSON
+refusal fields in the message are still accepted, but cannot override the
+frame's code or structured detail. A missing success envelope or an
+unrecognized Error code is reported as an owner `transport_error`.
 
 ## Origin diagnostics
 
@@ -158,7 +194,7 @@ resolve the signer.
 A restore from another member adds
 `{"code":"restore_from_another_machine","author":"<32 lowercase hex>"}`
 to `warnings` and logs the selected entry IDs. This warning is informational:
-restoring another machine's generation is a supported recovery path. It is
+restoring another machine's generation with `restore.run` is a supported recovery path. It is
 reported whether the restore writes to the original paths or a separate
 target folder. An unresolved signer adds
 `{"code":"restore_origin_unknown","author":"<32 lowercase hex>"}`
