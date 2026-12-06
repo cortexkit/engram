@@ -626,6 +626,89 @@ fn a_returning_page_db_wal_reopens_the_capture_gate() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn a_page_db_wal_disappearing_keeps_the_capture_gate_shut() {
+    let _kdf_slot = kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    let source = path.join("pagedb/store.db");
+    let wal = source.with_file_name("store.db-wal");
+    drop(write_fleet_sparse_page_db_module(&path, "pagedb", 2, 2));
+    let writer = rusqlite::Connection::open(&source).unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (3, X'01')", [])
+        .unwrap();
+    assert!(
+        wal.exists(),
+        "precondition: the owning app holds the WAL open"
+    );
+
+    // The streak latches while the WAL is present.
+    let params = json!({"captureOnly": true});
+    let latched = arm_capture_ceiling(&state, &params);
+
+    // The app closes the database and SQLite removes the WAL. That repairs
+    // nothing, so a full-cost capture must not be released again.
+    drop(writer);
+    assert!(!wal.exists(), "closing the only writer removes the WAL");
+    assert_ne!(
+        capture_environment_token(&state, &params),
+        latched,
+        "precondition: the exact token records the WAL's absence"
+    );
+    let prepared = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone())
+        .expect("a due fleet capture must evaluate its gate");
+    assert_eq!(
+        prepared.gate.halted(),
+        Some(true),
+        "a WAL that disappeared since the failure must not re-arm the gate"
+    );
+
+    // The app opens the database again: the environment is back to the one
+    // that failed, so the gate stays shut.
+    let writer = rusqlite::Connection::open(&source).unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (4, X'02')", [])
+        .unwrap();
+    assert!(wal.exists());
+    let prepared = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone())
+        .expect("a due fleet capture must evaluate its gate");
+    assert_eq!(prepared.gate.halted(), Some(true));
+    assert_eq!(prepared.environment, latched);
+
+    drop(writer);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn the_capture_environment_token_hashes_its_pieces_as_one_stream() {
+    // Tokens latched by earlier builds came from one streaming hasher with a
+    // byte per PageDb WAL. The recorded pieces must hash to the same bytes.
+    let stream = |first_wal: u8, second_wal: u8| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"version/data/store.db");
+        hasher.update(&[first_wal]);
+        hasher.update(b"/data/other.db");
+        hasher.update(&[second_wal]);
+        hasher.update(b"tail");
+        *hasher.finalize().as_bytes()
+    };
+    let mut environment = CaptureEnvironment::default();
+    environment.update(b"version");
+    environment.update(b"/data/store.db");
+    environment.wal(true);
+    environment.update(b"/data/other.db");
+    environment.wal(false);
+    environment.update(b"tail");
+    assert_eq!(environment.token(), stream(1, 0));
+    assert!(environment.matches_latched(stream(1, 0)));
+    // Latched with both WALs present: the second one has gone since.
+    assert!(environment.matches_latched(stream(1, 1)));
+    // Latched with the first WAL absent: it has appeared since, which re-arms.
+    assert!(!environment.matches_latched(stream(0, 0)));
+    assert!(!environment.matches_latched(stream(0, 1)));
+}
+
 #[cfg(windows)]
 #[test]
 fn replacing_a_windows_capture_source_at_the_same_path_rearms_the_gate() {

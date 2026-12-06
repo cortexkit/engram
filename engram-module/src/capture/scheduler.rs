@@ -61,7 +61,83 @@ pub(crate) const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
 /// without a timer that would replay a permanent fault forever.
 pub(crate) const CAPTURE_FAILURE_CEILING: u64 = 3;
 
-pub(crate) fn hash_capture_path_identity(hasher: &mut blake3::Hasher, path: &std::path::Path) {
+/// The inputs of the capture environment witness, kept in order so the gate
+/// can compare them with a latched token in more than one way. Hashing the
+/// pieces in order gives exactly the bytes a single streaming hasher gave, so
+/// tokens latched by earlier builds still compare equal.
+#[derive(Default)]
+pub(crate) struct CaptureEnvironment {
+    pieces: Vec<EnvironmentPiece>,
+}
+
+enum EnvironmentPiece {
+    Bytes(Vec<u8>),
+    /// Whether a PageDb source's `-wal` companion exists, hashed as one byte.
+    Wal(bool),
+}
+
+/// The most absent WAL companions the gate will try counting as present.
+/// Each one doubles the hashes a comparison needs; past this many the gate
+/// falls back to an exact match and so re-arms rather than stays shut.
+const TOLERATED_ABSENT_WALS: u32 = 8;
+
+impl CaptureEnvironment {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        match self.pieces.last_mut() {
+            Some(EnvironmentPiece::Bytes(last)) => last.extend_from_slice(bytes),
+            _ => self.pieces.push(EnvironmentPiece::Bytes(bytes.to_vec())),
+        }
+    }
+
+    pub(crate) fn wal(&mut self, present: bool) {
+        self.pieces.push(EnvironmentPiece::Wal(present));
+    }
+
+    /// The token latched with a failed attempt.
+    pub(crate) fn token(&self) -> [u8; 32] {
+        self.token_counting_present(0)
+    }
+
+    /// The token with the absent WALs selected by `mask` counted as present.
+    /// Bit `i` of `mask` selects the `i`-th absent WAL in witness order.
+    fn token_counting_present(&self, mask: u64) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        let mut absent = 0u32;
+        for piece in &self.pieces {
+            match piece {
+                EnvironmentPiece::Bytes(bytes) => {
+                    hasher.update(bytes);
+                }
+                EnvironmentPiece::Wal(true) => {
+                    hasher.update(&[1]);
+                }
+                EnvironmentPiece::Wal(false) => {
+                    hasher.update(&[u8::from((mask >> absent) & 1 == 1)]);
+                    absent += 1;
+                }
+            }
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Whether `latched` describes this environment, allowing WALs that were
+    /// present at the failure to have gone since. SQLite removes the WAL when
+    /// the last connection closes, so its disappearance is routine and repairs
+    /// nothing. A WAL appearing that was absent at the failure still re-arms.
+    pub(crate) fn matches_latched(&self, latched: [u8; 32]) -> bool {
+        let absent = self
+            .pieces
+            .iter()
+            .filter(|piece| matches!(piece, EnvironmentPiece::Wal(false)))
+            .count() as u32;
+        if absent > TOLERATED_ABSENT_WALS {
+            return self.token() == latched;
+        }
+        (0..1u64 << absent).any(|mask| self.token_counting_present(mask) == latched)
+    }
+}
+
+pub(crate) fn hash_capture_path_identity(hasher: &mut CaptureEnvironment, path: &std::path::Path) {
     hasher.update(path.to_string_lossy().as_bytes());
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -102,7 +178,7 @@ pub(crate) fn hash_capture_path_identity(hasher: &mut blake3::Hasher, path: &std
 }
 
 pub(crate) fn hash_capture_plan_environment(
-    hasher: &mut blake3::Hasher,
+    hasher: &mut CaptureEnvironment,
     plan: &engram_core::catalog::CapturePlan,
     data_root: &std::path::Path,
 ) {
@@ -120,8 +196,7 @@ pub(crate) fn hash_capture_plan_environment(
                 if entry.mechanism == engram_core::catalog::CaptureMechanism::PageDb {
                     // A restarted writer can recreate the WAL without replacing the
                     // main database. Only presence matters; WAL growth is not a repair.
-                    let present = engram_core::capture_db::wal_companion_present(&path);
-                    hasher.update(&[u8::from(present)]);
+                    hasher.wal(engram_core::capture_db::wal_companion_present(&path));
                 }
             }
             None => {
@@ -147,11 +222,20 @@ pub(crate) fn capture_environment_token(
     state: &EngramState,
     params: &serde_json::Value,
 ) -> [u8; 32] {
+    capture_environment(state, params).token()
+}
+
+/// The environment behind `capture_environment_token`, for the gate's
+/// comparison with a latched token.
+pub(crate) fn capture_environment(
+    state: &EngramState,
+    params: &serde_json::Value,
+) -> CaptureEnvironment {
     #[cfg(test)]
     state
         .capture_environment_derivations
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = CaptureEnvironment::default();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     match std::env::current_exe() {
         Ok(executable) => hash_capture_path_identity(&mut hasher, &executable),
@@ -249,7 +333,26 @@ pub(crate) fn capture_environment_token(
             hasher.update(b"invalid-explicit-capture-parameters");
         }
     }
-    *hasher.finalize().as_bytes()
+    hasher
+}
+
+/// A value the capture failure gate can compare with the latched environment.
+/// A bare token must match exactly; a full environment tolerates WALs that
+/// were present at the failure and have gone since.
+pub(crate) trait LatchedEnvironmentMatch {
+    fn matches_latched(&self, latched: [u8; 32]) -> bool;
+}
+
+impl LatchedEnvironmentMatch for [u8; 32] {
+    fn matches_latched(&self, latched: [u8; 32]) -> bool {
+        *self == latched
+    }
+}
+
+impl LatchedEnvironmentMatch for &CaptureEnvironment {
+    fn matches_latched(&self, latched: [u8; 32]) -> bool {
+        CaptureEnvironment::matches_latched(self, latched)
+    }
 }
 
 /// Whether the capture failure gate holds under `environment`, or `None`
@@ -258,7 +361,7 @@ pub(crate) fn capture_environment_token(
 /// when nothing can show that the failure streak is over.
 pub(crate) fn capture_failure_gate_holds(
     state: &EngramState,
-    environment: [u8; 32],
+    environment: impl LatchedEnvironmentMatch,
 ) -> Option<bool> {
     match state.store.as_ref().map(|store| store.capture_attempt()) {
         None => Some(false),
@@ -268,7 +371,7 @@ pub(crate) fn capture_failure_gate_holds(
                 attempt.consecutive_failures,
             ) && attempt
                 .attempt_environment
-                .is_some_and(|previous| previous == environment)
+                .is_some_and(|previous| environment.matches_latched(previous))
         })),
         Some(Err(error)) => {
             eprintln!("engram scheduler: capture failure gate not evaluated: {error}");
@@ -305,7 +408,7 @@ pub(crate) fn failure_streak_can_close_capture_gate(
 
 pub(crate) fn evaluate_capture_failure_gate(
     state: &EngramState,
-    environment: [u8; 32],
+    environment: &CaptureEnvironment,
 ) -> CaptureFailureGateEvaluation {
     match capture_failure_gate_holds(state, environment) {
         Some(halted) => state.record_capture_failure_gate_evaluation(halted),
@@ -353,13 +456,13 @@ where
     // cached before arbitration, so neither guard priority nor health needs to
     // repeat the filesystem walk or approximate the environment-sensitive gate.
     let params = capture_params(network_upload);
-    let environment = capture_environment_token(state, &params);
-    let gate = evaluate_capture_failure_gate(state, environment);
+    let measured = capture_environment(state, &params);
+    let gate = evaluate_capture_failure_gate(state, &measured);
     Some(PreparedSchedulerCapture {
         params,
         network_upload,
         gate,
-        environment,
+        environment: measured.token(),
     })
 }
 
