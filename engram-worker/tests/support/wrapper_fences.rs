@@ -20,7 +20,7 @@ pub(super) fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
         "unsigned worker token wrapper PUT",
     )?;
 
-    // Use a separate locator so the account JWT still exercises a fresh PUT.
+    // A separate locator, so the account sign-in refusal below is a fresh PUT.
     let signed_locator = [0x97; 32];
     let epoch = 1;
     let message = engram_core::wrapper_put::signing_message(
@@ -47,13 +47,20 @@ pub(super) fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
         .put_signed_wrapper(&signed_locator, &wire, epoch, &signature)?;
     assert_response(&signed, 200, "device-signed worker token wrapper PUT")?;
 
-    let stored = account
+    // The account has a control head, so the account sign-in's unsigned
+    // upload is refused and only the device-signed copy is stored.
+    let refused = account
         .client
         .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?;
-    assert_response(&stored, 200, "account wrapper PUT")?;
+    assert_refusal(
+        &refused,
+        403,
+        "wrapper_signature_required",
+        "account sign-in wrapper PUT after genesis",
+    )?;
     let observed = account
         .client
-        .get_wrapper(&locator, V2Credential::AccountJwt)?;
+        .get_wrapper(&signed_locator, V2Credential::AccountJwt)?;
     assert_response(&observed, 200, "wrapper GET observes PUT")?;
     assert_equal(observed.body, wire, "wrapper GET exact bytes")
 }

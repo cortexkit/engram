@@ -33,6 +33,8 @@ mod nonces;
 mod pin_renewal;
 #[path = "v3_cost/request_history.rs"]
 mod request_history;
+#[path = "v3_cost/roster_reads.rs"]
+mod roster_reads;
 
 const WIRE: u64 = 64;
 const FLOOR_INDEX_WRITES: u64 = 2;
@@ -313,11 +315,26 @@ fn wrapper_request(
         .bearer_auth(acct.client.account_jwt())
 }
 
+/// Upload as the account's device does once genesis has committed: under its
+/// worker token, signed for key epoch 1. These callers upload before any
+/// rotation, while the committed key epoch is still 0.
 fn wrapper_put(acct: &Acct, locator: [u8; 32], wire: &[u8]) -> Response {
-    wrapper_request(acct, reqwest::Method::PUT, locator)
-        .body(wire.to_vec())
-        .send()
-        .unwrap()
+    wrapper_put_at(acct, locator, wire, 1)
+}
+
+/// `wrapper_put` signed for `epoch`, the committed key epoch plus one.
+fn wrapper_put_at(acct: &Acct, locator: [u8; 32], wire: &[u8], epoch: u64) -> Response {
+    let mut request = acct
+        .http
+        .put(format!("{}/wrapper/{}", acct.base, hex_of(&locator)))
+        .bearer_auth(acct.client.worker_token().unwrap())
+        .body(wire.to_vec());
+    for (name, value) in
+        engram_worker_harness::signed_wrapper_headers(acct.id, &acct.key, &locator, wire, epoch)
+    {
+        request = request.header(name, value);
+    }
+    request.send().unwrap()
 }
 
 fn wrapper_get(acct: &Acct, locator: [u8; 32]) -> Response {
@@ -574,8 +591,10 @@ fn wrapper_retirement_backfills_fenced_pages_and_keeps_a_reused_current_locator(
     assert_eq!(wrapper_get(&acct, current).bytes().unwrap().as_ref(), wire);
     assert_eq!(wrapper_get(&acct, unnamed).bytes().unwrap().as_ref(), wire);
 
+    // The seeded history committed key epoch 63, so the next upload is
+    // signed for epoch 64.
     assert_eq!(
-        wrapper_put(&acct, next, &wire).status(),
+        wrapper_put_at(&acct, next, &wire, 64).status(),
         200,
         "the full account can now stage a wrapper"
     );

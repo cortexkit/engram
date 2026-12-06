@@ -105,11 +105,18 @@ Worker.
   `genesis_create` and the unsigned `quota_set` stay account-JWT only, so an
   enrolled machine never needs a login for its own signed acts. Account JWTs
    are refused on publish, roster, restore, session, generations, purge,
-   and session-index, which need a device worker token. `/chain` admits
+   session-index and object GET, which need a device worker token. `/chain` admits
    both, because a machine recovering after losing every device has only the
    account JWT. The edge forwards the device pseudonym only from a verified
    worker token. The account object checks that device’s roster membership on
-   POST and DELETE.
+   every request that carries it, reads included, so a removed device's
+   unexpired token is refused there with `device_not_enrolled`. The edge-only
+   routes never reach the account object: object GET and PUT and wrapper GET
+   check the token, not the roster, so a removed device keeps them until its
+   token expires (at most 30 minutes). An object PUT also needs a claim
+   receipt, and one obtained before removal stays usable until it expires.
+   A wrapper PUT does reach the account object, which requires an active
+   signer.
   The daemon-managed cloud connection setting is `workerUrl`, not an account
   credential or token-file path. Session renewal and uploads mint short-lived
   worker tokens from the enrolled device key. Human-present enrollment, unsigned quota
@@ -414,7 +421,10 @@ returns a stateless challenge, and `POST /sync` carries a device-signed request
 plus an ephemeral X25519 key. The account object checks roster membership and
 consumes the challenge nonce, then answers with `SyncStateView` (account
 generation, control head) sealed to that key. Both routes are rate limited per
-source. The module then calls `POST /a/:id/auth`, a bearer-less device-signed
+source address at the edge: every challenge counts, and a `POST /sync` counts
+when refused. Only a verified `POST /sync` takes from the account's own
+per-minute budget; a challenge takes none, because naming an enrolled public
+key proves nothing. The engram daemon then calls `POST /a/:id/auth`, a bearer-less device-signed
 `DeviceAuth` fenced on the exact control head, and the account object mints a
 worker token: an EdDSA JWS of at most 30 minutes, verified by the edge against
 `/.well-known/jwks.json`. A device the roster no longer lists is refused 403
@@ -631,7 +641,8 @@ route and no implemented server reconstruction from R2 mirrors. See
   upload is signed by the worker token's active roster device, binding its
   account, locator, ciphertext hash and next key epoch. A byte-identical
   retry at the same locator is allowed; account-JWT bootstrap PUTs retain
-  their attestation path.
+  their attestation path, and only before genesis: once the account has a
+  control head, an unsigned PUT is refused 403 `wrapper_signature_required`.
 - **Out-of-date keys.** Rotation, revoke, approval and capture sealing refuse
   `keys_out_of_date` if the vault lacks any committed BMK, using the last
   verified roster for offline capture. Publication syncs and checks before

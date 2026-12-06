@@ -692,6 +692,17 @@ impl Account {
         })
     }
 
+    /// Upload a recovery wrapper as this account's device does once genesis
+    /// has committed: under its worker token, signed for key epoch 1.
+    fn put_device_wrapper(
+        &self,
+        locator: &[u8; 32],
+        wire: &[u8],
+    ) -> Result<real_worker::HttpResponse, String> {
+        self.client
+            .put_device_wrapper(self.id, &self.device, locator, wire, 1)
+    }
+
     /// Sign `act` with this account's device at the Worker's current chain tip
     /// and send it to the lifecycle route under the account JWT. On success
     /// the local control head follows the record, as a device's sync would.
@@ -3402,7 +3413,12 @@ fn pinned_object_get(
         .map_err(|e| e.to_string())?;
     send_http(
         http.get(format!("{}/o/{}", harness.base_url(), hex(object_id)))
-            .bearer_auth(account.client.account_jwt())
+            .bearer_auth(
+                account
+                    .client
+                    .worker_token()
+                    .ok_or("worker token missing")?,
+            )
             .header("x-engram-restore-pin", hex(pin)),
     )
 }
@@ -4796,10 +4812,14 @@ fn purge_followup_refuses_inflight_wrapper_commit(
     wire[..4].copy_from_slice(b"ENGW");
     purge_pause(&account, "wrapper_put", Some(true))?;
     purge_pause(&account, "wrapper_commit", Some(true))?;
-    let writer_client = harness.client_for_account(account.id)?;
+    // Its own token-holding client, so the paused upload does not hold the
+    // account that the purge below mutates.
+    let mut writer_client = harness.client_for_account(account.id)?;
+    writer_client.mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+    let (id, device) = (account.id, account.device.clone());
     std::thread::scope(|scope| -> Result<(), String> {
         let writer =
-            scope.spawn(|| writer_client.put_wrapper(&locator, &wire, V2Credential::AccountJwt));
+            scope.spawn(|| writer_client.put_device_wrapper(id, &device, &locator, &wire, 1));
         wait_for(&account, "writer passed entry", |a| {
             purge_pause(a, "wrapper_put", None)
         })?;
@@ -4855,9 +4875,11 @@ fn purge_followup_reclaims_wrapper_after_failed_rollback(
         &account,
         serde_json::json!({"op":"wrapper_rollback_failure", "on":true}),
     )?;
-    let client = harness.client_for_account(account.id)?;
+    let mut client = harness.client_for_account(account.id)?;
+    client.mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+    let (id, device) = (account.id, account.device.clone());
     std::thread::scope(|scope| -> Result<(), String> {
-        let writer = scope.spawn(|| client.put_wrapper(&locator, &wire, V2Credential::AccountJwt));
+        let writer = scope.spawn(|| client.put_device_wrapper(id, &device, &locator, &wire, 1));
         wait_for(&account, "admitted writer before PUT", |a| {
             purge_pause(a, "wrapper_put", None)
         })?;
@@ -5219,9 +5241,7 @@ fn edge_wrapper_quota_and_bootstrap_cap(
     wire[..4].copy_from_slice(b"ENGW");
     let account = Account::create(&harness, 0xF1, 100)?;
     assert_response(
-        &account
-            .client
-            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        &account.put_device_wrapper(&[1; 32], &wire)?,
         200,
         "wrapper fits quota",
     )?;
@@ -5231,9 +5251,7 @@ fn edge_wrapper_quota_and_bootstrap_cap(
         "wrapper quota debit",
     )?;
     assert_response(
-        &account
-            .client
-            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        &account.put_device_wrapper(&[1; 32], &wire)?,
         200,
         "wrapper replay",
     )?;
@@ -5243,9 +5261,7 @@ fn edge_wrapper_quota_and_bootstrap_cap(
         "wrapper replay is not charged twice",
     )?;
     assert_refusal(
-        &account
-            .client
-            .put_wrapper(&[2; 32], &wire, V2Credential::AccountJwt)?,
+        &account.put_device_wrapper(&[2; 32], &wire)?,
         409,
         "storage_ceiling_exceeded",
         "wrapper quota bound",
@@ -5491,7 +5507,7 @@ fn edge_unauthenticated_sync_is_unbilled(
             "public challenges write no SQL",
         )?;
     }
-    let limited = send_http(
+    let unlimited = send_http(
         http.get(format!(
             "{}/a/{}/sync-challenge",
             harness.base_url(),
@@ -5503,16 +5519,13 @@ fn edge_unauthenticated_sync_is_unbilled(
         )
         .header("cf-connecting-ip", "198.51.100.1"),
     )?;
-    assert_refusal(
-        &limited,
-        429,
-        "sync_rate_limited",
-        "IP rotation cannot reset the account limit",
-    )?;
+    // Naming a public key proves nothing, so challenges take no account
+    // budget; only the edge's per-address limiter bounds them.
+    assert_response(&unlimited, 200, "challenges take no per-account budget")?;
     assert_equal(
-        require_counters(&limited, "unbilled rate refusal")?.rows_written,
+        require_counters(&unlimited, "unbilled challenge past the old limit")?.rows_written,
         0,
-        "rate refusal writes no SQL",
+        "a challenge past the old account limit writes no SQL",
     )?;
     let malformed = account.client.post_v2(
         account.id,
@@ -5688,9 +5701,7 @@ fn edge_wrapper_purge_is_fenced(harness: &ScenarioMutex<WorkerHarness>) -> Resul
     let mut wire = vec![7; 96];
     wire[..4].copy_from_slice(b"ENGW");
     assert_response(
-        &account
-            .client
-            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        &account.put_device_wrapper(&[1; 32], &wire)?,
         200,
         "wrapper before purge",
     )?;
@@ -5700,9 +5711,7 @@ fn edge_wrapper_purge_is_fenced(harness: &ScenarioMutex<WorkerHarness>) -> Resul
         "request purge",
     )?;
     assert_refusal(
-        &account
-            .client
-            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        &account.put_device_wrapper(&[1; 32], &wire)?,
         409,
         "purge_in_progress",
         "wrapper retry cannot bypass purge fence",
@@ -5719,12 +5728,22 @@ fn edge_wrapper_failed_write_leaves_no_binding(
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
-    let response = send_http(
-        http.put(format!("{}/wrapper/{}", harness.base_url(), hex(&[1; 32])))
-            .bearer_auth(account.client.account_jwt())
-            .header("x-engram-test-wrapper-write-failure", "1")
-            .body(wire.clone()),
-    )?;
+    let mut request = http
+        .put(format!("{}/wrapper/{}", harness.base_url(), hex(&[1; 32])))
+        .bearer_auth(
+            account
+                .client
+                .worker_token()
+                .ok_or("worker token missing")?,
+        )
+        .header("x-engram-test-wrapper-write-failure", "1")
+        .body(wire.clone());
+    for (name, value) in
+        real_worker::signed_wrapper_headers(account.id, &account.device, &[1; 32], &wire, 1)
+    {
+        request = request.header(name, value);
+    }
+    let response = send_http(request)?;
     assert_response(&response, 500, "injected R2 write refusal")?;
     assert_equal(
         account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
@@ -5733,9 +5752,7 @@ fn edge_wrapper_failed_write_leaves_no_binding(
     )?;
     wire[5] ^= 1;
     assert_response(
-        &account
-            .client
-            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        &account.put_device_wrapper(&[1; 32], &wire)?,
         200,
         "failed write leaves locator unbound",
     )?;
@@ -5908,33 +5925,21 @@ fn edge_enrolled_wrapper_cap_and_concurrent_quota(
     wire[..4].copy_from_slice(b"ENGW");
     for locator in 1..=64 {
         assert_response(
-            &capped
-                .client
-                .put_wrapper(&[locator; 32], &wire, V2Credential::AccountJwt)?,
+            &capped.put_device_wrapper(&[locator; 32], &wire)?,
             200,
             "enrolled wrapper within cap",
         )?;
     }
     assert_refusal(
-        &capped
-            .client
-            .put_wrapper(&[65; 32], &wire, V2Credential::AccountJwt)?,
+        &capped.put_device_wrapper(&[65; 32], &wire)?,
         409,
         "wrapper_count_limit",
         "enrolled wrapper cap",
     )?;
     let quota = Account::create(&harness, 0x12, 100)?;
     let replies = std::thread::scope(|scope| {
-        let one = scope.spawn(|| {
-            quota
-                .client
-                .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)
-        });
-        let two = scope.spawn(|| {
-            quota
-                .client
-                .put_wrapper(&[2; 32], &wire, V2Credential::AccountJwt)
-        });
+        let one = scope.spawn(|| quota.put_device_wrapper(&[1; 32], &wire));
+        let two = scope.spawn(|| quota.put_device_wrapper(&[2; 32], &wire));
         Ok::<_, String>(vec![
             one.join().map_err(|_| "wrapper upload panicked")??,
             two.join().map_err(|_| "wrapper upload panicked")??,
@@ -6754,7 +6759,12 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
         ] {
             let mut get = http
                 .get(format!("{}/o/{}", harness.base_url(), hex(&chunk.id)))
-                .bearer_auth(uploads.client.account_jwt());
+                .bearer_auth(
+                    uploads
+                        .client
+                        .worker_token()
+                        .ok_or("worker token missing")?,
+                );
             if let Some(pin) = header {
                 get = get.header("x-engram-restore-pin", hex(&pin));
             }
@@ -6932,8 +6942,7 @@ fn stale_purge_followup_cannot_fence_reenrolled_account(
         let mut wire = vec![0xaf; 96];
         wire[..4].copy_from_slice(b"ENGW");
         assert_response(
-            &new.client
-                .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?,
+            &new.put_device_wrapper(&locator, &wire)?,
             200,
             "new account owns wrapper before stale continuation resumes",
         )?;

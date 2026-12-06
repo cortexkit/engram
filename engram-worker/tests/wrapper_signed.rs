@@ -149,6 +149,10 @@ fn wrapper_signed_vectors_and_admission_order() {
         let (status, result) = put(&worker, token, &locator, bytes, epoch, signature);
         assert_eq!((status, result.as_str()), expected);
     };
+    let check_at = |at: &[u8; 32], bytes: &[u8], epoch, signature: &str, expected| {
+        let (status, result) = put(&worker, token, at, bytes, epoch, Some(signature));
+        assert_eq!((status, result.as_str()), expected);
+    };
     for malformed in ["+1", "18446744073709551616", "1, 2"] {
         check(
             token,
@@ -235,11 +239,12 @@ fn wrapper_signed_vectors_and_admission_order() {
         ),
         &[pseudonym(&signer)],
     );
+    // Fill the table with copies signed for the next epoch, as an
+    // interrupted series of rotation uploads would leave it.
     for index in 0..63 {
-        let reply = client
-            .put_wrapper(&[index; 32], &body, V2Credential::AccountJwt)
-            .unwrap();
-        assert_eq!(reply.status, 200, "{}", reply.text());
+        let locator = [index; 32];
+        let signature = vector::signature(token, &locator, &body, 2);
+        check_at(&locator, &body, "2", &signature, (200, "stored"));
     }
     check(token, &body, "1", Some(&signature), (200, "exists"));
     check(

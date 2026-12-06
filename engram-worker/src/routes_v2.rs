@@ -269,20 +269,21 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);
     }
-    if matches!(req.method(), Method::Post | Method::Delete) {
-        if let Some(device) = req
-            .headers()
-            .get(crate::DEVICE_PSEUDONYM_HEADER)
-            .ok()
-            .flatten()
-            .and_then(|value| hex_to_array::<16>(&value))
-        {
-            if let Err(error) = require_enrolled(rows, &device) {
-                return Some(match error {
-                    rows_sql::RowsError::Conflict(code) => crate::typed_error(403, &code),
-                    error => crate::internal_error("device roster", &error),
-                });
-            }
+    // The edge sets this header only from a verified worker token. A device
+    // the roster no longer lists keeps its token until the token expires, so
+    // membership is checked on every request that carries it, reads included.
+    if let Some(device) = req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)
+        .ok()
+        .flatten()
+        .and_then(|value| hex_to_array::<16>(&value))
+    {
+        if let Err(error) = require_enrolled(rows, &device) {
+            return Some(match error {
+                rows_sql::RowsError::Conflict(code) => crate::typed_error(403, &code),
+                error => crate::internal_error("device roster", &error),
+            });
         }
     }
     #[cfg(feature = "test-hooks")]

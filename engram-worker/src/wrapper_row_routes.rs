@@ -9,7 +9,12 @@ use worker::{Method, Request, Response, Result};
 // accounts retain a bounded rotation history, charged against their quota.
 const BOOTSTRAP_WRAPPERS: u64 = 2;
 const ENROLLED_WRAPPERS: u64 = 64;
+/// The refusal for an unsigned wrapper upload to an account that has a
+/// control head.
+const WRAPPER_SIGNATURE_REQUIRED: &str = "wrapper_signature_required";
 
+/// `rotation_epochs` is `Some((requested, committed))` for a roster device's
+/// signed upload and `None` for an unsigned account sign-in upload.
 fn wrapper_effects(
     rows: &impl AccountRows,
     account: &str,
@@ -19,6 +24,17 @@ fn wrapper_effects(
     let mut registers = rows.registers()?;
     if registers.purging {
         return Err(RowsError::Conflict("purge_in_progress".into()));
+    }
+    let enrolled = rows.control_head()? != [0; 32];
+    // The unsigned upload is the bootstrap path, before genesis commits a
+    // control head. After that only a roster device's signed upload may bind
+    // a wrapper: unsigned copies are never named by a control record, so they
+    // are never retired, and a table filled with them would refuse the next
+    // revoke or key rotation for good. A byte-identical repeat of the
+    // bootstrap upload is refused too; the daemon never sends one after
+    // genesis.
+    if enrolled && rotation_epochs.is_none() {
+        return Err(RowsError::Conflict(WRAPPER_SIGNATURE_REQUIRED.into()));
     }
     if let Some(existing) = rows.wrapper(&row.locator)? {
         // Older rows were never charged; the caps bound that legacy storage.
@@ -34,7 +50,6 @@ fn wrapper_effects(
     if rotation_epochs.is_some_and(|(requested, committed)| requested != u64::from(committed) + 1) {
         return Err(RowsError::Conflict("wrapper_epoch_mismatch".into()));
     }
-    let enrolled = rows.control_head()? != [0; 32];
     let (count, _) = rows.wrapper_totals()?;
     if count
         >= if enrolled {
@@ -273,7 +288,9 @@ fn wrapper_error(error: RowsError) -> Result<Response> {
         RowsError::Conflict(code)
             if matches!(
                 code.as_str(),
-                "wrapper_signer_inactive" | "wrapper_signature_invalid"
+                "wrapper_signer_inactive"
+                    | "wrapper_signature_invalid"
+                    | WRAPPER_SIGNATURE_REQUIRED
             ) =>
         {
             typed_error(403, &code)
@@ -314,6 +331,9 @@ mod tests {
         }
     }
 
+    /// The signed upload of a roster device at key epoch 0.
+    const SIGNED: Option<(u64, u32)> = Some((1, 0));
+
     /// A stored quota of 0 means the default 10 GiB ceiling, as publish
     /// reservations read it: a wrapper that lands exactly on that ceiling is
     /// charged, the stored quota stays 0, and one byte more is refused.
@@ -321,23 +341,47 @@ mod tests {
     fn zero_quota_wrapper_upload_uses_the_default_ceiling() {
         assert_eq!(effective_quota(0), DEFAULT_QUOTA_BYTES);
         let fresh = enrolled_zero_quota(0);
-        let effects = wrapper_effects(&fresh, "acct", &wrapper(1, 96), None).unwrap();
+        let effects = wrapper_effects(&fresh, "acct", &wrapper(1, 96), SIGNED).unwrap();
         assert!(
             matches!(effects.last(), Some(Effect::UpdateRegisters(registers)) if registers.used_bytes == 96 && registers.quota_bytes == 0),
             "{effects:?}"
         );
 
         let rows = enrolled_zero_quota(DEFAULT_QUOTA_BYTES - 100);
-        let effects = wrapper_effects(&rows, "acct", &wrapper(2, 100), None).unwrap();
+        let effects = wrapper_effects(&rows, "acct", &wrapper(2, 100), SIGNED).unwrap();
         assert!(
             matches!(effects.last(), Some(Effect::UpdateRegisters(registers)) if registers.used_bytes == DEFAULT_QUOTA_BYTES && registers.quota_bytes == 0),
             "{effects:?}"
         );
         assert_eq!(
-            wrapper_effects(&rows, "acct", &wrapper(3, 101), None),
+            wrapper_effects(&rows, "acct", &wrapper(3, 101), SIGNED),
             Err(RowsError::Conflict(
                 super::rows_sql::STORAGE_CEILING_EXCEEDED.into()
             ))
+        );
+    }
+
+    /// An unsigned upload binds only before genesis; afterwards it is refused
+    /// even when it repeats a row that is already bound.
+    #[test]
+    fn unsigned_upload_binds_only_without_a_control_head() {
+        let bootstrap = MemRows::new();
+        assert!(wrapper_effects(&bootstrap, "acct", &wrapper(1, 96), None).is_ok());
+        let mut rows = enrolled_zero_quota(0);
+        rows.apply(&[Effect::UpsertWrapper(wrapper(1, 96))])
+            .unwrap();
+        for row in [wrapper(1, 96), wrapper(2, 96)] {
+            assert_eq!(
+                wrapper_effects(&rows, "acct", &row, None),
+                Err(RowsError::Conflict(
+                    super::WRAPPER_SIGNATURE_REQUIRED.into()
+                ))
+            );
+        }
+        assert_eq!(
+            wrapper_effects(&rows, "acct", &wrapper(1, 96), SIGNED),
+            Ok(Vec::new()),
+            "a signed byte-identical retry is still answered"
         );
     }
 }

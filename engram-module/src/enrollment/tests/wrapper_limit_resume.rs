@@ -40,11 +40,16 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
     let authority = SigningKey::from_bytes(&[0x25; 32]);
     let first_rotation = chain.len();
     let mut head = ks.control_head;
+    // The seeded copies are this device's signed uploads for key epoch 1: the
+    // Worker refuses an unsigned upload once the account exists.
+    client
+        .mint_worker_token(account, &signer, ks.control_head, ks.account_generation)
+        .unwrap();
     for epoch in 1..=63u8 {
         let locator = [epoch; 32];
         assert_ne!(locator, ks.wrapper_locator);
         let reply = client
-            .put_wrapper(&locator, &ks.wrapper_wire, V2Credential::AccountJwt)
+            .put_device_wrapper(account, &signer, &locator, &ks.wrapper_wire, 1)
             .unwrap();
         assert_eq!(reply.status, 200, "{}", reply.text());
         let bmk = [epoch; 32];

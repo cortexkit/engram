@@ -7,33 +7,28 @@ use rows_sql::AccountRows;
 use std::collections::BTreeSet;
 
 const DEVICE_KEY_HEADER: &str = "x-engram-device-key";
-const CHALLENGE_LIMIT_PER_MINUTE: u32 = 30;
 const POST_LIMIT_PER_MINUTE: u32 = 60;
 
-fn take_budget(window: &std::cell::Cell<(u64, u32, u32)>, now: u64, challenge: bool) -> bool {
-    let (start, mut challenges, mut posts) = window.get();
-    let start = if now.saturating_sub(start) >= 60_000 {
-        challenges = 0;
-        posts = 0;
-        now
+/// Take one verified sync from the account's per-minute budget.
+///
+/// Only a `POST /sync` whose signature verified reaches this, so only a
+/// holder of an enrolled device's private key can spend the budget. Challenge
+/// issuance deliberately takes none: a challenge is stateless, and naming an
+/// enrolled public key proves nothing because public keys are readable from
+/// the control chain. A per-account challenge budget let anyone who knew one
+/// public key keep every device of the account from syncing. The edge's
+/// per-source limiter bounds challenge traffic instead.
+fn take_budget(window: &std::cell::Cell<(u64, u32)>, now: u64) -> bool {
+    let (start, posts) = window.get();
+    let (start, posts) = if now.saturating_sub(start) >= 60_000 {
+        (now, 0)
     } else {
-        start
+        (start, posts)
     };
-    let count = if challenge {
-        &mut challenges
-    } else {
-        &mut posts
-    };
-    let limit = if challenge {
-        CHALLENGE_LIMIT_PER_MINUTE
-    } else {
-        POST_LIMIT_PER_MINUTE
-    };
-    if *count >= limit {
+    if posts >= POST_LIMIT_PER_MINUTE {
         return false;
     }
-    *count += 1;
-    window.set((start, challenges, posts));
+    window.set((start, posts + 1));
     true
 }
 
@@ -76,11 +71,6 @@ fn challenge_reply<B: rows_sql::SqlBackend>(
         Ok(Some(_)) => {}
         Ok(None) => return typed_error(403, "device_not_enrolled"),
         Err(error) => return crate::internal_error("sync", &error),
-    }
-    // A public account id alone must not consume enrolled devices' capacity
-    // to discover the current head. Only an enrolled key enters this budget.
-    if !take_budget(&account_do.sync_window, Date::now().as_millis(), true) {
-        return typed_error(429, "sync_rate_limited");
     }
     let account = account_from_path(&req.path())?;
     let now = Date::now().as_millis();
@@ -163,7 +153,7 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
     };
     // Invalid signatures never take a slot from the account's real devices.
     // Verification includes current roster membership and challenge binding.
-    if !take_budget(&account_do.sync_window, Date::now().as_millis(), false) {
+    if !take_budget(&account_do.sync_window, Date::now().as_millis()) {
         return typed_error(429, "sync_rate_limited");
     }
     if let Err(error) =
@@ -190,20 +180,15 @@ fn account_from_path(path: &str) -> Result<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn verified_sync_budgets_are_separate_and_reset_together() {
-        let window = std::cell::Cell::new((60_000, 0, 0));
-        for _ in 0..30 {
-            assert!(super::take_budget(&window, 60_001, true));
-        }
-        assert!(!super::take_budget(&window, 60_001, true));
+    fn verified_sync_budget_is_bounded_and_resets_each_minute() {
+        let window = std::cell::Cell::new((60_000, 0));
         for _ in 0..60 {
-            assert!(super::take_budget(&window, 60_001, false));
+            assert!(super::take_budget(&window, 60_001));
         }
-        assert!(!super::take_budget(&window, 60_001, false));
-        assert_eq!(window.get(), (60_000, 30, 60));
-        assert!(super::take_budget(&window, 120_000, false));
-        assert_eq!(window.get(), (120_000, 0, 1));
-        assert!(super::take_budget(&window, 120_000, true));
+        assert!(!super::take_budget(&window, 60_001));
+        assert_eq!(window.get(), (60_000, 60));
+        assert!(super::take_budget(&window, 120_000));
+        assert_eq!(window.get(), (120_000, 1));
     }
     #[test]
     fn non_ascii_device_key_is_refused_without_a_panic() {

@@ -244,6 +244,11 @@ pub async fn get_object(
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    // Backup reads need a device: the account sign-in is refused here as it
+    // is on generations, restore and every other route that names objects.
+    if claims.worker.is_none() {
+        return typed_upload_error(403, "device_token_required");
+    }
     let account_hex = match auth::account_hex_from_sub(&claims.sub) {
         Some(hex) => hex,
         None => return Response::error("malformed account identity", 401),

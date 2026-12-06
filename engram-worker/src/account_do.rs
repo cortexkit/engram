@@ -174,7 +174,9 @@ pub struct EngramAccountDo {
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
     wrapper_wake: Cell<Option<bool>>,
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
-    pub(super) sync_window: Cell<(u64, u32, u32)>,
+    /// Window start and count of verified `POST /sync` requests this minute
+    /// (`sync_routes::take_budget`).
+    pub(super) sync_window: Cell<(u64, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
     #[cfg(feature = "test-hooks")]
     pub(super) v3_hooks: RefCell<crate::v3::hooks::Controls>,
@@ -515,7 +517,7 @@ impl DurableObject for EngramAccountDo {
             wrapper_writer: futures_util::lock::Mutex::new(()),
             wrapper_wake: Cell::new(None),
             purge_finish_writer: futures_util::lock::Mutex::new(()),
-            sync_window: Cell::new((0, 0, 0)),
+            sync_window: Cell::new((0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
             #[cfg(feature = "test-hooks")]
             v3_hooks: RefCell::new(crate::v3::hooks::Controls::default()),

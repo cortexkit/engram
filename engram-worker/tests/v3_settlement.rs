@@ -1026,12 +1026,14 @@ fn abandoned_claim_resolves_by_production_alarm_without_run_now() {
 #[test]
 fn wrapper_bind_charges_family_registers_atomically() {
     let mut a = Account::new();
+    // The account's device; `Account::new` enrolls it from this seed.
+    let signer = SigningKey::from_bytes(&[0x42; 32]);
     let before = a.registers();
     let mut wrapper = vec![7; 96];
     wrapper[..4].copy_from_slice(b"ENGW");
     let response = a
         .client
-        .put_wrapper(&[0x56; 32], &wrapper, V2Credential::AccountJwt)
+        .put_device_wrapper(a.id, &signer, &[0x56; 32], &wrapper, 1)
         .unwrap();
     assert_eq!(response.status, 200, "{}", response.text());
     let bound = a.registers();
@@ -1039,7 +1041,7 @@ fn wrapper_bind_charges_family_registers_atomically() {
     assert_eq!(bound[7] - before[7], 96);
     let response = a
         .client
-        .put_wrapper(&[0x56; 32], &wrapper, V2Credential::AccountJwt)
+        .put_device_wrapper(a.id, &signer, &[0x56; 32], &wrapper, 1)
         .unwrap();
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(a.registers(), bound);

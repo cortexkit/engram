@@ -393,6 +393,14 @@ fn verify_req_crypto(req: &SignedReq, body: &[u8], roster: &RosterState) -> Resu
     if req.account_id != roster.account_id {
         return Err(ReqError::WrongAccount);
     }
+    verify_req_signature(req, body)
+}
+
+/// Verify only that `body` matches the envelope's digest and that the
+/// envelope is signed by the key it names. A gateway runs this before it
+/// looks that key up, so a request forged without the private key gets the
+/// same refusal whether or not the key is enrolled.
+pub fn verify_req_signature(req: &SignedReq, body: &[u8]) -> Result<(), ReqError> {
     if *blake3::hash(body).as_bytes() != req.body_digest {
         return Err(ReqError::BodyMismatch);
     }
@@ -600,6 +608,25 @@ mod tests {
         req.expiry_do_ms += 1;
         assert_eq!(
             verify_req(&req, body, &roster, 1),
+            Err(ReqError::BadSignature)
+        );
+    }
+
+    /// The roster-free check sees the same body and signature failures, and
+    /// it refuses a request naming another key without needing a roster.
+    #[test]
+    fn signature_check_needs_no_roster() {
+        let d = key(1);
+        let roster = roster_with(&d);
+        let (mut req, body) = req_for(&d, &roster, 1);
+        assert_eq!(verify_req_signature(&req, body), Ok(()));
+        assert_eq!(
+            verify_req_signature(&req, b"other-body"),
+            Err(ReqError::BodyMismatch)
+        );
+        req.signer_pubkey = key(2).verifying_key().to_bytes();
+        assert_eq!(
+            verify_req_signature(&req, body),
             Err(ReqError::BadSignature)
         );
     }

@@ -233,17 +233,21 @@ fn success(r: reqwest::blocking::Response) -> Value {
 #[test]
 fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     let h = harness();
-    // The warm 17-read path covers the checks that the calling device is
+    // The warm 18-read path covers the checks that the calling device is
     // enrolled and that the account is not purging and is still the same
     // incarnation (a random id per account life, so a request that started
-    // before a purge and re-creation cannot write into the new account); the
+    // before a purge and re-creation cannot write into the new account). The
+    // membership check runs on reads as well as writes, so a request using a
+    // removed device's unexpired token is refused before it can read account
+    // data; the check itself reads the roster, one row per enrolled device,
+    // and those rows are part of the count. Then come the
     // state registers, roster, control head and pending reseed acknowledgments;
     // and bookkeeping plus alarm rearming. Bookkeeping reads one account
     // snapshot; alarm rearm rechecks the incarnation after reading runtime
     // alarm and purge state. Object counts reuse the state-register snapshot.
     // An armed sweep adds one progress row, and unrelated tables must add none.
     for (old_plan, sweep_armed, expected) in
-        [(true, false, 17), (false, false, 17), (false, true, 18)]
+        [(true, false, 18), (false, false, 18), (false, true, 19)]
     {
         let a = Account::with_alarm_control(&h, old_plan, true);
         assert_eq!(
@@ -730,7 +734,7 @@ fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_wrapper() {
     wrapper[..4].copy_from_slice(b"ENGW");
     expect(
         &a.client
-            .put_wrapper(&[0x56; 32], &wrapper, V2Credential::AccountJwt)
+            .put_device_wrapper(a.id, &a.key, &[0x56; 32], &wrapper, 1)
             .unwrap(),
         200,
     );
