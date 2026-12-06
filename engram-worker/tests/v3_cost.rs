@@ -33,6 +33,8 @@ mod nonces;
 mod pin_renewal;
 #[path = "v3_cost/request_history.rs"]
 mod request_history;
+#[path = "v3_cost/roster_reads.rs"]
+mod roster_reads;
 
 const WIRE: u64 = 64;
 const FLOOR_INDEX_WRITES: u64 = 2;

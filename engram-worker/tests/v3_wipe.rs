@@ -233,8 +233,10 @@ fn success(r: reqwest::blocking::Response) -> Value {
 #[test]
 fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     let h = harness();
-    // The warm 17-read path covers the checks that the calling device is
-    // enrolled and that the account is not purging and is still the same
+    // The warm 18-read path covers the checks that the calling device is
+    // enrolled (its roster membership, one row per enrolled device, checked on
+    // reads as well as writes so a removed device's unexpired token reads
+    // nothing) and that the account is not purging and is still the same
     // incarnation (a random id per account life, so a request that started
     // before a purge and re-creation cannot write into the new account); the
     // state registers, roster, control head and pending reseed acknowledgments;
@@ -243,7 +245,7 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     // alarm and purge state. Object counts reuse the state-register snapshot.
     // An armed sweep adds one progress row, and unrelated tables must add none.
     for (old_plan, sweep_armed, expected) in
-        [(true, false, 17), (false, false, 17), (false, true, 18)]
+        [(true, false, 18), (false, false, 18), (false, true, 19)]
     {
         let a = Account::with_alarm_control(&h, old_plan, true);
         assert_eq!(

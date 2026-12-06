@@ -109,7 +109,14 @@ Worker.
    both, because a machine recovering after losing every device has only the
    account JWT. The edge forwards the device pseudonym only from a verified
    worker token. The account object checks that device’s roster membership on
-   POST and DELETE.
+   every request that carries it, reads included, so a removed device's
+   unexpired token is refused there with `device_not_enrolled`. The edge-only
+   routes never reach the account object: object GET and PUT and wrapper GET
+   check the token, not the roster, so a removed device keeps them until its
+   token expires (at most 30 minutes). An object PUT also needs a claim
+   receipt, and one obtained before removal stays usable until it expires.
+   A wrapper PUT does reach the account object, which requires an active
+   signer.
   The daemon-managed cloud connection setting is `workerUrl`, not an account
   credential or token-file path. Session renewal and uploads mint short-lived
   worker tokens from the enrolled device key. Human-present enrollment, unsigned quota

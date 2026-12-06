@@ -307,3 +307,111 @@ fn unsigned_wrapper_upload_is_refused_once_the_account_has_a_control_head() {
         assert_eq!(reply.status, 404, "the refused upload's bytes were removed");
     });
 }
+
+/// Append a roster record with the client's worker token.
+fn append(
+    client: &WorkerClient,
+    account: [u8; 16],
+    record: &engram_core::control::ControlRecord,
+    devices: &[[u8; 16]],
+) -> [u8; 32] {
+    let head = record_hash(record);
+    let reply = client
+        .post_v2(
+            account,
+            "roster",
+            &json!({
+                "operation": "control_head_cas", "expected_head": record.parent, "new_head": head,
+                "seq": record.seq, "record": record_to_bytes(record), "devices": devices,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    head
+}
+
+/// A device the roster no longer lists keeps its worker token until it
+/// expires. The account object refuses that token on reads as well as writes.
+#[test]
+fn removed_device_token_is_refused_on_account_reads() {
+    let Some(worker) = runtime() else { return };
+    let account = [0xc4; 16];
+    let signer = SigningKey::from_bytes(&[0x61; 32]);
+    let second = SigningKey::from_bytes(&[0x62; 32]);
+    let (client, head) = enroll(&worker, account, &signer);
+    let head = append(
+        &client,
+        account,
+        &sign_record(
+            head,
+            1,
+            &signer,
+            RecordBody::RosterAdd {
+                new_pubkey: second.verifying_key().to_bytes(),
+                device_pseudonym: pseudonym(&second),
+                ts: 2,
+            },
+        ),
+        &[pseudonym(&signer), pseudonym(&second)],
+    );
+    let mut removed = worker.client_for_account(account).unwrap();
+    removed
+        .mint_worker_token(account, &second, head, 1)
+        .unwrap();
+    for route in ["generations", "state", "chain", "roster"] {
+        let reply = removed
+            .get_v2(account, route, V2Credential::WorkerToken)
+            .unwrap();
+        assert_eq!(
+            reply.status,
+            200,
+            "{route} before removal: {}",
+            reply.text()
+        );
+    }
+    append(
+        &client,
+        account,
+        &sign_record(
+            head,
+            2,
+            &signer,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: second.verifying_key().to_bytes(),
+                reason_class: 1,
+                ts: 3,
+            },
+        ),
+        &[pseudonym(&signer)],
+    );
+    for route in ["generations", "state", "chain", "roster"] {
+        let reply = removed
+            .get_v2(account, route, V2Credential::WorkerToken)
+            .unwrap();
+        assert_eq!(
+            (
+                reply.status,
+                reply.json().unwrap()["code"].as_str().map(str::to_owned)
+            ),
+            (403, Some("device_not_enrolled".into())),
+            "{route} after removal"
+        );
+        let reply = client
+            .get_v2(account, route, V2Credential::WorkerToken)
+            .unwrap();
+        assert_eq!(
+            reply.status,
+            200,
+            "{route} for the remaining device: {}",
+            reply.text()
+        );
+    }
+    let reply = client
+        .get_v2(account, "chain", V2Credential::AccountJwt)
+        .unwrap();
+    assert_eq!(
+        reply.status, 200,
+        "the account sign-in still reads the chain"
+    );
+}
