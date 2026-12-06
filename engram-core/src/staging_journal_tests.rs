@@ -246,3 +246,116 @@ fn old_and_new_journal_capture_have_identical_uploaded_bytes_and_declaration() {
     assert_ne!(outputs[0].2, outputs[1].2);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Reset this process's peak resident set size and report whether that worked.
+/// Only Linux exposes a resettable peak, so elsewhere the memory half of the
+/// oversized-file test is skipped and only the refusals are checked.
+fn reset_peak_rss() -> bool {
+    cfg!(target_os = "linux") && fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// The process's peak resident set size in KiB since the last reset.
+fn peak_rss_kib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .expect("Linux reports VmHWM");
+    line.trim().trim_end_matches("kB").trim().parse().unwrap()
+}
+
+/// Run `resume` and return its result with how much the peak resident set grew
+/// while it ran, when that can be measured.
+fn resume_measured(st: &Staging<'_>) -> (Result<Journal, StageError>, Option<u64>) {
+    let measured = reset_peak_rss();
+    let before = measured.then(peak_rss_kib);
+    let result = st.resume();
+    let growth = before.map(|before| peak_rss_kib().saturating_sub(before));
+    (result, growth)
+}
+
+/// A journal file far beyond the envelope cap must be refused after reading at
+/// most the length its header declares. The files are extended with `set_len`,
+/// so they are sparse and use no real disk space; reading one whole would
+/// still fill a gigabyte of memory with zeros.
+#[test]
+fn oversized_journal_files_are_refused_without_reading_them() {
+    const OVERSIZED: u64 = 1 << 30;
+    // Far below OVERSIZED and far above anything these small journals need.
+    const GROWTH_LIMIT_KIB: u64 = 64 * 1024;
+    let extend = |path: &Path, len: u64| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    };
+    let dir = tempdir("oversized");
+    let st = staging(dir.clone());
+    let journal = Journal {
+        module_id: "m".into(),
+        complete: true,
+        ..Default::default()
+    };
+    let jf = dir.join("journal.bin");
+    let idf = dir.join("journal.id");
+
+    // A framed journal with a valid header, extended far past its declared length.
+    st.write_journal(&journal, &mut || [5; 16], &[]).unwrap();
+    assert_eq!(st.resume().unwrap(), journal);
+    let original = fs::read(&jf).unwrap();
+    let exact = original.len() as u64;
+    extend(&jf, OVERSIZED);
+    let (result, growth) = resume_measured(&st);
+    assert!(
+        matches!(result, Err(StageError::Envelope(EnvelopeError::Malformed))),
+        "trailing data must be refused, got {result:?}"
+    );
+    if let Some(growth) = growth {
+        assert!(
+            growth < GROWTH_LIMIT_KIB,
+            "resume read the oversized journal: peak memory grew {growth} KiB"
+        );
+    }
+    // One byte short of the declared length is refused too.
+    extend(&jf, exact - 1);
+    assert!(matches!(
+        st.resume(),
+        Err(StageError::Envelope(EnvelopeError::Malformed))
+    ));
+    fs::write(&jf, &original).unwrap();
+    assert_eq!(st.resume().unwrap(), journal);
+
+    // A journal from before framing names its object id in an oversized sidecar.
+    let object_id = [99; 16];
+    let wire = seal(
+        st.bmk,
+        &st.ctx(object_id, ObjectType::StagingJournal),
+        &[42; 24],
+        &serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    fs::write(&jf, &wire).unwrap();
+    fs::write(&idf, object_id).unwrap();
+    assert_eq!(st.resume().unwrap(), journal);
+    extend(&idf, OVERSIZED);
+    let (result, growth) = resume_measured(&st);
+    assert!(
+        matches!(result, Err(StageError::Incomplete)),
+        "an oversized id sidecar must be refused, got {result:?}"
+    );
+    if let Some(growth) = growth {
+        assert!(
+            growth < GROWTH_LIMIT_KIB,
+            "resume read the oversized id sidecar: peak memory grew {growth} KiB"
+        );
+    }
+
+    // A missing journal is incomplete; an unreadable one stays an I/O error.
+    fs::remove_file(&jf).unwrap();
+    assert!(matches!(st.resume(), Err(StageError::Incomplete)));
+    fs::create_dir(&jf).unwrap();
+    assert!(matches!(st.resume(), Err(StageError::Io(_))));
+    fs::remove_dir_all(dir).unwrap();
+}
