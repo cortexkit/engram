@@ -377,14 +377,6 @@ fn estimate(plain: u64) -> u64 {
         .saturating_add(METADATA_ALLOWANCE)
 }
 
-fn read_manifest(
-    store: &EngramStore,
-    source: &HubSourceCut,
-    identity: CutIdentity,
-) -> UploadResult<Manifest> {
-    Ok(Manifest::new(identity, manifest_items(store, &source.row)?))
-}
-
 fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<ManifestItem>> {
     let items = cut::decode_items(&row.items).map_err(|_| UploadStop::Failed("unavailable"))?;
     items
@@ -466,10 +458,22 @@ async fn upload(
         cut_id: id,
         receiver_box: source.receiver,
     };
-    let manifest = read_manifest(store, source, identity)?;
+    let manifest = {
+        // An index read per item, but on a busy store it may still wait for
+        // the writer connection; keep that wait off the async runtime.
+        let store = store.clone();
+        let row = source.row.clone();
+        let items = tokio::task::spawn_blocking(move || manifest_items(&store, &row))
+            .await
+            .map_err(|_| UploadStop::Failed("unavailable"))??;
+        Manifest::new(identity, items)
+    };
     let plaintext = manifest
         .encode()
         .map_err(|_| UploadStop::Failed("unavailable"))?;
+    // Every length here comes from the record index (`end_offset - floor`)
+    // and the manifest encoding, so a cut that cannot fit is refused before
+    // any payload is read.
     let estimate = manifest
         .items
         .iter()
@@ -504,13 +508,17 @@ async fn upload(
             let to = item.end_offset.min(from + FRAME_PLAIN_LEN as u64);
             // Until sealed or closed, reservation-aware pruning keeps these
             // indexed records and the container fence prevents new admits.
-            // Reread only the verified sequence boundaries for this frame.
+            // Reread only this frame's records, checked against the index.
             let bytes = store
                 .read_hub_source_frame(
                     item.session_ref,
                     &item.stream,
-                    item.floor,
-                    &item.records,
+                    engram_store::HubFrameRange {
+                        floor: item.floor,
+                        chaining: item.midstate.chaining,
+                        tail: &item.midstate.tail,
+                        records: &item.records,
+                    },
                     from..to,
                 )?
                 .ok_or(UploadStop::Failed("cut_range_not_local"))?;

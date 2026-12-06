@@ -383,26 +383,16 @@ async fn restore_archive(
     let link = store.archive_restore_link(RESTORE).unwrap().unwrap();
     assert_eq!(link.ticket_fingerprint, Some(fingerprint));
 
-    let capture = Arc::new(Mutex::new(None));
-    let capture_before_cleanup = Arc::clone(&capture);
-    hub_cut_jobs::takeover::import_and_observe_spool_for_test(state, dir, move |root| {
-        let spool_path = root.join(hex16(&RESTORE)).join("stream.frames");
-        let frame = fs::read(spool_path).unwrap();
-        assert!(frame.len() > PAYLOAD.len());
-        capture_before_cleanup.lock().unwrap().replace(frame);
+    let observed = Arc::new(Mutex::new(false));
+    let observe = Arc::clone(&observed);
+    hub_cut_jobs::takeover::import_and_observe_spool_for_test(state, dir, move |_| {
+        *observe.lock().unwrap() = true;
     })
     .await;
-    let spool = capture
-        .lock()
-        .unwrap()
-        .take()
-        .expect("restore wrote its spool");
-    assert!(
-        bytes.ends_with(&spool),
-        "spool holds the encrypted stream object"
-    );
-    secrets.scan("live restore spool", &spool);
-    assert!(!dir.join("hub-import").join(hex16(&RESTORE)).exists());
+    // A restore reads frames from the archive file in place; it writes no
+    // spool, so no copy of the stream exists outside the archive and store.
+    assert!(!*observed.lock().unwrap(), "restore wrote a spool");
+    assert!(!dir.join("hub-import").exists());
     let reply = cut_reply(secrets, cut(state, "cut.status", &request), None);
     assert_eq!(reply["takeover"]["state"], "taken");
     cut_reply(secrets, cut(state, "cut.accept", &request), None);

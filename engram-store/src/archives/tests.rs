@@ -606,3 +606,83 @@ fn lifecycle_clears_keep_every_archive_table_and_cut() {
             .unwrap();
     }
 }
+
+/// Complete an ordinary fold through `last_seq`, whose retention floor lets
+/// the completion prune every uploaded payload below it.
+fn complete_fold(store: &EngramStore, session: [u8; 16], last_seq: u64, token_seq: u64) {
+    let hash = [token_seq as u8; 32];
+    let plan = crate::WriterFoldPlan {
+        kind: crate::WriterFoldKind::Fold,
+        plane_version: 2,
+        confirmed_state: None,
+        dropped_entries: Vec::new(),
+        written_summaries: Vec::new(),
+        bytes_verified: Default::default(),
+        next_compaction_seq: None,
+        covered_through: last_seq,
+        last_seq,
+        retention_floor: last_seq + 1,
+        lease_term: 1,
+        account_generation: 1,
+        token_seq,
+        token_header_hash: hash,
+        signed_token_header: Vec::new(),
+        objects: Vec::new(),
+        memberships: Vec::new(),
+    };
+    store
+        .put_writer_uploaded_through(session, last_seq)
+        .unwrap();
+    store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+    store.complete_writer_fold_plan(session, hash).unwrap();
+}
+
+#[test]
+fn a_fold_completing_while_an_archive_is_written_keeps_its_payloads() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let session = [6; 16];
+    let stream = "reserved:a";
+    for (offset, bytes) in [(0, b"abc"), (3, b"def")] {
+        store
+            .append_session_record(session, stream, Some(offset), 3, |offset| {
+                encode_record_frame(stream, offset, bytes).map_err(|error| error.to_string())
+            })
+            .unwrap();
+    }
+    let item = CutItem {
+        session_ref: session,
+        stream: stream.into(),
+        end_offset: 6,
+        digest: hash(b"abcdef"),
+    };
+    let sealed = store
+        .seal_archive_session_cut(
+            ARCHIVE,
+            std::slice::from_ref(&item),
+            DEVICE,
+            &password_request(),
+        )
+        .unwrap();
+    assert!(
+        matches!(sealed.outcome, CutOutcome::Row(_)),
+        "{:?}",
+        sealed.outcome
+    );
+
+    // The archive writer reads these payloads after the seal returns.
+    complete_fold(&store, session, 2, 1);
+    for seq in [1, 2] {
+        assert!(
+            store.read_held_session_wal(session, seq).unwrap().is_some(),
+            "a fold pruned seq {seq} under a writing archive"
+        );
+    }
+
+    // Once the file is written the archive no longer reads the WAL.
+    store.finish_archive_write(ARCHIVE, 10, [7; 32]).unwrap();
+    complete_fold(&store, session, 2, 2);
+    for seq in [1, 2] {
+        assert!(store.read_held_session_wal(session, seq).unwrap().is_none());
+    }
+}

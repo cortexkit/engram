@@ -29,6 +29,15 @@ const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 // Stock ObjectStore defaults to 128 KiB chunks; Engram writes 512 KiB frames.
 const MAX_CHUNKS: u64 = MAX_OBJECT_BYTES / (128 * 1024);
 const READ_DEADLINE: Duration = Duration::from_secs(10);
+/// Ack deadline for one chunk publish. Up to `MAX_PENDING_CHUNKS` chunks wait
+/// for acks at once, and each ack's timer starts when the upload first polls
+/// it, which is when the window fills. The last ack therefore waits for the
+/// whole window to cross the link: 8 chunks x 512 KiB = 4 MiB = 33,554,432
+/// bits, and 33,554,432 bits / 60 s is about 0.56 Mbit/s. JetStream's default
+/// of 5 s would fail every upload on a link slower than about 6.7 Mbit/s.
+const CHUNK_ACK_TIMEOUT: Duration = Duration::from_secs(60);
+// Recheck the deadline above if the window or frame size changes.
+const _: () = assert!(MAX_PENDING_CHUNKS * FRAME_WIRE_LEN == 4 * 1024 * 1024);
 
 #[cfg(test)]
 type PausedChunk = (ChunkToken, oneshot::Sender<()>);
@@ -59,6 +68,7 @@ impl Drop for DelayedAck {
 
 pub(crate) struct NatsHubObjects {
     connection: Connection,
+    chunk_ack_timeout: Duration,
     #[cfg(test)]
     fail_after_tombstone: AtomicBool,
     #[cfg(test)]
@@ -89,6 +99,7 @@ impl NatsHubObjects {
             .map_err(map_connection)?;
         Ok(Self {
             connection: Connection::Hub(Box::new(hub)),
+            chunk_ack_timeout: CHUNK_ACK_TIMEOUT,
             #[cfg(test)]
             fail_after_tombstone: AtomicBool::new(false),
             #[cfg(test)]
@@ -102,10 +113,19 @@ impl NatsHubObjects {
     pub(crate) fn direct(client: async_nats::Client) -> Self {
         Self {
             connection: Connection::Direct(client),
+            chunk_ack_timeout: CHUNK_ACK_TIMEOUT,
             fail_after_tombstone: AtomicBool::new(false),
             pause_chunk: Mutex::new(None),
             ack_probe: Mutex::new(None),
         }
+    }
+
+    /// A dead connection fails queued chunk acks only at their deadline.
+    /// Tests about cleanup after a lost link use a short one to stay fast.
+    #[cfg(test)]
+    pub(crate) fn with_chunk_ack_timeout(mut self, timeout: Duration) -> Self {
+        self.chunk_ack_timeout = timeout;
+        self
     }
 
     #[cfg(test)]
@@ -314,7 +334,9 @@ impl HubObjects for NatsHubObjects {
         token: &RecordedToken,
         bytes: Vec<u8>,
     ) -> Result<ChunkAck, HubError> {
-        let (_, js) = self.snapshot()?;
+        let (_, mut js) = self.snapshot()?;
+        // A separate context: only chunk publishes wait behind the window.
+        js.set_timeout(self.chunk_ack_timeout);
         let len = bytes.len() as u64;
         let ack = js
             .publish(chunk_subject(&token.0), bytes.into())

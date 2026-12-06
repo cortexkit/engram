@@ -573,6 +573,28 @@ async fn store_full_precheck_never_seals_a_key_or_publishes_and_repeated_failure
 }
 
 #[tokio::test]
+async fn the_hub_space_check_runs_before_any_payload_read() {
+    let (_dir, descriptor, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    access.objects.set_max_bytes(1);
+    let item = append(store, A, b"payload");
+    seal(&state, ID, std::slice::from_ref(&item)).unwrap();
+    // The estimate needs only index lengths. A payload lost after the seal
+    // must not be read, or reported, before the space check refuses.
+    db(&descriptor)
+        .execute(
+            "DELETE FROM session_wal_records WHERE session_ref=?1",
+            rusqlite::params![SESSION],
+        )
+        .unwrap();
+    Driver::default().tick(store, &access).await.unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["failure"]["code"], "cut_store_full", "{status}");
+    assert_eq!(access.objects.calls(), vec![Operation::StreamInfo]);
+}
+
+#[tokio::test]
 async fn mid_upload_refusal_leaves_receipts_and_deletes_even_the_incomplete_object() {
     let (_dir, _descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();

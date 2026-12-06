@@ -10,7 +10,10 @@ use async_nats::{jetstream, Client, ConnectOptions, Event};
 use cortexkit_bus_naming::federation::{hub_module_grant, module_deliver_prefix, BoxId};
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
 
 use super::{jwt::Operator, PACK};
 
@@ -142,6 +145,19 @@ impl Federation {
     }
 
     pub(crate) async fn engram(&self) -> (Client, mpsc::UnboundedReceiver<Event>) {
+        self.engram_at(&self.leaf_addr).await
+    }
+
+    /// Connect engram to the leaf through a local proxy that paces
+    /// engram-to-leaf bytes at `bits_per_second`, like a slow uplink between a
+    /// computer and its hub. Replies from the leaf are not limited.
+    pub(crate) async fn engram_over_uplink(&self, bits_per_second: u64) -> Client {
+        let upstream = self.leaf_addr.trim_start_matches("nats://").to_owned();
+        let proxy = limited_uplink(upstream, bits_per_second).await;
+        self.engram_at(&proxy).await.0
+    }
+
+    async fn engram_at(&self, addr: &str) -> (Client, mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let engram = ConnectOptions::with_credentials(&self.engram_creds)
             .unwrap()
@@ -153,7 +169,7 @@ impl Federation {
                     let _ = tx.send(event);
                 }
             })
-            .connect(&self.leaf_addr)
+            .connect(addr)
             .await
             .unwrap();
         // A JetStream response proves that the leaf account can reach the hub.
@@ -176,6 +192,42 @@ impl Federation {
         .expect("federation leaf did not route the granted JetStream request");
         (engram, rx)
     }
+}
+
+/// Forward every connection to `upstream`, sleeping after each piece sent
+/// upstream for as long as that piece would take at `bits_per_second`.
+async fn limited_uplink(upstream: String, bits_per_second: u64) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                });
+                let mut piece = vec![0; 16 * 1024];
+                loop {
+                    let len = match client_read.read(&mut piece).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(len) => len,
+                    };
+                    if server_write.write_all(&piece[..len]).await.is_err() {
+                        return;
+                    }
+                    let bits = (len * 8) as f64;
+                    tokio::time::sleep(Duration::from_secs_f64(bits / bits_per_second as f64))
+                        .await;
+                }
+            });
+        }
+    });
+    format!("nats://{addr}")
 }
 
 struct Server {

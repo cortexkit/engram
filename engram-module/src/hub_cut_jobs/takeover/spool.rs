@@ -19,6 +19,44 @@ pub(super) fn disk_needed(wire_bytes: u64) -> u64 {
     wire_bytes.saturating_mul(2).saturating_add(DISK_MARGIN)
 }
 
+/// Free space a restore needs for one stream read straight from a local
+/// archive: only the database grows, so one copy of the stream plus margin.
+pub(super) fn archive_disk_needed(wire_bytes: u64) -> u64 {
+    wire_bytes.saturating_add(DISK_MARGIN)
+}
+
+/// Refuse `receiver_disk_full` unless `root`'s filesystem has `needed` bytes
+/// free. A spool root that does not exist yet is measured at its parent.
+pub(super) fn check_free_space(
+    root: &Path,
+    needed: u64,
+    free_space: impl FnOnce(&Path) -> io::Result<u64>,
+) -> Result<()> {
+    let path = match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => root.parent().unwrap_or(root),
+        _ => root,
+    };
+    if free_space(path).map_err(disk_error)? < needed {
+        return Err(Stop::code("receiver_disk_full"));
+    }
+    Ok(())
+}
+
+/// Check a sealed object's wire length against the stream's plaintext
+/// length, refusing lengths no sealer produces.
+pub(super) fn check_wire_length(wire_len: u64, frame_count: u64, plain_len: u64) -> Result<()> {
+    let frames = wire_len.div_ceil(FRAME_WIRE_LEN as u64);
+    if frames == 0
+        || frames != frame_count
+        || (wire_len - 1) % FRAME_WIRE_LEN as u64 + 1 < FRAME_OVERHEAD
+        // A full non-final frame may be followed by an empty final frame.
+        || wire_len - frames * FRAME_OVERHEAD != plain_len
+    {
+        return Err(Stop::code("verify_failed"));
+    }
+    Ok(())
+}
+
 pub(super) struct Download {
     object: ImportObject,
     remaining: u64,
@@ -43,11 +81,7 @@ impl Download {
     }
 
     pub(super) fn check_stream_length(&self, len: u64) -> Result<()> {
-        // A full non-final frame may be followed by an empty final frame.
-        if self.size() - self.frames * FRAME_OVERHEAD != len {
-            return Err(Stop::code("verify_failed"));
-        }
-        Ok(())
+        check_wire_length(self.size(), self.frames, len)
     }
 
     pub(super) fn size(&self) -> u64 {
@@ -112,14 +146,8 @@ impl Spool {
         id: [u8; 16],
         index: usize,
         size: u64,
-    ) -> io::Result<Reader> {
-        Ok(Reader {
-            file: File::open(self.path())?,
-            remaining: size,
-            opener: Some(FrameOpener::new(key, &id, ObjectIndex::Stream(index))),
-            wire: Vec::new(),
-            plain: std::io::Cursor::new(Vec::new()),
-        })
+    ) -> io::Result<Reader<File>> {
+        Ok(Reader::new(File::open(self.path())?, key, id, index, size))
     }
 }
 
@@ -178,15 +206,29 @@ pub(super) async fn finish(mut file: tokio::fs::File) -> Result<()> {
     file.flush().await.map_err(disk_error)
 }
 
-pub(super) struct Reader {
-    file: File,
+/// Plaintext of one sealed stream object read from `file`, which must end
+/// where the object ends.
+pub(super) struct Reader<R> {
+    file: R,
     remaining: u64,
     opener: Option<FrameOpener>,
     wire: Vec<u8>,
     plain: io::Cursor<Vec<u8>>,
 }
 
-impl Read for Reader {
+impl<R: Read> Reader<R> {
+    pub(super) fn new(file: R, key: &[u8; 32], id: [u8; 16], index: usize, size: u64) -> Self {
+        Self {
+            file,
+            remaining: size,
+            opener: Some(FrameOpener::new(key, &id, ObjectIndex::Stream(index))),
+            wire: Vec::new(),
+            plain: std::io::Cursor::new(Vec::new()),
+        }
+    }
+}
+
+impl<R: Read> Read for Reader<R> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);

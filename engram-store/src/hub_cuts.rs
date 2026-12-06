@@ -617,8 +617,12 @@ impl EngramStore {
 
 use engram_core::{cut::CutItem, session_index::RunningSha256};
 
-/// A held source range. `bytes` contains only the requested slice, but the
-/// whole frozen range is checked against its index and digest.
+/// A held source range: its floor and the SHA-256 midstate there, the
+/// `(seq, end)` boundary of every record above the floor, and, for a page
+/// read, `bytes` of the requested slice. Every read checks the records it
+/// covers against the record index, whose state at the end offset must
+/// finish to the item digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubSourceRange {
     pub floor: u64,
     pub chaining: [u8; 32],
@@ -780,13 +784,20 @@ fn read_source_range(
     walk_source_range(conn, item, seq_head, frozen_floor, Some(take))
 }
 
-fn walk_source_range(
+/// A stream's floor, with the SHA-256 state of its bytes `[0, floor)`.
+struct FloorStart {
+    floor: u64,
+    chaining: [u8; 32],
+    tail: Vec<u8>,
+    at_floor: RunningSha256,
+}
+
+fn floor_start(
     conn: &rusqlite::Connection,
     item: &CutItem,
     seq_head: u64,
     frozen_floor: Option<u64>,
-    page: Option<std::ops::Range<u64>>,
-) -> rusqlite::Result<Option<HubSourceRange>> {
+) -> rusqlite::Result<Option<FloorStart>> {
     let (floor, chaining, tail) =
         match retention::floor_state(conn, item.session_ref, &item.stream)? {
             Some((floor, chaining, tail)) => {
@@ -804,29 +815,162 @@ fn walk_source_range(
     {
         return Ok(None);
     }
-    let checkpoint = |offset| -> rusqlite::Result<Option<(u64, RunningSha256)>> {
-        if offset == floor {
-            return Ok(Some((0, at_floor.clone())));
-        }
-        let Some((seq, state, tail)): Option<(u64, Vec<u8>, Vec<u8>)> = conn.query_row(
+    Ok(Some(FloorStart {
+        floor,
+        chaining,
+        tail,
+        at_floor,
+    }))
+}
+
+/// The indexed SHA-256 state after the stream's bytes `[0, offset)`, with the
+/// sequence of the record ending there (0 at the floor).
+fn index_checkpoint(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    seq_head: u64,
+    start: &FloorStart,
+    offset: u64,
+) -> rusqlite::Result<Option<(u64, RunningSha256)>> {
+    if offset == start.floor {
+        return Ok(Some((0, start.at_floor.clone())));
+    }
+    let Some((seq, state, tail)): Option<(u64, Vec<u8>, Vec<u8>)> = conn
+        .query_row(
             "SELECT seq,sha_chaining,sha_tail FROM session_record_index INDEXED BY session_record_index_stream
              WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1",
             params![item.session_ref, item.stream, sql_u64(offset)?],
             |r| Ok((get_unsigned(r, 0)?, r.get(1)?, r.get(2)?)),
-        ).optional()?
-        else {
-            return Ok(None);
-        };
-        Ok(
-            RunningSha256::from_parts(fixed_bytes(state, "bad record chaining")?, &tail, offset)
-                .filter(|_| seq > 0 && seq <= seq_head)
-                .map(|state| (seq, state)),
         )
+        .optional()?
+    else {
+        return Ok(None);
     };
+    Ok(
+        RunningSha256::from_parts(fixed_bytes(state, "bad record chaining")?, &tail, offset)
+            .filter(|_| seq > 0 && seq <= seq_head)
+            .map(|state| (seq, state)),
+    )
+}
+
+/// The range's boundaries from the record index alone, without reading any
+/// payload: the floor and its midstate, then contiguous records up to the
+/// item's end, whose indexed state must finish to the item digest. Payload
+/// readers check each record they read against these index states.
+fn index_source_range(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    seq_head: u64,
+    frozen_floor: Option<u64>,
+) -> rusqlite::Result<Option<HubSourceRange>> {
+    let Some(start) = floor_start(conn, item, seq_head, frozen_floor)? else {
+        return Ok(None);
+    };
+    if !index_checkpoint(conn, item, seq_head, &start, item.end_offset)?
+        .is_some_and(|(_, state)| state.finish() == item.digest)
+    {
+        return Ok(None);
+    }
+    let mut q = conn.prepare(
+        "SELECT seq,start_offset,end_offset FROM session_record_index INDEXED BY session_record_index_stream
+         WHERE session_ref=?1 AND stream=?2 AND end_offset>?3 AND end_offset<=?4
+         ORDER BY end_offset,seq",
+    )?;
+    let mut rows = q.query(params![
+        item.session_ref,
+        item.stream,
+        sql_u64(start.floor)?,
+        sql_u64(item.end_offset)?
+    ])?;
+    let mut records = Vec::new();
+    let (mut at, mut previous) = (start.floor, 0);
+    while let Some(row) = rows.next()? {
+        let (seq, from, end) = (
+            get_unsigned::<u64>(row, 0)?,
+            get_unsigned::<u64>(row, 1)?,
+            get_unsigned::<u64>(row, 2)?,
+        );
+        if from != at || from >= end || seq <= previous || seq > seq_head {
+            return Ok(None);
+        }
+        records.push((seq, end));
+        (at, previous) = (end, seq);
+    }
+    if at != item.end_offset {
+        return Ok(None);
+    }
+    Ok(Some(HubSourceRange {
+        floor: start.floor,
+        chaining: start.chaining,
+        tail: start.tail,
+        records,
+        seq_head,
+        bytes: Vec::new(),
+    }))
+}
+
+/// Whether every record of an index-only range still has its payload row.
+/// Counts index matches without reading a payload.
+fn payloads_held(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    range: &HubSourceRange,
+) -> rusqlite::Result<bool> {
+    let held: u64 = conn.query_row(
+        "SELECT count(*) FROM session_record_index i INDEXED BY session_record_index_stream
+         JOIN session_wal_records w ON w.session_ref=i.session_ref AND w.seq=i.seq
+         WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4",
+        params![
+            item.session_ref,
+            item.stream,
+            sql_u64(range.floor)?,
+            sql_u64(item.end_offset)?
+        ],
+        |r| get_unsigned(r, 0),
+    )?;
+    Ok(held == range.records.len() as u64)
+}
+
+/// A hub seal walks every payload byte on a read connection before it takes
+/// the writer (see `prewalk_hub_seal`). Inside the seal transaction, accept
+/// that walk only if the index still describes the same records from the same
+/// floor and every payload row is still held; otherwise the range moved.
+fn recheck_prewalked(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    seq_head: u64,
+    walked: Option<&Option<HubSourceRange>>,
+) -> rusqlite::Result<Option<HubSourceRange>> {
+    let Some(Some(walked)) = walked else {
+        return Ok(None);
+    };
+    let Some(now) = index_source_range(conn, item, seq_head, None)? else {
+        return Ok(None);
+    };
+    let same = now.floor == walked.floor
+        && now.chaining == walked.chaining
+        && now.tail == walked.tail
+        && now.records == walked.records;
+    Ok((same && payloads_held(conn, item, &now)?).then_some(now))
+}
+
+fn walk_source_range(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    seq_head: u64,
+    frozen_floor: Option<u64>,
+    page: Option<std::ops::Range<u64>>,
+) -> rusqlite::Result<Option<HubSourceRange>> {
+    let Some(origin) = floor_start(conn, item, seq_head, frozen_floor)? else {
+        return Ok(None);
+    };
+    let checkpoint = |offset| index_checkpoint(conn, item, seq_head, &origin, offset);
+    let floor = origin.floor;
+    let at_floor = origin.at_floor.clone();
     let mut range = HubSourceRange {
         floor,
-        chaining,
-        tail,
+        chaining: origin.chaining,
+        tail: origin.tail.clone(),
         records: Vec::new(),
         seq_head,
         bytes: Vec::new(),
@@ -946,6 +1090,23 @@ fn hub_floor_key(item: &CutItem) -> String {
     format!("{}/{}", cut_hex(&item.session_ref), item.stream)
 }
 
+/// The sequence head and floor a source cut froze for `item`.
+fn frozen_source(row: &CutRow, item: &CutItem) -> Result<(u64, u64), EngramStoreError> {
+    let seq_head = row
+        .hub_seq_heads
+        .get(&cut_hex(&item.session_ref))
+        .copied()
+        .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze sequence".into()))?;
+    // A later lifecycle clear can promote the local floor over pruned
+    // bytes. That must not silently shorten the source's sealed range.
+    let floor = row
+        .hub_floors
+        .get(&hub_floor_key(item))
+        .copied()
+        .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze floor".into()))?;
+    Ok((seq_head, floor))
+}
+
 fn whole_containers(
     conn: &rusqlite::Connection,
     items: &[CutItem],
@@ -1058,6 +1219,47 @@ impl EngramStore {
         self.seal_cut(id, items, author, SealDestination::Archive(request))
     }
 
+    /// Walk and hash every retained payload byte a hub or archive seal would
+    /// freeze, on a read connection, so the walk does not hold the store's
+    /// writer while it reads what may be gigabytes. Results are keyed like
+    /// `hub_floors`; `None` for an item means the walk failed. Returns `None`
+    /// for an existing cut ID, which the seal replays or refuses without
+    /// needing a walk.
+    fn prewalk_hub_seal(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+    ) -> Result<Option<BTreeMap<String, Option<HubSourceRange>>>, EngramStoreError> {
+        self.inner
+            .with_read(|conn| {
+                if cut_load(conn, id)?.is_some() {
+                    return Ok(None);
+                }
+                let mut heads = BTreeMap::new();
+                let mut walked = BTreeMap::new();
+                for item in items {
+                    let head = match heads.get(&item.session_ref) {
+                        Some(head) => *head,
+                        None => {
+                            let head: u64 = conn.query_row(
+                                SESSION_WAL_HEAD_SQL,
+                                params![item.session_ref],
+                                |r| get_unsigned(r, 0),
+                            )?;
+                            heads.insert(item.session_ref, head);
+                            head
+                        }
+                    };
+                    walked.insert(
+                        hub_floor_key(item),
+                        walk_source_range(conn, item, head, None, None)?,
+                    );
+                }
+                Ok(Some(walked))
+            })
+            .map_err(Into::into)
+    }
+
     fn seal_cut(
         &self,
         id: [u8; 16],
@@ -1070,6 +1272,11 @@ impl EngramStore {
         let digest = engram_core::cut::items_digest(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         let hub_route = !matches!(destination, SealDestination::Cloud);
+        let prewalked = if hub_route {
+            self.prewalk_hub_seal(id, items)?
+        } else {
+            None
+        };
         self.with_conn_fenced(|conn| {
             let refused = |outcome| Ok(SealSessionCut { outcome, cancelled_floors: Vec::new() });
             let replay = match destination {
@@ -1134,10 +1341,15 @@ impl EngramStore {
                         }
                     }
                     let seq_head = hub_seq_heads[&cut_hex(&item.session_ref)];
-                    let Some(range) = walk_source_range(conn, item, seq_head, None, None)? else {
+                    let key = hub_floor_key(item);
+                    let range = match &prewalked {
+                        Some(prewalked) => recheck_prewalked(conn, item, seq_head, prewalked.get(&key))?,
+                        None => walk_source_range(conn, item, seq_head, None, None)?,
+                    };
+                    let Some(range) = range else {
                         return fail("cut_range_not_local");
                     };
-                    hub_floors.insert(hub_floor_key(item), range.floor);
+                    hub_floors.insert(key, range.floor);
                 } else {
                     let Some((_, chaining, tail)) = retention::indexed_state(conn, item.session_ref, &item.stream, item.end_offset)? else { return fail("cut_item_unknown"); };
                     let running = RunningSha256::from_parts(fixed_bytes(chaining, "bad chaining")?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
@@ -1175,92 +1387,138 @@ impl EngramStore {
         item: &CutItem,
         take: std::ops::Range<u64>,
     ) -> Result<Option<HubSourceRange>, EngramStoreError> {
-        self.walk_hub_source_range(row, item, Some(take))
+        let (seq_head, floor) = frozen_source(row, item)?;
+        self.inner
+            .with_conn(|conn| walk_source_range(conn, item, seq_head, Some(floor), Some(take)))
+            .map_err(Into::into)
     }
 
+    /// The upload's check of a sealed item: its boundaries and midstate from
+    /// the record index, anchored to the digest at its end. Reads no payload,
+    /// so it holds the store connection only briefly; the frame reads that
+    /// follow check each record's bytes against the same index states.
     pub fn verify_hub_source_range(
         &self,
         row: &CutRow,
         item: &CutItem,
     ) -> Result<Option<HubSourceRange>, EngramStoreError> {
-        self.walk_hub_source_range(row, item, None)
-    }
-
-    fn walk_hub_source_range(
-        &self,
-        row: &CutRow,
-        item: &CutItem,
-        page: Option<std::ops::Range<u64>>,
-    ) -> Result<Option<HubSourceRange>, EngramStoreError> {
-        let seq_head = row
-            .hub_seq_heads
-            .get(&cut_hex(&item.session_ref))
-            .copied()
-            .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze sequence".into()))?;
-        // A later lifecycle clear can promote the local floor over pruned
-        // bytes. That must not silently shorten the source's sealed range.
-        let floor = row
-            .hub_floors
-            .get(&hub_floor_key(item))
-            .copied()
-            .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze floor".into()))?;
+        let (seq_head, floor) = frozen_source(row, item)?;
         self.inner
-            .with_conn(|conn| walk_source_range(conn, item, seq_head, Some(floor), page))
+            .with_conn(|conn| index_source_range(conn, item, seq_head, Some(floor)))
             .map_err(Into::into)
     }
 
-    /// Reread a bounded piece of a verified range during upload. Each sequence
-    /// and record boundary comes from the pre-check's local range walk.
+    /// Reread a bounded piece of a verified range during upload. The
+    /// boundaries and floor midstate come from `verify_hub_source_range`;
+    /// each record read is hashed from the indexed state where it starts and
+    /// must reach the indexed state where it ends, so damaged payload bytes
+    /// fail here rather than at the receiver.
     pub fn read_hub_source_frame(
         &self,
         session_ref: [u8; 16],
         stream: &str,
-        floor: u64,
-        records: &[(u64, u64)],
+        range: HubFrameRange<'_>,
         take: std::ops::Range<u64>,
     ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        let HubFrameRange {
+            floor,
+            chaining,
+            tail,
+            records,
+        } = range;
         if take.start < floor
             || take.end > records.last().map_or(floor, |&(_, end)| end)
             || take.start > take.end
         {
             return Ok(None);
         }
-        self.with_visible_hub_history(session_ref, |conn| {
-            let mut q = conn
-                .prepare("SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2")?;
+        let held = self.with_visible_hub_history(session_ref, |conn| {
+            let mut q = conn.prepare(
+                "SELECT w.bytes,i.sha_chaining,i.sha_tail FROM session_wal_records w
+                 JOIN session_record_index i ON i.session_ref=w.session_ref AND i.seq=w.seq
+                 WHERE w.session_ref=?1 AND w.seq=?2",
+            )?;
             let first = records.partition_point(|&(_, end)| end <= take.start);
-            let mut start = first.checked_sub(1).map_or(floor, |i| records[i].1);
-            let mut out = Vec::new();
+            let start = first.checked_sub(1).map_or(floor, |i| records[i].1);
+            let state = match first.checked_sub(1) {
+                None => (chaining.to_vec(), tail.to_vec()),
+                Some(previous) => {
+                    let state = conn
+                        .query_row(
+                            "SELECT sha_chaining,sha_tail FROM session_record_index
+                             WHERE session_ref=?1 AND seq=?2",
+                            params![session_ref, sql_u64(records[previous].0)?],
+                            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                        )
+                        .optional()?;
+                    let Some(state) = state else {
+                        return Ok(None);
+                    };
+                    state
+                }
+            };
+            let mut rows = Vec::new();
+            let mut at = start;
             for &(seq, end) in &records[first..] {
-                if start >= take.end {
+                if at >= take.end {
                     break;
                 }
-                let raw: Option<Vec<u8>> = q
-                    .query_row(params![session_ref, sql_u64(seq)?], |r| r.get(0))
+                let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = q
+                    .query_row(params![session_ref, sql_u64(seq)?], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
                     .optional()?;
-                let Some(raw) = raw else {
+                let Some(row) = row else {
                     return Ok(None);
                 };
-                let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
-                    return Ok(None);
-                };
-                if end <= start
-                    || record.stream != stream
-                    || record.offset != start
-                    || record.payload.len() as u64 != end - start
-                {
-                    return Ok(None);
-                }
-                let from = start.max(take.start);
-                let to = end.min(take.end);
-                out.extend_from_slice(
-                    &record.payload[(from - start) as usize..(to - start) as usize],
-                );
-                start = end;
+                rows.push((end, row));
+                at = end;
             }
-            Ok((out.len() as u64 == take.end - take.start).then_some(out))
-        })
+            Ok(Some((start, state, rows)))
+        })?;
+        // Hash outside the store lock: it is held only while the rows load.
+        let Some((mut start, (chaining, tail), rows)) = held else {
+            return Ok(None);
+        };
+        let Some(mut hash) = <[u8; 32]>::try_from(chaining)
+            .ok()
+            .and_then(|chaining| RunningSha256::from_parts(chaining, &tail, start))
+        else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for (end, (raw, chained, chained_tail)) in rows {
+            let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
+                return Ok(None);
+            };
+            if end <= start
+                || record.stream != stream
+                || record.offset != start
+                || record.payload.len() as u64 != end - start
+            {
+                return Ok(None);
+            }
+            hash.update(record.payload);
+            if chained != hash.chaining_value() || chained_tail != hash.tail() {
+                return Ok(None);
+            }
+            let from = start.max(take.start);
+            let to = end.min(take.end);
+            out.extend_from_slice(&record.payload[(from - start) as usize..(to - start) as usize]);
+            start = end;
+        }
+        Ok((out.len() as u64 == take.end - take.start).then_some(out))
     }
+}
+
+/// What `read_hub_source_frame` needs from a verified range: its floor, the
+/// SHA-256 midstate there, and each record's `(seq, end)` boundary.
+#[derive(Clone, Copy)]
+pub struct HubFrameRange<'a> {
+    pub floor: u64,
+    pub chaining: [u8; 32],
+    pub tail: &'a [u8],
+    pub records: &'a [(u64, u64)],
 }
 
 const HUB_UPLOADS_SQL: &str = "SELECT data FROM session_cuts INDEXED BY session_cuts_hub_work
@@ -1840,16 +2098,31 @@ pub(crate) fn prune_uploaded_wal(
     // Only post-floor records belong to the cut; lower payloads may still be
     // pruned by ordinary folds. The upload commit saves the manifest hash and
     // sealed key, ending the payload pin without dropping the trim reservation.
+    // An archive cut reads the same range while its file is being written,
+    // so a writing archive job pins it the same way until the job ends.
+    let archives: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_archive_jobs')",
+        [],
+        |r| r.get(0),
+    )?;
+    let pinning_cuts = if archives {
+        "SELECT cut_id FROM session_hub_upload_jobs WHERE manifest_sha256 IS NULL AND state<>'failed'
+         UNION ALL SELECT cut_id FROM session_archive_jobs WHERE state='writing'"
+    } else {
+        "SELECT cut_id FROM session_hub_upload_jobs WHERE manifest_sha256 IS NULL AND state<>'failed'"
+    };
     conn.execute(
-        "DELETE FROM session_wal_records AS w WHERE w.session_ref=?1 AND w.seq<?2
+        &format!(
+            "DELETE FROM session_wal_records AS w WHERE w.session_ref=?1 AND w.seq<?2
         AND NOT EXISTS (SELECT 1 FROM session_hub_payload_pins p WHERE p.session_ref=w.session_ref)
         AND NOT EXISTS (
-            SELECT 1 FROM session_cut_containers i JOIN session_hub_upload_jobs j USING(cut_id)
+            SELECT 1 FROM session_cut_containers i
             JOIN session_record_index r ON r.session_ref=i.session_ref AND r.seq=w.seq
             LEFT JOIN session_stream_floors f ON f.session_ref=r.session_ref AND f.stream=r.stream
-            WHERE i.session_ref=w.session_ref AND j.manifest_sha256 IS NULL AND j.state<>'failed'
+            WHERE i.session_ref=w.session_ref AND i.cut_id IN ({pinning_cuts})
                 AND r.end_offset>COALESCE(f.floor,0)
-        )",
+        )"
+        ),
         params![session, sql_u64(retention_floor)?],
     )?;
     Ok(())
@@ -2595,6 +2868,8 @@ fn io_import_error(error: std::io::Error) -> rusqlite::Error {
 
 #[cfg(test)]
 mod chunk_tests;
+#[cfg(test)]
+mod source_read_tests;
 
 #[cfg(test)]
 mod tests {
