@@ -483,9 +483,17 @@ fn refusal_for_error(module: &str, body: &ErrorBody) -> Option<OwnerReply> {
         OwnerFamily::MagicContext => body.code == "state_conflict" || body.code == "conflict",
     };
     if typed_refusal {
-        let refusal = serde_json::from_str::<Value>(&body.message)
-            .unwrap_or_else(|_| json!({"code": body.code, "message": body.message}));
-        Some(OwnerReply::Refused(refusal))
+        // Some owners put refusal fields in the message. Keep those fields,
+        // but the error body's code and detail take precedence over message text.
+        let mut refusal = serde_json::from_str::<serde_json::Map<String, Value>>(&body.message)
+            .unwrap_or_else(|_| {
+                serde_json::Map::from_iter([("message".into(), json!(body.message))])
+            });
+        refusal.insert("code".into(), json!(body.code));
+        if let Some(detail) = &body.detail {
+            refusal.insert("detail".into(), detail.clone());
+        }
+        Some(OwnerReply::Refused(Value::Object(refusal)))
     } else {
         None
     }
@@ -2356,13 +2364,11 @@ mod tests {
         }
     }
 
-    /// A stand-in subc daemon for the owner wire: it completes the real
-    /// connection handshake, then answers `route.open` with `route_open` (or
-    /// not at all) and never answers the owner request, like an owner that
-    /// took the call and went quiet. Also counts owner requests so a route-open
-    /// timeout cannot masquerade as a silent owner's timeout.
-    fn silent_owner_daemon(
+    /// Complete the real handshake and optionally answer each route-open and
+    /// owner request. Count routed requests to distinguish the two timeouts.
+    fn test_owner_daemon(
         route_open: Option<Value>,
+        refusal: Option<Value>,
     ) -> (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use subc_transport::{authenticate_server, ConnectionInfo, Endpoint, SCHEMA_VERSION};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2425,6 +2431,18 @@ mod tests {
                 while let Ok(Some(frame)) = read_frame(&mut stream).await {
                     if frame.header.channel != 0 {
                         observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if let Some(refusal) = &refusal {
+                            let response = Frame::build(
+                                FrameType::Error,
+                                frame.header.flags,
+                                frame.header.channel,
+                                frame.header.epoch,
+                                frame.header.corr,
+                                serde_json::to_vec(refusal).unwrap(),
+                            )
+                            .unwrap();
+                            write_frame(&mut stream, &response).await.unwrap();
+                        }
                         continue;
                     }
                     let body: Value = serde_json::from_slice(&frame.body).unwrap();
@@ -2460,23 +2478,59 @@ mod tests {
 
     /// Run one wire owner call on its own thread and return what it answered,
     /// failing (rather than hanging the suite) if it never returns.
-    fn wire_call_within(connection: PathBuf, deadline: Duration) -> Result<OwnerReply, String> {
+    fn wire_call_within(
+        connection: PathBuf,
+        deadline: Duration,
+        module: &'static str,
+    ) -> Result<OwnerReply, String> {
         let (sent, received) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut caller = WireOwnerCaller {
                 connection_file_path: connection,
                 deadline,
             };
-            let reply = caller.call(
-                "subconscious-broca",
-                "s-1",
-                json!({"kind": "session", "id": "s-1"}),
-            );
+            let reply = caller.call(module, "s-1", json!({"kind": "session", "id": "s-1"}));
             let _ = sent.send(reply.map_err(|OwnerWireError::Transport(text)| text));
         });
         received
             .recv_timeout(Duration::from_secs(20))
             .expect("the owner call must return on its own deadline, not hang")
+    }
+
+    fn wire_owner_outcome(module: &'static str, refusal: Value) -> Value {
+        let (connection, requests) = test_owner_daemon(
+            Some(json!({"route_channel":3,"route_epoch":1})),
+            Some(refusal),
+        );
+        let OwnerReply::Refused(refusal) =
+            wire_call_within(connection, Duration::from_secs(5), module).unwrap()
+        else {
+            panic!("expected a typed owner refusal");
+        };
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        outcome_refused(module, refusal)
+    }
+
+    #[test]
+    fn wire_owner_refusal_uses_brocas_error_code() {
+        let outcome = wire_owner_outcome(
+            "subconscious-broca",
+            json!({"code":"session_live","message":"{}"}),
+        );
+        assert_eq!(outcome["refusal"]["code"], "session_live");
+        assert_eq!(outcome["retryable"], true);
+    }
+
+    #[test]
+    fn wire_owner_refusal_preserves_magic_contexts_coverage_detail() {
+        let detail =
+            json!({"live_rows":3,"live_coverage_ordinal":10,"artifact_coverage_ordinal":7});
+        let outcome = wire_owner_outcome(
+            "magic-context",
+            json!({"code":"state_conflict","message":"live rows conflict","detail":detail}),
+        );
+        assert_eq!(outcome["refusal"]["detail"], detail);
+        assert_eq!(outcome["retryable"], false);
     }
 
     /// An owner that accepts the route and never answers the import is cut
@@ -2486,8 +2540,9 @@ mod tests {
     #[test]
     fn a_silent_owner_is_cut_off_at_the_call_deadline() {
         let (connection, requests) =
-            silent_owner_daemon(Some(json!({"route_channel": 3, "route_epoch": 1})));
-        let error = wire_call_within(connection, Duration::from_millis(300)).unwrap_err();
+            test_owner_daemon(Some(json!({"route_channel": 3, "route_epoch": 1})), None);
+        let error = wire_call_within(connection, Duration::from_millis(300), "subconscious-broca")
+            .unwrap_err();
         assert!(error.contains("did not answer"), "{error}");
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -2496,18 +2551,23 @@ mod tests {
     /// truncated into some other route's address.
     #[test]
     fn an_out_of_range_route_channel_is_refused_not_truncated() {
-        let (connection, requests) =
-            silent_owner_daemon(Some(json!({"route_channel": 65_536 + 3, "route_epoch": 1})));
-        let error = wire_call_within(connection, Duration::from_secs(5)).unwrap_err();
+        let (connection, requests) = test_owner_daemon(
+            Some(json!({"route_channel": 65_536 + 3, "route_epoch": 1})),
+            None,
+        );
+        let error =
+            wire_call_within(connection, Duration::from_secs(5), "subconscious-broca").unwrap_err();
         assert!(
             error.contains("failed to decode route.open response") && error.contains("u16"),
             "{error}"
         );
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let (connection, requests) = silent_owner_daemon(Some(
-            json!({"route_channel": 3, "route_epoch": u64::from(u32::MAX) + 1}),
-        ));
-        let error = wire_call_within(connection, Duration::from_secs(5)).unwrap_err();
+        let (connection, requests) = test_owner_daemon(
+            Some(json!({"route_channel": 3, "route_epoch": u64::from(u32::MAX) + 1})),
+            None,
+        );
+        let error =
+            wire_call_within(connection, Duration::from_secs(5), "subconscious-broca").unwrap_err();
         assert!(
             error.contains("failed to decode route.open response") && error.contains("u32"),
             "{error}"
