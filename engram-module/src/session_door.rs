@@ -1421,7 +1421,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         return crate::cut_ops::execute(state, stream, method, params);
     }
     let session_ref = EngramState::session_ref(params).map_err(|_| invalid_field("sessionRef"))?;
-    if matches!(method, ADMIT | COVER | CHECKPOINT | TRIM)
+    if matches!(method, COVER | CHECKPOINT | TRIM)
         && state.session_verification_pending(session_ref)
     {
         return Err(refusal("lease_acquiring"));
@@ -1439,6 +1439,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 return Err(json!({"error":"record_too_large","cap":stored_payload_cap(stream)}));
             }
             let bytes = crate::hex_decode(encoded).ok_or_else(|| invalid_field("bytes"))?;
+            if state.session_verification_pending(session_ref) {
+                return Err(refusal("lease_acquiring"));
+            }
             if let Some(reply) = admit_locally(state, session_ref, stream, from, &bytes)? {
                 return Ok(reply);
             }
@@ -2299,6 +2302,23 @@ mod tests {
     }
 
     #[test]
+    fn oversized_admission_is_refused_even_during_verification() {
+        let (_dir, state) = fixture();
+        let id = [8; 16];
+        let lane = state.session_lane_for(id);
+        let guard = lane.lock().unwrap();
+        let _verifying = guard.begin_verification();
+        let error = execute(
+            &state,
+            "reserved:mc",
+            ADMIT,
+            &params(id, 0, &vec![0; MAX_CALL_BYTES + 1]),
+        )
+        .unwrap_err();
+        assert_eq!(error, json!({"error":"record_too_large","cap":1048576}));
+    }
+
+    #[test]
     fn largest_door_calls_fit_daemon_json_body() {
         const MAX_JSON_BODY_BYTES: usize = 4_194_283;
         let (_dir, state) = fixture();
@@ -2882,7 +2902,7 @@ mod tests {
         for (corr, (method, params, refusal)) in [
             (OFFSETS, session.clone(), None),
             (OFFSETS, json!({}), Some("invalid_request")),
-            (ADMIT, session.clone(), Some("lease_acquiring")),
+            (ADMIT, params(id, 0, b"record"), Some("lease_acquiring")),
             (COVER, session, Some("lease_acquiring")),
         ]
         .into_iter()
