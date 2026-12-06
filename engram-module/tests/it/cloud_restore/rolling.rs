@@ -130,7 +130,10 @@ fn chunked_filetree_restore_keeps_reading_while_one_get_is_slow() {
 
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let arrivals_seen_by_proxy = arrivals.clone();
-        let slow_delay = Duration::from_secs(2);
+        // Held long enough that a slow debug-build runner can write the five
+        // chunks before it; a 2 s hold was too short for that on GitHub's
+        // runner in the slab test above.
+        let slow_delay = Duration::from_secs(10);
         // The sixth chunk read is slow; every other one takes 20 ms. Reads
         // reach the proxy roughly in plan order, so the slow one is not the
         // first in plan order and chunks before it can be written meanwhile.
