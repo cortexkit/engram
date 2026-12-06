@@ -1753,7 +1753,9 @@ async fn sample_takeover_disk_full(device: &mut Device, samples: &mut Samples, k
     let account_id = serde_json::from_value(keys["account_id"].clone()).unwrap();
     let (epoch, master_key): (u32, [u8; 32]) =
         serde_json::from_value(keys["bmks"][0].clone()).unwrap();
-    let len = fs4::available_space(device.home()).unwrap() / 2 + 32 * 1024 * 1024;
+    // A restore from a file needs room for one copy of its largest stream, so
+    // a stream larger than the free space is refused. The file stays sparse.
+    let len = fs4::available_space(device.home()).unwrap() + 32 * 1024 * 1024;
     let manifest = ArchiveManifest::new(
         [0x45; 16],
         vec![ManifestItem {
