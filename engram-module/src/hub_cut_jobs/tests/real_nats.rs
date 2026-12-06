@@ -238,6 +238,26 @@ async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() 
     }
 }
 
+#[tokio::test]
+async fn a_four_mbit_uplink_seals_a_cut_larger_than_the_ack_window() {
+    let (federation, _, _) = ready().await;
+    // Up to MAX_PENDING_CHUNKS frames wait for acks at once, about 4 MiB.
+    // At 4 Mbit/s the last of them lands roughly 8 s after the window
+    // fills, which a 5 s ack deadline would report as a hub outage.
+    let access = NatsAccess(NatsHubObjects::direct(
+        federation.engram_over_uplink(4_000_000).await,
+    ));
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let bytes: Vec<u8> = (0..9 * FRAME_PLAIN_LEN).map(|i| (i % 251) as u8).collect();
+    assert!(bytes.len() > crate::hub_objects::MAX_PENDING_CHUNKS * FRAME_WIRE_LEN);
+    let items = [admit_stream(&state, A, &bytes)];
+    assert_eq!(seal(&state, ID, &items).unwrap()["state"], "pending");
+    Driver::default().tick(store, &access).await.unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["state"], "sealed", "{status}");
+}
+
 fn read(state: &EngramState, id: [u8; 16], stream: &str, from: usize, limit: usize) -> Value {
     session_door::execute(state, stream, "session.read", &json!({
         "sessionRef":crate::hex16(&SESSION), "cutId":crate::hex16(&id), "fromOffset":from, "limit":limit
@@ -287,7 +307,10 @@ enum Interrupt {
 
 async fn interrupted_upload(interrupt: Interrupt, code: &str) {
     let (mut federation, client, mut stream) = ready().await;
-    let access = NatsAccess(NatsHubObjects::direct(client));
+    // A killed leaf leaves the queued acks unanswered until their deadline;
+    // the production 60 s would only slow this test down.
+    let access =
+        NatsAccess(NatsHubObjects::direct(client).with_chunk_ack_timeout(Duration::from_secs(5)));
     let stock = federation.admin.get_object_store("cuts").await.unwrap();
     let live_name = "e0131122223333444455556666777700/0";
     let live_bytes = three_frames(33);
