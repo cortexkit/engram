@@ -924,22 +924,11 @@ fn discard(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<V
     // checks. No cloud lease work runs on the door's reply path.
     let fence = state.session_handoff_fence_for(session_ref);
     let _fence = fence.lock().map_err(storage)?;
-    let idle_term = if cloud_backup {
-        match store.get_lease_state(session_ref).map_err(storage)? {
-            Some(row) if crate::idle_released(store, &row).map_err(storage)? => {
-                row.classification_term
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
     let floor = store
         .discard_session_stream(
             session_ref,
             stream,
             cloud_backup,
-            idle_term,
             state.session_verification_pending(session_ref),
         )
         .map_err(|e| retention_error(DISCARD, e))?;

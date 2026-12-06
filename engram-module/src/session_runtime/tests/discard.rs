@@ -83,6 +83,36 @@ fn finish(state: &EngramState, target: &cloud::CloudTarget, id: [u8; 16]) {
 }
 
 #[test]
+fn parked_discard_queues_cloud_work_until_the_writer_is_active_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0xdb; 16];
+    let Some((_worker, _path, state, target, _)) = fixture(id) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    let payload = b"cloud history";
+    append(&state, id, CALLER, payload.to_vec());
+    state.drive_session_writer(&target, &ks, id, true).unwrap();
+    assert_eq!(head(&target, &ks, id).streams[0].floor, 0);
+
+    let active = store.get_lease_state(id).unwrap().unwrap();
+    let mut parked = active.clone();
+    parked.state = engram_store::LeaseState::Parked;
+    store.put_lease_state(&parked).unwrap();
+    discard(&state, CALLER, id, payload.len() as u64);
+    assert!(store.session_discard_upload_pending(id).unwrap());
+    assert_eq!(head(&target, &ks, id).streams[0].floor, 0);
+
+    store.put_lease_state(&active).unwrap();
+    finish(&state, &target, id);
+    assert_eq!(head(&target, &ks, id).streams[0].floor, payload.len() as u64);
+}
+
+#[test]
 fn discard_releases_open_history_from_real_worker_closure_and_replays_with_archives() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS

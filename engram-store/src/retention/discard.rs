@@ -62,14 +62,14 @@ fn check_cuts(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Resul
 
 impl EngramStore {
     /// Hide the stream prefix immediately, keeping the indexed hash at the
-    /// durable end as the new floor. A cloud holder also queues a trim request
-    /// so the same floor can be signed before its rebuild WAL is pruned.
+    /// durable end as the new floor. Queue a cloud discard even if the writer
+    /// must regain its lease. The signed floor lets the writer stop protecting
+    /// discarded log records that would otherwise be needed to rebuild uploads.
     pub fn discard_session_stream(
         &self,
         session: [u8; 16],
         stream: &str,
         cloud_backup: bool,
-        idle_release_term: Option<u64>,
         verification_pending: bool,
     ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
@@ -78,7 +78,23 @@ impl EngramStore {
                 params![session, stream],
                 |r| get_unsigned(r, 0),
             ).optional()?.unwrap_or(0);
-            if end == 0 || floor_state(conn, session, stream)?.is_some_and(|(floor, _, _)| floor == end) {
+            if end == 0 {
+                return Ok(end);
+            }
+            let same_floor = floor_state(conn, session, stream)?.is_some_and(|(floor, _, _)| floor == end);
+            // Only repair a missing cloud request for a prior discard. A floor
+            // can also come from a cloud commit or an imported move or archive.
+            if same_floor && (!cloud_backup
+                || verification_pending
+                || cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off)
+                || cloud_target(conn, session, stream)?.is_some_and(|target| target >= end)
+                || !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_discard_requests
+                     WHERE session_ref=?1 AND stream=?2 AND target=?3)",
+                    params![session, stream, sql_u64(end)?],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            {
                 return Ok(end);
             }
             if verification_pending {
@@ -86,22 +102,27 @@ impl EngramStore {
             }
             let handed_off = check_cuts(conn, session)?;
             let lease = conn.query_row(
-                "SELECT state,classification_term FROM lease_state WHERE session_ref=?1",
+                "SELECT state FROM lease_state WHERE session_ref=?1",
                 params![session],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.map(|term| term as u64))),
+                |r| r.get::<_, String>(0),
             ).optional()?;
             let queue_cloud = if cloud_backup && !handed_off {
-                match lease.as_ref().map(|(state, term)| (state.as_str(), *term)) {
-                    Some(("takeover_verify" | "acquire_ambiguous" | "ambiguous" | "uncertain", _)) => {
+                match lease.as_deref() {
+                    Some("takeover_verify" | "acquire_ambiguous" | "ambiguous" | "uncertain") if !same_floor => {
                         return Err(store_conflict("lease_acquiring"));
                     }
-                    Some(("active", _)) => true,
-                    Some(("inactive", term)) => term.is_some() && term == idle_release_term,
+                    Some("active" | "inactive" | "parked") => true,
                     _ => false,
                 }
             } else {
                 false
             };
+            if same_floor {
+                if queue_cloud {
+                    request_floor(conn, session, stream, end)?;
+                }
+                return Ok(end);
+            }
             let (_, chaining, tail) = indexed_state(conn, session, stream, end)?
                 .ok_or_else(|| index_error("discard end has no indexed SHA-256 state"))?;
             let seq = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| get_unsigned(r, 0))?;
