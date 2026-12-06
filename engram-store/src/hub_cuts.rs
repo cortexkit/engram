@@ -2098,16 +2098,31 @@ pub(crate) fn prune_uploaded_wal(
     // Only post-floor records belong to the cut; lower payloads may still be
     // pruned by ordinary folds. The upload commit saves the manifest hash and
     // sealed key, ending the payload pin without dropping the trim reservation.
+    // An archive cut reads the same range while its file is being written,
+    // so a writing archive job pins it the same way until the job ends.
+    let archives: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_archive_jobs')",
+        [],
+        |r| r.get(0),
+    )?;
+    let pinning_cuts = if archives {
+        "SELECT cut_id FROM session_hub_upload_jobs WHERE manifest_sha256 IS NULL AND state<>'failed'
+         UNION ALL SELECT cut_id FROM session_archive_jobs WHERE state='writing'"
+    } else {
+        "SELECT cut_id FROM session_hub_upload_jobs WHERE manifest_sha256 IS NULL AND state<>'failed'"
+    };
     conn.execute(
-        "DELETE FROM session_wal_records AS w WHERE w.session_ref=?1 AND w.seq<?2
+        &format!(
+            "DELETE FROM session_wal_records AS w WHERE w.session_ref=?1 AND w.seq<?2
         AND NOT EXISTS (SELECT 1 FROM session_hub_payload_pins p WHERE p.session_ref=w.session_ref)
         AND NOT EXISTS (
-            SELECT 1 FROM session_cut_containers i JOIN session_hub_upload_jobs j USING(cut_id)
+            SELECT 1 FROM session_cut_containers i
             JOIN session_record_index r ON r.session_ref=i.session_ref AND r.seq=w.seq
             LEFT JOIN session_stream_floors f ON f.session_ref=r.session_ref AND f.stream=r.stream
-            WHERE i.session_ref=w.session_ref AND j.manifest_sha256 IS NULL AND j.state<>'failed'
+            WHERE i.session_ref=w.session_ref AND i.cut_id IN ({pinning_cuts})
                 AND r.end_offset>COALESCE(f.floor,0)
-        )",
+        )"
+        ),
         params![session, sql_u64(retention_floor)?],
     )?;
     Ok(())
