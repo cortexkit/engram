@@ -8,14 +8,12 @@ use engram_core::archive_file::{
     AccountKey, ArchiveReader, OpenError, OpenKey, OpenedArchive, Protection, StreamObject,
 };
 use engram_store::archives::ArchiveRestoreLink;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use zeroize::Zeroizing;
 
 use super::{
-    call_error, door_store, import_stream, live, pending_streams, spool, start_reply,
-    stream_result, verify_manifest, Arc, DoorResult, EngramState, EngramStore, HubError,
-    HubTakeover, ImportContext, ImportIds, ImportObjectSource, ManifestItem, ObjectIndex, Result,
-    Stop, Value, FRAME_WIRE_LEN, SPOOL_FOLDER,
+    call_error, door_store, import_item, live, pending_streams, spool, start_reply, stream_result,
+    verify_manifest, Arc, DoorResult, EngramState, EngramStore, HubTakeover, ImportContext,
+    ImportIds, ManifestItem, Result, Stop, Value, FRAME_WIRE_LEN, SPOOL_FOLDER,
 };
 use crate::{
     archive::{
@@ -23,7 +21,6 @@ use crate::{
         cloud_backup_account,
         tickets::{self, Purpose, Refusal, TicketKey},
     },
-    hub_objects::ImportObject,
     keystore::Keystore,
     session_door::invalid_field,
 };
@@ -199,7 +196,7 @@ fn check_disk(
         _ => return Err(unavailable()),
     };
     let free = free_space(path).map_err(|_| unavailable())?;
-    if free < spool::disk_needed(largest_stream) {
+    if free < spool::archive_disk_needed(largest_stream) {
         return Err(json!({"error":"receiver_disk_full"}));
     }
     Ok(())
@@ -244,46 +241,72 @@ fn verify_failed<T>(_: T) -> Stop {
     Stop::code("verify_failed")
 }
 
-struct ArchiveSource {
-    file: Arc<tokio::sync::Mutex<tokio::fs::File>>,
-    layout: Vec<StreamObject>,
-}
-
-#[async_trait::async_trait]
-impl ImportObjectSource for ArchiveSource {
-    async fn get(&self, index: ObjectIndex) -> std::result::Result<ImportObject, HubError> {
-        let ObjectIndex::Stream(index) = index else {
-            return Err(HubError::VerifyFailed);
+/// Import one stream straight from its region of the archive file. A local
+/// archive needs no spool copy: the importer's first pass authenticates the
+/// frames and the stream digest before its second pass reads the same region
+/// again to write records.
+async fn import_archive_stream(
+    store: &EngramStore,
+    file: &File,
+    object: StreamObject,
+    ids: ImportIds,
+    item: ManifestItem,
+    key: &Zeroizing<[u8; 32]>,
+    context: &ImportContext<'_, impl Fn(&Path) -> io::Result<u64>>,
+) -> Result<()> {
+    let ImportIds { job_id, frame_id } = ids;
+    let index = item.index;
+    live(store, job_id)?;
+    let StreamObject {
+        offset,
+        wire_length,
+    } = object;
+    spool::check_wire_length(
+        wire_length,
+        wire_length.div_ceil(FRAME_WIRE_LEN as u64),
+        item.plain_length,
+    )?;
+    spool::check_free_space(
+        context.root,
+        spool::archive_disk_needed(wire_length),
+        &context.free_space,
+    )?;
+    let file = file
+        .try_clone()
+        .map_err(|error| Stop::defer("archive file", error))?;
+    let store = store.clone();
+    let key = key.clone();
+    let retries = Arc::clone(&context.guard.active.retries);
+    tokio::task::spawn_blocking(move || {
+        // The importer opens the region twice, one pass after the other, so
+        // the shared file position of the cloned handle is never contended.
+        let open = || {
+            let mut region = file.try_clone()?;
+            region.seek(SeekFrom::Start(offset))?;
+            Ok(spool::Reader::new(
+                region.take(wire_length),
+                &key,
+                frame_id,
+                index,
+                wire_length,
+            ))
         };
-        let StreamObject {
-            offset,
-            wire_length,
-        } = *self.layout.get(index).ok_or(HubError::VerifyFailed)?;
-        let mut file = Arc::clone(&self.file).lock_owned().await;
-        file.seek(SeekFrom::Start(offset))
-            .await
-            .map_err(|_| HubError::VerifyFailed)?;
-        let chunks = futures_util::stream::try_unfold(
-            (file, wire_length),
-            |(mut file, remaining)| async move {
-                if remaining == 0 {
-                    return Ok(None);
-                }
-                let size = remaining.min(FRAME_WIRE_LEN as u64);
-                let mut frame = vec![0; size as usize];
-                file.read_exact(&mut frame)
-                    .await
-                    .map_err(|_| HubError::VerifyFailed)?;
-                Ok(Some((frame, (file, remaining - size))))
-            },
-        );
-        Ok(ImportObject {
-            wire_len: wire_length,
-            frame_count: wire_length.div_ceil(FRAME_WIRE_LEN as u64),
-            token: None,
-            chunks: Box::pin(chunks),
-        })
-    }
+        let imported = store.import_hub_takeover_stream_with_progress(
+            job_id,
+            &import_item(&item),
+            None,
+            crate::session::writer::MAX_RECORD_BYTES,
+            open,
+            || retries.lock().unwrap().progress(job_id, index),
+        )?;
+        if imported {
+            Ok(())
+        } else {
+            Err(Stop::Closed)
+        }
+    })
+    .await
+    .map_err(|error| Stop::defer("stream import task", error))?
 }
 
 pub(super) async fn import(
@@ -338,22 +361,23 @@ pub(super) async fn import(
     .map_err(|error| Stop::defer("archive open task", error))??;
 
     verify_manifest(state, store, job.id, Arc::clone(&items), None).await?;
-    let source = ArchiveSource {
-        file: Arc::new(tokio::sync::Mutex::new(tokio::fs::File::from_std(file))),
-        layout,
-    };
     for index in pending_streams(job, context.guard, items.len()) {
         live(store, job.id)?;
-        let result = import_stream(
-            store,
-            &source,
-            ids,
-            Arc::clone(&items),
-            index,
-            &key,
-            context,
-        )
-        .await;
+        let result = match layout.get(index) {
+            Some(&object) => {
+                import_archive_stream(
+                    store,
+                    &file,
+                    object,
+                    ids,
+                    items[index].clone(),
+                    &key,
+                    context,
+                )
+                .await
+            }
+            None => Err(Stop::code("verify_failed")),
+        };
         stream_result(job.id, context.guard, index, result)?;
     }
     Ok(())

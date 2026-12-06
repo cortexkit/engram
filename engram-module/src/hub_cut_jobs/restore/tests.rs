@@ -3,7 +3,7 @@ use crate::{
     hub_cut_jobs::{
         archive, takeover,
         tests::{append, seal, FixtureHub, A, SESSION},
-        CutIdentity, Driver, HubObjects, Midstate, TakeoverAccess,
+        CutIdentity, Driver, HubError, HubObjects, Midstate, TakeoverAccess,
     },
     session::TestDirectory,
     session_door, test_support,
@@ -612,14 +612,16 @@ async fn password_admission_checks_replay_header_and_tickets_before_open_or_disk
 }
 
 #[tokio::test]
-async fn disk_check_uses_largest_wire_object_without_binding_or_creating_spool() {
+async fn disk_check_needs_one_copy_of_the_largest_stream_and_restore_writes_no_spool() {
     let (dir, state) = setup();
     let store = store(&state);
     import_copy(&dir.0, ARCHIVE, &password_archive(ARCHIVE), "password");
     let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
     let params = request(RESTORE, ARCHIVE, Some(&ticket));
     let frame_overhead = (FRAME_WIRE_LEN - engram_core::hub_cut::FRAME_PLAIN_LEN) as u64;
-    let minimum = 2 * (LONGER.len() as u64 + frame_overhead) + 16 * 1024 * 1024;
+    // A restore reads frames from the archive file itself, so only the
+    // database grows: one copy of the largest stream plus the margin.
+    let minimum = LONGER.len() as u64 + frame_overhead + 16 * 1024 * 1024;
     assert_eq!(
         admit(&state, store, RESTORE, &params, |path| {
             assert_eq!(path, dir.0);
@@ -661,16 +663,12 @@ async fn disk_check_uses_largest_wire_object_without_binding_or_creating_spool()
         call(&state, "cut.takeover", &params).unwrap()["code"],
         "receiver_disk_full"
     );
-    drive(&state, &dir.0, u64::MAX).await;
+    drive(&state, &dir.0, minimum).await;
     assert_eq!(
         call(&state, "cut.status", &params).unwrap()["takeover"]["state"],
         "taken"
     );
-    assert!(!dir
-        .0
-        .join("hub-import")
-        .join(crate::hex16(&RESTORE))
-        .exists());
+    assert!(!dir.0.join("hub-import").exists());
     call(&state, "cut.abort", &params).unwrap();
     assert_no_hub_objects(&dir.0, RESTORE);
 }
