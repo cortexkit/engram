@@ -424,7 +424,7 @@ generation, control head) sealed to that key. Both routes are rate limited per
 source address at the edge: every challenge counts, and a `POST /sync` counts
 when refused. Only a verified `POST /sync` takes from the account's own
 per-minute budget; a challenge takes none, because naming an enrolled public
-key proves nothing. The module then calls `POST /a/:id/auth`, a bearer-less device-signed
+key proves nothing. The engram daemon then calls `POST /a/:id/auth`, a bearer-less device-signed
 `DeviceAuth` fenced on the exact control head, and the account object mints a
 worker token: an EdDSA JWS of at most 30 minutes, verified by the edge against
 `/.well-known/jwks.json`. A device the roster no longer lists is refused 403

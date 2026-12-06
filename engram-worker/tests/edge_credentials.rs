@@ -153,7 +153,7 @@ fn public_key_challenge_flood_cannot_block_a_device_sync() {
     let (_client, head) = enroll(&worker, account, &device);
     let public = device.verifying_key().to_bytes();
     let flood = "198.51.100.7";
-    // Well past the old 30-a-minute account budget, all from one address.
+    // More than 30 challenges in one minute, all from one address.
     for index in 0..64 {
         let (status, body) = code(challenge(&worker, account, &public, flood));
         assert_eq!(
