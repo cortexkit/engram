@@ -1130,20 +1130,27 @@ fn is_unauthenticated_sync_route(method: &Method, route: &str) -> bool {
         || (route == "sync" && *method == Method::Post)
 }
 
+/// The most unverified sync responses one source address may cause per minute
+/// in one isolate. Every challenge counts, answered or refused: a challenge
+/// proves nothing about the caller, so it is bounded by its source rather
+/// than by the account it names. A `POST /sync` counts only when refused.
 const UNVERIFIED_SYNC_PER_SOURCE: u32 = 256;
 const MAX_SYNC_SOURCES: usize = 1024;
 
+/// Per-isolate counts keyed by the `cf-connecting-ip` address alone, never by
+/// account: traffic from one address cannot use up another address's
+/// allowance, so a flood can only limit devices that share its address.
 #[derive(Default)]
 struct SyncSourceLimits(std::collections::BTreeMap<std::net::IpAddr, (u64, u32)>);
 
 impl SyncSourceLimits {
     fn allows(&self, source: std::net::IpAddr, now: u64) -> bool {
-        self.0.get(&source).is_none_or(|(start, failures)| {
-            now.saturating_sub(*start) >= 60_000 || *failures < UNVERIFIED_SYNC_PER_SOURCE
+        self.0.get(&source).is_none_or(|(start, counted)| {
+            now.saturating_sub(*start) >= 60_000 || *counted < UNVERIFIED_SYNC_PER_SOURCE
         })
     }
 
-    fn rejected(&mut self, source: std::net::IpAddr, now: u64) {
+    fn count(&mut self, source: std::net::IpAddr, now: u64) {
         self.0
             .retain(|_, (start, _)| now.saturating_sub(*start) < 60_000);
         if !self.0.contains_key(&source) && self.0.len() >= MAX_SYNC_SOURCES {
@@ -1158,8 +1165,8 @@ impl SyncSourceLimits {
                 self.0.remove(&oldest);
             }
         }
-        let (_, failures) = self.0.entry(source).or_insert((now, 0));
-        *failures = failures.saturating_add(1);
+        let (_, counted) = self.0.entry(source).or_insert((now, 0));
+        *counted = counted.saturating_add(1);
     }
 }
 
@@ -1176,16 +1183,18 @@ fn sync_source(req: &Request) -> Result<Option<std::net::IpAddr>> {
         .and_then(|ip| ip.parse().ok()))
 }
 
-fn record_sync_rejection(source: Option<std::net::IpAddr>, status: u16) {
-    // Account-budget 429s already proved membership or a valid signature;
-    // those requests must not consume the unverified-source allowance.
-    if (400..500).contains(&status) && status != 429 {
+/// Whether an unauthenticated sync response counts against its source.
+/// Every challenge does. A `POST /sync` counts only when refused with a 4xx
+/// other than 429: the account's verified-sync budget answers 429 only after
+/// the signature verified, and that must not use up the source's allowance.
+fn counts_against_source(challenge: bool, status: u16) -> bool {
+    challenge || ((400..500).contains(&status) && status != 429)
+}
+
+fn record_sync_response(source: Option<std::net::IpAddr>, challenge: bool, status: u16) {
+    if counts_against_source(challenge, status) {
         if let Some(source) = source {
-            SYNC_SOURCES.with(|limits| {
-                limits
-                    .borrow_mut()
-                    .rejected(source, Date::now().as_millis())
-            });
+            SYNC_SOURCES.with(|limits| limits.borrow_mut().count(source, Date::now().as_millis()));
         }
     }
 }
@@ -1225,9 +1234,10 @@ async fn forward_to_account_do(
     };
     if unauthenticated_sync {
         // This isolate-local abuse bound is separate from account admission:
-        // after repeated unverified refusals, stop this source before DO/SQL
-        // work without consuming any enrolled device's per-account capacity.
+        // it stops a source before DO/SQL work without consuming any enrolled
+        // device's per-account capacity.
         let source = sync_source(&req)?;
+        let challenge = route == "sync-challenge";
         if source.is_some_and(|source| {
             !SYNC_SOURCES.with(|limits| limits.borrow().allows(source, Date::now().as_millis()))
         }) {
@@ -1242,11 +1252,11 @@ async fn forward_to_account_do(
         let method = req.method();
         let body = if method == Method::Post {
             if let Some(response) = precheck_content_length(&req, 64 * 1024) {
-                record_sync_rejection(source, 413);
+                record_sync_response(source, challenge, 413);
                 return response;
             }
             let Some(bytes) = read_limited_body(&mut req, 64 * 1024).await? else {
-                record_sync_rejection(source, 413);
+                record_sync_response(source, challenge, 413);
                 return Response::error("sync request exceeds maximum size", 413);
             };
             Some(bytes)
@@ -1270,7 +1280,7 @@ async fn forward_to_account_do(
                 .set("x-engram-device-key", &device_key)?;
         }
         let response = stub.fetch_with_request(forwarded).await?;
-        record_sync_rejection(source, response.status_code());
+        record_sync_response(source, challenge, response.status_code());
         return Ok(response);
     }
 
@@ -1735,19 +1745,31 @@ mod internal_failure_tests {
         let mut limits = super::SyncSourceLimits::default();
         for _ in 0..super::UNVERIFIED_SYNC_PER_SOURCE {
             assert!(limits.allows(source, 1));
-            limits.rejected(source, 1);
+            limits.count(source, 1);
         }
         assert!(!limits.allows(source, 1));
         assert!(limits.allows(other, 1));
         assert!(limits.allows(source, 60_001));
-        limits.rejected(source, 60_001);
+        limits.count(source, 60_001);
         assert_eq!(limits.0[&source], (60_001, 1));
         for index in 0..=super::MAX_SYNC_SOURCES {
             let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(index as u128 + 1));
             assert!(limits.allows(ip, 60_002));
-            limits.rejected(ip, 60_002);
+            limits.count(ip, 60_002);
         }
         assert_eq!(limits.0.len(), super::MAX_SYNC_SOURCES);
+    }
+    #[test]
+    fn every_challenge_counts_against_its_source_but_verified_syncs_do_not() {
+        for status in [200, 400, 403, 404, 429, 503] {
+            assert!(super::counts_against_source(true, status), "{status}");
+        }
+        for status in [400, 403, 404, 409, 413] {
+            assert!(super::counts_against_source(false, status), "{status}");
+        }
+        for status in [200, 429, 500, 503] {
+            assert!(!super::counts_against_source(false, status), "{status}");
+        }
     }
     #[test]
     fn coalesced_reads_preserve_exact_egress_and_account_boundaries() {

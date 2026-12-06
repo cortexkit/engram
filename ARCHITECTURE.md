@@ -414,7 +414,10 @@ returns a stateless challenge, and `POST /sync` carries a device-signed request
 plus an ephemeral X25519 key. The account object checks roster membership and
 consumes the challenge nonce, then answers with `SyncStateView` (account
 generation, control head) sealed to that key. Both routes are rate limited per
-source. The module then calls `POST /a/:id/auth`, a bearer-less device-signed
+source address at the edge: every challenge counts, and a `POST /sync` counts
+when refused. Only a verified `POST /sync` takes from the account's own
+per-minute budget; a challenge takes none, because naming an enrolled public
+key proves nothing. The module then calls `POST /a/:id/auth`, a bearer-less device-signed
 `DeviceAuth` fenced on the exact control head, and the account object mints a
 worker token: an EdDSA JWS of at most 30 minutes, verified by the edge against
 `/.well-known/jwks.json`. A device the roster no longer lists is refused 403

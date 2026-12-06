@@ -5491,7 +5491,7 @@ fn edge_unauthenticated_sync_is_unbilled(
             "public challenges write no SQL",
         )?;
     }
-    let limited = send_http(
+    let unlimited = send_http(
         http.get(format!(
             "{}/a/{}/sync-challenge",
             harness.base_url(),
@@ -5503,16 +5503,13 @@ fn edge_unauthenticated_sync_is_unbilled(
         )
         .header("cf-connecting-ip", "198.51.100.1"),
     )?;
-    assert_refusal(
-        &limited,
-        429,
-        "sync_rate_limited",
-        "IP rotation cannot reset the account limit",
-    )?;
+    // Naming a public key proves nothing, so challenges take no account
+    // budget; only the edge's per-address limiter bounds them.
+    assert_response(&unlimited, 200, "challenges take no per-account budget")?;
     assert_equal(
-        require_counters(&limited, "unbilled rate refusal")?.rows_written,
+        require_counters(&unlimited, "unbilled challenge past the old limit")?.rows_written,
         0,
-        "rate refusal writes no SQL",
+        "a challenge past the old account limit writes no SQL",
     )?;
     let malformed = account.client.post_v2(
         account.id,

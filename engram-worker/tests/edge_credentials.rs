@@ -1,0 +1,189 @@
+//! Real-Worker checks of who may call which Worker route, and with which
+//! credential.
+
+use ed25519_dalek::SigningKey;
+use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+use engram_worker_harness::{hex, RuntimeAvailability, V2Credential, WorkerClient, WorkerHarness};
+use serde_json::json;
+
+fn runtime() -> Option<WorkerHarness> {
+    match engram_worker_harness::runtime_availability() {
+        RuntimeAvailability::Available(path) => Some(WorkerHarness::start(path, &[]).unwrap()),
+        RuntimeAvailability::Missing(reason) => {
+            assert!(
+                !engram_worker_harness::worker_runtime_required(),
+                "{reason}"
+            );
+            eprintln!("SKIP edge credential Worker: {reason}");
+            None
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn pseudonym(key: &SigningKey) -> [u8; 16] {
+    engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes())
+}
+
+/// Create the account with `signer` as its only device and mint that
+/// device's worker token.
+fn enroll(
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    signer: &SigningKey,
+) -> (WorkerClient, [u8; 32]) {
+    let genesis = sign_record(
+        [0; 32],
+        0,
+        signer,
+        RecordBody::Genesis {
+            account_id: account,
+            keyset_id: [1; 16],
+            device_pseudonym: pseudonym(signer),
+            recovery_authority_pubkey: SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes(),
+            bmk_commitment: [3; 32],
+            wrapper_locator: [4; 32],
+            ts: 1,
+        },
+    );
+    let head = record_hash(&genesis);
+    let mut client = worker.client_for_account(account).unwrap();
+    let reply = client
+        .post_v2(
+            account,
+            "lifecycle",
+            &json!({
+                "operation": "genesis_create", "account_generation": 1, "quota_bytes": 1_000_000,
+                "device": pseudonym(signer), "control_head": head,
+                "control_record": record_to_bytes(&genesis),
+            }),
+            V2Credential::AccountJwt,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    client.mint_worker_token(account, signer, head, 1).unwrap();
+    (client, head)
+}
+
+fn http() -> reqwest::blocking::Client {
+    engram_worker_harness::local_http_client()
+        .no_proxy()
+        .build()
+        .unwrap()
+}
+
+fn code(response: reqwest::blocking::Response) -> (u16, String) {
+    let status = response.status().as_u16();
+    let text = response.text().unwrap();
+    let code = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value["code"].as_str().map(str::to_owned))
+        .unwrap_or(text);
+    (status, code)
+}
+
+fn challenge(
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    device_key: &[u8; 32],
+    source: &str,
+) -> reqwest::blocking::Response {
+    http()
+        .get(format!(
+            "{}/a/{}/sync-challenge",
+            worker.base_url(),
+            hex(&account)
+        ))
+        .header("cf-connecting-ip", source)
+        .header("x-engram-device-key", hex(device_key))
+        .send()
+        .unwrap()
+}
+
+/// The device's whole sealed sync from `source`, as the daemon runs it:
+/// challenge, signed request, and the opened state view's control head.
+fn device_sync(
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    device: &SigningKey,
+    source: &str,
+) -> Result<[u8; 32], (u16, String)> {
+    use engram_core::cloud::sync::{
+        open_sync_response, sign_request, SealedSyncResponse, SyncChallenge,
+    };
+    let reply = challenge(worker, account, &device.verifying_key().to_bytes(), source);
+    if reply.status() != 200 {
+        return Err(code(reply));
+    }
+    let issued: SyncChallenge = serde_json::from_slice(&reply.bytes().unwrap()).unwrap();
+    let secret = [0x71; 32];
+    let ephemeral =
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
+    let request = sign_request(device, issued, now_ms(), ephemeral);
+    let reply = http()
+        .post(format!("{}/a/{}/sync", worker.base_url(), hex(&account)))
+        .header("cf-connecting-ip", source)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&request).unwrap())
+        .send()
+        .unwrap();
+    if reply.status() != 200 {
+        return Err(code(reply));
+    }
+    let sealed: SealedSyncResponse = serde_json::from_slice(&reply.bytes().unwrap()).unwrap();
+    Ok(open_sync_response(&account, secret, &sealed)
+        .unwrap()
+        .current_head)
+}
+
+/// A public key is not a secret: anyone holding the account sign-in reads it
+/// from the control chain, and a removed device already has it. Requests that
+/// only name the key must not stop the device itself from syncing.
+#[test]
+fn public_key_challenge_flood_cannot_block_a_device_sync() {
+    let Some(worker) = runtime() else { return };
+    let account = [0xc1; 16];
+    let device = SigningKey::from_bytes(&[0x41; 32]);
+    let (_client, head) = enroll(&worker, account, &device);
+    let public = device.verifying_key().to_bytes();
+    let flood = "198.51.100.7";
+    // Well past the old 30-a-minute account budget, all from one address.
+    for index in 0..64 {
+        let (status, body) = code(challenge(&worker, account, &public, flood));
+        assert_eq!(
+            status, 200,
+            "challenge {index} from the flooding source: {body}"
+        );
+    }
+    assert_eq!(
+        device_sync(&worker, account, &device, "203.0.113.9"),
+        Ok(head),
+        "the device syncs from its own address during the flood"
+    );
+    // Answered challenges count against their source, so the flood stops at
+    // the edge once that address has used its allowance.
+    let mut limited = None;
+    for index in 64..=256 {
+        let (status, body) = code(challenge(&worker, account, &public, flood));
+        if status != 200 {
+            limited = Some((index, status, body));
+            break;
+        }
+    }
+    assert_eq!(
+        limited,
+        Some((256, 429, "sync_source_rate_limited".into())),
+        "the flooding address is limited after 256 challenges"
+    );
+    assert_eq!(
+        device_sync(&worker, account, &device, "203.0.113.9"),
+        Ok(head),
+        "a limited address does not limit another address"
+    );
+}
