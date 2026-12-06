@@ -101,7 +101,7 @@ pub enum RestoreState {
 #[path = "restore/read_ahead.rs"]
 mod read_ahead;
 use read_ahead::{data_requests, ReadAhead};
-pub use read_ahead::{ChunkSource, ObjectConsumer};
+pub use read_ahead::{ChunkSource, ObjectConsumer, OrderedReads};
 #[path = "restore/install_handoff.rs"]
 mod install_handoff;
 #[path = "restore/planning.rs"]

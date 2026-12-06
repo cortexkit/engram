@@ -68,6 +68,10 @@ pub(crate) fn ordered_cloud_reads<I: Send, R: Send>(
 /// publication, so misses walk the sibling staging dirs; a configured
 /// cloud target then serves anything local staging no longer holds —
 /// which is the entire inventory on a fresh machine.
+///
+/// A clone shares the pin, keystore and missing-object record, so the
+/// rolling read pool's threads read through the same source.
+#[derive(Clone)]
 pub(crate) struct StagingSource {
     pub(crate) staging_dir: std::path::PathBuf,
     pub(crate) staging_root: SiblingDirs,
@@ -81,6 +85,7 @@ pub(crate) struct StagingSource {
 /// directories under it. Object lookups that miss the preferred directory
 /// walk these; listing the root again for every missing object made a
 /// restore or verify cost a directory read per object.
+#[derive(Clone)]
 pub(crate) struct SiblingDirs {
     pub(crate) root: std::path::PathBuf,
     pub(crate) dirs: std::sync::OnceLock<Result<Vec<std::path::PathBuf>, String>>,
@@ -427,6 +432,14 @@ impl engram_core::restore::ChunkSource for StagingSource {
         ordered_cloud_reads(plan, |(object, kind)| {
             self.open_fetched(object, kind, self.find_cloud(&object.object_id))
         })
+    }
+
+    fn ordered_reads(&self) -> Option<Box<dyn engram_core::restore::OrderedReads>> {
+        let source = Arc::new(self.clone());
+        Some(Box::new(rolling::PoolReads::new(
+            self.read_ahead_width(),
+            Arc::new(move |object: &ObjRef, kind| source.fetch(object, kind)),
+        )))
     }
 
     fn fetch_for_writer(

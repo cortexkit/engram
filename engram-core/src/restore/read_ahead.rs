@@ -26,6 +26,13 @@ pub trait ChunkSource {
             .collect()
     }
 
+    /// A pool that keeps up to `read_ahead_width` reads running while the
+    /// caller consumes earlier results in order. `None` reads ahead in
+    /// batches through `fetch_batch` instead.
+    fn ordered_reads(&self) -> Option<Box<dyn OrderedReads>> {
+        None
+    }
+
     /// Fetch objects with bounded lookahead and hand off each result once.
     /// The consumer receives request indices and must accept completion order.
     /// No background read may outlive this call, including on consumer error.
@@ -48,6 +55,24 @@ pub trait ChunkSource {
 
 pub type ObjectConsumer<'a> =
     dyn FnMut(usize, Result<Vec<u8>, RestoreError>) -> Result<(), RestoreError> + 'a;
+
+/// Reads that run on a pool owned by the source while the caller consumes
+/// earlier results. Results come back in `submit` order. Dropping the pool
+/// must stop dispatching and join every running read.
+pub trait OrderedReads {
+    /// Start reading one more object.
+    fn submit(&mut self, object: ObjRef, object_type: ObjectType);
+
+    /// The result of the oldest submitted read not yet returned, waiting for
+    /// it if it is still running.
+    fn next(&mut self) -> Result<Vec<u8>, RestoreError>;
+}
+
+/// Plan positions a rolling read-ahead may take from the plan beyond the
+/// reads it has started. Positions that reuse an object (pack members of one
+/// slab, a chunk repeated in a row) start no read, so this only bounds the
+/// bookkeeping for very long runs of them.
+const MAX_PENDING_POSITIONS: usize = 4096;
 
 /// Plan only reads the materializer will actually make, in its write order.
 pub(super) fn data_requests<'a>(
@@ -72,20 +97,47 @@ pub(super) fn data_requests<'a>(
 /// A window covers consecutive plan positions naming at most `width`
 /// distinct references. Repeated pages or pack members don't consume slots.
 /// Fetch results are retained only until the window has been consumed.
+///
+/// A source with an [`OrderedReads`] pool reads on a rolling queue instead:
+/// at most `width` reads are started and not yet consumed, and each
+/// consumption starts the next read before the caller writes, so a slow read
+/// holds back only the reads behind it, never a whole window.
 pub(super) struct ReadAhead<I: Iterator<Item = Option<Request>>> {
     plan: Peekable<I>,
     width: usize,
     remaining: usize,
     window: Vec<(Request, Option<Buffered>)>,
+    rolling: Option<Rolling>,
+}
+
+struct Rolling {
+    reads: Box<dyn OrderedReads>,
+    /// Plan positions taken from the plan and not yet consumed, oldest
+    /// first, each marked with whether it started a read.
+    pending: std::collections::VecDeque<(Request, bool)>,
+    /// Reads started and not yet consumed.
+    outstanding: usize,
+    /// The last object handed out, for the positions that reuse it.
+    last: Option<(Request, Rc<Vec<u8>>)>,
 }
 
 impl<I: Iterator<Item = Option<Request>>> ReadAhead<I> {
     pub(super) fn new(source: &dyn ChunkSource, plan: I) -> Self {
+        let width = source.read_ahead_width();
         Self {
             plan: plan.peekable(),
-            width: source.read_ahead_width(),
+            width,
             remaining: 0,
             window: Vec::new(),
+            rolling: (width > 1)
+                .then(|| source.ordered_reads())
+                .flatten()
+                .map(|reads| Rolling {
+                    reads,
+                    pending: Default::default(),
+                    outstanding: 0,
+                    last: None,
+                }),
         }
     }
 
@@ -94,8 +146,14 @@ impl<I: Iterator<Item = Option<Request>>> ReadAhead<I> {
     #[cfg(feature = "capture-db")]
     pub(super) fn page_db_boundary(&mut self, cache: &mut SlabCache) {
         if self.width > 1 {
+            let rolling_idle = self.rolling.as_mut().is_none_or(|rolling| {
+                rolling.last = None;
+                rolling.pending.is_empty() && rolling.outstanding == 0
+            });
             assert!(
-                self.remaining == 0 && self.plan.next().is_some_and(|barrier| barrier.is_none())
+                rolling_idle
+                    && self.remaining == 0
+                    && self.plan.next().is_some_and(|barrier| barrier.is_none())
             );
             self.window.clear();
             cache.slabs.clear();
@@ -123,6 +181,9 @@ impl<I: Iterator<Item = Option<Request>>> ReadAhead<I> {
     ) -> Result<Option<Rc<Vec<u8>>>, RestoreError> {
         if self.width <= 1 {
             return Ok(None);
+        }
+        if self.rolling.is_some() {
+            return self.next_rolling(cache, object, kind);
         }
         if self.remaining == 0 {
             self.refill(source, cache);
@@ -182,6 +243,72 @@ impl<I: Iterator<Item = Option<Request>>> ReadAhead<I> {
                         .map(Rc::new),
                 );
             }
+        }
+    }
+
+    /// Hand out the next plan position from the rolling queue, then start
+    /// reads for the freed slots before the caller writes these bytes.
+    fn next_rolling(
+        &mut self,
+        cache: &SlabCache,
+        object: &ObjRef,
+        kind: ObjectType,
+    ) -> Result<Option<Rc<Vec<u8>>>, RestoreError> {
+        self.top_up(cache);
+        let rolling = self.rolling.as_mut().expect("rolling read-ahead");
+        let (request, started) = rolling
+            .pending
+            .pop_front()
+            .expect("every consumed reference is in the ordered read-ahead plan");
+        assert!(
+            request.0 == *object && request.1 == kind,
+            "the materializer consumes the read-ahead plan in order"
+        );
+        let bytes = if started {
+            rolling.outstanding -= 1;
+            let read = rolling.reads.next();
+            Rc::new(read.and_then(|bytes| check_object_bytes(object, bytes))?)
+        } else {
+            let cached = (kind == ObjectType::Slab)
+                .then(|| cache.slabs.iter().find(|cached| cached.slab == *object))
+                .flatten()
+                .map(|cached| Rc::clone(&cached.bytes));
+            match (&rolling.last, cached) {
+                (Some((last, bytes)), _) if *last == request => Rc::clone(bytes),
+                (_, Some(bytes)) => bytes,
+                // A reused slab left the cache before its turn; the caller
+                // reads it inline.
+                _ => return Ok(None),
+            }
+        };
+        rolling.last = Some((request, Rc::clone(&bytes)));
+        self.top_up(cache);
+        Ok(Some(bytes))
+    }
+
+    /// Take plan positions up to the next page-db barrier, starting a read
+    /// for each one that does not reuse the object before it or a cached
+    /// slab, while fewer than `width` started reads are unconsumed.
+    fn top_up(&mut self, cache: &SlabCache) {
+        let rolling = self.rolling.as_mut().expect("rolling read-ahead");
+        while rolling.outstanding < self.width && rolling.pending.len() < MAX_PENDING_POSITIONS {
+            let Some(Some(_)) = self.plan.peek() else {
+                break;
+            };
+            let request = self.plan.next().flatten().expect("peeked request");
+            let previous = rolling
+                .pending
+                .back()
+                .map(|(previous, _)| previous)
+                .or(rolling.last.as_ref().map(|(previous, _)| previous));
+            let reuse = previous == Some(&request)
+                || (request.1 == ObjectType::Slab
+                    && cache.slabs.iter().any(|cached| cached.slab == request.0));
+            if !reuse {
+                rolling.reads.submit(request.0.clone(), request.1);
+                rolling.outstanding += 1;
+            }
+            rolling.pending.push_back((request, !reuse));
         }
     }
 }
@@ -249,5 +376,104 @@ mod tests {
             Err(RestoreError::ObjectCorrupt([1, ..]))
         ));
         assert_eq!(*source.batches.borrow(), vec![vec![good, invalid]]);
+    }
+
+    #[derive(Default)]
+    struct ReadLog {
+        submitted: Vec<u8>,
+        outstanding: usize,
+        most_outstanding: usize,
+    }
+
+    struct LoggedReads(Rc<RefCell<ReadLog>>, std::collections::VecDeque<ObjRef>);
+
+    impl OrderedReads for LoggedReads {
+        fn submit(&mut self, object: ObjRef, _: ObjectType) {
+            let mut log = self.0.borrow_mut();
+            log.submitted.push(object.object_id[0]);
+            log.outstanding += 1;
+            log.most_outstanding = log.most_outstanding.max(log.outstanding);
+            self.1.push_back(object);
+        }
+
+        fn next(&mut self) -> Result<Vec<u8>, RestoreError> {
+            self.0.borrow_mut().outstanding -= 1;
+            let object = self.1.pop_front().expect("a submitted read");
+            match object.object_id[0] {
+                9 => Err(RestoreError::ObjectReadUnavailable(
+                    crate::restore::ObjectReadError {
+                        from: crate::restore::ObjectReadSource::Cloud,
+                        object_id: object.object_id,
+                        detail: "transport".into(),
+                    },
+                )),
+                id => Ok(vec![id; 3]),
+            }
+        }
+    }
+
+    struct RollingSource(Rc<RefCell<ReadLog>>);
+
+    impl ChunkSource for RollingSource {
+        fn fetch(&self, _: &ObjRef, _: ObjectType) -> Result<Vec<u8>, RestoreError> {
+            panic!("a rolling source reads only through its pool")
+        }
+
+        fn read_ahead_width(&self) -> usize {
+            2
+        }
+
+        fn ordered_reads(&self) -> Option<Box<dyn OrderedReads>> {
+            Some(Box::new(LoggedReads(
+                Rc::clone(&self.0),
+                Default::default(),
+            )))
+        }
+    }
+
+    #[test]
+    fn rolling_reads_start_the_next_read_before_handing_out_bytes() {
+        let log = Rc::new(RefCell::new(ReadLog::default()));
+        let source = RollingSource(Rc::clone(&log));
+        let cache = SlabCache::default();
+        let ids = [1, 1, 2, 3, 4];
+        let plan = ids.map(|id| Some((reference(id), ObjectType::Chunk)));
+        let mut ahead = ReadAhead::new(&source, plan.into_iter());
+
+        let first = ahead
+            .next(&source, &cache, &reference(1), ObjectType::Chunk)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&**first, &[1; 3]);
+        // Consuming the first read freed a slot, and the read for 3 started
+        // before these bytes were handed out. The repeated 1 started none.
+        assert_eq!(log.borrow().submitted, [1, 2, 3]);
+        for id in [1, 2, 3, 4] {
+            let bytes = ahead
+                .next(&source, &cache, &reference(id), ObjectType::Chunk)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&**bytes, &[id; 3]);
+        }
+        assert_eq!(log.borrow().submitted, [1, 2, 3, 4]);
+        assert_eq!(log.borrow().most_outstanding, 2);
+        assert_eq!(log.borrow().outstanding, 0);
+    }
+
+    #[test]
+    fn rolling_read_failure_is_returned_at_its_own_position() {
+        let log = Rc::new(RefCell::new(ReadLog::default()));
+        let source = RollingSource(Rc::clone(&log));
+        let cache = SlabCache::default();
+        let plan = [1, 9, 2].map(|id| Some((reference(id), ObjectType::Chunk)));
+        let mut ahead = ReadAhead::new(&source, plan.into_iter());
+        assert!(ahead
+            .next(&source, &cache, &reference(1), ObjectType::Chunk)
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            ahead.next(&source, &cache, &reference(9), ObjectType::Chunk),
+            Err(RestoreError::ObjectReadUnavailable(_))
+        ));
     }
 }
