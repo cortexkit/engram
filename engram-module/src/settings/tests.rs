@@ -149,8 +149,28 @@ fn review_refuses_invalid_shapes_and_legacy_keys_by_name() {
         ),
         (
             json!({"restoreKinds":[{"kind":"session","participants":[{"module":"broca","paths":[]}]}]}),
-            "/restoreKinds",
-            "paths must not be empty",
+            "/restoreKinds/0/participants/0/paths",
+            "declared schema",
+        ),
+        (
+            json!({"restoreKinds":[{"kind":"","participants":[{"module":"broca"}]}]}),
+            "/restoreKinds/0/kind",
+            "declared schema",
+        ),
+        (
+            json!({"restoreKinds":[{"kind":"session","participants":[{"module":""}]}]}),
+            "/restoreKinds/0/participants/0/module",
+            "declared schema",
+        ),
+        (
+            json!({"restoreKinds":[{"kind":"session","participants":[{"module":"broca","source":""}]}]}),
+            "/restoreKinds/0/participants/0/source",
+            "declared schema",
+        ),
+        (
+            json!({"restoreKinds":[{"kind":"session","participants":[{"module":"broca","paths":[""]}]}]}),
+            "/restoreKinds/0/participants/0/paths/0",
+            "declared schema",
         ),
         (
             json!({"restoreKinds":[{"kind":"session","participants":[{"module":"broca","paths":["../x"]}]}]}),

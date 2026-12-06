@@ -131,6 +131,42 @@ async fn wire_call(state: &Arc<EngramState>, method: &str, params: Value) -> (Fr
 }
 
 #[tokio::test]
+async fn commit_retry_requires_the_saved_hash_before_and_after_publication() {
+    let (dir, state) = fixture();
+    let state = Arc::new(state);
+    let (tx, mut rx) = mpsc::channel(2);
+    handle_frame(desktop_management_bind_frame(), &tx, &state)
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+
+    let bytes = archive_bytes(ARCHIVE, 54);
+    let upload_id = stage(&state, "retry", &bytes);
+    let store = state.store.as_ref().unwrap();
+    store
+        .publish_archive_upload(id(&upload_id), ARCHIVE, Sha256::digest(&bytes).into())
+        .unwrap();
+    let wrong = commit_params(&upload_id, b"a different ciphertext hash");
+    let right = commit_params(&upload_id, &bytes);
+    for upload_state in ["publishing", "committed"] {
+        let (ty, reply) = wire_call(&state, COMMIT_OP, wrong.clone()).await;
+        assert_eq!(ty, FrameType::Error, "{upload_state}: {reply}");
+        assert_eq!(reply["code"], "invalid_request");
+        assert_eq!(reply["detail"]["reason"], "digest");
+        let status = wire_call(&state, STATUS_OP, status_params(&upload_id)).await;
+        assert_eq!(status.1["result"]["state"], upload_state);
+        assert_eq!(
+            wire_call(&state, COMMIT_OP, right.clone()).await,
+            (
+                FrameType::Response,
+                json!({"result":{"archiveId":hex16(&ARCHIVE)}}),
+            )
+        );
+    }
+    assert_eq!(finals(&dir.0).len(), 1);
+}
+
+#[tokio::test]
 async fn app_replays_land_one_file_and_preserve_wire_refusal_reasons() {
     let (dir, state) = fixture();
     let state = Arc::new(state);

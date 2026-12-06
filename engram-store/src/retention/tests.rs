@@ -155,7 +155,7 @@ fn discard_migration_upgrades_v72_without_changing_session_history() {
     assert!(f.store.pending_session_discard_prunes().unwrap().is_empty());
     assert_eq!(
         f.store
-            .discard_session_stream(SESSION, STREAM, false, None, false)
+            .discard_session_stream(SESSION, STREAM, false, false)
             .unwrap(),
         19
     );
@@ -169,7 +169,7 @@ fn discard_prune_resumes_from_its_saved_cursor_after_restart() {
         append(&f.store, "other", b"p");
     }
     f.store
-        .discard_session_stream(SESSION, STREAM, false, None, false)
+        .discard_session_stream(SESSION, STREAM, false, false)
         .unwrap();
     assert!(f
         .store
@@ -226,6 +226,38 @@ fn discard_prune_resumes_from_its_saved_cursor_after_restart() {
 }
 
 #[test]
+fn inactive_cloud_discard_queues_new_work_and_upgrades_local_only_replays() {
+    for replay in [true, false] {
+        let f = Fixture::new();
+        let s = &f.store;
+        lease(s, LeaseState::Inactive);
+        append(s, STREAM, b"already durable");
+        if replay {
+            s.discard_session_stream(SESSION, STREAM, false, false)
+                .unwrap();
+            while s.prune_session_discard_batch(SESSION, STREAM).unwrap() {}
+            assert!(!s.session_discard_upload_pending(SESSION).unwrap());
+        }
+        assert_eq!(
+            s.discard_session_stream(SESSION, STREAM, true, false)
+                .unwrap(),
+            15
+        );
+        assert!(
+            s.session_discard_upload_pending(SESSION).unwrap(),
+            "replay={replay}"
+        );
+        assert_eq!(
+            s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
+            Some(15)
+        );
+        if replay {
+            assert!(s.pending_session_discard_prunes().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn discard_handed_off_source_still_respects_local_hub_reservations() {
     let f = Fixture::new();
     let s = &f.store;
@@ -247,7 +279,7 @@ fn discard_handed_off_source_still_respects_local_hub_reservations() {
         })
         .unwrap();
     assert_code(
-        s.discard_session_stream(SESSION, STREAM, true, None, false),
+        s.discard_session_stream(SESSION, STREAM, true, false),
         "trim_cut_reserved",
     );
     assert!(s

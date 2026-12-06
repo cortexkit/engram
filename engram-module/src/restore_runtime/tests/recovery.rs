@@ -1575,6 +1575,43 @@ fn global_recovery_refusal_wins_over_a_named_unresolved_path() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[tokio::test]
+async fn participant_door_reports_unrecovered_restore_before_dispatch() {
+    let mut state = EngramState::default();
+    state.session_routes.get_mut().unwrap().insert(
+        3,
+        session_door::Binding {
+            epoch: 1,
+            principal: Some(subc_protocol::Principal::Reserved {
+                module_id: "broca".into(),
+            }),
+            scoped: false,
+        },
+    );
+    let restore_id = hex16(&[0x57; 16]);
+    state.mark_restore_run_unrecovered(restore_id.clone(), "failed rollback after the swap");
+    let state = std::sync::Arc::new(state);
+    let (writer, mut replies) = tokio::sync::mpsc::channel(1);
+    let request = subc_protocol::Frame::build(
+        subc_protocol::FrameType::Request,
+        crate::control_flags(),
+        3,
+        1,
+        1,
+        serde_json::to_vec(
+            &json!({"method":"session.offsets","params":{"sessionRef":hex16(&[1; 16])}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    crate::handle_frame(request, &writer, &state).await.unwrap();
+    let reply = replies.recv().await.unwrap();
+    assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+    let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&reply.body).unwrap();
+    assert_eq!(error.code, "restore_recovery_pending");
+    assert!(error.message.contains(&restore_id), "{}", error.message);
+}
+
 fn configure_recovery_test_unit(state: &mut EngramState) {
     state.settings = settings::Current::for_test(config::EngramConfig {
         restore_kinds: config::RestoreKinds(vec![(

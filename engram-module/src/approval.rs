@@ -515,10 +515,9 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             for field in ["overwrite", "keepBackup", "dryRun"] {
                 optional_bool(params, field)?;
             }
-            let target = match params.get("targetRoot") {
-                None | Some(Value::Null) => "original repository paths".into(),
-                Some(_) => quoted(text(params, "targetRoot")?),
-            };
+            let target = restore_runtime::restore_target_root(params)?
+                .map(quoted)
+                .unwrap_or_else(|| "original repository paths".into());
             let selection = if let Some(paths) = paths {
                 paths
                     .iter()
@@ -546,6 +545,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             format!("restore {device}/{generation} paths={selection} into {target}; overwrite={}, backup={backup}", params["overwrite"] == true)
         }
         RESTORE_UNIT_OP => {
+            restore_runtime::restore_target_root(params)?;
             let generation = number(params, "generation")?;
             requested_generation_device(params)?;
             let kind = text(params, "kind")?;
@@ -771,7 +771,7 @@ mod tests {
             ),
             (
                 RESTORE_RUN_OP,
-                json!({"generation":5,"paths":["magic-context/store"],"targetRoot":"/tmp/restore","overwrite":true}),
+                json!({"generation":5,"paths":["magic-context/store"],"targetRoot":if cfg!(windows) { "C:/tmp/restore" } else { "/tmp/restore" },"overwrite":true}),
             ),
             (
                 RESTORE_UNIT_OP,
@@ -1000,7 +1000,8 @@ mod tests {
         .unwrap()
         .unwrap()
         .contains("retryGeneration request=67"));
-        let params = json!({"generation":7,"paths":["magic-context/store"],"targetRoot":"/tmp/\"; purge\n\u{202e}","overwrite":true});
+        let target = if cfg!(windows) { "C:/tmp/" } else { "/tmp/" };
+        let params = json!({"generation":7,"paths":["magic-context/store"],"targetRoot":format!("{target}\"; purge\n\u{202e}"),"overwrite":true});
         let effect = describe(&state, RESTORE_RUN_OP, &params).unwrap().unwrap();
         assert!(effect.contains("magic-context/store"));
         assert!(effect.contains("this device/7"));

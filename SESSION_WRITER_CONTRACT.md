@@ -275,7 +275,8 @@ do not advance the stream end. A call without `walBytes` remains a writer poll.
 
 The operator surface's `session.read` reads the authenticated cloud copy, not
 local admission state. It returns ordered `{stream, offset, walBytes}` records
-and `durableOffsets`, optionally filtered by `stream`. Takeover verifies the
+and `durableOffsets`. An optional `stream` filter narrows only `records`, not
+the offset map. Takeover verifies the
 token, signed folds, and every referenced object before importing the records
 to the new device's WAL. Local records that disagree with the cloud prefix
 refuse takeover.
@@ -291,6 +292,8 @@ from the principal the daemon set on the route bind, never from the request,
 so each caller reads and writes only its own stream in a container. A label
 longer than 64 bytes is refused `stream_label_too_long` (`cap: 64`) before any
 row is written. Door refusals carry their extra fields in the error's `detail`.
+A body that cannot be decoded into a request envelope is refused
+`caller_forbidden`; the door has no method or parameters to validate in it.
 Every `invalid_request` says why: a missing or malformed parameter names it as
 `detail.field` (for example `{"field":"cutId"}`; a bad cut item adds its
 `index`, as in `{"field":"items.stream","index":0}`), and a method the door does
@@ -308,6 +311,10 @@ The independent stored-record ceiling remains 3 MiB including engram's framing
 `fromOffset` must equal the stream's durable end; otherwise the admission is
 refused `offset_mismatch` with the current end as `expectedOffset`, and nothing
 is appended.
+After the route binding and session ID are checked, malformed admission fields
+and an oversized payload are refused before checking whether the session is
+verifying history. A valid admission can still get `lease_acquiring` during
+verification.
 
 The door chooses writer authority from `enrollment_checked()` at admission.
 No enrollment, or an enrollment marked `cloud_purged`, means local authority:
@@ -520,6 +527,8 @@ Door `session.checkpoint {sessionRef, start, end}` and `session.trim
 stream. Checkpoint ranges are declared locally, not inferred or transferred by
 takeover; `start` must be a record start, `end` a record end, and a nonzero
 start needs an indexed digest state there (`checkpoint_unindexed` otherwise).
+Checkpoint replies `{start, end}`. Repeating a declaration with the same
+`start` keeps and returns the largest end declared for that start.
 Trim accepts only a declared start with a cloud-covered checkpoint end and no
 reserving cut anywhere in the container. Its `{requestedFloor, committedFloor}`
 reply distinguishes the local request from the signed floor. The API's
@@ -543,14 +552,17 @@ and the running SHA-256 chain resumes from the indexed state saved at the floor.
 No other stream's floor is changed. Pinned requests and replies are in
 [`contract-samples/session-discard-v1/`](contract-samples/session-discard-v1/).
 
-A discard is local only without backup or on a closed handed-off source. A
-handed-off source still respects its local hub reservations; it does not wait
-for another holder to update its old signed cloud mirror. With backup, an
-active holder signs the discard in a format-3 retention fold. An idle-released
-holder does the same after the writer reacquires its lease in the background.
-The call neither waits for the cloud nor probes its format version: signing
-waits until format 3 is available. The local prune runs in bounded batches and
-resumes after restart.
+A discard without backup or on a closed handed-off source stays local. A
+handed-off source respects its local hub reservations; it does not wait for
+another holder to update its old signed cloud mirror. With backup, an active,
+inactive or parked writer queues a cloud discard. It signs the floor in a
+format-3 retention fold once it holds the lease. The call does not take a lease,
+wait for the cloud or probe its format version. Replaying at the same end
+repairs a missing cloud request for a prior local discard when the lease state
+allows it and no cut reserves the container; it does not reset local pruning.
+A new discard while lease authority is uncertain still refuses `lease_acquiring`.
+Signing waits until format 3 is available. The local prune runs in bounded
+batches and resumes after restart.
 
 Cloud retention releases an entire payload object once every stream sharing
 that object in the session has discarded or trimmed past its ranges. This
@@ -559,6 +571,17 @@ remove a discarded stream; required header archives remain protected. Local
 reads cannot see the discarded prefix even if a mixed open slab still needs
 its WAL rebuild suffix. The writer prunes that suffix after the slab closes
 or is released.
+
+### Shared pre-dispatch refusals
+
+Restore recovery can refuse any participant-door call, including cut methods,
+or the opening of a management `session.offsets_watch`, before method dispatch.
+No operation has run. These refusals are separate from the method tables below.
+
+| Code | Condition | Caller action |
+| --- | --- | --- |
+| `busy` | Boot recovery is still running. | Retry after boot recovery. |
+| `restore_recovery_pending` | Restore recovery needs operator action. | Stop until the operator repairs the restore and restarts Engram. Check health for affected run IDs and follow the [restore recovery instructions](RESTORE_CONTRACT.md#restore-install-and-recovery). |
 
 ### Stream method refusals
 
@@ -627,10 +650,13 @@ both surfaces.
 The hub transfers a cut between computers independently of engram cloud backup.
 It works with or without enrollment. On the source, `cut.seal {cutId, items,
 receiver}` requires `receiver`, the destination's box ID (32 lowercase hex
-digits). Items have `{sessionRef, stream, endOffset, digest}` and must name every stream in each
-listed container. The source freezes each retained range in the local WAL,
-reserves the containers locally and uploads encrypted objects to the hub
-without a cloud flush or fold. An identical seal returns saved progress;
+digits). Items have `{sessionRef, stream, endOffset, digest}` and must name every
+stream in each listed container. A cut can name at most 1,024 items, and a
+container can have at most 16 reserving cuts. The source verifies the retained
+WAL bytes while sealing and reserves the containers locally. It uploads
+encrypted objects to the hub in the background, without a cloud flush or fold.
+Items are canonicalized by `(sessionRef, stream)`; submission order does not
+affect the seal identity. An identical seal returns saved progress;
 changing its items or receiver under the same ID refuses `id_reused`.
 A terminal cut id cannot be used to start another seal; a matching replay
 reads the saved outcome rather than restarting upload. An agent with no
@@ -684,6 +710,9 @@ carries `state` and `manifestVerified`:
 | `taken` | The same `streams` array with all entries `imported`; stays `taken` after accept and release |
 | `failed` | `index`, `code`, `detail`; `index` is null for a failure not tied to one stream |
 | `aborted` | No additional fields |
+
+Resolve takeover progress and failure indexes against the receiving computer's
+`cut.read` item order after manifest verification, not the request's item order.
 
 On either computer, the local row routes `cut.status`, `cut.read` and
 `session.read {cutId}` without a cloud call. On a readable hub row, `cut.read`
@@ -856,6 +885,14 @@ build with `ck app trust`, then reconnect and open a new route.
 | `receiver_disk_full` | `archive.import_begin`, `archive.import_append` | There is not enough space to stage the archive. Free space and retry. | Retry |
 | `invalid_request` | `archive.import_begin`, `archive.import_append`, `archive.import_status`, `archive.import_commit` | Invalid arguments, or an import failed the check named in `detail.reason`: `too_large`, `past_size`, `gap`, `conflict`, `committed`, `incomplete` or `digest`. | Stop |
 
+The table lists archive-specific errors. `archive.read`, `archive.delete` and
+`archive.ticket` also return `invalid_request` for bad arguments (Stop; fix the
+parameter named in the message). For example an out-of-range `archive.read`
+does not carry an import `detail.reason`. An unexpected local storage error
+can return `internal_error`, including a permission error opening a recorded
+archive. Restore access before retrying and check the recorded state before
+retrying a mutation.
+
 ### Cut job outcomes
 
 These are **job outcomes**, not refusals of the call that started the job.
@@ -917,13 +954,12 @@ Two readers rely on the index instead of payload bytes. `cloudOffset` is the
 largest indexed `end_offset` of the caller's stream among rows whose sequence
 is at most the `last_seq` of the token this device has confirmed, and `0` when
 no such row or floor row exists; it never infers coverage from pruned payloads
-or another stream. `cut.seal` finishes each item's SHA-256 prefix digest from
-the indexed or floor row ending at that item's `endOffset`, and publish coverage
-compares the confirmed token's `last_seq` with that row's sequence, so sealing
-reads no WAL payload and fetches no cloud object. When no row ends exactly at
-an item's `endOffset` (for example, a stream whose earlier records predate the
-index), the seal refuses that item `cut_item_unknown` rather than guessing a
-digest.
+or another stream. Hub and archive `cut.seal` check the indexed digest when
+available and verify the retained range from local WAL bytes without fetching
+any cloud object. A nonzero end on an unknown stream refuses `cut_item_unknown`;
+an indexed digest that disagrees refuses `cut_digest_mismatch`. If a known
+stream's retained range cannot be proved from the WAL and index, the seal
+refuses `cut_range_not_local` rather than guessing a digest.
 
 Synthetic floor rows live separately from `session_record_index`, keyed by
 `(session_ref, stream)`, with `{floor, sha_chaining, sha_tail}`. They are written
