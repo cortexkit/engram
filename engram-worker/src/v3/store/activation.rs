@@ -182,7 +182,8 @@ fn prepare_audit_schema<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
         Err(error) => return Err(storage_error(error)),
     };
     if !installed {
-        store.transaction(|| {
+        // A database without the column never had the row triggers.
+        return store.transaction(|| {
             store.exec(ADD_AUDIT_MUTATION_SEQ, &[])?;
             // A full purge deletes the register row before the reservation and
             // claim-batch rows, so its own transition to purging is the step
@@ -193,7 +194,7 @@ fn prepare_audit_schema<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
                  BEGIN UPDATE v2_registers SET audit_mutation_seq=audit_mutation_seq+1 WHERE id=1; END",
                 &[],
             )
-        })?;
+        });
     }
     drop_audit_row_triggers(store)
 }
@@ -214,6 +215,10 @@ const AUDIT_ROW_TRIGGERS: [&str; 6] = [
 /// the column present and does not reinstall them, so if one is redeployed its
 /// writes leave the sequence unchanged and its quota audit can compare a
 /// listing that a concurrent write moved.
+///
+/// The catalog probe reads `sqlite_master` once per activation, so an account
+/// that no longer has the triggers runs no schema statement. Genesis skips it:
+/// a database without the sequence column never had them.
 fn drop_audit_row_triggers<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
     let names = AUDIT_ROW_TRIGGERS.map(|name| format!("'{name}'")).join(",");
     if store
@@ -405,6 +410,10 @@ mod tests {
         let pub_id = [1; 16];
         let expires_at = 100;
         let prune_at = expires_at + 7 * 24 * 60 * 60 * 1_000;
+        // The store advances the quota-audit sequence with every reservation
+        // write, so the column must exist before this legacy row is written.
+        // Activation keeps an existing column.
+        store.exec(ADD_AUDIT_MUTATION_SEQ, &[]).unwrap();
         store
             .apply(&[
                 Effect::Registers(Registers::default()),
