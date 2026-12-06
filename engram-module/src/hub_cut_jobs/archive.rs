@@ -552,8 +552,12 @@ impl Attempt {
                     .read_hub_source_frame(
                         item.session_ref,
                         &item.stream,
-                        item.floor,
-                        &item.records,
+                        engram_store::HubFrameRange {
+                            floor: item.floor,
+                            chaining: item.midstate.chaining,
+                            tail: &item.midstate.tail,
+                            records: &item.records,
+                        },
                         range,
                     )
                     .map_err(io::Error::other)?

@@ -46,8 +46,8 @@ pub mod archives;
 pub mod hub_cuts;
 use hub_cuts::cut_fence;
 pub use hub_cuts::{
-    HubImportItem, HubManifestInstall, HubOutstandingDelete, HubSourceCut, HubSourceRange,
-    HubTakeover, HubTakeoverFailure, HubTakeoverPhase, HubTakeoverRequest,
+    HubFrameRange, HubImportItem, HubManifestInstall, HubOutstandingDelete, HubSourceCut,
+    HubSourceRange, HubTakeover, HubTakeoverFailure, HubTakeoverPhase, HubTakeoverRequest,
 };
 const NS: &str = "engram";
 // Published generation manifests use the v1 whole-object encoding on the wire.
