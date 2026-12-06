@@ -1150,6 +1150,14 @@ pub(crate) fn materialize_page_map_with_reader(
         .map(|known| known.rows)
         .unwrap_or_default();
     for map in chain.iter().rev() {
+        // Writers move every row of a chunked map into its leaves, so a root
+        // with both would have one of the two sets silently ignored.
+        if !map.header.chunks.is_empty() && !map.rows.is_empty() {
+            return Err(PageMapError::ChainBroken(format!(
+                "page map seq {} has both chunks and inline rows",
+                map.header.seq
+            )));
+        }
         let rows = if !map.header.chunks.is_empty() {
             let mut chunk_rows = Vec::new();
             let mut reads = reader.chunks(&map.header.chunks);
@@ -1173,6 +1181,20 @@ pub(crate) fn materialize_page_map_with_reader(
         } else {
             map.rows.clone()
         };
+        // Every writer since format version 2 emits one row per page, sorted by
+        // page index, and splits a large map into leaves in that order. A
+        // repeated page inside one map would let a later row silently replace
+        // an earlier claim, so rows must strictly increase across the whole map.
+        // Overrides between maps of the chain are applied below as before.
+        if let Some(pair) = rows
+            .windows(2)
+            .find(|pair| pair[0].page_index >= pair[1].page_index)
+        {
+            return Err(PageMapError::ChainBroken(format!(
+                "page map seq {} repeats or reorders page {}",
+                map.header.seq, pair[1].page_index
+            )));
+        }
 
         for row in rows {
             if row.slab.is_none() {
