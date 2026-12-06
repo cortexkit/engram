@@ -66,6 +66,46 @@ fn vector_role_keys() {
     check_pinned("role_keys.txt", &lines);
 }
 
+/// The per-object key for every object type `role_keys.txt` leaves out, so a
+/// change to any type's role or derivation fails a committed vector. Each key
+/// is also derived here straight from the documented HKDF layout, which pins
+/// the role each type uses, not only the output bytes.
+#[test]
+fn vector_role_keys_for_remaining_object_types() {
+    let bmk = fixed_bmk();
+    let mut lines = String::new();
+    for (ot, role) in [
+        (ObjectType::Slab, "chunk"),
+        (ObjectType::TokenHeaderArchive, "manifest"),
+        (ObjectType::StagingJournal, "index"),
+        (ObjectType::DedupMap, "index"),
+        (ObjectType::PageMap, "index"),
+        (ObjectType::IndexPiece, "index"),
+    ] {
+        let ctx = ObjectContext {
+            object_type: ot,
+            ..fixed_ctx()
+        };
+        let key = object_key(&bmk, &ctx);
+        // info = "engram/v1/" || role || "/" || fmt || account || epoch (LE)
+        //        || object type || object id || encoding; salt = keyset id.
+        let mut info = format!("engram/v1/{role}/").into_bytes();
+        info.push(engram_core::fmt::ENGRAM_FMT);
+        info.extend_from_slice(&ctx.account_id);
+        info.extend_from_slice(&ctx.key_epoch.to_le_bytes());
+        info.push(ot as u8);
+        info.extend_from_slice(&ctx.object_id);
+        info.push(ctx.encoding as u8);
+        let mut independent = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&ctx.keyset_id), &bmk)
+            .expand(&info, &mut independent)
+            .unwrap();
+        assert_eq!(*key, independent, "{ot:?} key derivation");
+        lines.push_str(&format!("{:?} {}\n", ot, hex(&*key)));
+    }
+    check_pinned("role_keys_remaining_types.txt", &lines);
+}
+
 /// (b)+(c) sealed-object vector: a fixed sealed file must OPEN to fixed
 /// plaintext; every header-byte flip must fail (tamper suite).
 #[test]
