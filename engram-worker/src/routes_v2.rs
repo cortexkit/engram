@@ -176,9 +176,8 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
         .await
 }
 
-/// Record the nonce a token mint or sealed sync consumed, admitted while a
-/// backup wipe runs. A device must be able to mint and learn its head during a
-/// wipe that outlives its token, and `v2_nonces` is a row the wipe keeps.
+/// Record the nonce a sealed sync consumed, admitted while a backup wipe runs.
+/// A device must be able to learn its head during a wipe that outlives its token.
 async fn record_nonce_during_wipe<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
@@ -187,10 +186,18 @@ async fn record_nonce_during_wipe<B: rows_sql::SqlBackend + 'static>(
 ) -> std::result::Result<(), rows_sql::RowsError> {
     account_do
         .in_wipe_admitted_transaction(rows, move |write_rows| {
-            write_rows.prune_nonces(seen_at)?;
-            write_rows.apply(&[rows_sql::Effect::RecordNonce { nonce, seen_at }])
+            record_nonce(write_rows, nonce, seen_at)
         })
         .await
+}
+
+fn record_nonce<B: rows_sql::SqlBackend>(
+    rows: &mut rows_sql::SqlRows<B>,
+    nonce: [u8; 24],
+    seen_at: u64,
+) -> rows_sql::R<()> {
+    rows.prune_nonces(seen_at)?;
+    rows.apply(&[rows_sql::Effect::RecordNonce { nonce, seen_at }])
 }
 
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.

@@ -11,6 +11,8 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "control_reader.rs"]
+pub mod control_reader;
 #[path = "metering.rs"]
 pub mod metering;
 #[path = "v3/task_kinds.rs"]
@@ -1607,6 +1609,7 @@ impl<B: SqlBackend> SqlRows<B> {
             // pseudonym. See `SqlRows::bound_device`.
             "CREATE TABLE IF NOT EXISTS v2_roster_backfill_meta (id INTEGER PRIMARY KEY CHECK(id=1), control_head BLOB NOT NULL, missing_count INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster_keys (device BLOB PRIMARY KEY, pubkey BLOB NOT NULL UNIQUE)",
+            control_reader::SCHEMA,
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             // The devices that must still confirm the latest reseed. The
             // `reseed_unacked` flag above is kept equal to "this table is
