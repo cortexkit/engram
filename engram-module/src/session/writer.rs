@@ -2056,6 +2056,7 @@ mod tests {
             Err(WriterError::Backpressure(20))
         ));
         drop(writer);
+        let (retry_at, _) = store.writer_schedule([8; 16]).unwrap().unwrap();
         let mut restarted = WriterLoop::new(
             [8; 16],
             Wal { watermark: 3 },
@@ -2065,12 +2066,16 @@ mod tests {
             },
             now,
         );
+        // Reusing the Instant does not freeze the fresh Unix clock sample on
+        // restart. Reconstruct just before the saved deadline, even if the
+        // real clock has already passed it.
+        restarted.clock_unix_ms = retry_at - 1;
         restarted.barrier().unwrap();
         assert_eq!(restarted.upload_after_barrier(&store, now).unwrap(), 0);
         assert_eq!(restarted.uploader.calls, 0);
         assert_eq!(
             restarted
-                .upload_after_barrier(&store, now + Duration::from_secs(1))
+                .upload_after_barrier(&store, now + Duration::from_millis(1))
                 .unwrap(),
             1
         );
