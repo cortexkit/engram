@@ -17,6 +17,7 @@
       "type": "boolean",
       "description": "Allow scheduled uploads on a metered network.",
       "default": false,
+      "x-ck-platforms": ["linux", "windows"],
       "x-ck-apply": "live",
       "x-ck-layers": ["user"]
     },

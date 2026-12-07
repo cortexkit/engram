@@ -47,6 +47,14 @@ async fn declaration_schema_and_sdk_wire_bytes() {
     rig.finish().await;
 }
 
+#[test]
+fn metered_upload_optin_is_declared_for_linux_and_windows_only() {
+    assert_eq!(
+        schema().normalized()["properties"]["meteredUploadOptin"]["x-ck-platforms"],
+        json!(["linux", "windows"])
+    );
+}
+
 fn review_value(value: Value) -> ConfigReviewReply {
     review_with_base(
         ConfigLayer::User,

@@ -213,7 +213,7 @@ Default: empty. Applies live.
 
 ### `/meteredUploadOptin`
 
-Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. Backup and Restore checks for a metered network only on Linux.
+Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. This setting applies only on Linux and Windows, where Backup and Restore checks for metered networks.
 
 Default: `false`. Applies live.
 
