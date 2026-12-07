@@ -2350,6 +2350,7 @@ pub(crate) fn ceremony_test_state_at(
             verify_cloud_override: Default::default(),
             health_cache: Default::default(),
             backup_usage_cache: Default::default(),
+            backup_activity: Default::default(),
             backup_browse_cache: Default::default(),
             process_started_at: tokio::time::Instant::now(),
             capture_failure_gate: Default::default(),

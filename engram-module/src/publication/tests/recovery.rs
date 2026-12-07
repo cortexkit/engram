@@ -405,6 +405,15 @@ fn publish_retries_internal_error_in_one_run_without_capture_failure() {
         *counts.entry(&put.path).or_default() += 1;
     }
     assert!(counts.values().all(|count| *count == 4), "{counts:?}");
+    let runs = state.backup_history(&json!({"limit":1})).unwrap();
+    assert_eq!(runs["items"][0]["objectsUploaded"], counts.len());
+    assert_eq!(
+        runs["items"][0]["bytesUploaded"],
+        puts.iter()
+            .filter(|put| put.fault.is_none())
+            .map(|put| put.request_body_bytes)
+            .sum::<u64>()
+    );
     assert_eq!(
         puts.iter()
             .filter(|r| r.fault == Some(ProxyFault::InternalError))

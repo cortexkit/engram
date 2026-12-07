@@ -167,6 +167,7 @@ pub(crate) struct StoreRefreshFailure {
 #[derive(Default, Clone)]
 pub(crate) struct HealthSnapshot {
     pub(crate) account_id: Option<[u8; 16]>,
+    pub(crate) backup_pause: Option<engram_store::BackupPause>,
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup: SessionBackupStatus,
@@ -452,6 +453,12 @@ pub(crate) struct HealthDetailSnapshot<'a> {
     pub(crate) capture_failure_halted: Option<bool>,
 }
 
+struct OverviewHealth {
+    account: [u8; 16],
+    cloud_configured: bool,
+    pause: Option<engram_store::BackupPause>,
+}
+
 fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
     let mut reason = match failure.code.as_str() {
         "publish_storage_ceiling_exceeded" => {
@@ -504,6 +511,33 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
     reason
 }
 
+pub(crate) fn backup_run_failure_sentence(code: &str, now_unix: u64, publishing: bool) -> String {
+    if publishing {
+        if code == backup_app::NO_CLOUD_CODE {
+            return backup_app::NO_CLOUD_SENTENCE.into();
+        }
+        return publish_failure_sentence(
+            &PublishFailure {
+                generation_seq: 0,
+                at: now_unix,
+                code: code.into(),
+                used_bytes: None,
+                quota_bytes: None,
+                ready_at_ms: None,
+            },
+            now_unix,
+        );
+    }
+    match code {
+        "capture_failed" => "The backup could not finish reading the source data.",
+        "store_failed" => "The backup store could not be read or written.",
+        "head_page_map_unavailable" => "The latest backup's page map could not be read.",
+        "invalid_descriptor" => "The backup catalog is invalid.",
+        _ => "Capture failed: the latest attempt did not complete.",
+    }
+    .into()
+}
+
 #[cfg(test)]
 pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     let publish_reason = snapshot
@@ -511,7 +545,7 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
         .last_publish_failure
         .as_ref()
         .map(|failure| publish_failure_sentence(failure, snapshot.now_unix));
-    health_detail_with_publish_reason(snapshot, publish_reason.as_deref())
+    health_detail_with_publish_reason(snapshot, publish_reason.as_deref(), None)
 }
 
 /// Keep the most consequential conditions on the terminal's single summary
@@ -519,6 +553,7 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
 fn health_detail_with_publish_reason(
     snapshot: &HealthDetailSnapshot<'_>,
     publish_reason: Option<&str>,
+    pause_sentence: Option<&str>,
 ) -> String {
     use engram_core::scheduler::PublishStaleness;
     let snap = snapshot.backup;
@@ -552,7 +587,9 @@ fn health_detail_with_publish_reason(
         snapshot.now_unix * 1000,
         snap.last_publish_unix.map(|unix| unix * 1000),
     );
-    if snap.enrolled {
+    if let Some(sentence) = pause_sentence {
+        conditions.push(sentence.trim_end_matches('.').into());
+    } else if snap.enrolled {
         match staleness {
             PublishStaleness::Behind | PublishStaleness::StaleLoud
                 if snap.last_publish_failure.is_some() =>
@@ -868,30 +905,48 @@ impl EngramState {
     pub(crate) fn health_report_with_summary(
         &self,
     ) -> (HealthStatus, String, serde_json::Value, Option<String>) {
-        self.health_report_at(crate::now_micros() / 1_000_000, None)
+        self.health_report_at(backup_app::now_ms(), None)
     }
 
     pub(crate) fn backup_health_problem_at(
         &self,
         account: [u8; 16],
         cloud_configured: bool,
-        now_unix: u64,
+        now_ms: u64,
+        pause: Option<engram_store::BackupPause>,
     ) -> Option<serde_json::Value> {
-        let (_, _, mut metrics, _) =
-            self.health_report_at(now_unix, Some((account, cloud_configured)));
+        let (_, _, mut metrics, _) = self.health_report_at(
+            now_ms,
+            Some(OverviewHealth {
+                account,
+                cloud_configured,
+                pause,
+            }),
+        );
         metrics.as_object_mut()?.remove("backupProblem")
     }
 
     fn health_report_at(
         &self,
-        now_unix: u64,
-        overview: Option<([u8; 16], bool)>,
+        now_ms: u64,
+        overview: Option<OverviewHealth>,
     ) -> (HealthStatus, String, serde_json::Value, Option<String>) {
+        let now_unix = now_ms / 1000;
         let mut snap = self
             .health_cache
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        if let Some(overview) = &overview {
+            snap.backup_pause = overview.pause;
+        }
+        snap.backup_pause = snap
+            .backup_pause
+            .filter(|pause| pause.until_at_ms.is_none_or(|until| until > now_ms));
+        let pause_health = snap
+            .backup_pause
+            .map(|pause| backup_app::pause::health(pause, now_ms));
+        let pause_overdue = pause_health.as_ref().is_some_and(|(ok, _)| !ok);
         let key_failure = if snap.keystore_error.is_none() {
             self.keystore
                 .as_ref()
@@ -977,11 +1032,12 @@ impl EngramState {
             .map(|unix| now_unix.saturating_sub(unix));
         // Never published is informational during a fresh enrollment. A stale
         // publication is degraded even while an upload is working to catch up.
-        let publish_loud = matches!(
-            publish_state,
-            engram_core::scheduler::PublishStaleness::Behind
-                | engram_core::scheduler::PublishStaleness::StaleLoud
-        );
+        let publish_loud = snap.backup_pause.is_none()
+            && matches!(
+                publish_state,
+                engram_core::scheduler::PublishStaleness::Behind
+                    | engram_core::scheduler::PublishStaleness::StaleLoud
+            );
         let verify_degraded = scheduled_verify_degraded(snap.last_verify_run.as_ref());
         let keystore_unreadable = snap.keystore_error.is_some();
         let journal_large =
@@ -1019,6 +1075,7 @@ impl EngramState {
             && !snap.capture_halted
             && capture_failure_halted == Some(false)
             && !publish_loud
+            && !pause_overdue
             // A draining backup wipe is an operator's clean start, not a
             // failure: captures stage and publish once the cloud reopens.
             && degrading_publish_failure.is_none()
@@ -1078,6 +1135,7 @@ impl EngramState {
                 capture_failure_halted,
             },
             publish_reason.as_deref(),
+            pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
         );
         if snap.keys_out_of_date {
             detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);
@@ -1113,8 +1171,9 @@ impl EngramState {
                 halt.reason
             );
         }
-        let check_cloud_configured =
-            overview.map_or(cloud_configured, |(_, configured)| configured);
+        let check_cloud_configured = overview
+            .as_ref()
+            .map_or(cloud_configured, |overview| overview.cloud_configured);
         let backup_problem = if config_error.is_some() {
             Some(("cloud_config_invalid", detail.as_str()))
         } else if (snap.enrolled || overview.is_some()) && !check_cloud_configured {
@@ -1122,9 +1181,12 @@ impl EngramState {
                 crate::backup_app::NO_CLOUD_CODE,
                 crate::backup_app::NO_CLOUD_SENTENCE,
             ))
-        } else if overview.is_some_and(|(account, _)| snap.account_id != Some(account)) {
-            // The latest health snapshot can still belong to the previous account.
-            None
+        } else if overview.is_some_and(|overview| snap.account_id != Some(overview.account)) {
+            // Only the explicit pause is known to belong to the new account.
+            pause_health
+                .as_ref()
+                .filter(|(ok, _)| !ok)
+                .map(|(_, sentence)| ("paused", sentence.as_str()))
         } else if let Some((code, _)) = &recovery_pending {
             Some((code.as_str(), detail.as_str()))
         } else if keystore_unreadable {
@@ -1145,6 +1207,8 @@ impl EngramState {
                     .unwrap_or("capture_halted"),
                 detail.as_str(),
             ))
+        } else if let Some((false, sentence)) = &pause_health {
+            Some(("paused", sentence.as_str()))
         } else if publish_loud {
             Some(("publish_stale", detail.as_str()))
         } else if verify_degraded {
@@ -1754,6 +1818,13 @@ impl EngramState {
             account_id: enrollment
                 .as_ref()
                 .map(|enrolled| enrolled.state.account_id),
+            backup_pause: enrollment.as_ref().and_then(|enrolled| {
+                self.store
+                    .as_ref()?
+                    .backup_pause(enrolled.state.account_id, backup_app::now_ms())
+                    .ok()
+                    .flatten()
+            }),
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup: self.session_backup_status(),

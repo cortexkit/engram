@@ -442,10 +442,8 @@ pub(crate) fn prepare_scheduler_capture<F>(
 where
     F: FnOnce(bool) -> serde_json::Value,
 {
-    if !matches!(
-        engram_core::scheduler::decide(inputs),
-        engram_core::scheduler::Decision::RunFull
-    ) {
+    let hour = state.settings.get().ok().and_then(|cfg| cfg.backup_hour);
+    if !backup_app::schedule::due(inputs, hour) {
         return None;
     }
     let network_upload = matches!(
@@ -466,56 +464,84 @@ where
     })
 }
 
+async fn record_scheduler_skip(state: &Arc<EngramState>, code: &'static str, reason: &'static str) {
+    let state = Arc::clone(state);
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        // A sample waiting for the run slot is not a declined capture.
+        let Ok(_guard) = RunGuard::acquire(&state, RunKind::Backup) else {
+            return;
+        };
+        let Some((store, ks)) = state.store.as_ref().zip(state.enrollment()) else {
+            return;
+        };
+        if backup_app::pause::admit_scheduled(store, ks.account_id, backup_app::now_ms()).is_ok() {
+            backup_app::history::record_skip(store, ks.account_id, code, reason);
+        }
+    })
+    .await
+    {
+        eprintln!("engram scheduler: skip history write panicked: {error}");
+    }
+}
+
 pub(crate) async fn capture_scheduler_tick_with_evaluation(
     state: Arc<EngramState>,
-    inputs: &engram_core::scheduler::SchedulerInputs,
     capture: Option<PreparedSchedulerCapture>,
 ) {
-    match engram_core::scheduler::decide(inputs) {
-        engram_core::scheduler::Decision::RunFull => {
-            let Some(PreparedSchedulerCapture {
-                mut params,
-                network_upload,
-                gate,
-                environment,
-            }) = capture
-            else {
-                eprintln!("engram scheduler: due capture had no gate evaluation; deferring safely");
-                return;
-            };
-            if gate.halted().is_none() {
-                eprintln!(
-                    "engram scheduler: the capture failure gate could not be evaluated; \
+    let Some(PreparedSchedulerCapture {
+        mut params,
+        network_upload,
+        gate,
+        environment,
+    }) = capture
+    else {
+        return;
+    };
+    if gate.halted().is_none() {
+        eprintln!(
+            "engram scheduler: the capture failure gate could not be evaluated; \
                      deferring this capture until the store can be read"
-                );
-                return;
-            }
-            if gate.halted() == Some(true) {
-                eprintln!(
-                    "engram scheduler: capture=HALTED after {} consecutive failures; \
+        );
+        record_scheduler_skip(
+            &state,
+            "store_failed",
+            "The capture safety gate could not be evaluated.",
+        )
+        .await;
+        return;
+    }
+    if gate.halted() == Some(true) {
+        eprintln!(
+            "engram scheduler: capture=HALTED after {} consecutive failures; \
                      no capture work will run until the executable, capture contract, or \
                      source identity/availability changes, or staged publication recovers",
-                    CAPTURE_FAILURE_CEILING
-                );
-                let refresh_state = Arc::clone(&state);
-                if let Err(join) =
-                    tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await
-                {
-                    eprintln!("engram scheduler: health refresh panicked: {join}");
-                }
-                return;
-            }
-            // The mint builds a blocking reqwest client whose runtime must be
-            // created and dropped on the blocking pool: on a current-thread
-            // runtime (every #[tokio::test]) doing it here panics, and on the
-            // daemon's multi-thread runtime it merely blocks a worker.
-            // Read the cloud target from the same params the drain's
-            // `can_publish` check reads (the scheduler's), not from an empty
-            // value that silently falls back to the config file: the two
-            // checks must answer about the same cloud.
-            let mint_state = Arc::clone(&state);
-            let mint_params = params.clone();
-            let upload = network_upload
+            CAPTURE_FAILURE_CEILING
+        );
+        record_scheduler_skip(
+            &state,
+            "capture_halted",
+            "Capture halted after consecutive capture failures.",
+        )
+        .await;
+        let refresh_state = Arc::clone(&state);
+        if let Err(join) =
+            tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await
+        {
+            eprintln!("engram scheduler: health refresh panicked: {join}");
+        }
+        return;
+    }
+    // The mint builds a blocking reqwest client whose runtime must be
+    // created and dropped on the blocking pool: on a current-thread
+    // runtime (every #[tokio::test]) doing it here panics, and on the
+    // daemon's multi-thread runtime it merely blocks a worker.
+    // Read the cloud target from the same params the drain's
+    // `can_publish` check reads (the scheduler's), not from an empty
+    // value that silently falls back to the config file: the two
+    // checks must answer about the same cloud.
+    let mint_state = Arc::clone(&state);
+    let mint_params = params.clone();
+    let upload = network_upload
                 && tokio::task::spawn_blocking(move || {
                     // Any failure here stages the capture without uploading;
                     // the generation stays publishable and the drain retries.
@@ -544,43 +570,40 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
                     eprintln!("engram scheduler: worker token mint panicked: {join}");
                     false
                 });
-            if !upload {
-                params["stageOnly"] = json!(true);
-            }
-            let run_state = Arc::clone(&state);
-            // backup_run performs blocking filesystem and network work, so run
-            // it on Tokio's blocking pool rather than the async runtime.
-            // The scheduler decided this on its own cadence with nobody asking,
-            // and it is the only caller the capture ceiling governs.
-            let outcome = tokio::task::spawn_blocking(move || {
-                run_state.backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
-            })
-            .await;
-            match outcome {
-                Ok(Ok(r)) => {
-                    eprintln!(
-                        "engram scheduler: capture ok (generation {}, published {})",
-                        r["generation"], r["published"]
-                    );
-                }
-                // A manual run is in flight; the next tick retries.
-                Ok(Err((code, _))) if code == "busy" => {}
-                Ok(Err((code, msg))) => {
-                    eprintln!("engram scheduler: capture failed [{code}]: {msg}");
-                    // CloudTarget owns a blocking reqwest runtime. Construct and
-                    // drop it on the blocking pool; dropping it on this async task
-                    // panics and would kill the scheduler after a capture failure.
-                    let quota_state = Arc::clone(&state);
-                    if let Err(join) =
-                        tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
-                    {
-                        eprintln!("engram scheduler: quota diagnostic panicked: {join}");
-                    }
-                }
-                Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
+    if !upload {
+        params["stageOnly"] = json!(true);
+    }
+    let run_state = Arc::clone(&state);
+    // backup_run performs blocking filesystem and network work, so run
+    // it on Tokio's blocking pool rather than the async runtime.
+    // The scheduler decided this on its own cadence with nobody asking,
+    // and it is the only caller the capture ceiling governs.
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_state.backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(r)) => {
+            eprintln!(
+                "engram scheduler: capture ok (generation {}, published {})",
+                r["generation"], r["published"]
+            );
+        }
+        // A manual run is in flight; the next tick retries.
+        Ok(Err((code, _))) if code == "busy" || code == backup_app::pause::PAUSED => {}
+        Ok(Err((code, msg))) => {
+            eprintln!("engram scheduler: capture failed [{code}]: {msg}");
+            // CloudTarget owns a blocking reqwest runtime. Construct and
+            // drop it on the blocking pool; dropping it on this async task
+            // panics and would kill the scheduler after a capture failure.
+            let quota_state = Arc::clone(&state);
+            if let Err(join) =
+                tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
+            {
+                eprintln!("engram scheduler: quota diagnostic panicked: {join}");
             }
         }
-        engram_core::scheduler::Decision::Idle => {}
+        Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
     }
 }
 
@@ -593,7 +616,7 @@ pub(crate) async fn capture_scheduler_tick<F>(
     F: FnOnce(bool) -> serde_json::Value,
 {
     let capture = prepare_scheduler_capture(&state, inputs, capture_params);
-    capture_scheduler_tick_with_evaluation(state, inputs, capture).await;
+    capture_scheduler_tick_with_evaluation(state, capture).await;
 }
 
 /// The number of staged generations awaiting publish, or `None` when the
@@ -695,8 +718,18 @@ pub(crate) async fn scheduler_loop_with_params(
                 state.refresh_health_cache();
                 // `enrollment()` logs an unreadable keystore; the refresh
                 // above has already put it on the health line.
-                if state.enrollment().is_none() || state.store.is_none() {
-                    return None;
+                let (store, ks) = state.store.as_ref().zip(state.enrollment())?;
+                // This sweep is independent of taking backups. In particular,
+                // pausing must not change the restore journal retention policy.
+                state.sweep_restore_retention(unix_now_secs()).log("scheduler restore retention");
+                let now_ms = backup_app::now_ms();
+                match backup_app::pause::scheduled_is_paused(&state, store, ks.account_id, now_ms) {
+                    Ok(true) => return None,
+                    Err(error) => {
+                        eprintln!("engram scheduler: backup pause could not be read: {error}");
+                        return None;
+                    }
+                    Ok(false) => {}
                 }
                 // An unreadable capture time reads as "never captured", which
                 // makes a capture due. That errs toward attempting a backup,
@@ -709,10 +742,7 @@ pub(crate) async fn scheduler_loop_with_params(
                     }
                     None => 0,
                 };
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(0);
+                let now_unix = now_ms / 1000;
                 // A config that does not parse leaves metered uploads off,
                 // the conservative default; the parse error is logged so the
                 // operator's opt-in is not silently ignored.
@@ -724,7 +754,7 @@ pub(crate) async fn scheduler_loop_with_params(
                 let flags = signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
                 state.signals.record(now_unix, power, network_cost);
                 let inputs = engram_core::scheduler::SchedulerInputs {
-                    now_ms: now_unix.saturating_mul(1000),
+                    now_ms,
                     on_ac: flags.on_ac,
                     network_metered: flags.network_metered,
                     metered_upload_optin: flags.metered_upload_optin,
@@ -743,11 +773,6 @@ pub(crate) async fn scheduler_loop_with_params(
 
                 // Complete obsolete plans stay queued until the drain can
                 // replace them, even when a recent head makes capture not due.
-                // Retention is measured in days, so this per-tick pass is almost always
-                // a no-op; it keeps a long-running daemon from waiting for a restart.
-                state
-                    .sweep_restore_retention(unix_now_secs())
-                    .log("scheduler restore retention");
                 let staged_backlog = staged_backlog_count(&state);
                 // `cloud_configured` answers from the params and config alone;
                 // building a target here only to drop it cost a client per tick.
@@ -782,6 +807,14 @@ pub(crate) async fn scheduler_loop_with_params(
             eprintln!(
                 "engram scheduler: staged backlog unknown; skipping capture until it can be read"
             );
+            if prepared_capture.is_some() && !drained {
+                record_scheduler_skip(
+                    &state,
+                    "store_failed",
+                    "The staged backup backlog could not be read.",
+                )
+                .await;
+            }
         } else if let Some(staged_backlog) =
             staged_backlog.filter(|count| *count >= BACKPRESSURE_CAPTURE_LIMIT)
         {
@@ -789,9 +822,16 @@ pub(crate) async fn scheduler_loop_with_params(
                 "engram scheduler: {staged_backlog} staged generations await publish; \
                  skipping capture until the backlog drains"
             );
-        } else if !drained {
-            capture_scheduler_tick_with_evaluation(Arc::clone(&state), &inputs, prepared_capture)
+            if prepared_capture.is_some() && !drained {
+                record_scheduler_skip(
+                    &state,
+                    "capture_halted",
+                    "Capture halted while backups await upload.",
+                )
                 .await;
+            }
+        } else if !drained {
+            capture_scheduler_tick_with_evaluation(Arc::clone(&state), prepared_capture).await;
         }
         // Last in the tick, so publish and capture always go first: the check
         // holds the run guard while it reads, and a capture due on this tick

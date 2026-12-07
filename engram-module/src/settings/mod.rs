@@ -27,7 +27,12 @@ pub(crate) use session::Session;
 pub(crate) const ENABLE_MANAGED_SETTINGS: bool = true;
 
 const SCHEMA_JSON: &str = include_str!("schema.json");
-const FIELDS: [&str; 3] = ["/meteredUploadOptin", "/restoreKinds", "/workerUrl"];
+const FIELDS: [&str; 4] = [
+    "/backupHour",
+    "/meteredUploadOptin",
+    "/restoreKinds",
+    "/workerUrl",
+];
 const JWT_REMOVED: &str = "jwtPath is ignored; the account token file can be deleted";
 const ROOTS_REMOVED: &str = "workspaceRoots removed: repos now declare backups in .engram files";
 const OLD_MAP: &str = "restoreKinds must be an array of {kind, participants} objects; the old map form is no longer supported";
@@ -174,6 +179,11 @@ fn parse_effective(value: &Value) -> Result<EngramConfig, (&'static str, String)
         metered_upload_optin: value["meteredUploadOptin"]
             .as_bool()
             .expect("schema-validated boolean"),
+        backup_hour: value
+            .get("backupHour")
+            .map(config::parse_backup_hour)
+            .transpose()
+            .map_err(|error| ("/backupHour", reason(error)))?,
         restore_kinds,
     })
 }

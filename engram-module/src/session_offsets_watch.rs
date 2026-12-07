@@ -105,7 +105,9 @@ pub(crate) fn is_request(frame: &Frame) -> bool {
     serde_json::from_slice::<MethodOnly<'_>>(&frame.body).is_ok_and(|request| {
         matches!(
             request.method.as_ref(),
-            session_door::OFFSETS_WATCH | crate::backup_app::jobs::WATCH
+            session_door::OFFSETS_WATCH
+                | crate::backup_app::jobs::WATCH
+                | crate::backup_app::watch::WATCH
         )
     })
 }

@@ -1,5 +1,51 @@
 use super::*;
 
+type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudError> + 'a;
+type AuthenticateManifest<'a> = dyn Fn(&[u8]) -> Result<(), CloudError> + 'a;
+
+pub(crate) struct PublishArgs<'a> {
+    pub account_id: [u8; 16],
+    pub journal_cursor: (u64, [u8; 16]),
+    pub commit_hash: [u8; 32],
+    pub control_head: [u8; 32],
+    pub device_pseudonym: [u8; 16],
+    pub pub_id: [u8; 16],
+    pub rank: u64,
+    pub declaration: client_ops::PublicationDeclaration,
+    /// Reused objects are not locally staged and cost the reservation nothing.
+    pub reused_object_ids: Vec<[u8; 16]>,
+    pub store: &'a engram_store::EngramStore,
+    pub staging_dir: std::path::PathBuf,
+    pub expected_head: Option<WireRefOwned>,
+    pub new_head: WireRefOwned,
+    /// Authenticate the exact bytes that will be claimed and uploaded.
+    pub authenticate_manifest: &'a AuthenticateManifest<'a>,
+    /// The caller just checked that the cloud still names the expected base.
+    pub head_checked_before_attempt: bool,
+    /// Test-only setting: expire the initial reservation before its first claim.
+    pub test_expire_after_reserve: bool,
+    /// Test-only flag that treats the stored reservation as lapsed after a simulated restart.
+    pub test_lapse_stored_reservation: bool,
+    /// Simulate a crash after a newly uploaded object has a durable receipt.
+    pub test_stop_after_first_upload: bool,
+    /// Optional sink for durable publish progress. The module wires this to
+    /// its in-memory health snapshot; the publish loop is the only caller,
+    /// so the health probe path itself never touches the store or the wire.
+    pub progress: Option<&'a dyn Fn(PublishProgress)>,
+    pub(crate) activity: Option<&'a crate::backup_app::progress::BackupActivity>,
+    /// Fetch and verify a new control head, returning none if the staged
+    /// publication can no longer use the current backup key.
+    pub refresh_control_head: Option<&'a RefreshPublishControlHead<'a>>,
+}
+
+/// Publish on the module's blocking pool.
+pub(crate) fn publish_blocking(
+    target: &CloudTarget,
+    args: PublishArgs<'_>,
+) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
+    target.publish(&args)
+}
+
 impl CloudTarget {
     /// Publish only new objects; reuse is proved against the reserved sources.
     /// Exact claim replies and individual upload receipts survive interruption.
@@ -166,6 +212,12 @@ impl CloudTarget {
             .store
             .publication_upload_receipts(p.pub_id)
             .map_err(|e| invalid(&e))?;
+        if let Some(activity) = p.activity {
+            activity.upload_totals(claims.iter().filter_map(|claim| {
+                (!receipts.contains_key(&claim.object_id))
+                    .then_some((claim.object_id, claim.wire_len))
+            }));
+        }
         let reservation = match p
             .store
             .publication_reservation(p.pub_id)
@@ -315,6 +367,9 @@ impl CloudTarget {
                     receipts.insert(claim.object_id, stored.receipt.0);
                     counts.transferred_objects += 1;
                     counts.transferred_bytes += claim.wire_len;
+                    if let Some(activity) = p.activity {
+                        activity.uploaded(claim.object_id, claim.wire_len);
+                    }
                     counts.object_upload_retries += u64::from(retries);
                     if p.test_stop_after_first_upload {
                         return Err(CloudError::Http(
@@ -338,6 +393,9 @@ impl CloudTarget {
                     uploaded: seq + 1,
                 });
             }
+        }
+        if let Some(activity) = p.activity {
+            activity.finishing();
         }
         uploads.sort_by_key(|u| u.claim.object_id);
         let entries = declaration

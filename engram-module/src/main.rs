@@ -359,6 +359,7 @@ where
         verify_cloud_override: Default::default(),
         health_cache: Default::default(),
         backup_usage_cache: Default::default(),
+        backup_activity: Default::default(),
         backup_browse_cache: Default::default(),
         process_started_at: tokio::time::Instant::from_std(process_started_at),
         capture_failure_gate: Default::default(),
@@ -1108,6 +1109,26 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Summarize backup health, timing and account storage use.".to_string()),
                 },
                 ManagementOperation {
+                    name: backup_app::watch::WATCH.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Watch backup health, timing and progress.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::history::HISTORY.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("List one page of this computer's recent backup runs.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::pause::PAUSE.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Pause scheduled backups on this computer.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::pause::RESUME.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Resume scheduled backups on this computer.".into()),
+                },
+                ManagementOperation {
                     name: BACKUP_LIST_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("List one page of restore points across the account's computers.".to_string()),
@@ -1347,7 +1368,8 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     .confirm_operations(Some(approval::ROUTINE_CONFIRM_OPERATIONS.iter().map(|name| (*name).into()).collect()))
     .operation_delivery(std::collections::BTreeMap::from([
         (session_door::OFFSETS_WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
-        (backup_app::jobs::WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
+         (backup_app::jobs::WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
+         (backup_app::watch::WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
     ]))
     .build()
 }

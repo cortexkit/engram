@@ -1,9 +1,7 @@
 use super::usage::{UsageReading, STATE_FRESH_MS};
 use super::{now_ms, EngramState, Refusal};
-use crate::RunKind;
 use engram_store::BackupPause;
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 
 const BEHIND_MS: u64 = 36 * engram_core::scheduler::HOURLY_MS;
 
@@ -41,12 +39,10 @@ impl OverviewInputs {
             reply["sentence"] = problem["sentence"].clone();
         } else if let Some(pause) = self.pause {
             reply["code"] = json!("paused");
-            reply["sentence"] = json!(pause_sentence(pause));
+            reply["sentence"] = json!(super::pause::health(pause, self.now_ms).1);
         }
         if let Some(pause) = self.pause {
-            reply["paused"] = pause
-                .until_at_ms
-                .map_or_else(|| json!({}), |until| json!({"until": until}));
+            reply["paused"] = super::pause::paused_member(pause.until_at_ms);
         }
         if let Some(last) = self.last_backup_at {
             reply["lastBackupAt"] = json!(last);
@@ -57,19 +53,6 @@ impl OverviewInputs {
             }
         }
         reply
-    }
-}
-
-fn pause_sentence(pause: BackupPause) -> String {
-    let until = pause
-        .until_at_ms
-        .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms.try_into().ok()?));
-    match until {
-        Some(at) => format!(
-            "Backups are paused until {}.",
-            at.format("%-d %b, %H:%M UTC")
-        ),
-        None => "Backups are paused until you resume them.".into(),
     }
 }
 
@@ -88,21 +71,7 @@ impl EngramState {
         let pause = store
             .backup_pause(account, now_ms)
             .map_err(crate::store_error)?;
-        let active = self.active_run.load(Ordering::Acquire);
-        let progress = if active == RunKind::Publish.metric_code() {
-            Some(json!({"phase": "uploading"}))
-        } else if active == RunKind::Backup.metric_code() {
-            let phase = store
-                .capture_attempt()
-                .ok()
-                .flatten()
-                .and_then(|row| row.phase);
-            Some(
-                json!({"phase": if phase.as_deref() == Some("publishing") { "uploading" } else { "reading" }}),
-            )
-        } else {
-            None
-        };
+        let progress = self.backup_activity.snapshot(Some(account));
         let stats = store.generation_stats().map_err(crate::store_error)?;
         let last_backup_at = stats
             .last_publish_unix
@@ -111,15 +80,16 @@ impl EngramState {
             .latest_capture_unix()
             .map_err(crate::store_error)?
             .saturating_mul(1000);
-        let next_backup_at = Some(if last_capture_at == 0 || last_capture_at > now_ms {
-            now_ms
-        } else {
-            (last_capture_at + engram_core::scheduler::FULL_CAPTURE_CADENCE_MS).max(now_ms)
-        });
+        let backup_hour = self.settings.get().ok().and_then(|cfg| cfg.backup_hour);
+        let next_backup_at = Some(super::schedule::next_capture_at(
+            now_ms,
+            last_capture_at,
+            backup_hour,
+        ));
         Ok(OverviewInputs {
             now_ms,
             progress,
-            health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms / 1000),
+            health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms, pause),
             pause,
             last_backup_at,
             next_backup_at,
@@ -127,6 +97,15 @@ impl EngramState {
     }
 
     pub(crate) fn backup_overview(&self, params: &Value) -> Result<Value, Refusal> {
+        self.overview(params, true, None).map(|(_, reply)| reply)
+    }
+
+    pub(super) fn overview(
+        &self,
+        params: &Value,
+        refresh: bool,
+        transition: Option<super::progress::Transition>,
+    ) -> Result<(Option<[u8; 16]>, Value), Refusal> {
         let ks = match self.enrollment_checked() {
             Ok(Some(ks)) => ks,
             Ok(None) => return Err(super::not_enrolled()),
@@ -139,28 +118,41 @@ impl EngramState {
                     .map_or("The backup keystore could not be read.", |failure| {
                         failure.sentence()
                     });
-                return Ok(json!({
-                    "state": "failing", "code": code, "sentence": sentence
-                }));
+                return Ok((
+                    None,
+                    json!({
+                        "state": "failing", "code": code, "sentence": sentence
+                    }),
+                ));
             }
         };
         let now_ms = now_ms();
         let cached = self.backup_usage_cache.latest(ks.account_id);
-        let target = self.cloud_target_for_publish(params);
-        let reading = match &target {
-            Ok(Some(target))
-                if !cached.is_some_and(|reading| reading_is_fresh(reading, now_ms)) =>
-            {
-                Self::fetch_usage(target, &ks).ok().or(cached)
+        let (configured, reading, error) = if refresh {
+            match self.cloud_target_for_publish(params) {
+                Ok(Some(target)) => {
+                    let reading = if cached.is_some_and(|reading| reading_is_fresh(reading, now_ms))
+                    {
+                        cached
+                    } else {
+                        Self::fetch_usage(&target, &ks).ok().or(cached)
+                    };
+                    (true, reading, None)
+                }
+                Ok(None) => (false, cached, None),
+                Err((code, _)) => (true, cached, Some(code)),
             }
-            _ => cached,
+        } else {
+            (self.cloud_configured(params), cached, None)
         };
-        let mut inputs =
-            self.backup_overview_inputs(ks.account_id, !matches!(target, Ok(None)), now_ms)?;
-        if let Err((code, _)) = target {
+        let mut inputs = self.backup_overview_inputs(ks.account_id, configured, now_ms)?;
+        if let Some(code) = error {
             inputs.health_problem.get_or_insert_with(
                 || json!({"code": code, "sentence": "Cloud backup settings are invalid."}),
             );
+        }
+        if let Some(event) = transition.filter(|event| event.account == ks.account_id) {
+            inputs.progress = event.progress;
         }
         let mut reply = inputs.render();
         reply["recoveryCode"] = self.recovery_code_status(Some(ks.account_id));
@@ -173,7 +165,27 @@ impl EngramState {
                 }
             }
         }
-        Ok(reply)
+        Ok((Some(ks.account_id), reply))
+    }
+
+    pub(super) fn refresh_overview_watch_usage(&self) {
+        let Ok(Some(ks)) = self.enrollment_checked() else {
+            return;
+        };
+        let params = json!({});
+        if !self.cloud_configured(&params) {
+            return;
+        }
+        if self
+            .backup_usage_cache
+            .begin_watch_refresh(ks.account_id, now_ms())
+        {
+            if let Ok(Some(target)) = self.cloud_target_for_publish(&params) {
+                if Self::fetch_usage(&target, &ks).is_ok() {
+                    self.backup_activity.notify();
+                }
+            }
+        }
     }
 }
 

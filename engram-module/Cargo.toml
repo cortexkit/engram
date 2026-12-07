@@ -21,7 +21,7 @@ test = false
 bench = false
 
 [dependencies]
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
 cortexkit-store-types = { workspace = true }

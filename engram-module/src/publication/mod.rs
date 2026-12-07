@@ -4,6 +4,7 @@ pub(crate) mod retention;
 pub(crate) use recovery::*;
 
 use crate::*;
+use engram_store::BackupRunTrigger;
 
 fn can_publish_local_genesis(ks: &keystore::Keystore) -> bool {
     use engram_core::control::{record_from_bytes, record_hash, RecordBody};
@@ -174,6 +175,7 @@ pub(crate) async fn drain_staged_backlog(
                 return true;
             }
             Ok(Err((code, _))) if code == STAGED_GENERATION_RETIRED => continue,
+            Ok(Err((code, _))) if code == backup_app::pause::PAUSED || code == "busy" => break,
             Ok(Err((code, message))) => {
                 eprintln!("engram scheduler: backlog drain gen {seq} failed [{code}]: {message}");
                 // CloudTarget uses reqwest's blocking client. Keep its quota
@@ -334,12 +336,55 @@ impl EngramState {
         caller: engram_store::CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Publish)?;
+        let scope = self.store.as_ref().zip(
+            self.enrollment_checked()
+                .ok()
+                .flatten()
+                .map(|ks| ks.account_id),
+        );
+        if caller == engram_store::CaptureCaller::Scheduler {
+            if let Some((store, account)) = scope {
+                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
+            }
+        }
+        let activity = scope.map(|(_, account)| self.backup_activity.start(account, false));
         let mut result = self.backup_publish_inner(params);
+        if let (Some((store, account)), Some(activity)) = (scope, &activity) {
+            if activity.history().1.is_some() {
+                backup_app::history::completed(
+                    activity,
+                    store,
+                    account,
+                    BackupRunTrigger::Retry,
+                    params,
+                    &result,
+                );
+            }
+        }
         if matches!(&result, Err((code, _)) if code == "stale_publication_base") {
+            drop(activity);
+            // A replan is a new capture, not the successful end of the old
+            // upload. Admit it separately in case a pause arrived mid-upload.
+            if caller == engram_store::CaptureCaller::Scheduler {
+                if let Some((store, account)) = scope {
+                    backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
+                }
+            }
+            let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
             let mut retry = params.clone();
             retry["stalePublicationBaseRetry"] = json!(true);
             let mut cost = None;
             result = self.backup_run_inner(&retry, &mut cost, caller);
+            if let (Some((store, account)), Some(activity)) = (scope, &activity) {
+                backup_app::history::completed(
+                    activity,
+                    store,
+                    account,
+                    BackupRunTrigger::Capture(capture::run::generation_trigger(caller)),
+                    &retry,
+                    &result,
+                );
+            }
             if let Some(store) = &self.store {
                 let (code, detail) = match &result {
                     Ok(_) => (None, None),
@@ -358,6 +403,8 @@ impl EngramState {
                     )
                     .map_err(store_error)?;
             }
+            self.refresh_health_cache();
+            return result;
         }
         self.refresh_health_cache();
         result
@@ -388,6 +435,7 @@ impl EngramState {
                 "nothing_to_publish".into(),
                 "no staged unpublished generation is available".into(),
             ))?;
+        self.backup_activity.generation(generation.device_seq);
         let cloud = self
             .publish_generation(params, &generation)
             .map_err(publish_phase_error)?
@@ -460,6 +508,7 @@ impl EngramState {
         let observed_attempt = if let (Some(attempt), Some(target)) =
             (&attempt_before, &attempted_target)
         {
+            self.backup_activity.uploading();
             if ks.cloud_purged {
                 return Err((
                     "cloud_purged".into(),
@@ -609,6 +658,7 @@ impl EngramState {
         let Some(target) = target else {
             return Ok(None);
         };
+        self.backup_activity.uploading();
         if ks.cloud_purged {
             return Err((
                 "cloud_purged".into(),
@@ -886,6 +936,7 @@ impl EngramState {
                     // The health lane learns the publish's durable progress
                     // from the loop itself; the probe never reads the store.
                     progress: Some(&|event| self.record_publish_progress(event)),
+                    activity: Some(&self.backup_activity),
                     refresh_control_head: Some(&refresh_control_head),
                 },
             );

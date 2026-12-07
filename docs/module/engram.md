@@ -6,7 +6,7 @@ Backup and Restore keeps an encrypted backup of your CortexKit data and helps yo
 
 ### Daily backups of module data
 
-Each module tells Backup and Restore which of its data to back up. Backup and Restore reads that data while the modules keep running. A new backup starts once the last one is 24 hours old, not at a set time of night. Data a module marks as rebuildable or device-only is left out. Backup and Restore's own database is rebuildable, so it is not backed up.
+Each module tells Backup and Restore which of its data to back up. Backup and Restore reads that data while the modules keep running. By default, a new backup is due once the last capture is 24 hours old. Set a preferred local time with [`backupHour`](#backuphour). Data a module marks as rebuildable or device-only is left out. Backup and Restore's own database is rebuildable, so it is not backed up.
 
 If a module's backup list is rejected, the new backup carries that module's earlier copy, and every other module is backed up as usual.
 
@@ -216,6 +216,19 @@ Default: empty. Applies live.
 Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. This setting applies only on Linux and Windows, where Backup and Restore checks for metered networks.
 
 Default: `false`. Applies live.
+
+### `/backupHour`
+
+Optional integer from `0` to `23`, in this computer's local time. For example,
+`"backupHour": 2` prefers the hour from 02:00 to 03:00. The scheduler checks
+every five minutes and starts at the first check in that hour when at least
+12 hours have passed since the last full capture. At 36 hours, a capture is
+due regardless of the hour. This also covers a day when a daylight-saving
+clock change skips the preferred hour.
+
+Changes take effect without restarting. Remove the setting to return to the
+24-hour schedule. Scheduled backups still respect a pause and the usual
+safety checks.
 
 ### `/restoreKinds`
 

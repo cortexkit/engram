@@ -262,6 +262,8 @@ mod tests {
         use std::collections::BTreeSet;
 
         let cases = [
+            ("backup.pause", false, true),
+            ("backup.resume", false, true),
             ("engram.backup_wipe", false, false),
             ("engram.enroll", false, false),
             ("engram.enroll_approve", false, false),
@@ -285,7 +287,12 @@ mod tests {
         // Backup wipe and entry-floor release are gated but absent from GATED_METHOD_NAMES.
         let gated = crate::test_support::GATED_METHOD_NAMES
             .into_iter()
-            .chain([crate::BACKUP_WIPE_OP, crate::RELEASE_ENTRY_FLOORS_OP])
+            .chain([
+                crate::BACKUP_WIPE_OP,
+                crate::RELEASE_ENTRY_FLOORS_OP,
+                crate::backup_app::pause::PAUSE,
+                crate::backup_app::pause::RESUME,
+            ])
             .collect::<BTreeSet<_>>();
         assert_eq!(
             cases.iter().map(|case| case.0).collect::<BTreeSet<_>>(),

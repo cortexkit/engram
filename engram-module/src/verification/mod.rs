@@ -688,6 +688,17 @@ impl EngramState {
         }) {
             return None;
         }
+        if let Some(ks) = self.enrollment() {
+            if backup_app::pause::admit_scheduled(
+                store,
+                ks.account_id,
+                now_unix.saturating_mul(1000),
+            )
+            .is_err()
+            {
+                return None;
+            }
+        }
         let row =
             self.run_scheduled_verify(scheduler_params, generation, now_unix, network_allowed);
         if let Err(error) = store.record_scheduled_verify(&row) {

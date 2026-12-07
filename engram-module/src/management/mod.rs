@@ -401,6 +401,24 @@ pub(crate) async fn handle_management_request(
         .await;
     }
     use crate::backup_app::jobs;
+    if request.method == backup_app::watch::WATCH {
+        return backup_app::watch::start(frame, writer, state).await;
+    }
+    if backup_app::pause::handles(&request.method) {
+        let _in_flight = InFlightOp::track(state, corr, &request.method);
+        return match backup_app::pause::handle(
+            state,
+            writer,
+            &frame,
+            &request.method,
+            request.params,
+        )
+        .await
+        {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(error) => jobs::refuse(writer, &frame, error).await,
+        };
+    }
     if request.method == jobs::WATCH {
         return jobs::watch(frame, writer, state, request.params).await;
     }
@@ -434,6 +452,7 @@ pub(crate) async fn handle_management_request(
             | BACKUP_LIST_OP
             | BACKUP_BROWSE_OP
             | BACKUP_COMPUTERS_OP
+            | backup_app::history::HISTORY
     );
     if request.method != BACKUP_STATUS_OP && !backup_app_read {
         if let Some((code, reason)) = state.recovery_request_refusal() {
@@ -544,6 +563,10 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     BACKUP_STATUS_OP,
     BACKUP_USAGE_OP,
     BACKUP_OVERVIEW_OP,
+    backup_app::watch::WATCH,
+    backup_app::history::HISTORY,
+    backup_app::pause::PAUSE,
+    backup_app::pause::RESUME,
     BACKUP_LIST_OP,
     BACKUP_BROWSE_OP,
     BACKUP_COMPUTERS_OP,
@@ -653,6 +676,7 @@ pub(crate) fn dispatch_management_op(
         BACKUP_STATUS_OP => Ok(state.status(params)),
         BACKUP_USAGE_OP => state.backup_usage(params),
         BACKUP_OVERVIEW_OP => state.backup_overview(params),
+        backup_app::history::HISTORY => state.backup_history(params),
         BACKUP_LIST_OP => state.backup_list(params),
         BACKUP_BROWSE_OP => state.backup_browse(params),
         BACKUP_COMPUTERS_OP => state.backup_computers(params),

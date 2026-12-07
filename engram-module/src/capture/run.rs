@@ -1,5 +1,5 @@
 use crate::*;
-use engram_store::{CaptureCaller, GenerationTrigger};
+use engram_store::{BackupRunTrigger, CaptureCaller, GenerationTrigger};
 
 /// Record which phase a running capture is in. The phase is a progress
 /// readout for status; a failed write is logged and the capture continues,
@@ -70,12 +70,31 @@ impl EngramState {
         // latch write and health refresh must happen before a successful claim is
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
-        let guard = RunGuard::acquire(self, RunKind::Backup);
+        let guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let scope = self.store.as_ref().zip(
+            self.enrollment_checked()
+                .ok()
+                .flatten()
+                .map(|ks| ks.account_id),
+        );
+        if caller == CaptureCaller::Scheduler {
+            if let Some((store, account)) = scope {
+                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
+            }
+        }
+        let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
         let mut capture_cost = None;
-        let result = match &guard {
-            Ok(_) => self.backup_run_inner(params, &mut capture_cost, caller),
-            Err(refusal) => Err(refusal.clone()),
-        };
+        let result = self.backup_run_inner(params, &mut capture_cost, caller);
+        if let (Some((store, account)), Some(activity)) = (scope, &activity) {
+            backup_app::history::completed(
+                activity,
+                store,
+                account,
+                BackupRunTrigger::Capture(generation_trigger(caller)),
+                params,
+                &result,
+            );
+        }
         // Every capture that acquired the guard is latched HERE, at the one line
         // all `_inner` exits return through, rather than at the sites that happen
         // to be about failure. The predecessor alarm (a "capture refusal" latch,
@@ -90,7 +109,7 @@ impl EngramState {
         // failure" -- it was that a stale generation count could not separate
         // IDLE from HALTED from LOOP-DEAD. A recorded attempt is the positive
         // signal that the loop RAN, so silence becomes the loudest state.
-        if let (Ok(_), Some(store)) = (&guard, self.store.as_ref()) {
+        if let Some(store) = self.store.as_ref() {
             let (code, detail) = match &result {
                 Ok(_) => (None, None),
                 Err((code, message)) => (Some(code.as_str()), Some(message.as_str())),
@@ -121,6 +140,7 @@ impl EngramState {
         // Health serves from a cache (never a store read on the probe lane);
         // fold the observable latch state in before releasing a successful claim.
         self.refresh_health_cache();
+        drop(activity);
         drop(guard);
         result
     }
@@ -169,6 +189,7 @@ impl EngramState {
         manifest_upload_limit: u64,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_activity.reading();
         repo_budget::run(&mut std::io::stderr(), |repo_budget| {
             self.backup_run_attempt(
                 params,
@@ -888,6 +909,12 @@ impl EngramState {
         // establish the exact initial closure; all remaining passes share the
         // closure budget (`CLOUD_PLANE_V2_PAGEMAP.md` §4 and
         // `FILETREE_PACKING.md`, apportioned by `PageDbClosureBudget`).
+        let entries_total = capture_set
+            .iter()
+            .map(|(_, plan, _)| plan.include.len() as u64)
+            .sum();
+        let mut entries_done = 0;
+        self.backup_activity.entries(entries_done, entries_total);
         let mut capture_pass = |pass: engram_core::staging::CapturePass,
                                 head_maps: &mut dyn engram_core::staging::PageDbHeadMaps,
                                 journal: &mut engram_core::staging::Journal,
@@ -960,6 +987,14 @@ impl EngramState {
                     })?;
                 #[cfg(test)]
                 capture_pass_test_hook::notify(pass, true, &one);
+                entries_done += (one.entries.len()
+                    + one
+                        .skip_reports
+                        .keys()
+                        .filter(|id| !one.entries.contains_key(*id))
+                        .count()) as u64;
+                self.backup_activity
+                    .entries(entries_done.min(entries_total), entries_total);
                 for (entry_id, items) in one.entries {
                     journal.entries.insert(entry_id, items);
                 }
@@ -1796,6 +1831,7 @@ impl EngramState {
                 )
             },
         )?;
+        self.backup_activity.generation(seq);
         if let Some(cost) = capture_cost.as_mut() {
             cost.local_bytes_written = cost.local_bytes_written.saturating_add(journal_bytes);
         }
@@ -1963,6 +1999,7 @@ impl EngramState {
             }
             Err(error) => return Err(publish_phase_error(error)),
         };
+        self.backup_activity.finishing();
         let published = cloud_result.is_some();
         let cloud_detail = cloud_result.unwrap_or(serde_json::Value::Null);
 
@@ -2048,6 +2085,13 @@ impl EngramState {
                 "captured + committed locally; run backup.publish after configuring cloud credentials"
             },
         }))
+    }
+}
+
+pub(crate) fn generation_trigger(caller: CaptureCaller) -> GenerationTrigger {
+    match caller {
+        CaptureCaller::Scheduler => GenerationTrigger::Scheduled,
+        CaptureCaller::Management | CaptureCaller::Unknown => GenerationTrigger::Manual,
     }
 }
 

@@ -887,52 +887,8 @@ pub enum PublishProgress {
     Uploaded { generation: u64, uploaded: u64 },
 }
 
-type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudError> + 'a;
-type AuthenticateManifest<'a> = dyn Fn(&[u8]) -> Result<(), CloudError> + 'a;
-
-pub struct PublishArgs<'a> {
-    pub account_id: [u8; 16],
-    pub journal_cursor: (u64, [u8; 16]),
-    pub commit_hash: [u8; 32],
-    pub control_head: [u8; 32],
-    pub device_pseudonym: [u8; 16],
-    pub pub_id: [u8; 16],
-    pub rank: u64,
-    pub declaration: client_ops::PublicationDeclaration,
-    /// Reused objects are not locally staged and cost the reservation nothing.
-    pub reused_object_ids: Vec<[u8; 16]>,
-    pub store: &'a engram_store::EngramStore,
-    pub staging_dir: std::path::PathBuf,
-    pub expected_head: Option<WireRefOwned>,
-    pub new_head: WireRefOwned,
-    /// Authenticate the exact bytes that will be claimed and uploaded.
-    pub authenticate_manifest: &'a AuthenticateManifest<'a>,
-    /// The caller just checked that the cloud still names the expected base.
-    pub head_checked_before_attempt: bool,
-    /// Test-only clock arm: expire the initial reservation before its first claim.
-    pub test_expire_after_reserve: bool,
-    /// Test-only flag that treats the stored reservation as lapsed after a simulated restart.
-    pub test_lapse_stored_reservation: bool,
-    /// Test-only crash seam after one Upload-classified object is durably PUT.
-    pub test_stop_after_first_upload: bool,
-    /// Optional sink for durable publish progress. The module wires this to
-    /// its in-memory health snapshot; the publish loop is the only caller,
-    /// so the health probe path itself never touches the store or the wire.
-    pub progress: Option<&'a dyn Fn(PublishProgress)>,
-    /// Fetch and verify a new control head, returning none if the staged
-    /// publication can no longer use the current backup key.
-    pub refresh_control_head: Option<&'a RefreshPublishControlHead<'a>>,
-}
-
-/// Blocking publish entry point for the module's blocking-pool arms.
-pub fn publish_blocking(
-    target: &CloudTarget,
-    args: PublishArgs<'_>,
-) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
-    target.publish(&args)
-}
-
 mod publish;
+pub(crate) use publish::{publish_blocking, PublishArgs};
 mod quota;
 mod session_request;
 mod state;
@@ -3467,6 +3423,7 @@ mod tests {
             authenticate_manifest: &|_| Ok(()),
             test_expire_after_reserve: false,
             test_lapse_stored_reservation: false,
+            activity: None,
             test_stop_after_first_upload: false,
             progress: None,
             refresh_control_head: None,

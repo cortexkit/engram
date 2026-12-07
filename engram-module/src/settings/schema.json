@@ -21,6 +21,16 @@
       "x-ck-apply": "live",
       "x-ck-layers": ["user"]
     },
+    "backupHour": {
+      "title": "Preferred backup hour",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 23,
+      "description": "Preferred hour to start a scheduled backup, in this computer's local time. If unset, backups run every 24 hours.",
+      "x-ck-required": false,
+      "x-ck-apply": "live",
+      "x-ck-layers": ["user"]
+    },
     "restoreKinds": {
       "title": "Restore steps",
       "type": "array",

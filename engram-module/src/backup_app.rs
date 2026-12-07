@@ -4,11 +4,16 @@ use serde_json::{json, Value};
 
 mod browse;
 mod computers;
+pub(crate) mod history;
 pub(crate) mod jobs;
 mod list;
 mod overview;
+pub(crate) mod pause;
+pub(crate) mod progress;
 pub(crate) mod request_keys;
+pub(crate) mod schedule;
 mod usage;
+pub(crate) mod watch;
 pub(crate) use browse::BrowseCache;
 pub(crate) use usage::UsageReading;
 pub(crate) use usage::{UsageCache, UsageObserver};
@@ -76,5 +81,7 @@ impl EngramState {
 
 #[cfg(test)]
 mod list_computers_tests;
+#[cfg(test)]
+mod scheduling_tests;
 #[cfg(test)]
 mod tests;

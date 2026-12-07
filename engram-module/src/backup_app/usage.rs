@@ -53,12 +53,34 @@ struct CachedReading {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct UsageCache(Arc<Mutex<Option<CachedReading>>>);
+pub(crate) struct UsageCache(Arc<Mutex<CacheState>>);
+
+#[derive(Default)]
+struct CacheState {
+    reading: Option<CachedReading>,
+    watch_refresh: Option<([u8; 16], u64)>,
+}
 
 impl UsageCache {
     pub(super) fn latest(&self, account: [u8; 16]) -> Option<UsageReading> {
-        let cached = (*self.0.lock().ok()?)?;
+        let cached = self.0.lock().ok()?.reading?;
         (cached.account == account).then_some(cached.reading)
+    }
+
+    pub(super) fn begin_watch_refresh(&self, account: [u8; 16], now: u64) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let recent = |at: u64| now.saturating_sub(at) < STATE_FRESH_MS;
+        if state
+            .reading
+            .is_some_and(|cached| cached.account == account && recent(cached.reading.read_at_ms))
+            || state
+                .watch_refresh
+                .is_some_and(|(id, at)| id == account && recent(at))
+        {
+            return false;
+        }
+        state.watch_refresh = Some((account, now));
+        true
     }
 }
 
@@ -99,10 +121,10 @@ impl UsageObserver {
             return;
         }
         if let Ok(mut entry) = self.cache.0.lock() {
-            if entry.is_none_or(|last| {
+            if entry.reading.is_none_or(|last| {
                 last.account != account || last.reading.read_at_ms <= reading.read_at_ms
             }) {
-                *entry = Some(CachedReading { account, reading });
+                entry.reading = Some(CachedReading { account, reading });
             }
         }
     }

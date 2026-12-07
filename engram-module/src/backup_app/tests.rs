@@ -210,11 +210,16 @@ fn overview_reports_backing_up_even_when_paused_and_failing() {
     pause(&state, account);
     state.health_cache.write().unwrap().keys_out_of_date = true;
     let guard = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    let activity = with_test_clock(NOW, || state.backup_activity.start(account, true));
     let reply = read_overview(&state);
     assert_eq!(reply["state"], "backing_up");
-    assert_eq!(reply["progress"], json!({"phase": "reading"}));
+    assert_eq!(
+        reply["progress"],
+        json!({"phase": "reading", "startedAt": NOW})
+    );
     assert_eq!(reply["paused"], json!({}));
     assert!(reply.get("nextBackupAt").is_none());
+    drop(activity);
     drop(guard);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
@@ -234,7 +239,7 @@ fn overview_reports_failing_with_healths_code_and_sentence() {
         ready_at_ms: None,
     });
     let health = state
-        .backup_health_problem_at(account, true, NOW / 1000)
+        .backup_health_problem_at(account, true, NOW, None)
         .unwrap();
     let reply = read_overview(&state);
     assert_eq!(reply["state"], "failing");

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct EngramConfig {
     pub worker_url: Option<String>,
     pub metered_upload_optin: bool,
+    pub backup_hour: Option<u8>,
     pub restore_kinds: RestoreKinds,
 }
 
@@ -102,6 +103,7 @@ fn load_with_warning(
                     ConfigError::Malformed("meteredUploadOptin must be a boolean".into())
                 })?;
             }
+            "backupHour" => cfg.backup_hour = Some(parse_backup_hour(val)?),
             "restoreKinds" => {
                 cfg.restore_kinds = if val.is_array() {
                     parse_restore_kinds(val)?
@@ -118,6 +120,14 @@ fn load_with_warning(
         }
     }
     Ok(Some(cfg))
+}
+
+pub(crate) fn parse_backup_hour(value: &serde_json::Value) -> Result<u8, ConfigError> {
+    value
+        .as_u64()
+        .filter(|&hour| hour < 24)
+        .map(|hour| hour as u8)
+        .ok_or_else(|| ConfigError::Malformed("backupHour must be an integer from 0 to 23".into()))
 }
 
 pub(crate) fn parse_jsonc(bytes: &[u8]) -> Result<serde_json::Value, ConfigError> {

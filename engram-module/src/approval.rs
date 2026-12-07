@@ -13,6 +13,8 @@ pub(crate) const ROUTINE_CONFIRM_OPERATIONS: &[&str] = &[
     QUOTA_SET_OP,
     GENERATION_RETIREMENT_BACKFILL_OP,
     SESSION_PARK_REPAIR_OP,
+    backup_app::pause::PAUSE,
+    backup_app::pause::RESUME,
 ];
 
 pub(crate) struct PreparedApproval {
@@ -31,6 +33,8 @@ pub(crate) fn routine_confirmation_operation(
         QUOTA_SET_OP if quota_raise_only => Some(QUOTA_SET_OP),
         GENERATION_RETIREMENT_BACKFILL_OP => Some(GENERATION_RETIREMENT_BACKFILL_OP),
         SESSION_PARK_REPAIR_OP => Some(SESSION_PARK_REPAIR_OP),
+        backup_app::pause::PAUSE => Some(backup_app::pause::PAUSE),
+        backup_app::pause::RESUME => Some(backup_app::pause::RESUME),
         _ => None,
     }
 }

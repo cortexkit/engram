@@ -325,7 +325,7 @@ enum Prepared {
     Start(Option<String>),
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     state: &Arc<EngramState>,
     f: impl FnOnce(&Arc<EngramState>) -> T + Send + 'static,
 ) -> Result<T, Refusal> {

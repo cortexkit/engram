@@ -55,6 +55,60 @@ fn metered_upload_optin_is_declared_for_linux_and_windows_only() {
     );
 }
 
+#[test]
+fn backup_hour_is_validated_and_live_applied_to_the_scheduler() {
+    use chrono::Timelike;
+    use engram_core::scheduler::HOURLY_MS;
+    let state = new_state();
+    let mut inputs = crate::test_support::due_capture_inputs();
+    inputs.now_ms = 1_772_780_100_000;
+    inputs.last_full_capture_ms = inputs.now_ms - 13 * HOURLY_MS;
+    let current_hour = chrono::DateTime::from_timestamp_millis(inputs.now_ms as i64)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .hour();
+    let prepared = || {
+        crate::capture::scheduler::prepare_scheduler_capture(&state, &inputs, |_| json!({}))
+            .is_some()
+    };
+    for (generation, hour, due) in [(1, (current_hour + 1) % 24, false), (2, current_hour, true)] {
+        let value = json!({"backupHour": hour});
+        let review = review_value(value.clone());
+        assert!(review.refusals.is_empty());
+        let change = review
+            .fields
+            .iter()
+            .find(|field| field.path == "/backupHour")
+            .unwrap();
+        assert_eq!(change.new, RecordedValue::new(json!(hour)));
+        assert_eq!(change.apply, ApplyKind::Live);
+        config_apply(
+            &state.settings,
+            MODULE,
+            &ConfigView::new(
+                generation,
+                value,
+                Default::default(),
+                vec![],
+                ConfigStatus::Active,
+            ),
+        )
+        .unwrap();
+        assert_eq!(prepared(), due);
+    }
+    for invalid in [json!(-1), json!(24), json!(2.5), json!("2"), Value::Null] {
+        assert!(!review_value(json!({"backupHour": invalid}))
+            .refusals
+            .is_empty());
+    }
+    let removed = view(3, ConfigStatus::Active, "");
+    config_apply(&state.settings, MODULE, &removed).unwrap();
+    assert!(
+        !prepared(),
+        "removing the preference restores the 24-hour cadence"
+    );
+}
+
 fn review_value(value: Value) -> ConfigReviewReply {
     review_with_base(
         ConfigLayer::User,
@@ -260,7 +314,7 @@ fn review_emits_rows_for_the_supplied_base_and_keeps_array_order() {
             .iter()
             .map(|f| f.path.as_str())
             .collect::<Vec<_>>(),
-        FIELDS
+        ["/meteredUploadOptin", "/restoreKinds", "/workerUrl"]
     );
     assert!(reply.fields.iter().all(|f| f.module_id == MODULE
         && f.apply == ApplyKind::Live
