@@ -401,10 +401,59 @@ pub(crate) async fn handle_management_request(
         .await;
     }
     use crate::backup_app::jobs;
+    if !trusted_desktop
+        && request.method.starts_with("archive.")
+        && MANAGEMENT_OPS.contains(&request.method.as_str())
+    {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "operator_carrier_required",
+            "This app build is not trusted on this computer; trust it with `ck app trust`.",
+        )
+        .await;
+    }
+
+    let method = request.method.as_str();
+    let backup_app_read = matches!(
+        method,
+        BACKUP_USAGE_OP
+            | BACKUP_OVERVIEW_OP
+            | BACKUP_LIST_OP
+            | BACKUP_BROWSE_OP
+            | BACKUP_COMPUTERS_OP
+            | backup_app::history::HISTORY
+    );
+    let job = jobs::handles(method);
+    let pause = backup_app::pause::handles(method);
+    // Refuse work before its handler can validate, record a request key, or
+    // start a watch that refreshes cloud usage. Overview uses local data only
+    // during recovery; job status and its watch only read existing jobs.
+    if !matches!(
+        method,
+        BACKUP_STATUS_OP
+            | BACKUP_OVERVIEW_OP
+            | BACKUP_COMPUTERS_OP
+            | backup_app::history::HISTORY
+            | jobs::RESTORE_STATUS
+            | jobs::EXPORT_STATUS
+            | jobs::WATCH
+    ) {
+        if let Some((code, reason)) = state.recovery_request_refusal() {
+            if backup_app_read || job || pause || method == backup_app::watch::WATCH {
+                return jobs::refuse(writer, &frame, (code, reason).into()).await;
+            }
+            return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
+        }
+    }
+
     if request.method == backup_app::watch::WATCH {
         return backup_app::watch::start(frame, writer, state).await;
     }
-    if backup_app::pause::handles(&request.method) {
+    if pause {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match backup_app::pause::handle(
             state,
@@ -422,44 +471,13 @@ pub(crate) async fn handle_management_request(
     if request.method == jobs::WATCH {
         return jobs::watch(frame, writer, state, request.params).await;
     }
-    if jobs::handles(&request.method) {
+    if job {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match jobs::handle(state, writer, &frame, &request.method, request.params).await {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(error) => jobs::refuse(writer, &frame, error).await,
         };
     }
-    if !trusted_desktop
-        && request.method.starts_with("archive.")
-        && MANAGEMENT_OPS.contains(&request.method.as_str())
-    {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "operator_carrier_required",
-            "This app build is not trusted on this computer; trust it with `ck app trust`.",
-        )
-        .await;
-    }
-
-    let backup_app_read = matches!(
-        request.method.as_str(),
-        BACKUP_USAGE_OP
-            | BACKUP_OVERVIEW_OP
-            | BACKUP_LIST_OP
-            | BACKUP_BROWSE_OP
-            | BACKUP_COMPUTERS_OP
-            | backup_app::history::HISTORY
-    );
-    if request.method != BACKUP_STATUS_OP && !backup_app_read {
-        if let Some((code, reason)) = state.recovery_request_refusal() {
-            return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
-        }
-    }
-
     // Track this op for the health lane's oldest-in-flight metric; the
     // guard drops on every return path (including early errors).
     let _in_flight = InFlightOp::track(state, corr, &request.method);

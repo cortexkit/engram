@@ -197,6 +197,8 @@ fn manifest_lists_only_routine_confirmation_operations() {
     assert_eq!(
         names,
         [
+            "backup.pause",
+            "backup.resume",
             "engram.generation_retirement_backfill",
             "engram.quota_set",
             "session.park_repair",

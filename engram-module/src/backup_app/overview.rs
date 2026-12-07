@@ -106,10 +106,20 @@ impl EngramState {
         refresh: bool,
         transition: Option<super::progress::Transition>,
     ) -> Result<(Option<[u8; 16]>, Value), Refusal> {
-        let ks = match self.enrollment_checked() {
-            Ok(Some(ks)) => ks,
-            Ok(None) => return Err(super::not_enrolled()),
-            Err((code, _)) => {
+        let recovery_problem = self
+            .restore_recovery_refusal()
+            .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
+        let ks = match (self.enrollment_checked(), &recovery_problem) {
+            (Ok(Some(ks)), _) => ks,
+            (_, Some(problem)) => {
+                let reply = OverviewInputs {
+                    health_problem: Some(problem.clone()),
+                    ..OverviewInputs::default()
+                };
+                return Ok((None, reply.render()));
+            }
+            (Ok(None), None) => return Err(super::not_enrolled()),
+            (Err((code, _)), None) => {
                 let sentence = self
                     .keystore
                     .as_ref()
@@ -128,7 +138,8 @@ impl EngramState {
         };
         let now_ms = now_ms();
         let cached = self.backup_usage_cache.latest(ks.account_id);
-        let (configured, reading, error) = if refresh {
+        // A usage refresh persists a sample; recovery may only read cached usage.
+        let (configured, reading, error) = if refresh && self.recovery_request_refusal().is_none() {
             match self.cloud_target_for_publish(params) {
                 Ok(Some(target)) => {
                     let reading = if cached.is_some_and(|reading| reading_is_fresh(reading, now_ms))
@@ -154,6 +165,10 @@ impl EngramState {
         if let Some(event) = transition.filter(|event| event.account == ks.account_id) {
             inputs.progress = event.progress;
         }
+        if let Some(problem) = recovery_problem {
+            inputs.health_problem = Some(problem);
+            inputs.progress = None;
+        }
         let mut reply = inputs.render();
         reply["recoveryCode"] = self.recovery_code_status(Some(ks.account_id));
         if let Some(reading) = reading {
@@ -169,6 +184,9 @@ impl EngramState {
     }
 
     pub(super) fn refresh_overview_watch_usage(&self) {
+        if self.recovery_request_refusal().is_some() {
+            return;
+        }
         let Ok(Some(ks)) = self.enrollment_checked() else {
             return;
         };
