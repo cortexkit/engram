@@ -2057,9 +2057,9 @@ impl EngramAccountDo {
     }
 
     /// `in_ownership_transaction` without the backup-wipe fence, for the
-    /// writes a device's token mint and sealed sync make while a wipe runs:
-    /// only the consumed nonce, in `v2_nonces`, which the wipe keeps. Every
-    /// other writer keeps the fence.
+    /// writes a device's token mint and sealed sync make while a wipe runs.
+    /// The wipe keeps the consumed nonces and reader reports. Every other
+    /// writer keeps the fence.
     pub(crate) async fn in_wipe_admitted_transaction<B, T, F>(
         &self,
         rows: &rows_sql::SqlRows<B>,
@@ -2281,8 +2281,8 @@ fn refuses_test_route(path: &str, test_binding: bool) -> bool {
 /// `/sync-challenge` (served on their own path above). Each touches only rows
 /// the wipe keeps:
 /// - `POST /auth` (worker-token mint) reads the control head, registers,
-///   reseed state and roster key bindings, and records its nonce in
-///   `v2_nonces`;
+///   reseed state and roster key bindings, and records its nonce and control
+///   reader report;
 /// - `GET /chain` reads `v2_control_chain`;
 /// - `GET /roster` reads `v2_roster`, the control head and registers.
 ///
