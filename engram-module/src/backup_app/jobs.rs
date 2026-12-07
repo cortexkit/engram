@@ -61,7 +61,7 @@ pub(crate) struct Jobs {
     active: Mutex<Option<Arc<Job>>>,
     pub(crate) watches: crate::session_offsets_watch::Watches,
     #[cfg(test)]
-    test_before_run: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) test_before_run: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
