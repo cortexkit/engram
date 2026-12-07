@@ -1,18 +1,43 @@
 use crate::{control_flags, handle_frame, operator_confirm, test_support, EngramState, RunGuard};
+use ed25519_dalek::SigningKey;
+use engram_core::control::{self, RecordBody};
 use engram_worker_harness::{
     proxy::{ProxyFault, RecordingProxy},
-    RuntimeAvailability, WorkerHarness,
+    RuntimeAvailability, V2Credential, WorkerClient, WorkerHarness,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use subc_protocol::{session::OperatorConfirmReply, Flags, Frame, FrameType, FLAG_SUBSCRIPTION};
 use tokio::sync::mpsc;
 
-const CONTRACT: &str = "engram-backup-app-v1";
+const CONTRACT: &str = "engram-backup-app-v2";
+const V1: &str = "engram-backup-app-v1";
+const V1_REPLIES_SHA256: &str = "f80424b0b241240389563da66e3a1059597363f3d2f77a780ce7c0c59042fe29";
 const SAMPLE_AT: u64 = 1_800_000_000_000;
 const WAIT: Duration = Duration::from_secs(30);
 
-fn assert_no_nulls(value: &Value, at: &str, embedded_result: Option<&str>) {
+fn sample_dir(contract: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("contract-samples")
+        .join(contract)
+}
+
+fn verify_v1() -> Value {
+    // Desktop builds pin this historical fixture. Current handlers are only
+    // a source for the new contract, never a way to regenerate old replies.
+    let bytes = fs::read(sample_dir(V1).join("replies.json")).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), V1_REPLIES_SHA256);
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&str>, list: bool) {
     if Some(at) == embedded_result {
         assert!(value.is_object(), "{at} must embed a legacy reply object");
         return;
@@ -21,12 +46,22 @@ fn assert_no_nulls(value: &Value, at: &str, embedded_result: Option<&str>) {
         Value::Null => panic!("unexpected null at {at}"),
         Value::Object(fields) => {
             for (field, child) in fields {
-                assert_no_nulls(child, &format!("{at}/{field}"), embedded_result);
+                if list
+                    && at
+                        .strip_prefix("/result/items/")
+                        .is_some_and(|row| !row.contains('/'))
+                    && field == "deletableReason"
+                    && value["deletable"] == true
+                {
+                    assert!(child.is_null(), "deletable rows have no blocker");
+                    continue;
+                }
+                assert_no_unexpected_nulls(child, &format!("{at}/{field}"), embedded_result, list);
             }
         }
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
-                assert_no_nulls(child, &format!("{at}/{index}"), embedded_result);
+                assert_no_unexpected_nulls(child, &format!("{at}/{index}"), embedded_result, list);
             }
         }
         _ => {}
@@ -56,7 +91,7 @@ impl Samples<'_> {
             ("job.watch", FrameType::StreamData) if observed["phase"] == "done" => Some("/result"),
             _ => None,
         };
-        assert_no_nulls(observed, "", embedded_result);
+        assert_no_unexpected_nulls(observed, "", embedded_result, method == "backup.list");
         if ty == FrameType::Error {
             assert!(observed["code"].is_string() && observed["detail"].is_object());
         }
@@ -103,6 +138,10 @@ impl Samples<'_> {
                     s.clone_from(fixture_id);
                 } else if field == "nextCursor" {
                     *s = "<opaque-cursor>".into();
+                } else if field == "viewDigest" {
+                    assert!(crate::cloud::hex_array::<32>(s).is_some());
+                    assert_eq!(*s, s.to_ascii_lowercase());
+                    *s = "aa".repeat(32);
                 } else if let Some(path) = s.strip_prefix(self.root.to_str().unwrap()) {
                     *s = if path
                         .strip_prefix("/restore-backups/")
@@ -135,21 +174,28 @@ impl Samples<'_> {
         }
     }
 
-    fn check(self) {
+    fn check(self, v1: &Value) {
+        for scenario in v1["samples"].as_object().unwrap().keys() {
+            assert!(
+                self.replies.contains_key(scenario),
+                "missing {scenario} in {CONTRACT}"
+            );
+        }
         let mut bytes =
             serde_json::to_vec_pretty(&json!({"contract":CONTRACT, "samples":self.replies}))
                 .unwrap();
         bytes.push(b'\n');
-        let checked_in = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("contract-samples")
-            .join(CONTRACT)
-            .join("replies.json");
         if let Some(path) = std::env::var_os("ENGRAM_BACKUP_APP_SAMPLE_OUTPUT") {
             let path = Path::new(&path);
             assert!(!path.exists(), "sample output must be a new file");
             fs::write(path, bytes).unwrap();
         } else {
-            let expected = fs::read_to_string(checked_in).unwrap();
+            let dir = sample_dir(CONTRACT);
+            let expected = fs::read_to_string(dir.join("replies.json")).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+                format!("{:x}  replies.json\n", Sha256::digest(expected.as_bytes())),
+            );
             assert_eq!(String::from_utf8(bytes).unwrap(), expected);
         }
     }
@@ -412,8 +458,212 @@ async fn job_replies(
     samples.save("job-watch-unknown", "job.watch", FrameType::Error, &error);
 }
 
+fn worker_hook(client: &WorkerClient, account: [u8; 16], request: Value) {
+    let response = client
+        .post_v2(account, "test-v3", &request, V2Credential::AccountJwt)
+        .unwrap();
+    assert_eq!(response.status, 200, "{request}: {}", response.text());
+}
+
+async fn delete_replies(
+    route: &mut Route,
+    samples: &mut Samples<'_>,
+    worker: &WorkerHarness,
+    client: &WorkerClient,
+    first: &engram_store::GenerationRow,
+    head: u64,
+) {
+    const DELETE: &str = "backup.delete_restore_points";
+    let ks = route.state.enrollment().unwrap();
+    let device = ks.device_pseudonym;
+    let computer = crate::hex16(&device);
+    let rank = first.device_seq;
+    samples
+        .ids
+        .insert(crate::hex16(&first.manifest_object_id), "11".repeat(16));
+
+    let list = route
+        .call(
+            samples,
+            "restore-points-with-deletion-status",
+            "backup.list",
+            json!({}),
+            None,
+        )
+        .await;
+    let items = list["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["deletable"], true);
+    assert_eq!(items[0].get("deletableReason"), Some(&Value::Null));
+    assert_eq!(items[1]["deletableReason"], "newest");
+
+    for (name, generations, code) in [
+        ("delete-newest", vec![head], "restore_point_is_newest"),
+        (
+            "delete-changed",
+            vec![head, head + 1],
+            "restore_point_changed",
+        ),
+    ] {
+        route
+            .call(
+                samples,
+                name,
+                DELETE,
+                json!({"computer": computer, "generations": generations, "requestKey":name}),
+                Some(code),
+            )
+            .await;
+    }
+
+    let fixture = |data| {
+        tokio::task::block_in_place(|| {
+            worker_hook(
+                client,
+                ks.account_id,
+                json!({"operation":"retention_fixture", "data":data}),
+            );
+        })
+    };
+    // Add each blocker to the same point, then remove it so the next sample
+    // exercises its own check against the live Worker's generations page.
+    fixture(json!({"action":"source", "device":device, "rank":rank, "open":true}));
+    route
+        .call(
+            samples,
+            "delete-in-use",
+            DELETE,
+            json!({"computer":computer,"generations":[rank],"requestKey":"in-use"}),
+            Some("restore_point_in_use"),
+        )
+        .await;
+    fixture(json!({"action":"source", "device":device, "rank":rank, "open":false}));
+
+    let entry = [0x44u8; 16];
+    fixture(json!({"action":"floors", "device":device, "rank":rank, "entries":[[entry,0]]}));
+    route
+        .call(
+            samples,
+            "delete-last-copy",
+            DELETE,
+            json!({"computer":computer,"generations":[rank],"requestKey":"last-copy"}),
+            Some("restore_point_holds_last_copy"),
+        )
+        .await;
+    fixture(json!({"action":"release", "device":device, "rank":rank, "entry":entry}));
+
+    let preview = route
+        .call(
+            samples,
+            "delete-preview",
+            DELETE,
+            json!({"computer":computer,"olderThan":u64::MAX,"dryRun":true,"requestKey":"preview"}),
+            None,
+        )
+        .await;
+    let plan = &preview["result"];
+    assert_eq!(plan["delete"][0]["generation"], rank);
+    assert_eq!(plan["keep"], json!([{"generation":head,"reason":"newest"}]));
+    assert_eq!(plan["freesAboutBytes"], plan["delete"][0]["newBytes"]);
+    let act = |key| {
+        json!({
+            "computer":computer, "olderThan":u64::MAX, "viewDigest":plan["viewDigest"], "requestKey":key,
+        })
+    };
+    let peer = SigningKey::from_bytes(&[0x47; 32]);
+    let peer_id = engram_core::cloud::sync::device_pseudonym(peer.verifying_key().as_bytes());
+    samples.ids.insert(crate::hex16(&peer_id), "22".repeat(16));
+    let roster_add = tokio::task::block_in_place(|| {
+        let target = crate::cloud::CloudTarget::new(worker.base_url(), String::new(), None);
+        target.ensure_worker_token(&ks).unwrap();
+        let own = SigningKey::from_bytes(&ks.device_seed);
+        let record = control::sign_record(
+            ks.control_head,
+            ks.control_seq + 1,
+            &own,
+            RecordBody::RosterAdd {
+                new_pubkey: peer.verifying_key().to_bytes(),
+                device_pseudonym: peer_id,
+                ts: 2,
+            },
+        );
+        target
+            .control_append(
+                ks.account_id,
+                &own,
+                ks.control_head,
+                control::record_to_bytes(&record),
+            )
+            .unwrap();
+        record
+    });
+    let unsupported = route
+        .call(
+            samples,
+            "delete-unsupported-computers",
+            DELETE,
+            act("unsupported"),
+            Some("delete_not_supported_by_all_computers"),
+        )
+        .await;
+    assert_eq!(
+        unsupported["detail"]["computers"],
+        json!([crate::hex16(&peer_id)])
+    );
+
+    tokio::task::block_in_place(|| {
+        let target = crate::cloud::CloudTarget::new(worker.base_url(), String::new(), None);
+        let mut peer_ks = ks;
+        peer_ks.device_seed = peer.to_bytes();
+        peer_ks.device_pseudonym = peer_id;
+        peer_ks.control_head = control::record_hash(&roster_add);
+        peer_ks.control_seq = roster_add.seq;
+        target.ensure_worker_token(&peer_ks).unwrap();
+    });
+    let deleted = route
+        .call(samples, "delete-committed", DELETE, act("delete"), None)
+        .await;
+    assert_eq!(deleted["result"]["deleted"], true);
+    assert_eq!(deleted["result"]["delete"], plan["delete"]);
+    // A fresh deletion request refreshes the local control head before listing.
+    route
+        .call(
+            samples,
+            "delete-already-removing",
+            DELETE,
+            json!({"computer":computer,"generations":[rank],"requestKey":"removing"}),
+            Some("restore_point_deleted"),
+        )
+        .await;
+    let removing = route
+        .call(
+            samples,
+            "restore-points-after-deletion",
+            "backup.list",
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        removing["result"]["items"][0]["deletableReason"],
+        "removing"
+    );
+    route.call(samples, "restore-start-deleted-point", "restore.start", json!({"generation":rank,"requestKey":"restore-deleted","targetRoot":samples.root.join("deleted-restore")}), Some("restore_point_deleted")).await;
+    let empty = route
+        .call(
+            samples,
+            "delete-no-matches",
+            DELETE,
+            json!({"computer":computer,"olderThan":0,"requestKey":"no-match"}),
+            None,
+        )
+        .await;
+    assert_eq!(empty["result"]["deleted"], false);
+}
+
 #[test]
 fn backup_app_contract_samples_match_production_replies() {
+    let v1 = verify_v1();
     let _kdf = test_support::kdf();
     let runtime = match engram_worker_harness::runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -465,14 +715,14 @@ fn backup_app_contract_samples_match_production_replies() {
         state.backup_run_management(&params).unwrap()["published"],
         true
     );
-    let generation = state
+    let first = state
         .store
         .as_ref()
         .unwrap()
         .newest_published_generation()
         .unwrap()
-        .unwrap()
-        .device_seq;
+        .unwrap();
+    let generation = first.device_seq;
     let mut samples = Samples {
         root: &path,
         ids: [(
@@ -490,17 +740,45 @@ fn backup_app_contract_samples_match_production_replies() {
             .then_some(ProxyFault::Status(404))
     })));
     let mut route = Route::new(state);
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
+        .unwrap();
+    runtime.block_on(async {
+        backup_replies(&mut route, &mut samples, generation).await;
+        job_replies(&mut route, &mut samples, generation, &missing_copy.url()).await;
+    });
+    worker_hook(
+        &client,
+        account,
+        json!({"operation":"manual_alarms", "paused":true}),
+    );
+    fs::write(source.join("tree/data.bin"), vec![0x34; 96_000]).unwrap();
+    assert_eq!(
+        route.state.backup_run_management(&params).unwrap()["published"],
+        true
+    );
+    let head = route
+        .state
+        .store
+        .as_ref()
         .unwrap()
-        .block_on(async {
-            backup_replies(&mut route, &mut samples, generation).await;
-            job_replies(&mut route, &mut samples, generation, &missing_copy.url()).await;
-        });
+        .newest_published_generation()
+        .unwrap()
+        .unwrap()
+        .device_seq;
+    runtime.block_on(delete_replies(
+        &mut route,
+        &mut samples,
+        &worker,
+        &client,
+        &first,
+        head,
+    ));
     drop(route);
     fs::remove_dir_all(&path).unwrap();
-    samples.check();
+    samples.check(&v1);
 }
 
 struct Route {

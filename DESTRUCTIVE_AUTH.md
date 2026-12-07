@@ -9,7 +9,8 @@ appends in one transaction and refuses the old JSON operations with
 (`v2_reseed_pending`); the roster CAS refusing lifecycle records; the publish
 head re-check inside its commit transaction; and the module's
 `engram.retention_set`, `engram.release_entry_floors`, `engram.purge`, `engram.backup_wipe` and
-`engram.quota_set` (lowering with `QuotaLower`, raising with `QuotaRaise`)
+`engram.quota_set` (lowering with `QuotaLower`, raising with `QuotaRaise`) and
+`backup.delete_restore_points` (with `DeleteGenerations`)
 signing their records. Signed acts no longer need the account JWT: see
 "No login for signed acts" below. No module operation sends `Reseed`, `ReseedConfirm`,
 `ReseedOverride` or `ReclaimUnknown`; those are left to
@@ -118,6 +119,7 @@ can read what was done, with which arguments, by which key.
     LifecycleAct::QuotaLower { quota_bytes: u64 }
     LifecycleAct::BackupWipe                                                                 // tag 8
     LifecycleAct::QuotaRaise { quota_bytes: u64 }                                            // tag 9
+    LifecycleAct::DeleteGenerations { device: [u8; 16], ranks: Vec<(u64, [u8; 16])> }         // tag 10
 
 The two per-object acts are batched because every record counts against the
 chain's 4,096-record cap.
@@ -133,12 +135,12 @@ The DO, in ONE storage transaction:
 3. applies the effect derived from the record;
 4. appends the record and moves the head.
 
-Replay is impossible by construction: a record's parent is the head it moves.
+An exact replay of a committed record does not apply its effects or append again.
 
 Signer rules:
 - `Reseed`, `PurgeRequest`, `RetentionPolicySet`, `ReleaseEntryFloors`,
-  `ReclaimUnknown`, `QuotaLower`, `BackupWipe`, `QuotaRaise`: any device in
-  the roster. Under a worker token, only the token's own device.
+  `ReclaimUnknown`, `QuotaLower`, `BackupWipe`, `QuotaRaise`, `DeleteGenerations`:
+  any active roster device. Under a worker token, only the token's own device.
 - `ReseedConfirm`: the confirming device itself. It confirms only itself.
 - `ReseedOverride`: the current recovery authority key, as projected from the
   chain (Genesis, updated by `KeyRotate` and `RecoveryReset`). The chain
@@ -149,6 +151,34 @@ order over two fields (with `keep_days: None` meaning unbounded) that is easy
 to get wrong in the DO, and a very large window starves quota, the same
 availability harm as lowering quota. It is a rare act, so one signature costs
 nothing.
+
+### DeleteGenerations act and refusals
+
+Each pair in `ranks` is `(rank, manifest_id)`. The decoder rejects an empty
+list, repeated ranks, or more than 256 ranks. The target `device` may be a
+revoked computer that still has restore points. The act is an ordinary append
+and cannot use the chain's last eight reserved slots.
+
+| Check | Refusal code | `detail` shape |
+|---|---|---|
+| An active roster device has never reported `controlReader` or its latest report is below the required version | `delete_not_supported_by_all_computers` | `{computers: [hex pseudonym, ...]}` |
+| The generation is missing or its manifest ID differs | `restore_point_changed` | `{ranks: [{generation, reason}, ...]}`; reason `changed` |
+| The generation is already Removing | `restore_point_deleted` | `{ranks: [{generation, reason}, ...]}`; reason `removing` |
+| The generation is the computer's head | `restore_point_is_newest` | `{ranks: [{generation, reason}, ...]}`; reason `newest` |
+| A live restore pin or an open reservation protects the generation, or the open reservation scan exceeds its cap | `restore_point_in_use` | `{ranks: [{generation, reason}, ...]}`; reason `in_use` |
+| An active entry floor protects the generation | `restore_point_holds_last_copy` | `{ranks: [{generation, reason}, ...]}`; reason `holds_last_copy` |
+
+The Worker checks reader compatibility before the rank checks. Among the rank
+checks, the first match in table order determines each rank's reason. The
+earliest matching check across all ranks supplies the code, and `detail.ranks`
+lists every failing rank, including those with a different reason. Nothing
+changes on refusal. On success the Worker atomically moves the named rows to
+Removing, stamps `quarantined_at` with the completed-scan counter, arms the
+retention task, and appends the record. The act does not delete objects
+directly. Removing rows no longer contribute to a new sweep mark; a mark
+taken before the act still protects them until the next daily mark. Object
+deletion still requires a second sighting and a claim-time check for live
+contributors.
 
 ### Reseed family
 
@@ -204,6 +234,15 @@ wants.
    is not seen. Roster changes already open this window, and every lifecycle
    act would add another.
 
+In signed device authentication, each device reports `controlReader`, the
+version of its control-chain decoder. The Worker accepts `DeleteGenerations`
+only when every active roster device's latest report is at least `1`, the
+first version that decodes the act. A lower later report replaces a higher
+one. Once an account has used the act, rolling the Worker back to a build that
+cannot decode `DeleteGenerations`, or enrolling or downgrading an Engram
+client to such a build, is unsupported. Those builds cannot read the account's
+control chain after the act is appended.
+
 ## What a head move costs other devices, checked at source
 
 Every publish begins with a sealed sync (`publish_generation`, `main.rs`,
@@ -218,9 +257,10 @@ after its own `PurgeRequest` moves the head.
 ## Client side
 
 The module already holds the device key, so the management operations that
-send these acts (`engram.retention_set`, `engram.release_entry_floors`, `engram.purge`, `engram.quota_set`,
-`engram.backup_wipe`, and the cutover tooling for reseed) build and sign the
-record and send it under the device's own worker token, reading `/chain` with
+send these acts (`engram.retention_set`, `engram.release_entry_floors`, `engram.purge`,
+`engram.quota_set`, `engram.backup_wipe`, `backup.delete_restore_points`, and the
+cutover tooling for reseed) build and sign the record and send it under the
+device's own worker token, reading `/chain` with
 that token too. A configured account JWT is used only when no worker token can
 be minted; it is never needed. Device signatures are not evidence of current
 operator approval: the module holds those keys even when a local program is
@@ -234,9 +274,10 @@ caller timeout. `ReseedOverride` tooling still requires the recovery code as
 well.
 
 For Engram, the daemon may answer `operator.confirm` without prompting only on
-a trusted route from the Alfonso desktop app, and only for the three routine
-requests identified in `SCHEMAS.stage2.md`. A quota lowering cannot use that
-path. If the daemon cannot prompt when presence is required, it refuses with
+a trusted route from the Alfonso desktop app (`alfonso-desktop`), and only for
+the routine requests identified in `SCHEMAS.stage2.md`. Neither a quota lowering
+nor a restore-point deletion can use that path. If the daemon cannot prompt
+when presence is required, it refuses with
 `operator_presence_unavailable` and a reason in `detail.daemonCode`, such as
 `no_presence`. An older daemon that does not advertise
 `operator.confirm` refuses with `operator_confirm_failed` and
