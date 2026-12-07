@@ -161,18 +161,127 @@ fn bound_for_sender<B: SqlBackend>(
     }
     Ok(c)
 }
-fn proof<B: SqlBackend>(s: &SqlStore<'_, B>, owner: Id, u: &Uploaded) -> Decision<UploadProof> {
-    let batch = s
-        .owner_batches(Domain::Session, owner)?
-        .into_iter()
-        .find(|b| b.batch_id == u.batch_id.0)
-        .ok_or(Refusal::AdditionWithoutClaim)?;
-    Ok(UploadProof {
-        key: batch.key,
-        batch_id: u.batch_id.0,
-        object_id: u.object_id.0,
-        receipt: u.receipt.0,
-    })
+/// Finds the claim batch that each upload receipt names, so a session request
+/// can hand the core decision an `UploadProof` per receipt.
+///
+/// The daemon resends every receipt it still holds for objects in the
+/// container's closure, and a container keeps its committed claim batches
+/// until the daily sweep removes them. Reading all of the session's batches
+/// once per receipt therefore cost receipts × batches rows per request, which
+/// grows with the session's age. Only an Open batch can admit a new object
+/// (`decide::uploaded` refuses any other state), so receipts are first
+/// resolved through the account's open-batch directory: one row plus one keyed
+/// read per open batch of this session, at most `OPEN_CLAIM_ACCOUNT_CAP`. The
+/// session's full batch list is read, once, only when a receipt is not found
+/// there, which reproduces the previous lookup exactly.
+struct BatchLookup<'s, 'a, B: SqlBackend> {
+    store: &'s SqlStore<'a, B>,
+    owner: Id,
+    /// Batch id to key for this session's Open and Resolving batches.
+    open: std::collections::BTreeMap<Id, BatchKey>,
+    /// Batch id to key for every batch of this session, loaded on first need.
+    all: std::cell::RefCell<Option<std::collections::BTreeMap<Id, BatchKey>>>,
+}
+
+impl<'s, 'a, B: SqlBackend> BatchLookup<'s, 'a, B> {
+    fn new(store: &'s SqlStore<'a, B>, owner: Id) -> Decision<Self> {
+        let mut open = std::collections::BTreeMap::new();
+        for key in store.open_batches()? {
+            if key.domain != Domain::Session || key.owner != owner {
+                continue;
+            }
+            // The snapshot caches the batch, so the decision that follows
+            // reads it again without another row read. A directory entry
+            // without its row resolves nothing here; the full lookup below
+            // then answers exactly as before.
+            if let Some(batch) = store.batch_snapshot(key)? {
+                open.entry(batch.batch_id).or_insert(key);
+            }
+        }
+        Ok(Self {
+            store,
+            owner,
+            open,
+            all: std::cell::RefCell::new(None),
+        })
+    }
+
+    fn upload_proof(&self, key: BatchKey, u: &Uploaded) -> UploadProof {
+        UploadProof {
+            key,
+            batch_id: u.batch_id.0,
+            object_id: u.object_id.0,
+            receipt: u.receipt.0,
+        }
+    }
+
+    /// The proof for one receipt, from any batch of this session, as the
+    /// previous per-receipt scan found it: the first batch in key order with
+    /// the receipt's batch id.
+    fn proof(&self, u: &Uploaded) -> Decision<UploadProof> {
+        if let Some(key) = self.open.get(&u.batch_id.0) {
+            return Ok(self.upload_proof(*key, u));
+        }
+        let mut all = self.all.borrow_mut();
+        if all.is_none() {
+            let mut keys = std::collections::BTreeMap::new();
+            for batch in self.store.owner_batches(Domain::Session, self.owner)? {
+                keys.entry(batch.batch_id).or_insert(batch.key);
+            }
+            *all = Some(keys);
+        }
+        all.as_ref()
+            .and_then(|keys| keys.get(&u.batch_id.0))
+            .map(|key| self.upload_proof(*key, u))
+            .ok_or(Refusal::AdditionWithoutClaim)
+    }
+
+    /// Proofs for every receipt that names an existing batch of this session,
+    /// in request order. Unknown batches are skipped: the decision refuses an
+    /// object that needs one with `AdditionWithoutClaim`.
+    fn all_proofs<'u>(&self, receipts: impl IntoIterator<Item = &'u Uploaded>) -> Vec<UploadProof> {
+        receipts
+            .into_iter()
+            .filter_map(|u| self.proof(u).ok())
+            .collect()
+    }
+
+    /// Proofs that need no read beyond the open-batch directory. The decision
+    /// uses the first proof in request order for each object, so an object
+    /// whose first receipt does not name an open batch gets no proof here
+    /// rather than a later one: if the decision needs that object it refuses,
+    /// and `decide_with_proofs` repeats it with `all_proofs`.
+    fn open_proofs<'u>(
+        &self,
+        receipts: impl IntoIterator<Item = &'u Uploaded>,
+    ) -> Vec<UploadProof> {
+        let mut seen = BTreeSet::new();
+        receipts
+            .into_iter()
+            .filter(|u| seen.insert(u.object_id.0))
+            .filter_map(|u| {
+                self.open
+                    .get(&u.batch_id.0)
+                    .map(|key| self.upload_proof(*key, u))
+            })
+            .collect()
+    }
+
+    /// Run a read-only core decision with the open-batch proofs, and repeat
+    /// it with every proof only when it refuses for a missing claim. Every
+    /// proof the decision can use names an Open batch, so the first run
+    /// succeeds exactly when the full run would, and a refusal is always the
+    /// full run's refusal.
+    fn decide_with_proofs<T>(
+        &self,
+        receipts: &[&Uploaded],
+        decide: impl Fn(Vec<UploadProof>) -> Decision<T>,
+    ) -> Decision<T> {
+        match decide(self.open_proofs(receipts.iter().copied())) {
+            Err(Refusal::AdditionWithoutClaim) => decide(self.all_proofs(receipts.iter().copied())),
+            other => other,
+        }
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Headers {
@@ -355,7 +464,7 @@ fn cas<B: SqlBackend>(
     if authentic && rows.control_head().map_err(storage_error)? != body.control_head {
         return Err(Refusal::StaleControlHead);
     }
-    let set = match set {
+    let set: Vec<Id> = match set {
         SetUpdate::Full(ids) => ids.into_iter().map(|id| id.0).collect(),
         SetUpdate::Delta { added, removed } => {
             if !added.windows(2).all(|w| w[0].0 < w[1].0)
@@ -373,36 +482,35 @@ fn cas<B: SqlBackend>(
             set.into_iter().collect()
         }
     };
-    let uploads = uploaded
-        .iter()
-        .chain([&token])
-        .filter_map(|u| proof(store, session_ref.0, u).ok())
-        .collect();
     let head = Head {
         seq,
         token_object_id: Some(token.object_id),
         token_digest: Some(Hex(header.0.token_blob_b3)),
         header_hash: Some(Hex(header.0.hash().map_err(storage_error)?)),
     };
-    let effects = decide::session_cas(
-        store,
-        decide::Cas {
-            session_ref: session_ref.0,
-            writer,
-            expected_seq,
-            head: head.clone(),
-            set,
-            set_digest: new_set_digest.0,
-            closure_digest: closure_digest.0,
-            uploads,
-        },
-        receipts,
-        now,
-    )?;
+    let lookup = BatchLookup::new(store, session_ref.0)?;
+    let offered: Vec<&Uploaded> = uploaded.iter().chain([&token]).collect();
+    let effects = lookup.decide_with_proofs(&offered, |uploads| {
+        decide::session_cas(
+            store,
+            decide::Cas {
+                session_ref: session_ref.0,
+                writer,
+                expected_seq,
+                head: head.clone(),
+                set: set.clone(),
+                set_digest: new_set_digest.0,
+                closure_digest: closure_digest.0,
+                uploads,
+            },
+            receipts,
+            now,
+        )
+    })?;
     if !authentic || body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0) {
         return Err(Refusal::InvalidInput);
     }
-    let token_proof = proof(store, session_ref.0, &token)?;
+    let token_proof = lookup.proof(&token)?;
     let batch = store
         .batch(token_proof.key)?
         .ok_or(Refusal::AdditionWithoutClaim)?;
@@ -547,7 +655,7 @@ fn mutate<B: SqlBackend>(
             )? {
                 return Ok(Reply::IndexDeclared);
             }
-            let p = proof(store, owner, &upload)?;
+            let p = BatchLookup::new(store, owner)?.proof(&upload)?;
             let index = Index {
                 session_ref: owner,
                 kind: match kind {
@@ -602,20 +710,18 @@ fn mutate<B: SqlBackend>(
             if serde_json::to_vec(&c).map_err(storage_error)?.len() > 512 * 1024 {
                 return Err(Refusal::InvalidInput);
             }
-            let proofs = c
-                .receipts
-                .iter()
-                .filter_map(|u| proof(store, owner, u).ok())
-                .collect::<Vec<_>>();
-            decide::index_finalize(
-                store,
-                index_id.0,
-                c.members.iter().map(|id| id.0).collect(),
-                writer,
-                &proofs,
-                receipts,
-                now,
-            )?;
+            let offered: Vec<&Uploaded> = c.receipts.iter().collect();
+            BatchLookup::new(store, owner)?.decide_with_proofs(&offered, |proofs| {
+                decide::index_finalize(
+                    store,
+                    index_id.0,
+                    c.members.iter().map(|id| id.0).collect(),
+                    writer,
+                    &proofs,
+                    receipts,
+                    now,
+                )
+            })?;
             if let Some(old) = load::<_, Chunk>(
                 rows,
                 "SELECT payload FROM v3_session_index_chunks WHERE index_id=? AND chunk=?",
@@ -670,20 +776,20 @@ fn mutate<B: SqlBackend>(
             if members.len() != m.count as usize || idset::content_digest(&members) != m.digest.0 {
                 return Err(Refusal::SetDigestMismatch);
             }
-            let proofs = chunks
-                .iter()
-                .flat_map(|c| &c.receipts)
-                .filter_map(|u| proof(store, owner, u).ok())
-                .collect::<Vec<_>>();
-            store.apply(&decide::index_finalize(
-                store,
-                index_id.0,
-                members.clone(),
-                writer,
-                &proofs,
-                receipts,
-                now,
-            )?)?;
+            let offered: Vec<&Uploaded> = chunks.iter().flat_map(|c| &c.receipts).collect();
+            let effects =
+                BatchLookup::new(store, owner)?.decide_with_proofs(&offered, |proofs| {
+                    decide::index_finalize(
+                        store,
+                        index_id.0,
+                        members.clone(),
+                        writer,
+                        &proofs,
+                        receipts,
+                        now,
+                    )
+                })?;
+            store.apply(&effects)?;
             m.finalized = true;
             exec(
                 rows,

@@ -35,6 +35,8 @@ mod pin_renewal;
 mod request_history;
 #[path = "v3_cost/roster_reads.rs"]
 mod roster_reads;
+#[path = "v3_cost/session_receipts.rs"]
+mod session_receipts;
 
 const WIRE: u64 = 64;
 const FLOOR_INDEX_WRITES: u64 = 2;
