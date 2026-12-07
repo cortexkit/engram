@@ -299,10 +299,7 @@ fn seal(
             receiver_box: receiver,
         };
         let limit = state.hub_cuts.seal_size_limit();
-        if let Some(size) = store
-            .estimate_hub_move(identity, &items)
-            .map_err(storage)?
-            .filter(|&size| size > limit)
+        if let Some(size) = estimate_hub_move(store, identity, &items)?.filter(|&size| size > limit)
         {
             return Err(move_too_large(size, limit));
         }
@@ -314,6 +311,28 @@ fn seal(
         }
         seal_reply(store, sealed)
     })
+}
+
+/// The hub store bytes a move would occupy, from the record index alone, so a
+/// move that can never fit is refused before the seal reads every payload.
+fn estimate_hub_move(
+    store: &EngramStore,
+    identity: CutIdentity,
+    items: &[CutItem],
+) -> Result<Option<u64>> {
+    let Some(ranges) = store.hub_move_source_ranges(items).map_err(storage)? else {
+        return Ok(None);
+    };
+    let indexed = ranges
+        .into_iter()
+        .enumerate()
+        .map(|(index, (item, range))| crate::hub_cut_jobs::manifest_item(range, index, &item))
+        .collect();
+    let manifest = engram_core::hub_cut::Manifest::new(identity, indexed);
+    Ok(manifest
+        .encode()
+        .ok()
+        .map(|encoded| manifest.estimated_store_bytes(encoded.len() as u64)))
 }
 
 fn move_too_large(size: u64, limit: u64) -> Value {

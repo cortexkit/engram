@@ -395,9 +395,32 @@ fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<Manifes
             let range = store
                 .verify_hub_source_range(row, item)?
                 .ok_or(UploadStop::Failed("cut_range_not_local"))?;
-            Ok(range.into_manifest_item(index, item))
+            Ok(manifest_item(range, index, item))
         })
         .collect()
+}
+
+/// The manifest row for one cut item, from its verified source range.
+pub(crate) fn manifest_item(
+    range: engram_store::HubSourceRange,
+    index: usize,
+    item: &engram_core::cut::CutItem,
+) -> ManifestItem {
+    ManifestItem {
+        digest: item.digest,
+        end_offset: item.end_offset,
+        floor: range.floor,
+        index,
+        midstate: engram_core::hub_cut::Midstate {
+            chaining: range.chaining,
+            tail: range.tail,
+        },
+        plain_length: item.end_offset - range.floor,
+        records: range.records,
+        seq_head: range.seq_head,
+        session_ref: item.session_ref,
+        stream: item.stream.clone(),
+    }
 }
 
 async fn write_object(

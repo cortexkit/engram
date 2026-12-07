@@ -615,11 +615,7 @@ impl EngramStore {
     }
 }
 
-use engram_core::{
-    cut::CutItem,
-    hub_cut::{CutIdentity, Manifest, ManifestItem, Midstate},
-    session_index::RunningSha256,
-};
+use engram_core::{cut::CutItem, session_index::RunningSha256};
 
 /// A held source range: its floor and the SHA-256 midstate there, the
 /// `(seq, end)` boundary of every record above the floor, and, for a page
@@ -634,26 +630,6 @@ pub struct HubSourceRange {
     pub records: Vec<(u64, u64)>,
     pub seq_head: u64,
     pub bytes: Vec<u8>,
-}
-
-impl HubSourceRange {
-    pub fn into_manifest_item(self, index: usize, item: &CutItem) -> ManifestItem {
-        ManifestItem {
-            digest: item.digest,
-            end_offset: item.end_offset,
-            floor: self.floor,
-            index,
-            midstate: Midstate {
-                chaining: self.chaining,
-                tail: self.tail,
-            },
-            plain_length: item.end_offset - self.floor,
-            records: self.records,
-            seq_head: self.seq_head,
-            session_ref: item.session_ref,
-            stream: item.stream.clone(),
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1202,14 +1178,15 @@ impl EngramStore {
         self.seal_cut_on_route(id, items, author, Some(receiver))
     }
 
-    /// Estimate storage before the seal's retained-payload walk. Use one read
-    /// snapshot for floors, heads and record boundaries. An incomplete or stale
-    /// request has no estimate; the ordinary seal checks report its refusal.
-    pub fn estimate_hub_move(
+    /// Read each item's source range from the record index, without walking
+    /// retained payloads, so the caller can size a hub move before sealing it.
+    /// One read snapshot covers floors, heads and record boundaries. Items come
+    /// back in manifest order (by session, then stream). An incomplete or stale
+    /// request yields `None`; the ordinary seal checks report its refusal.
+    pub fn hub_move_source_ranges(
         &self,
-        identity: CutIdentity,
         items: &[CutItem],
-    ) -> Result<Option<u64>, EngramStoreError> {
+    ) -> Result<Option<Vec<(CutItem, HubSourceRange)>>, EngramStoreError> {
         self.inner
             .with_read(|conn| {
                 let sessions: BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
@@ -1226,8 +1203,8 @@ impl EngramStore {
                 }
                 let mut sorted: Vec<_> = items.iter().collect();
                 sorted.sort_by(|a, b| (a.session_ref, &a.stream).cmp(&(b.session_ref, &b.stream)));
-                let mut indexed = Vec::with_capacity(items.len());
-                for (index, item) in sorted.into_iter().enumerate() {
+                let mut ranges = Vec::with_capacity(items.len());
+                for item in sorted {
                     if stream_end(conn, item)?.unwrap_or(0) != item.end_offset {
                         return Ok(None);
                     }
@@ -1236,13 +1213,9 @@ impl EngramStore {
                     else {
                         return Ok(None);
                     };
-                    indexed.push(range.into_manifest_item(index, item));
+                    ranges.push((item.clone(), range));
                 }
-                let manifest = Manifest::new(identity, indexed);
-                Ok(manifest
-                    .encode()
-                    .ok()
-                    .map(|encoded| manifest.estimated_store_bytes(encoded.len() as u64)))
+                Ok(Some(ranges))
             })
             .map_err(Into::into)
     }
