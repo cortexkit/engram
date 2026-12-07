@@ -259,7 +259,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-fn assert_page_sql_rows(fixture: &impl Fn(Value) -> Value, expected: u64) {
+pub(super) fn assert_page_sql_rows(fixture: &impl Fn(Value) -> Value, expected: u64) {
     let trace = fixture(json!({"action": "trace"}));
     let scans: Vec<_> = trace["reads_by_statement_calls_rows"]
         .as_object()

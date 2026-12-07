@@ -233,6 +233,7 @@ pub(crate) struct EngramState {
     pub(crate) verify_cloud_override: std::sync::Mutex<Option<Arc<dyn CloudObjectReader>>>,
     pub(crate) health_cache: std::sync::RwLock<HealthSnapshot>,
     pub(crate) backup_usage_cache: crate::backup_app::UsageCache,
+    pub(crate) backup_browse_cache: crate::backup_app::BrowseCache,
     /// Monotonic process-start time. Tokio's clock keeps this instant
     /// controllable by paused-time tests without consulting wall time.
     pub(crate) process_started_at: tokio::time::Instant,
@@ -348,6 +349,7 @@ impl Default for EngramState {
             verify_cloud_override: Default::default(),
             health_cache: std::sync::RwLock::new(HealthSnapshot::default()),
             backup_usage_cache: Default::default(),
+            backup_browse_cache: Default::default(),
             process_started_at: tokio::time::Instant::now(),
             capture_failure_gate: std::sync::RwLock::new(
                 CaptureFailureGateEvaluation::NotEvaluated,

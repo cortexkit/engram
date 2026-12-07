@@ -26,7 +26,8 @@ pub(super) struct Generation {
     pub(super) device: [u8; 16],
     pub(super) rank: u64,
     #[serde(deserialize_with = "hex_id")]
-    manifest_id: [u8; 16],
+    pub(super) manifest_id: [u8; 16],
+    pub(super) commit_hash: Option<Value>,
     pub(super) captured_at: u64,
     pub(super) state: GenerationState,
     object_count: Option<u64>,

@@ -2,10 +2,12 @@ use crate::{store_error, EngramState};
 use engram_store::EngramStore;
 use serde_json::{json, Value};
 
+mod browse;
 mod computers;
 mod list;
 mod overview;
 mod usage;
+pub(crate) use browse::BrowseCache;
 pub(crate) use usage::UsageReading;
 pub(crate) use usage::{UsageCache, UsageObserver};
 
