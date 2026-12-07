@@ -185,6 +185,7 @@ capture-hold call, `capture_hold.rs`).
   skipped non-regular entries. Files up to 1 MiB are concatenated into packs
   (sealed `Slab` objects named by slices, hot and cold packed separately;
   `filetree_pack.rs`, `FILETREE_PACKING.md`); larger files use CDC chunks.
+  Filetree and repo capture skip and report plain files larger than 2 GiB.
   Everything is zstd-compressed and sealed.
 - *WholeDb*: SQLite online-backup snapshot into private staging, integrity
   check, then CDC. The plaintext snapshot is deleted before return.
