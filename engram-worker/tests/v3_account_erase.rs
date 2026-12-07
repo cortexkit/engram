@@ -1,0 +1,489 @@
+//! Account service orders use a named binding to the real local Worker.
+use ed25519_dalek::SigningKey;
+use engram_core::{
+    client_ops::PublishClaim,
+    cloud::{
+        sync::device_pseudonym,
+        v3::{claim::*, publish_wire, session::Hex},
+    },
+    control::{self, RecordBody},
+    envelope::{self, Encoding, ObjectContext, ObjectType},
+    ulid,
+};
+use engram_worker_harness::{
+    self as runtime, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
+};
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CLOCK: &str = "x-engram-test-now-ms";
+const HOUR: u64 = 3_600_000;
+const UPLOAD_WINDOW: u64 = 180_000;
+const ACCOUNT: [u8; 16] = [0x73; 16];
+const DELETE: [u8; 16] = [0x72; 16];
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn expect(reply: HttpResponse, status: u16) -> Value {
+    assert_eq!(reply.status, status, "{}: {}", reply.path, reply.text());
+    reply.json().unwrap_or(Value::Null)
+}
+
+fn fixture(harness: &WorkerHarness, operation: &str, body: Value, status: u16) -> Value {
+    let response = runtime::local_http_client()
+        .build()
+        .unwrap()
+        .post(format!(
+            "{}/__account-erase-test/{operation}",
+            harness.base_url()
+        ))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .unwrap();
+    let actual = response.status().as_u16();
+    let text = response.text().unwrap();
+    assert_eq!(actual, status, "{operation}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+fn order(account: [u8; 16], deletion: [u8; 16]) -> Value {
+    json!({"account_id":ulid::encode(account), "deletion_id":ulid::encode(deletion)})
+}
+
+fn start() -> Option<WorkerHarness> {
+    let wrangler = runtime::runtime_or_skip()?;
+    Some(
+        WorkerHarness::start_with_bindings(
+            wrangler,
+            &[],
+            runtime::HarnessBindings {
+                cloud_plane_version: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    )
+}
+
+fn mark(harness: &WorkerHarness, marker: &str) {
+    std::fs::write(harness.persist_dir().join(marker), "").unwrap();
+}
+
+struct Account {
+    client: WorkerClient,
+    genesis: Value,
+    head: [u8; 32],
+}
+
+impl Account {
+    fn enroll(harness: &WorkerHarness) -> Self {
+        let mut client = harness.client_for_account(ACCOUNT).unwrap();
+        let key = SigningKey::from_bytes(&[32; 32]);
+        let device = device_pseudonym(&key.verifying_key().to_bytes());
+        let locator = [43; 32];
+        let mut wrapper = vec![0; 80];
+        wrapper[..4].copy_from_slice(b"ENGW");
+        expect(
+            client
+                .put_wrapper(&locator, &wrapper, V2Credential::AccountJwt)
+                .unwrap(),
+            200,
+        );
+        let record = control::sign_record(
+            [0; 32],
+            0,
+            &key,
+            RecordBody::Genesis {
+                account_id: ACCOUNT,
+                keyset_id: [2; 16],
+                device_pseudonym: device,
+                recovery_authority_pubkey: SigningKey::from_bytes(&[33; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                bmk_commitment: [3; 32],
+                wrapper_locator: locator,
+                ts: 1,
+            },
+        );
+        let head = control::record_hash(&record);
+        let genesis = json!({"operation":"genesis_create","account_generation":1,
+            "quota_bytes":1_000_000,"control_head":head,
+            "control_record":control::record_to_bytes(&record),"device":device});
+        expect(
+            client
+                .post_v2(ACCOUNT, "lifecycle", &genesis, V2Credential::AccountJwt)
+                .unwrap(),
+            200,
+        );
+        client.mint_worker_token(ACCOUNT, &key, head, 1).unwrap();
+        Self {
+            client,
+            genesis,
+            head,
+        }
+    }
+
+    fn publish(&self, request: publish_wire::Request, at: u64) -> publish_wire::Reply {
+        let body = serde_json::to_value(publish_wire::Envelope {
+            control_head: Hex(self.head),
+            request,
+        })
+        .unwrap();
+        serde_json::from_value(expect(
+            self.client
+                .post_v2_with_header(
+                    ACCOUNT,
+                    "publish",
+                    &body,
+                    V2Credential::WorkerToken,
+                    CLOCK,
+                    &at.to_string(),
+                )
+                .unwrap(),
+            200,
+        ))
+        .unwrap()
+    }
+
+    fn alarm(&self, at: u64) {
+        expect(
+            self.client
+                .post_v2_with_header(
+                    ACCOUNT,
+                    "test-usage?erase-alarm=1",
+                    &json!({}),
+                    V2Credential::AccountJwt,
+                    CLOCK,
+                    &at.to_string(),
+                )
+                .unwrap(),
+            200,
+        );
+    }
+
+    fn assert_deleted_routes(&self) {
+        let genesis = self
+            .client
+            .post_v2(
+                ACCOUNT,
+                "lifecycle",
+                &self.genesis,
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        assert_eq!(expect(genesis, 403)["code"], "account_deleted");
+        let device = self
+            .client
+            .get_v2(ACCOUNT, "generations", V2Credential::WorkerToken)
+            .unwrap();
+        assert_eq!(expect(device, 403)["code"], "account_deleted");
+    }
+}
+
+fn object(marker: u8) -> (PublishClaim, Vec<u8>) {
+    let wire = envelope::seal(
+        &[19; 32],
+        &ObjectContext {
+            account_id: ACCOUNT,
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            object_type: ObjectType::Chunk,
+            object_id: [marker; 16],
+            encoding: Encoding::Raw,
+        },
+        &[marker; 24],
+        &[marker; 32],
+    )
+    .unwrap();
+    (
+        PublishClaim {
+            object_id: [marker; 16],
+            object_type: ObjectType::Chunk as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        },
+        wire,
+    )
+}
+
+fn put(
+    harness: &WorkerHarness,
+    account: &Account,
+    object: &(PublishClaim, Vec<u8>),
+    header: ClaimHeader,
+) {
+    let response = runtime::local_http_client()
+        .build()
+        .unwrap()
+        .put(format!(
+            "{}/o/{}",
+            harness.base_url(),
+            runtime::hex(&object.0.object_id)
+        ))
+        .bearer_auth(account.client.worker_token().unwrap())
+        .header(CLAIM_HEADER, header.encode())
+        .body(object.1.clone())
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+}
+
+#[test]
+fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
+    let Some(mut harness) = start() else { return };
+    use publish_wire::{Reply, Request};
+    mark(&harness, "account-erase-test");
+    mark(&harness, "account-state-enabled");
+    harness.restart().unwrap();
+    let account = Account::enroll(&harness);
+    let erase = order(ACCOUNT, DELETE);
+    let disabled = fixture(&harness, "erase", erase.clone(), 409);
+    assert_eq!(disabled["code"], "account_erase_not_enabled");
+    expect(account.client.state(ACCOUNT).unwrap(), 200);
+
+    mark(&harness, "account-erase-enabled");
+    harness.restart().unwrap();
+    for path in [
+        "/internal/account-erase".to_owned(),
+        format!("/a/{}/account-erase", runtime::hex(&ACCOUNT)),
+    ] {
+        let public = runtime::local_http_client()
+            .build()
+            .unwrap()
+            .post(format!("{}{path}", harness.base_url()))
+            .bearer_auth(account.client.account_jwt())
+            .body(erase.to_string())
+            .send()
+            .unwrap();
+        assert_eq!(public.status(), 404, "{path}: {}", public.text().unwrap());
+    }
+    let unknown_order = order([0x71; 16], DELETE);
+    let before_unknown = now();
+    let unknown = fixture(&harness, "erase", unknown_order.clone(), 200);
+    assert_eq!(unknown["state"], "erased");
+    assert!((before_unknown..=now()).contains(&unknown["erased_at_ms"].as_u64().unwrap()));
+    assert_eq!(fixture(&harness, "erase", unknown_order, 200), unknown);
+    let mut invalid = erase.clone();
+    invalid["orgs"] = json!(["not-an-organization-id"]);
+    assert_eq!(
+        fixture(&harness, "erase", invalid, 409)["code"],
+        "invalid_account_erase_order"
+    );
+
+    expect(
+        account
+            .client
+            .post_v2(
+                ACCOUNT,
+                "test-v3?quiet_wipe=1",
+                &json!({"operation":"manual_alarms","paused":true}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap(),
+        200,
+    );
+    let received = json!({"account":ulid::encode(ACCOUNT)});
+    let initial_drain = now() + HOUR;
+    expect(
+        account
+            .client
+            .post_v2(
+                ACCOUNT,
+                "test-usage?quiet=1",
+                &json!({"op":"drain","now":initial_drain}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap(),
+        200,
+    );
+    let sent = fixture(&harness, "received", received.clone(), 200);
+    for property in ["batches", "accountStates"] {
+        assert!(!sent[property].as_array().unwrap().is_empty(), "{sent}");
+    }
+
+    let objects = [object(0x20), object(0x21)];
+    let claims = objects.iter().map(|o| o.0.clone()).collect::<Vec<_>>();
+    let pub_id = Hex([0x13; 16]);
+    let claim_at = initial_drain + HOUR;
+    account.publish(
+        Request::Reserve {
+            pub_id,
+            bytes: claims.iter().map(|c| c.wire_len).sum(),
+            expires_at: claim_at + 600_000,
+            sources: vec![],
+        },
+        claim_at,
+    );
+    let Reply::Claimed {
+        batch_id,
+        expires_at,
+        receipts,
+    } = account.publish(
+        Request::ClaimBatch {
+            pub_id,
+            batch_seq: 0,
+            claims,
+        },
+        claim_at,
+    )
+    else {
+        panic!("expected a claim reply")
+    };
+    let header = |index: usize| ClaimHeader {
+        batch_id: batch_id.0,
+        object_type: objects[index].0.object_type,
+        wire_len: objects[index].0.wire_len,
+        wire_b3: objects[index].0.wire_b3,
+        expires_at,
+        mac: receipts[index].0,
+    };
+    put(&harness, &account, &objects[0], header(0));
+    let prefix = json!({"prefix":format!("{}/", runtime::hex(&ACCOUNT))});
+    assert_eq!(
+        fixture(&harness, "bucket", prefix.clone(), 200)["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let erasing = json!({"state":"erasing"});
+    let other_id = order(ACCOUNT, [0x77; 16]);
+    let accepted_before = now();
+    let mut with_orgs = erase.clone();
+    with_orgs["orgs"] = json!([ulid::encode([0x34; 16])]);
+    assert_eq!(fixture(&harness, "erase", with_orgs, 200), erasing);
+    assert_eq!(fixture(&harness, "erase", erase.clone(), 200), erasing);
+    assert_eq!(fixture(&harness, "erase", other_id.clone(), 200), erasing);
+    account.assert_deleted_routes();
+
+    account.alarm(accepted_before);
+    assert_eq!(
+        fixture(&harness, "bucket", prefix.clone(), 200)["keys"],
+        json!([])
+    );
+    // The edge is stateless: a claim and token minted before the order can
+    // still land bytes after both admission closed and the first pass ran.
+    put(&harness, &account, &objects[1], header(1));
+    assert_eq!(
+        fixture(&harness, "bucket", prefix.clone(), 200)["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    account.alarm(expires_at + UPLOAD_WINDOW - 1);
+    assert_eq!(fixture(&harness, "erase", erase.clone(), 200), erasing);
+    assert_eq!(
+        fixture(&harness, "bucket", prefix.clone(), 200)["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut erased = erasing;
+    for _ in 0..10 {
+        account.alarm(expires_at + UPLOAD_WINDOW + 1);
+        erased = fixture(&harness, "erase", erase.clone(), 200);
+        if erased["state"] == "erased" {
+            break;
+        }
+    }
+    assert_eq!(erased["state"], "erased");
+    let erased_at = erased["erased_at_ms"].as_u64().unwrap();
+    assert!((accepted_before..=now()).contains(&erased_at));
+    assert_eq!(
+        fixture(&harness, "bucket", prefix, 200),
+        json!({"keys":[], "truncated":false})
+    );
+    assert_eq!(fixture(&harness, "received", received, 200), sent);
+
+    harness.with_worker_stopped(|dir| {
+        let (db, _) = runtime::open_account_do(dir, ACCOUNT)?;
+        let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3) IN ('v2_','v3_')").unwrap();
+        let tables = query.query_map([], |row| row.get::<_, String>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>();
+        for required in ["v2_registers", "v2_wrappers", "v3_claim_batches", "v2_usage_open"] {
+            assert!(tables.iter().any(|name| name == required), "missing table {required}");
+        }
+        for table in tables {
+            let rows: i64 = db.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| row.get(0)).unwrap();
+            assert_eq!(rows, 0, "{table} survived the erase");
+        }
+        let tombstone: (String, i64, i64) = db.query_row(
+            "SELECT deletion_id, accepted_at_ms, erased_at_ms FROM account_erase", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(tombstone.0, ulid::encode(DELETE));
+        assert!((accepted_before..=erased_at).contains(&u64::try_from(tombstone.1).unwrap()));
+        assert_eq!(u64::try_from(tombstone.2).unwrap(), erased_at);
+        Ok(())
+    }).unwrap();
+    assert_eq!(fixture(&harness, "erase", erase, 200), erased);
+    assert_eq!(fixture(&harness, "erase", other_id, 200), erased);
+    account.assert_deleted_routes();
+}
+
+#[test]
+fn deployed_worker_reads_and_writes_the_new_workers_database() {
+    if std::env::var_os("ENGRAM_TEST_ROLLBACK_WORKER_BUILD").is_none() {
+        eprintln!("skipped: supply the build/ directory of the deployed Worker via ENGRAM_TEST_ROLLBACK_WORKER_BUILD");
+        return;
+    }
+    let Some(mut harness) = start() else { return };
+    let account = Account::enroll(&harness);
+    let before = expect(account.client.state(ACCOUNT).unwrap(), 200);
+    expect(
+        account
+            .client
+            .get_wrapper(&[43; 32], V2Credential::AccountJwt)
+            .unwrap(),
+        200,
+    );
+
+    mark(&harness, "account-erase-test-rollback");
+    harness.restart().unwrap();
+    let old = expect(account.client.state(ACCOUNT).unwrap(), 200);
+    assert_eq!(old["used_bytes"], before["used_bytes"]);
+    let mut another_wrapper = vec![1; 81];
+    another_wrapper[..4].copy_from_slice(b"ENGW");
+    let locator = [44; 32];
+    let mut request = runtime::local_http_client()
+        .build()
+        .unwrap()
+        .put(format!(
+            "{}/wrapper/{}",
+            harness.base_url(),
+            runtime::hex(&locator)
+        ))
+        .bearer_auth(account.client.worker_token().unwrap());
+    for (name, value) in runtime::signed_wrapper_headers(
+        ACCOUNT,
+        &SigningKey::from_bytes(&[32; 32]),
+        &locator,
+        &another_wrapper,
+        1,
+    ) {
+        request = request.header(name, value);
+    }
+    let uploaded = request.body(another_wrapper).send().unwrap();
+    assert_eq!(uploaded.status(), 200, "{}", uploaded.text().unwrap());
+    let written = expect(account.client.state(ACCOUNT).unwrap(), 200);
+    assert_eq!(
+        written["used_bytes"].as_u64().unwrap(),
+        old["used_bytes"].as_u64().unwrap() + 81
+    );
+
+    std::fs::remove_file(harness.persist_dir().join("account-erase-test-rollback")).unwrap();
+    harness.restart().unwrap();
+    assert_eq!(
+        expect(account.client.state(ACCOUNT).unwrap(), 200)["used_bytes"],
+        written["used_bytes"]
+    );
+}

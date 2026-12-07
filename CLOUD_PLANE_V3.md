@@ -648,6 +648,18 @@ and wrapper rows, not deleted object-row bookkeeping. See
 [`follow-up`](engram-worker/src/purge_lifecycle.rs#L472-L600). Neither path
 calls a session DO.
 
+Account-service erasure uses the same resumable object and row cleanup, but
+discards unsent usage instead of waiting for the ledger to acknowledge it. It
+leaves a permanent refusal record outside the tables that purge wipes. It is
+not a signed lifecycle act. The account service calls
+`ERASE_ENGRAM.erase({account_id, deletion_id, orgs})` (`AccountErase` entrypoint).
+Engram validates organization IDs but stores no organization data. Retries
+report `erasing` or the original `erased_at_ms`. `ENGRAM_ACCOUNT_ERASE`
+stays off until the account service verifies the end-to-end deletion flow on
+a throwaway account. Pre-erase Worker builds can still open the
+database while the switch is off, but cannot enforce the refusal record;
+do not roll back to those builds after accepting erase orders.
+
 ## Metering and operational state
 
 The four product resources remain `stored_live_byte_hours`, `uploaded_bytes`,

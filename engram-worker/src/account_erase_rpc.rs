@@ -1,0 +1,95 @@
+use serde::{Deserialize, Serialize};
+use worker::Env;
+
+pub(crate) const PATH: &str = "/internal/account-erase";
+
+pub(crate) fn enabled(env: &Env) -> bool {
+    env.var("ENGRAM_ACCOUNT_ERASE")
+        .is_ok_and(|value| value.to_string() == "1")
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Order {
+    pub account_id: String,
+    pub deletion_id: String,
+    #[serde(default)]
+    orgs: Vec<String>,
+}
+
+impl Order {
+    pub fn account_hex(&self) -> Option<String> {
+        if self.account_id.len() != 26
+            || engram_core::ulid::decode(&self.deletion_id).is_none()
+            || self
+                .orgs
+                .iter()
+                .any(|id| engram_core::ulid::decode(id).is_none())
+        {
+            return None;
+        }
+        crate::auth::account_hex_from_sub(&self.account_id)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Reply {
+    Erasing,
+    Erased { erased_at_ms: u64 },
+}
+
+#[cfg(target_arch = "wasm32")]
+mod bridge {
+    use super::*;
+    use wasm_bindgen::{prelude::wasm_bindgen, JsValue};
+    use worker::js_sys::{Error as JsError, Promise, JSON};
+    use worker::wasm_bindgen_futures::future_to_promise;
+    use worker::{Method, Request, RequestInit, Result};
+
+    // worker-build attaches free functions to the default entrypoint. A static
+    // method on an unexported bridge class is reachable only from our JS shim.
+    #[wasm_bindgen]
+    pub struct AccountEraseRpc {}
+
+    #[wasm_bindgen]
+    impl AccountEraseRpc {
+        pub fn erase(order: JsValue, env: Env) -> Promise {
+            future_to_promise(async move {
+                if !enabled(&env) {
+                    let error = JsError::new("account_erase_not_enabled");
+                    error.set_name("AccountEraseNotEnabled");
+                    return Err(error.into());
+                }
+                let invalid = || JsError::new("invalid_account_erase_order");
+                let order: Order = serde_json::from_str(
+                    &JSON::stringify(&order)?.as_string().ok_or_else(invalid)?,
+                )
+                .map_err(|_| invalid())?;
+                let account = order.account_hex().ok_or_else(invalid)?;
+                let response = dispatch(&order, &account, &env)
+                    .await
+                    .map_err(|error| JsError::new(&error.to_string()))?;
+                JSON::parse(&response)
+            })
+        }
+    }
+
+    async fn dispatch(order: &Order, account: &str, env: &Env) -> Result<String> {
+        let stub = env
+            .durable_object("ENGRAM_ACCOUNT")?
+            .id_from_name(account)?
+            .get_stub()?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_body(Some(serde_json::to_string(order)?.into()));
+        let request = Request::new_with_init(&format!("https://do{PATH}"), &init)?;
+        let mut response = stub.fetch_with_request(request).await?;
+        if response.status_code() != 200 {
+            return Err(worker::Error::RustError(format!(
+                "account erase DO answered {}",
+                response.status_code()
+            )));
+        }
+        response.text().await
+    }
+}

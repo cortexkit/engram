@@ -14,6 +14,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     // A late page must re-read purge authority before listing or deleting the
     // account prefix, not only after its R2 awaits have already removed bytes.
     let _continuation = account_do.purge_finish_writer.lock().await;
+    match account_do.is_account_deleted() {
+        Ok(true) => return Some(typed_error(403, "account_deleted")),
+        Err(error) => return Some(Err(error)),
+        Ok(false) => {}
+    }
     let registers = match rows.registers() {
         Ok(registers) => registers,
         Err(error) => return Some(crate::internal_error("purge", &error)),
