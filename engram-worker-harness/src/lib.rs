@@ -3077,7 +3077,9 @@ version = "0.2.126"
         let derived = derive_dev_config(&text, &manifest_dir, snapshot).unwrap();
         assert!(!declares_build(&derived), "{derived}");
         assert!(!derived.contains("worker-build"), "{derived}");
-        let main = snapshot.join("build/worker/shim.mjs");
+        // `main` is the checked-in entry module that re-exports the generated
+        // shim and adds the named account-erase entrypoint.
+        let main = snapshot.join("entrypoint.mjs");
         assert!(
             derived.contains(&format!("main = \"{}\"\n", main.display())),
             "{derived}"
