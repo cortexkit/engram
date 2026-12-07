@@ -34,6 +34,8 @@ worker_runtime_skips() {
     cloud::lease_tests::lease_landed_renew_response_loss_reads_back_without_duplicate \
     cloud::lease_tests::lease_unlanded_mutation_stops_after_one_resend \
     cloud::lease_tests::lease_unlanded_renew_request_loss_reads_back_then_resends_once \
+    hub_cut_jobs::takeover::restore::tests::pruned_cloud_prefix_can_be_archived_and_restored_real_worker \
+    hub_cut_jobs::tests::real_nats::pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats \
     session::device_lease::tests::claim_refusal_clears_cached_device_term \
     session::device_lease::tests::clock_step_reacquires_and_extends_a_still_live_term \
     session::device_lease::tests::index_refusal_clears_cached_device_term \
@@ -92,6 +94,7 @@ nats_runtime_skips() {
     hub_cut_jobs::tests::real_nats::hub_upload_reports_stream_message_size_limit_distinctly_from_store_full \
     hub_cut_jobs::tests::real_nats::losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
     hub_cut_jobs::tests::real_nats::many_one_byte_streams_fit_in_a_partly_filled_hub \
+    hub_cut_jobs::tests::real_nats::pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats \
     hub_cut_jobs::tests::real_nats::retried_hub_delete_succeeds_on_a_new_empty_hub \
     hub_cut_jobs::tests::real_nats::three_frame_streams_round_trip_and_abort_and_release_reclaim_objects \
     hub_objects::tests::nats::a_large_object_download_requests_only_one_chunk_per_poll \

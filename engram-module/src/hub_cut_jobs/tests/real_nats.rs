@@ -238,6 +238,142 @@ async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() 
     }
 }
 
+#[test]
+fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() {
+    use crate::test_support::*;
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(FoldedSource {
+        worker,
+        path,
+        source,
+        target,
+        item,
+        bytes,
+        closed_slab,
+    }) = folded_source()
+    else {
+        return;
+    };
+    let store = source.store.as_ref().unwrap();
+    let ks = source.enrollment().unwrap();
+    store
+        .declare_session_checkpoint(SESSION, A, 900_000, item.end_offset, 3)
+        .unwrap();
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    source.settings.test_worker_url(&proxy.url());
+    assert_eq!(
+        seal(&source, ID, std::slice::from_ref(&item)).unwrap()["state"],
+        "pending"
+    );
+    assert!(proxy.take_requests().is_empty(), "the seal must be local");
+    assert!(
+        matches!(store.request_session_trim(SESSION, A, 900_000, 3), Err(engram_store::EngramStoreError::Conflict(error)) if error.reason == "trim_cut_reserved")
+    );
+    let (account_db, _) =
+        engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id).unwrap();
+    assert!(crate::fold_scale_worker::stored_closure(&account_db, SESSION).contains(&closed_slab));
+    assert!(target.get_object(&closed_slab).unwrap().is_some());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (federation, access) = runtime.block_on(async {
+        let (federation, client, _) = ready().await;
+        (federation, NatsAccess(NatsHubObjects::direct(client)))
+    });
+    let mut driver = Driver {
+        source_state: Some(Arc::clone(&source)),
+        ..Driver::default()
+    };
+    let marker = crate::hex16(&closed_slab);
+    proxy.set_refusal(Some(Box::new(move |request| {
+        request.method == "GET" && request.path.contains(&marker)
+    })));
+    runtime.block_on(driver.tick(store, &access)).unwrap();
+    assert!(proxy.take_requests().iter().any(|request| request.refused));
+    assert_eq!(source_status(store, ID).unwrap()["state"], "pending");
+    assert!(
+        !store.hub_source_upload_ready(ID).unwrap(),
+        "old tokens must be cleaned before retrying"
+    );
+    proxy.set_refusal(None);
+    runtime.block_on(driver.tick(store, &access)).unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["state"], "sealed", "{status}");
+    let page = read(&source, ID, A, 17, FRAME_PLAIN_LEN);
+    assert_eq!(
+        page["bytes"],
+        crate::hex_bytes(&bytes[17..17 + FRAME_PLAIN_LEN])
+    );
+    assert_eq!(page["digest"], crate::hex_bytes(&item.digest));
+    assert_eq!(store.session_wal_held_range(SESSION).unwrap(), Some((4, 4)));
+
+    // The final index digest still matches, but the cloud record must also
+    // reach the indexed midstate at each intermediate boundary.
+    let index = db(&ceremony_test_storage_descriptor(&path));
+    let chaining: Vec<u8> = index
+        .query_row(
+            "SELECT sha_chaining FROM session_record_index WHERE session_ref=?1 AND seq=1",
+            [SESSION],
+            |row| row.get(0),
+        )
+        .unwrap();
+    index.execute("UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=1", [SESSION]).unwrap();
+    let mismatch_cut = [0x39; 16];
+    seal(&source, mismatch_cut, std::slice::from_ref(&item)).unwrap();
+    runtime.block_on(driver.tick(store, &access)).unwrap();
+    assert_eq!(
+        source_status(store, mismatch_cut).unwrap()["failure"]["code"],
+        "cut_digest_mismatch"
+    );
+    assert_eq!(session_door::execute(&source, A, "session.read", &json!({"cutId":crate::hex16(&ID),"sessionRef":crate::hex16(&SESSION),"fromOffset":0,"limit":3})).unwrap_err()["error"], "cut_digest_mismatch");
+    index
+        .execute(
+            "UPDATE session_record_index SET sha_chaining=?2 WHERE session_ref=?1 AND seq=1",
+            rusqlite::params![SESSION, chaining],
+        )
+        .unwrap();
+    drop(index);
+
+    let offer = json!({"cutId":crate::hex16(&ID),"author":crate::hex16(&AUTHOR),"manifestSha256":status["manifestSha256"],"sealedKey":status["sealedKey"]});
+    let (receiver_dir, _, receiver) = setup();
+    let receiver_store = receiver.store.as_ref().unwrap();
+    assert_eq!(
+        command(&receiver, RECEIVER, "cut.takeover", &offer)["takeover"],
+        "in_progress"
+    );
+    runtime.block_on(async {
+        let (client, _) = federation.engram().await;
+        let receiver_access = NatsAccess(NatsHubObjects::direct(client));
+        takeover::tick(
+            &receiver,
+            receiver_store,
+            &receiver_access,
+            &receiver_dir.0,
+            |_| Ok(u64::MAX),
+        )
+        .await
+        .unwrap();
+    });
+    for (page, expected) in bytes.chunks(FRAME_PLAIN_LEN).enumerate() {
+        let reply = read(&receiver, ID, A, page * FRAME_PLAIN_LEN, expected.len());
+        assert_eq!(reply["bytes"], crate::hex_bytes(expected));
+        assert_eq!(reply["digest"], crate::hex_bytes(&item.digest));
+        assert_eq!(reply["floor"], 0);
+    }
+    drop(account_db);
+    drop(driver);
+    drop(source);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[tokio::test]
 async fn a_four_mbit_uplink_seals_a_cut_larger_than_the_ack_window() {
     let (federation, _, _) = ready().await;

@@ -842,7 +842,7 @@ impl EngramState {
                 Err(TokenReadError::Unavailable(reason)) => {
                     return Err(("cloud_unreachable".into(), reason));
                 }
-                Err(TokenReadError::Untrusted(_)) => false,
+                Err(TokenReadError::Untrusted(_) | TokenReadError::Gone(_)) => false,
             };
         if !verified {
             let _lease = session_door::VERIFY_LEASE_LANE

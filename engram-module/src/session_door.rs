@@ -204,7 +204,13 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_range_not_local",
         methods: &[READ],
-        meaning: "This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut.",
+        meaning: "The frozen history is missing from this computer's WAL and eligible cloud history; use the receiver once it has imported the cut.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_digest_mismatch",
+        methods: &[READ],
+        meaning: "A source record does not match the verified index for the frozen range; do not retry the read.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -458,7 +464,7 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_range_not_local",
         methods: &[CUT_SEAL],
-        meaning: "The local WAL cannot supply a hub cut's frozen range.",
+        meaning: "The source lacks the frozen range in both its WAL and eligible confirmed cloud history.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -1667,15 +1673,14 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         use crate::hub_cut_jobs::{self, takeover};
         return match store.hub_takeover(id).map_err(storage)? {
             Some(job) => takeover::read(store, &job, session_ref, stream, from, limit),
-            None => hub_cut_jobs::read_source(store, id, session_ref, stream, from, limit).map_err(
-                |error| {
+            None => hub_cut_jobs::read_source(state, store, id, session_ref, stream, from, limit)
+                .map_err(|error| {
                     if error["error"] == "not_found" {
                         refusal("cut_not_published")
                     } else {
                         error
                     }
-                },
-            ),
+                }),
         };
     }
     read_range(state, session_ref, stream, from, limit)

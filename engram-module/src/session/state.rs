@@ -15,7 +15,9 @@ use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 
 pub const SESSION_ARCHIVE_OBJECT_TYPE: ObjectType = ObjectType::TokenHeaderArchive;
 
+mod folded_range;
 mod replay;
+pub(crate) use folded_range::FoldedRange;
 // Some planner items are used only by tests.
 #[allow(dead_code)]
 pub mod retention;
@@ -23,6 +25,16 @@ pub mod retention;
 fn object_error(code: &str, id: &[u8; 16]) -> String {
     let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("{code}: {id}")
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FoldReadError {
+    #[error("{0}")]
+    Gone(String),
+    #[error("{0}")]
+    Mismatch(String),
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 fn open_object(
@@ -33,40 +45,45 @@ fn open_object(
     encoding: u8,
     kind: ObjectType,
     cache: Option<&super::read_cache::ReadCache>,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
+) -> Result<(Vec<u8>, Vec<u8>), FoldReadError> {
     let writer_cache = super::read_cache::writer_cache();
     let cache = cache.or(writer_cache.as_ref());
-    let cached = cache.map(|cache| cache.get(id)).transpose()?.flatten();
+    let cached = cache
+        .map(|cache| cache.get(id))
+        .transpose()
+        .map_err(FoldReadError::Unavailable)?
+        .flatten();
     let was_cached = cached.is_some();
     let wire = match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, id)) {
         Some(wire) => wire,
         None => target
             .get_object(&id)
             .map_err(|error| {
-                format!(
+                FoldReadError::Unavailable(format!(
                     "{}: {error:?}",
                     object_error("session_object_fetch_failed", &id)
-                )
+                ))
             })?
-            .ok_or_else(|| object_error("session_object_missing", &id))?,
+            .ok_or_else(|| FoldReadError::Gone(object_error("session_object_missing", &id)))?,
     };
-    let bmk = ks
-        .bmk_for_epoch(epoch)
-        .ok_or_else(|| object_error("session_key_epoch_unavailable", &id))?;
+    let bmk = ks.bmk_for_epoch(epoch).ok_or_else(|| {
+        FoldReadError::Unavailable(object_error("session_key_epoch_unavailable", &id))
+    })?;
     let context = ObjectContext {
         account_id: ks.account_id,
         keyset_id: ks.keyset_id,
         object_id: id,
         object_type: kind,
         key_epoch: epoch,
-        encoding: Encoding::from_u8(encoding)
-            .ok_or_else(|| object_error("session_encoding_invalid", &id))?,
+        encoding: Encoding::from_u8(encoding).ok_or_else(|| {
+            FoldReadError::Mismatch(object_error("session_encoding_invalid", &id))
+        })?,
     };
     let raw = envelope::open(&bmk, &context, &wire)
-        .map_err(|_| object_error("session_object_corrupt", &id))?;
+        .map_err(|_| FoldReadError::Mismatch(object_error("session_object_corrupt", &id)))?;
     if !was_cached {
         if let Some(cache) = cache {
-            cache.put(id, &wire)?;
+            cache.put(id, &wire).map_err(FoldReadError::Unavailable)?;
         }
     }
     Ok((raw, wire))
@@ -88,6 +105,16 @@ pub(crate) fn read_reference_cached(
     kind: ObjectType,
     cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<Vec<u8>, String> {
+    read_reference_classified(target, ks, reference, kind, cache).map_err(|error| error.to_string())
+}
+
+fn read_reference_classified(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &ObjRef,
+    kind: ObjectType,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<Vec<u8>, FoldReadError> {
     let (raw, wire) = open_object(
         target,
         ks,
@@ -102,7 +129,10 @@ pub(crate) fn read_reference_cached(
         || wire.len() as u64 != reference.wire_len
         || *blake3::hash(&wire).as_bytes() != reference.wire_b3
     {
-        return Err(object_error("session_object_corrupt", &reference.object_id));
+        return Err(FoldReadError::Mismatch(object_error(
+            "session_object_corrupt",
+            &reference.object_id,
+        )));
     }
     Ok(raw)
 }
@@ -133,6 +163,15 @@ pub fn read_authenticated_commit(
     reference: &CommitRef,
     cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<DecodedSessionCommit, String> {
+    read_commit_classified(target, ks, reference, cache).map_err(|error| error.to_string())
+}
+
+fn read_commit_classified(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &CommitRef,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<DecodedSessionCommit, FoldReadError> {
     let (raw, _) = open_object(
         target,
         ks,
@@ -142,22 +181,26 @@ pub fn read_authenticated_commit(
         ObjectType::Slab,
         cache,
     )?;
-    let commit = DecodedSessionCommit::decode_plaintext(&raw)
-        .map_err(|_| object_error("session_commit_malformed", &reference.object_id))?;
+    let commit = DecodedSessionCommit::decode_plaintext(&raw).map_err(|_| {
+        FoldReadError::Mismatch(object_error(
+            "session_commit_malformed",
+            &reference.object_id,
+        ))
+    })?;
     let hash = match &commit {
         DecodedSessionCommit::V1(commit) => commit.commit_hash(),
         DecodedSessionCommit::V2(commit) => commit.commit_hash(),
     }
-    .map_err(str::to_owned)?;
+    .map_err(|error| FoldReadError::Mismatch(error.to_owned()))?;
     if hash != reference.commit_hash
         || !ks.roster_devices.iter().any(|(key, _)| {
             ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| commit.verify(&key))
         })
     {
-        return Err(object_error(
+        return Err(FoldReadError::Mismatch(object_error(
             "session_commit_signature_invalid",
             &reference.object_id,
-        ));
+        )));
     }
     Ok(commit)
 }
@@ -239,16 +282,62 @@ fn read_index_with_summaries(
     level: Level,
     cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<engram_core::commit::SessionIndexV2, String> {
-    let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
-    let index = engram_core::commit::SessionIndexV2::decode(&raw)
-        .map_err(|_| object_error("session_index_malformed", &reference.object_id))?;
+    read_index_classified(target, ks, reference, level, cache).map_err(|error| error.to_string())
+}
+
+fn read_index_classified(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &ObjRef,
+    level: Level,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<engram_core::commit::SessionIndexV2, FoldReadError> {
+    let raw = read_reference_classified(target, ks, reference, ObjectType::Slab, cache)?;
+    let index = engram_core::commit::SessionIndexV2::decode(&raw).map_err(|_| {
+        FoldReadError::Mismatch(object_error(
+            "session_index_malformed",
+            &reference.object_id,
+        ))
+    })?;
     if index.level != level {
-        return Err(object_error(
+        return Err(FoldReadError::Mismatch(object_error(
             "session_index_level_invalid",
             &reference.object_id,
-        ));
+        )));
     }
     Ok(index)
+}
+
+fn visit_fold_index<E: From<FoldReadError>>(
+    target: &CloudTarget,
+    ks: &Keystore,
+    commit: &SessionCommit,
+    cache: Option<&super::read_cache::ReadCache>,
+    mut visit: impl FnMut(engram_core::commit::SessionIndexEntryV2) -> Result<(), E>,
+) -> Result<(), E> {
+    for reference in commit
+        .closed_super_indexes
+        .iter()
+        .chain(&commit.open_super_index)
+    {
+        for leaf in read_index_classified(target, ks, reference, Level::Super, cache)?.entries {
+            for entry in read_index_classified(target, ks, &leaf.obj, Level::Leaf, cache)?.entries {
+                visit(entry)?;
+            }
+        }
+    }
+    if let Some(reference) = &commit.open_leaf {
+        for entry in read_index_classified(target, ks, reference, Level::Leaf, cache)?.entries {
+            visit(entry)?;
+        }
+    }
+    Ok(())
+}
+
+impl From<FoldReadError> for String {
+    fn from(error: FoldReadError) -> Self {
+        error.to_string()
+    }
 }
 
 /// References for the token's protected union. The account protects slab
