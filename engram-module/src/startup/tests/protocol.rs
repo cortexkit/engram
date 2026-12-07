@@ -54,6 +54,7 @@ fn manifest_declares_exact_capabilities() {
     assert_eq!(
         manifest["capabilities"]["provides"],
         json!([
+            "backup/v1",
             BIND_NO_PROJECT_CAPABILITY,
             "engram-hub-cuts/v1",
             "operator-app/v1"

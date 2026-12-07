@@ -1249,6 +1249,8 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // project field in the bind identity.
     .capabilities(Some(CapabilityDeclarations {
         provides: vec![
+            // Backup and Restore is installed on this computer.
+            "backup/v1".to_string(),
             BIND_NO_PROJECT_CAPABILITY.to_string(),
             "engram-hub-cuts/v1".to_string(),
             subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
