@@ -881,6 +881,90 @@ fn pieced_retention_piece_survives_while_reused_and_unreferenced_after_last_ref(
 
 #[cfg(unix)]
 #[test]
+fn repo_child_restore_scopes_the_live_swap_and_preview() {
+    let _kdf = crate::test_support::kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "docs/\n");
+    for (path, contents) in [
+        ("topic/one", "one"),
+        ("topic/two", "two"),
+        ("sibling", "sibling backup"),
+        ("elsewhere/three", "elsewhere backup"),
+    ] {
+        let path = root.join("docs").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let docs = root.join("docs");
+    std::fs::write(docs.join("topic/one"), "changed one").unwrap();
+    std::fs::write(docs.join("topic/added"), "since capture").unwrap();
+    std::fs::write(docs.join("sibling"), "keep this file").unwrap();
+    std::fs::write(docs.join("elsewhere/three"), "keep this folder").unwrap();
+    let id = repos::entry_id(&root, "docs");
+    let request = |child, dry_run, overwrite| {
+        json!({
+            "generation": captured["generation"], "paths": [format!("{id}/{child}")],
+            "dryRun": dry_run, "overwrite": overwrite,
+        })
+    };
+    let preview = state.restore_run(&request("topic", true, false)).unwrap();
+    assert!(preview["plan"].as_array().unwrap().iter().any(|change| {
+        change["entry"] == id && change["path"] == "topic/added" && change["action"] == "delete"
+    }));
+    assert_eq!(
+        std::fs::read(docs.join("topic/added")).unwrap(),
+        b"since capture"
+    );
+    assert_eq!(
+        state
+            .restore_run(&request("topic", false, false))
+            .unwrap_err()
+            .0,
+        "would_overwrite"
+    );
+    state
+        .restore_run(&request("topic/one", false, true))
+        .unwrap();
+    assert_eq!(std::fs::read(docs.join("topic/one")).unwrap(), b"one");
+    assert_eq!(
+        std::fs::read(docs.join("topic/added")).unwrap(),
+        b"since capture"
+    );
+    state.restore_run(&request("topic", false, true)).unwrap();
+    assert!(!docs.join("topic/added").exists());
+    assert_eq!(
+        std::fs::read(docs.join("sibling")).unwrap(),
+        b"keep this file"
+    );
+    assert_eq!(
+        std::fs::read(docs.join("elsewhere/three")).unwrap(),
+        b"keep this folder"
+    );
+    assert_eq!(
+        state
+            .restore_run(&request("missing", true, false))
+            .unwrap_err()
+            .0,
+        "restore_paths_unmatched"
+    );
+    assert_eq!(
+        state
+            .restore_run(&request("topic/../sibling", true, false))
+            .unwrap_err()
+            .0,
+        "invalid_request"
+    );
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn repo_capture_original_restore_retains_modified_data_and_requires_bound_root() {
     use std::os::unix::fs::PermissionsExt;
     let _kdf_slot = crate::test_support::kdf();

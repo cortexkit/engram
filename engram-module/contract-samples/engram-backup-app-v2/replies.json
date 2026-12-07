@@ -10,6 +10,22 @@
             {
               "kind": "file",
               "name": "data.bin",
+              "restoreOptions": [
+                {
+                  "kind": "to_folder",
+                  "operation": "restore.start",
+                  "overwrites": "nothing outside that folder",
+                  "params": {
+                    "device": "00000000000000000000000000000001",
+                    "generation": 1,
+                    "paths": [
+                      "configs/tree/data.bin"
+                    ],
+                    "targetRoot": "<chosen>"
+                  },
+                  "title": "Restore to a folder"
+                }
+              ],
               "size": 96000
             }
           ],
@@ -24,9 +40,24 @@
         "result": {
           "items": [
             {
-              "kind": "file",
-              "name": "notes.txt",
-              "size": 14
+              "kind": "folder",
+              "name": "notes",
+              "restoreOptions": [
+                {
+                  "kind": "to_folder",
+                  "operation": "restore.start",
+                  "overwrites": "nothing outside that folder",
+                  "params": {
+                    "device": "00000000000000000000000000000001",
+                    "generation": 1,
+                    "paths": [
+                      "configs/tree/notes"
+                    ],
+                    "targetRoot": "<chosen>"
+                  },
+                  "title": "Restore to a folder"
+                }
+              ]
             }
           ]
         }
@@ -271,7 +302,7 @@
       "method": "export.start",
       "reply": {
         "result": {
-          "jobId": "00000000000000000000000000000003"
+          "jobId": "00000000000000000000000000000007"
         }
       }
     },
@@ -280,7 +311,7 @@
       "method": "export.start",
       "reply": {
         "result": {
-          "jobId": "00000000000000000000000000000005"
+          "jobId": "00000000000000000000000000000009"
         }
       }
     },
@@ -289,7 +320,7 @@
       "method": "export.start",
       "reply": {
         "result": {
-          "jobId": "00000000000000000000000000000004"
+          "jobId": "00000000000000000000000000000008"
         }
       }
     },
@@ -464,7 +495,7 @@
       "reply": {
         "code": "busy",
         "detail": {
-          "jobId": "00000000000000000000000000000005",
+          "jobId": "00000000000000000000000000000009",
           "message": "another engram run is already active: restore"
         },
         "message": "another engram run is already active: restore"
@@ -496,9 +527,15 @@
               },
               {
                 "action": "add",
+                "bytes": 4,
+                "entry": "configs/tree",
+                "path": "notes"
+              },
+              {
+                "action": "add",
                 "bytes": 14,
                 "entry": "configs/tree",
-                "path": "notes.txt"
+                "path": "notes/notes.txt"
               }
             ],
             "preRestoreBackup": "/example/restore-backups/00000000000000000000000000000001",
@@ -511,6 +548,164 @@
             ],
             "retainedUnconsentedData": [],
             "warnings": []
+          },
+          "startedAt": 1800000000000
+        }
+      }
+    },
+    "restore-child-file-start": {
+      "frame": "response",
+      "method": "restore.start",
+      "reply": {
+        "result": {
+          "jobId": "00000000000000000000000000000003"
+        }
+      }
+    },
+    "restore-child-file-status": {
+      "frame": "response",
+      "method": "restore.status",
+      "reply": {
+        "result": {
+          "bytesDone": 12417,
+          "bytesTotal": 12417,
+          "objectsDone": 3,
+          "objectsTotal": 3,
+          "phase": "done",
+          "result": {
+            "detail": "restored; §9 journal in the module store",
+            "generation": 1,
+            "origin": {
+              "author": "00000000000000000000000000000001",
+              "thisMachine": true
+            },
+            "paths": [
+              "configs/tree/data.bin"
+            ],
+            "plan": [
+              {
+                "action": "add",
+                "bytes": 96000,
+                "entry": "configs/tree",
+                "path": "data.bin"
+              }
+            ],
+            "preRestoreBackup": "/example/restore-backups/00000000000000000000000000000001",
+            "preRestoreBackups": {
+              "configs/tree/data.bin": "/example/restore-backups/00000000000000000000000000000001"
+            },
+            "report": [],
+            "restored": [
+              "configs/tree/data.bin"
+            ],
+            "retainedUnconsentedData": [],
+            "warnings": []
+          },
+          "startedAt": 1800000000000
+        }
+      }
+    },
+    "restore-child-folder-start": {
+      "frame": "response",
+      "method": "restore.start",
+      "reply": {
+        "result": {
+          "jobId": "00000000000000000000000000000004"
+        }
+      }
+    },
+    "restore-child-folder-status": {
+      "frame": "response",
+      "method": "restore.status",
+      "reply": {
+        "result": {
+          "bytesDone": 12417,
+          "bytesTotal": 12417,
+          "objectsDone": 3,
+          "objectsTotal": 3,
+          "phase": "done",
+          "result": {
+            "detail": "restored; §9 journal in the module store",
+            "generation": 1,
+            "origin": {
+              "author": "00000000000000000000000000000001",
+              "thisMachine": true
+            },
+            "paths": [
+              "configs/tree/notes"
+            ],
+            "plan": [
+              {
+                "action": "add",
+                "bytes": 14,
+                "entry": "configs/tree",
+                "path": "notes/notes.txt"
+              }
+            ],
+            "preRestoreBackup": "/example/restore-backups/00000000000000000000000000000001",
+            "preRestoreBackups": {
+              "configs/tree/notes": "/example/restore-backups/00000000000000000000000000000001"
+            },
+            "report": [],
+            "restored": [
+              "configs/tree/notes"
+            ],
+            "retainedUnconsentedData": [],
+            "warnings": []
+          },
+          "startedAt": 1800000000000
+        }
+      }
+    },
+    "restore-child-hostile-start": {
+      "frame": "response",
+      "method": "restore.start",
+      "reply": {
+        "result": {
+          "jobId": "00000000000000000000000000000006"
+        }
+      }
+    },
+    "restore-child-hostile-status": {
+      "frame": "response",
+      "method": "restore.status",
+      "reply": {
+        "result": {
+          "bytesDone": 0,
+          "objectsDone": 0,
+          "phase": "failed",
+          "refusal": {
+            "code": "invalid_request",
+            "detail": {
+              "message": "unsafe restore child path: \"notes/../data.bin\""
+            }
+          },
+          "startedAt": 1800000000000
+        }
+      }
+    },
+    "restore-child-missing-start": {
+      "frame": "response",
+      "method": "restore.start",
+      "reply": {
+        "result": {
+          "jobId": "00000000000000000000000000000005"
+        }
+      }
+    },
+    "restore-child-missing-status": {
+      "frame": "response",
+      "method": "restore.status",
+      "reply": {
+        "result": {
+          "bytesDone": 0,
+          "objectsDone": 0,
+          "phase": "failed",
+          "refusal": {
+            "code": "restore_paths_unmatched",
+            "detail": {
+              "message": "requested paths matched no manifest entries or items: [\"configs/tree/missing\"]"
+            }
           },
           "startedAt": 1800000000000
         }
@@ -682,9 +877,15 @@
               },
               {
                 "action": "add",
+                "bytes": 4,
+                "entry": "configs/tree",
+                "path": "notes"
+              },
+              {
+                "action": "add",
                 "bytes": 14,
                 "entry": "configs/tree",
-                "path": "notes.txt"
+                "path": "notes/notes.txt"
               }
             ],
             "preRestoreBackup": "/example/restore-backups/00000000000000000000000000000001",

@@ -123,7 +123,7 @@ pub fn file_entry_id(root: &Path, relative: &str) -> String {
 
 // Check ancestors as well as the leaf: an ordinary-looking checkout below a
 // linked parent would otherwise escape the registered original-path boundary.
-fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, (Cause, String)> {
+pub(crate) fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, (Cause, String)> {
     let mut current = PathBuf::new();
     let mut last = None;
     for part in path.components() {

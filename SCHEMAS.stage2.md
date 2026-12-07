@@ -649,10 +649,11 @@ action result.
   (`module_database`, `folder`, `repo`, or `settings`), `size`, `items` (count),
   and `restoreOptions`. With `entry`, the rows describe immediate children of
   the entry root or of a relative `/`-separated `path`, in name byte order:
-  `name`, `kind` (`file` or `folder`), and `size` for files. `modifiedAt` is
-  omitted because the signed index does not carry modification times.
+  `name`, `kind` (`file`, `folder`, or `symlink`), `restoreOptions`, and `size`
+  for files. `modifiedAt` is omitted because the signed index does not carry
+  modification times.
   Browsing uses the published index, not staging or file content.
-- **`restoreOptions`** appear only on entry rows and refer to whole entries.
+- **`restoreOptions`** refer to the entry or child in the row.
   Each is `{kind, title, overwrites, operation, params}`. The `to_folder`
   recipe calls `restore.start` with `{device: computer, generation,
   paths:[entry], targetRoot:"<chosen>"}`. `to_original` omits `targetRoot` and
@@ -661,8 +662,14 @@ action result.
   configured restore kind, invokes synchronous `restore.unit` with `{kind,
   id:"<chosen>", device: computer, generation}`; `overwrites` names the
   participants. Substitute the chosen destination or unit id, and add a fresh
-  `requestKey` when calling `restore.start`. Child rows have no restore
-  options; restoring only a child is not supported.
+  `requestKey` when calling `restore.start`. Child rows use the selector
+  `<entry ID>/<relative child path>` and never offer `into_module`. Both
+  `restore.start` and `restore.run` resolve the longest matching entry ID;
+  an unmatched entry or child is refused. A child file restore only writes
+  that file. A folder restore mirrors the chosen subtree, including removing
+  files added within it since capture, subject to overwrite consent. Siblings
+  outside the selected path are untouched. A link inside a restore point is
+  restored with its folder, not on its own; its `restoreOptions` is empty.
 - **`backup.computers {}`** returns `{items}` from the locally verified roster.
   Each row has `computer` and `thisComputer`, plus `addedAt` when the signed
   addition time is known. Only this computer can have `name`. `lastBackupAt`,
@@ -815,7 +822,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `restore_point_in_use` | DeleteGenerations: a restore pin, open upload reservation, or local restore, export, or verify protects the point, or the reservation scan cannot rule out a source. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `in_use`. |
 | `restore_point_holds_last_copy` | DeleteGenerations: the point holds an active entry floor. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `holds_last_copy`. |
 | `delete_not_supported_by_all_computers` | DeleteGenerations: at least one active computer has not reported a control-chain decoder version (`controlReader`), or its latest signed device-auth report gives a value below `1`, the first version that decodes the act. `detail` is `{computers: [hex pseudonym, ...]}`. |
-| `generation_required`, `restore_paths_unmatched` | Restore of another computer's point without a generation, or a restore selection that matches no entries. |
+| `generation_required`, `restore_paths_unmatched` | Restore of another computer's point without a generation, or a requested restore path that matches no entry or item. |
 | `device_not_local`, `export_failed`, `export_cloud_not_configured` | Export from another computer, invalid/failed export (e.g. unknown generation or existing destination), or no cloud configured for export. |
 | `busy`, `restore_recovery_pending` | Start could not take the run slot or cannot run until restore recovery is resolved. `detail.jobId` is present when a job for this account holds the slot. |
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |

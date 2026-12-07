@@ -171,13 +171,37 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
                 "device":own, "generation":row.device_seq, "paths":[repo["entry"]],
             })
         );
+        let children = browse(json!({"entry":repo["entry"]})).unwrap();
+        assert_cloud_reads(&proxy, &[pieces[1].object_id], false);
+        for child in children["items"].as_array().unwrap() {
+            let options = child["restoreOptions"].as_array().unwrap();
+            assert_eq!(options.len(), 2);
+            assert_eq!(options[0]["kind"], "to_folder");
+            assert_eq!(options[1]["kind"], "to_original");
+            let selector = format!(
+                "{}/{}",
+                repo["entry"].as_str().unwrap(),
+                child["name"].as_str().unwrap()
+            );
+            assert_eq!(options[1]["params"]["paths"], json!([selector]));
+            assert!(options[1]["params"].get("targetRoot").is_none());
+        }
     }
 
+    let child_options = |path: &str| {
+        json!([{
+            "kind":"to_folder", "title":"Restore to a folder", "overwrites":"nothing outside that folder",
+            "operation":"restore.start", "params":{
+                "device":own, "generation":row.device_seq, "paths":[path], "targetRoot":"<chosen>",
+            },
+        }])
+    };
     let page = browse(json!({"entry":"configs/tree", "path":"dir", "limit":1})).unwrap();
     assert_cloud_reads(&proxy, &[pieces[0].object_id], false);
     assert_eq!(
         page["items"],
-        json!([{"name":"Z", "kind":"file", "size":2}])
+        json!([{"name":"Z", "kind":"file", "size":2,
+            "restoreOptions":child_options("configs/tree/dir/Z")}])
     );
     let cursor = &page["nextCursor"];
     assert_eq!(
@@ -192,14 +216,19 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
     assert_cloud_reads(&proxy, &[pieces[0].object_id], false);
     assert_eq!(
         page["items"],
-        json!([{"name":"a", "kind":"file", "size":1}])
+        json!([{"name":"a", "kind":"file", "size":1,
+            "restoreOptions":child_options("configs/tree/dir/a")}])
     );
     let page = browse(
         json!({"entry":"configs/tree", "path":"dir", "limit":1, "cursor":page["nextCursor"]}),
     )
     .unwrap();
     assert_cloud_reads(&proxy, &[pieces[0].object_id], false);
-    assert_eq!(page, json!({"items":[{"name":"nested", "kind":"folder"}]}));
+    assert_eq!(
+        page,
+        json!({"items":[{"name":"nested", "kind":"folder",
+        "restoreOptions":child_options("configs/tree/dir/nested")}]})
+    );
     for missing in ["missing", "dir/a"] {
         assert_eq!(
             browse(json!({"entry":"configs/tree", "path":missing}))

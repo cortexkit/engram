@@ -367,6 +367,80 @@ async fn job_replies(
         .await;
     assert_eq!(cancel, status);
 
+    let restored = samples.root.join("restore-children");
+    let key = engram_core::restore::restore_entry_key("configs/tree").unwrap();
+    for (name, child, expected) in [
+        ("file", "data.bin", "data.bin"),
+        ("folder", "notes", "notes/notes.txt"),
+    ] {
+        let start = route
+            .call(
+                samples,
+                &format!("restore-child-{name}-start"),
+                "restore.start",
+                json!({
+                    "requestKey":format!("restore-child-{name}"), "generation": generation,
+                    "paths":[format!("configs/tree/{child}")], "targetRoot":restored,
+                }),
+                None,
+            )
+            .await;
+        let id = &start["result"]["jobId"];
+        let terminal = finished_job(route, id, "done").await;
+        let status = route
+            .call(
+                samples,
+                &format!("restore-child-{name}-status"),
+                "restore.status",
+                json!({"jobId":id}),
+                None,
+            )
+            .await;
+        assert_eq!(status["result"], terminal);
+        assert_eq!(
+            fs::read(restored.join(&key).join(expected)).unwrap(),
+            fs::read(samples.root.join("upload-source/tree").join(expected)).unwrap()
+        );
+        if name == "file" {
+            assert!(!restored.join(&key).join("notes").exists());
+        } else {
+            assert_eq!(
+                fs::read(restored.join(&key).join("data.bin")).unwrap(),
+                vec![0x5a; 96_000]
+            );
+        }
+    }
+    for (name, child, code) in [
+        ("missing", "missing", "restore_paths_unmatched"),
+        ("hostile", "notes/../data.bin", "invalid_request"),
+    ] {
+        let start = route
+            .call(
+                samples,
+                &format!("restore-child-{name}-start"),
+                "restore.start",
+                json!({
+                    "requestKey":format!("restore-child-{name}"), "generation":generation,
+                    "paths":[format!("configs/tree/{child}")], "targetRoot":restored,
+                }),
+                None,
+            )
+            .await;
+        let id = &start["result"]["jobId"];
+        let terminal = finished_job(route, id, "failed").await;
+        assert_eq!(terminal["refusal"]["code"], code);
+        let status = route
+            .call(
+                samples,
+                &format!("restore-child-{name}-status"),
+                "restore.status",
+                json!({"jobId":id}),
+                None,
+            )
+            .await;
+        assert_eq!(status["result"], terminal);
+    }
+
     for (start_name, status_name, phase) in [
         ("export-start", "export-status", "done"),
         (
@@ -663,6 +737,99 @@ async fn delete_replies(
 }
 
 #[test]
+fn restore_start_refuses_a_standalone_symlink_child() {
+    use engram_core::commit::{ItemKind, SignedCommit, PIECED_INDEX};
+    use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+    let _kdf = test_support::kdf();
+    let (path, state, row) = test_support::staged_local_publication();
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    let reservation = store.reserve_generation().unwrap();
+    let generation = reservation.device_seq();
+    let manifest = [0x4c; 16];
+    let pub_id = [0x4d; 16];
+    let mut entry = test_support::restore_test_entry("configs/tree", [0x4e; 16]);
+    let link = &mut entry.items[0];
+    link.path = "link".into();
+    link.kind = ItemKind::Symlink;
+    link.raw_len = 0;
+    link.data.clear();
+    link.symlink_target = "data.bin".into();
+    let mut header = test_support::staged_manifest_commit(&state, &row).header;
+    header.fmt_features &= !PIECED_INDEX;
+    header.writer_device_seq = generation;
+    let entries = [entry];
+    let signed =
+        SignedCommit::build(header, &entries, &SigningKey::from_bytes(&ks.device_seed)).unwrap();
+    let context = ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: manifest,
+        object_type: ObjectType::Manifest,
+        key_epoch: row.key_epoch,
+        encoding: Encoding::Zstd,
+    };
+    let wire = engram_core::envelope::seal(
+        &ks.bmk_for_epoch(row.key_epoch).unwrap(),
+        &context,
+        &[0x4f; 24],
+        &signed.to_manifest_plaintext(&entries).unwrap(),
+    )
+    .unwrap();
+    let staging = state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .data_dir()
+        .join("staging")
+        .join(crate::hex16(&pub_id));
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join(crate::hex16(&manifest)), &wire).unwrap();
+    store
+        .record_generation_full(
+            reservation,
+            pub_id,
+            signed.commit_hash(),
+            manifest,
+            row.key_epoch,
+            engram_store::ChunkPolicy::ContentDefined,
+            1,
+            wire.len() as u64,
+            &[],
+            None,
+        )
+        .unwrap();
+    let mut route = Route::new(state);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let target = path.join("restore-link");
+        let corr = route
+            .request(
+                "restore.start",
+                json!({
+                    "generation":generation, "paths":["configs/tree/link"],
+                    "requestKey":"standalone-symlink", "targetRoot":target,
+                }),
+            )
+            .await;
+        let start = route.next(corr, FrameType::Response).await;
+        let job = finished_job(&mut route, &start["result"]["jobId"], "failed").await;
+        assert_eq!(job["refusal"]["code"], "invalid_request");
+        assert!(job["refusal"]["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsafe restore child path"));
+        assert!(!target.exists());
+    });
+    drop(route);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn backup_app_contract_samples_match_production_replies() {
     let v1 = verify_v1();
     let _kdf = test_support::kdf();
@@ -706,9 +873,9 @@ fn backup_app_contract_samples_match_production_replies() {
     .unwrap();
 
     let source = path.join("upload-source");
-    fs::create_dir_all(source.join("tree")).unwrap();
+    fs::create_dir_all(source.join("tree/notes")).unwrap();
     fs::write(source.join("tree/data.bin"), vec![0x5a; 96_000]).unwrap();
-    fs::write(source.join("tree/notes.txt"), b"Example notes\n").unwrap();
+    fs::write(source.join("tree/notes/notes.txt"), b"Example notes\n").unwrap();
     let descriptor = path.join("sample-catalog.json");
     fs::write(&descriptor, r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
     let params = json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":worker.base_url(),"accountJwt":jwt});

@@ -370,48 +370,18 @@ pub(crate) fn parse_restore_paths(
         .map(Some)
 }
 
-pub(crate) fn select_restore_entry_ids(
-    entry_ids: impl IntoIterator<Item = String>,
-    requested_paths: Option<&[String]>,
-    entry_filter: Option<&str>,
-) -> Result<std::collections::BTreeSet<String>, (String, String)> {
-    let mut entry_ids: std::collections::BTreeSet<String> = entry_ids.into_iter().collect();
-    if let Some(paths) = requested_paths {
-        let unmatched: Vec<&String> = paths
-            .iter()
-            .filter(|path| !entry_ids.contains(path.as_str()))
-            .collect();
-        if paths.is_empty() || !unmatched.is_empty() {
-            return Err((
-                "restore_paths_unmatched".to_string(),
-                format!(
-                    "requested paths matched no manifest entries: {}",
-                    serde_json::to_string(&unmatched).expect("path list must serialize")
-                ),
-            ));
-        }
-        entry_ids.retain(|entry_id| paths.contains(entry_id));
-    }
-    if let Some(filter) = entry_filter {
-        entry_ids.retain(|entry_id| entry_id == filter);
-    }
-    if entry_ids.is_empty() {
-        return Err(("not_found".to_string(), "no entries match".to_string()));
-    }
-    Ok(entry_ids)
-}
-
 #[cfg(test)]
 pub(crate) fn select_restore_entries(
     entries: Vec<engram_core::commit::Entry>,
     requested_paths: Option<&[String]>,
     entry_filter: Option<&str>,
 ) -> Result<Vec<engram_core::commit::Entry>, (String, String)> {
-    let selected = select_restore_entry_ids(
+    let selected = super::selection::RestoreSelection::resolve(
         entries.iter().map(|entry| entry.entry_id.clone()),
         requested_paths,
         entry_filter,
-    )?;
+    )?
+    .entry_ids();
     Ok(entries
         .into_iter()
         .filter(|entry| selected.contains(&entry.entry_id))

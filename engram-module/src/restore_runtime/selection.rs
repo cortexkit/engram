@@ -1,0 +1,285 @@
+use super::restore_plan_error;
+use engram_core::commit::{Entry, ItemKind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+type Refusal = (String, String);
+
+#[derive(Default)]
+struct Requested {
+    whole: bool,
+    children: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+pub(super) struct RestoreSelection {
+    entries: BTreeMap<String, Requested>,
+}
+
+fn unmatched(paths: &[impl AsRef<str>]) -> Refusal {
+    let paths = paths.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    (
+        "restore_paths_unmatched".into(),
+        format!("requested paths matched no manifest entries or items: {paths:?}"),
+    )
+}
+
+fn beneath<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
+    path.strip_prefix(parent)?.strip_prefix('/')
+}
+
+impl RestoreSelection {
+    pub(super) fn resolve(
+        ids: impl IntoIterator<Item = String>,
+        paths: Option<&[String]>,
+        entry_filter: Option<&str>,
+    ) -> Result<Self, Refusal> {
+        let ids = ids.into_iter().collect::<BTreeSet<_>>();
+        let mut entries = BTreeMap::<String, Requested>::new();
+        if let Some(paths) = paths {
+            if paths.is_empty() {
+                return Err(unmatched(paths));
+            }
+            for path in paths {
+                if ids.contains(path) {
+                    entries.entry(path.clone()).or_default().whole = true;
+                    continue;
+                }
+                // Every entry ID can include '/', so try complete prefixes
+                // from the longest one down, never splitting at a fixed depth.
+                let Some((id, child)) = path.rmatch_indices('/').find_map(|(end, _)| {
+                    let id = &path[..end];
+                    ids.contains(id).then_some((id, &path[end + 1..]))
+                }) else {
+                    return Err(unmatched(std::slice::from_ref(path)));
+                };
+                if child.contains('\0') || !engram_core::restore::validate_restore_path(child) {
+                    return Err((
+                        "invalid_request".into(),
+                        format!("unsafe restore child path: {child:?}"),
+                    ));
+                }
+                entries
+                    .entry(id.into())
+                    .or_default()
+                    .children
+                    .insert(child.into(), path.clone());
+            }
+        } else {
+            entries.extend(ids.into_iter().map(|id| {
+                (
+                    id,
+                    Requested {
+                        whole: true,
+                        children: BTreeMap::new(),
+                    },
+                )
+            }));
+        }
+        if let Some(filter) = entry_filter {
+            entries.retain(|entry, _| entry == filter);
+        }
+        if entries.is_empty() {
+            return Err(("not_found".into(), "no entries match".into()));
+        }
+        Ok(Self { entries })
+    }
+
+    pub(super) fn entry_ids(&self) -> BTreeSet<String> {
+        self.entries.keys().cloned().collect()
+    }
+
+    pub(super) fn has_children(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| !entry.children.is_empty())
+    }
+
+    pub(super) fn scope(
+        &self,
+        entries: Vec<Entry>,
+        targets: &mut BTreeMap<String, PathBuf>,
+        original_location: bool,
+    ) -> Result<(Vec<Entry>, ScopedPaths), Refusal> {
+        // Check the original manifest spelling before dropping prefixes or
+        // siblings, which could otherwise hide an unsafe name or collision.
+        engram_core::restore::validate_entries_for_restore(&entries).map_err(restore_plan_error)?;
+        let mut scoped = Vec::new();
+        let mut labels = ScopedPaths::default();
+        for entry in entries {
+            let request = &self.entries[&entry.entry_id];
+            let mut selected = BTreeMap::new();
+            for (child, path) in &request.children {
+                let items = entry
+                    .items
+                    .iter()
+                    .filter(|item| item.kind != ItemKind::Tombstone);
+                if let Some(file) = items.clone().find(|item| &item.path == child) {
+                    if file.kind == ItemKind::Symlink {
+                        return Err(("invalid_request".into(), format!("unsafe restore child path: {child:?}; restore the containing folder to restore a symbolic link")));
+                    }
+                    let mut file = file.clone();
+                    file.path = child
+                        .rsplit('/')
+                        .next()
+                        .expect("nonempty child path")
+                        .into();
+                    selected.insert(child, (true, vec![file]));
+                } else {
+                    let items = items
+                        .filter_map(|item| {
+                            let relative = beneath(&item.path, child)?;
+                            let mut item = item.clone();
+                            item.path = relative.into();
+                            Some(item)
+                        })
+                        .collect::<Vec<_>>();
+                    if items.is_empty() {
+                        return Err(unmatched(std::slice::from_ref(path)));
+                    }
+                    selected.insert(child, (false, items));
+                }
+            }
+            if request.whole {
+                scoped.push(entry);
+                continue;
+            }
+            let base = targets
+                .remove(&entry.entry_id)
+                .expect("resolved entry target");
+            // A selected folder already includes its descendants. Avoid
+            // journaling overlapping independent swaps of the same data.
+            let dirs = selected
+                .iter()
+                .filter_map(|(&child, (file, _))| (!file).then_some(child.as_str()))
+                .collect::<BTreeSet<_>>();
+            for (child, (file, items)) in selected {
+                if child
+                    .match_indices('/')
+                    .any(|(end, _)| dirs.contains(&child[..end]))
+                {
+                    continue;
+                }
+                let target = if original_location
+                    && file
+                    && engram_core::repo_backup::file_basename(&entry.entry_id).is_some()
+                {
+                    base.clone()
+                } else {
+                    base.join(child)
+                };
+                crate::repos::path_metadata(&target)
+                    .map_err(|(_, message)| ("restore_failed".into(), message))?;
+                // Reuse the engine's persisted file/directory swap shape;
+                // the key is private to the journal, not a manifest ID.
+                let selector = &request.children[child];
+                let key = blake3::hash(selector.as_bytes()).to_hex();
+                let id = if file {
+                    format!(
+                        "repo/restore-{key}/file/{}",
+                        crate::hex_bytes(items[0].path.as_bytes())
+                    )
+                } else {
+                    format!("repo/restore-{key}/tree/00")
+                };
+                targets.insert(id.clone(), target);
+                labels.0.insert(
+                    id.clone(),
+                    Label {
+                        entry: entry.entry_id.clone(),
+                        selector: selector.clone(),
+                        prefix: if file {
+                            child
+                                .rsplit_once('/')
+                                .map_or("", |(parent, _)| parent)
+                                .into()
+                        } else {
+                            child.clone()
+                        },
+                    },
+                );
+                scoped.push(Entry {
+                    entry_id: id,
+                    items,
+                    adapter_version: entry.adapter_version,
+                    class: entry.class,
+                    capture_stamp: entry.capture_stamp,
+                    cursor_authority: entry.cursor_authority,
+                });
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for target in targets.values() {
+            let key = engram_core::path_identity::filesystem_path_comparison_key(
+                &target.to_string_lossy(),
+            );
+            if !seen.insert(PathBuf::from(key)) {
+                return Err(("invalid_request".into(), "restore targets overlap".into()));
+            }
+        }
+        if seen
+            .iter()
+            .any(|target| target.ancestors().skip(1).any(|p| seen.contains(p)))
+        {
+            return Err(("invalid_request".into(), "restore targets overlap".into()));
+        }
+        Ok((scoped, labels))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ScopedPaths(BTreeMap<String, Label>);
+
+struct Label {
+    entry: String,
+    selector: String,
+    prefix: String,
+}
+
+impl ScopedPaths {
+    pub(super) fn selector<'a>(&'a self, id: &'a str) -> &'a str {
+        self.0.get(id).map_or(id, |label| &label.selector)
+    }
+
+    pub(super) fn item(&self, id: &str, path: &str) -> (String, String) {
+        match self.0.get(id) {
+            Some(label) if !label.prefix.is_empty() => {
+                (label.entry.clone(), format!("{}/{path}", label.prefix))
+            }
+            Some(label) => (label.entry.clone(), path.into()),
+            None => (id.into(), path.into()),
+        }
+    }
+
+    pub(super) fn report(&self, lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .map(|line| {
+                if let Some((id, message)) = line.split_once(": ") {
+                    format!("{}: {message}", self.selector(id))
+                } else {
+                    line
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_child_selector_uses_the_longest_complete_entry_id() {
+        let ids = ["owner/entry", "owner/entry/nested"].map(str::to_owned);
+        let paths = ["owner/entry/nested/file".to_owned()];
+        let selected = RestoreSelection::resolve(ids, Some(&paths), None).unwrap();
+        assert_eq!(
+            selected.entry_ids(),
+            ["owner/entry/nested".to_owned()].into()
+        );
+        assert!(selected.entries["owner/entry/nested"]
+            .children
+            .contains_key("file"));
+    }
+}

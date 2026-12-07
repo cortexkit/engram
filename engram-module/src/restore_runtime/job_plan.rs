@@ -1,6 +1,6 @@
 use super::source::{open_object_wire, requested_generation_device, StagingSource};
 use crate::backup_app::jobs::Job;
-use engram_core::commit::{DataRef, LoadedManifest, ObjRef};
+use engram_core::commit::{DataRef, Entry, ObjRef};
 use engram_core::envelope::ObjectType;
 use engram_core::restore::{
     fetch_page_map, page_map_tip, ObjectReadError, ObjectReadSource, RestoreError,
@@ -112,7 +112,7 @@ impl JobReads {
     pub(super) fn plan(
         &self,
         source: &StagingSource,
-        loaded: &LoadedManifest,
+        entries: &[Entry],
         root: [u8; 16],
         root_bytes: u64,
     ) -> Result<(), Refusal> {
@@ -124,7 +124,7 @@ impl JobReads {
         let mut include = |reference: &ObjRef| {
             plan.insert(reference.object_id, reference.wire_len);
         };
-        for item in loaded.entries.iter().flat_map(|entry| &entry.items) {
+        for item in entries.iter().flat_map(|entry| &entry.items) {
             self.job.restore_boundary()?;
             if let Some(tip) = page_map_tip(item) {
                 if tips.insert(tip.object_id) {

@@ -1,10 +1,12 @@
 pub(crate) mod job_plan;
 pub(crate) mod journal;
 pub(crate) mod recovery;
+mod selection;
 pub(crate) mod source;
 pub(crate) use job_plan::validate_job_params;
 
 pub(crate) use journal::*;
+use selection::{RestoreSelection, ScopedPaths};
 pub(crate) use source::*;
 
 use crate::generation_deletions::{
@@ -111,13 +113,17 @@ fn restore_plan_error(error: engram_core::restore::RestoreError) -> (String, Str
     }
 }
 
-fn restore_plan_json(plan: &[engram_core::restore::PlannedChange]) -> Vec<serde_json::Value> {
+fn restore_plan_json(
+    plan: &[engram_core::restore::PlannedChange],
+    scoped: &ScopedPaths,
+) -> Vec<serde_json::Value> {
     use engram_core::restore::PlannedAction;
     plan.iter()
         .map(|change| {
+            let (entry, path) = scoped.item(&change.entry_id, &change.path);
             json!({
-                "entry": change.entry_id,
-                "path": change.path,
+                "entry": entry,
+                "path": path,
                 "action": match change.action {
                     PlannedAction::Add => "add",
                     PlannedAction::Replace => "replace",
@@ -461,7 +467,7 @@ impl EngramState {
     /// `generation` numbers — omitted means THIS device),
     /// "targetRoot": "..." (optional for repo-only selections, whose
     /// exact checkout paths must still be bound roots in Entorhinal),
-    /// "paths": ["..."] (optional exact entry filter),
+    /// "paths": ["..."] (optional entry IDs or entry ID/child paths),
     /// "entry": "..." (legacy optional filter) }.
     ///
     /// Generation numbers are per device, so the device is fixed before the
@@ -810,15 +816,21 @@ impl EngramState {
         }
         // Resolve selectors against the authenticated table before fetching
         // pieces: an unrelated entry's missing piece must not block restore.
-        let selection = if requested_paths.is_none() && params["entry"].as_str().is_none() {
-            engram_core::commit::Selection::All
-        } else {
-            engram_core::commit::Selection::Subset(select_restore_entry_ids(
-                authenticated.entry_ids().into_iter().map(str::to_owned),
-                requested_paths.as_deref(),
-                params["entry"].as_str(),
-            )?)
-        };
+        let entry_filter = params["entry"].as_str();
+        let requested = (requested_paths.is_some() || entry_filter.is_some())
+            .then(|| {
+                RestoreSelection::resolve(
+                    authenticated.entry_ids().into_iter().map(str::to_owned),
+                    requested_paths.as_deref(),
+                    entry_filter,
+                )
+            })
+            .transpose()?;
+        let selection = requested
+            .as_ref()
+            .map_or(engram_core::commit::Selection::All, |requested| {
+                engram_core::commit::Selection::Subset(requested.entry_ids())
+            });
         let source = StagingSource {
             staging_dir,
             staging_root: kf.data_dir().join("staging").into(),
@@ -842,14 +854,6 @@ impl EngramState {
             },
         )
         .map_err(manifest_entries_refusal)?;
-        if let Some(reads) = &source.job_reads {
-            reads.plan(
-                &source,
-                &loaded,
-                manifest_object_id,
-                manifest_wire.len() as u64,
-            )?;
-        }
         let verified_commit = loaded.commit.clone();
         let entries = loaded.entries;
         if entries.is_empty() {
@@ -917,12 +921,26 @@ impl EngramState {
                 },
             );
         }
+        let scoped = requested.filter(RestoreSelection::has_children);
+        let (entries, labels) = match &scoped {
+            Some(requested) => requested.scope(entries, &mut targets, target_root.is_none())?,
+            None => (entries, ScopedPaths::default()),
+        };
+        if let Some(reads) = &source.job_reads {
+            reads.plan(
+                &source,
+                &entries,
+                manifest_object_id,
+                manifest_wire.len() as u64,
+            )?;
+        }
         self.check_restore_recovery_paths(targets.values())?;
         if params["dryRun"].as_bool().unwrap_or(false) {
             let preview = engram_core::restore::plan_restore_preview(&entries, &targets)
                 .map_err(restore_plan_error)?;
             let mut warnings = origin_warnings;
             for (entry, path) in preview.unconfirmed_page_dbs {
+                let (entry, path) = labels.item(&entry, &path);
                 warnings.push(json!({
                     "code": "page_db_preview_identity_unconfirmed",
                     "entry": entry,
@@ -935,8 +953,8 @@ impl EngramState {
                     "dryRun": true,
                     "origin": origin.json(),
                     "warnings": warnings,
-                    "plan": restore_plan_json(&preview.plan),
-                    "report": preview.report,
+                    "plan": restore_plan_json(&preview.plan, &labels),
+                    "report": labels.report(preview.report),
                     "detail": "dry run: no payload fetched or files written",
                 }),
                 requested_paths.as_deref(),
@@ -1011,7 +1029,7 @@ impl EngramState {
                 consented_plan: Vec::new(),
                 preparations: Default::default(),
                 scratch_dirs,
-                targets: if target_root.is_none() {
+                targets: if target_root.is_none() || scoped.is_some() {
                     targets
                 } else {
                     Default::default()
@@ -1075,7 +1093,7 @@ impl EngramState {
                 })?;
         }
 
-        let plan_json = restore_plan_json(&plan);
+        let plan_json = restore_plan_json(&plan, &labels);
 
         let replacements: Vec<&engram_core::restore::PlannedChange> = plan
             .iter()
@@ -1093,7 +1111,10 @@ impl EngramState {
                     replacements.len(),
                     replacements
                         .iter()
-                        .map(|c| format!("{}:{}", c.entry_id, c.path))
+                        .map(|c| {
+                            let (entry, path) = labels.item(&c.entry_id, &c.path);
+                            format!("{entry}:{path}")
+                        })
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -1104,7 +1125,10 @@ impl EngramState {
                     deletions.len(),
                     deletions
                         .iter()
-                        .map(|c| format!("{}:{}", c.entry_id, c.path))
+                        .map(|c| {
+                            let (entry, path) = labels.item(&c.entry_id, &c.path);
+                            format!("{entry}:{path}")
+                        })
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -1211,7 +1235,7 @@ impl EngramState {
             if let Some(copy) = outcome.pre_restore_copy {
                 kept_copies.insert(entry.entry_id.clone(), copy);
             }
-            installed.push(entry.entry_id.clone());
+            installed.push(labels.selector(&entry.entry_id).to_owned());
         }
         // Keep the work directory available for boot recovery when undo is
         // still pending. The remover also preserves retained safety copies.
@@ -1235,7 +1259,7 @@ impl EngramState {
                 kept_copies
                     .remove(id)
                     .or_else(|| run.backup_dir(id, false))
-                    .map(|dir| (id.clone(), dir))
+                    .map(|dir| (labels.selector(id).to_owned(), dir))
             })
             .collect();
         self.sweep_restore_retention(unix_now_secs())
@@ -1246,7 +1270,7 @@ impl EngramState {
             "warnings": origin_warnings,
             "restored": installed,
             "plan": plan_json,
-            "report": report,
+            "report": labels.report(report),
             "preRestoreBackup": backup_locations.values().next(),
             "preRestoreBackups": backup_locations,
             "retainedUnconsentedData": retained_unconsented_data,

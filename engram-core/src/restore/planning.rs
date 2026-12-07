@@ -73,7 +73,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn validate_entries_for_restore(entries: &[Entry]) -> Result<(), RestoreError> {
+/// Validate the full manifest spelling before projecting any child subtree.
+pub fn validate_entries_for_restore(entries: &[Entry]) -> Result<(), RestoreError> {
     validate_restore_entry_ids(entries.iter().map(|entry| entry.entry_id.as_str()))?;
     validate_run_item_paths(entries)?;
     for entry in entries {

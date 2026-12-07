@@ -171,7 +171,10 @@ impl EngramState {
                 &root,
                 Selection::Subset([entry.to_owned()].into()),
             )?;
-            return children_page(&browse, key, &selected.pop().ok_or_else(path_not_found)?);
+            let entry = selected.pop().ok_or_else(path_not_found)?;
+            let roots =
+                original_roots(self, key, ks.device_pseudonym, std::slice::from_ref(&entry));
+            return children_page(&browse, key, &entry, &roots);
         }
 
         // The root names entries but does not carry their logical sizes.
@@ -204,7 +207,12 @@ fn entry_kind(entry: &Entry) -> &'static str {
     }
 }
 
-fn children_page(browse: &Browse<'_>, key: GenerationKey, entry: &Entry) -> Result<Value, Refusal> {
+fn children_page(
+    browse: &Browse<'_>,
+    key: GenerationKey,
+    entry: &Entry,
+    roots: &[PathBuf],
+) -> Result<Value, Refusal> {
     if entry_kind(entry) == "module_database" {
         return Err((
             "browse_not_directory".into(),
@@ -229,9 +237,9 @@ fn children_page(browse: &Browse<'_>, key: GenerationKey, entry: &Entry) -> Resu
         let Some(relative) = item.path.strip_prefix(&prefix) else {
             continue;
         };
-        let (name, size) = match relative.split_once('/') {
+        let (name, leaf) = match relative.split_once('/') {
             Some((name, _)) => (name, None),
-            None => (relative, Some(item.raw_len)),
+            None => (relative, Some((item.kind, item.raw_len))),
         };
         if name.is_empty() {
             continue;
@@ -245,11 +253,11 @@ fn children_page(browse: &Browse<'_>, key: GenerationKey, entry: &Entry) -> Resu
         children
             .entry(name)
             .and_modify(|previous| {
-                if size.is_none() {
+                if leaf.is_none() {
                     *previous = None;
                 }
             })
-            .or_insert(size);
+            .or_insert(leaf);
         if children.len() > browse.limit + 1 {
             children.pop_last();
         }
@@ -263,11 +271,26 @@ fn children_page(browse: &Browse<'_>, key: GenerationKey, entry: &Entry) -> Resu
     } else {
         None
     };
+    let id = &entry.entry_id;
+    let to_original =
+        entry_kind(entry) == "repo" && crate::repos::original_target(id, roots).is_ok();
     let items = children
         .into_iter()
-        .map(|(name, size)| match size {
-            Some(size) => json!({"name":name, "kind":"file", "size":size}),
-            None => json!({"name":name, "kind":"folder"}),
+        .map(|(name, leaf)| {
+            let selector = format!("{id}/{prefix}{name}");
+            let (kind, original) = match leaf {
+                Some((ItemKind::Symlink, _)) => ("symlink", None),
+                Some(_) => ("file", Some("this file in the original checkout")),
+                None => ("folder", Some("this folder in the original checkout, including files added since this restore point")),
+            };
+            let options = original.map_or_else(Vec::new, |description| {
+                path_options(key, &selector, to_original.then_some(description))
+            });
+            let mut item = json!({"name":name, "kind":kind, "restoreOptions":options});
+            if let Some((_, size)) = leaf.filter(|(kind, _)| *kind != ItemKind::Symlink) {
+                item["size"] = json!(size);
+            }
+            item
         })
         .collect();
     // The index records capture time, not file or folder modification times.
@@ -280,19 +303,47 @@ struct RestoreOptions {
     kinds: crate::config::RestoreKinds,
 }
 
+fn original_roots(
+    state: &EngramState,
+    key: GenerationKey,
+    own: [u8; 16],
+    entries: &[Entry],
+) -> Vec<PathBuf> {
+    if key.computer == own
+        && entries
+            .iter()
+            .any(|entry| entry.entry_id.starts_with("repo/"))
+    {
+        state.repo_roots().unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn path_options(key: GenerationKey, selector: &str, original: Option<&str>) -> Vec<Value> {
+    let computer = crate::hex16(&key.computer);
+    let params = json!({"device": computer, "generation": key.rank, "paths": [selector]});
+    let mut to_folder = params.clone();
+    to_folder["targetRoot"] = json!("<chosen>");
+    let mut options = vec![json!({
+        "kind":"to_folder", "title":"Restore to a folder", "overwrites":"nothing outside that folder",
+        "operation":"restore.start", "params":to_folder,
+    })];
+    if let Some(original) = original {
+        options.push(json!({
+            "kind":"to_original", "title":"Restore to the original location", "overwrites":original,
+            "operation":"restore.start", "params":params,
+        }));
+    }
+    options
+}
+
 impl RestoreOptions {
     fn new(state: &EngramState, key: GenerationKey, own: [u8; 16], entries: &[Entry]) -> Self {
         if key.computer != own {
             return Self::default();
         }
-        let roots = if entries
-            .iter()
-            .any(|entry| entry.entry_id.starts_with("repo/"))
-        {
-            state.repo_roots().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let roots = original_roots(state, key, own, entries);
         // restore.unit still uses a local generation number. A recovered
         // computer or reused rank must not offer a unit restore for a different root.
         let local = state
@@ -318,19 +369,12 @@ impl RestoreOptions {
         let id = &entry.entry_id;
         let kind = entry_kind(entry);
         let computer = crate::hex16(&key.computer);
-        let params = json!({"device": computer, "generation": key.rank, "paths": [id]});
-        let mut to_folder = params.clone();
-        to_folder["targetRoot"] = json!("<chosen>");
-        let mut options = vec![json!({
-            "kind":"to_folder", "title":"Restore to a folder", "overwrites":"nothing outside that folder",
-            "operation":"restore.start", "params":to_folder,
-        })];
-        if kind == "repo" && crate::repos::original_target(id, &self.roots).is_ok() {
-            options.push(json!({
-                "kind":"to_original", "title":"Restore to the original location", "overwrites":"the backed-up path in the original checkout",
-                "operation":"restore.start", "params":params,
-            }));
-        }
+        let to_original = kind == "repo" && crate::repos::original_target(id, &self.roots).is_ok();
+        let mut options = path_options(
+            key,
+            id,
+            to_original.then_some("the backed-up path in the original checkout"),
+        );
         if matches!(kind, "module_database" | "folder") {
             if let Some((owner, _)) = id.split_once('/') {
                 for (kind, participants) in &self.kinds.0 {
