@@ -5,21 +5,21 @@
 //!
 //! Configuration is explicit (no ambient discovery): `backup.run`
 //! params or module config supply {workerUrl, accountJwt}. The JWT is
-//! transport identity only; every mutation is a §2A signed request
-//! built by engram-core's client_ops — the same bytes the gateway
-//! tests prove.
+//! transport identity only; mutations use engram-core's signing and
+//! wire encoders, which the gateway also uses to verify requests.
 //!
 //! Blocking HTTP (ureq-style hand-rolled over std TcpStream would cost
 //! TLS; reqwest::blocking matches the fleet convention) — callers are
 //! already on the blocking pool.
 
-use engram_core::client_ops::{self, OpContext};
+use engram_core::client_ops;
 // Request bodies that may be sent more than once are held as `Bytes`, which
 // reqwest sends without copying, so a retry costs a reference count instead
 // of another copy of the object. tokio-util re-exports the one `bytes` crate
 // reqwest itself uses.
 use tokio_util::bytes::Bytes;
 
+mod device_auth;
 mod http;
 use self::http::client_builder;
 
@@ -489,70 +489,6 @@ impl CloudTarget {
             (Err(_), Some(detail)) => Err(AttemptError::Transport(detail)),
             (minted, _) => minted.map_err(AttemptError::Answered),
         }
-    }
-
-    /// Mint a worker token, sending through `send`, which runs the signed
-    /// request once or within a retry bound, and cache the token.
-    fn mint_worker_token_with(
-        &self,
-        creds: &MintCreds,
-        send: impl FnOnce(
-            &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
-        ) -> Result<HttpReply, CloudError>,
-    ) -> Result<String, CloudError> {
-        let key = ed25519_dalek::SigningKey::from_bytes(creds.device_seed.bytes());
-        let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
-        // Every attempt signs a fresh request. The Worker records each mint's
-        // nonce and refuses it again (auth_routes.rs:prepare_auth), so an
-        // identical resend could never succeed; minting changes nothing else,
-        // so a new request after a lost reply is harmless.
-        let mut attempt = || -> Result<HttpReply, AttemptError> {
-            let mut idempotency = [0u8; 16];
-            getrandom::getrandom(&mut idempotency)
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-            let context = OpContext {
-                account_id: creds.account_id,
-                control_head: creds.control_head,
-                account_generation: creds.account_generation,
-                expiry_do_ms: now_ms().saturating_add(120_000),
-            };
-            let body = client_ops::device_auth(
-                &key,
-                &context,
-                "engram-worker",
-                900,
-                idempotency,
-                Self::nonce(),
-            )
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-            let reply = exchange(self.client().post(&url).body(body))?;
-            if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-            }
-            Ok(reply)
-        };
-        let reply = send(&mut attempt)?;
-        let value: serde_json::Value = serde_json::from_slice(&reply.body)
-            .map_err(|error| CloudError::Http(format!("bad auth response: {error}")))?;
-        let token = value["token"]
-            .as_str()
-            .or_else(|| value["workerToken"].as_str())
-            .ok_or_else(|| CloudError::Http("auth response has no token".into()))?
-            .to_string();
-        let exp_unix = token
-            .split('.')
-            .nth(1)
-            .and_then(base64url_decode)
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|claims| claims["exp"].as_u64())
-            .ok_or_else(|| CloudError::Http("worker token has no expiry".into()))?;
-        let state = TokenState {
-            token: token.clone(),
-            exp_unix,
-            credentials: creds.clone(),
-        };
-        *self.token.lock().expect("worker token mutex") = Some(state);
-        Ok(token)
     }
 
     /// Complete the unauthenticated challenge flow and open the sealed current
@@ -3352,6 +3288,8 @@ impl CloudTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod device_auth;
 
     #[test]
     fn v3_publish_refuses_65537_objects_before_any_network_or_staging_read() {

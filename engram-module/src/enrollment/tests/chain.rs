@@ -1,5 +1,43 @@
+use super::test_cloud::TestCloud;
 use crate::test_support::*;
 use crate::*;
+use engram_core::control::{self, LifecycleAct, RecordBody};
+
+#[test]
+fn daemon_sync_folds_a_chain_with_delete_generations() {
+    let _kdf_slot = kdf();
+    let (path, state) = ceremony_test_state();
+    let _home = crate::session::TestDirectory(path);
+    let claims =
+        engram_core::jwt::b64url_encode(json!({"sub": "ab".repeat(16)}).to_string().as_bytes());
+    state
+        .enroll(&json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 10_000_000}))
+        .unwrap();
+    let kf = state.keystore.as_ref().unwrap();
+    let ks = kf.load().unwrap().unwrap();
+    let genesis = control::record_from_bytes(&ks.genesis_wire).unwrap();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let deletion = control::sign_record(
+        control::record_hash(&genesis),
+        1,
+        &signer,
+        RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+            device: ks.device_pseudonym,
+            ranks: vec![(3, [0xA1; 16])],
+        }),
+    );
+    let head = control::record_hash(&deletion);
+    let cloud = TestCloud::start(
+        vec![genesis, deletion],
+        Some(signer.verifying_key().to_bytes()),
+    );
+    let target = cloud::CloudTarget::new(cloud.url.clone(), "test-jwt".into(), None);
+
+    assert_eq!(sync_chain(&target, &ks, kf).unwrap(), head);
+    let updated = kf.load().unwrap().unwrap();
+    assert_eq!(updated.control_head, head);
+    assert_eq!(updated.control_seq, 1);
+}
 
 #[test]
 fn the_persisted_root_is_accepted_at_its_own_sequence_number() {
