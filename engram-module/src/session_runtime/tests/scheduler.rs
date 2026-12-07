@@ -914,6 +914,237 @@ fn stale_control_head_after_exact_head_restart_real_worker() {
     assert_exact_writer_history(id, slab_gets, &lines);
 }
 
+/// How a restart test continues after the edge stored a tail whose upload
+/// receipt was never saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoredTailRestart {
+    /// Restart while the claim batch is open, with no newer records.
+    Reuse,
+    /// Admit a newer record before the restart.
+    NewerRecords,
+    /// Restart after the claim batch expired.
+    ExpiredBatch,
+}
+
+/// The session claim batches a proxy saw, as their client keys and claims.
+fn session_claims(
+    requests: &[engram_worker_harness::proxy::ProxiedRequest],
+) -> Vec<(String, Vec<engram_core::client_ops::PublishClaim>)> {
+    requests
+        .iter()
+        .filter_map(|r| r.json_body.as_ref())
+        .filter(|body| body["operation"] == "v3.session_claim_batch")
+        .map(|body| {
+            (
+                body["client_key"].as_str().unwrap().to_owned(),
+                serde_json::from_value(body["claims"].clone()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A daemon can stop after the edge stored a prepared tail but before the
+/// writer saved its upload receipt. The restarted daemon has a new instance id
+/// and lease term while the old claim batch is still open; its first writer
+/// pass must replay that batch and publish the stored tail, not be refused
+/// with `ObjectExists`, and the account must not charge the tail twice.
+#[test]
+fn stored_tail_without_receipt_publishes_after_restart_real_worker() {
+    stored_tail_restart(*b"restart-tail-put", StoredTailRestart::Reuse);
+}
+
+/// Records admitted after the lost receipt wait until the stored tail is
+/// published: claiming them with it would be a different batch, which the
+/// account refuses while the stored tail's batch is open.
+#[test]
+fn stored_tail_publishes_before_newer_records_after_restart_real_worker() {
+    stored_tail_restart(*b"restart-tail-new", StoredTailRestart::NewerRecords);
+}
+
+/// Once the stored tail's claim batch has expired, the replay is refused with
+/// `ClaimExpired`; the writer then seals the same records under a fresh id.
+#[test]
+fn stored_tail_with_expired_batch_reseals_after_restart_real_worker() {
+    stored_tail_restart(*b"restart-tail-exp", StoredTailRestart::ExpiredBatch);
+}
+
+fn stored_tail_restart(id: [u8; 16], case: StoredTailRestart) {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"before").unwrap();
+    session_idle_settle(&state, &target, id);
+    let old_seq = store.session_root(id).unwrap().unwrap().token_seq;
+    let used = |target: &cloud::CloudTarget| {
+        target.get_state(&ks.account_id).unwrap()["used_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    let used_before = used(&target);
+
+    // The edge stores the first object PUT but its reply is lost; the retry
+    // is answered with an error, so the pass ends before saving a receipt.
+    let lost = observe_idle_wake(&worker, &state, &target);
+    let mut puts = 0;
+    lost.set_fault(Some(Box::new(move |r| {
+        if r.method != "PUT" {
+            return None;
+        }
+        puts += 1;
+        Some(if puts == 1 {
+            ProxyFault::DropResponse
+        } else {
+            ProxyFault::Status(400)
+        })
+    })));
+    let unreliable = cloud::CloudTarget::new(lost.url(), target.jwt.clone(), None);
+    unreliable.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&unreliable, ks.account_id, ks.device_pseudonym);
+    store.put_writer_schedule(id, 0, 250).unwrap();
+    door_admit(&state, id, 6, b"after").unwrap();
+    let failed = state
+        .drive_session_writer(&unreliable, &ks, id, false)
+        .err()
+        .expect("the pass must fail before saving the tail receipt");
+    assert_eq!(failed.0, "writer_upload_failed", "{failed:?}");
+    let prepared = store.completed_tail_uploads(id).unwrap();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    let tail = prepared[0].claim.object_id;
+    let tail_path = format!("/o/{}", hex16(&tail));
+    let first = lost.take_requests();
+    assert!(
+        first.iter().any(|r| r.method == "PUT"
+            && r.path == tail_path
+            && r.fault == Some(ProxyFault::DropResponse)),
+        "the edge must have received the tail PUT before its reply was lost"
+    );
+    let first_claims = session_claims(&first);
+    assert_eq!(first_claims.len(), 1, "{first_claims:?}");
+    assert_eq!(first_claims[0].1.len(), 1);
+    assert_eq!(first_claims[0].1[0].object_id, tail);
+    let tail_wire_len = first_claims[0].1[0].wire_len;
+    assert!(store
+        .session_upload_receipts_v3(id)
+        .unwrap()
+        .iter()
+        .all(|proof| proof.object_id.0 != tail));
+    assert_eq!(store.session_root(id).unwrap().unwrap().token_seq, old_seq);
+    if case == StoredTailRestart::NewerRecords {
+        door_admit(&state, id, 11, b"later").unwrap();
+    }
+
+    drop(state);
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
+    let restart_at = if case == StoredTailRestart::ExpiredBatch {
+        started + 16 * 60_000
+    } else {
+        started + 61_000
+    };
+    cloud::SESSION_TEST_NOW_MS.set(Some(restart_at));
+    let (path, restarted) = ceremony_test_state_at(path);
+    let _dir = session::TestDirectory(path);
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    restarted.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+    let store = restarted.store.as_ref().unwrap();
+    let restart_claims = session_claims(&proxy.take_requests());
+    let tail_claims: Vec<_> = restart_claims
+        .iter()
+        .filter(|(_, claims)| {
+            claims
+                .iter()
+                .any(|c| c.object_type == engram_core::envelope::ObjectType::Slab as u8)
+        })
+        .collect();
+    if case == StoredTailRestart::ExpiredBatch {
+        // The expired batch refuses the replay and the tail is cleared; the
+        // following pass seals the same records under a fresh id.
+        assert_eq!(tail_claims.len(), 1, "{restart_claims:?}");
+        assert_eq!(tail_claims[0].0, first_claims[0].0);
+        assert_eq!(store.session_root(id).unwrap().unwrap().token_seq, old_seq);
+        assert!(store.completed_tail_uploads(id).unwrap().is_empty());
+        store.put_writer_schedule(id, 0, 250).unwrap();
+        restarted
+            .drive_session_writer(&observed, &ks, id, false)
+            .ok()
+            .expect("the pass after the expired batch must publish");
+        let resealed = session_claims(&proxy.take_requests());
+        let slabs: Vec<_> = resealed
+            .iter()
+            .flat_map(|(_, claims)| claims)
+            .filter(|c| c.object_type == engram_core::envelope::ObjectType::Slab as u8)
+            .collect();
+        assert_eq!(slabs.len(), 1, "{resealed:?}");
+        assert_ne!(slabs[0].object_id, tail);
+        assert_eq!(
+            store.session_root(id).unwrap().unwrap().token_seq,
+            old_seq + 1
+        );
+        assert!(store.completed_tail_uploads(id).unwrap().is_empty());
+        return;
+    }
+    assert!(
+        restarted.session_history_errors().is_empty(),
+        "{:?}",
+        restarted.session_history_errors()
+    );
+    assert_eq!(
+        store.session_root(id).unwrap().unwrap().token_seq,
+        old_seq + 1,
+        "the first writer pass after the restart must publish the stored tail"
+    );
+    // The restarted daemon replayed the first process's batch: the same key
+    // and the same single tail, so the stored object was reused.
+    assert_eq!(tail_claims.len(), 1, "{restart_claims:?}");
+    assert_eq!(tail_claims[0].0, first_claims[0].0);
+    assert_eq!(tail_claims[0].1, first_claims[0].1);
+    if case == StoredTailRestart::Reuse {
+        assert!(store.completed_tail_uploads(id).unwrap().is_empty());
+        // An exact replay admits nothing new, so only the tail, charged once
+        // by the first process, and the new token add to the account's usage.
+        let token_wire_len: u64 = restart_claims
+            .iter()
+            .flat_map(|(_, claims)| claims)
+            .filter(|c| c.object_type == engram_core::envelope::ObjectType::Token as u8)
+            .map(|c| c.wire_len)
+            .sum();
+        assert!(token_wire_len > 0, "{restart_claims:?}");
+        assert_eq!(
+            used(&observed) - used_before,
+            tail_wire_len + token_wire_len
+        );
+        return;
+    }
+    // The newer record was left for the next pass, which publishes it.
+    let durable = store.durable_watermark(id).unwrap().unwrap();
+    assert!(store.writer_uploaded_through(id).unwrap().unwrap_or(0) < durable);
+    store.put_writer_schedule(id, 0, 250).unwrap();
+    restarted
+        .drive_session_writer(&observed, &ks, id, false)
+        .ok()
+        .expect("the pass after the stored tail must publish the newer record");
+    assert_eq!(
+        store.session_root(id).unwrap().unwrap().token_seq,
+        old_seq + 2
+    );
+    assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(durable));
+    assert!(store.completed_tail_uploads(id).unwrap().is_empty());
+}
+
 /// A participant that writes right after a restart can reach the door before
 /// the scheduler recovers its session. The door then re-acquires the lease
 /// itself and queues takeover verification. That is still this computer

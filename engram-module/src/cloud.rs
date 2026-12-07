@@ -3104,17 +3104,14 @@ impl CloudTarget {
                 })
             })
             .collect::<Result<Vec<_>, CloudError>>()?;
-        // Immutable object identities make a lost claim reply replay the same
-        // batch, including when the durable fold plan is resumed after restart.
-        let mut key = blake3::Hasher::new();
-        key.update(b"engram/session-batch/v3");
-        key.update(&term.to_le_bytes());
-        key.update(&instance);
-        for claim in &claims {
-            key.update(&claim.object_id);
-            key.update(&claim.wire_b3);
-        }
-        let client_key = key.finalize().as_bytes()[..16].try_into().unwrap();
+        // The key leaves out the term and process so that a restarted daemon
+        // replays its own open batch; see `session_claim_client_key`.
+        let device = runtime
+            .lock()
+            .expect("device lease")
+            .device()
+            .ok_or_else(|| CloudError::Http("session requires device credentials".into()))?;
+        let client_key = crate::session::writer::session_claim_client_key(session, device, &claims);
         let body = serde_json::to_value(Envelope {
             session_ref: Hex(session),
             term,
