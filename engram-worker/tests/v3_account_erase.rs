@@ -53,7 +53,22 @@ fn fixture(harness: &WorkerHarness, operation: &str, body: Value, status: u16) -
 }
 
 fn order(account: [u8; 16], deletion: [u8; 16]) -> Value {
-    json!({"account_id":ulid::encode(account), "deletion_id":ulid::encode(deletion)})
+    json!({"account_id":ulid::encode(account), "deletion_id":ulid::encode(deletion), "started_at_ms": 0})
+}
+
+fn assert_erased_at_call(reply: Value, before: u64) -> u64 {
+    let erased_at = reply["erased_at_ms"].as_u64().unwrap();
+    assert_eq!(reply, json!({"state":"erased", "erased_at_ms":erased_at}));
+    assert!(
+        (before..=now()).contains(&erased_at),
+        "not the time of this call: {erased_at}"
+    );
+    erased_at
+}
+
+fn complete_erase_call(harness: &WorkerHarness, order: Value) -> u64 {
+    let before = now();
+    assert_erased_at_call(fixture(harness, "erase", order, 200), before)
 }
 
 fn start() -> Option<WorkerHarness> {
@@ -270,18 +285,40 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
             .unwrap();
         assert_eq!(public.status(), 404, "{path}: {}", public.text().unwrap());
     }
-    let unknown_order = order([0x71; 16], DELETE);
-    let before_unknown = now();
-    let unknown = fixture(&harness, "erase", unknown_order.clone(), 200);
-    assert_eq!(unknown["state"], "erased");
-    assert!((before_unknown..=now()).contains(&unknown["erased_at_ms"].as_u64().unwrap()));
-    assert_eq!(fixture(&harness, "erase", unknown_order, 200), unknown);
+    let unknown_id = [0x71; 16];
+    let unknown_order = order(unknown_id, DELETE);
+    let unknown_erased = complete_erase_call(&harness, unknown_order.clone());
+    let unknown_client = harness.client_for_account(unknown_id).unwrap();
+    assert_eq!(
+        expect(unknown_client.state(unknown_id).unwrap(), 403)["code"],
+        "account_deleted"
+    );
+    // Let the wall clock advance so a saved first-reply timestamp cannot pass.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert!(complete_erase_call(&harness, unknown_order.clone()) > unknown_erased);
     let mut invalid = erase.clone();
     invalid["orgs"] = json!(["not-an-organization-id"]);
     assert_eq!(
         fixture(&harness, "erase", invalid, 409)["code"],
         "invalid_account_erase_order"
     );
+    let mut missing_time = erase.clone();
+    missing_time
+        .as_object_mut()
+        .unwrap()
+        .remove("started_at_ms");
+    assert_eq!(
+        fixture(&harness, "erase", missing_time, 409)["code"],
+        "invalid_account_erase_order"
+    );
+    for bad_time in [json!(-1), json!(1.5), json!("1"), Value::Null] {
+        let mut invalid = erase.clone();
+        invalid["started_at_ms"] = bad_time;
+        assert_eq!(
+            fixture(&harness, "erase", invalid, 409)["code"],
+            "invalid_account_erase_order"
+        );
+    }
 
     expect(
         account
@@ -395,17 +432,18 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
         1
     );
 
-    let mut erased = erasing;
+    let mut first_erased_at = None;
     for _ in 0..10 {
         account.alarm(expires_at + UPLOAD_WINDOW + 1);
-        erased = fixture(&harness, "erase", erase.clone(), 200);
-        if erased["state"] == "erased" {
+        let before = now();
+        let reply = fixture(&harness, "erase", erase.clone(), 200);
+        if reply["state"] == "erased" {
+            first_erased_at = Some(assert_erased_at_call(reply, before));
             break;
         }
+        assert_eq!(reply, erasing);
     }
-    assert_eq!(erased["state"], "erased");
-    let erased_at = erased["erased_at_ms"].as_u64().unwrap();
-    assert!((accepted_before..=now()).contains(&erased_at));
+    let first_erased_at = first_erased_at.expect("the final sweep must finish the erase");
     assert_eq!(
         fixture(&harness, "bucket", prefix, 200),
         json!({"keys":[], "truncated":false})
@@ -423,17 +461,16 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
             let rows: i64 = db.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| row.get(0)).unwrap();
             assert_eq!(rows, 0, "{table} survived the erase");
         }
-        let tombstone: (String, i64, i64) = db.query_row(
-            "SELECT deletion_id, accepted_at_ms, erased_at_ms FROM account_erase", [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).unwrap();
-        assert_eq!(tombstone.0, ulid::encode(DELETE));
-        assert!((accepted_before..=erased_at).contains(&u64::try_from(tombstone.1).unwrap()));
-        assert_eq!(u64::try_from(tombstone.2).unwrap(), erased_at);
+        let mut refuse_record = db.prepare("SELECT * FROM account_erase").unwrap();
+        assert_eq!(refuse_record.column_names().collect::<Vec<_>>(), ["id", "finished"]);
+        let tombstone: (i64, i64) = refuse_record.query_row([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(tombstone, (1, 1));
         Ok(())
     }).unwrap();
-    assert_eq!(fixture(&harness, "erase", erase, 200), erased);
-    assert_eq!(fixture(&harness, "erase", other_id, 200), erased);
+    let erased_on_retry = complete_erase_call(&harness, erase);
+    assert!(erased_on_retry > first_erased_at);
+    assert!(complete_erase_call(&harness, other_id) >= erased_on_retry);
+    assert!(complete_erase_call(&harness, unknown_order) > unknown_erased);
     account.assert_deleted_routes();
 }
 

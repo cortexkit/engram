@@ -6,15 +6,18 @@ use worker::{Date, Error, Request, Response, Result};
 
 #[derive(Deserialize)]
 pub(super) struct EraseRecord {
-    pub erased_at_ms: Option<u64>,
+    finished: u8,
 }
 
 impl EraseRecord {
     fn reply(self) -> Reply {
-        self.erased_at_ms
-            .map_or(Reply::Erasing, |erased_at_ms| Reply::Erased {
-                erased_at_ms,
-            })
+        if self.finished == 0 {
+            Reply::Erasing
+        } else {
+            Reply::Erased {
+                erased_at_ms: Date::now().as_millis(),
+            }
+        }
     }
 }
 
@@ -24,7 +27,7 @@ pub(super) fn record<B: rows_sql::SqlBackend>(
 ) -> rows_sql::R<Option<EraseRecord>> {
     match rows
         .counting()
-        .query_typed::<EraseRecord>("SELECT erased_at_ms FROM account_erase WHERE id=1", &[])
+        .query_typed::<EraseRecord>("SELECT finished FROM account_erase WHERE id=1", &[])
     {
         Ok(mut found) => Ok(found.pop().map(|row| row.into_inner())),
         Err(error) if error.contains("no such table: account_erase") => Ok(None),
@@ -36,14 +39,11 @@ fn failed(error: rows_sql::RowsError) -> Error {
     Error::RustError(error.to_string())
 }
 
-pub(super) fn complete<B: rows_sql::SqlBackend>(
-    rows: &rows_sql::SqlRows<B>,
-    now: u64,
-) -> Result<()> {
+pub(super) fn complete<B: rows_sql::SqlBackend>(rows: &rows_sql::SqlRows<B>) -> Result<()> {
     rows.counting()
         .exec_direct(
-            "UPDATE account_erase SET erased_at_ms=? WHERE id=1 AND erased_at_ms IS NULL",
-            &[rows_sql::SqlParam::Integer(now as i64)],
+            "UPDATE account_erase SET finished=1 WHERE id=1 AND finished=0",
+            &[],
         )
         .map_err(Error::RustError)?;
     Ok(())
@@ -75,7 +75,7 @@ impl EngramAccountDo {
         let rows = self.erase_rows();
         let storage = crate::do_rows::storage(&self.state);
         if let Some(record) = record(&rows).map_err(failed)? {
-            if record.erased_at_ms.is_none() {
+            if record.finished == 0 {
                 // Retry a failed or lost alarm without resetting purge progress.
                 storage.set_alarm(1i64).await?;
             }
@@ -109,14 +109,13 @@ impl EngramAccountDo {
                 Err(error) => return Err(Error::RustError(error)),
             };
             let has_backup = !objects.keys.is_empty() || objects.truncated || enrolled || wrappers || prior.is_some();
-            let erased_at = if has_backup { "NULL" } else { "?2" };
             rows.counting().exec_direct(
-                "CREATE TABLE IF NOT EXISTS account_erase (id INTEGER PRIMARY KEY CHECK(id=1), deletion_id TEXT NOT NULL, accepted_at_ms INTEGER NOT NULL, erased_at_ms INTEGER)",
+                "CREATE TABLE IF NOT EXISTS account_erase (id INTEGER PRIMARY KEY CHECK(id=1), finished INTEGER NOT NULL CHECK(finished IN (0,1)))",
                 &[],
             ).map_err(Error::RustError)?;
             rows.counting().exec_direct(
-                &format!("INSERT INTO account_erase VALUES (1,?1,?2,{erased_at})"),
-                &[rows_sql::SqlParam::Text(order.deletion_id), rows_sql::SqlParam::Integer(now as i64)],
+                "INSERT INTO account_erase (id,finished) VALUES (1,?)",
+                &[rows_sql::SqlParam::Integer(i64::from(!has_backup))],
             ).map_err(Error::RustError)?;
             if has_backup {
                 if enrolled {
@@ -143,7 +142,7 @@ impl EngramAccountDo {
         let record = record(&self.erase_rows())
             .map_err(failed)?
             .ok_or_else(|| Error::RustError("account erase record missing".into()))?;
-        if record.erased_at_ms.is_none() {
+        if record.finished == 0 {
             storage.set_alarm(1i64).await?;
         }
         Response::from_json(&record.reply())

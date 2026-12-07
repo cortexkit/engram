@@ -14,6 +14,7 @@ pub(crate) struct Order {
     pub deletion_id: String,
     #[serde(default)]
     orgs: Vec<String>,
+    started_at_ms: u64,
 }
 
 impl Order {

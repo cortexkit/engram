@@ -652,9 +652,12 @@ Account-service erasure uses the same resumable object and row cleanup, but
 discards unsent usage instead of waiting for the ledger to acknowledge it. It
 leaves a permanent refusal record outside the tables that purge wipes. It is
 not a signed lifecycle act. The account service calls
-`ERASE_ENGRAM.erase({account_id, deletion_id, orgs})` (`AccountErase` entrypoint).
-Engram validates organization IDs but stores no organization data. Retries
-report `erasing` or the original `erased_at_ms`. `ENGRAM_ACCOUNT_ERASE`
+`ERASE_ENGRAM.erase({account_id, deletion_id, orgs, started_at_ms})`
+(`AccountErase` entrypoint). Engram validates the IDs and the non-negative
+integer start time but keeps only whether erasure has finished for that account.
+An account with nothing stored is refused permanently and answers `erased`
+in the same call. Once complete, every retry answers `erased` with that call's
+`erased_at_ms`; the account service records the first answer. `ENGRAM_ACCOUNT_ERASE`
 stays off until the account service verifies the end-to-end deletion flow on
 a throwaway account. Pre-erase Worker builds can still open the
 database while the switch is off, but cannot enforce the refusal record;

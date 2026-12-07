@@ -649,7 +649,7 @@ impl EngramAccountDo {
                 let rows = rows.fork();
                 storage
                     .transaction(move |txn| async move {
-                        super::account_erase::complete(&rows, Date::now().as_millis())?;
+                        super::account_erase::complete(&rows)?;
                         txn.delete_multiple(vec!["purge_followup"]).await?;
                         Ok(())
                     })
