@@ -67,6 +67,14 @@ pub enum ProxyFault {
 
 pub type FaultRule = Box<dyn FnMut(&ProxiedRequest) -> Option<ProxyFault> + Send>;
 
+pub type ResponseHold = Box<dyn FnOnce() + Send>;
+pub type ResponseHoldRule = Box<dyn FnMut(&ProxiedRequest) -> Option<ResponseHold> + Send>;
+
+enum TransportRule {
+    Fault(FaultRule),
+    Hold(ResponseHoldRule),
+}
+
 /// Decides, per request, whether the proxy refuses it. The rule sees requests
 /// in arrival order and may keep its own state (e.g. "refuse the third PUT
 /// after the second claim batch").
@@ -78,7 +86,7 @@ pub struct RecordingProxy {
     thread: Option<JoinHandle<()>>,
     log: Arc<Mutex<Vec<Arc<Mutex<ProxiedRequest>>>>>,
     rule: Arc<Mutex<Option<RefusalRule>>>,
-    fault_rule: Arc<Mutex<Option<FaultRule>>>,
+    transport_rule: Arc<Mutex<Option<TransportRule>>>,
     /// Lets tests observe that the accept thread released the listening
     /// socket, without reconnecting to a port another test may have reused.
     #[cfg(test)]
@@ -105,12 +113,12 @@ impl RecordingProxy {
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
         let rule: Arc<Mutex<Option<RefusalRule>>> = Arc::new(Mutex::new(None));
-        let fault_rule: Arc<Mutex<Option<FaultRule>>> = Arc::new(Mutex::new(None));
+        let transport_rule = Arc::new(Mutex::new(None));
         let thread = {
             let stop = Arc::clone(&stop);
             let log = Arc::clone(&log);
             let rule = Arc::clone(&rule);
-            let fault_rule = Arc::clone(&fault_rule);
+            let transport_rule = Arc::clone(&transport_rule);
             thread::Builder::new()
                 .name("engram-e2e-proxy".into())
                 .spawn(move || {
@@ -122,9 +130,10 @@ impl RecordingProxy {
                         let upstream = upstream.clone();
                         let log = Arc::clone(&log);
                         let rule = Arc::clone(&rule);
-                        let fault_rule = Arc::clone(&fault_rule);
+                        let transport_rule = Arc::clone(&transport_rule);
                         thread::spawn(move || {
-                            let _ = serve_one(stream, &client, &upstream, &log, &rule, &fault_rule);
+                            let _ =
+                                serve_one(stream, &client, &upstream, &log, &rule, &transport_rule);
                         });
                     }
                 })
@@ -136,7 +145,7 @@ impl RecordingProxy {
             thread: Some(thread),
             log,
             rule,
-            fault_rule,
+            transport_rule,
             #[cfg(test)]
             listener: listener_probe,
         })
@@ -154,7 +163,20 @@ impl RecordingProxy {
 
     /// Install a transport fault rule independently of answered refusals.
     pub fn set_fault(&self, rule: Option<FaultRule>) {
-        *self.fault_rule.lock().expect("proxy fault lock") = rule;
+        *self
+            .transport_rule
+            .lock()
+            .expect("proxy transport rule lock") = rule.map(TransportRule::Fault);
+    }
+
+    /// Replace the transport rule with a request-arrival rule that can hold
+    /// individual replies. Each hold runs after the upstream reply is buffered
+    /// and outside the rule locks, so other requests can signal its release.
+    pub fn hold_responses(&self, rule: ResponseHoldRule) {
+        *self
+            .transport_rule
+            .lock()
+            .expect("proxy transport rule lock") = Some(TransportRule::Hold(rule));
     }
 
     /// Remove and return a snapshot of every request logged so far. Requests
@@ -196,7 +218,7 @@ fn serve_one(
     upstream: &str,
     log: &Mutex<Vec<Arc<Mutex<ProxiedRequest>>>>,
     rule: &Mutex<Option<RefusalRule>>,
-    fault_rule: &Mutex<Option<FaultRule>>,
+    transport_rule: &Mutex<Option<TransportRule>>,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -283,14 +305,22 @@ fn serve_one(
     // Decide and log under the rule lock, so the log order is the order the
     // rule saw requests in.
     let logged_record;
+    let response_hold;
     {
         let mut rule = rule.lock().expect("proxy rule lock");
         record.refused = rule.as_mut().is_some_and(|rule| rule(&record));
-        record.fault = fault_rule
+        response_hold = match transport_rule
             .lock()
-            .expect("proxy fault lock")
+            .expect("proxy transport rule lock")
             .as_mut()
-            .and_then(|rule| rule(&record));
+        {
+            Some(TransportRule::Fault(rule)) => {
+                record.fault = rule(&record);
+                None
+            }
+            Some(TransportRule::Hold(rule)) => rule(&record),
+            None => None,
+        };
         logged_record = Arc::new(Mutex::new(record.clone()));
         log.lock()
             .expect("proxy log lock")
@@ -389,6 +419,9 @@ fn serve_one(
         Some(ProxyFault::DropResponse) => return Ok(()),
         Some(ProxyFault::DelayResponse(delay)) => thread::sleep(delay),
         _ => {}
+    }
+    if let Some(hold) = response_hold {
+        hold();
     }
     out.push_str(&format!(
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
