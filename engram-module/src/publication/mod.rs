@@ -291,7 +291,7 @@ impl EngramState {
             let mut retry = params.clone();
             retry["stalePublicationBaseRetry"] = json!(true);
             let mut cost = None;
-            result = self.backup_run_inner(&retry, &mut cost);
+            result = self.backup_run_inner(&retry, &mut cost, caller);
             if let Some(store) = &self.store {
                 let (code, detail) = match &result {
                     Ok(_) => (None, None),

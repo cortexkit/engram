@@ -1,4 +1,5 @@
 use crate::*;
+use engram_store::{CaptureCaller, GenerationTrigger};
 
 /// Record which phase a running capture is in. The phase is a progress
 /// readout for status; a failed write is logged and the capture continues,
@@ -55,7 +56,7 @@ impl EngramState {
     pub(crate) fn backup_run(
         &self,
         params: &serde_json::Value,
-        caller: engram_store::CaptureCaller,
+        caller: CaptureCaller,
         environment: [u8; 32],
     ) -> Result<serde_json::Value, (String, String)> {
         // Keep acquisition and execution converged on the terminal funnel below.
@@ -72,7 +73,7 @@ impl EngramState {
         let guard = RunGuard::acquire(self, RunKind::Backup);
         let mut capture_cost = None;
         let result = match &guard {
-            Ok(_) => self.backup_run_inner(params, &mut capture_cost),
+            Ok(_) => self.backup_run_inner(params, &mut capture_cost, caller),
             Err(refusal) => Err(refusal.clone()),
         };
         // Every capture that acquired the guard is latched HERE, at the one line
@@ -144,18 +145,20 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let environment = capture_environment_token(self, params);
-        self.backup_run(params, engram_store::CaptureCaller::Management, environment)
+        self.backup_run(params, CaptureCaller::Management, environment)
     }
 
     pub(crate) fn backup_run_inner(
         &self,
         params: &serde_json::Value,
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
+        caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
         self.backup_run_inner_with_manifest_limit(
             params,
             capture_cost,
             capture_manifest::UPLOAD_LIMIT,
+            caller,
         )
     }
 
@@ -164,9 +167,16 @@ impl EngramState {
         params: &serde_json::Value,
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         manifest_upload_limit: u64,
+        caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
         repo_budget::run(&mut std::io::stderr(), |repo_budget| {
-            self.backup_run_attempt(params, capture_cost, manifest_upload_limit, repo_budget)
+            self.backup_run_attempt(
+                params,
+                capture_cost,
+                manifest_upload_limit,
+                repo_budget,
+                caller,
+            )
         })
     }
 
@@ -176,6 +186,7 @@ impl EngramState {
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         manifest_upload_limit: u64,
         repo_budget: &mut repo_budget::RepoBudget,
+        caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
         self.check_global_restore_recovery()?;
         if self.enrollment_checked()?.is_none() {
@@ -1763,7 +1774,7 @@ impl EngramState {
             &mut mint,
             &barrier_ids,
             || {
-                store.record_generation_full(
+                store.record_generation_with_trigger(
                     reservation,
                     pub_id,
                     commit_hash,
@@ -1774,6 +1785,11 @@ impl EngramState {
                     staged_bytes,
                     &capture_skips,
                     Some(&closure_accounting),
+                    match caller {
+                        CaptureCaller::Scheduler => Some(GenerationTrigger::Scheduled),
+                        CaptureCaller::Management => Some(GenerationTrigger::Manual),
+                        CaptureCaller::Unknown => None,
+                    },
                 )
             },
         )?;
@@ -1884,6 +1900,7 @@ impl EngramState {
                     &retry,
                     capture_cost,
                     manifest_upload_limit,
+                    caller,
                 );
             }
             Err((code, message))
@@ -1938,6 +1955,7 @@ impl EngramState {
                     &retry_params,
                     capture_cost,
                     manifest_upload_limit,
+                    caller,
                 );
             }
             Err(error) => return Err(publish_phase_error(error)),

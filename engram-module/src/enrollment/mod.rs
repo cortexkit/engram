@@ -221,7 +221,10 @@ impl EngramState {
                 return Err(("already_enrolled".into(), "this device already holds a confirmed enrollment; unenroll is an explicit destructive operation".into()));
             }
             return match pending.as_ref().and_then(|row| genesis_confirmation(&ks, row)) {
-                Some(GenesisConfirmation::Reproducible(code)) => Ok(pending_genesis_response(&ks, &code)),
+                Some(GenesisConfirmation::Reproducible(code)) => {
+                    store.prune_backup_app_accounts(ks.account_id).map_err(store_error)?;
+                    Ok(pending_genesis_response(&ks, &code))
+                }
                 None if pending.is_some() => Err((
                         "already_enrolled".into(),
                         "this device already holds an enrollment with a different recovery confirmation pending".into(),
@@ -365,6 +368,9 @@ impl EngramState {
                 )
             })
         })?;
+        store
+            .prune_backup_app_accounts(account_id)
+            .map_err(store_error)?;
         let ks = kf
             .load()
             .map_err(crate::keystore::ceremony_failure)?
@@ -1032,6 +1038,7 @@ impl EngramState {
                 &mut ceremonies,
                 &transfer.last_data_root,
                 pending.request_digest,
+                ks.account_id,
             )?;
             return Ok(completed(ks.device_pseudonym));
         }

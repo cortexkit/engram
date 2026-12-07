@@ -45,7 +45,13 @@ fn exact_piece_budget_fixture(with_independent_repo: bool) {
     let mut log = Vec::new();
     let capped = repo_budget::run(&mut log, |budget| {
         attempts += 1;
-        state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
+        state.backup_run_attempt(
+            &params,
+            &mut None,
+            capture_manifest::UPLOAD_LIMIT,
+            budget,
+            engram_store::CaptureCaller::Management,
+        )
     });
     let capped = capped.unwrap();
     let journal = run_journal(&state, &capped);

@@ -146,7 +146,11 @@ fn removal_journal_captures_after_the_database_snapshot_it_describes() {
     });
     let hook_guard = ClearCapturePassHook;
     let mut capture_cost = None;
-    let run_result = state.backup_run_inner(&params, &mut capture_cost);
+    let run_result = state.backup_run_inner(
+        &params,
+        &mut capture_cost,
+        engram_store::CaptureCaller::Management,
+    );
     drop(hook_guard);
     let run = run_result.unwrap();
 
@@ -273,9 +277,21 @@ fn a_local_only_second_capture_reuses_every_unchanged_member() {
     let (data_home, state) = fleet_backup_test_fixture();
     let params = pack_fixture(&data_home);
     let mut capture_cost = None;
-    let first = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let first = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let pack = run_journal(&state, &first).entries["pack-test/tree"][0].chunks[0].object_id;
-    let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let second = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let journal = run_journal(&state, &second);
     assert_eq!(journal.filetree["pack-test/tree"].members_reused, 6);
     assert!(journal.entries["pack-test/tree"]
@@ -294,7 +310,13 @@ fn a_local_only_device_does_not_reuse_a_pack_missing_from_local_staging() {
     let (data_home, state) = fleet_backup_test_fixture();
     let params = pack_fixture(&data_home);
     let mut capture_cost = None;
-    let first = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let first = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let pack = run_journal(&state, &first).entries["pack-test/tree"][0].chunks[0].object_id;
     let generation = state
         .store
@@ -304,7 +326,13 @@ fn a_local_only_device_does_not_reuse_a_pack_missing_from_local_staging() {
         .unwrap()
         .unwrap();
     std::fs::remove_file(staging_dir_of(&state, &generation).join(hex16(&pack))).unwrap();
-    let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let second = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let journal = run_journal(&state, &second);
     assert_eq!(journal.filetree["pack-test/tree"].members_reused, 0);
     assert!(journal.entries["pack-test/tree"]
@@ -331,8 +359,20 @@ fn a_cloud_device_without_a_published_head_does_not_warm_members_from_local_stag
     std::fs::write(&keystore_path, serde_json::to_vec(&custodian).unwrap()).unwrap();
     assert!(state.enrollment().unwrap().cloud_quota_bytes.is_some());
     let mut capture_cost = None;
-    state.backup_run_inner(&params, &mut capture_cost).unwrap();
-    let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
+    let second = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let journal = run_journal(&state, &second);
     assert_eq!(journal.filetree["pack-test/tree"].members_reused, 0);
     assert!(journal.entries["pack-test/tree"]
@@ -359,7 +399,13 @@ fn a_refused_pack_is_purged_from_the_member_rows_and_its_files_packed_afresh() {
 
     // Unchanged files are pinned as their ranges of the head pack.
     let mut capture_cost = None;
-    let reused = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let reused = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let reused_journal = run_journal(&state, &reused);
     assert!(reused_journal.entries["pack-test/tree"]
         .iter()
@@ -369,7 +415,13 @@ fn a_refused_pack_is_purged_from_the_member_rows_and_its_files_packed_afresh() {
     // The Worker refused reuse of the pack; the self-heal recorded its id.
     let store = state.store.as_ref().unwrap();
     store.put_publication_replan_exclusions(&[pack]).unwrap();
-    let replan = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let replan = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let replan_journal = run_journal(&state, &replan);
     for item in &replan_journal.entries["pack-test/tree"] {
         assert_ne!(
@@ -455,7 +507,13 @@ fn a_pagedb_capture_patches_the_published_head_and_caches_only_its_map() {
     // objects, and the capture patches it instead of re-sealing every page.
     touch_a_few_pages(&connection, 0xA1);
     let mut capture_cost = None;
-    let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let second = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let page = &second["pageDb"][0];
     assert_eq!(page["capture"], json!("patch"), "{second}");
     assert_eq!(page["isBase"], json!(false));
@@ -477,7 +535,13 @@ fn a_pagedb_capture_patches_the_published_head_and_caches_only_its_map() {
     // The head has not moved (the second capture was never published), so
     // the next capture patches the same head, now straight from the cache.
     touch_a_few_pages(&connection, 0xB2);
-    let third = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let third = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     assert_eq!(third["pageDb"][0]["capture"], json!("patch"), "{third}");
     assert_eq!(third["pageDb"][0]["mapSeq"], json!(1));
     assert_eq!(third["pageDb"][0]["headMapSource"], json!("cache"));
@@ -674,7 +738,13 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
     // ordinary repack rule produces (the capture is not published, so the
     // head stays where it was).
     let mut capture_cost = None;
-    let natural = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    let natural = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let page = &natural["pageDb"][0];
     assert_eq!(page["capEscalation"]["fired"], json!(false), "{page}");
     let natural_closure = page["closureObjects"].as_u64().unwrap();
@@ -693,7 +763,11 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
     let mut pressured = params.clone();
     pressured["testGenerationClosureLimit"] = json!(limit);
     let run = state
-        .backup_run_inner(&pressured, &mut capture_cost)
+        .backup_run_inner(
+            &pressured,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
         .unwrap_or_else(|error| panic!("escalated capture refused: {error:?}"));
     let closure = run["pageDb"][0]["closureObjects"].as_u64().unwrap();
     assert!(closure <= limit, "closure {closure} over limit {limit}");
@@ -756,7 +830,13 @@ fn backup_status_reports_the_last_page_map_cache_write_per_entry() {
     // The head map is rebuilt and cached by the next capture.
     touch_a_few_pages(&connection, 0xD4);
     let mut capture_cost = None;
-    state.backup_run_inner(&params, &mut capture_cost).unwrap();
+    state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let written = cache_status(&state);
     assert_eq!(written["lastWrite"], json!("written"), "{written}");
     assert_eq!(written["consecutiveFailures"], json!(0));
@@ -780,7 +860,13 @@ fn backup_status_reports_the_last_page_map_cache_write_per_entry() {
     std::fs::create_dir_all(cache_file.join("blocker")).unwrap();
     for (attempt, marker) in [(1, 0xE5), (2, 0xF6)] {
         touch_a_few_pages(&connection, marker);
-        let run = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let run = state
+            .backup_run_inner(
+                &params,
+                &mut capture_cost,
+                engram_store::CaptureCaller::Management,
+            )
+            .unwrap();
         assert_eq!(run["pageDb"][0]["headMapSource"], json!("staging"), "{run}");
         let failed = cache_status(&state);
         assert_eq!(failed["lastWrite"], json!("failed"), "{failed}");
@@ -819,7 +905,11 @@ fn a_pagedb_capture_refuses_when_the_head_map_cannot_be_materialised() {
     touch_a_few_pages(&connection, 0xC3);
     let mut capture_cost = None;
     let (code, message) = state
-        .backup_run_inner(&params, &mut capture_cost)
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
         .expect_err("a lost head map must refuse the capture, not take a silent Base");
     assert_eq!(code, "head_page_map_unavailable", "{message}");
     assert!(message.contains("page_map_chain_broken"), "{message}");

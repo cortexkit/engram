@@ -1,6 +1,29 @@
 use crate::test_support::*;
 use crate::*;
 
+#[tokio::test]
+async fn scheduled_capture_records_generation_trigger() {
+    let _kdf_slot = kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let state = Arc::new(state);
+    capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), |_| {
+        json!({
+            "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true,
+        })
+    })
+    .await;
+    let (_, trigger) = state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation_with_trigger(1)
+        .unwrap()
+        .expect("scheduled capture staged its first generation");
+    assert_eq!(trigger, Some(engram_store::GenerationTrigger::Scheduled));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn capture_attempts_latch_and_classify_by_outcome() {
     let _kdf_slot = crate::test_support::kdf();

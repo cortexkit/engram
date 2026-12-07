@@ -1756,7 +1756,13 @@ pub(crate) fn capture_and_mark_published(
     params: &serde_json::Value,
 ) -> (serde_json::Value, engram_store::GenerationRow) {
     let mut capture_cost = None;
-    let run = state.backup_run_inner(params, &mut capture_cost).unwrap();
+    let run = state
+        .backup_run_inner(
+            params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
     let store = state.store.as_ref().unwrap();
     let seq = run["generation"].as_u64().unwrap();
     store

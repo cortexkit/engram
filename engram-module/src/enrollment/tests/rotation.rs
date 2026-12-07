@@ -2,6 +2,38 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn adopting_an_account_prunes_previous_backup_app_rows() {
+    let _kdf_slot = kdf();
+    let (path, state) = ceremony_test_state();
+    let old_account = [0x2a; 16];
+    let store = state.store.as_ref().unwrap();
+    store
+        .with_backup_app_write(old_account, |write| {
+            write.record_usage_sample(engram_store::BackupUsageSample {
+                read_at_ms: 10,
+                used_bytes: 42,
+            })?;
+            write.record_recovery_code_set_at(10)
+        })
+        .unwrap();
+    assert_eq!(
+        store.backup_usage_samples(old_account, 10).unwrap().len(),
+        1
+    );
+    assert_eq!(store.recovery_code_set_at(old_account).unwrap(), Some(10));
+
+    state.enroll(&json!({"localOnly": true})).unwrap();
+    assert_ne!(state.enrollment().unwrap().account_id, old_account);
+    assert!(store
+        .backup_usage_samples(old_account, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.recovery_code_set_at(old_account).unwrap(), None);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn lost_genesis_response_retries_with_identical_recovery_code() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();

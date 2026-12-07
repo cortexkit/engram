@@ -856,6 +856,9 @@ impl EngramState {
             kf.store_recovered(&ks)
                 .map_err(crate::keystore::ceremony_failure)?;
         }
+        store
+            .prune_backup_app_accounts(ks.account_id)
+            .map_err(store_error)?;
 
         Ok(json!({
             "account": account_hex,

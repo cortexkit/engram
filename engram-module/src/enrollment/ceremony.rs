@@ -36,6 +36,9 @@ pub(super) fn promote_request(
     // Keep the requester secret until its operational keys and roots are
     // durable and its SQLite witness has been removed.
     kf.store_recovered(ks).map_err(ceremony_failure)?;
+    store
+        .prune_backup_app_accounts(ks.account_id)
+        .map_err(store_error)?;
     store.put_root_set(roots).map_err(store_error)?;
     finish_request(store, ceremonies, digest)
 }
@@ -45,7 +48,11 @@ pub(super) fn resume_promoted_request(
     ceremonies: &mut Ceremonies<'_>,
     roots: &[u8],
     digest: [u8; 32],
+    account_id: [u8; 16],
 ) -> Result<(), Refusal> {
+    store
+        .prune_backup_app_accounts(account_id)
+        .map_err(store_error)?;
     store.resume_enrollment_roots(roots).map_err(store_error)?;
     finish_request(store, ceremonies, digest)
 }

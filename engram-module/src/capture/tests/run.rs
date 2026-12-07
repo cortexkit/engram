@@ -1,6 +1,27 @@
 use crate::test_support::*;
 use crate::*;
 
+#[test]
+fn manual_capture_records_generation_trigger() {
+    let _kdf_slot = kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let reply = state
+        .backup_run_management(&json!({
+            "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true,
+        }))
+        .unwrap();
+    let (_, trigger) = state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation_with_trigger(reply["generation"].as_u64().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(trigger, Some(engram_store::GenerationTrigger::Manual));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// A device with no published head must capture against an EMPTY reusable
 /// set. The only way its stored map can hold rows is that earlier captures
 /// warmed it and their publishes never landed, so every row names an object

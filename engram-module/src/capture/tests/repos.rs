@@ -146,7 +146,12 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
     };
     let repo_ids = add_manifest_pressure_repos(&path, &state);
     let run = state
-        .backup_run_inner_with_manifest_limit(&params, &mut None, SMALL_MANIFEST_LIMIT)
+        .backup_run_inner_with_manifest_limit(
+            &params,
+            &mut None,
+            SMALL_MANIFEST_LIMIT,
+            engram_store::CaptureCaller::Management,
+        )
         .expect("pieced root stays under a small limit with all entries kept");
     assert_eq!(run["published"], true);
     assert_eq!(run["entries"], 3);
@@ -316,7 +321,12 @@ fn manifest_limit_without_repos_still_refuses_oversized_modules() {
     let params = json!({"descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true});
     add_manifest_pressure_repos(&path, &state);
     let error = state
-        .backup_run_inner_with_manifest_limit(&params, &mut None, 1)
+        .backup_run_inner_with_manifest_limit(
+            &params,
+            &mut None,
+            1,
+            engram_store::CaptureCaller::Management,
+        )
         .unwrap_err();
     assert_eq!(
         error.0, "manifest_exceeds_upload_limit",
@@ -387,7 +397,12 @@ fn pieced_small_limit_uploads_all_entries_and_pieces() {
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     params["workerUrl"] = json!(proxy.url());
     let run = state
-        .backup_run_inner_with_manifest_limit(&params, &mut None, SMALL_MANIFEST_LIMIT)
+        .backup_run_inner_with_manifest_limit(
+            &params,
+            &mut None,
+            SMALL_MANIFEST_LIMIT,
+            engram_store::CaptureCaller::Management,
+        )
         .expect("pieced root stays under a small limit with all entries kept");
     assert_eq!(run["published"], true);
     let journal = run_journal(&state, &run);
@@ -1305,7 +1320,13 @@ fn repo_over_backup_limit_many_repos_replan_per_proven_overflow_and_log() {
     let mut log = Vec::new();
     let response = repo_budget::run(&mut log, |budget| {
         attempts += 1;
-        state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
+        state.backup_run_attempt(
+            &params,
+            &mut None,
+            capture_manifest::UPLOAD_LIMIT,
+            budget,
+            engram_store::CaptureCaller::Management,
+        )
     })
     .unwrap();
     assert_eq!(response["published"], true);
@@ -1747,7 +1768,13 @@ fn repo_budget_content_estimates_keep_repos_that_geometric_reserves_evicted() {
     let mut log = Vec::new();
     let run = repo_budget::run(&mut log, |budget| {
         attempts += 1;
-        state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
+        state.backup_run_attempt(
+            &params,
+            &mut None,
+            capture_manifest::UPLOAD_LIMIT,
+            budget,
+            engram_store::CaptureCaller::Management,
+        )
     })
     .unwrap();
     let log = String::from_utf8(log).unwrap();
@@ -1799,8 +1826,13 @@ fn repo_over_backup_limit_module_only_overflow_fails_typed_without_a_restart() {
     let mut log = Vec::new();
     let error = repo_budget::run(&mut log, |budget| {
         attempts += 1;
-        let result =
-            state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget);
+        let result = state.backup_run_attempt(
+            &params,
+            &mut None,
+            capture_manifest::UPLOAD_LIMIT,
+            budget,
+            engram_store::CaptureCaller::Management,
+        );
         skipped = budget.skipped.keys().cloned().collect::<Vec<_>>();
         result
     })
@@ -1891,7 +1923,13 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
         let mut log = Vec::new();
         let run = repo_budget::run(&mut log, |budget| {
             attempts += 1;
-            state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
+            state.backup_run_attempt(
+                &params,
+                &mut None,
+                capture_manifest::UPLOAD_LIMIT,
+                budget,
+                engram_store::CaptureCaller::Management,
+            )
         })
         .unwrap();
         let fresh = fresh

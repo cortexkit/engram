@@ -361,6 +361,7 @@ fn backup_status_surfaces_page_map_status_and_generation_closure() {
                 "captureOnly": true,
             }),
             &mut capture_cost,
+            engram_store::CaptureCaller::Management,
         )
         .unwrap();
     assert_eq!(run["pageDb"][0]["entry"], json!("page-test/db"));
