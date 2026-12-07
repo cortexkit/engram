@@ -700,7 +700,10 @@ Storage is reclaimed later by the sweep, not by this call.
 - A nonempty real call requires the preview digest and prompts for presence
   even on trusted desktop routes. The presence prompt summarizes the
   selection; the daemon signs one `DeleteGenerations` record with the exact
-  pairs and rechecks them before posting. On success it returns `deleted:true`.
+  pairs and rechecks them before posting. Before returning `deleted:true`,
+  it verifies and reconciles the new control head so `backup.list` can report
+  the points as removing at once. `landed_unreconciled` means the deletion
+  landed but that local sync failed.
   The act is all or nothing. Retry a lost reply with the same `requestKey`
   and parameters to get the first answer without signing a second deletion.
   For a new attempt after a rank refusal, preview again with a new key.

@@ -625,16 +625,6 @@ async fn delete_replies(
         .await;
     assert_eq!(deleted["result"]["deleted"], true);
     assert_eq!(deleted["result"]["delete"], plan["delete"]);
-    // A fresh deletion request refreshes the local control head before listing.
-    route
-        .call(
-            samples,
-            "delete-already-removing",
-            DELETE,
-            json!({"computer":computer,"generations":[rank],"requestKey":"removing"}),
-            Some("restore_point_deleted"),
-        )
-        .await;
     let removing = route
         .call(
             samples,
@@ -644,10 +634,21 @@ async fn delete_replies(
             None,
         )
         .await;
-    assert_eq!(
-        removing["result"]["items"][0]["deletableReason"],
-        "removing"
-    );
+    let rows = removing["result"]["items"].as_array().unwrap();
+    assert_eq!(rows[0]["generation"], rank);
+    assert_eq!(rows[0]["state"], "removing");
+    assert_eq!(rows[0]["deletableReason"], "removing");
+    assert_eq!(rows[1]["generation"], head);
+    assert_eq!(rows[1]["state"], "kept");
+    route
+        .call(
+            samples,
+            "delete-already-removing",
+            DELETE,
+            json!({"computer":computer,"generations":[rank],"requestKey":"removing"}),
+            Some("restore_point_deleted"),
+        )
+        .await;
     route.call(samples, "restore-start-deleted-point", "restore.start", json!({"generation":rank,"requestKey":"restore-deleted","targetRoot":samples.root.join("deleted-restore")}), Some("restore_point_deleted")).await;
     let empty = route
         .call(

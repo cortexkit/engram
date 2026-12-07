@@ -1,5 +1,6 @@
 use super::jobs::blocking;
 use super::request_keys::{storage, Answer, Refusal, RequestKey, Scope};
+use crate::enrollment::chain::{landed_but_unreconciled, sync_chain};
 use crate::{cloud, hex16, keystore, EngramState, RunGuard};
 use engram_core::control::LifecycleAct;
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -194,7 +195,7 @@ fn start(
     plan: Plan,
     signer: [u8; 16],
 ) -> Answer {
-    let _guard =
+    let guard =
         match RunGuard::acquire_for_deletion(state, scope.account, plan.device, &plan.ranks()) {
             Ok(guard) => guard,
             Err(refusal) => return request.commit(scope, |_, _| Ok(Err(refusal))),
@@ -206,7 +207,7 @@ fn start(
     };
     let journal = Journal { plan, signer, wire };
     let pending = request.record_pending(scope, journal.encode())?;
-    post(state, request, scope, params, cloud, pending, journal)
+    post(state, request, scope, guard, cloud, pending, journal)
 }
 
 fn resume(
@@ -217,7 +218,7 @@ fn resume(
     pending: BackupRequestPending,
 ) -> Answer {
     let journal: Journal = serde_json::from_slice(&pending.journal).map_err(storage)?;
-    let _guard = RunGuard::acquire_for_deletion(
+    let guard = RunGuard::acquire_for_deletion(
         state,
         scope.account,
         journal.plan.device,
@@ -226,65 +227,82 @@ fn resume(
     let cloud = Cloud::connect(state, scope, params)?;
     // The points may already be Removing: replay the exact bytes before doing
     // any freshness check. Only a stale-parent verdict permits a replacement.
-    post(state, request, scope, params, cloud, pending, journal)
+    post(state, request, scope, guard, cloud, pending, journal)
 }
 
 fn post(
     state: &EngramState,
     request: &RequestKey,
     scope: &Scope,
-    params: &Value,
+    guard: RunGuard,
     mut cloud: Cloud,
     mut pending: BackupRequestPending,
     mut journal: Journal,
 ) -> Answer {
-    let mut replaced = false;
-    let answer = loop {
-        match cloud
-            .target
-            .post_signed_lifecycle_act(&scope.account, &journal.wire)
-        {
-            Ok(_) => {
-                state.forget_deleted_ranks(
-                    scope.account,
-                    journal.plan.device,
-                    &journal.plan.ranks(),
-                )?;
-                break Ok(journal.plan.reply(Some(true)));
-            }
-            Err(cloud::CloudError::Rejected(409, ref body))
-                if crate::enrollment::is_stale_control_head_refusal(body) =>
+    let kf = state
+        .keystore
+        .as_ref()
+        .ok_or_else(|| Refusal::new("no_storage", "no keystore home"))?;
+    // Keep an unconfirmed attempt pending so a retry can replay the signed
+    // record, even if the Worker already committed it before the reply was lost.
+    let attempt = (|| {
+        let mut replaced = false;
+        loop {
+            match cloud
+                .target
+                .post_signed_lifecycle_act(&scope.account, &journal.wire)
             {
-                if replaced {
-                    // Keep the new pending wire so another retry can resume.
-                    return Err(Refusal::new(
-                        "signed_operation_stale",
-                        "The control head changed again; retry the same requestKey.",
-                    ));
+                Ok(_) => return Ok(Ok(journal.plan.reply(Some(true)))),
+                Err(cloud::CloudError::Rejected(409, ref body))
+                    if crate::enrollment::is_stale_control_head_refusal(body) =>
+                {
+                    if replaced {
+                        return Err(Refusal::new(
+                            "signed_operation_stale",
+                            "The control head changed again; retry the same requestKey.",
+                        ));
+                    }
+                    sync_chain(&cloud.target, &cloud.ks, kf).map_err(|_| {
+                        Refusal::new("cloud_read_error", "The control chain could not be read.")
+                    })?;
+                    cloud.ks = state
+                        .enrollment_checked()?
+                        .filter(|ks| ks.account_id == scope.account)
+                        .ok_or_else(super::not_enrolled)?;
+                    match cloud.sign(&journal.plan, journal.signer) {
+                        Ok(wire) => journal.wire = wire,
+                        Err(refusal) if refusal.code == "cloud_read_error" => return Err(refusal),
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                    let next = journal.encode();
+                    request.advance_pending(
+                        scope,
+                        &pending,
+                        BackupRequestUpdate::Pending(&next),
+                    )?;
+                    pending.journal = next;
+                    replaced = true;
                 }
-                cloud = Cloud::connect(state, scope, params)?;
-                match cloud.sign(&journal.plan, journal.signer) {
-                    Ok(wire) => journal.wire = wire,
-                    Err(refusal) if refusal.code == "cloud_read_error" => return Err(refusal),
-                    Err(refusal) => break Err(refusal),
+                Err(error) => {
+                    match worker_refusal(&error) {
+                        Some(refusal) => return Ok(Err(refusal)),
+                        None => return Err(Refusal::new(
+                            "cloud_unreachable",
+                            "The cloud did not confirm the deletion; retry the same requestKey.",
+                        )),
+                    }
                 }
-                let next = journal.encode();
-                request.advance_pending(scope, &pending, BackupRequestUpdate::Pending(&next))?;
-                pending.journal = next;
-                replaced = true;
             }
-            Err(error) => match worker_refusal(&error) {
-                Some(refusal) => break Err(refusal),
-                // Transport loss does not tell us whether the record committed.
-                None => {
-                    return Err(Refusal::new(
-                        "cloud_unreachable",
-                        "The cloud did not confirm the deletion; retry the same requestKey.",
-                    ))
-                }
-            },
         }
-    };
+    })();
+    // Sync also handles uncertain outcomes and applies deletions from verified
+    // records. Release the posting guard so that cleanup can claim the run slot.
+    drop(guard);
+    let synced = sync_chain(&cloud.target, &cloud.ks, kf);
+    let answer = attempt?;
+    if answer.is_ok() {
+        synced.map_err(|failure| landed_but_unreconciled("the restore point deletion", failure))?;
+    }
     let encoded = serde_json::to_vec(&answer).expect("JSON answer is serializable");
     request.advance_pending(scope, &pending, BackupRequestUpdate::Answer(&encoded))?;
     answer
@@ -321,8 +339,6 @@ fn worker_refusal(error: &cloud::CloudError) -> Option<Refusal> {
 }
 
 impl EngramState {
-    /// Apply a verified deletion to this computer's matching local generations.
-    /// A reused rank is not the deleted point unless the manifest also matches.
     pub(crate) fn forget_deleted_ranks(
         &self,
         account: [u8; 16],
@@ -341,6 +357,8 @@ impl EngramState {
     }
 }
 
+/// Apply a verified deletion to this computer's matching local generations.
+/// A reused rank is not the deleted point unless the manifest also matches.
 pub(crate) fn forget_deleted_ranks(
     store: &engram_store::EngramStore,
     kf: &crate::keystore::KeystoreFile,
