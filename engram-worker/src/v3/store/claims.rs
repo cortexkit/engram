@@ -132,14 +132,21 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         note_reads(self.rows, sql, before);
         match expiry {
             Ok(rows) => Ok(rows.first().and_then(|row| row.expires_at)),
-            Err(error) if error.contains("no such column: claim_expiry_high_water") => Ok(self
-                .query::<Expiry>(
+            Err(error) if error.contains("no such column: claim_expiry_high_water") => {
+                let sql =
                     "SELECT NULLIF((SELECT MAX(expires_at) FROM v3_claim_batches),0) AS expires_at
-                     FROM v2_registers WHERE id=1",
-                    &[],
-                )?
-                .pop()
-                .and_then(|row| row.expires_at)),
+                           FROM v2_registers WHERE id=1";
+                let before = read_count(self.rows);
+                let expiry = self.rows.counting().query_typed::<Expiry>(sql, &[]);
+                note_reads(self.rows, sql, before);
+                match expiry {
+                    Ok(rows) => Ok(rows.first().and_then(|row| row.expires_at)),
+                    // A legacy account erased before its first v3 activation
+                    // has no v3 claim table and could not have issued receipts.
+                    Err(error) if error.contains("no such table: v3_claim_batches") => Ok(None),
+                    Err(error) => Err(storage_error(error)),
+                }
+            }
             Err(error) => Err(storage_error(error)),
         }
     }

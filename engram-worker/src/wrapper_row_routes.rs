@@ -134,6 +134,11 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     // Hold only wrapper writers across the R2 await. Different locators share
     // an account cap; identical locators must never race different ciphertext.
     let _writer = account_do.wrapper_writer.lock().await;
+    // A wrapper upload can enter the account object before deletion and wait
+    // on this lock. Recheck deletion before writing bytes to R2.
+    if account_do.is_account_deleted()? {
+        return typed_error(403, "account_deleted");
+    }
     let pending = crate::do_rows::storage(&account_do.state)
         .get::<super::super::purge_lifecycle::Followup>("purge_followup")
         .await?

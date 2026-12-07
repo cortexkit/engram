@@ -110,6 +110,25 @@ function json(body, status = 200) {
   });
 }
 
+// The harness routes only this fixture path to the stub's default fetch. The
+// actual erase still uses the named service binding, not Engram's fetch handler.
+async function eraseFixture(request, env, operation) {
+  if (operation === "erase") {
+    try {
+      return json(await env.ERASE_ENGRAM.erase(await request.json()));
+    } catch (error) {
+      return json({ type: error.name, code: error.message }, 409);
+    }
+  }
+  if (operation === "bucket") {
+    const { prefix } = await request.json();
+    const { objects, truncated } = await env.ENGRAM_OBJECTS.list({ prefix });
+    return json({ keys: objects.map((object) => object.key), truncated });
+  }
+  if (operation === "received") return control(operation, request);
+  return json({ error: "not found" }, 404);
+}
+
 async function control(op, request) {
   const { account, ...body } = (await request.json().catch(() => ({}))) ?? {};
   if (typeof account !== "string" || !account) {
@@ -263,7 +282,11 @@ export class EngramUsageIngest extends WorkerEntrypoint {
 }
 
 export default {
-  async fetch() {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (env.ERASE_ENGRAM && path.startsWith("/__account-erase-test/")) {
+      return eraseFixture(request, env, path.slice("/__account-erase-test/".length));
+    }
     return new Response("usage ingest stub: reachable only through its entrypoint", {
       status: 404,
     });

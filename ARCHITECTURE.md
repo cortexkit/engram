@@ -604,6 +604,13 @@ route and no implemented server reconstruction from R2 mirrors. See
   fence late uploads through the later of the issued claim-expiry high-water
   mark and surviving batch expiries, plus the 180-second upload window.
   Deleting batch rows does not lower that deadline.
+  The account service can instead order a permanent erase through the named
+  `AccountErase` service binding, with no public route or device signature.
+  The account object immediately refuses genesis and device requests with
+  `403 account_deleted`, and sends no further usage or account-state records.
+  Edge-only object routes keep working until a previously issued token expires
+  (at most 30 minutes); PUTs also need a valid claim. Erase reports completion
+  only after both windows close and a final R2 listing finds the prefix empty.
 - **Second device.** Enrollment is the three-blob REQUEST, CHALLENGE, APPROVE
   ceremony, confirmed by comparing a short authentication string. The approving
   device appends the roster record with `ControlHeadCas` on `/roster`; the new
