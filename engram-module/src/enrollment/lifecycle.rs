@@ -557,7 +557,7 @@ impl EngramState {
             "keystore disappeared during quota_set preflight".into(),
         ))?;
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let result = if raise_only {
+        if raise_only {
             target.quota_raise(ks.account_id, &signer, new_quota)
         } else {
             target.quota_adjust(ks.account_id, &signer, new_quota)
@@ -572,7 +572,7 @@ impl EngramState {
                     "The backup storage quota is already higher than requested; no quota was lowered. Refresh the current quota and try again.".into(),
                 );
             }
-            cloud_route_error(error)
+            quota_below_used_refusal(&error).unwrap_or_else(|| cloud_route_error(error))
         })?;
         // Either act appends a signed record, which moves the cloud's control
         // head; the Worker refuses to mint a worker token for any other head,
@@ -581,7 +581,7 @@ impl EngramState {
             .map_err(|failure| landed_but_unreconciled("the quota change", failure))?;
         Ok(json!({
             "ok": true,
-            "quotaBytes": result["quotaBytes"],
+            "quotaBytes": new_quota,
             "detail": "account data quota updated",
         }))
     }
@@ -873,6 +873,49 @@ impl EngramState {
             "otherDevicesNotice": OTHER_DEVICES_NOTICE,
         }))
     }
+}
+
+fn quota_below_used_refusal(error: &cloud::CloudError) -> Option<(String, String)> {
+    let cloud::CloudError::Rejected(409, body) = error else {
+        return None;
+    };
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    if body["code"] != "quota_below_used_bytes" {
+        return None;
+    }
+    let detail: serde_json::Map<_, _> = ["usedBytes", "quotaBytes"]
+        .into_iter()
+        .filter_map(|field| {
+            body["detail"][field]
+                .as_u64()
+                .map(|n| (field.into(), json!(n)))
+        })
+        .collect();
+    Some((
+        "quota_below_used".into(),
+        json!({
+            "message": "The quota cannot be lowered below the bytes already stored.",
+            "detail": detail,
+        })
+        .to_string(),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn quota_below_used_omits_detail_missing_from_an_older_worker() {
+    let old = cloud::CloudError::Rejected(409, r#"{"code":"quota_below_used_bytes"}"#.into());
+    let (code, payload) = quota_below_used_refusal(&old).unwrap();
+    assert_eq!(code, "quota_below_used");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap()["detail"],
+        json!({})
+    );
+    assert!(quota_below_used_refusal(&cloud::CloudError::Rejected(
+        409,
+        r#"{"code":"other","message":"quota_below_used_bytes"}"#.into(),
+    ))
+    .is_none());
 }
 
 fn reset_displaced(

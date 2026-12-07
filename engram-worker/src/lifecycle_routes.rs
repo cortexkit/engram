@@ -173,9 +173,30 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 if let Some(device) = token_device {
                     signer_is_token_device(write_rows, &record, device, false)?;
                 }
-                let plan = signed_act_effects_cached(&*write_rows, &record, Some(&cache))?;
+                let plan = match signed_act_effects_cached(&*write_rows, &record, Some(&cache)) {
+                    Err(RowsError::Conflict(code)) if code == QUOTA_BELOW_USED_BYTES => {
+                        if let Some(RecordBody::Lifecycle(LifecycleAct::QuotaLower {
+                            quota_bytes,
+                        })) = body
+                        {
+                            // Read the same registers in the same transaction
+                            // that refused the signed lower, before any mutation.
+                            return Ok(Err(serde_json::json!({
+                                "code": QUOTA_BELOW_USED_BYTES,
+                                "detail": {
+                                    "usedBytes": write_rows.registers()?.used_bytes,
+                                    "quotaBytes": quota_bytes,
+                                },
+                            })));
+                        }
+                        return Err(RowsError::Conflict(code));
+                    }
+                    other => other?,
+                };
                 if let Some(deletion) = plan.deletion {
                     if let Some(refusal) = deletion.apply(write_rows)? {
+                        let refusal = serde_json::to_value(refusal)
+                            .map_err(|error| RowsError::Storage(error.to_string()))?;
                         return Ok(Err(refusal));
                     }
                 }
@@ -501,6 +522,8 @@ fn signed_act_effects_cached(
     })
 }
 
+const QUOTA_BELOW_USED_BYTES: &str = "quota_below_used_bytes";
+
 /// The state change one verified act makes, derived only from its fields.
 /// `roster` is the chain's roster before the act; `signer` has already been
 /// authorised by the chain fold.
@@ -606,7 +629,7 @@ fn act_effects(
                 return refuse("quota_lower_must_lower");
             }
             if *quota_bytes < registers.used_bytes {
-                return refuse("quota_below_used_bytes");
+                return refuse(QUOTA_BELOW_USED_BYTES);
             }
             registers.quota_bytes = *quota_bytes;
             Ok(vec![Effect::UpdateRegisters(registers)])

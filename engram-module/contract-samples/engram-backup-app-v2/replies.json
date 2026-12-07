@@ -489,6 +489,49 @@
         "message": "requestKey was already used with different parameters"
       }
     },
+    "quota-below-used": {
+      "frame": "error",
+      "method": "engram.quota_set",
+      "reply": {
+        "code": "quota_below_used",
+        "detail": {
+          "quotaBytes": 0,
+          "usedBytes": 25032
+        },
+        "message": "The quota cannot be lowered below the bytes already stored."
+      },
+      "request": {
+        "quotaBytes": 0
+      }
+    },
+    "quota-lower": {
+      "frame": "response",
+      "method": "engram.quota_set",
+      "reply": {
+        "result": {
+          "detail": "account data quota updated",
+          "ok": true,
+          "quotaBytes": 1000000000
+        }
+      },
+      "request": {
+        "quotaBytes": 1000000000
+      }
+    },
+    "quota-raise": {
+      "frame": "response",
+      "method": "engram.quota_set",
+      "reply": {
+        "result": {
+          "detail": "account data quota updated",
+          "ok": true,
+          "quotaBytes": 2000000000
+        }
+      },
+      "request": {
+        "quotaBytes": 2000000000
+      }
+    },
     "restore-busy": {
       "frame": "error",
       "method": "restore.start",

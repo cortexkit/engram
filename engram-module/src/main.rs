@@ -980,6 +980,12 @@ pub(crate) async fn send_route_error(
             });
         }
     }
+    if code == "quota_below_used" {
+        if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
+            error["message"] = refusal["message"].clone();
+            error["detail"] = refusal["detail"].clone();
+        }
+    }
     send_route_error_body(writer, ver, channel, epoch, corr, error).await
 }
 

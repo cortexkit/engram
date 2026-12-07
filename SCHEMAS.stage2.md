@@ -538,7 +538,8 @@ are unchanged. Request parameters are described below. Samples are keyed by
 scenario and label the `method`, frame type (`response`, `error`, `stream_data`,
 or `stream_end`), and `reply` body. IDs, local paths, the hostname, cursors and
 wall-clock timestamps use fixture values in the recorded bodies; they are not
-inputs to replay against a live account.
+inputs to replay against a live account. Quota scenarios also record the
+request parameters in `request`.
 
 After installing the local Worker runtime, run the sample test to compare
 fresh replies byte-for-byte with the checked-in v2 JSON and verify the sample
@@ -677,6 +678,14 @@ action result.
   data or a bounded cloud read for peer computers. Unknown summaries are
   omitted. For a known summary, `state` is `up_to_date` if the last backup
   is under 36 hours old, otherwise `behind` (including no backup).
+
+### Changing the quota
+
+**`engram.quota_set {quotaBytes}`** sets the account's data quota. A raise or
+an allowed lower returns `{ok:true, quotaBytes, detail}`. A lower that would
+leave the account over quota refuses `quota_below_used`, with
+`detail: {usedBytes, quotaBytes}`. `quotaBytes` is the proposed limit, not the
+unchanged current limit. Older Workers may omit either detail member.
 
 ### Deleting restore points
 

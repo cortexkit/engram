@@ -944,9 +944,42 @@ fn backup_app_contract_samples_match_production_replies() {
         &first,
         head,
     ));
+    runtime.block_on(quota_replies(&mut route, &mut samples));
     drop(route);
     fs::remove_dir_all(&path).unwrap();
     samples.check(&v1);
+}
+
+async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {
+    const METHOD: &str = "engram.quota_set";
+    for (name, quota) in [
+        ("quota-raise", 2_000_000_000u64),
+        ("quota-lower", 1_000_000_000),
+    ] {
+        let request = json!({"quotaBytes":quota});
+        let reply = route
+            .call(samples, name, METHOD, request.clone(), None)
+            .await;
+        assert_eq!(reply["result"]["ok"], true);
+        assert_eq!(reply["result"]["quotaBytes"], quota);
+        samples.replies.get_mut(name).unwrap()["request"] = request;
+    }
+    let request = json!({"quotaBytes":0});
+    let reply = route
+        .call(
+            samples,
+            "quota-below-used",
+            METHOD,
+            request.clone(),
+            Some("quota_below_used"),
+        )
+        .await;
+    assert_eq!(reply["detail"]["quotaBytes"], 0);
+    let expected_used = samples.replies["usage"]["reply"]["result"]["usedBytes"]
+        .as_u64()
+        .unwrap();
+    assert!(reply["detail"]["usedBytes"].as_u64().unwrap() >= expected_used && expected_used > 0);
+    samples.replies.get_mut("quota-below-used").unwrap()["request"] = request;
 }
 
 struct Route {
