@@ -1078,10 +1078,9 @@ fn stored_tail_restart(id: [u8; 16], case: StoredTailRestart) {
         assert_eq!(store.session_root(id).unwrap().unwrap().token_seq, old_seq);
         assert!(store.completed_tail_uploads(id).unwrap().is_empty());
         store.put_writer_schedule(id, 0, 250).unwrap();
-        restarted
-            .drive_session_writer(&observed, &ks, id, false)
-            .ok()
-            .expect("the pass after the expired batch must publish");
+        if let Err(error) = restarted.drive_session_writer(&observed, &ks, id, false) {
+            panic!("the pass after the expired batch must publish: {error:?}");
+        }
         let resealed = session_claims(&proxy.take_requests());
         let slabs: Vec<_> = resealed
             .iter()
@@ -1133,10 +1132,9 @@ fn stored_tail_restart(id: [u8; 16], case: StoredTailRestart) {
     let durable = store.durable_watermark(id).unwrap().unwrap();
     assert!(store.writer_uploaded_through(id).unwrap().unwrap_or(0) < durable);
     store.put_writer_schedule(id, 0, 250).unwrap();
-    restarted
-        .drive_session_writer(&observed, &ks, id, false)
-        .ok()
-        .expect("the pass after the stored tail must publish the newer record");
+    if let Err(error) = restarted.drive_session_writer(&observed, &ks, id, false) {
+        panic!("the pass after the stored tail must publish the newer record: {error:?}");
+    }
     assert_eq!(
         store.session_root(id).unwrap().unwrap().token_seq,
         old_seq + 2
