@@ -202,8 +202,8 @@ pub(super) fn generation(device: u8, rank: u64, ids: Vec<Id>) -> Generation {
 }
 
 #[test]
-fn reservation_cap_and_upload_window_fit_grace() {
-    assert!(std::hint::black_box(MAX_RESERVATION_MS + MAX_EDGE_UPLOAD_MS) < GRACE_MS);
+fn reservation_cap_and_upload_window_fit_sighting_grace() {
+    assert!(std::hint::black_box(MAX_RESERVATION_MS + MAX_EDGE_UPLOAD_MS) < SIGHTING_GRACE_MS);
     let s = store();
     let p = Reservation {
         pub_id: id(8),
@@ -497,7 +497,7 @@ fn claim_check_classifies_every_contributor_and_mark_halts_on_corruption() {
     s.apply(&mark(&s, 1).unwrap()).unwrap();
     assert!(s.registers.halted);
     assert_eq!(
-        claim_deletion(&s, id(70), GRACE_MS),
+        claim_deletion(&s, id(70), SIGHTING_GRACE_MS),
         Err(Refusal::SetCorrupt)
     );
 }
@@ -709,22 +709,23 @@ fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
     assert!(s.candidates.is_empty());
     s.apply(&complete_scan(&s).unwrap()).unwrap();
     assert_eq!(s.candidates[&id(20)].first_seen, at);
-    s.apply(&mark(&s, at + GRACE_MS).unwrap()).unwrap();
+    s.apply(&mark(&s, at + SIGHTING_GRACE_MS).unwrap()).unwrap();
     s.apply(&scan_merge(&s, &[], at, None).unwrap().effects)
         .unwrap();
     assert_eq!(missing_candidates(&s).unwrap().len(), 1);
     // An abandoned partial scan cannot replace the last completed candidates.
-    s.apply(&mark(&s, at + GRACE_MS + 1).unwrap()).unwrap();
+    s.apply(&mark(&s, at + SIGHTING_GRACE_MS + 1).unwrap())
+        .unwrap();
     assert!(s.scan_candidates.is_empty());
     assert_eq!(s.candidates[&id(20)].first_seen, at);
     s.apply(
-        &claim_deletion(&s, id(70), at + GRACE_MS + 1)
+        &claim_deletion(&s, id(70), at + SIGHTING_GRACE_MS + 1)
             .unwrap()
             .effects,
     )
     .unwrap();
     s.apply(&intent_written(&s, id(70)).unwrap()).unwrap();
-    let deleted_at = at + GRACE_MS + 2;
+    let deleted_at = at + SIGHTING_GRACE_MS + 2;
     s.apply(&confirm_delete(&s, id(70), deleted_at).unwrap())
         .unwrap();
     // Only a listing of the recorded incarnation keeps the history; R2 listed
@@ -819,13 +820,13 @@ fn late_put_after_refund_deletes_without_a_second_quota_debit() {
     s.apply(&complete_scan(&s).unwrap()).unwrap();
     assert!(s.candidates[&id(20)].uncharged);
     s.apply(
-        &claim_deletion(&s, id(70), at + MAX_EDGE_UPLOAD_MS + GRACE_MS + 3)
+        &claim_deletion(&s, id(70), at + MAX_EDGE_UPLOAD_MS + SIGHTING_GRACE_MS + 3)
             .unwrap()
             .effects,
     )
     .unwrap();
     s.apply(&intent_written(&s, id(70)).unwrap()).unwrap();
-    s.apply(&confirm_delete(&s, id(70), at + MAX_EDGE_UPLOAD_MS + GRACE_MS + 3).unwrap())
+    s.apply(&confirm_delete(&s, id(70), at + MAX_EDGE_UPLOAD_MS + SIGHTING_GRACE_MS + 3).unwrap())
         .unwrap();
     assert_eq!(s.registers.used_bytes, 0);
     assert_eq!(s.registers.claimed_bytes, 0);
@@ -856,8 +857,12 @@ fn deletion_halt_does_not_move_counters_for_a_partial_batch() {
     let g = generation(1, 1, vec![id(21)]);
     s.generations.insert(g.key, g);
     let before = s.registers.clone();
-    s.apply(&claim_deletion(&s, id(70), GRACE_MS + 1).unwrap().effects)
-        .unwrap();
+    s.apply(
+        &claim_deletion(&s, id(70), SIGHTING_GRACE_MS + 1)
+            .unwrap()
+            .effects,
+    )
+    .unwrap();
     assert!(s.registers.halted);
     assert_eq!(s.registers.deleting_bytes, before.deleting_bytes);
     assert_eq!(s.registers.deleting_objects, before.deleting_objects);
@@ -928,8 +933,12 @@ fn dropping_an_abandoned_candidate_releases_its_kept_charge_once() {
     );
     let g = generation(1, 1, vec![id(21)]);
     s.generations.insert(g.key, g);
-    s.apply(&claim_deletion(&s, id(70), GRACE_MS + 1).unwrap().effects)
-        .unwrap();
+    s.apply(
+        &claim_deletion(&s, id(70), SIGHTING_GRACE_MS + 1)
+            .unwrap()
+            .effects,
+    )
+    .unwrap();
     assert!(s.registers.halted);
     assert_eq!(s.registers.abandoned_kept_bytes, 1);
     assert_eq!(s.registers.abandoned_kept_objects, 1);
@@ -1124,13 +1133,13 @@ fn restorable_quarantined_closure_is_a_contributor_until_pins_close() {
             .unwrap()
             .ids
     };
-    for now in [at, at + GRACE_MS - 1] {
+    for now in [at, at + QUARANTINE_GRACE_MS - 1] {
         assert_eq!(c1(&s, now), [id(20), id(21)]);
         assert_eq!(pin_scope(&s, g.key, now).unwrap(), [id(20), id(21)]);
     }
-    assert!(c1(&s, at + GRACE_MS).is_empty());
+    assert!(c1(&s, at + QUARANTINE_GRACE_MS).is_empty());
     assert_eq!(
-        pin_scope(&s, g.key, at + GRACE_MS),
+        pin_scope(&s, g.key, at + QUARANTINE_GRACE_MS),
         Err(Refusal::GenerationNotRestorable)
     );
 }

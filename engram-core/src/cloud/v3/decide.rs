@@ -16,8 +16,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_RESERVATION_MS: u64 = 48 * 60 * 60 * 1000;
 pub const MAX_EDGE_UPLOAD_MS: u64 = 180_000;
-pub const GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const QUARANTINE_GRACE_MS: u64 = 2 * 24 * 60 * 60 * 1000;
+pub const SIGHTING_GRACE_MS: u64 = MAX_RESERVATION_MS + MAX_EDGE_UPLOAD_MS + 5 * 60 * 1000;
 pub const SESSION_CLAIM_TTL_MS: u64 = 15 * 60 * 1000;
+
+/// Keep the full generation protected for restore admission after retention ends.
+pub fn quarantine_ended(quarantined_at: u64, now: u64) -> bool {
+    now >= quarantined_at.saturating_add(QUARANTINE_GRACE_MS)
+}
+
+/// Leave time for the longest reservation and edge upload to end between
+/// sightings, as a backstop against references the mark did not account for.
+pub fn sighting_grace_passed(first_seen: u64, now: u64) -> Result<bool> {
+    Ok(add(first_seen, SIGHTING_GRACE_MS)? <= now)
+}
 
 #[derive(Clone, Copy)]
 pub struct Receipts<'a> {
@@ -854,14 +866,14 @@ fn floor_scope(g: &Generation) -> Result<Vec<Id>> {
     union(sections)
 }
 /// Whether a generation's whole closure is still live: it is Retained, or it
-/// was quarantined less than `GRACE_MS` ago and a restore pin may still be
+/// was quarantined less than `QUARANTINE_GRACE_MS` ago and a restore pin may still be
 /// admitted on it. `pin_scope`, `live_contributors` and the Worker's streamed
 /// enumeration all decide through this one function, so a closure that can
 /// still be pinned is always a contributor and the sweep never deletes it.
 pub fn closure_live(state: GenerationState, now: u64) -> bool {
     match state {
         GenerationState::Retained => true,
-        GenerationState::Quarantined(at) => now < at.saturating_add(GRACE_MS),
+        GenerationState::Quarantined(at) => !quarantine_ended(at, now),
         GenerationState::Retired | GenerationState::Removing => false,
     }
 }
@@ -1497,7 +1509,7 @@ pub fn claim_deletion_range(
         if members.len() == 1000 {
             break;
         }
-        if !c.abandoned && add(c.first_seen, GRACE_MS)? > now {
+        if !c.abandoned && !sighting_grace_passed(c.first_seen, now)? {
             continue;
         }
         if existing.contains_key(&c.object.id) {

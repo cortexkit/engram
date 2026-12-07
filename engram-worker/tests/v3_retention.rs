@@ -1,7 +1,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use ed25519_dalek::SigningKey;
-use engram_core::control::{self, EntryFloor, LifecycleAct, RecordBody};
+use engram_core::{
+    cloud::v3::decide::QUARANTINE_GRACE_MS,
+    control::{self, EntryFloor, LifecycleAct, RecordBody},
+};
 use engram_worker_harness::{
     runtime_or_skip, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
 };
@@ -13,7 +16,6 @@ use std::sync::{
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
-const GRACE: u64 = 7 * DAY;
 const CLOCK_BASE: u64 = 10 * DAY;
 const DEVICE: [u8; 16] = [1; 16];
 const ENTRY: [u8; 16] = [20; 16];
@@ -202,6 +204,9 @@ impl Test {
             &self.hook(json!({"operation":"manual_alarms","paused":true})),
             200,
         );
+        self.freeze_at(now);
+    }
+    fn freeze_at(&self, now: u64) {
         expect(
             &self.hook(json!({"operation":"freeze_clock","now":now})),
             200,
@@ -209,6 +214,19 @@ impl Test {
     }
     fn alarm(&self) -> HttpResponse {
         self.hook(json!({"operation":"wipe_fixture","data":{"action":"alarm"}}))
+    }
+    fn run_maintenance_through(&self, until: u64) {
+        for _ in 0..100 {
+            let tasks = self
+                .query("SELECT MIN(deadline) AS next FROM v2_tasks WHERE kind BETWEEN 100 AND 129");
+            let Some(next) = tasks[0]["next"].as_u64().filter(|next| *next <= until) else {
+                self.freeze_at(until);
+                return;
+            };
+            self.freeze_at(next);
+            expect(&self.alarm(), 200);
+        }
+        panic!("maintenance did not advance beyond {until}");
     }
 }
 
@@ -445,6 +463,96 @@ fn c1_no_policy_hourly_and_commit_cadence() {
 }
 
 #[test]
+fn daily_backups_reclaim_replaced_objects_after_both_graces() {
+    let (_h, t) = setup();
+    let midnight = t.now().div_ceil(DAY) * DAY;
+    t.pause_at(midnight);
+    t.sweep_fixture(json!({"action":"init"}));
+    t.policy(7, Some(7));
+
+    let object_key = |id| {
+        format!(
+            "{}/{}",
+            engram_worker_harness::hex(&t.account),
+            engram_worker_harness::hex(&id16(id))
+        )
+    };
+    let publish = |device, rank, published_at, object, manifest| {
+        for id in [object, manifest] {
+            t.sweep_fixture(json!({"action":"object","key":object_key(id),"bytes":[1]}));
+        }
+        t.sql("UPDATE v2_registers SET used_bytes=used_bytes+2,claimed_bytes=claimed_bytes+2,claimed_objects=claimed_objects+2 WHERE id=1");
+        t.fixture(
+            json!({"action":"seed","device":device,"rank":rank,"manifest":id16(manifest),
+            "full":[id16(object),id16(manifest)],"generation_section":[id16(manifest)],
+            "sections":[(ENTRY,[id16(object)])],"state":0,"published_at":published_at,
+            "head":true,"captured":[ENTRY]}),
+        );
+        t.arm();
+    };
+    let in_r2 = |id| {
+        t.sweep_fixture(json!({"action":"head","key":object_key(id)}))["exists"]
+            .as_bool()
+            .unwrap()
+    };
+
+    // Both day-0 objects are replaced on day 1. Their old generations enter
+    // quarantine on day 7. After two days, the 02:00 backup makes the day-9
+    // mark; the 20:00 backup misses it and is first sighted on day 10.
+    // 48 h 8 min takes three daily sweeps from either first sighting.
+    const MORNING_OBJECT: u8 = 30;
+    const EVENING_OBJECT: u8 = 70;
+    for day in 0..=13u8 {
+        let start = midnight + u64::from(day) * DAY;
+        let rank = u64::from(day) + 1;
+        let morning = start + 2 * HOUR;
+        t.run_maintenance_through(morning);
+        publish(DEVICE, rank, morning, MORNING_OBJECT + day, 110 + day);
+
+        let sweep = start + 11 * HOUR;
+        t.run_maintenance_through(sweep - 1);
+        assert_eq!(in_r2(MORNING_OBJECT), day <= 12, "before day {day} sweep");
+        if day > 0 {
+            assert!(in_r2(EVENING_OBJECT), "before day {day} sweep");
+        }
+        t.run_maintenance_through(sweep);
+        let snapshot = t.sweep_fixture(json!({"action":"inspect"}));
+        assert_eq!(snapshot["progress"]["epoch"], sweep, "day {day} mark");
+        assert_eq!(snapshot["progress"]["finished"], true, "day {day} sweep");
+        assert_eq!(snapshot["registers"][0]["halted"], 0);
+        assert_eq!(in_r2(MORNING_OBJECT), day < 12, "after day {day} sweep");
+        if day > 0 {
+            assert_eq!(in_r2(EVENING_OBJECT), day < 13, "after day {day} sweep");
+        }
+
+        let evening = start + 20 * HOUR;
+        t.run_maintenance_through(evening);
+        publish(id16(2), rank, evening, EVENING_OBJECT + day, 150 + day);
+    }
+}
+
+#[test]
+fn new_restore_pin_is_refused_after_two_days_in_quarantine() {
+    let (_h, t) = setup();
+    let quarantined_at = t.now();
+    let boundary = quarantined_at + 2 * DAY;
+    t.pause_at(boundary - 1);
+    t.seed(DEVICE, 1, 1, Some(quarantined_at), 0, false, false);
+    expect(&t.pin(50, 1, boundary + HOUR), 200);
+
+    t.freeze_at(boundary + 1);
+    assert_eq!(
+        t.state(DEVICE, 1),
+        Some(1),
+        "still quarantined; no retirement ran"
+    );
+    assert_eq!(
+        expect(&t.pin(51, 1, boundary + HOUR), 409)["code"],
+        "generation_not_restorable"
+    );
+}
+
+#[test]
 fn c1_quarantine_grace_and_live_pin() {
     let (_h, t) = setup();
     let now = t.now();
@@ -452,9 +560,9 @@ fn c1_quarantine_grace_and_live_pin() {
     t.arm();
     t.retain();
     assert_eq!(t.state(DEVICE, 1), Some(1));
-    t.offset(GRACE - HOUR);
+    t.offset(QUARANTINE_GRACE_MS - HOUR);
     expect(&t.pin(50, 1, t.now() + 2 * HOUR), 200);
-    t.offset(GRACE + 1);
+    t.offset(QUARANTINE_GRACE_MS + 1);
     t.arm();
     t.retain();
     assert_eq!(
@@ -478,7 +586,7 @@ fn c1_delayed_pin_request_is_judged_at_its_transaction_time() {
     t.seed(DEVICE, 1, 1, Some(now), 0, false, false);
     // The request starts a minute before restore grace ends, but its
     // transaction runs two minutes later, after the deadline.
-    t.offset(GRACE - 60_000);
+    t.offset(QUARANTINE_GRACE_MS - 60_000);
     expect(
         &t.hook(json!({"operation":"transaction_delay","delay_ms":120_000})),
         200,
@@ -565,7 +673,7 @@ fn c1_pin_full_scopes_and_quarantine_event_sequence() {
         events[1]["scope"],
         json!(vec![id16(10), id16(11), id16(12), id16(13)])
     );
-    t.offset(GRACE + 1);
+    t.offset(QUARANTINE_GRACE_MS + 1);
     assert_eq!(
         expect(&t.pin(52, 2, t.now() + HOUR), 409)["code"],
         "generation_not_restorable"
@@ -614,7 +722,15 @@ fn c1_retired_pin_keeps_sections_after_floor_moves() {
 fn c1_pin_renew_keeps_scope_past_grace() {
     let (_h, t) = setup();
     let now = t.now();
-    t.seed(DEVICE, 1, 1, Some(now - GRACE + HOUR), 0, false, false);
+    t.seed(
+        DEVICE,
+        1,
+        1,
+        Some(now - QUARANTINE_GRACE_MS + HOUR),
+        0,
+        false,
+        false,
+    );
     expect(&t.pin(50, 1, now + 2 * HOUR), 200);
     let before = t.inspect();
     t.offset(HOUR + 1);
@@ -821,7 +937,7 @@ fn c1_transitions_write_one_generation_row_without_touching_sets() {
         t.fixture(json!({"action":"transition_audit"})),
         json!([{"old":0,"new":1}])
     );
-    t.offset(GRACE + 1);
+    t.offset(QUARANTINE_GRACE_MS + 1);
     t.arm();
     t.retain();
     assert_eq!(

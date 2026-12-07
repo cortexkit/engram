@@ -28,7 +28,7 @@ mod journal_codec;
 mod journal_format_tests;
 use filetree_walk::{
     bounded_path_report, check_workspace_root_kind, filetree_source_root, is_engram_settings,
-    non_regular_skip_reason, read_open_file, walk_files_pruning, FiletreeSource,
+    non_regular_skip_reason, read_open_file, walk_files_pruning, FiletreeSource, SealRead,
 };
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
@@ -679,6 +679,7 @@ pub enum CaptureSkipCause {
     WorkspaceInvalidName,
     WorkspaceRootKindChanged,
     FiletreeOpenRefused,
+    PlainFileOverLimit,
     /// This computer has no CortexKit settings folder to back up.
     SettingsSourceAbsent,
     /// A PageDb entry's `exclude_tables` could not be masked in the captured
@@ -1576,13 +1577,16 @@ impl Staging<'_> {
                                 .map_err(|error| StageError::Io(error).at_source(&root))?;
                             check_workspace_root_kind(&root, kind, expected_file)?;
                             if walked.refused.contains(&root)
-                                || (expected_file == Some(true) && items.is_empty())
+                                || (expected_file == Some(true)
+                                    && items.is_empty()
+                                    && !source.skipped_oversized_file())
                             {
                                 return Err(StageError::Io(std::io::ErrorKind::NotFound.into())
                                     .at_source(&root));
                             }
                         }
                     }
+                    source.report_oversized_files(journal, &entry.entry_id);
                     head_maps
                         .record_closure(&entry.entry_id, &items)
                         .map_err(StageError::GenerationClosureOverCap)?;
@@ -1767,13 +1771,11 @@ impl Staging<'_> {
     ///    repack selection is made from what this pass found.
     ///    Re-reading selected small files avoids holding a tree-sized plaintext
     ///    heap while admission is planned, and observes changes before sealing.
-    /// 2. The sealing pass reads every other file once and seals exactly the
-    ///    bytes it read: its digest, length and size class all come from that
-    ///    read, so a file that changed between the passes is captured as its
-    ///    later bytes, never as bytes that do not match its recorded digest. A
-    ///    file that grew past `PACK_MEMBER_MAX` is chunked, one that shrank to
-    ///    zero is an empty item, and one that disappeared is left out, as if
-    ///    the walk had not seen it.
+    /// 2. The sealing pass reads every other file once, stopping at the size
+    ///    checked on its open handle; digest, length and size class come from
+    ///    that read. A file that grew between passes can become a chunked file
+    ///    or exceed the plain-file limit and be skipped. A file that shrank to
+    ///    zero is an empty item, and one that disappeared is left out.
     ///
     /// With a `cap`, the whole entry must fit it: the large-file chunks are
     /// sealed first and counted exactly, and the packs get what they leave.
@@ -1826,7 +1828,7 @@ impl Staging<'_> {
         // Empty or large at the stat: settled by the sealing read below.
         let mut unsettled: Vec<PackMember> = Vec::new();
         for (file, item_path) in candidates {
-            let Some((handle, metadata)) = source.open_regular(&file)? else {
+            let Some((handle, metadata)) = source.open_regular(&file, &item_path)? else {
                 continue;
             };
             modes.insert(item_path.clone(), captured_mode(&metadata));
@@ -1844,7 +1846,7 @@ impl Staging<'_> {
                 continue;
             }
             let bytes = match read_open_file(handle, &member.file)? {
-                SealRead::Gone => continue,
+                SealRead::Skipped => continue,
                 SealRead::Small(bytes) if !bytes.is_empty() => bytes,
                 SealRead::Small(_) | SealRead::Large(..) => {
                     unsettled.push(member);
@@ -1875,8 +1877,8 @@ impl Staging<'_> {
         // their stat. A large one is chunked now, so its exact chunk count is
         // known before the packs are sized against the cap.
         for mut member in unsettled {
-            match source.read_for_sealing(&member.file)? {
-                SealRead::Gone => {}
+            match source.read_for_sealing(&member.file, &member.item_path)? {
+                SealRead::Skipped => {}
                 SealRead::Small(bytes) if bytes.is_empty() => {
                     items.push(empty_item(member.item_path));
                 }
@@ -2028,8 +2030,8 @@ impl Staging<'_> {
             for member in members {
                 let bytes = match member.prefetched {
                     Some(bytes) => bytes,
-                    None => match source.read_for_sealing(&member.file)? {
-                        SealRead::Gone => continue,
+                    None => match source.read_for_sealing(&member.file, &member.item_path)? {
+                        SealRead::Skipped => continue,
                         SealRead::Small(bytes) => bytes,
                         SealRead::Large(prefix, file) => {
                             items.push(self.stage_large_file(
@@ -2111,7 +2113,7 @@ impl Staging<'_> {
     fn stage_large_file(
         &self,
         prefix: Vec<u8>,
-        file: fs::File,
+        file: std::io::Take<fs::File>,
         source_path: &Path,
         item_path: String,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
@@ -3180,17 +3182,6 @@ struct ReusedMember {
     member: PackMember,
     digest: [u8; 32],
     row: crate::dedup::MemberRow,
-}
-
-/// One file as the sealing pass read it.
-enum SealRead {
-    /// The file is no longer there.
-    Gone,
-    /// The whole file, at most `PACK_MEMBER_MAX` bytes (possibly empty).
-    Small(Vec<u8>),
-    /// More than `PACK_MEMBER_MAX` bytes: the prefix read so far and the open
-    /// file to continue from.
-    Large(Vec<u8>, fs::File),
 }
 
 /// A zero-byte file: an item with no data references.

@@ -1,6 +1,6 @@
 use super::*;
 use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
-use engram_core::cloud::v3::decide::{self, ClaimCheck, GRACE_MS, MAX_EDGE_UPLOAD_MS};
+use engram_core::cloud::v3::decide::{self, ClaimCheck, MAX_EDGE_UPLOAD_MS, SIGHTING_GRACE_MS};
 use std::sync::Arc;
 
 fn rows() -> SqlRows<crate::test_sqlite::Sqlite> {
@@ -172,7 +172,7 @@ fn whole_claim(s: &MemStore, batch_id: Id, now: u64) -> decide::DeleteClaim {
         if members.len() == 1000 {
             break;
         }
-        if !c.abandoned && c.first_seen.checked_add(GRACE_MS).unwrap() > now {
+        if !c.abandoned && c.first_seen.checked_add(SIGHTING_GRACE_MS).unwrap() > now {
             continue;
         }
         if s.deletions
@@ -265,7 +265,7 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
         let mut memory = MemStore {
             registers: sql.registers().unwrap(),
             mark: Some(Mark {
-                at: GRACE_MS,
+                at: SIGHTING_GRACE_MS,
                 seq: 0,
                 ids: vec![
                     (8192u128).to_be_bytes(),
@@ -308,7 +308,7 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
                 device: [202; 16],
                 rank: 1,
             },
-            expires_at: 4 * GRACE_MS,
+            expires_at: 4 * SIGHTING_GRACE_MS,
             scope: vec![candidate(random() as usize % 1000).object.id],
         };
         let event = PinEvent {
@@ -325,7 +325,7 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
             key,
             batch_id: [204; 16],
             device: [202; 16],
-            expires_at: 4 * GRACE_MS,
+            expires_at: 4 * SIGHTING_GRACE_MS,
             claims: vec![PublishClaim {
                 object_id: candidate(random() as usize % 1000).object.id,
                 object_type: 0,
@@ -394,8 +394,8 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
         .map(|n| candidate(n).object)
         .into();
         let retry = Some([252; 16]);
-        let expected = whole_scan(&memory, &listed, 2 * GRACE_MS, retry);
-        let actual = decide::scan_merge(&sql, &listed, 2 * GRACE_MS, retry).unwrap();
+        let expected = whole_scan(&memory, &listed, 2 * SIGHTING_GRACE_MS, retry);
+        let actual = decide::scan_merge(&sql, &listed, 2 * SIGHTING_GRACE_MS, retry).unwrap();
         assert_eq!(actual, expected, "scan seed {seed_number}");
         // A halted page writes nothing else; keep both stores comparable.
         if expected.halt.is_none() {
@@ -419,8 +419,9 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
             "missing seed {seed_number}"
         );
         let id = [253; 16];
-        let expected = whole_claim(&memory, id, 2 * GRACE_MS);
-        let (actual, _) = decide::claim_deletion_range(&sql, id, 2 * GRACE_MS, None).unwrap();
+        let expected = whole_claim(&memory, id, 2 * SIGHTING_GRACE_MS);
+        let (actual, _) =
+            decide::claim_deletion_range(&sql, id, 2 * SIGHTING_GRACE_MS, None).unwrap();
         assert_eq!(actual.effects, expected.effects, "claim seed {seed_number}");
         assert_eq!(actual.anomalies, expected.anomalies);
         for d in memory
@@ -462,17 +463,18 @@ fn cleanup_claim_crosses_windows_without_repeating_or_skipping() {
     for n in 0..(2 * CLEANUP_WINDOW + 1001) {
         let mut c = candidate(n);
         if n < 2 * CLEANUP_WINDOW {
-            c.first_seen = 3 * GRACE_MS;
+            c.first_seen = 3 * SIGHTING_GRACE_MS;
         }
         memory.candidates.insert(c.object.id, c);
     }
     seed(&sql, &memory);
     let id = [253; 16];
-    let expected = whole_claim(&memory, id, 2 * GRACE_MS);
+    let expected = whole_claim(&memory, id, 2 * SIGHTING_GRACE_MS);
     let mut after = None;
     let mut effects = vec![];
     loop {
-        let (claim, resume) = decide::claim_deletion_range(&sql, id, 2 * GRACE_MS, after).unwrap();
+        let (claim, resume) =
+            decide::claim_deletion_range(&sql, id, 2 * SIGHTING_GRACE_MS, after).unwrap();
         let batch = claim
             .effects
             .iter()
@@ -493,13 +495,13 @@ fn cleanup_exact_final_window_and_zero_limit_are_exhausted() {
     let mut memory = MemStore::default();
     for n in 0..CLEANUP_WINDOW {
         let mut c = candidate(n);
-        c.first_seen = 3 * GRACE_MS;
+        c.first_seen = 3 * SIGHTING_GRACE_MS;
         memory.candidates.insert(c.object.id, c);
     }
     seed(&sql, &memory);
     assert!(sql.candidate_page(None, 0).unwrap().is_empty());
     let (claim, resume) =
-        decide::claim_deletion_range(&sql, [253; 16], 2 * GRACE_MS, None).unwrap();
+        decide::claim_deletion_range(&sql, [253; 16], 2 * SIGHTING_GRACE_MS, None).unwrap();
     assert!(claim.effects.is_empty());
     assert!(resume.is_none());
 }

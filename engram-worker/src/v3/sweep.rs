@@ -4,7 +4,7 @@ use crate::account_do::{
     EngramAccountDo,
 };
 use engram_core::cloud::v3::{
-    decide::{self, ClaimCheck, GRACE_MS},
+    decide::{self, ClaimCheck},
     idset::OwnerKey,
     refusal::Refusal,
     store::*,
@@ -1238,7 +1238,7 @@ fn claim<B: SqlBackend>(
         // candidate would multiply the retained-history reads.
         let deleting = store.deletion_facts(&ids).map_err(core)?;
         for c in candidates {
-            if (c.abandoned || c.first_seen.saturating_add(GRACE_MS) <= now)
+            if (c.abandoned || decide::sighting_grace_passed(c.first_seen, now).map_err(core)?)
                 && !deleting.contains_key(&c.object.id)
             {
                 if let ClaimCheck::Halt(kind) =

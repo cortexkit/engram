@@ -233,6 +233,7 @@ pub(crate) struct HealthSnapshot {
     /// entry degrades health.
     pub(crate) refused_exclusions: Vec<(String, String)>,
     pub(crate) repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
+    pub(crate) plain_file_skips: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -620,6 +621,31 @@ fn health_detail_with_publish_reason(
     }
     for skip in &snap.repo_limit_skips {
         conditions.push(skip.reason.clone());
+    }
+    if let Some((entry, reason)) = snap.plain_file_skips.first() {
+        let label = decode_repo_entry_id(entry).map_or_else(
+            || entry.clone(),
+            |(checkout, included, kind)| {
+                let name = std::path::Path::new(&checkout)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                if kind == "file" {
+                    format!("repo {name}")
+                } else {
+                    format!("repo {name}/{included}")
+                }
+            },
+        );
+        let count = snap.plain_file_skips.len();
+        conditions.push(if count == 1 {
+            format!("1 file over 2 GB was not backed up: {label} / {reason}")
+        } else {
+            format!(
+                "{count} files over 2 GB were not backed up: {label} / {reason}, and {} more",
+                count - 1
+            )
+        });
     }
     if snapshot.catalog_write_failed {
         conditions.push("The backup catalog could not be written".into());
@@ -1166,6 +1192,10 @@ impl EngramState {
             "absentPortableSources": snap.absent_sources.iter().map(|source| json!({"entryId": source.entry_id, "reason": source.reason, "everCaptured": source.ever_captured})).collect::<Vec<_>>(),
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "repoBackupSkips": snap.repo_limit_skips.iter().map(repo_budget::skip_json).collect::<Vec<_>>(),
+            "plainFileSkips": snap.plain_file_skips.iter().map(|(entry_id, reason)| json!({
+                "entryId": entry_id,
+                "reason": reason,
+            })).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "sessionBackupBlocked": session_backup_blocked,
             "capturesRunning": captures_running,
@@ -1669,11 +1699,11 @@ impl EngramState {
                     .unwrap_or_default()
             }
         };
-        // A failed read keeps the previous list: an empty one would read as
-        // "every portable source is present".
-        let (absent_sources, refused_exclusions, repo_limit_skips) =
+        // A failed read keeps the previous skips so it doesn't look like the
+        // latest backup has no omissions.
+        let (absent_sources, refused_exclusions, repo_limit_skips, plain_file_skips) =
             match self.store.as_ref().map(|store| store.generation(None)) {
-                None | Some(Ok(None)) => (Vec::new(), Vec::new(), Vec::new()),
+                None | Some(Ok(None)) => Default::default(),
                 Some(Ok(Some(row))) => {
                     let skips = row.capture_skips.as_deref().unwrap_or_default();
                     (
@@ -1687,13 +1717,14 @@ impl EngramState {
                             })
                             .cloned()
                             .collect(),
+                        skips_with_cause(
+                            skips,
+                            engram_store::GenerationCaptureSkipCause::PlainFileOverLimit,
+                        ),
                     )
                 }
                 Some(Err(error)) => {
-                    eprintln!(
-                        "engram: health refresh kept prior absent sources and refused \
-                         exclusions: {error}"
-                    );
+                    eprintln!("engram: health refresh kept prior capture skips: {error}");
                     self.health_cache
                         .read()
                         .map(|previous| {
@@ -1701,6 +1732,7 @@ impl EngramState {
                                 previous.absent_sources.clone(),
                                 previous.refused_exclusions.clone(),
                                 previous.repo_limit_skips.clone(),
+                                previous.plain_file_skips.clone(),
                             )
                         })
                         .unwrap_or_default()
@@ -1755,6 +1787,7 @@ impl EngramState {
             absent_sources,
             refused_exclusions,
             repo_limit_skips,
+            plain_file_skips,
         };
         install_health_refresh(
             &self.health_cache,

@@ -157,9 +157,10 @@ an abandoned, still-charged deletion candidate. An absence refund leaves an
 uncharged-id record so a late PUT is not refunded again by the sweep. See
 `expire_reservation` and `settle` in
 [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L490-L595) and the alarm-driven
-[`v3/settlement.rs`](engram-worker/src/v3/settlement.rs). The 48-hour maximum
-plus the upload window is shorter than the seven-day deletion grace
-([constants](engram-core/src/cloud/v3/decide.rs#L16-L19)).
+[`v3/settlement.rs`](engram-worker/src/v3/settlement.rs). The longest
+reservation (48 hours) plus the edge-upload window (3 minutes) is shorter
+than the second-sighting grace by 5 minutes. This invariant does not apply to
+the separate quarantine grace ([constants](engram-core/src/cloud/v3/decide.rs#L17-L20)).
 
 Wrapper bytes are a separate register, not backup-object rows. The value
 survives a backup wipe by recomputation from kept rows; metering derives object
@@ -178,7 +179,7 @@ Retained -> Quarantined -> Retired -> Removing -> removed
 
 The retention pass evaluates per-device keep-count and optional age policy.
 Heads and open reservation sources are excluded from quarantine; retirement
-waits through seven days of quarantine and respects live pins and heads.
+waits through two days of quarantine and respects live pins and heads.
 An eligible retired generation enters Removing only after its floors no longer
 hold it and no pin/head blocks it. See `retention` in
 [`v3/retention.rs`](engram-worker/src/v3/retention.rs#L524-L684).
@@ -250,7 +251,7 @@ mark and every deletion-claim check read that stream.
 
 | Kind | Protection |
 | --- | --- |
-| C1 | Full closure of each generation `closure_live` accepts: Retained, or Quarantined less than seven days ago, while a restore pin may still be admitted on it |
+| C1 | Full closure of each generation `closure_live` accepts: Retained, or Quarantined less than two days ago, while a restore pin may still be admitted on it |
 | C2 | Generation section and floor sections of other non-Removing generations with floors |
 | C3 | Exact scopes of unexpired pins |
 | C4 | Pending claims in Open/Resolving batches; upload protection, not reader references |
@@ -295,7 +296,8 @@ the Worker clock.
    [`merge_page`](engram-worker/src/v3/sweep.rs#L708-L994).
 3. **Age candidates:** outside-mark keys retain their first-seen time across
    completed scans. New candidates inside the 180-second upload exclusion
-   window are skipped. Ordinary candidates need seven days since first seen;
+   window are skipped. Ordinary candidates need at least 48 hours and 8 minutes
+   since first seen (`MAX_RESERVATION_MS + MAX_EDGE_UPLOAD_MS` plus 5 minutes);
    resolved abandoned uploads need no additional grace because they were never
    reader references. Only completed scans advance the event watermark and
    prune consumed events. See
@@ -342,12 +344,30 @@ the Worker clock.
    batch; see
    [`history_projection`](engram-worker/src/v3/store/cleanup.rs#L352-L377).
 
-Safety depends on both the grace and reference admission: reuse hands over
-from a live source, while claims/pins produce events. The claim check closes
-the gap after mark; the active deletion fence closes the gap from claim to R2
-delete. No R2 delete is issued for an object that has not passed the claim
-check in the transaction that installed its fence. There is no permanent
-per-object retired-id tombstone.
+Safety depends on the second-sighting grace and reference admission: reuse
+requires a Retained source at commit, so the reused object stays protected
+as the new generation takes over the reference. Claims and pins produce
+events. The claim check closes the gap after mark; the active deletion fence
+closes the gap from claim to R2 delete. No R2 delete is issued for an object
+that has not passed the claim check in the transaction that installed its
+fence. There is no permanent per-object retired-id tombstone.
+
+With daily backups and a 7-generation / 7-day retention policy, an object
+referenced by its last backup on day 0 and replaced on day 1 is typically
+deleted about 12 days after that last reference. The old generation enters
+quarantine on day 7. After two days its closure no longer contributes to the
+mark, so the first sighting is on day 9 if the backup ran before the 11:00 UTC
+sweep, or on day 10 if it ran after. The first daily sweep past the
+second-sighting grace is on day 12 or 13 (11 or 12 days after replacement),
+assuming no other references or delays.
+
+**Rolling back after the first deletions is not a free undo.** The stored
+`quarantined_at` has not changed format. A Worker with the old seven-day
+quarantine recomputes `closure_live` with that longer grace and may admit a
+full restore pin on a still-Quarantined generation whose objects were already
+deleted. After deletions under the new grace, roll forward with a fix or
+coordinate rollback with a one-off retention pass that retires affected
+generations.
 
 The scan also performs a quota audit when its reservation/batch fence permits
 a coherent comparison. It compares charged listed bytes to

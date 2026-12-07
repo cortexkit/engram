@@ -6,6 +6,12 @@
 use super::{tests::*, *};
 use std::collections::HashSet;
 
+const CLOCK_STEP_MS: u64 = if QUARANTINE_GRACE_MS > SIGHTING_GRACE_MS {
+    QUARANTINE_GRACE_MS
+} else {
+    SIGHTING_GRACE_MS
+};
+
 #[derive(Clone, Debug)]
 struct Model {
     rows: MemStore,
@@ -87,7 +93,9 @@ impl Model {
             match g.state {
                 GenerationState::Retained => ids.extend(&g.full),
                 // A restore pin may still be admitted on the whole closure.
-                GenerationState::Quarantined(at) if self.now < at + GRACE_MS => ids.extend(&g.full),
+                GenerationState::Quarantined(at) if self.now < at + QUARANTINE_GRACE_MS => {
+                    ids.extend(&g.full)
+                }
                 GenerationState::Quarantined(_) | GenerationState::Retired
                     if !g.floors.is_empty() =>
                 {
@@ -166,7 +174,7 @@ impl Model {
             }
             let (candidate, claim_at, reference_at_claim, sighting_order) = &self.claims[&id];
             assert!(
-                candidate.abandoned || candidate.first_seen + GRACE_MS <= *claim_at,
+                candidate.abandoned || candidate.first_seen + SIGHTING_GRACE_MS <= *claim_at,
                 "grace: {id:?}"
             );
             assert!(
@@ -237,7 +245,7 @@ impl Model {
                 self.apply(Ok(effects))
             }
             Action::Advance => {
-                self.now += GRACE_MS;
+                self.now += CLOCK_STEP_MS;
                 true
             }
             Action::ClaimDelete => {
@@ -462,16 +470,17 @@ impl Model {
     }
 
     fn fingerprint(&self) -> [u8; 32] {
-        // The finite clock alphabet is no passage of time, or one grace. All
-        // future guards compare with at most one grace plus the upload window.
+        // The finite clock alphabet is no passage of time, or one step long
+        // enough to cross both graces. The largest grace plus the upload window
+        // bounds the lookback needed by future guards.
         // Older clocks are indistinguishable; retain exact differences inside
         // that horizon. Reference order is kept as the comparisons the oracle
         // uses, not as an irrelevant count of preceding independent actions.
-        const BASE: u64 = 10 * GRACE_MS;
+        const BASE: u64 = 10 * CLOCK_STEP_MS;
         let time = |t: u64| {
             if t == u64::MAX {
                 t
-            } else if t.saturating_add(GRACE_MS + MAX_EDGE_UPLOAD_MS) < self.now {
+            } else if t.saturating_add(CLOCK_STEP_MS + MAX_EDGE_UPLOAD_MS) < self.now {
                 0
             } else {
                 (BASE as i128 + t as i128 - self.now as i128) as u64

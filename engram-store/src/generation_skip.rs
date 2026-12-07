@@ -25,6 +25,7 @@ pub enum GenerationCaptureSkipCause {
     WorkspaceInvalidName,
     WorkspaceRootKindChanged,
     FiletreeOpenRefused,
+    PlainFileOverLimit,
     /// The entry's module descriptor was rejected, so the module was not
     /// captured; the skip row names the module and the entries carried forward
     /// unchanged from an earlier generation in its place.
@@ -73,6 +74,7 @@ impl GenerationCaptureSkipCause {
             Self::WorkspaceInvalidName => "workspace_invalid_name",
             Self::WorkspaceRootKindChanged => "workspace_root_kind_changed",
             Self::FiletreeOpenRefused => "filetree_open_refused",
+            Self::PlainFileOverLimit => "plain_file_over_limit",
             Self::DescriptorRejected => "descriptor_rejected",
             Self::PortableSourceAbsent => "portable_source_absent",
             Self::SettingsSourceAbsent => "settings_source_absent",

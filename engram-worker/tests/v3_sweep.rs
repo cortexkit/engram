@@ -1,7 +1,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use ed25519_dalek::SigningKey;
-use engram_core::control::{self, RecordBody};
+use engram_core::{
+    cloud::v3::decide::SIGHTING_GRACE_MS,
+    control::{self, RecordBody},
+};
 use engram_worker_harness::{
     runtime_or_skip, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
 };
@@ -12,7 +15,6 @@ use std::sync::{
 };
 
 const DAY: u64 = 86_400_000;
-const GRACE: u64 = 7 * DAY;
 const CLOCK: u64 = 30 * DAY;
 const ID: [u8; 16] = [7; 16];
 
@@ -129,7 +131,7 @@ impl Test {
         }
     }
     fn candidate(&self, id: [u8; 16], uncharged: bool, abandoned: bool) {
-        self.fixture(json!({"action":"candidate","id":id,"bytes":7,"first_seen":self.now()-GRACE-1000,"uncharged":uncharged,"abandoned":abandoned}));
+        self.fixture(json!({"action":"candidate","id":id,"bytes":7,"first_seen":self.now()-SIGHTING_GRACE_MS-1000,"uncharged":uncharged,"abandoned":abandoned}));
     }
     fn contributor(&self, kind: &str) {
         self.fixture(json!({"action":"contributor","kind":kind,"id":ID}));
@@ -994,7 +996,7 @@ fn v3_sweep_final_new_candidate_waits_a_full_grace() {
     assert!(t.exists(t.key(ID)));
     assert_eq!(t.count("v3_deletion_batches"), 0);
     t.run("Verify");
-    t.offset(GRACE + 1000);
+    t.offset(SIGHTING_GRACE_MS + 1000);
     t.run("Mark");
     t.run("Scan");
     t.run("Delete");
