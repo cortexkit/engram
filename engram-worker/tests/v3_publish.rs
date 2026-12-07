@@ -240,6 +240,7 @@ impl Account {
         .encode()
         .unwrap();
         let b = Begin {
+            size_bytes: None,
             pub_id: Hex([p; 16]),
             device: Hex(self.device),
             rank,
@@ -715,6 +716,7 @@ fn declaration_budget_accepts_exact_cap_and_refuses_one_more_byte() {
     assert_eq!(bytes.len(), MAX_DECLARATION_BYTES);
     assert_eq!(Declaration::decode(&bytes).unwrap(), declaration);
     let b = Begin {
+        size_bytes: None,
         pub_id: Hex([1; 16]),
         device: Hex(a.device),
         rank: 1,
@@ -837,6 +839,7 @@ fn measure_fleet_commit(memberships: usize) {
         })
         .collect::<Vec<_>>();
     let begin = Begin {
+        size_bytes: None,
         pub_id: Hex([1; 16]),
         device: Hex(a.device),
         rank: 1,

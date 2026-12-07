@@ -36,11 +36,32 @@ pub mod decimal {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
         let text = String::deserialize(d)?;
+        parse(&text)
+    }
+    fn parse<E: serde::de::Error>(text: &str) -> Result<u64, E> {
         let n: u64 = text.parse().map_err(serde::de::Error::custom)?;
         if n.to_string() != text {
             return Err(serde::de::Error::custom("noncanonical decimal"));
         }
         Ok(n)
+    }
+
+    pub mod optional {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(n: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+            match n {
+                Some(n) => super::serialize(n, s),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+            Option::<String>::deserialize(d)?
+                .as_deref()
+                .map(parse)
+                .transpose()
+        }
     }
 }
 
@@ -69,6 +90,13 @@ pub struct Begin {
     #[serde(with = "decimal")]
     pub page_count: u64,
     pub commitment: Hex<32>,
+    /// Full logical manifest size, independent of stored or uploaded bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "decimal::optional"
+    )]
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +205,7 @@ mod vectors {
     #[test]
     fn every_publish_message_roundtrips() {
         let b = Begin {
+            size_bytes: None,
             pub_id: Hex([1; 16]),
             device: Hex([2; 16]),
             rank: u64::MAX,

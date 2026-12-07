@@ -46,7 +46,7 @@ fn v3_cost_generation_sizes_use_the_bounded_listing() {
     // Reopen a populated database in the shape an older Worker left behind.
     h.with_worker_stopped(|persist| {
         let (db, _) = engram_worker_harness::open_account_do(persist, acct.id)?;
-        db.execute_batch("ALTER TABLE v3_generations DROP COLUMN new_bytes")
+        db.execute_batch("ALTER TABLE v3_generations DROP COLUMN new_bytes; ALTER TABLE v3_generations DROP COLUMN size_bytes")
             .map_err(|error| error.to_string())
     })
     .unwrap();
@@ -55,7 +55,8 @@ fn v3_cost_generation_sizes_use_the_bounded_listing() {
     assert_eq!(response.status(), 200, "{}", response.text().unwrap());
 
     // The rank-2 generation contains the reused object and one new manifest.
-    let response = acct.publish(stage_floor_commit(&acct, entry));
+    let logical_size = 60_000;
+    let response = acct.publish(stage_floor_commit(&acct, entry, Some(logical_size)));
     assert_eq!(response.status(), 200, "{}", response.text().unwrap());
     acct.fixture(json!({"action":"sql", "sql":format!(
         "WITH RECURSIVE n(rank) AS (SELECT 3 UNION ALL SELECT rank+1 FROM n WHERE rank<{last})
@@ -73,10 +74,12 @@ fn v3_cost_generation_sizes_use_the_bounded_listing() {
     assert_eq!(old["rank"], 1);
     assert!(old.get("object_count").is_none());
     assert!(old.get("new_bytes").is_none());
+    assert!(old.get("size_bytes").is_none());
     let new = &first["rows"][1];
     assert_eq!(new["rank"], 2);
     assert_eq!(new["object_count"], 2);
     assert_eq!(new["new_bytes"], WIRE);
+    assert_eq!(new["size_bytes"], logical_size);
 
     let (second, cost) = generation_page(&acct, Some(first["next"].as_str().unwrap()), 1);
     assert!(cost.rows_read <= 2 + 4 + 13);

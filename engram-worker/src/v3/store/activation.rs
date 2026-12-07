@@ -42,6 +42,7 @@ const ADD_PRUNE_SEED: &str =
 const ADD_AUDIT_MUTATION_SEQ: &str =
     "ALTER TABLE v2_registers ADD COLUMN audit_mutation_seq INTEGER NOT NULL DEFAULT 0";
 const ADD_GENERATION_NEW_BYTES: &str = "ALTER TABLE v3_generations ADD COLUMN new_bytes INTEGER";
+const ADD_GENERATION_SIZE_BYTES: &str = "ALTER TABLE v3_generations ADD COLUMN size_bytes INTEGER";
 
 fn schema_error(error: Refusal) -> RowsError {
     RowsError::Storage(format!("claim schema: {}", error.code()))
@@ -81,6 +82,7 @@ pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> 
         ),
         ("v2_registers", "reservation_prune_seeded", ADD_PRUNE_SEED),
         ("v3_generations", "new_bytes", ADD_GENERATION_NEW_BYTES),
+        ("v3_generations", "size_bytes", ADD_GENERATION_SIZE_BYTES),
     ] {
         match rows.counting().query_typed::<serde::de::IgnoredAny>(
             &format!("SELECT {column} FROM {table} LIMIT 0"),
@@ -143,6 +145,11 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
     if !has_column(&store, "v3_generations", "new_bytes").map_err(schema_error)? {
         store
             .exec(ADD_GENERATION_NEW_BYTES, &[])
+            .map_err(schema_error)?;
+    }
+    if !has_column(&store, "v3_generations", "size_bytes").map_err(schema_error)? {
+        store
+            .exec(ADD_GENERATION_SIZE_BYTES, &[])
             .map_err(schema_error)?;
     }
     // Each activation re-runs these idempotent statements instead of probing

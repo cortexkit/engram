@@ -79,6 +79,7 @@ fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
             cloud::publish_blocking(
                 &target,
                 cloud::PublishArgs {
+                    size_bytes: None,
                     account_id: [0xA0; 16],
                     journal_cursor: (0, [0; 16]),
                     commit_hash: [0xC0; 32],
@@ -219,6 +220,7 @@ fn v3_already_landed_head_ignores_expired_local_authority() {
     let result = cloud::publish_blocking(
         &cloud::CloudTarget::new(url, "jwt".into(), None),
         cloud::PublishArgs {
+            size_bytes: None,
             account_id: [1; 16],
             journal_cursor: (0, [0; 16]),
             commit_hash: hash,

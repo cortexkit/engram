@@ -71,7 +71,7 @@ fn install_legacy_floor_schema<B: SqlBackend>(rows: &SqlRows<B>) -> crate::rows_
 
 pub const SCHEMA: &[&str] = &[
     super::set_store::SCHEMA,
-    "CREATE TABLE IF NOT EXISTS v3_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB, head_hash BLOB, published_at INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL, quarantined_at INTEGER, set_version INTEGER NOT NULL DEFAULT 0, object_count INTEGER NOT NULL, mirror_state INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, new_bytes INTEGER, PRIMARY KEY(device,rank)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB, head_hash BLOB, published_at INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL, quarantined_at INTEGER, set_version INTEGER NOT NULL DEFAULT 0, object_count INTEGER NOT NULL, mirror_state INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, new_bytes INTEGER, size_bytes INTEGER, PRIMARY KEY(device,rank)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_floors (device BLOB PRIMARY KEY, floors BLOB NOT NULL DEFAULT x'', head BLOB) WITHOUT ROWID",
     ENTRY_FLOOR_SCHEMA[0],
     ENTRY_FLOOR_SCHEMA[1],

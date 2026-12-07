@@ -4,6 +4,7 @@ type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudE
 type AuthenticateManifest<'a> = dyn Fn(&[u8]) -> Result<(), CloudError> + 'a;
 
 pub(crate) struct PublishArgs<'a> {
+    pub size_bytes: Option<u64>,
     pub account_id: [u8; 16],
     pub journal_cursor: (u64, [u8; 16]),
     pub commit_hash: [u8; 32],
@@ -488,6 +489,7 @@ impl CloudTarget {
                 upload_count: counts_wire.uploads,
                 page_count: pages.len() as u64,
                 commitment: Hex(commitment),
+                size_bytes: p.size_bytes,
             }))? != Reply::Staged
             {
                 return Err(CloudError::Http("invalid begin reply".into()));

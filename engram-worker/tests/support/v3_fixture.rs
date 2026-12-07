@@ -356,6 +356,7 @@ impl Account {
         .encode()
         .map_err(|e| format!("{e:?}"))?;
         let begin = Begin {
+            size_bytes: None,
             pub_id: Hex(pub_id),
             device: Hex(self.pseudonym),
             rank,

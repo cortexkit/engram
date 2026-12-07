@@ -181,6 +181,7 @@ impl Account {
         .encode()
         .unwrap();
         let b = Begin {
+            size_bytes: None,
             pub_id: Hex([p; 16]),
             device: Hex(self.device),
             rank,

@@ -55,6 +55,7 @@ pub(super) struct Generation {
     pub(super) state: GenerationState,
     object_count: Option<u64>,
     pub(super) new_bytes: Option<u64>,
+    size_bytes: Option<u64>,
     #[serde(default, deserialize_with = "read_blocked")]
     pub(super) blocked: Option<Option<Blocker>>,
     quarantined_at: Option<u64>,
@@ -106,6 +107,9 @@ impl Generation {
         }
         if let Some(objects) = self.object_count {
             row["objects"] = json!(objects);
+        }
+        if let Some(bytes) = self.size_bytes {
+            row["sizeBytes"] = json!(bytes);
         }
         let mut new_bytes = self.new_bytes;
         if let Some(store) = store.filter(|_| is_own) {
@@ -369,15 +373,18 @@ mod tests {
         assert!(legacy.get("restorableUntil").is_none());
         assert_eq!(legacy["deletable"], false);
         assert_eq!(legacy["deletableReason"], "not_available");
+        assert!(legacy.get("sizeBytes").is_none());
         let mut worker_row = older_worker;
         worker_row["quarantined_at"] = json!(1_000);
         assert_eq!(render(worker_row.clone())["restorableUntil"], 172_801_000);
 
         worker_row["restorable_until"] = json!(172_801_123);
+        worker_row["size_bytes"] = json!(12_345);
         let quarantined = render(worker_row.clone());
         assert_eq!(quarantined["restorableUntil"], 172_801_123);
         assert_eq!(quarantined["objects"], 0);
         assert_eq!(quarantined["newBytes"], 0);
+        assert_eq!(quarantined["sizeBytes"], 12_345);
         let mut retired = worker_row;
         retired["state"] = json!("retired");
         assert!(render(retired).get("restorableUntil").is_none());

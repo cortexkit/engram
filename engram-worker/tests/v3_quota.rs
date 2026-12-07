@@ -356,6 +356,7 @@ impl Account {
         .encode()
         .unwrap();
         let b = Begin {
+            size_bytes: None,
             pub_id: Hex([1; 16]),
             device: Hex(self.device),
             rank: 1,

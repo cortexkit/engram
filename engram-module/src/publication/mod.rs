@@ -912,6 +912,14 @@ impl EngramState {
                 }
             })
         };
+        // The manifest takes its file and database items directly from the
+        // sealed staging journal, before deduplication changes any references.
+        let size_bytes = journal
+            .entries
+            .values()
+            .flatten()
+            .try_fold(0u64, |sum, item| sum.checked_add(item.raw_len))
+            .filter(|&size| i64::try_from(size).is_ok());
         // Keep local staged rows until reading the cloud head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
         // plans only after that confirmation.
@@ -947,6 +955,7 @@ impl EngramState {
             let result = cloud::publish_blocking(
                 &target,
                 cloud::PublishArgs {
+                    size_bytes,
                     account_id: ks.account_id,
                     journal_cursor,
                     commit_hash: generation.commit_hash,

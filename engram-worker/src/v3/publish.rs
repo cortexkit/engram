@@ -118,6 +118,16 @@ fn counts(begin: &Begin) -> Counts {
     }
 }
 
+fn same_begin(old: &Begin, new: &Begin) -> bool {
+    let mut old = old.clone();
+    // A daemon can resume a staged publication across an upgrade or rollback.
+    // The logical size is advisory and not part of the declaration commitment.
+    if old.size_bytes.is_none() || new.size_bytes.is_none() {
+        old.size_bytes = new.size_bytes;
+    }
+    old == *new
+}
+
 fn may_replace_begin<B: SqlBackend>(
     rows: &SqlRows<B>,
     old: &Header,
@@ -127,7 +137,7 @@ fn may_replace_begin<B: SqlBackend>(
     // The commitment binds the control head in the page framing. Everything
     // else identifies the same publication and must be unchanged.
     old_begin.commitment = new.begin.commitment;
-    if old.control_head == new.control_head || old_begin != new.begin {
+    if old.control_head == new.control_head || !same_begin(&old_begin, &new.begin) {
         return Ok(false);
     }
     control_head_can_advance(rows, old.control_head.0, new.control_head.0)
@@ -200,7 +210,7 @@ fn staged_control_fence<B: SqlBackend>(
 fn begin<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
-    h: Header,
+    mut h: Header,
     device: Id,
     now: u64,
 ) -> Decision<Reply> {
@@ -214,6 +224,8 @@ fn begin<B: SqlBackend>(
             || b.upload_count > publish_wire::MAX_CLOSURE
             || b.entry_count > publish_wire::MAX_ENTRIES
             || b.member_count > publish_wire::MAX_MEMBERSHIPS
+            || b.size_bytes
+                .is_some_and(|size| i64::try_from(size).is_err())
         {
             return Err(Refusal::InvalidInput);
         }
@@ -232,10 +244,18 @@ fn begin<B: SqlBackend>(
             "SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page=-1",
             &[blob(b.pub_id.0)],
         )?;
-        let bytes = serde_json::to_vec(&h).map_err(corrupt)?;
         if let Some(old) = existing.first() {
             let old: Header = serde_json::from_slice(&old.bytes).map_err(corrupt)?;
-            if old.begin == h.begin && old.control_head == h.control_head {
+            if same_begin(&old.begin, &h.begin) && old.control_head == h.control_head {
+                if old.begin.size_bytes.is_none() && h.begin.size_bytes.is_some() {
+                    // Enrich a compatible staged header without dropping its pages.
+                    let bytes = serde_json::to_vec(&h).map_err(corrupt)?;
+                    exec(
+                        rows,
+                        "UPDATE v3_staging SET bytes=? WHERE pub_id=? AND page=-1",
+                        &[blob(bytes), blob(b.pub_id.0)],
+                    )?;
+                }
                 return Ok(Reply::Staged);
             }
             if !may_replace_begin(rows, &old, &h)? {
@@ -246,7 +266,10 @@ fn begin<B: SqlBackend>(
                 "DELETE FROM v3_staging WHERE pub_id=?",
                 &[blob(b.pub_id.0)],
             )?;
+            h.begin.size_bytes = h.begin.size_bytes.or(old.begin.size_bytes);
         }
+        let b = &h.begin;
+        let bytes = serde_json::to_vec(&h).map_err(corrupt)?;
         exec(
             rows,
             "INSERT INTO v3_staging(pub_id,page,bytes,running_hash) VALUES(?,-1,?,?)",
@@ -1033,7 +1056,8 @@ async fn commit<B: SqlBackend>(
             sets.put_chunks(owner,&chunks)?;
         }
         store.apply(&effects)?;
-        exec(rows,"UPDATE v3_generations SET commit_hash=?,head_hash=?,published_at=?,mirror_state=1,new_bytes=? WHERE device=? AND rank=?", &[blob(hash),blob(head_hash.0),number(p.header.published_at)?,number(p.new_bytes)?,blob(device),number(*rank)?])?;
+        let size_bytes = b.size_bytes.map(number).transpose()?.unwrap_or(SqlParam::Null);
+        exec(rows,"UPDATE v3_generations SET commit_hash=?,head_hash=?,published_at=?,mirror_state=1,new_bytes=?,size_bytes=? WHERE device=? AND rank=?", &[blob(hash),blob(head_hash.0),number(p.header.published_at)?,number(p.new_bytes)?,size_bytes,blob(device),number(*rank)?])?;
         exec(rows,"UPDATE v2_registers SET current_rank=MAX(current_rank,?) WHERE id=1", &[number(*rank)?])?;
         // The legacy journal has no production writer or reader; commit leaves it empty.
         exec(rows,"DELETE FROM v3_staging WHERE pub_id=?", &[blob(pub_id.0)])?;

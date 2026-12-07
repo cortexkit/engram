@@ -3255,6 +3255,7 @@ mod tests {
             None,
         );
         let mut args = PublishArgs {
+            size_bytes: None,
             account_id: [1; 16],
             journal_cursor: (0, [0; 16]),
             commit_hash: [0; 32],

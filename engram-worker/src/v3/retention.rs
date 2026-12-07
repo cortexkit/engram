@@ -1267,6 +1267,7 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
             quarantined_at: Option<u64>,
             object_count: u64,
             new_bytes: Option<u64>,
+            size_bytes: Option<u64>,
         }
         let mut args = vec![];
         let predicate = if let Some(after) = params.get("after") {
@@ -1279,7 +1280,7 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
         // The listing's commit hash authenticates the signed root manifest.
         // The stored commit_hash instead identifies a replayed publish request;
         // exposing it as a CommitRef would make cloud-only restores fail.
-        let page=query::<_,ListRow>(rows,&format!("SELECT device,rank,manifest_id,head_hash AS commit_hash,published_at,state,quarantined_at,object_count,new_bytes FROM v3_generations {predicate} ORDER BY device,rank LIMIT {GENERATIONS_PAGE_ROWS}"),&args)?;
+        let page=query::<_,ListRow>(rows,&format!("SELECT device,rank,manifest_id,head_hash AS commit_hash,published_at,state,quarantined_at,object_count,new_bytes,size_bytes FROM v3_generations {predicate} ORDER BY device,rank LIMIT {GENERATIONS_PAGE_ROWS}"),&args)?;
         let next = if page.len() == GENERATIONS_PAGE_ROWS {
             let last = page.last().unwrap();
             Some(generation_key_cursor(
@@ -1324,6 +1325,9 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
             if let Some(new_bytes) = row.new_bytes {
                 value["object_count"] = row.object_count.into();
                 value["new_bytes"] = new_bytes.into();
+            }
+            if let Some(size_bytes) = row.size_bytes {
+                value["size_bytes"] = size_bytes.into();
             }
             values.push(value);
         }

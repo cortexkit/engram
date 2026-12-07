@@ -272,6 +272,7 @@ impl Account {
             uploads: 2,
         };
         self.publish_request(Request::CommitBegin(Begin {
+            size_bytes: None,
             pub_id: Hex([n; 16]),
             device: Hex(self.device),
             rank: 1,

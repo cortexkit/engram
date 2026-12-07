@@ -223,6 +223,7 @@ fn stage_commit(acct: &Acct, pub_id: Hex<16>, ids: &[u32], manifest: u32) -> Req
     let head_hash = Hex([0x75; 32]);
     expect_ok(
         acct.publish(Request::CommitBegin(Begin {
+            size_bytes: None,
             pub_id,
             device: Hex(acct.device),
             rank: NEXT_RANK,

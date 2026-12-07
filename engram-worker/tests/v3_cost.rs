@@ -847,7 +847,7 @@ fn seed_floor_head(acct: &Acct, entries: &[[u8; 16]]) {
     );
 }
 
-fn stage_floor_commit(acct: &Acct, entry: [u8; 16]) -> Request {
+fn stage_floor_commit(acct: &Acct, entry: [u8; 16], logical_size: Option<u64>) -> Request {
     let publication = [0x61; 16];
     let rank = 2;
     let manifest = 1u32;
@@ -891,7 +891,8 @@ fn stage_floor_commit(acct: &Acct, entry: [u8; 16]) -> Request {
     }
     .encode()
     .unwrap();
-    let begin = acct.publish(Request::CommitBegin(Begin {
+    let begin = Begin {
+        size_bytes: None,
         pub_id: Hex(publication),
         device: Hex(acct.device),
         rank,
@@ -911,10 +912,23 @@ fn stage_floor_commit(acct: &Acct, entry: [u8; 16]) -> Request {
             std::slice::from_ref(&page),
         )
         .unwrap()),
-    }));
-    assert_eq!(begin.status(), 200, "{}", begin.text().unwrap());
+    };
+    let staged = acct.publish(Request::CommitBegin(begin.clone()));
+    assert_eq!(staged.status(), 200, "{}", staged.text().unwrap());
     let staged = acct.page(page);
     assert_eq!(staged.status(), 200, "{}", staged.text().unwrap());
+    if let Some(size_bytes) = logical_size {
+        for header in [
+            Begin {
+                size_bytes: Some(size_bytes),
+                ..begin.clone()
+            },
+            begin,
+        ] {
+            let reply = acct.publish(Request::CommitBegin(header));
+            assert_eq!(reply.status(), 200, "{}", reply.text().unwrap());
+        }
+    }
     Request::Commit {
         pub_id: Hex(publication),
         device: Hex(acct.device),
@@ -957,7 +971,7 @@ fn v3_cost_commit_and_retention_floor_reads_are_keyed() {
         seed_floor_head(&acct, &entries);
         let target = entries[0];
         let kept = entries[1];
-        let commit = stage_floor_commit(&acct, target);
+        let commit = stage_floor_commit(&acct, target, None);
         let cell = measure(&acct, "entry floor commit", || acct.publish(commit));
         let writes = cell.trace["writes"].as_array().unwrap();
         assert!(
@@ -1142,7 +1156,7 @@ fn v3_cost_floor_migration_resumes_across_commit_and_release() {
     pause();
     assert_eq!(floor_projection(&acct), expected(false));
 
-    let commit = stage_floor_commit(&acct, captured);
+    let commit = stage_floor_commit(&acct, captured, None);
     let response = acct.publish(commit);
     assert_eq!(response.status(), 200, "{}", response.text().unwrap());
     floor_fixture(
@@ -1269,6 +1283,7 @@ fn publish_shape(
         })
         .collect::<Vec<_>>();
     let begin = Begin {
+        size_bytes: None,
         pub_id: Hex([pub_id; 16]),
         device: Hex(acct.device),
         rank,
@@ -1516,6 +1531,7 @@ fn publish_before_idle(acct: &Acct) {
         uploads: 1,
     };
     let begin = Begin {
+        size_bytes: None,
         pub_id: Hex([9; 16]),
         device: Hex(acct.device),
         rank: 2,

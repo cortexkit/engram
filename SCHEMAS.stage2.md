@@ -641,6 +641,10 @@ action result.
   are not listed. `restorableUntil` requires a quarantined row and a deadline
   or quarantine time from the Worker. `objects` and `newBytes` are present
   when known (local data can also supply `newBytes` for matching own rows).
+  `sizeBytes` is the full logical data size (the sum of the entry sizes from
+  `backup.browse`, excluding tombstones), not the bytes newly uploaded. New
+  publications record it at commit; older rows and rows from older Workers
+  omit it. Listing does not download the manifest or its pieces to fill it in.
   Own rows can add `stagedBytes`, `uploadedBytes`, `entries`, `kind`
   (`scheduled` or `manual`), and `covers` (entry IDs). `covers:[]` means no
   entries, not unknown. Old data and other computers' rows omit unavailable

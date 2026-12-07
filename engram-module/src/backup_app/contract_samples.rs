@@ -208,14 +208,14 @@ async fn backup_replies(route: &mut Route, samples: &mut Samples<'_>, generation
     route
         .call(samples, "overview", "backup.overview", json!({}), None)
         .await;
-    route
+    let points = route
         .call(samples, "restore-points", "backup.list", json!({}), None)
         .await;
     route
         .call(samples, "computers", "backup.computers", json!({}), None)
         .await;
 
-    route
+    let browse = route
         .call(
             samples,
             "browse-entries",
@@ -224,6 +224,16 @@ async fn backup_replies(route: &mut Route, samples: &mut Samples<'_>, generation
             None,
         )
         .await;
+    let logical_size: u64 = browse["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["size"].as_u64().unwrap())
+        .sum();
+    let listed = &points["result"]["items"][0];
+    assert_eq!(logical_size, 96_014);
+    assert_eq!(listed["sizeBytes"], logical_size);
+    assert_ne!(listed["sizeBytes"], listed["newBytes"]);
     let query = json!({"generation":generation,"entry":"configs/tree", "limit":1});
     let first = route
         .call(
