@@ -357,6 +357,7 @@ where
         verify_cloud_override: Default::default(),
         health_cache: Default::default(),
         backup_usage_cache: Default::default(),
+        backup_browse_cache: Default::default(),
         process_started_at: tokio::time::Instant::from_std(process_started_at),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
@@ -1102,6 +1103,11 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: BACKUP_LIST_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("List one page of restore points across the account's computers.".to_string()),
+                },
+                ManagementOperation {
+                    name: BACKUP_BROWSE_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Browse entries or one directory of a published restore point.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_COMPUTERS_OP.to_string(),
