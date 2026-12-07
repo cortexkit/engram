@@ -1281,9 +1281,35 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
         } else {
             None
         };
+        // A partial view of reservation sources cannot establish deletability.
+        let sources = alarm_pages::sources(rows)?;
+        let now = rows.request_time();
         let mut values = vec![];
         for row in page {
             let state = generation_state(row.state, row.quarantined_at).map_err(core_error)?;
+            let key = GenerationKey {
+                device: row.device.as_slice().try_into().map_err(|_| corrupt())?,
+                rank: row.rank,
+            };
+            let blocked = if state == GenerationState::Removing {
+                Some("removing")
+            } else if store
+                .head(key.device)
+                .map_err(core_error)?
+                .is_some_and(|id| id.as_slice() == row.manifest_id)
+            {
+                Some("newest")
+            } else if alarm_pages::live_pin(rows, key, now)?
+                || sources
+                    .as_ref()
+                    .is_none_or(|sources| sources.contains(&key))
+            {
+                Some("in_use")
+            } else if alarm_pages::active_floor(rows, key)? {
+                Some("holds_last_copy")
+            } else {
+                None
+            };
             let state_name = match state {
                 GenerationState::Retained => "retained",
                 GenerationState::Quarantined(_) => "quarantined",
@@ -1296,6 +1322,7 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
                 "manifest_id": crate::hex(&row.manifest_id),
                 "commit_hash": crate::hex(row.commit_hash.as_ref().ok_or_else(corrupt)?.as_slice()),
                 "state": state_name,
+                "blocked": blocked,
                 "captured_at": row.published_at,
             });
             if let GenerationState::Quarantined(at) = state {

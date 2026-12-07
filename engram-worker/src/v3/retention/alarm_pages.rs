@@ -84,7 +84,7 @@ fn generation_page<B: SqlBackend>(rows: &SqlRows<B>, state: &Cursor) -> R<Vec<Me
 
 /// The extra row detects a pre-cap account, where no partial source view is
 /// safe. Expiry, not retention, closes its surplus reservations.
-fn sources<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<BTreeSet<GenerationKey>>> {
+pub(super) fn sources<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<BTreeSet<GenerationKey>>> {
     let ids = super::super::settlement::open_reservations(rows)?;
     if ids.len() > super::super::settlement::OPEN_RESERVATION_CAP {
         return Ok(None);
@@ -103,7 +103,7 @@ fn sources<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<BTreeSet<GenerationKey>
     Ok(Some(sources))
 }
 
-fn live_pin<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey, now: u64) -> R<bool> {
+pub(super) fn live_pin<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey, now: u64) -> R<bool> {
     Ok(!query::<_, serde::de::IgnoredAny>(
         rows,
         "SELECT 1 FROM v2_pins INDEXED BY v2_pins_v3_generation
@@ -113,10 +113,12 @@ fn live_pin<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey, now: u64) -> R
     .is_empty())
 }
 
-fn active_floor<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey) -> R<bool> {
+pub(super) fn active_floor<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey) -> R<bool> {
+    // The device's primary-key range may contain many released floors.
     if !query::<_, serde::de::IgnoredAny>(
         rows,
-        "SELECT 1 FROM v3_entry_floors WHERE device=? AND rank=? AND rank<>released LIMIT 1",
+        "SELECT 1 FROM v3_entry_floors INDEXED BY v3_entry_floors_active_rank
+         WHERE device=? AND rank=? AND rank<>released LIMIT 1",
         &[blob(key.device), number(key.rank)?],
     )?
     .is_empty()

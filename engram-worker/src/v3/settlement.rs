@@ -100,12 +100,14 @@ pub(super) fn open_reservations<B: SqlBackend>(rows: &SqlRows<B>) -> rows_sql::R
         #[serde(with = "serde_bytes")]
         pub_id: Vec<u8>,
     }
-    rows.counting()
-        .query_typed::<Publication>(
-            "SELECT pub_id FROM v3_reservations INDEXED BY v3_reservations_state_expires_at
-         WHERE state=0 LIMIT ?",
-            &[((OPEN_RESERVATION_CAP + 1) as i64).into()],
-        )
+    let sql = "SELECT pub_id FROM v3_reservations INDEXED BY v3_reservations_state_expires_at
+         WHERE state=0 LIMIT ?";
+    let before = super::store::read_count(rows);
+    let result = rows
+        .counting()
+        .query_typed::<Publication>(sql, &[((OPEN_RESERVATION_CAP + 1) as i64).into()]);
+    super::store::note_reads(rows, sql, before);
+    result
         .map_err(storage)?
         .into_iter()
         .map(|row| row.pub_id.as_slice().try_into().map_err(storage))

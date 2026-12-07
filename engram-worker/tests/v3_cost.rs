@@ -1011,8 +1011,8 @@ fn v3_cost_commit_and_retention_floor_reads_are_keyed() {
         let retire_cost = statement_reads(&retire, |sql| sql.contains("v3_entry_floors"));
         assert_eq!(
             retire_cost,
-            (1, 2),
-            "one active entry at the named rank bills an index and a row read"
+            (1, 1),
+            "the active-rank index answers the probe without reading the floor row"
         );
         assert_eq!(
             acct.fixture(
