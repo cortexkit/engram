@@ -470,12 +470,15 @@ admission. A larger `limit` is refused `record_too_large` with `cap: 1048576`.
 `streamEnd` returns empty `bytes`; a `fromOffset` past it is refused
 `offset_out_of_range` with `streamEnd`. With `cutId`, `streamEnd` is that
 cut's `endOffset` for the caller's stream and the read never returns bytes past
-it. A hub cut is read from the local row and WAL only, on both computers. On
-the receiver a stream that has not been imported refuses `cut_import_pending`
+it. The receiver reads the imported cut locally. On the receiver a stream
+that has not been imported refuses `cut_import_pending`
 while takeover can still complete, or `cut_takeover_closed` after a terminal
-failure. On the source, an unavailable frozen WAL range refuses
-`cut_range_not_local`. A hub cut that is not yet readable or no longer readable
-refuses `cut_not_published`.
+failure. The source reads held records from its WAL and verifies any pruned
+records it reads from its confirmed cloud history against the local index.
+History unavailable in both places refuses `cut_range_not_local`; temporary
+cloud failures refuse `unavailable`, and a record that disagrees with the
+index refuses `cut_digest_mismatch`. A hub cut that is not yet readable or no
+longer readable refuses `cut_not_published`.
 
 An unknown cut ID also refuses `cut_not_published`, not `not_found`. A
 readable cut without an item for the caller's stream refuses `cut_item_missing`.
@@ -615,7 +618,8 @@ both surfaces.
 | `cut_not_published` | `session.read` | The hub cut is unknown on this computer or is not readable. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut. | Stop |
 | `cut_import_pending` | `session.read` | The receiver has not imported this stream yet, including after a retryable failure such as `receiver_disk_full`. | Retry |
 | `cut_takeover_closed` | `session.read` | The receiver's takeover failed permanently before importing this stream; do not retry this cut. | Stop |
-| `cut_range_not_local` | `session.read` | This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut. | Stop |
+| `cut_range_not_local` | `session.read` | The frozen history is missing from this computer's WAL and eligible cloud history; use the receiver once it has imported the cut. | Stop |
+| `cut_digest_mismatch` | `session.read` | A source record does not match the verified index for the frozen range; do not retry the read. | Stop |
 | `cut_item_missing` | `session.read` | The verified manifest has no item for this session and caller's stream; use a cut that includes it. | Stop |
 
 ### Retention method refusals
@@ -783,13 +787,16 @@ without a hub `sealedKey` or `manifestSha256`. Top-level `state` is `pending`
 while writing or after a write failure, `sealed` once the file passes read-back,
 and `released` or `aborted` after those steps. The nested archive state is
 `writing`, `written` or `failed`. The file is not visible to archive operations
-before it reaches `written`.
+before it reaches `written`. A temporary read failure in the source's cloud
+history leaves the job `writing` and is retried by the writer.
 
 | Archive write failure | Meaning and caller action |
 | --- | --- |
 | `disk_full` | There is no space to write the archive. Abort, free space and start a fresh cut. |
 | `verify_failed` | The write or read-back failed; `detail` names `write`, `fsync`, `publish` or `read_back`. Abort the cut. |
 | `interrupted` | A restart lost the password ticket, or the account-key job no longer has the admitting account (`detail: "account"`). Abort the cut. |
+| `cut_range_not_local` | The frozen range is unavailable from both the WAL and eligible cloud history. Abort the cut. |
+| `cut_digest_mismatch` | A source record disagrees with the verified index for the frozen range. Abort the cut. |
 
 Release a `written` archive directly with `cut.release {cutId}`. It blocks
 further source writes to the archived containers, drops the reservation and
@@ -852,7 +859,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `cut_container_incomplete` | `cut.seal` | A container has a stream not listed in the hub cut's `items`; include every stream. | Stop |
 | `container_handed_off` | `cut.seal` | A container named in a hub seal is latched or handed off on this device; do not seal it here. | Stop |
 | `cut_pending_handoff` | `cut.seal` | A container named in a hub seal is fenced by an incoming hub cut; do not seal it before accepting the incoming cut. | Stop |
-| `cut_range_not_local` | `cut.seal` | The local WAL cannot supply a hub cut's frozen range. | Stop |
+| `cut_range_not_local` | `cut.seal` | The source lacks the frozen range in both its WAL and eligible confirmed cloud history. | Stop |
 | `cut_trim_in_flight` | `cut.seal` | A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears. | Retry |
 | `cut_reservations_full` | `cut.seal` | A named container has reached its cut reservation limit; retry after a reservation is dropped. | Retry |
 | `not_found` | `cut.handoff`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | This computer has no hub cut with that ID. | Stop |
@@ -909,7 +916,8 @@ can include its original code as `detail.vaultCode`.
 
 | Job | Code | Class | Meaning | Caller action |
 | --- | --- | --- | --- | --- |
-| Source upload | `cut_range_not_local` | Stop | The WAL no longer holds a frozen range. | Call `cut.abort`; do not reseal. |
+| Source upload | `cut_range_not_local` | Stop | The frozen range is unavailable from both the WAL and eligible cloud history. | Call `cut.abort`; do not reseal. |
+| Source upload | `cut_digest_mismatch` | Stop | A source record disagrees with the verified index for the frozen range. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_store_full` | Retry | The cut fits in the hub store by itself but the store does not have enough free space now. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_move_too_large` | Stop | The cut exceeds the live hub store's whole capacity, even if it is empty. | Call `cut.abort`; do not reseal. |
 | Source upload | `hub_message_too_large` | Stop | A hub or stream message-size limit rejected the upload. | Call `cut.abort`; do not reseal. |

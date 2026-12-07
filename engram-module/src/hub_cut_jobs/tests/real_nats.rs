@@ -14,7 +14,14 @@ use super::*;
 use crate::hub_objects::tests::nats::{create_ready_stream, cuts_config, Federation};
 
 const B: &str = "reserved:b";
-const KEY: [u8; 32] = [8; 32];
+
+fn box_key(id: [u8; 16]) -> [u8; 32] {
+    match id {
+        RECEIVER => [8; 32],
+        AUTHOR => [9; 32],
+        _ => panic!("no key for this fixture box"),
+    }
+}
 
 struct NatsAccess(NatsHubObjects);
 
@@ -25,9 +32,8 @@ impl HubAccess for NatsAccess {
     }
 
     async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str> {
-        assert_eq!(receiver, RECEIVER);
         Ok(x25519_dalek::x25519(
-            KEY,
+            box_key(receiver),
             x25519_dalek::X25519_BASEPOINT_BYTES,
         ))
     }
@@ -50,7 +56,8 @@ impl TakeoverAccess for NatsAccess {
         let request = sealed.credential_open_request(identity);
         let decode = |value| STANDARD.decode(value).unwrap();
         assert_eq!(request.credential_id, "kem:bus-seal:1");
-        let secret = <KemSuite as Kem>::PrivateKey::from_bytes(&KEY).unwrap();
+        let secret =
+            <KemSuite as Kem>::PrivateKey::from_bytes(&box_key(identity.receiver_box)).unwrap();
         let enc = <KemSuite as Kem>::EncappedKey::from_bytes(&decode(request.enc_b64)).unwrap();
         let mut opened = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, KemSuite>(
             &hpke::OpModeR::Base,
@@ -236,6 +243,324 @@ async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() 
         );
         drain_and_assert_deleted(source_store, &source_access, &federation, &stream, &names).await;
     }
+}
+
+#[test]
+fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() {
+    use crate::test_support::*;
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(FoldedSource {
+        worker,
+        path,
+        source,
+        target,
+        item,
+        bytes,
+        closed_slab,
+    }) = folded_source()
+    else {
+        return;
+    };
+    let store = source.store.as_ref().unwrap();
+    let ks = source.enrollment().unwrap();
+    store
+        .declare_session_checkpoint(SESSION, A, 900_000, item.end_offset, 3)
+        .unwrap();
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    source.settings.test_worker_url(&proxy.url());
+    assert_eq!(
+        seal(&source, ID, std::slice::from_ref(&item)).unwrap()["state"],
+        "pending"
+    );
+    assert!(proxy.take_requests().is_empty(), "the seal must be local");
+    assert!(
+        matches!(store.request_session_trim(SESSION, A, 900_000, 3), Err(engram_store::EngramStoreError::Conflict(error)) if error.reason == "trim_cut_reserved")
+    );
+    let (account_db, _) =
+        engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id).unwrap();
+    assert!(crate::fold_scale_worker::stored_closure(&account_db, SESSION).contains(&closed_slab));
+    assert!(target.get_object(&closed_slab).unwrap().is_some());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (federation, access) = runtime.block_on(async {
+        let (federation, client, _) = ready().await;
+        (federation, NatsAccess(NatsHubObjects::direct(client)))
+    });
+    let mut driver = Driver {
+        source_state: Some(Arc::clone(&source)),
+        ..Driver::default()
+    };
+    let marker = crate::hex16(&closed_slab);
+    proxy.set_refusal(Some(Box::new(move |request| {
+        request.method == "GET" && request.path.contains(&marker)
+    })));
+    runtime.block_on(driver.tick(store, &access)).unwrap();
+    assert!(proxy.take_requests().iter().any(|request| request.refused));
+    assert_eq!(source_status(store, ID).unwrap()["state"], "pending");
+    assert!(
+        !store.hub_source_upload_ready(ID).unwrap(),
+        "old tokens must be cleaned before retrying"
+    );
+    proxy.set_refusal(None);
+    runtime.block_on(driver.tick(store, &access)).unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["state"], "sealed", "{status}");
+    let page = read(&source, ID, A, 17, FRAME_PLAIN_LEN);
+    assert_eq!(
+        page["bytes"],
+        crate::hex_bytes(&bytes[17..17 + FRAME_PLAIN_LEN])
+    );
+    assert_eq!(page["digest"], crate::hex_bytes(&item.digest));
+    assert_eq!(store.session_wal_held_range(SESSION).unwrap(), Some((4, 4)));
+
+    // The final index digest still matches, but the cloud record must also
+    // reach the indexed midstate at each intermediate boundary.
+    let index = db(&ceremony_test_storage_descriptor(&path));
+    let chaining: Vec<u8> = index
+        .query_row(
+            "SELECT sha_chaining FROM session_record_index WHERE session_ref=?1 AND seq=1",
+            [SESSION],
+            |row| row.get(0),
+        )
+        .unwrap();
+    index.execute("UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=1", [SESSION]).unwrap();
+    let mismatch_cut = [0x39; 16];
+    seal(&source, mismatch_cut, std::slice::from_ref(&item)).unwrap();
+    runtime.block_on(driver.tick(store, &access)).unwrap();
+    assert_eq!(
+        source_status(store, mismatch_cut).unwrap()["failure"]["code"],
+        "cut_digest_mismatch"
+    );
+    assert_eq!(session_door::execute(&source, A, "session.read", &json!({"cutId":crate::hex16(&ID),"sessionRef":crate::hex16(&SESSION),"fromOffset":0,"limit":3})).unwrap_err()["error"], "cut_digest_mismatch");
+    index
+        .execute(
+            "UPDATE session_record_index SET sha_chaining=?2 WHERE session_ref=?1 AND seq=1",
+            rusqlite::params![SESSION, chaining],
+        )
+        .unwrap();
+    drop(index);
+
+    let offer = json!({"cutId":crate::hex16(&ID),"author":crate::hex16(&AUTHOR),"manifestSha256":status["manifestSha256"],"sealedKey":status["sealedKey"]});
+    let (receiver_dir, _, receiver) = setup();
+    let receiver_store = receiver.store.as_ref().unwrap();
+    assert_eq!(
+        command(&receiver, RECEIVER, "cut.takeover", &offer)["takeover"],
+        "in_progress"
+    );
+    runtime.block_on(async {
+        let (client, _) = federation.engram().await;
+        let receiver_access = NatsAccess(NatsHubObjects::direct(client));
+        takeover::tick(
+            &receiver,
+            receiver_store,
+            &receiver_access,
+            &receiver_dir.0,
+            |_| Ok(u64::MAX),
+        )
+        .await
+        .unwrap();
+    });
+    for (page, expected) in bytes.chunks(FRAME_PLAIN_LEN).enumerate() {
+        let reply = read(&receiver, ID, A, page * FRAME_PLAIN_LEN, expected.len());
+        assert_eq!(reply["bytes"], crate::hex_bytes(expected));
+        assert_eq!(reply["digest"], crate::hex_bytes(&item.digest));
+        assert_eq!(reply["floor"], 0);
+    }
+    drop(account_db);
+    drop(driver);
+    drop(source);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_nats() {
+    use crate::{session::TestDirectory, test_support::*, SessionWriterScheduler};
+    use engram_store::LeaseState;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, source_dir, source, source_target, _)) = session_fix_worker(SESSION) else {
+        return;
+    };
+    let source_dir = TestDirectory(source_dir);
+    let (receiver_dir, receiver) = ceremony_test_state();
+    let receiver_dir = TestDirectory(receiver_dir);
+    let receiver_keys = crate::fold_scale_worker::second_device(&worker, &source);
+    receiver
+        .keystore
+        .as_ref()
+        .unwrap()
+        .write_legacy_for_test(&receiver_keys);
+    let receiver_target =
+        crate::cloud::CloudTarget::new(worker.base_url(), source_target.jwt.clone(), None);
+    source.settings.test_worker_url(&worker.base_url());
+    receiver.settings.test_worker_url(&worker.base_url());
+    let (source, receiver) = (Arc::new(source), Arc::new(receiver));
+    let receiver_store = receiver.store.as_ref().unwrap();
+
+    session_fix_acquire(&source, &source_target, SESSION);
+    session_fix_pub(&source, SESSION, engram_store::LeasePubOk::Ok);
+    let mut bytes = b"written on the first computer".to_vec();
+    let first_item = admit_stream(&source, A, &bytes);
+    source
+        .drive_session_writer(
+            &source_target,
+            &source.enrollment().unwrap(),
+            SESSION,
+            false,
+        )
+        .unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_federation, access) = runtime.block_on(async {
+        let (federation, client, _) = ready().await;
+        (federation, NatsAccess(NatsHubObjects::direct(client)))
+    });
+    let transfer = |from: (&Arc<EngramState>, [u8; 16]),
+                    to: (&Arc<EngramState>, [u8; 16], &std::path::Path),
+                    id,
+                    item: &CutItem,
+                    expected: &[u8]| {
+        let (source, author) = from;
+        let (receiver, recipient, path) = to;
+        let store = source.store.as_ref().unwrap();
+        let dest = receiver.store.as_ref().unwrap();
+        let mut seal = cut_ops::view(author, std::slice::from_ref(item));
+        seal["cutId"] = json!(crate::hex16(&id));
+        seal["receiver"] = json!(crate::hex16(&recipient));
+        assert_eq!(
+            command(source, author, "cut.seal", &seal)["state"],
+            "pending"
+        );
+        let mut driver = Driver {
+            source_state: Some(Arc::clone(source)),
+            ..Driver::default()
+        };
+        runtime.block_on(driver.tick(store, &access)).unwrap();
+        let status = source_status(store, id).unwrap();
+        assert_eq!(status["state"], "sealed", "{status}");
+        let offer = json!({"cutId":crate::hex16(&id),"author":crate::hex16(&author),"manifestSha256":status["manifestSha256"],"sealedKey":status["sealedKey"]});
+        assert_eq!(
+            command(receiver, recipient, "cut.takeover", &offer)["takeover"],
+            "in_progress"
+        );
+        runtime
+            .block_on(takeover::tick(receiver, dest, &access, path, |_| {
+                Ok(u64::MAX)
+            }))
+            .unwrap();
+        let lookup = json!({"cutId":crate::hex16(&id)});
+        let status = command(receiver, recipient, "cut.status", &lookup);
+        assert_eq!(status["takeover"]["state"], "taken", "{status}");
+        for (page, expected) in expected.chunks(FRAME_PLAIN_LEN).enumerate() {
+            let reply = read(receiver, id, A, page * FRAME_PLAIN_LEN, expected.len());
+            assert_eq!(reply["bytes"], crate::hex_bytes(expected));
+            assert_eq!(reply["floor"], 0);
+            assert_eq!(reply["streamEnd"], item.end_offset);
+            assert_eq!(reply["digest"], crate::hex_bytes(&item.digest));
+        }
+        let accepted = command(receiver, recipient, "cut.accept", &lookup);
+        command(source, author, "cut.handoff", &lookup);
+        crate::hub_cut_jobs::test_handoff_pass(source, store).unwrap();
+        assert_eq!(
+            source_status(store, id).unwrap()["handoff"]["state"],
+            "released"
+        );
+        assert_eq!(
+            command(source, author, "cut.release", &lookup)["outcome"],
+            "published"
+        );
+        assert_eq!(
+            command(receiver, recipient, "cut.release", &lookup)["outcome"],
+            "published"
+        );
+        accepted
+    };
+
+    transfer(
+        (&source, AUTHOR),
+        (&receiver, RECEIVER, &receiver_dir.0),
+        ID,
+        &first_item,
+        &bytes,
+    );
+    assert_eq!(
+        receiver_store.accepted_hub_import_cut(SESSION).unwrap(),
+        Some(ID)
+    );
+    receiver_target.ensure_worker_token(&receiver_keys).unwrap();
+    receiver
+        .session_writer_scheduler_tick(&receiver_target, &mut SessionWriterScheduler::default());
+    assert_eq!(
+        receiver_store
+            .get_lease_state(SESSION)
+            .unwrap()
+            .unwrap()
+            .state,
+        LeaseState::Active
+    );
+    assert_eq!(
+        receiver_store.accepted_hub_import_cut(SESSION).unwrap(),
+        None
+    );
+
+    for seed in 1..=4 {
+        let payload = vec![seed; 900_000];
+        let reply = session_door::execute(&receiver, A, "session.admit", &json!({"sessionRef":crate::hex16(&SESSION),"fromOffset":bytes.len(),"bytes":crate::hex_bytes(&payload)})).unwrap();
+        bytes.extend(payload);
+        assert_eq!(reply["durableOffset"], bytes.len());
+    }
+    receiver
+        .drive_session_writer(&receiver_target, &receiver_keys, SESSION, true)
+        .unwrap();
+    let marks = receiver_store
+        .writer_fold_watermarks(SESSION)
+        .unwrap()
+        .unwrap();
+    assert!(marks.retention_floor > 1);
+    assert!(receiver_store
+        .read_held_session_wal(SESSION, 1)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        receiver_store.accepted_hub_import_cut(SESSION).unwrap(),
+        None
+    );
+    let (_, signed) = crate::read_current_session_token(&receiver_target, &receiver_keys, SESSION)
+        .unwrap()
+        .unwrap();
+    assert_eq!(signed.body.holder, receiver_keys.device_pseudonym);
+    let returned = CutItem {
+        session_ref: SESSION,
+        stream: A.into(),
+        end_offset: bytes.len() as u64,
+        digest: Sha256::digest(&bytes).into(),
+    };
+    let back = [0x79; 16];
+    assert_eq!(
+        transfer(
+            (&receiver, RECEIVER),
+            (&source, AUTHOR, &source_dir.0),
+            back,
+            &returned,
+            &bytes
+        )["lifted"],
+        json!([crate::hex16(&SESSION)])
+    );
 }
 
 #[tokio::test]

@@ -45,6 +45,8 @@ pub(crate) enum TokenReadError {
     /// A cloud request or the local read cache failed, or the token's key
     /// epoch has not reached this keystore yet. A later attempt can succeed.
     Unavailable(String),
+    /// The cloud names a head whose object is no longer present.
+    Gone(String),
     /// The cloud names a head that is missing, malformed, or fails
     /// authentication against this account and roster.
     Untrusted(String),
@@ -53,7 +55,7 @@ pub(crate) enum TokenReadError {
 impl TokenReadError {
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::Unavailable(message) | Self::Untrusted(message) => message,
+            Self::Unavailable(message) | Self::Gone(message) | Self::Untrusted(message) => message,
         }
     }
 }
@@ -104,7 +106,7 @@ pub(crate) fn read_verified_session_head(
     session_ref: [u8; 16],
     cache: Option<&session::read_cache::ReadCache>,
 ) -> Result<VerifiedSessionHead, TokenReadError> {
-    use TokenReadError::{Unavailable, Untrusted};
+    use TokenReadError::{Gone, Unavailable, Untrusted};
     let writer_cache = session::read_cache::writer_cache();
     let cache = cache.or(writer_cache.as_ref());
     let (blob, was_cached, status) = if let Some(cache) = cache {
@@ -125,7 +127,7 @@ pub(crate) fn read_verified_session_head(
                 None => target
                     .get_object(&object_id)
                     .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?
-                    .ok_or_else(|| Untrusted("session token head object is absent".into()))?,
+                    .ok_or_else(|| Gone("session token head object is absent".into()))?,
             };
         (
             engram_core::cloud::token::TokenBlob::from_wire(object_id, wire)

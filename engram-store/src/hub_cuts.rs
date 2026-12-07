@@ -909,49 +909,42 @@ fn index_source_range(
     }))
 }
 
-/// Whether every record of an index-only range still has its payload row.
-/// Counts index matches without reading a payload.
-fn payloads_held(
+/// A fold watermark proves pruning is safe, but only while this computer
+/// still owns the session in the same cloud enrollment. A locally idle lease
+/// may have released its term without giving up the signed head.
+fn owned_fold_floor(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<u64> {
+    Ok(conn.query_row(
+        "SELECT w.retention_floor FROM writer_fold_watermarks w
+         JOIN lease_state l ON l.session_ref=w.session_ref
+         WHERE w.session_ref=?1 AND l.classification_term IS NOT NULL
+           AND l.state IN ('active','inactive','uncertain') AND l.loss_cause IS NOT 'foreign_holder'
+           AND NOT EXISTS (SELECT 1 FROM session_accepted_hub_imports a WHERE a.session_ref=w.session_ref)",
+        params![session], |row| get_unsigned(row, 0),
+    ).optional()?.unwrap_or(0))
+}
+
+/// Check the existence of payload rows without reading their bytes. Missing
+/// rows must all be strictly below the confirmed fold's retention floor.
+fn payloads_available(
     conn: &rusqlite::Connection,
     item: &CutItem,
     range: &HubSourceRange,
+    fold_floor: u64,
 ) -> rusqlite::Result<bool> {
-    let held: u64 = conn.query_row(
-        "SELECT count(*) FROM session_record_index i INDEXED BY session_record_index_stream
-         JOIN session_wal_records w ON w.session_ref=i.session_ref AND w.seq=i.seq
-         WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4",
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM session_record_index i INDEXED BY session_record_index_stream
+         WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4
+           AND i.seq>=?5 AND NOT EXISTS (SELECT 1 FROM session_wal_records w
+             WHERE w.session_ref=i.session_ref AND w.seq=i.seq))",
         params![
             item.session_ref,
             item.stream,
             sql_u64(range.floor)?,
-            sql_u64(item.end_offset)?
+            sql_u64(item.end_offset)?,
+            sql_u64(fold_floor)?,
         ],
-        |r| get_unsigned(r, 0),
-    )?;
-    Ok(held == range.records.len() as u64)
-}
-
-/// A hub seal walks every payload byte on a read connection before it takes
-/// the writer (see `prewalk_hub_seal`). Inside the seal transaction, accept
-/// that walk only if the index still describes the same records from the same
-/// floor and every payload row is still held; otherwise the range moved.
-fn recheck_prewalked(
-    conn: &rusqlite::Connection,
-    item: &CutItem,
-    seq_head: u64,
-    walked: Option<&Option<HubSourceRange>>,
-) -> rusqlite::Result<Option<HubSourceRange>> {
-    let Some(Some(walked)) = walked else {
-        return Ok(None);
-    };
-    let Some(now) = index_source_range(conn, item, seq_head, None)? else {
-        return Ok(None);
-    };
-    let same = now.floor == walked.floor
-        && now.chaining == walked.chaining
-        && now.tail == walked.tail
-        && now.records == walked.records;
-    Ok((same && payloads_held(conn, item, &now)?).then_some(now))
+        |r| r.get(0),
+    )
 }
 
 fn walk_source_range(
@@ -1270,47 +1263,6 @@ impl EngramStore {
         self.seal_cut(id, items, author, SealDestination::Archive(request))
     }
 
-    /// Walk and hash every retained payload byte a hub or archive seal would
-    /// freeze, on a read connection, so the walk does not hold the store's
-    /// writer while it reads what may be gigabytes. Results are keyed like
-    /// `hub_floors`; `None` for an item means the walk failed. Returns `None`
-    /// for an existing cut ID, which the seal replays or refuses without
-    /// needing a walk.
-    fn prewalk_hub_seal(
-        &self,
-        id: [u8; 16],
-        items: &[CutItem],
-    ) -> Result<Option<BTreeMap<String, Option<HubSourceRange>>>, EngramStoreError> {
-        self.inner
-            .with_read(|conn| {
-                if cut_load(conn, id)?.is_some() {
-                    return Ok(None);
-                }
-                let mut heads = BTreeMap::new();
-                let mut walked = BTreeMap::new();
-                for item in items {
-                    let head = match heads.get(&item.session_ref) {
-                        Some(head) => *head,
-                        None => {
-                            let head: u64 = conn.query_row(
-                                SESSION_WAL_HEAD_SQL,
-                                params![item.session_ref],
-                                |r| get_unsigned(r, 0),
-                            )?;
-                            heads.insert(item.session_ref, head);
-                            head
-                        }
-                    };
-                    walked.insert(
-                        hub_floor_key(item),
-                        walk_source_range(conn, item, head, None, None)?,
-                    );
-                }
-                Ok(Some(walked))
-            })
-            .map_err(Into::into)
-    }
-
     fn seal_cut(
         &self,
         id: [u8; 16],
@@ -1323,11 +1275,6 @@ impl EngramStore {
         let digest = engram_core::cut::items_digest(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         let hub_route = !matches!(destination, SealDestination::Cloud);
-        let prewalked = if hub_route {
-            self.prewalk_hub_seal(id, items)?
-        } else {
-            None
-        };
         self.with_conn_fenced(|conn| {
             let refused = |outcome| Ok(SealSessionCut { outcome, cancelled_floors: Vec::new() });
             let replay = match destination {
@@ -1349,6 +1296,7 @@ impl EngramStore {
             let sessions: std::collections::BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
             let mut hub_seq_heads = BTreeMap::new();
             let mut hub_floors = BTreeMap::new();
+            let mut fold_floors = BTreeMap::new();
             if hub_route {
                 for &session in &sessions {
                     if let Some(code) = hub_writer_refusal(conn, session)? {
@@ -1373,6 +1321,9 @@ impl EngramStore {
                 if hub_route {
                     let seq: u64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| get_unsigned(r, 0))?;
                     hub_seq_heads.insert(cut_hex(&session), seq);
+                    if self.enrollment_generation.is_some() {
+                        fold_floors.insert(session, owned_fold_floor(conn, session)?);
+                    }
                 }
             }
             for item in items {
@@ -1393,13 +1344,12 @@ impl EngramStore {
                     }
                     let seq_head = hub_seq_heads[&cut_hex(&item.session_ref)];
                     let key = hub_floor_key(item);
-                    let range = match &prewalked {
-                        Some(prewalked) => recheck_prewalked(conn, item, seq_head, prewalked.get(&key))?,
-                        None => walk_source_range(conn, item, seq_head, None, None)?,
-                    };
-                    let Some(range) = range else {
+                    let Some(range) = index_source_range(conn, item, seq_head, None)? else {
                         return fail("cut_range_not_local");
                     };
+                    if !payloads_available(conn, item, &range, fold_floors.get(&item.session_ref).copied().unwrap_or(0))? {
+                        return fail("cut_range_not_local");
+                    }
                     hub_floors.insert(key, range.floor);
                 } else {
                     let Some((_, chaining, tail)) = retention::indexed_state(conn, item.session_ref, &item.stream, item.end_offset)? else { return fail("cut_item_unknown"); };
@@ -1432,18 +1382,6 @@ impl EngramStore {
         })
     }
 
-    pub fn read_hub_source_range(
-        &self,
-        row: &CutRow,
-        item: &CutItem,
-        take: std::ops::Range<u64>,
-    ) -> Result<Option<HubSourceRange>, EngramStoreError> {
-        let (seq_head, floor) = frozen_source(row, item)?;
-        self.inner
-            .with_conn(|conn| walk_source_range(conn, item, seq_head, Some(floor), Some(take)))
-            .map_err(Into::into)
-    }
-
     /// The upload's check of a sealed item: its boundaries and midstate from
     /// the record index, anchored to the digest at its end. Reads no payload,
     /// so it holds the store connection only briefly; the frame reads that
@@ -1459,7 +1397,7 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Reread a bounded piece of a verified range during upload. The
+    /// Reread a bounded piece of a verified source range. The
     /// boundaries and floor midstate come from `verify_hub_source_range`;
     /// each record read is hashed from the indexed state where it starts and
     /// must reach the indexed state where it ends, so damaged payload bytes
@@ -1470,7 +1408,8 @@ impl EngramStore {
         stream: &str,
         range: HubFrameRange<'_>,
         take: std::ops::Range<u64>,
-    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        fetch: impl FnOnce(&[u64]) -> Result<BTreeMap<u64, Vec<u8>>, HubSourceReadError>,
+    ) -> Result<Vec<u8>, HubSourceReadError> {
         let HubFrameRange {
             floor,
             chaining,
@@ -1481,85 +1420,142 @@ impl EngramStore {
             || take.end > records.last().map_or(floor, |&(_, end)| end)
             || take.start > take.end
         {
-            return Ok(None);
+            return Err(HubSourceReadError::Mismatch);
         }
-        let held = self.with_visible_hub_history(session_ref, |conn| {
-            let mut q = conn.prepare(
-                "SELECT w.bytes,i.sha_chaining,i.sha_tail FROM session_wal_records w
-                 JOIN session_record_index i ON i.session_ref=w.session_ref AND i.seq=w.seq
-                 WHERE w.session_ref=?1 AND w.seq=?2",
-            )?;
-            let first = records.partition_point(|&(_, end)| end <= take.start);
-            let start = first.checked_sub(1).map_or(floor, |i| records[i].1);
-            let state = match first.checked_sub(1) {
-                None => (chaining.to_vec(), tail.to_vec()),
-                Some(previous) => {
-                    let state = conn
-                        .query_row(
-                            "SELECT sha_chaining,sha_tail FROM session_record_index
+        if take.is_empty() {
+            return Ok(Vec::new());
+        }
+        let held =
+            self.with_visible_hub_history(session_ref, |conn| {
+                let mut q = conn.prepare(
+                    "SELECT w.bytes,i.sha_chaining,i.sha_tail FROM session_record_index i
+                 LEFT JOIN session_wal_records w ON i.session_ref=w.session_ref AND i.seq=w.seq
+                 WHERE i.session_ref=?1 AND i.seq=?2 AND i.stream=?3
+                   AND i.start_offset=?4 AND i.end_offset=?5",
+                )?;
+                let first = records.partition_point(|&(_, end)| end <= take.start);
+                let start = first.checked_sub(1).map_or(floor, |i| records[i].1);
+                let state = match first.checked_sub(1) {
+                    None => (chaining.to_vec(), tail.to_vec()),
+                    Some(previous) => {
+                        let state = conn
+                            .query_row(
+                                "SELECT sha_chaining,sha_tail FROM session_record_index
                              WHERE session_ref=?1 AND seq=?2",
-                            params![session_ref, sql_u64(records[previous].0)?],
-                            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                                params![session_ref, sql_u64(records[previous].0)?],
+                                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                            )
+                            .optional()?;
+                        let Some(state) = state else {
+                            return Ok(None);
+                        };
+                        state
+                    }
+                };
+                let mut rows = Vec::new();
+                let mut at = start;
+                for &(seq, end) in &records[first..] {
+                    if at >= take.end {
+                        break;
+                    }
+                    let row = q
+                        .query_row(
+                            params![
+                                session_ref,
+                                sql_u64(seq)?,
+                                stream,
+                                sql_u64(at)?,
+                                sql_u64(end)?
+                            ],
+                            |r| {
+                                Ok((
+                                    r.get::<_, Option<Vec<u8>>>(0)?,
+                                    r.get::<_, Vec<u8>>(1)?,
+                                    r.get::<_, Vec<u8>>(2)?,
+                                ))
+                            },
                         )
                         .optional()?;
-                    let Some(state) = state else {
+                    let Some(row) = row else {
                         return Ok(None);
                     };
-                    state
+                    rows.push((seq, end, row));
+                    at = end;
                 }
-            };
-            let mut rows = Vec::new();
-            let mut at = start;
-            for &(seq, end) in &records[first..] {
-                if at >= take.end {
-                    break;
-                }
-                let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = q
-                    .query_row(params![session_ref, sql_u64(seq)?], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })
-                    .optional()?;
-                let Some(row) = row else {
-                    return Ok(None);
-                };
-                rows.push((end, row));
-                at = end;
-            }
-            Ok(Some((start, state, rows)))
-        })?;
-        // Hash outside the store lock: it is held only while the rows load.
-        let Some((mut start, (chaining, tail), rows)) = held else {
-            return Ok(None);
+                let fold_floor =
+                    if rows.iter().any(|(_, _, (raw, _, _))| raw.is_none()) {
+                        conn.query_row(
+                    "SELECT retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",
+                    params![session_ref], |row| get_unsigned::<u64>(row, 0),
+                ).optional()?.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                Ok(Some((start, state, rows, fold_floor)))
+            })?;
+        // Fetch and hash outside the store lock. Fetched records never enter the WAL.
+        let Some((mut start, (chaining, tail), rows, fold_floor)) = held else {
+            return Err(HubSourceReadError::Mismatch);
         };
         let Some(mut hash) = <[u8; 32]>::try_from(chaining)
             .ok()
             .and_then(|chaining| RunningSha256::from_parts(chaining, &tail, start))
         else {
-            return Ok(None);
+            return Err(HubSourceReadError::Mismatch);
+        };
+        let missing: Vec<_> = rows
+            .iter()
+            .filter_map(|(seq, _, (raw, _, _))| raw.is_none().then_some(*seq))
+            .collect();
+        if missing.iter().any(|&seq| seq >= fold_floor) {
+            return Err(HubSourceReadError::Gone);
+        }
+        let mut fetched = if missing.is_empty() {
+            BTreeMap::new()
+        } else {
+            fetch(&missing)?
         };
         let mut out = Vec::new();
-        for (end, (raw, chained, chained_tail)) in rows {
+        for (seq, end, (raw, chained, chained_tail)) in rows {
+            let raw = raw
+                .or_else(|| fetched.remove(&seq))
+                .ok_or(HubSourceReadError::Gone)?;
             let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
-                return Ok(None);
+                return Err(HubSourceReadError::Mismatch);
             };
             if end <= start
                 || record.stream != stream
                 || record.offset != start
                 || record.payload.len() as u64 != end - start
             {
-                return Ok(None);
+                return Err(HubSourceReadError::Mismatch);
             }
             hash.update(record.payload);
             if chained != hash.chaining_value() || chained_tail != hash.tail() {
-                return Ok(None);
+                return Err(HubSourceReadError::Mismatch);
             }
             let from = start.max(take.start);
             let to = end.min(take.end);
             out.extend_from_slice(&record.payload[(from - start) as usize..(to - start) as usize]);
             start = end;
         }
-        Ok((out.len() as u64 == take.end - take.start).then_some(out))
+        if out.len() as u64 != take.end - take.start {
+            return Err(HubSourceReadError::Mismatch);
+        }
+        Ok(out)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HubSourceReadError {
+    #[error("source range is no longer available locally or in the cloud")]
+    Gone,
+    #[error("source record disagrees with the frozen index")]
+    Mismatch,
+    #[error("cloud source read unavailable: {0}")]
+    Unavailable(String),
+    #[error(transparent)]
+    Store(#[from] EngramStoreError),
 }
 
 /// What `read_hub_source_frame` needs from a verified range: its floor, the
@@ -1811,6 +1807,29 @@ impl EngramStore {
         self.inner
             .with_conn(|conn| Ok(pending_source(conn, id)?.is_some()))
             .map_err(Into::into)
+    }
+
+    /// Old metadata and chunks must be removed before reusing object names.
+    pub fn hub_source_upload_ready(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            if pending_source(conn, id)?.is_none() {
+                return Ok(false);
+            }
+            conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM session_hub_outstanding_deletes WHERE cut_id=?1)", params![id], |row| row.get(0))
+        }).map_err(Into::into)
+    }
+
+    /// Start a fresh upload after clearing a partial attempt. Keep the cut
+    /// pending and its history reserved while the old tokens are reclaimed.
+    pub fn reset_hub_source_upload(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if pending_source(conn, id)?.is_some() {
+                queue_source_deletes(conn, id, false)?;
+                conn.execute("DELETE FROM session_hub_object_tokens WHERE cut_id=?1", params![id])?;
+                conn.execute("UPDATE session_hub_upload_jobs SET state='queued',objects=0,bytes=0 WHERE cut_id=?1", params![id])?;
+            }
+            Ok(())
+        })
     }
 
     pub fn recover_hub_source_uploads(&self) -> Result<(), EngramStoreError> {
@@ -2103,8 +2122,8 @@ impl EngramStore {
         })
     }
 
-    /// Only the fold/commit signer uses this set: hub reservations protect
-    /// local bytes and must never appear in a signed cloud commit.
+    /// Only the fold/commit signer uses this set: hub reservations fence
+    /// local retention and must never appear in a signed cloud commit.
     pub fn session_cloud_commit_reservations(
         &self,
         session: [u8; 16],
@@ -3198,10 +3217,24 @@ mod tests {
             BTreeSet::from([hub])
         );
         let range = current
-            .read_hub_source_range(&after.row, &hub_item, 0..3)
+            .verify_hub_source_range(&after.row, &hub_item)
             .unwrap()
             .unwrap();
-        assert_eq!(range.bytes, b"abc");
+        let bytes = current
+            .read_hub_source_frame(
+                hub_session,
+                &hub_item.stream,
+                HubFrameRange {
+                    floor: range.floor,
+                    chaining: range.chaining,
+                    tail: &range.tail,
+                    records: &range.records,
+                },
+                0..3,
+                |_| panic!("the migrated range is held locally"),
+            )
+            .unwrap();
+        assert_eq!(bytes, b"abc");
         current
             .inner
             .with_conn(|conn| {

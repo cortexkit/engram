@@ -27,15 +27,10 @@ async fn delayed_hub_acks_fill_but_do_not_exceed_the_upload_window() {
     seal(&state, ID, &[]).unwrap();
     let name = format!("{}/manifest", crate::hex16(&ID));
 
-    write_object(
-        store,
-        &hub,
-        ID,
-        name.clone(),
-        (0..17).map(|i| Ok(vec![i; FRAME_WIRE_LEN])),
-    )
-    .await
-    .unwrap();
+    let frames = stream::iter((0..17).map(|i| Ok(vec![i; FRAME_WIRE_LEN])));
+    write_object(store, &hub, ID, name.clone(), frames)
+        .await
+        .unwrap();
 
     assert_eq!(probe.peak(), 8, "peak outstanding publish acknowledgements");
     let mut object = hub.get(&name).await.unwrap();
@@ -805,7 +800,7 @@ async fn pending_hub_range_survives_normal_fold_pruning_then_reads_refuse_pruned
     let (dir, descriptor, mut state) = setup();
     state.keystore = Some(crate::keystore::KeystoreFile::new(&dir.0));
     crate::test_support::enroll_local_only(&state);
-    assert!(state.enrollment().is_some());
+    assert!(!state.enrollment().unwrap().is_cloud_enrollment());
     let store = state.store.as_ref().unwrap();
     append(store, A, b"abc");
     store
@@ -927,3 +922,84 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
 
 pub(super) mod lifecycle;
 mod real_nats;
+
+pub(super) struct FoldedSource {
+    pub worker: engram_worker_harness::WorkerHarness,
+    pub path: std::path::PathBuf,
+    pub source: Arc<EngramState>,
+    pub target: crate::cloud::CloudTarget,
+    pub item: CutItem,
+    pub bytes: Vec<u8>,
+    pub closed_slab: [u8; 16],
+}
+
+/// A real fold closes its first slab, leaving both cloud-only and held
+/// records above the trim floor in the same stream.
+pub(super) fn folded_source() -> Option<FoldedSource> {
+    use crate::{session, test_support::*};
+    use engram_core::commit::{SessionIndexChildKind, SessionIndexLevel};
+
+    const SIZE: usize = 900_000;
+    let (worker, path, source, target, _) = session_fix_worker(SESSION)?;
+    source.settings.test_worker_url(&worker.base_url());
+    session_fix_acquire(&source, &target, SESSION);
+    session_fix_pub(&source, SESSION, engram_store::LeasePubOk::Ok);
+    let ks = source.enrollment().unwrap();
+    let store = source.store.as_ref().unwrap();
+    let mut bytes = Vec::new();
+    for seed in 1..=4 {
+        let payload = vec![seed; SIZE];
+        store
+            .append_session_record(
+                SESSION,
+                A,
+                Some(bytes.len() as u64),
+                SIZE as u64,
+                |offset| {
+                    engram_core::session_index::encode_record_frame(A, offset, &payload)
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .unwrap();
+        bytes.extend(payload);
+    }
+    source
+        .drive_session_writer(&target, &ks, SESSION, true)
+        .unwrap();
+    assert_eq!(store.session_wal_held_range(SESSION).unwrap(), Some((4, 4)));
+    let (_, token) = crate::read_current_session_token(&target, &ks, SESSION)
+        .unwrap()
+        .unwrap();
+    let commit =
+        session::state::read_commit(&target, &ks, token.body.folded_commit.as_ref().unwrap())
+            .unwrap();
+    let index = session::state::read_index(
+        &target,
+        &ks,
+        &commit.open_leaf.unwrap(),
+        SessionIndexLevel::Leaf,
+    )
+    .unwrap();
+    let closed_slab = index
+        .entries
+        .into_iter()
+        .find(|entry| entry.kind == SessionIndexChildKind::Slab)
+        .unwrap()
+        .obj
+        .object_id;
+    let item = CutItem {
+        session_ref: SESSION,
+        stream: A.into(),
+        end_offset: bytes.len() as u64,
+        digest: Sha256::digest(&bytes).into(),
+    };
+    Some(FoldedSource {
+        worker,
+        path,
+        source: Arc::new(source),
+        target,
+        item,
+        bytes,
+        closed_slab,
+    })
+}

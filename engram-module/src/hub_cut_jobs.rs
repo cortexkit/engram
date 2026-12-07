@@ -16,7 +16,9 @@ use engram_core::{
     },
     wire_hex,
 };
-use engram_store::{CutOutcome, CutRow, CutState, EngramStore, HubSourceCut};
+use engram_store::hub_cuts::HubSourceReadError;
+use engram_store::{CutOutcome, CutRow, CutState, EngramStore, HubFrameRange, HubSourceCut};
+use futures_util::{stream, Stream, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::SubcConsumer;
@@ -40,6 +42,7 @@ type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
 
 pub(crate) mod archive;
 mod handoff;
+pub(crate) mod source;
 
 #[cfg(test)]
 pub(crate) use handoff::pass as test_handoff_pass;
@@ -250,6 +253,7 @@ pub(crate) fn sealed_source(store: &EngramStore, id: [u8; 16]) -> DoorResult<Hub
 }
 
 pub(crate) fn read_source(
+    state: &EngramState,
     store: &EngramStore,
     id: [u8; 16],
     session_ref: [u8; 16],
@@ -268,14 +272,29 @@ pub(crate) fn read_source(
     }
     let to = from.saturating_add(limit as u64).min(item.end_offset);
     let range = store
-        .read_hub_source_range(&cut.row, item, from..to)
+        .verify_hub_source_range(&cut.row, item)
         .map_err(door_store)?
         .ok_or_else(|| json!({"error":"cut_range_not_local"}))?;
     if from < range.floor {
         return Err(json!({"error":"below_floor","floor":range.floor}));
     }
+    let bytes = source::Reader::default()
+        .frame(
+            Some(state),
+            store,
+            session_ref,
+            stream,
+            HubFrameRange {
+                floor: range.floor,
+                chaining: range.chaining,
+                tail: &range.tail,
+                records: &range.records,
+            },
+            from..to,
+        )
+        .map_err(source::door_error)?;
     Ok(
-        json!({"bytes":crate::hex_bytes(&range.bytes),"fromOffset":from,"endOffset":to,"streamEnd":item.end_offset,
+        json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":to,"streamEnd":item.end_offset,
          "digest":crate::hex_bytes(&item.digest),"floor":range.floor,
          "midstate":Midstate { chaining: range.chaining, tail: range.tail }}),
     )
@@ -356,6 +375,7 @@ impl TakeoverAccess for LiveHub<'_> {
 enum UploadStop {
     Closed,
     Failed(&'static str),
+    Retry(String),
 }
 
 impl From<HubError> for UploadStop {
@@ -373,6 +393,17 @@ impl From<engram_store::EngramStoreError> for UploadStop {
     fn from(error: engram_store::EngramStoreError) -> Self {
         eprintln!("hub cut upload journal: {error}");
         Self::Failed("unavailable")
+    }
+}
+
+impl From<HubSourceReadError> for UploadStop {
+    fn from(error: HubSourceReadError) -> Self {
+        match error {
+            HubSourceReadError::Gone => Self::Failed("cut_range_not_local"),
+            HubSourceReadError::Mismatch => Self::Failed("cut_digest_mismatch"),
+            HubSourceReadError::Unavailable(message) => Self::Retry(message),
+            HubSourceReadError::Store(error) => error.into(),
+        }
     }
 }
 
@@ -428,7 +459,7 @@ async fn write_object(
     hub: &dyn HubObjects,
     id: [u8; 16],
     name: String,
-    frames: impl Iterator<Item = UploadResult<Vec<u8>>>,
+    frames: impl Stream<Item = UploadResult<Vec<u8>>> + Send,
 ) -> UploadResult<()> {
     let mut writer = ObjectWriter::begin(hub, name.clone(), |name, token| {
         gate(store.record_hub_source_token(id, name, token.as_str())?)
@@ -436,11 +467,16 @@ async fn write_object(
     let record_ack = |ack: Result<u64, HubError>| -> UploadResult<()> {
         gate(store.record_hub_source_chunk(id, &name, ack?)?)
     };
+    futures_util::pin_mut!(frames);
     let mut result = async {
-        for frame in frames {
+        loop {
             if writer.window_full() {
                 record_ack(writer.acknowledge_next().await.expect("full chunk window"))?;
             }
+            gate(store.hub_source_upload_pending(id)?)?;
+            let Some(frame) = frames.next().await else {
+                break;
+            };
             gate(store.hub_source_upload_pending(id)?)?;
             writer.queue_chunk(frame?).await?;
         }
@@ -463,6 +499,7 @@ async fn upload(
     store: &EngramStore,
     access: &impl HubAccess,
     source: &HubSourceCut,
+    state: Option<&Arc<EngramState>>,
 ) -> UploadResult<()> {
     let id = source.row.cut_id;
     let identity = CutIdentity {
@@ -514,39 +551,62 @@ async fn upload(
         .map_err(|_| UploadStop::Failed("receiver_key_unavailable"))?;
     let prefix = crate::hex16(&id);
     for item in &manifest.items {
-        let mut sealer = FrameSealer::new(&key, &id, ObjectIndex::Stream(item.index));
+        let sealer = FrameSealer::new(&key, &id, ObjectIndex::Stream(item.index));
         let count = item.plain_length.div_ceil(FRAME_PLAIN_LEN as u64).max(1);
-        let frames = (0..count).map(|frame| {
-            let from = item.floor + frame * FRAME_PLAIN_LEN as u64;
-            let to = item.end_offset.min(from + FRAME_PLAIN_LEN as u64);
-            // Until sealed or closed, reservation-aware pruning keeps these
-            // indexed records and the container fence prevents new admits.
-            // Reread only this frame's records, checked against the index.
-            let bytes = store
-                .read_hub_source_frame(
-                    item.session_ref,
-                    &item.stream,
-                    engram_store::HubFrameRange {
-                        floor: item.floor,
-                        chaining: item.midstate.chaining,
-                        tail: &item.midstate.tail,
-                        records: &item.records,
-                    },
-                    from..to,
-                )?
-                .ok_or(UploadStop::Failed("cut_range_not_local"))?;
-            sealer
-                .seal_frame(&bytes, frame + 1 == count)
+        let name = format!("{prefix}/{}", item.index);
+        let item = Arc::new(item.clone());
+        let reader = Arc::new(Mutex::new(source::Reader::default()));
+        let frames = stream::unfold((0, sealer), |(frame, mut sealer)| {
+            let (store, item, reader) = (store.clone(), Arc::clone(&item), Arc::clone(&reader));
+            let state = state.cloned();
+            async move {
+                if frame == count {
+                    return None;
+                }
+                let from = item.floor + frame * FRAME_PLAIN_LEN as u64;
+                let to = item.end_offset.min(from + FRAME_PLAIN_LEN as u64);
+                // Fold reads use a blocking HTTP client and may wait on the network.
+                let result = tokio::task::spawn_blocking(move || {
+                    reader.lock().unwrap().frame(
+                        state.as_deref(),
+                        &store,
+                        item.session_ref,
+                        &item.stream,
+                        HubFrameRange {
+                            floor: item.floor,
+                            chaining: item.midstate.chaining,
+                            tail: &item.midstate.tail,
+                            records: &item.records,
+                        },
+                        from..to,
+                    )
+                })
+                .await
                 .map_err(|_| UploadStop::Failed("unavailable"))
+                .and_then(|result| result.map_err(Into::into))
+                .and_then(|bytes| {
+                    sealer
+                        .seal_frame(&bytes, frame + 1 == count)
+                        .map_err(|_| UploadStop::Failed("unavailable"))
+                });
+                Some((result, (frame + 1, sealer)))
+            }
         });
-        write_object(store, hub, id, format!("{prefix}/{}", item.index), frames).await?;
+        write_object(store, hub, id, name, frames).await?;
     }
     let frames = hub_cut::seal_frames(&key, &id, ObjectIndex::Manifest, &plaintext)
         .map(|frame| frame.map_err(|_| UploadStop::Failed("unavailable")));
-    write_object(store, hub, id, format!("{prefix}/manifest"), frames).await?;
+    write_object(
+        store,
+        hub,
+        id,
+        format!("{prefix}/manifest"),
+        stream::iter(frames),
+    )
+    .await?;
     gate(store.finish_hub_source_upload(
         id,
-        Sha256::digest(plaintext).into(),
+        Sha256::digest(&plaintext).into(),
         &sealed.to_bytes(),
     )?)
 }
@@ -596,9 +656,11 @@ async fn delete_objects_observed(
 
 #[derive(Default)]
 struct Driver {
+    source_state: Option<Arc<EngramState>>,
     // If local storage refused a failure transaction, retry only that
     // transaction. Reusing the object names would race with delayed deletes.
     failures: BTreeMap<[u8; 16], &'static str>,
+    retrying: BTreeSet<[u8; 16]>,
     stopped: BTreeSet<[u8; 16]>,
 }
 
@@ -619,7 +681,8 @@ impl Driver {
         access: &impl HubAccess,
         runtime: &Runtime,
     ) -> UploadResult<bool> {
-        let retrying_write = !self.stopped.is_empty() || !self.failures.is_empty();
+        let retrying_write =
+            !self.stopped.is_empty() || !self.failures.is_empty() || !self.retrying.is_empty();
         for id in &self.stopped {
             store.unhold_hub_source_deletes(*id)?;
             runtime.delete_wake.notify_one();
@@ -630,18 +693,33 @@ impl Driver {
             runtime.delete_wake.notify_one();
         }
         self.failures.clear();
+        for id in &self.retrying {
+            store.reset_hub_source_upload(*id)?;
+            runtime.delete_wake.notify_one();
+        }
+        self.retrying.clear();
         let pending = store.pending_hub_source_cuts()?;
         let had_work = retrying_write || !pending.is_empty();
         for source in pending {
             let id = source.row.cut_id;
             {
                 let mut live = runtime.uploading.lock().unwrap();
-                if !store.hub_source_upload_pending(id)? {
+                if !store.hub_source_upload_ready(id)? {
                     continue;
                 }
                 *live = Some(id);
             }
-            let result = upload(store, access, &source).await;
+            let result = upload(store, access, &source, self.source_state.as_ref()).await;
+            match &result {
+                Err(UploadStop::Failed(code)) => {
+                    self.failures.insert(id, code);
+                }
+                Err(UploadStop::Retry(message)) => {
+                    eprintln!("hub cut source read deferred: {message}");
+                    self.retrying.insert(id);
+                }
+                _ => {}
+            }
             {
                 let mut live = runtime.uploading.lock().unwrap();
                 *live = None;
@@ -650,19 +728,29 @@ impl Driver {
                 self.stopped.remove(&id);
                 runtime.delete_wake.notify_one();
             }
-            if let Err(UploadStop::Failed(code)) = result {
-                self.failures.insert(id, code);
-                store.fail_hub_source_upload(id, code)?;
-                self.failures.remove(&id);
-                runtime.delete_wake.notify_one();
+            match result {
+                Err(UploadStop::Failed(code)) => {
+                    store.fail_hub_source_upload(id, code)?;
+                    self.failures.remove(&id);
+                    runtime.delete_wake.notify_one();
+                }
+                Err(UploadStop::Retry(_)) => {
+                    store.reset_hub_source_upload(id)?;
+                    self.retrying.remove(&id);
+                    runtime.delete_wake.notify_one();
+                }
+                _ => {}
             }
         }
         Ok(had_work)
     }
 }
 
-async fn run_uploads(state: &EngramState, store: &EngramStore) {
-    let mut driver = Driver::default();
+async fn run_uploads(state: &Arc<EngramState>, store: &EngramStore) {
+    let mut driver = Driver {
+        source_state: Some(Arc::clone(state)),
+        ..Driver::default()
+    };
     loop {
         let access = LiveHub {
             state,

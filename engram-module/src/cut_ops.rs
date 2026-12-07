@@ -303,7 +303,7 @@ fn seal(
         {
             return Err(move_too_large(size, limit));
         }
-        let sealed = store
+        let sealed = hub_cut_jobs::source::seal_store(state, store)?
             .seal_hub_session_cut(id, &items, author, receiver)
             .map_err(storage)?;
         if matches!(sealed.outcome, CutOutcome::Row(_)) {
@@ -314,7 +314,7 @@ fn seal(
 }
 
 /// The hub store bytes a move would occupy, from the record index alone, so a
-/// move that can never fit is refused before the seal reads every payload.
+/// move that can never fit is refused before the seal checks the full index.
 fn estimate_hub_move(
     store: &EngramStore,
     identity: CutIdentity,

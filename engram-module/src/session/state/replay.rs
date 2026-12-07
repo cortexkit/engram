@@ -127,28 +127,7 @@ pub(super) fn visit_records(
                 ChildKind::LeafIndex => Err("session_index_child_kind_invalid".into()),
             }
         };
-        for reference in commit
-            .closed_super_indexes
-            .iter()
-            .chain(commit.open_super_index.iter())
-        {
-            for leaf in
-                read_index_with_summaries(target, ks, reference, Level::Super, cache)?.entries
-            {
-                for child in
-                    read_index_with_summaries(target, ks, &leaf.obj, Level::Leaf, cache)?.entries
-                {
-                    entry(child)?;
-                }
-            }
-        }
-        if let Some(reference) = &commit.open_leaf {
-            for child in
-                read_index_with_summaries(target, ks, reference, Level::Leaf, cache)?.entries
-            {
-                entry(child)?;
-            }
-        }
+        visit_fold_index(target, ks, commit, cache, &mut entry)?;
         if let Some(reference) = &commit.open_slab {
             let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
             replay.slab(&raw, streams.map(|_| commit.retention_floor), None, true)?;
