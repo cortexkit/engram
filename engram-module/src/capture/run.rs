@@ -1144,6 +1144,9 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::FiletreeOpenRefused => {
                         engram_store::GenerationCaptureSkipCause::FiletreeOpenRefused
                     }
+                    engram_core::staging::CaptureSkipCause::PlainFileOverLimit => {
+                        engram_store::GenerationCaptureSkipCause::PlainFileOverLimit
+                    }
                     engram_core::staging::CaptureSkipCause::SettingsSourceAbsent => {
                         engram_store::GenerationCaptureSkipCause::SettingsSourceAbsent
                     }

@@ -10,7 +10,7 @@ use super::{
 
 #[path = "staging_source.rs"]
 mod source;
-pub(super) use source::{read_open_file, FiletreeSource};
+pub(super) use source::{read_open_file, FiletreeSource, SealRead};
 use source::{refused_open, Kind};
 
 type PrunedPaths = BTreeSet<Vec<OsString>>;

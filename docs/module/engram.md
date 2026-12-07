@@ -287,6 +287,7 @@ The health summary is one line. It may show these sentences:
 - **"Portable backup sources are missing."** Data that was backed up before is now missing, so its earlier copy is kept.
 - **"Table exclusions were refused."** A module asked to leave some tables out, and they couldn't be left out safely. That module's earlier copy is kept, so its newer data is not backed up.
 - **"Repo … wasn't backed up: …"** A project pushed the backup over its size limit. Narrow that project's `.engram` file.
+- **"1 file over 2 GB was not backed up: …"** Files larger than 2 GiB are left out of folder and repo backups; the rest is backed up as usual.
 - **"The backup catalog could not be written."** Backup and Restore couldn't write its own backup list in the data folder.
 - **"Sessions are saved locally only."** Session history is saved on this computer, but it isn't uploading because there is no cloud backup account.
 - **"Session backup is blocked."** Session history stopped uploading. Check the verbose health output.

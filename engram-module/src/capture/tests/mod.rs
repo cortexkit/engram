@@ -4,6 +4,8 @@ mod exact_budget;
 mod limits;
 mod manifest;
 mod page_maps;
+#[cfg(unix)]
+mod plain_file_limits;
 mod repos;
 mod run;
 mod scheduler;

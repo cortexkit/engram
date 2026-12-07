@@ -3,7 +3,26 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use super::super::{SealRead, StageError};
+use super::super::{CaptureSkipCause, Journal, StageError};
+
+const PLAIN_FILE_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+fn exceeds_plain_file_limit(size: u64) -> bool {
+    #[cfg(test)]
+    let limit = TEST_PLAIN_FILE_MAX.get();
+    #[cfg(not(test))]
+    let limit = PLAIN_FILE_MAX;
+    size > limit
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PLAIN_FILE_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(PLAIN_FILE_MAX) };
+}
+
+#[cfg(test)]
+#[path = "staging_source_tests.rs"]
+mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Kind {
@@ -41,6 +60,7 @@ pub(in super::super) struct FiletreeSource<'a> {
     #[cfg(unix)]
     anchor: platform::Directory,
     pub(in super::super) refused: Vec<PathBuf>,
+    oversized: Vec<(String, u64)>,
 }
 
 impl<'a> FiletreeSource<'a> {
@@ -53,6 +73,7 @@ impl<'a> FiletreeSource<'a> {
             #[cfg(unix)]
             anchor: platform::Directory::open_base(base)?,
             refused: Vec::new(),
+            oversized: Vec::new(),
         })
     }
 
@@ -99,14 +120,25 @@ impl<'a> FiletreeSource<'a> {
     pub(in super::super) fn open_regular(
         &mut self,
         path: &Path,
-    ) -> Result<Option<(File, Metadata)>, StageError> {
+        item_path: &str,
+    ) -> Result<Option<(io::Take<File>, Metadata)>, StageError> {
+        use io::Read as _;
         let result = self.with_parent(path, |parent, name| {
             let handle = parent.open_child_file(name)?;
             let metadata = handle.metadata()?;
             Ok((Kind::from_metadata(&metadata) == Kind::File).then_some((handle, metadata)))
         });
         match result {
-            Ok(Some(file)) => Ok(Some(file)),
+            Ok(Some((file, metadata))) => {
+                let size = metadata.len();
+                if exceeds_plain_file_limit(size) {
+                    self.oversized.push((item_path.to_owned(), size));
+                    return Ok(None);
+                }
+                // Limit both the packing probe and chunking to the size we
+                // accepted, even if a writer appends to this same file.
+                Ok(Some((file.take(size), metadata)))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Ok(None) => {
                 self.refused.push(path.to_path_buf());
@@ -123,18 +155,42 @@ impl<'a> FiletreeSource<'a> {
     pub(in super::super) fn read_for_sealing(
         &mut self,
         path: &Path,
+        item_path: &str,
     ) -> Result<SealRead, StageError> {
-        match self.open_regular(path)? {
+        match self.open_regular(path, item_path)? {
             Some((handle, _)) => read_open_file(handle, path),
-            None => Ok(SealRead::Gone),
+            None => Ok(SealRead::Skipped),
         }
     }
+
+    pub(in super::super) fn skipped_oversized_file(&self) -> bool {
+        !self.oversized.is_empty()
+    }
+
+    pub(in super::super) fn report_oversized_files(self, journal: &mut Journal, entry_id: &str) {
+        for (path, size) in self.oversized {
+            let gb = size as f64 / 1e9;
+            journal.record_skip(
+                entry_id.to_owned(),
+                CaptureSkipCause::PlainFileOverLimit,
+                format!("{path} ({gb:.1} GB; {size} bytes)"),
+            );
+        }
+    }
+}
+
+/// One file as the sealing pass read it.
+pub(in super::super) enum SealRead {
+    Skipped,
+    Small(Vec<u8>),
+    /// The prefix followed by the remaining bytes from the same open handle.
+    Large(Vec<u8>, io::Take<File>),
 }
 
 /// A checked regular file needs just one byte of lookahead to decide whether
 /// to pack its contents or continue reading that same handle as a stream.
 pub(in super::super) fn read_open_file(
-    mut handle: File,
+    mut handle: io::Take<File>,
     path: &Path,
 ) -> Result<SealRead, StageError> {
     use std::io::Read as _;
