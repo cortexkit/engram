@@ -576,6 +576,11 @@ impl DeviceLease {
         Ok((self.term, instance_id()))
     }
 
+    /// The device this lease belongs to; every lease from `runtime` has one.
+    pub(crate) fn device(&self) -> Option<[u8; 16]> {
+        self.key.as_ref().map(|key| key.2)
+    }
+
     pub(crate) fn next_renewal(&self) -> Duration {
         self.renew_at
             .map(|at| at.saturating_duration_since(GrantTime::now().instant))

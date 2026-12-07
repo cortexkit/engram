@@ -990,6 +990,33 @@ pub(crate) fn fresh_object_id() -> [u8; 16] {
     id
 }
 
+/// The idempotency key of a session claim batch. The account replays the
+/// batch already stored under this key instead of opening a new one, and it
+/// refuses a new batch that claims an object an open batch already holds.
+///
+/// The key names the session, this device and the exact claims, so two
+/// devices or two sessions never share a batch. It deliberately leaves out the
+/// lease term and the daemon process: a daemon restarted after the edge stored
+/// an object, but before it saved the upload receipt, claims the same objects
+/// again under a new term and process, and must replay its own open batch.
+/// A new batch would be refused with `ObjectExists`, and even once the old
+/// batch closed, the stored object stays bound to it.
+pub(crate) fn session_claim_client_key(
+    session_ref: [u8; 16],
+    device: [u8; 16],
+    claims: &[engram_core::client_ops::PublishClaim],
+) -> [u8; 16] {
+    let mut key = blake3::Hasher::new();
+    key.update(b"engram/session-batch/v4");
+    key.update(&session_ref);
+    key.update(&device);
+    for claim in claims {
+        key.update(&claim.object_id);
+        key.update(&claim.wire_b3);
+    }
+    key.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TokenBuildContext {
     pub account_id: [u8; 16],
@@ -1072,6 +1099,26 @@ mod tests {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
+
+    /// The claim batch key is the same in every process and lease term, so a
+    /// restarted daemon replays its own batch, but never the same for another
+    /// device or session, so no other writer can replay it.
+    #[test]
+    fn session_claim_client_key_is_scoped_to_device_and_session_only() {
+        let claims = [engram_core::client_ops::PublishClaim {
+            object_id: [1; 16],
+            object_type: engram_core::envelope::ObjectType::Slab as u8,
+            wire_len: 64,
+            wire_b3: [2; 32],
+        }];
+        let key = session_claim_client_key([3; 16], [4; 16], &claims);
+        assert_eq!(key, session_claim_client_key([3; 16], [4; 16], &claims));
+        assert_ne!(key, session_claim_client_key([3; 16], [5; 16], &claims));
+        assert_ne!(key, session_claim_client_key([6; 16], [4; 16], &claims));
+        let mut other = claims;
+        other[0].wire_b3 = [7; 32];
+        assert_ne!(key, session_claim_client_key([3; 16], [4; 16], &other));
+    }
 
     struct Wal {
         watermark: u64,
