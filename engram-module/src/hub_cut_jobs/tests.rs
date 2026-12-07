@@ -546,7 +546,7 @@ async fn seals_zero_one_and_three_streams_with_manifest_last_and_replays_after_r
 }
 
 #[tokio::test]
-async fn store_full_precheck_never_seals_a_key_or_publishes_and_repeated_failures_do_not_reserve() {
+async fn oversized_upload_never_seals_a_key_or_publishes_and_repeated_failures_do_not_reserve() {
     let (_dir, _descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let access = FixtureHub::default();
@@ -559,7 +559,7 @@ async fn store_full_precheck_never_seals_a_key_or_publishes_and_repeated_failure
         driver.tick(store, &access).await.unwrap();
         assert_eq!(
             source_status(store, id).unwrap(),
-            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","objects":0,"objectCount":2,"bytes":0},"failure":{"code":"cut_store_full"}})
+            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","code":"hub_move_too_large","objects":0,"objectCount":2,"bytes":0},"failure":{"code":"hub_move_too_large"}})
         );
         assert!(store.session_cut_fence(SESSION).unwrap().is_none());
         assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
@@ -570,6 +570,39 @@ async fn store_full_precheck_never_seals_a_key_or_publishes_and_repeated_failure
         0
     );
     assert!(store.hub_outstanding_deletes().unwrap().is_empty());
+}
+
+#[test]
+fn oversized_move_is_refused_at_seal_without_reading_payloads() {
+    let (_dir, descriptor, mut state) = setup();
+    state.hub_cuts.seal_size_limit = Some(5_000);
+    let store = state.store.as_ref().unwrap();
+    // Both streams' plaintext fits; their encrypted frames, metadata and
+    // shared manifest push the move over the cap.
+    let items = [
+        append(store, A, &[7; 1_500]),
+        append(store, "reserved:b", &[8; 1_500]),
+    ];
+    let refusal = seal(&state, ID, &items).unwrap_err();
+    let body = session_door::error_body(refusal.clone());
+    assert_eq!(body["code"], "hub_move_too_large");
+    assert_eq!(body["detail"]["limitBytes"], 5_000);
+    assert!(body["detail"]["sizeBytes"].as_u64().unwrap() > 5_000);
+    let message = body["message"].as_str().unwrap();
+    assert!(message.starts_with("This agent's history is too large to move through the hub ("));
+    assert!(message.ends_with(" GB, limit 0.000005000 GB)."));
+    assert!(store.hub_source_cut(ID).unwrap().is_none());
+    assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
+
+    // The index survives corrupted WAL payloads; a seal that walked them
+    // before checking capacity would report cut_range_not_local instead.
+    db(&descriptor)
+        .execute(
+            "UPDATE session_wal_records SET bytes=X'00' WHERE session_ref=?1",
+            rusqlite::params![SESSION],
+        )
+        .unwrap();
+    assert_eq!(seal(&state, ID, &items), Err(refusal));
 }
 
 #[tokio::test]
@@ -590,7 +623,7 @@ async fn the_hub_space_check_runs_before_any_payload_read() {
         .unwrap();
     Driver::default().tick(store, &access).await.unwrap();
     let status = source_status(store, ID).unwrap();
-    assert_eq!(status["failure"]["code"], "cut_store_full", "{status}");
+    assert_eq!(status["upload"]["code"], "hub_move_too_large", "{status}");
     assert_eq!(access.objects.calls(), vec![Operation::StreamInfo]);
 }
 

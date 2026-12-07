@@ -1127,6 +1127,15 @@ fn whole_containers(
     Ok(true)
 }
 
+fn stream_end(conn: &rusqlite::Connection, item: &CutItem) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+        params![item.session_ref, item.stream],
+        |r| get_unsigned(r, 0),
+    )
+    .optional()
+}
+
 enum SealDestination<'a> {
     Cloud,
     Hub([u8; 16]),
@@ -1167,6 +1176,48 @@ impl EngramStore {
         receiver: [u8; 16],
     ) -> Result<SealSessionCut, EngramStoreError> {
         self.seal_cut_on_route(id, items, author, Some(receiver))
+    }
+
+    /// Read each item's source range from the record index, without walking
+    /// retained payloads, so the caller can size a hub move before sealing it.
+    /// One read snapshot covers floors, heads and record boundaries. Items come
+    /// back in manifest order (by session, then stream). An incomplete or stale
+    /// request yields `None`; the ordinary seal checks report its refusal.
+    pub fn hub_move_source_ranges(
+        &self,
+        items: &[CutItem],
+    ) -> Result<Option<Vec<(CutItem, HubSourceRange)>>, EngramStoreError> {
+        self.inner
+            .with_read(|conn| {
+                let sessions: BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
+                if !whole_containers(conn, items, &sessions)? {
+                    return Ok(None);
+                }
+                let mut heads = BTreeMap::new();
+                for session in sessions {
+                    let head: u64 =
+                        conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| {
+                            get_unsigned(r, 0)
+                        })?;
+                    heads.insert(session, head);
+                }
+                let mut sorted: Vec<_> = items.iter().collect();
+                sorted.sort_by(|a, b| (a.session_ref, &a.stream).cmp(&(b.session_ref, &b.stream)));
+                let mut ranges = Vec::with_capacity(items.len());
+                for item in sorted {
+                    if stream_end(conn, item)?.unwrap_or(0) != item.end_offset {
+                        return Ok(None);
+                    }
+                    let Some(range) =
+                        index_source_range(conn, item, heads[&item.session_ref], None)?
+                    else {
+                        return Ok(None);
+                    };
+                    ranges.push((item.clone(), range));
+                }
+                Ok(Some(ranges))
+            })
+            .map_err(Into::into)
     }
 
     pub(crate) fn seal_cut_on_route(
@@ -1325,7 +1376,7 @@ impl EngramStore {
                 }
             }
             for item in items {
-                let end: Option<u64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| get_unsigned(r, 0)).optional()?;
+                let end = stream_end(conn, item)?;
                 let fail = |code: &str| refused(CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end });
                 if end.is_none() && (!hub_route || item.end_offset != 0) {
                     return fail("cut_item_unknown");

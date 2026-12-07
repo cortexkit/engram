@@ -95,6 +95,35 @@ pub(crate) fn session_writer_stop_code(message: &str) -> &'static str {
     "session_history_unrepairable"
 }
 
+/// True when a tail prepared by an earlier pass has no saved upload receipt.
+/// Such a tail may already be held by an open claim batch, and the edge may
+/// even have stored it before a crash lost the reply. The pass then claims
+/// exactly those tails again, which replays that batch, and prepares newer
+/// records only once they are confirmed or cleared: adding a tail would make a
+/// different batch, and the account refuses a batch that claims an object an
+/// open batch holds (`ObjectExists`). Once the old batch has expired, the
+/// replay answers `ClaimExpired`, which clears these tails so that the next
+/// pass seals the same records again under fresh object ids.
+fn unconfirmed_prepared_tails(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    head_last_seq: u64,
+) -> Result<bool, (String, String)> {
+    let receipts = store
+        .session_upload_receipts_v3(session_ref)
+        .map_err(store_error)?;
+    Ok(store
+        .completed_tail_uploads(session_ref)
+        .map_err(store_error)?
+        .iter()
+        .any(|row| {
+            row.claim.last_seq > head_last_seq
+                && !receipts
+                    .iter()
+                    .any(|proof| proof.object_id.0 == row.claim.object_id)
+        }))
+}
+
 pub(crate) fn session_writer_error(
     error: session::writer::WriterError,
     fallback: &str,
@@ -1213,7 +1242,10 @@ impl EngramState {
         } else {
             None
         };
-        let uploaded = if first_copy_through.is_some() || local_backlog.is_some() {
+        let uploaded = if first_copy_through.is_some()
+            || local_backlog.is_some()
+            || unconfirmed_prepared_tails(store, session_ref, head_last_seq)?
+        {
             0
         } else {
             writer

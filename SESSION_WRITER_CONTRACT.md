@@ -653,8 +653,12 @@ receiver}` requires `receiver`, the destination's box ID (32 lowercase hex
 digits). Items have `{sessionRef, stream, endOffset, digest}` and must name every
 stream in each listed container. A cut can name at most 1,024 items, and a
 container can have at most 16 reserving cuts. The source verifies the retained
-WAL bytes while sealing and reserves the containers locally. It uploads
-encrypted objects to the hub in the background, without a cloud flush or fold.
+WAL bytes while sealing and reserves the containers locally. Before reading
+those bytes, it uses the local stream index to check that the encrypted streams
+and manifest can fit in the provisioned 4 GiB hub store, with room for the chunk
+messages and object metadata. It uploads encrypted objects to the hub in the
+background, without uploading the local WAL to the cloud or folding it into a
+cloud backup.
 Items are canonicalized by `(sessionRef, stream)`; submission order does not
 affect the seal identity. An identical seal returns saved progress;
 changing its items or receiver under the same ID refuses `id_reused`.
@@ -670,7 +674,7 @@ for each trim request the seal cancelled. Source `cut.status {cutId}` returns:
 | `state` | Other fields |
 | --- | --- |
 | `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading` |
-| `failed` | `handoff`, the same `upload` fields with `upload.state: "failed"`, and `failure: {code}`; abort can clean up the cut without changing this shape |
+| `failed` | `handoff`, the same `upload` fields with `upload.state: "failed"`, and `failure: {code}`. For `hub_move_too_large`, `upload.code` also carries the code. Abort can clean up the cut without changing this shape. |
 | `sealed` | `handoff`, `manifestSha256` (64 lowercase hex digits), `sealedKey` (lowercase hex encoding of a one-byte scheme followed by its payload), `objectCount`, `bytes` |
 | `aborted` / `released` | `handoff` only |
 
@@ -839,6 +843,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `response_too_large` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check state before resending. | Stop |
 | `unavailable` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. | Retry |
 | `too_large` | `cut.seal` | The item list exceeds the cut's size limit. | Stop |
+| `hub_move_too_large` | `cut.seal` | The hub move exceeds the entire store's capacity; `detail.sizeBytes` is the estimated storage size and `detail.limitBytes` is the cap. | Stop |
 | `cut_item_duplicate` | `cut.seal` | The items repeat a container and stream pair; list each pair once. | Stop |
 | `id_reused` | `cut.seal`, `cut.takeover` | This ID already identifies a different request. Reuse the original request or choose a new cut ID. | Stop |
 | `cut_item_unknown` | `cut.seal` | The item names an unknown stream. | Stop |
@@ -905,7 +910,8 @@ can include its original code as `detail.vaultCode`.
 | Job | Code | Class | Meaning | Caller action |
 | --- | --- | --- | --- | --- |
 | Source upload | `cut_range_not_local` | Stop | The WAL no longer holds a frozen range. | Call `cut.abort`; do not reseal. |
-| Source upload | `cut_store_full` | Retry | The hub store cannot hold the cut now. A cut larger than the whole store gets this code too, and waiting never helps it. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `cut_store_full` | Retry | The cut fits in the hub store by itself but the store does not have enough free space now. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `hub_move_too_large` | Stop | The cut exceeds the live hub store's whole capacity, even if it is empty. | Call `cut.abort`; do not reseal. |
 | Source upload | `hub_message_too_large` | Stop | A hub or stream message-size limit rejected the upload. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_upload_interrupted` | Retry | A restart interrupted the upload. | Call `cut.abort`, then seal with a new cut ID. |
 | Source upload | `hub_unavailable` | Retry | The hub link is unavailable or a hub object exchange failed. | Call `cut.abort`, then wait before sealing with a new cut ID. |
