@@ -31,6 +31,10 @@ use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
 use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
+mod backup_app;
+pub use backup_app::*;
+mod generation_capture;
+pub use generation_capture::GenerationTrigger;
 mod retention;
 mod revoke_journal;
 pub use retention::*;
@@ -198,7 +202,9 @@ const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 /// sync has no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 18] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 22] = [
+    "backup_jobs",
+    "backup_pause",
     "backup_plane_wipe_pending",
     "backup_wipe_journal",
     "capture_attempt_latch",
@@ -210,6 +216,8 @@ const BACKUP_WIPE_KEPT_TABLES: [&str; 18] = [
     "pending_enrollment",
     "pending_purge",
     "pending_recovery_confirm",
+    "recovery_code_record",
+    "request_keys",
     "restore_journal",
     "restore_run_details",
     "restore_unit_runs",
@@ -1397,6 +1405,7 @@ const MIGRATIONS: &[Migration] = &[
     hub_cuts::RETIRE_CLOUD_CUTS,
     archives::MIGRATION,
     hub_cuts::SEALED_KEY_SCHEME_MIGRATION,
+    backup_app::MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -2680,7 +2689,13 @@ fn has_session_ref_column(
 fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqlite::Error> {
     let local_schema = hub_cuts::local_session_schema_ready(conn)?;
     let mut session_tables = Vec::new();
+    let mut backup_app_tables = Vec::new();
     for table in module_tables(conn)? {
+        // A store opened at an older migration may not have these tables yet.
+        if backup_app::BACKUP_WIPE_TABLES.contains(&table.as_str()) {
+            backup_app_tables.push(table);
+            continue;
+        }
         let route_cut = hub_cuts::is_route_cleared_cut_table(&table);
         let listed = (local_schema && (hub_cuts::is_kept_local_session_table(&table) || route_cut))
             || (!local_schema && route_cut)
@@ -2704,6 +2719,7 @@ fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqli
         .chain(BACKUP_WIPE_SESSION_TABLES.iter().copied())
         .map(str::to_string)
         .chain(session_tables)
+        .chain(backup_app_tables)
         .chain(
             BACKUP_WIPE_PLANE_TABLES
                 .iter()
@@ -2952,103 +2968,6 @@ impl EngramStore {
                     device_seq: next as u64,
                     parent_commit_hash,
                 })
-            })
-    }
-
-    /// Insert a completed generation with its skips and its sealed manifest's
-    /// reference accounting. The accounting rides the same INSERT as the row
-    /// itself: a generation and the evidence describing its budget occupancy
-    /// commit together, so no crash window can leave a row whose accounting
-    /// silently reads as never-measured when it was.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_generation_full(
-        &self,
-        reservation: GenerationReservation,
-        pub_id: [u8; 16],
-        commit_hash: [u8; 32],
-        manifest_object_id: [u8; 16],
-        key_epoch: u32,
-        chunk_policy: ChunkPolicy,
-        entry_count: u64,
-        staged_bytes: u64,
-        capture_skips: &[GenerationCaptureSkip],
-        closure_accounting: Option<&GenerationClosureAccounting>,
-    ) -> Result<u64, EngramStoreError> {
-        let device_seq = reservation.device_seq;
-        let capture_skips_json = serde_json::to_vec(capture_skips).map_err(|error| {
-            EngramStoreError::InvalidData(format!("serializing capture skips: {error}"))
-        })?;
-        let closure_entries_json = closure_accounting
-            .map(|accounting| serde_json::to_vec(&accounting.entry_objects))
-            .transpose()
-            .map_err(|error| {
-                EngramStoreError::InvalidData(format!("serializing entry references: {error}"))
-            })?;
-        let generation_closure_objects = closure_accounting
-            .map(|accounting| sql_u64(accounting.objects))
-            .transpose()?;
-        let reused_objects = closure_accounting
-            .map(|accounting| sql_u64(accounting.reused_objects))
-            .transpose()?;
-        let entry_new_json = closure_accounting
-            .and_then(|accounting| accounting.entry_new.as_ref())
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(|error| {
-                EngramStoreError::InvalidData(format!(
-                    "serializing entry fresh accounting: {error}"
-                ))
-            })?;
-        let new_objects = closure_accounting
-            .and_then(|accounting| {
-                accounting.new_objects.or_else(|| {
-                    accounting
-                        .entry_new
-                        .as_ref()
-                        .map(|map| map.values().map(|e| e.new_objects).sum::<u64>())
-                })
-            })
-            .map(sql_u64)
-            .transpose()?;
-        let new_bytes = closure_accounting
-            .and_then(|accounting| {
-                accounting.new_bytes.or_else(|| {
-                    accounting
-                        .entry_new
-                        .as_ref()
-                        .map(|map| map.values().map(|e| e.new_bytes).sum::<u64>())
-                })
-            })
-            .map(sql_u64)
-            .transpose()?;
-        self.with_conn_fenced(|conn| {
-                conn.execute(
-                    "INSERT INTO generations
-                   (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                    entry_count, staged_bytes, published, created_at, capture_skips_json,
-                     generation_closure_objects, generation_closure_entries_json, reused_objects,
-                     new_objects, new_bytes, generation_entry_new_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                    params![
-                        sql_u64(device_seq)?,
-                        pub_id,
-                        commit_hash,
-                        manifest_object_id,
-                        i64::from(key_epoch),
-                        chunk_policy.as_str(),
-                        sql_u64(entry_count)?,
-                        sql_u64(staged_bytes)?,
-                        capture_skips_json,
-                        generation_closure_objects,
-                        closure_entries_json,
-                        reused_objects,
-                        new_objects,
-                        new_bytes,
-                        entry_new_json,
-                    ],
-                )?;
-                conn.execute("UPDATE generation_seq_watermark SET captured_through=MAX(captured_through,?1) WHERE id=1", params![sql_u64(device_seq)?])?;
-                Ok(device_seq)
             })
     }
 
@@ -7584,7 +7503,7 @@ mod tests {
         assert_eq!(enabled, 1);
     }
 
-    fn store_dir() -> std::path::PathBuf {
+    pub(super) fn store_dir() -> std::path::PathBuf {
         // Unique per call WITHIN the process: SystemTime alone is
         // microsecond-grained on macOS, so two parallel test threads
         // can collide on it (observed as a flaky lease Held).
@@ -7602,7 +7521,7 @@ mod tests {
         dir
     }
 
-    fn descriptor_at(dir: &std::path::Path) -> StorageDescriptor {
+    pub(super) fn descriptor_at(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
             module_id: "engram-test".to_string(),
             storage_namespace: "engram".to_string(),
@@ -7613,7 +7532,7 @@ mod tests {
         }
     }
 
-    fn store() -> (std::path::PathBuf, EngramStore) {
+    pub(super) fn store() -> (std::path::PathBuf, EngramStore) {
         let dir = store_dir();
         let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
         (dir, s)
