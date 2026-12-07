@@ -491,9 +491,9 @@ fn act_effects(
         LifecycleAct::RetentionPolicySet { .. } | LifecycleAct::ReleaseEntryFloors { .. } => {
             crate::v3::retention::lifecycle(rows, act)
         }
-        LifecycleAct::ReclaimUnknown { .. } => Err(RowsError::InvalidInput(
-            "lifecycle_act_not_supported".into(),
-        )),
+        LifecycleAct::ReclaimUnknown { .. } | LifecycleAct::DeleteGenerations { .. } => Err(
+            RowsError::InvalidInput("lifecycle_act_not_supported".into()),
+        ),
         LifecycleAct::Reseed { account_generation } => {
             // The generation must advance by exactly one. Worker-token mint,
             // token verification and the module's sync all narrow it to u32
@@ -849,6 +849,28 @@ mod tests {
         let wire = fixture.sign(&outsider, LifecycleAct::BackupWipe);
 
         assert_eq!(fixture.land(&wire), Err(super::SIGNER_UNAUTHORIZED.into()));
+        assert_eq!(fixture.rows.chain_page(0, None).unwrap().rows, chain);
+        assert_eq!(fixture.rows.control_head().unwrap(), head);
+        assert_eq!(fixture.rows.registers().unwrap(), registers);
+    }
+
+    #[test]
+    fn signed_delete_generations_is_refused_without_row_effects() {
+        let mut fixture = Fixture::new(false);
+        let chain = fixture.rows.chain_page(0, None).unwrap().rows;
+        let head = fixture.rows.control_head().unwrap();
+        let registers = fixture.rows.registers().unwrap();
+        let act = LifecycleAct::DeleteGenerations {
+            device: [1; 16],
+            ranks: vec![(3, [2; 16])],
+        };
+        assert!(crate::v3::lifecycle_route(&act).is_none());
+        let wire = fixture.sign(&fixture.device, act);
+
+        assert_eq!(
+            fixture.land(&wire),
+            Err("lifecycle_act_not_supported".into())
+        );
         assert_eq!(fixture.rows.chain_page(0, None).unwrap().rows, chain);
         assert_eq!(fixture.rows.control_head().unwrap(), head);
         assert_eq!(fixture.rows.registers().unwrap(), registers);

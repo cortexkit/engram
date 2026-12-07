@@ -96,6 +96,9 @@ pub enum RecordBody {
 /// after the lifecycle route's JSON byte-array encoding multiplies it.
 pub const LIFECYCLE_BATCH_MAX: usize = 1_024;
 
+/// Most ranks one `DeleteGenerations` act may name.
+pub const DELETE_GENERATIONS_MAX: usize = 256;
+
 /// One floor a `ReleaseEntryFloors` act releases: the device, the entry
 /// pseudonym, and the rank the release acknowledges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -145,6 +148,12 @@ pub enum LifecycleAct {
     /// record; this act lets an enrolled device do it under its own worker
     /// token, with no account login.
     QuotaRaise { quota_bytes: u64 },
+    /// Delete the named generations of one device. Pair each rank with the
+    /// manifest ID the person approved so a changed restore point won't match.
+    DeleteGenerations {
+        device: [u8; 16],
+        ranks: Vec<(u64, [u8; 16])>,
+    },
 }
 
 impl LifecycleAct {
@@ -160,6 +169,7 @@ impl LifecycleAct {
             Self::QuotaLower { .. } => 7,
             Self::BackupWipe => 8,
             Self::QuotaRaise { .. } => 9,
+            Self::DeleteGenerations { .. } => 10,
         }
     }
 
@@ -205,12 +215,20 @@ impl LifecycleAct {
             Self::QuotaLower { quota_bytes } | Self::QuotaRaise { quota_bytes } => {
                 e.extend_from_slice(&quota_bytes.to_le_bytes());
             }
+            Self::DeleteGenerations { device, ranks } => {
+                e.extend_from_slice(device);
+                e.extend_from_slice(&(ranks.len() as u32).to_le_bytes());
+                for (rank, manifest_id) in ranks {
+                    e.extend_from_slice(&rank.to_le_bytes());
+                    e.extend_from_slice(manifest_id);
+                }
+            }
         }
     }
 
     /// Decode an act from exactly `b`; trailing bytes, an unknown tag, a
-    /// presence byte other than 0/1, or a list longer than
-    /// `LIFECYCLE_BATCH_MAX` all refuse.
+    /// presence byte other than 0/1, or a list over its cap all refuse.
+    /// `DeleteGenerations` also refuses an empty list or a repeated rank.
     fn decode(b: &[u8]) -> Option<Self> {
         let (&tag, rest) = b.split_first()?;
         let u32_at = |at: usize| -> Option<u32> {
@@ -222,9 +240,9 @@ impl LifecycleAct {
         let b16_at = |at: usize| -> Option<[u8; 16]> { rest.get(at..at + 16)?.try_into().ok() };
         // A u32 count at `at`, bounded, followed by exactly `count` entries of
         // `width` bytes that end the act.
-        let list = |at: usize, width: usize| -> Option<usize> {
+        let list = |at: usize, width: usize, cap: usize| -> Option<usize> {
             let count = u32_at(at)? as usize;
-            (count <= LIFECYCLE_BATCH_MAX && rest.len() == at + 4 + count * width).then_some(count)
+            (count <= cap && rest.len() == at + 4 + count * width).then_some(count)
         };
         let (act, len) = match tag {
             0 => (Self::PurgeRequest, 0),
@@ -243,7 +261,7 @@ impl LifecycleAct {
                 )
             }
             2 => {
-                let count = list(0, 40)?;
+                let count = list(0, 40, LIFECYCLE_BATCH_MAX)?;
                 let floors = (0..count)
                     .map(|i| {
                         let at = 4 + i * 40;
@@ -257,7 +275,7 @@ impl LifecycleAct {
                 (Self::ReleaseEntryFloors { floors }, 4 + count * 40)
             }
             3 => {
-                let count = list(0, 16)?;
+                let count = list(0, 16, LIFECYCLE_BATCH_MAX)?;
                 let objects = (0..count)
                     .map(|i| b16_at(4 + i * 16))
                     .collect::<Option<Vec<_>>>()?;
@@ -276,7 +294,7 @@ impl LifecycleAct {
                 4,
             ),
             6 => {
-                let count = list(4, 16)?;
+                let count = list(4, 16, LIFECYCLE_BATCH_MAX)?;
                 let devices = (0..count)
                     .map(|i| b16_at(8 + i * 16))
                     .collect::<Option<Vec<_>>>()?;
@@ -301,9 +319,36 @@ impl LifecycleAct {
                 },
                 8,
             ),
+            10 => {
+                let device = b16_at(0)?;
+                let count = list(16, 24, DELETE_GENERATIONS_MAX)?;
+                let ranks = (0..count)
+                    .map(|i| {
+                        let at = 20 + i * 24;
+                        Some((u64_at(at)?, b16_at(at + 8)?))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                if !Self::delete_ranks_are_valid(&ranks) {
+                    return None;
+                }
+                (Self::DeleteGenerations { device, ranks }, 20 + count * 24)
+            }
             _ => return None,
         };
         (rest.len() == len).then_some(act)
+    }
+
+    fn delete_ranks_are_valid(ranks: &[(u64, [u8; 16])]) -> bool {
+        if ranks.is_empty() || ranks.len() > DELETE_GENERATIONS_MAX {
+            return false;
+        }
+        let mut keys = [0; DELETE_GENERATIONS_MAX];
+        let keys = &mut keys[..ranks.len()];
+        for (key, (rank, _)) in keys.iter_mut().zip(ranks) {
+            *key = *rank;
+        }
+        keys.sort_unstable();
+        keys.windows(2).all(|pair| pair[0] != pair[1])
     }
 
     /// Check bounded lifecycle batches using fixed-width stack keys. This avoids
@@ -338,6 +383,9 @@ impl LifecycleAct {
                     key[..16].copy_from_slice(device);
                 }
                 devices.len()
+            }
+            Self::DeleteGenerations { ranks, .. } => {
+                return Some(Self::delete_ranks_are_valid(ranks))
             }
             _ => return None,
         };
@@ -1939,6 +1987,10 @@ mod wire_tests {
             LifecycleAct::QuotaLower { quota_bytes: 13 },
             LifecycleAct::BackupWipe,
             LifecycleAct::QuotaRaise { quota_bytes: 14 },
+            LifecycleAct::DeleteGenerations {
+                device: [15; 16],
+                ranks: vec![(512, [16; 16]), (3, [17; 16])],
+            },
         ]
     }
 
@@ -1987,6 +2039,20 @@ mod wire_tests {
         let mut expected = vec![9];
         expected.extend_from_slice(&14u64.to_le_bytes());
         assert_eq!(body(LifecycleAct::QuotaRaise { quota_bytes: 14 }), expected);
+        let mut expected = vec![10];
+        expected.extend_from_slice(&[15; 16]);
+        expected.extend_from_slice(&[2, 0, 0, 0]);
+        expected.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[16; 16]);
+        expected.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[17; 16]);
+        assert_eq!(
+            body(LifecycleAct::DeleteGenerations {
+                device: [15; 16],
+                ranks: vec![(512, [16; 16]), (3, [17; 16])],
+            }),
+            expected
+        );
     }
 
     /// Malformed lifecycle bodies refuse to decode: a non-canonical
@@ -2034,8 +2100,41 @@ mod wire_tests {
             "batch over the cap"
         );
         let mut unknown = wire(LifecycleAct::PurgeRequest);
-        unknown[73] = 10;
+        unknown[73] = 0xff;
         assert!(record_from_bytes(&unknown).is_none(), "unknown act tag");
+    }
+
+    #[test]
+    fn delete_generations_decode_enforces_rank_count() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        for (count, accepted) in [(0, false), (256, true), (257, false)] {
+            let record = sign_record(
+                [0; 32],
+                1,
+                &key,
+                RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+                    device: [1; 16],
+                    ranks: (1..=count).map(|rank| (rank, [2; 16])).collect(),
+                }),
+            );
+            let decoded = record_from_bytes(&record_to_bytes(&record));
+            assert_eq!(decoded, accepted.then_some(record), "{count} ranks");
+        }
+    }
+
+    #[test]
+    fn delete_generations_decode_refuses_duplicate_ranks_with_different_manifests() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let record = sign_record(
+            [0; 32],
+            1,
+            &key,
+            RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+                device: [1; 16],
+                ranks: vec![(3, [2; 16]), (5, [3; 16]), (3, [4; 16])],
+            }),
+        );
+        assert!(record_from_bytes(&record_to_bytes(&record)).is_none());
     }
 
     #[test]
