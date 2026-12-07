@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "delete_generations/reclamation.rs"]
+mod reclamation;
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
