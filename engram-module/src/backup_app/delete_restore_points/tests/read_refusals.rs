@@ -230,6 +230,82 @@ fn peer_deletion_refuses_every_reader_even_after_retention_purged_the_row() {
 }
 
 #[test]
+fn local_only_readers_keep_their_unknown_generation_errors() {
+    let _kdf = test_support::kdf();
+    let (path, mut state) = test_support::ceremony_test_state();
+    let _home = crate::session::TestDirectory(path.clone());
+    state.enroll(&json!({"localOnly":true})).unwrap();
+    let config_file = path.join("restore-kinds.json");
+    std::fs::write(
+        &config_file,
+        r#"{"restoreKinds":[{"kind":"fixture","participants":[{"module":"configs"}]}]}"#,
+    )
+    .unwrap();
+    state.settings = settings::Current::for_test(config::load(&config_file).unwrap().unwrap());
+    let state = with_operator(state);
+    let restore = json!({"generation":99,"targetRoot":path.join("restore-target")});
+    let export = json!({"generationSeq":99,"dir":path.join("export-target")});
+    for (method, params, code) in [
+        (RESTORE_RUN_OP, restore.clone(), "not_found"),
+        (
+            RESTORE_UNIT_OP,
+            json!({"generation":99,"kind":"fixture","id":"demo"}),
+            "not_found",
+        ),
+        (VERIFY_OP, json!({"generation":99}), "not_found"),
+        (
+            VERIFY_OP,
+            json!({"generation":99,"source":"cloud"}),
+            "not_found",
+        ),
+        (
+            EXPORT_GENERATION_OP,
+            export.clone(),
+            "export_cloud_not_configured",
+        ),
+    ] {
+        let refused = crate::dispatch_management_op(&state, method, &params).unwrap_err();
+        assert_eq!(refused.0, code, "{method}: {refused:?}");
+    }
+
+    runtime().block_on(async {
+        let mut export = export;
+        export["requestKey"] = json!("missing-export");
+        let call = Call::route_method(&state, "export.start", export, false).await;
+        assert_eq!(call.reply(FrameType::Error).await["code"], "export_failed");
+
+        let mut restore = restore;
+        restore["requestKey"] = json!("missing-restore");
+        let mut call = Call::route_method(&state, "restore.start", restore, false).await;
+        let (corr, prompt) = call.next(FrameType::Request).await;
+        assert_eq!(prompt["op"], "operator.confirm");
+        approve(&state, corr);
+        let started = call.reply(FrameType::Response).await;
+        // restore.start returns a job ID; the missing rank is reported by the job.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let call = Call::route_method(
+                    &state,
+                    "restore.status",
+                    json!({"jobId":started["jobId"]}),
+                    false,
+                )
+                .await;
+                let status = call.reply(FrameType::Response).await;
+                if status["phase"] != "planning" {
+                    assert_eq!(status["phase"], "failed", "{status}");
+                    assert_eq!(status["refusal"]["code"], "not_found", "{status}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restore job did not finish");
+    });
+}
+
+#[test]
 fn offline_restore_can_use_the_published_head_but_not_older_published_staging() {
     let _kdf = test_support::kdf();
     let (path, state, _, head) = test_support::staged_successor_after_published_head();
@@ -271,8 +347,12 @@ fn offline_restore_can_use_the_published_head_but_not_older_published_staging() 
 #[test]
 fn offline_restore_fails_closed_if_a_lost_publication_reply_may_have_advanced_the_head() {
     let _kdf = test_support::kdf();
-    let (path, state, _, successor) = test_support::staged_successor_after_published_head();
+    let (path, mut state, _, successor) = test_support::staged_successor_after_published_head();
     let _home = crate::session::TestDirectory(path.clone());
+    state.settings = settings::Current::for_test(config::EngramConfig {
+        worker_url: Some(test_support::UNREACHABLE_WORKER_URL.into()),
+        ..Default::default()
+    });
     let store = state.store.as_ref().unwrap();
     let head = store.newest_published_generation().unwrap().unwrap();
     let target_root = path.join("offline-restore");
@@ -305,5 +385,10 @@ fn offline_restore_fails_closed_if_a_lost_publication_reply_may_have_advanced_th
         state.restore_run(&implicit).unwrap_err().0,
         "cloud_unreachable"
     );
+    for flag in ["stageOnly", "captureOnly"] {
+        let mut read = implicit.clone();
+        read[flag] = json!(true);
+        assert_eq!(state.restore_run(&read).unwrap_err().0, "cloud_unreachable");
+    }
     assert!(!target_root.exists());
 }

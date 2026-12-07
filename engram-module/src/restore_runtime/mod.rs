@@ -270,10 +270,10 @@ impl EngramState {
         let local = store
             .generation(Some(generation_number))
             .map_err(store_error)?;
-        let mut cloud = self
-            .cloud_worker_target(params, &ks, Some(kf))
-            .or_else(|| self.cloud_target(params));
-        let allow_offline = || generation_allows_offline(store, local.as_ref());
+        let mut cloud = self.cloud_worker_target_for_read(params, &ks)?;
+        // A unit can only restore a generation found in the local ledger.
+        let allow_offline =
+            || Ok(local.is_none() || generation_allows_offline(store, local.as_ref())?);
         let chain = self.generation_read_chain(&ks, cloud.as_ref(), allow_offline)?;
         if let Some(chain) = &chain {
             chain.check_requested(
@@ -482,6 +482,9 @@ impl EngramState {
         params: &serde_json::Value,
         ks: &keystore::Keystore,
     ) -> Result<(), (String, String)> {
+        let Some(cloud) = self.cloud_worker_target_for_read(params, ks)? else {
+            return Ok(());
+        };
         let store = self
             .store
             .as_ref()
@@ -494,18 +497,15 @@ impl EngramState {
         } else {
             None
         };
-        let cloud = self
-            .cloud_worker_target(params, ks, self.keystore.as_ref())
-            .or_else(|| self.cloud_target(params));
         let allow_offline = || {
             Ok(generation_allows_offline(store, local.as_ref())?
                 || (own && rank.is_none() && local.is_none()))
         };
         if let (Some(chain), Some(rank)) = (
-            self.generation_read_chain(ks, cloud.as_ref(), allow_offline)?,
+            self.generation_read_chain(ks, Some(&cloud), allow_offline)?,
             local.as_ref().map(|row| row.device_seq).or(rank),
         ) {
-            chain.check_requested(cloud.as_ref(), ks, device, rank, local.as_ref())?;
+            chain.check_requested(Some(&cloud), ks, device, rank, local.as_ref())?;
         }
         Ok(())
     }
@@ -552,9 +552,7 @@ impl EngramState {
         // one surface a user reaches for when something is already wrong.
         // The un-minted target stays as the fallback so a device that cannot
         // mint keeps the behaviour it had.
-        let mut cloud = self
-            .cloud_worker_target(params, &ks, Some(kf))
-            .or_else(|| self.cloud_target(params));
+        let mut cloud = self.cloud_worker_target_for_read(params, &ks)?;
 
         // Generation source: the local ledger (this device only), else the
         // cloud — recovered machines have no ledger, which is exactly why
@@ -581,8 +579,7 @@ impl EngramState {
         let allow_offline = || generation_allows_offline(store, local.as_ref());
         let read_chain = if job.is_none() {
             self.generation_read_chain(&ks, cloud.as_ref(), || {
-                Ok((allow_offline()? && (staged_locally || cloud.is_none()))
-                    || (seq.is_none() && local.is_none() && for_this_device && cloud.is_none()))
+                Ok(allow_offline()? && staged_locally)
             })?
         } else {
             // The start request already refreshed the chain under this run
@@ -590,7 +587,7 @@ impl EngramState {
             None
         };
         let control_chain = if job.is_some() {
-            if staged_locally && allow_offline()? {
+            if cloud.is_some() && staged_locally && allow_offline()? {
                 manifest_verifier_for_local_read(cloud.as_ref(), &ks.account_id, RESTORE_RUN_OP)?
             } else {
                 fetch_manifest_verifier(cloud.as_ref(), &ks.account_id)?

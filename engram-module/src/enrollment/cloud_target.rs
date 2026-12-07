@@ -155,15 +155,6 @@ impl EngramState {
         Ok(target)
     }
 
-    /// Cloud target resolution: explicit params first (tests, targeted
-    /// runs), then the current settings' `workerUrl`.
-    /// Config errors are LOUD (an error here fails the cloud half, never
-    /// silently degrades to local-only); a genuinely absent config is
-    /// honest local-only mode.
-    ///
-    /// Construct a cloud target at the point a cloud operation starts. Account
-    /// JWTs are supplied per call for human-present operations; routine operations
-    /// mint worker tokens from the device key instead of reading a credential file.
     pub(crate) fn cloud_target_for_publish(
         &self,
         params: &serde_json::Value,
@@ -175,6 +166,16 @@ impl EngramState {
         {
             return Ok(None);
         }
+        self.cloud_target_for_read(params)
+    }
+
+    /// Resolve an explicit worker URL first, then the current settings.
+    /// Capture-only flags cannot suppress a read's deletion check. An invalid
+    /// configuration is an error, not evidence that there is no cloud target.
+    pub(crate) fn cloud_target_for_read(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
         match (params["workerUrl"].as_str(), params["accountJwt"].as_str()) {
             (Some(base_url), jwt) => {
                 return Ok(Some(
@@ -213,6 +214,21 @@ impl EngramState {
             .with_usage_observer(self.usage_observer())
             .with_deletion_cleanup(self.deletion_cleanup()),
         ))
+    }
+
+    pub(crate) fn cloud_worker_target_for_read(
+        &self,
+        params: &serde_json::Value,
+        ks: &keystore::Keystore,
+    ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
+        let target = self.cloud_target_for_read(params)?;
+        if target.as_ref().is_some_and(|target| {
+            ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()).is_err()
+        }) {
+            // Keep the unminted fallback for reads using an account JWT.
+            return self.cloud_target_for_read(params);
+        }
+        Ok(target)
     }
 }
 

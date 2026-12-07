@@ -162,11 +162,8 @@ impl EngramState {
         allow_offline: impl FnOnce() -> Result<bool, ReadError>,
     ) -> Result<Option<ReadChain>, ReadError> {
         let Some(target) = target else {
-            return if allow_offline()? {
-                Ok(None)
-            } else {
-                Err(chain_unavailable())
-            };
+            // Without a Worker there is no remote deletion history to check.
+            return Ok(None);
         };
         let wires = match target.get_chain(&ks.account_id, 0) {
             Ok(wires) => wires,
@@ -174,7 +171,7 @@ impl EngramState {
                 if !allow_offline()? {
                     return Err(cloud_read_error(error));
                 }
-                eprintln!("engram: control chain unavailable ({error:?}); allowing the head or local-only restore point");
+                eprintln!("engram: control chain unavailable ({error:?}); relying on the local generation ledger");
                 return Ok(None);
             }
         };
