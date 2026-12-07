@@ -1240,24 +1240,14 @@ impl CloudTarget {
         let mut seen_cursors = std::collections::HashSet::new();
         let mut rows = Vec::new();
         loop {
-            let url = format!("{}/a/{}/generations", self.base_url, hex(account_id));
-            let reply = retrying("generations read", || {
-                let mut request = self.client().get(&url);
-                if let Some(after) = cursor.as_deref() {
-                    request = request.query(&[("after", after)]);
-                }
-                let reply = exchange(
-                    request
-                        .bearer_auth(self.bearer()?)
-                        .header("x-engram-device-pseudonym", hex(&pseudonym)),
-                )?;
-                if reply.status != 200 {
-                    return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-                }
-                Ok(reply)
+            let page = retrying("generations read", || {
+                self.read_generations_page(
+                    account_id,
+                    &pseudonym,
+                    cursor.as_deref(),
+                    self.bearer()?,
+                )
             })?;
-            let page: serde_json::Value = serde_json::from_slice(&reply.body)
-                .map_err(|error| CloudError::Http(format!("bad generations page: {error}")))?;
             let mut page_rows = page
                 .get("rows")
                 .and_then(serde_json::Value::as_array)

@@ -1099,6 +1099,16 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Summarize backup health, timing and account storage use.".to_string()),
                 },
                 ManagementOperation {
+                    name: BACKUP_LIST_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("List one page of restore points across the account's computers.".to_string()),
+                },
+                ManagementOperation {
+                    name: BACKUP_COMPUTERS_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("List the computers in this account's verified roster.".to_string()),
+                },
+                ManagementOperation {
                     name: BACKUP_WIPE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Wipe backup and session data while preserving account enrollment and control history.".to_string()),

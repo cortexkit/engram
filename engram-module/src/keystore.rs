@@ -31,6 +31,7 @@ mod keys_item;
 #[cfg(test)]
 pub(crate) mod memory_vault;
 mod retry;
+mod roster_additions;
 mod state_file;
 pub(crate) mod vault;
 
@@ -586,6 +587,7 @@ pub struct KeystoreFile {
     custody: Arc<Custody>,
     enrollment_fence: Arc<std::sync::RwLock<()>>,
     enrollment_changes: tokio::sync::watch::Sender<()>,
+    roster_additions: Arc<Mutex<Option<roster_additions::RosterAdditions>>>,
 }
 
 #[cfg(test)]
@@ -604,6 +606,7 @@ impl KeystoreFile {
             custody: Arc::new(Custody::new(vault)),
             enrollment_fence: Arc::default(),
             enrollment_changes: tokio::sync::watch::channel(()).0,
+            roster_additions: Arc::default(),
         }
     }
 
@@ -636,6 +639,7 @@ impl KeystoreFile {
             custody: memory_vault::custody_for(data_dir).0,
             enrollment_fence: Arc::default(),
             enrollment_changes: tokio::sync::watch::channel(()).0,
+            roster_additions: Arc::default(),
         }
     }
 

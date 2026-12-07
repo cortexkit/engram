@@ -6,6 +6,8 @@ pub(crate) const DEFAULT_MODULE_ID: &str = "engram";
 pub(crate) const BACKUP_STATUS_OP: &str = "backup.status";
 pub(crate) const BACKUP_USAGE_OP: &str = "backup.usage";
 pub(crate) const BACKUP_OVERVIEW_OP: &str = "backup.overview";
+pub(crate) const BACKUP_LIST_OP: &str = "backup.list";
+pub(crate) const BACKUP_COMPUTERS_OP: &str = "backup.computers";
 
 pub(crate) const BACKUP_RUN_OP: &str = "backup.run";
 
@@ -415,7 +417,7 @@ pub(crate) async fn handle_management_request(
 
     let backup_app_read = matches!(
         request.method.as_str(),
-        BACKUP_USAGE_OP | BACKUP_OVERVIEW_OP
+        BACKUP_USAGE_OP | BACKUP_OVERVIEW_OP | BACKUP_LIST_OP | BACKUP_COMPUTERS_OP
     );
     if request.method != BACKUP_STATUS_OP && !backup_app_read {
         if let Some((code, reason)) = state.recovery_request_refusal() {
@@ -519,6 +521,8 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     BACKUP_STATUS_OP,
     BACKUP_USAGE_OP,
     BACKUP_OVERVIEW_OP,
+    BACKUP_LIST_OP,
+    BACKUP_COMPUTERS_OP,
     BACKUP_RUN_OP,
     BACKUP_PUBLISH_OP,
     EXPORT_GENERATION_OP,
@@ -625,6 +629,8 @@ pub(crate) fn dispatch_management_op(
         BACKUP_STATUS_OP => Ok(state.status(params)),
         BACKUP_USAGE_OP => state.backup_usage(params),
         BACKUP_OVERVIEW_OP => state.backup_overview(params),
+        BACKUP_LIST_OP => state.backup_list(params),
+        BACKUP_COMPUTERS_OP => state.backup_computers(params),
         // A request arriving on the management surface: a human or a tool
         // asked for this capture, and such a run is exempt from the capture
         // ceiling. Recording that is what lets a streak past the ceiling be

@@ -1170,6 +1170,7 @@ impl EngramState {
             &transfer.last_data_root,
             pending.request_digest,
         )?;
+        kf.remember_roster_additions(&cloud_chain, &cloud_roster);
         Ok(completed(device_pseudonym))
     }
 }

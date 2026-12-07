@@ -859,6 +859,7 @@ impl EngramState {
         store
             .prune_backup_app_accounts(ks.account_id)
             .map_err(store_error)?;
+        kf.remember_roster_additions(&chain, &recovered.roster_after);
 
         Ok(json!({
             "account": account_hex,

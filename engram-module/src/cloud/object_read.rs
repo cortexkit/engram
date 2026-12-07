@@ -2,6 +2,43 @@ use super::*;
 use crate::entry_floors::{FloorPage, FloorView};
 
 impl CloudTarget {
+    /// Management polls spend at most one mint and one generations request.
+    pub(crate) fn backup_generation_page(
+        &self,
+        ks: &crate::keystore::Keystore,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let token = self
+            .mint_worker_token_once(&Self::mint_credentials(ks))
+            .map_err(AttemptError::into_cloud_error)?;
+        self.read_generations_page(&ks.account_id, &ks.device_pseudonym, after, token)
+            .map_err(AttemptError::into_cloud_error)
+    }
+
+    pub(super) fn read_generations_page<B: std::fmt::Display>(
+        &self,
+        account: &[u8; 16],
+        pseudonym: &[u8; 16],
+        after: Option<&str>,
+        bearer: B,
+    ) -> Result<serde_json::Value, AttemptError> {
+        let url = format!("{}/a/{}/generations", self.base_url, hex(account));
+        let mut request = self.client().get(&url);
+        if let Some(after) = after {
+            request = request.query(&[("after", after)]);
+        }
+        let reply = exchange(
+            request
+                .bearer_auth(bearer)
+                .header("x-engram-device-pseudonym", hex(pseudonym)),
+        )?;
+        if reply.status != 200 {
+            return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+        }
+        serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("bad generations page: {error}")).into())
+    }
+
     pub(crate) fn entry_floor_page(
         &self,
         account: &[u8; 16],

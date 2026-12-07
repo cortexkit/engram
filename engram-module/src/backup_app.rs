@@ -2,6 +2,8 @@ use crate::{store_error, EngramState};
 use engram_store::EngramStore;
 use serde_json::{json, Value};
 
+mod computers;
+mod list;
 mod overview;
 mod usage;
 pub(crate) use usage::UsageReading;
@@ -68,5 +70,7 @@ impl EngramState {
     }
 }
 
+#[cfg(test)]
+mod list_computers_tests;
 #[cfg(test)]
 mod tests;

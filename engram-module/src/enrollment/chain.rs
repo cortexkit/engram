@@ -326,6 +326,7 @@ pub(crate) fn sync_chain_settling_with_cause(
         kf.advance_verified_roster(&roster, Some(synced_generation))
             .map_err(crate::keystore::ceremony_failure)?;
     }
+    kf.remember_roster_additions(&chain, &roster);
     Ok(roster.head)
 }
 
