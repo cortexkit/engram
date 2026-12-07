@@ -1024,6 +1024,67 @@ fn c1_retention_reads_all_metadata_pages() {
 }
 
 #[test]
+fn c1_generations_report_delete_blockers() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    t.seed(DEVICE, 1, 2, None, 0, false, true);
+    t.seed(DEVICE, 2, 2, None, 0, false, false);
+    t.seed(DEVICE, 3, 0, None, 0, false, false);
+    t.seed(DEVICE, 4, 1, Some(now), 0, false, false);
+    t.seed(DEVICE, 5, 0, None, 0, true, false);
+    t.seed(DEVICE, 6, 3, Some(0), 0, false, false);
+    t.fixture(json!({"action":"source","device":DEVICE,"rank":3,"open":true}));
+    t.fixture(json!({"action":"floors","device":DEVICE,"rank":3,"entries":[[id16(22),0]]}));
+    expect(&t.pin(50, 4, now + HOUR), 200);
+
+    let list = || {
+        let response = t
+            .client
+            .get_v2(t.account, "generations", V2Credential::WorkerToken)
+            .unwrap();
+        let value = expect(&response, 200);
+        value["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!([row["rank"], row["state"], row.get("blocked").unwrap()]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        list(),
+        vec![
+            json!([1, "retired", "holds_last_copy"]),
+            json!([2, "retired", null]),
+            json!([3, "retained", "in_use"]),
+            json!([4, "quarantined", "in_use"]),
+            json!([5, "retained", "newest"]),
+            json!([6, "removing", "removing"]),
+        ]
+    );
+
+    t.freeze_at(now + HOUR);
+    assert_eq!(list()[3], json!([4, "quarantined", null]));
+
+    t.fixture(json!({"action":"legacy_sources","device":DEVICE,"rank":3,"expires_at":now+DAY}));
+    assert_eq!(
+        list(),
+        vec![
+            json!([1, "retired", "in_use"]),
+            json!([2, "retired", "in_use"]),
+            json!([3, "retained", "in_use"]),
+            json!([4, "quarantined", "in_use"]),
+            json!([5, "retained", "newest"]),
+            json!([6, "removing", "removing"]),
+        ],
+        "over-cap reservations block even ranks not named by any source"
+    );
+
+    t.sql("UPDATE v3_generations SET state=3,quarantined_at=0 WHERE rank=5");
+    assert_eq!(list()[4], json!([5, "removing", "removing"]));
+}
+
+#[test]
 fn c1_generations_floor_entries_remain_retained() {
     let (_h, t) = setup();
     for (rank, state, other) in [(1, 1, "quarantined"), (2, 2, "retired")] {
