@@ -3,7 +3,7 @@ use crate::{cloud, keystore, store_error};
 use engram_core::cloud::rows::{
     decode_generation_cursor, generation_key_cursor, GENERATIONS_PAGE_ROWS,
 };
-use engram_core::cloud::v3::decide::QUARANTINE_GRACE_MS;
+use engram_core::cloud::v3::decide::quarantine_deadline;
 use engram_core::jwt::{b64url_decode, b64url_encode};
 use engram_store::EngramStore;
 use serde::{Deserialize, Serialize};
@@ -61,10 +61,9 @@ impl Generation {
             "deletableReason": "not_available",
         });
         if self.state == GenerationState::Quarantined {
-            let until = self.restorable_until.or_else(|| {
-                self.quarantined_at
-                    .and_then(|at| at.checked_add(QUARANTINE_GRACE_MS))
-            });
+            let until = self
+                .restorable_until
+                .or_else(|| self.quarantined_at.map(quarantine_deadline));
             if let Some(until) = until {
                 row["restorableUntil"] = json!(until);
             }
@@ -281,10 +280,10 @@ mod tests {
 
     #[test]
     fn quarantine_deadline_uses_worker_time_only_for_quarantined_rows() {
-        let worker_row = json!({
+        let older_worker = json!({
             "device": "11".repeat(16), "rank": 1,
             "manifest_id": "22".repeat(16), "captured_at": 10,
-            "state": "quarantined", "quarantined_at": 1_000,
+            "state": "quarantined",
             "object_count": 0, "new_bytes": 0,
         });
         let render = |row| {
@@ -293,8 +292,16 @@ mod tests {
                 .reply([0; 16], None)
                 .unwrap()
         };
+        assert!(render(older_worker.clone())
+            .get("restorableUntil")
+            .is_none());
+        let mut worker_row = older_worker;
+        worker_row["quarantined_at"] = json!(1_000);
+        assert_eq!(render(worker_row.clone())["restorableUntil"], 172_801_000);
+
+        worker_row["restorable_until"] = json!(172_801_123);
         let quarantined = render(worker_row.clone());
-        assert_eq!(quarantined["restorableUntil"], 604_801_000);
+        assert_eq!(quarantined["restorableUntil"], 172_801_123);
         assert_eq!(quarantined["objects"], 0);
         assert_eq!(quarantined["newBytes"], 0);
         let mut retired = worker_row;

@@ -20,9 +20,13 @@ pub const QUARANTINE_GRACE_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 pub const SIGHTING_GRACE_MS: u64 = MAX_RESERVATION_MS + MAX_EDGE_UPLOAD_MS + 5 * 60 * 1000;
 pub const SESSION_CLAIM_TTL_MS: u64 = 15 * 60 * 1000;
 
-/// Keep the full generation protected for restore admission after retention ends.
+/// The first millisecond when quarantine no longer protects the full generation.
+pub fn quarantine_deadline(quarantined_at: u64) -> u64 {
+    quarantined_at.saturating_add(QUARANTINE_GRACE_MS)
+}
+
 pub fn quarantine_ended(quarantined_at: u64, now: u64) -> bool {
-    now >= quarantined_at.saturating_add(QUARANTINE_GRACE_MS)
+    now >= quarantine_deadline(quarantined_at)
 }
 
 /// Leave time for the longest reservation and edge upload to end between

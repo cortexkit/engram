@@ -535,9 +535,35 @@ fn daily_backups_reclaim_replaced_objects_after_both_graces() {
 fn new_restore_pin_is_refused_after_two_days_in_quarantine() {
     let (_h, t) = setup();
     let quarantined_at = t.now();
-    let boundary = quarantined_at + 2 * DAY;
-    t.pause_at(boundary - 1);
+    t.pause_at(quarantined_at);
     t.seed(DEVICE, 1, 1, Some(quarantined_at), 0, false, false);
+    t.seed(DEVICE, 2, 0, None, 0, true, false);
+    t.seed(DEVICE, 3, 2, None, 0, false, false);
+    t.seed(DEVICE, 4, 3, Some(1), 0, false, false);
+    let response = t
+        .client
+        .get_v2_with_header(
+            t.account,
+            "generations",
+            V2Credential::WorkerToken,
+            "x-engram-protocol",
+            "3",
+        )
+        .unwrap();
+    let page = expect(&response, 200);
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["state"], "quarantined");
+    let boundary = rows[0]["restorable_until"]
+        .as_u64()
+        .expect("quarantined row must report restorable_until in milliseconds");
+    assert_eq!(boundary, quarantined_at + 2 * DAY);
+    for (row, state) in rows[1..].iter().zip(["retained", "retired", "removing"]) {
+        assert_eq!(row["state"], state);
+        assert!(row.get("restorable_until").is_none(), "{row}");
+    }
+
+    t.freeze_at(boundary - 1);
     expect(&t.pin(50, 1, boundary + HOUR), 200);
 
     t.freeze_at(boundary + 1);

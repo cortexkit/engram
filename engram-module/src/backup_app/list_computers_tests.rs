@@ -1,5 +1,6 @@
 use super::{with_test_clock, EngramState};
 use crate::management::{dispatch_management_op, BACKUP_COMPUTERS_OP, BACKUP_LIST_OP};
+use engram_core::cloud::v3::decide::QUARANTINE_GRACE_MS;
 use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
 use engram_worker_harness::{
     proxy::{ProxyFault, RecordingProxy},
@@ -60,6 +61,7 @@ fn assert_one_page(proxy: &RecordingProxy) -> Option<String> {
 
 #[test]
 fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
+    const QUARANTINED_AT: u64 = CAPTURED + 60_000;
     let _kdf = crate::test_support::kdf();
     let (worker, path, state, params) = crate::test_support::upload_retry_fixture([0x96; 16])
         .expect("backup list paging and costs require a real Worker");
@@ -99,8 +101,8 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     hook(json!({"operation":"manual_alarms", "paused":true}));
     let sql = |sql: String| fixture(json!({"action":"sql", "sql":sql}));
     let seed_peer = |rank: u64, status: u8| {
-        sql(format!("INSERT INTO v3_generations(device,rank,manifest_id,head_hash,published_at,state,object_count,payload)
-            SELECT X'{other}',{rank},manifest_id,head_hash,{CAPTURED},{status},object_count,payload
+        sql(format!("INSERT INTO v3_generations(device,rank,manifest_id,head_hash,published_at,state,quarantined_at,object_count,payload)
+            SELECT X'{other}',{rank},manifest_id,head_hash,{CAPTURED},{status},CASE WHEN {status}=1 THEN {QUARANTINED_AT} END,object_count,payload
             FROM v3_generations WHERE device=X'{own}' AND rank={}", local.device_seq));
     };
     sql(format!(
@@ -186,7 +188,11 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
             .map(|row| {
                 assert_eq!(row["deletableReason"], "not_available");
                 assert_eq!(row["deletable"], false);
-                assert!(row.get("restorableUntil").is_none());
+                if row["state"] == "restorable_until" {
+                    assert_eq!(row["restorableUntil"], QUARANTINED_AT + QUARANTINE_GRACE_MS);
+                } else {
+                    assert!(row.get("restorableUntil").is_none());
+                }
                 row["state"].as_str().unwrap()
             })
             .collect::<Vec<_>>(),
