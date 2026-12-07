@@ -1,0 +1,383 @@
+use super::usage::{forecast, Forecast};
+use super::*;
+use crate::health::{HealthSnapshot, PublishFailure};
+use crate::management::{dispatch_management_op, BACKUP_OVERVIEW_OP, BACKUP_USAGE_OP};
+use crate::test_support::{
+    ceremony_test_state, kdf, publish_staleness_fixture, upload_retry_fixture,
+};
+use crate::{RunGuard, RunKind};
+use engram_store::{BackupPause, BackupUsageSample};
+
+const DAY: u64 = 86_400_000;
+const HOUR: u64 = 3_600_000;
+const NOW: u64 = 2_208_988_800_000;
+
+fn sample(days: u64, used_bytes: u64) -> BackupUsageSample {
+    BackupUsageSample {
+        read_at_ms: NOW + days * DAY + HOUR,
+        used_bytes,
+    }
+}
+
+fn estimate(rows: &[BackupUsageSample], limit: u64) -> Option<Forecast> {
+    let last = rows.last().unwrap();
+    let reading = UsageReading::from_state(
+        &json!({"used_bytes": last.used_bytes, "quota_bytes": limit}),
+        last.read_at_ms,
+    )
+    .unwrap();
+    forecast(rows, reading)
+}
+
+#[test]
+fn usage_forecast_uses_utc_day_span_and_rounds_up_the_full_date() {
+    let rows = [sample(0, 100), sample(1, 160), sample(4, 160)];
+    assert_eq!(
+        estimate(&rows, 1000),
+        Some(Forecast {
+            bytes_per_day: 15,
+            full_by: Some(NOW + 60 * DAY + HOUR),
+        })
+    );
+    assert_eq!(
+        estimate(&rows, 1001).unwrap().full_by,
+        Some(NOW + 61 * DAY + HOUR)
+    );
+}
+
+#[test]
+fn usage_forecast_handles_one_sample_flat_full_and_falling_use() {
+    assert_eq!(estimate(&[sample(0, 100)], 1_000), None);
+    assert_eq!(
+        estimate(&[sample(0, 100), sample(1, 100)], 1_000),
+        Some(Forecast {
+            bytes_per_day: 0,
+            full_by: None
+        })
+    );
+    assert_eq!(
+        estimate(&[sample(0, 100), sample(1, 100)], 100),
+        Some(Forecast {
+            bytes_per_day: 0,
+            full_by: Some(NOW + DAY + HOUR)
+        })
+    );
+    assert_eq!(
+        estimate(&[sample(0, 100), sample(6, 105), sample(8, 100)], 1_000),
+        Some(Forecast {
+            bytes_per_day: -3,
+            full_by: None
+        })
+    );
+}
+
+#[test]
+fn usage_matches_the_real_worker_and_overview_reuses_the_read() {
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    let _kdf = kdf();
+    let Some((worker, path, state, params)) = upload_retry_fixture([0x92; 16]) else {
+        return;
+    };
+    let captured = state.backup_run_management(&params).unwrap();
+    assert_eq!(captured["published"], true);
+    let ks = state.enrollment().unwrap();
+    let raw = crate::cloud::CloudTarget::new(worker.base_url(), String::new(), None);
+    raw.ensure_worker_token(&ks).unwrap();
+    let expected = raw.get_state(&ks.account_id).unwrap();
+    assert!(expected["used_bytes"].as_u64().unwrap() > 0);
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let params = json!({"workerUrl": proxy.url()});
+    let usage = || dispatch_management_op(&state, BACKUP_USAGE_OP, &params).unwrap();
+    let first = with_test_clock(NOW, usage);
+    assert_eq!(first["usedBytes"], expected["used_bytes"]);
+    assert_eq!(first["limitBytes"], expected["quota_bytes"]);
+    let registers = &expected["v3"]["registers"];
+    for (reply, register) in [
+        ("liveBytes", "live_bytes"),
+        ("deletingBytes", "deleting_bytes"),
+        ("claimedBytes", "pending_claim_bytes"),
+        ("abandonedKeptBytes", "abandoned_kept_bytes"),
+        ("recoveryCopyBytes", "wrapper_bytes"),
+    ] {
+        assert_eq!(
+            first[reply].as_u64().unwrap(),
+            registers[register]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        );
+    }
+    assert_eq!(first["forecastUnavailable"], "too_few_samples");
+    assert!(first.get("forecast").is_none());
+    let requests = proxy.take_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "POST");
+    assert!(requests[0].path.ends_with("/auth"));
+    assert_eq!(requests[1].method, "GET");
+    assert!(requests[1].path.ends_with("/state"));
+
+    let store = state.store.as_ref().unwrap();
+    assert_eq!(
+        store
+            .backup_usage_samples(ks.account_id, NOW)
+            .unwrap()
+            .last()
+            .unwrap()
+            .read_at_ms,
+        NOW
+    );
+    store
+        .with_backup_app_write(ks.account_id, |write| {
+            write.record_usage_sample(BackupUsageSample {
+                read_at_ms: NOW - DAY,
+                used_bytes: 0,
+            })
+        })
+        .unwrap();
+    let later = with_test_clock(NOW + HOUR, usage);
+    assert!(later["forecast"]["fullBy"].is_u64(), "{later}");
+    proxy.take_requests();
+    let overview = with_test_clock(NOW + HOUR + 60_000, || {
+        dispatch_management_op(&state, BACKUP_OVERVIEW_OP, &params).unwrap()
+    });
+    assert_eq!(overview["usedBytes"], later["usedBytes"]);
+    assert_eq!(overview["limitBytes"], later["limitBytes"]);
+    assert_eq!(overview["fullBy"], later["forecast"]["fullBy"]);
+    assert!(
+        proxy.take_requests().is_empty(),
+        "a fresh overview must not mint or read the Worker"
+    );
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn overview_fixture(last_backup_at: Option<u64>) -> (std::path::PathBuf, EngramState, [u8; 16]) {
+    let (path, state) = publish_staleness_fixture(last_backup_at.map(|_| 0), 0);
+    let account = state.enrollment().unwrap().account_id;
+    if let Some(at) = last_backup_at {
+        rusqlite::Connection::open(path.join("store.db")).unwrap().execute(
+            "UPDATE generations SET published_at = ?1, created_at = ?1, capture_skips_json = NULL",
+            [i64::try_from(at / 1000).unwrap()],
+        ).unwrap();
+    }
+    *state.health_cache.write().unwrap() = HealthSnapshot {
+        account_id: Some(account),
+        enrolled: true,
+        last_publish_unix: last_backup_at.map(|at| at / 1000),
+        computed_at: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    state.usage_observer().unwrap().scoped().unwrap().observe(
+        account,
+        UsageReading::from_state(&json!({"used_bytes": 100, "quota_bytes": 1000}), NOW).unwrap(),
+    );
+    (path, state, account)
+}
+
+fn read_overview(state: &EngramState) -> Value {
+    with_test_clock(NOW, || {
+        dispatch_management_op(
+            state,
+            BACKUP_OVERVIEW_OP,
+            &json!({"workerUrl": "http://unused"}),
+        )
+    })
+    .unwrap()
+}
+
+fn pause(state: &EngramState, account: [u8; 16]) {
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .with_backup_app_write(account, |write| {
+            write.put_pause(BackupPause {
+                started_at_ms: NOW - HOUR,
+                until_at_ms: None,
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn overview_reports_backing_up_even_when_paused_and_failing() {
+    let _kdf = kdf();
+    let (path, state, account) = overview_fixture(None);
+    pause(&state, account);
+    state.health_cache.write().unwrap().keys_out_of_date = true;
+    let guard = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    let reply = read_overview(&state);
+    assert_eq!(reply["state"], "backing_up");
+    assert_eq!(reply["progress"], json!({"phase": "reading"}));
+    assert_eq!(reply["paused"], json!({}));
+    assert!(reply.get("nextBackupAt").is_none());
+    drop(guard);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn overview_reports_failing_with_healths_code_and_sentence() {
+    let _kdf = kdf();
+    let (path, state, account) = overview_fixture(None);
+    pause(&state, account);
+    state.health_cache.write().unwrap().last_publish_failure = Some(PublishFailure {
+        generation_seq: 1,
+        code: "publish_cloud_unreachable".into(),
+        at: NOW / 1000,
+        used_bytes: None,
+        quota_bytes: None,
+        ready_at_ms: None,
+    });
+    let health = state
+        .backup_health_problem_at(account, true, NOW / 1000)
+        .unwrap();
+    let reply = read_overview(&state);
+    assert_eq!(reply["state"], "failing");
+    assert_eq!(reply["code"], "publish_cloud_unreachable");
+    assert_eq!(reply["code"], health["code"]);
+    assert_eq!(reply["sentence"], health["sentence"]);
+    assert!(reply.get("nextBackupAt").is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn overview_reports_paused_before_behind() {
+    let _kdf = kdf();
+    let (path, state, account) = overview_fixture(None);
+    pause(&state, account);
+    let reply = read_overview(&state);
+    assert_eq!(reply["state"], "paused");
+    assert_eq!(reply["code"], "paused");
+    assert_eq!(
+        reply["sentence"],
+        "Backups are paused until you resume them."
+    );
+    assert_eq!(reply["paused"], json!({}));
+    assert!(reply.get("nextBackupAt").is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn overview_reports_behind_for_missing_or_old_publications() {
+    let _kdf = kdf();
+    for last_backup_at in [None, Some(NOW - 37 * HOUR)] {
+        let (path, state, _) = overview_fixture(last_backup_at);
+        let reply = read_overview(&state);
+        assert_eq!(reply["state"], "behind");
+        assert_eq!(
+            reply.get("lastBackupAt").and_then(Value::as_u64),
+            last_backup_at
+        );
+        assert_eq!(reply["nextBackupAt"], NOW);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+fn overview_reports_up_to_date_and_predicts_next_daily_capture() {
+    let _kdf = kdf();
+    let (path, state, _) = overview_fixture(Some(NOW - HOUR));
+    let reply = read_overview(&state);
+    assert_eq!(reply["state"], "up_to_date");
+    assert_eq!(reply["lastBackupAt"], NOW - HOUR);
+    assert_eq!(reply["nextBackupAt"], NOW + 23 * HOUR);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn overview_explains_no_cloud_without_degrading_local_health() {
+    let _kdf = kdf();
+    let (path, state) = publish_staleness_fixture(None, 0);
+    state.refresh_health_cache();
+    let (status, _, metrics) = state.health_report();
+    assert!(matches!(status, crate::HealthStatus::Ok));
+    let reply = state.backup_overview(&json!({})).unwrap();
+    assert_eq!(reply["state"], "failing");
+    assert_eq!(reply["code"], "publish_cloud_not_configured");
+    assert_eq!(reply["code"], metrics["backupProblem"]["code"]);
+    assert_eq!(
+        reply["sentence"],
+        "This computer isn't set up for cloud backup."
+    );
+    assert!(reply.get("usedBytes").is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn recovery_code_status_records_enable_and_omits_unknown_members() {
+    let _kdf = kdf();
+    let (path, state) = ceremony_test_state();
+    assert_eq!(
+        state.status(&json!({}))["recoveryCode"],
+        json!({"set": false})
+    );
+    assert_eq!(
+        state.backup_overview(&json!({})).unwrap_err().0,
+        "not_enrolled"
+    );
+    let enrolled = with_test_clock(NOW, || state.enroll(&json!({"localOnly": true}))).unwrap();
+    let kv = json!({"set": true, "setAt": NOW});
+    assert_eq!(state.status(&json!({}))["recoveryCode"], kv);
+    with_test_clock(NOW + HOUR, || {
+        state.recovery_confirm(&json!({"code": enrolled["recoveryCode"]}))
+    })
+    .unwrap();
+    assert_eq!(state.status(&json!({}))["recoveryCode"], kv);
+    assert_eq!(
+        state.backup_overview(&json!({})).unwrap()["recoveryCode"],
+        kv
+    );
+
+    let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    conn.execute("DELETE FROM recovery_code_record", [])
+        .unwrap();
+    assert_eq!(
+        state.status(&json!({}))["recoveryCode"],
+        json!({"set": true})
+    );
+    let kf = state.keystore.as_ref().unwrap();
+    std::fs::write(kf.data_dir().join("keystore.json"), b"malformed").unwrap();
+    assert!(state.status(&json!({})).get("recoveryCode").is_none());
+    assert!(state
+        .backup_overview(&json!({}))
+        .unwrap()
+        .get("recoveryCode")
+        .is_none());
+    assert_eq!(state.backup_usage(&json!({})).unwrap(), json!({}));
+    drop(conn);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn legacy_backup_status_keeps_nulls_and_unix_seconds() {
+    let _kdf = kdf();
+    let (path, state, _) = overview_fixture(Some(NOW - HOUR));
+    let legacy = state.status(&json!({}));
+    assert_eq!(legacy.get("enrolled"), Some(&json!(true)));
+    assert_eq!(legacy.get("lastVerify"), Some(&Value::Null));
+    assert_eq!(
+        legacy["lastGeneration"].get("skippedEntries"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        legacy["lastGeneration"]["capturedUnix"],
+        (NOW - HOUR) / 1000
+    );
+    assert_eq!(legacy["lastPublishUnix"], (NOW - HOUR) / 1000);
+    let kf = state.keystore.as_ref().unwrap();
+    std::fs::write(kf.data_dir().join("keystore.json"), b"malformed").unwrap();
+    assert_eq!(state.status(&json!({})).get("enrolled"), Some(&Value::Null));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}

@@ -1467,6 +1467,10 @@ impl EngramState {
         // here can block for its whole timeout, so status never samples. Null
         // until the scheduler's first tick.
         status["signals"] = self.signals.status_json();
+        if !file_unreadable && key_error.is_none() {
+            status["recoveryCode"] =
+                self.recovery_code_status(plain.as_ref().map(|ks| ks.account_id));
+        }
         status
     }
 }

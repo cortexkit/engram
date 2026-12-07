@@ -680,6 +680,7 @@ impl EngramState {
             })
             .map_err(store_error)?;
         if wal.state != engram_store::RotationWalState::Applied {
+            crate::backup_app::record_recovery_code(store, ks.account_id)?;
             store
                 .advance_rotation_wal(wal.derivation_seed, engram_store::RotationWalState::Applied)
                 .map_err(store_error)?;
@@ -758,6 +759,7 @@ impl EngramState {
             })?;
             kf.confirm_genesis_recovery(ks.account_id)
                 .map_err(crate::keystore::ceremony_failure)?;
+            crate::backup_app::record_recovery_code(store, ks.account_id)?;
             return Ok(json!({
                 "complete": true,
                 "keyEpoch": 0,
@@ -852,6 +854,13 @@ impl EngramState {
             // fails, re-entry is idempotent and can finish deleting the row.
             kf.confirm_genesis_recovery(ks.account_id)
                 .map_err(crate::keystore::ceremony_failure)?;
+            if store
+                .recovery_code_set_at(ks.account_id)
+                .map_err(store_error)?
+                .is_none()
+            {
+                crate::backup_app::record_recovery_code(store, ks.account_id)?;
+            }
         } else if ks.as_ref().is_some_and(|ks| !ks.genesis_recovery_confirmed)
             || (ks.is_none() && pending.derivation_seed.is_some())
         {
@@ -1099,6 +1108,7 @@ impl EngramState {
                 .collect(),
         )
         .map_err(crate::keystore::ceremony_failure)?;
+        crate::backup_app::record_recovery_code(store, ks.account_id)?;
         store
             .complete_recovery_confirmation()
             .map_err(store_error)?;

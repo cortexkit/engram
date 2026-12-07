@@ -20,6 +20,7 @@
 
 mod approval;
 mod archive;
+mod backup_app;
 mod backup_wipe;
 mod capture_hold;
 mod capture_manifest;
@@ -355,6 +356,7 @@ where
         #[cfg(test)]
         verify_cloud_override: Default::default(),
         health_cache: Default::default(),
+        backup_usage_cache: Default::default(),
         process_started_at: tokio::time::Instant::from_std(process_started_at),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
@@ -967,6 +969,17 @@ pub(crate) async fn send_route_error(
             });
         }
     }
+    send_route_error_body(writer, ver, channel, epoch, corr, error).await
+}
+
+async fn send_route_error_body(
+    writer: &mpsc::Sender<Frame>,
+    ver: u8,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    error: serde_json::Value,
+) -> Result<(), ModuleError> {
     let (ty, body) = reply::body(FrameType::Error, &error)?;
     let frame = Frame::build_with_version(
         ver,
@@ -1074,6 +1087,16 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: BACKUP_STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("Report capture, publish, retention and GC state for this device.".to_string()),
+                },
+                ManagementOperation {
+                    name: BACKUP_USAGE_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Report the account's backup storage use, limit and growth forecast.".to_string()),
+                },
+                ManagementOperation {
+                    name: BACKUP_OVERVIEW_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Summarize backup health, timing and account storage use.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_WIPE_OP.to_string(),

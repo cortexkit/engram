@@ -26,6 +26,14 @@ pub(crate) enum KeyFailure {
 }
 
 impl KeyFailure {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "keys_unavailable",
+            Self::Conflict(_) => "keystore_vault_conflict",
+            Self::Missing => "keys_missing",
+        }
+    }
+
     pub(super) fn from_error(error: &KeystoreError) -> Option<Self> {
         match error {
             KeystoreError::KeysUnavailable(detail) => Some(Self::Unavailable(detail.clone())),

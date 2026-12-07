@@ -451,9 +451,74 @@ pub(crate) struct HealthDetailSnapshot<'a> {
     pub(crate) capture_failure_halted: Option<bool>,
 }
 
+fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
+    let mut reason = match failure.code.as_str() {
+        "publish_storage_ceiling_exceeded" => {
+            "Cloud backup paused: account storage limit reached".to_string()
+        }
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => match failure.ready_at_ms {
+            Some(at) => format!(
+                "Cloud backup paused: a backup wipe is finishing; backups resume in {}",
+                health_age_short((at / 1000).saturating_sub(now_unix))
+            ),
+            None => "Cloud backup paused: a backup wipe is finishing".into(),
+        },
+        engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
+            "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it"
+                .into()
+        }
+        engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
+            "Cloud backup retrying after an upload failed".into()
+        }
+        "publish_cloud_unreachable" | "publish_cloud_head_read_failed" => {
+            "Cloud backup failing: the cloud could not be reached".into()
+        }
+        "publish_cloud_token_missing" | "publish_cloud_token_expired" => {
+            "Cloud backup paused: sign-in is required".into()
+        }
+        "publish_cloud_publish_terminal" => {
+            "Cloud backup failing: the cloud refused the backup".into()
+        }
+        "staging_missing" => "Cloud backup failing: local backup files are missing".into(),
+        "stale_dedup_plan" | "stale_publication_base" | "publish_staging_incompatible" => {
+            "Cloud backup retrying: a fresh backup is needed".into()
+        }
+        "publish_reservation_expired" | "publish_reservation_refresh_failed" => {
+            "Cloud backup retrying: the upload reservation expired".into()
+        }
+        code if code.ends_with("_version_mismatch") => {
+            "Cloud backup paused: the backup software needs an update".into()
+        }
+        _ => "Cloud backup failing: the latest attempt did not complete".into(),
+    };
+    if failure.code == "publish_storage_ceiling_exceeded" {
+        if let (Some(used), Some(quota)) = (failure.used_bytes, failure.quota_bytes) {
+            reason.push_str(&format!(
+                " ({:.1} of {:.1} GB)",
+                used as f64 / 1_000_000_000.0,
+                quota as f64 / 1_000_000_000.0
+            ));
+        }
+    }
+    reason
+}
+
+#[cfg(test)]
+pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
+    let publish_reason = snapshot
+        .backup
+        .last_publish_failure
+        .as_ref()
+        .map(|failure| publish_failure_sentence(failure, snapshot.now_unix));
+    health_detail_with_publish_reason(snapshot, publish_reason.as_deref())
+}
+
 /// Keep the most consequential conditions on the terminal's single summary
 /// line. Full diagnoses and progress remain available in health metrics.
-pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
+fn health_detail_with_publish_reason(
+    snapshot: &HealthDetailSnapshot<'_>,
+    publish_reason: Option<&str>,
+) -> String {
     use engram_core::scheduler::PublishStaleness;
     let snap = snapshot.backup;
     let mut conditions = Vec::new();
@@ -479,55 +544,8 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     let age = snap
         .last_publish_unix
         .map(|unix| health_age_short(snapshot.now_unix.saturating_sub(unix)));
-    if let Some(failure) = &snap.last_publish_failure {
-        let mut reason = match failure.code.as_str() {
-            "publish_storage_ceiling_exceeded" => {
-                "Cloud backup paused: account storage limit reached".to_string()
-            }
-            engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => match failure.ready_at_ms {
-                Some(at) => format!(
-                    "Cloud backup paused: a backup wipe is finishing; backups resume in {}",
-                    health_age_short((at / 1000).saturating_sub(snapshot.now_unix))
-                ),
-                None => "Cloud backup paused: a backup wipe is finishing".into(),
-            },
-            engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
-                "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it".into()
-            }
-            engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
-                "Cloud backup retrying after an upload failed".into()
-            }
-            "publish_cloud_unreachable" | "publish_cloud_head_read_failed" => {
-                "Cloud backup failing: the cloud could not be reached".into()
-            }
-            "publish_cloud_token_missing" | "publish_cloud_token_expired" => {
-                "Cloud backup paused: sign-in is required".into()
-            }
-            "publish_cloud_publish_terminal" => {
-                "Cloud backup failing: the cloud refused the backup".into()
-            }
-            "staging_missing" => "Cloud backup failing: local backup files are missing".into(),
-            "stale_dedup_plan" | "stale_publication_base" | "publish_staging_incompatible" => {
-                "Cloud backup retrying: a fresh backup is needed".into()
-            }
-            "publish_reservation_expired" | "publish_reservation_refresh_failed" => {
-                "Cloud backup retrying: the upload reservation expired".into()
-            }
-            code if code.ends_with("_version_mismatch") => {
-                "Cloud backup paused: the backup software needs an update".into()
-            }
-            _ => "Cloud backup failing: the latest attempt did not complete".into(),
-        };
-        if failure.code == "publish_storage_ceiling_exceeded" {
-            if let (Some(used), Some(quota)) = (failure.used_bytes, failure.quota_bytes) {
-                reason.push_str(&format!(
-                    " ({:.1} of {:.1} GB)",
-                    used as f64 / 1_000_000_000.0,
-                    quota as f64 / 1_000_000_000.0
-                ));
-            }
-        }
-        conditions.push(reason);
+    if let Some(reason) = publish_reason {
+        conditions.push(reason.to_owned());
     }
     let staleness = engram_core::scheduler::publish_staleness(
         snapshot.now_unix * 1000,
@@ -824,6 +842,25 @@ impl EngramState {
     pub(crate) fn health_report_with_summary(
         &self,
     ) -> (HealthStatus, String, serde_json::Value, Option<String>) {
+        self.health_report_at(crate::now_micros() / 1_000_000, None)
+    }
+
+    pub(crate) fn backup_health_problem_at(
+        &self,
+        account: [u8; 16],
+        cloud_configured: bool,
+        now_unix: u64,
+    ) -> Option<serde_json::Value> {
+        let (_, _, mut metrics, _) =
+            self.health_report_at(now_unix, Some((account, cloud_configured)));
+        metrics.as_object_mut()?.remove("backupProblem")
+    }
+
+    fn health_report_at(
+        &self,
+        now_unix: u64,
+        overview: Option<([u8; 16], bool)>,
+    ) -> (HealthStatus, String, serde_json::Value, Option<String>) {
         let mut snap = self
             .health_cache
             .read()
@@ -905,10 +942,6 @@ impl EngramState {
                 .max_by_key(|(_, started)| started.elapsed())
                 .map(|(method, started)| (method.clone(), started.elapsed().as_millis() as u64))
         });
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
         let publish_state = engram_core::scheduler::publish_staleness(
             now_unix * 1000,
             snap.last_publish_unix.map(|unix| unix * 1000),
@@ -950,6 +983,10 @@ impl EngramState {
                 .saturating_duration_since(failure.first_failed_at)
                 >= STORE_REFRESH_FAILURE_LIMIT
         });
+        let degrading_publish_failure = snap.last_publish_failure.as_ref().filter(|failure| {
+            failure.code != engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+                && failure.code != engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE
+        });
         let otherwise_healthy = recovery_pending.is_none()
             && ambiguities.is_empty()
             && sweep_halted.is_none()
@@ -958,10 +995,7 @@ impl EngramState {
             && !publish_loud
             // A draining backup wipe is an operator's clean start, not a
             // failure: captures stage and publish once the cloud reopens.
-            && snap.last_publish_failure.as_ref().is_none_or(|failure| {
-                failure.code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
-                    || failure.code == engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE
-            })
+            && degrading_publish_failure.is_none()
             && !verify_degraded
             && !keystore_unreadable
             && !snap.keys_out_of_date
@@ -1005,13 +1039,20 @@ impl EngramState {
         } else {
             HealthStatus::Degraded
         };
-        let mut detail = health_detail(&HealthDetailSnapshot {
-            backup: &snap,
-            now_unix,
-            readiness_refused: readiness_refusal.is_some(),
-            catalog_write_failed: self.catalog_write_error.is_some(),
-            capture_failure_halted,
-        });
+        let publish_reason = snap
+            .last_publish_failure
+            .as_ref()
+            .map(|failure| publish_failure_sentence(failure, now_unix));
+        let mut detail = health_detail_with_publish_reason(
+            &HealthDetailSnapshot {
+                backup: &snap,
+                now_unix,
+                readiness_refused: readiness_refusal.is_some(),
+                catalog_write_failed: self.catalog_write_error.is_some(),
+                capture_failure_halted,
+            },
+            publish_reason.as_deref(),
+        );
         if snap.keys_out_of_date {
             detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);
         }
@@ -1029,7 +1070,7 @@ impl EngramState {
                 "The backup store could not be read for at least 10 minutes. Backup status may be out of date. {detail}"
             );
         }
-        if let Some((_, reason)) = recovery_pending {
+        if let Some((_, reason)) = &recovery_pending {
             detail = format!("{reason}. {detail}");
         }
         if !ambiguities.is_empty() {
@@ -1046,6 +1087,60 @@ impl EngramState {
                 halt.reason
             );
         }
+        let check_cloud_configured =
+            overview.map_or(cloud_configured, |(_, configured)| configured);
+        let backup_problem = if config_error.is_some() {
+            Some(("cloud_config_invalid", detail.as_str()))
+        } else if (snap.enrolled || overview.is_some()) && !check_cloud_configured {
+            Some((
+                crate::backup_app::NO_CLOUD_CODE,
+                crate::backup_app::NO_CLOUD_SENTENCE,
+            ))
+        } else if overview.is_some_and(|(account, _)| snap.account_id != Some(account)) {
+            // The latest health snapshot can still belong to the previous account.
+            None
+        } else if let Some((code, _)) = &recovery_pending {
+            Some((code.as_str(), detail.as_str()))
+        } else if keystore_unreadable {
+            Some(("keystore_unreadable", detail.as_str()))
+        } else if let Some(failure) = &key_failure {
+            Some((failure.code(), failure.sentence()))
+        } else if snap.keys_out_of_date {
+            Some(("keys_out_of_date", keystore::KEYS_OUT_OF_DATE_MESSAGE))
+        } else if let Some(failure) = degrading_publish_failure {
+            Some((
+                failure.code.as_str(),
+                publish_reason.as_deref().unwrap_or(&detail),
+            ))
+        } else if snap.capture_halted || capture_failure_halted == Some(true) {
+            Some((
+                snap.capture_outcome_code
+                    .as_deref()
+                    .unwrap_or("capture_halted"),
+                detail.as_str(),
+            ))
+        } else if publish_loud {
+            Some(("publish_stale", detail.as_str()))
+        } else if verify_degraded {
+            Some(("verify_failed", detail.as_str()))
+        } else if store_unreadable {
+            Some(("store_failed", detail.as_str()))
+        } else if sweep_halted.is_some()
+            || !ambiguities.is_empty()
+            || journal_large
+            || !snap.descriptor_rejections.is_empty()
+            || absent_sources_degrade_health(&snap.absent_sources)
+            || !snap.refused_exclusions.is_empty()
+            || !snap.repo_limit_skips.is_empty()
+            || readiness_refusal.is_some()
+            || !retired_cache_warnings.is_empty()
+            || self.catalog_write_error.is_some()
+        {
+            Some(("backup_health_degraded", detail.as_str()))
+        } else {
+            None
+        }
+        .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
         let capture_halted = if snap.capture_halted {
             Some(true)
         } else {
@@ -1113,6 +1208,9 @@ impl EngramState {
                 snap.last_verify_run.as_ref(),
             ),
         });
+        if let Some(problem) = backup_problem {
+            metrics["backupProblem"] = problem;
+        }
         metrics["sessionDoor"] = json!({
             "openOffsetsWatches": self.offsets_watches.open_by_caller(),
             "calls": self.session_door_metrics.snapshot(),

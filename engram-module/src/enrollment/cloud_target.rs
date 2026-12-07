@@ -177,11 +177,14 @@ impl EngramState {
         }
         match (params["workerUrl"].as_str(), params["accountJwt"].as_str()) {
             (Some(base_url), jwt) => {
-                return Ok(Some(cloud::CloudTarget::new(
-                    base_url.trim_end_matches('/').to_string(),
-                    jwt.unwrap_or_default().to_string(),
-                    params["enableAttestation"].as_str().map(str::to_string),
-                )));
+                return Ok(Some(
+                    cloud::CloudTarget::new(
+                        base_url.trim_end_matches('/').to_string(),
+                        jwt.unwrap_or_default().to_string(),
+                        params["enableAttestation"].as_str().map(str::to_string),
+                    )
+                    .with_usage_observer(self.usage_observer()),
+                ));
             }
             (None, None) => {}
             _ => {
@@ -200,11 +203,14 @@ impl EngramState {
         };
         // A configured worker URL is enough: routine calls mint short-lived
         // worker tokens from the device key, so no account token is needed here.
-        Ok(Some(cloud::CloudTarget::new(
-            base_url.clone(),
-            String::new(),
-            params["enableAttestation"].as_str().map(str::to_string),
-        )))
+        Ok(Some(
+            cloud::CloudTarget::new(
+                base_url.clone(),
+                String::new(),
+                params["enableAttestation"].as_str().map(str::to_string),
+            )
+            .with_usage_observer(self.usage_observer()),
+        ))
     }
 }
 

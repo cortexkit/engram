@@ -190,7 +190,14 @@ fn lost_revoke_reply_resumes_exact_record_and_boot_keeps_uncommitted_rotation() 
         wal
     );
     f.cloud.state.lock().unwrap().refuse_rotation = false;
-    assert_eq!(f.revoke().unwrap()["rotation"], "landed");
+    let rotated_at = 2_208_988_800_000;
+    crate::backup_app::with_test_clock(rotated_at, || {
+        assert_eq!(f.revoke().unwrap()["rotation"], "landed");
+    });
+    assert_eq!(
+        f.state.status(&json!({}))["recoveryCode"],
+        json!({"set": true, "setAt": rotated_at})
+    );
     assert!(f.journal().is_none());
     let cloud = f.cloud.state.lock().unwrap();
     assert_eq!(cloud.sent.iter().filter(|wire| **wire == revoke).count(), 1);

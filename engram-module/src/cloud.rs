@@ -214,6 +214,7 @@ pub struct CloudTarget {
     /// Serializes those recoveries, so concurrent requests that all hit the
     /// refusal run one sync and share the token it mints.
     stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    usage_observer: Option<crate::backup_app::UsageObserver>,
 }
 
 impl CloudTarget {
@@ -228,6 +229,7 @@ impl CloudTarget {
             mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            usage_observer: None,
         }
     }
 
@@ -415,17 +417,7 @@ impl CloudTarget {
         &self,
         keystore: &crate::keystore::Keystore,
     ) -> Result<String, CloudError> {
-        let creds = MintCreds {
-            device_seed: keystore.device_seed.into(),
-            account_id: keystore.account_id,
-            control_head: keystore.control_head,
-            // The live generation from the keystore: DeviceAuth is a
-            // non-bootstrap op, so the gateway fence demands equality —
-            // a hardcoded 0 would fail-closed break minting (and with it
-            // unattended publish) after the account's first reseed.
-            account_generation: keystore.account_generation,
-            device_pseudonym: keystore.device_pseudonym,
-        };
+        let creds = Self::mint_credentials(keystore);
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
         let now = now_ms() / 1_000;
         if let Some(cached) = self
@@ -943,6 +935,7 @@ pub fn publish_blocking(
 mod publish;
 mod quota;
 mod session_request;
+mod state;
 mod wrapper_put;
 
 impl CloudTarget {
@@ -958,53 +951,6 @@ impl CloudTarget {
             .ok_or_else(|| {
                 CloudError::Http("state response has no valid account_generation".into())
             })
-    }
-
-    pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let pseudonym = self
-            .mint_creds
-            .lock()
-            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
-            .as_ref()
-            .map(|creds| creds.device_pseudonym)
-            .ok_or_else(|| CloudError::Http("/state requires minted device credentials".into()))?;
-        self.state_for_device(account_id, &pseudonym, "state read")
-    }
-
-    /// The `/state` read as `pseudonym` sees it: the one implementation behind
-    /// `get_state` and the publish head readback, so both drop a stale cached
-    /// token the same way.
-    fn state_for_device(
-        &self,
-        account_id: &[u8; 16],
-        pseudonym: &[u8; 16],
-        what: &str,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/a/{}/state", self.base_url, hex(account_id));
-        let reply = retrying(what, || {
-            // `/state` is one of the reads the edge admits on an ACCOUNT JWT, and
-            // it is the only such read: a device that cannot mint (not yet
-            // enrolled, or enrolled in a roster the cloud no longer holds) has
-            // nothing else to present. `bearer()` fails closed for device-token
-            // routes; here the JWT is a legitimate second arm.
-            let bearer = self.bearer_or_account_jwt();
-            let reply = exchange(
-                self.client()
-                    .get(&url)
-                    .bearer_auth(bearer)
-                    .header("x-engram-device-pseudonym", hex(pseudonym)),
-            )?;
-            if reply.status != 200 {
-                let text = reply.error_text();
-                self.maybe_discard_stale_token(reply.status, &text);
-                return Err(CloudError::Rejected(reply.status, text).into());
-            }
-            Ok(reply)
-        })?;
-        let state = serde_json::from_slice(&reply.body)
-            .map_err(|e| CloudError::InvalidStateReply(format!("bad json: {e}")))?;
-        observe_sweep_health(*account_id, &state)?;
-        Ok(state)
     }
 
     fn nonce() -> [u8; 24] {
@@ -1713,13 +1659,7 @@ impl CloudTarget {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|error| CloudError::Http(error.to_string()))?;
-        let creds = MintCreds {
-            device_seed: ks.device_seed.into(),
-            account_id: ks.account_id,
-            control_head: ks.control_head,
-            account_generation: ks.account_generation,
-            device_pseudonym: ks.device_pseudonym,
-        };
+        let creds = Self::mint_credentials(ks);
         let now = now_ms() / 1000;
         let inherited = self
             .token
@@ -1742,6 +1682,7 @@ impl CloudTarget {
             mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            usage_observer: self.usage_observer.clone(),
         };
         if !cached {
             target.mint_worker_token_attempts(&creds, false)?;

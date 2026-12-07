@@ -1,0 +1,199 @@
+use super::{EngramState, Refusal};
+use crate::{cloud, keystore, store_error};
+use engram_store::{BackupUsageSample, EngramStore};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+pub(super) const STATE_FRESH_MS: u64 = 10 * 60 * 1000;
+const DAY_MS: u64 = 86_400_000;
+const WINDOW_DAYS: u64 = 7;
+
+#[derive(Clone, Copy)]
+pub(crate) struct UsageReading {
+    pub(super) read_at_ms: u64,
+    pub(super) used_bytes: u64,
+    pub(super) limit_bytes: u64,
+    split: [Option<u64>; 5],
+}
+
+const REGISTER_NAMES: [(&str, &str); 5] = [
+    ("liveBytes", "live_bytes"),
+    ("deletingBytes", "deleting_bytes"),
+    ("claimedBytes", "pending_claim_bytes"),
+    ("abandonedKeptBytes", "abandoned_kept_bytes"),
+    ("recoveryCopyBytes", "wrapper_bytes"),
+];
+
+impl UsageReading {
+    pub(crate) fn from_state(state: &Value, read_at_ms: u64) -> Option<Self> {
+        let registers = &state["v3"]["registers"];
+        Some(Self {
+            read_at_ms,
+            used_bytes: state["used_bytes"].as_u64()?,
+            limit_bytes: state["quota_bytes"].as_u64()?,
+            split: REGISTER_NAMES.map(|(_, key)| registers[key].as_str()?.parse().ok()),
+        })
+    }
+
+    fn reply(self) -> Value {
+        let mut reply = json!({"usedBytes": self.used_bytes, "limitBytes": self.limit_bytes});
+        for ((member, _), value) in REGISTER_NAMES.into_iter().zip(self.split) {
+            if let Some(value) = value {
+                reply[member] = json!(value);
+            }
+        }
+        reply
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedReading {
+    account: [u8; 16],
+    reading: UsageReading,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct UsageCache(Arc<Mutex<Option<CachedReading>>>);
+
+impl UsageCache {
+    pub(super) fn latest(&self, account: [u8; 16]) -> Option<UsageReading> {
+        let cached = (*self.0.lock().ok()?)?;
+        (cached.account == account).then_some(cached.reading)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct UsageObserver {
+    cache: UsageCache,
+    store: EngramStore,
+    keystore: keystore::KeystoreFile,
+}
+
+impl UsageObserver {
+    pub(crate) fn scoped(&self) -> Option<Self> {
+        let store = self.store.enrollment_scope().ok()?;
+        Some(Self {
+            store,
+            ..self.clone()
+        })
+    }
+
+    pub(crate) fn observe(&self, account: [u8; 16], reading: UsageReading) {
+        if !self
+            .keystore
+            .reporting_enrollment(false)
+            .is_ok_and(|reported| {
+                reported.is_some_and(|enrolled| enrolled.state.account_id == account)
+            })
+        {
+            return;
+        }
+        let result = self.store.with_backup_app_write(account, |write| {
+            write.record_usage_sample(BackupUsageSample {
+                read_at_ms: reading.read_at_ms,
+                used_bytes: reading.used_bytes,
+            })
+        });
+        if let Err(error) = result {
+            eprintln!("engram: cloud usage sample not recorded: {error}");
+            return;
+        }
+        if let Ok(mut entry) = self.cache.0.lock() {
+            if entry.is_none_or(|last| {
+                last.account != account || last.reading.read_at_ms <= reading.read_at_ms
+            }) {
+                *entry = Some(CachedReading { account, reading });
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Forecast {
+    pub(super) bytes_per_day: i64,
+    pub(super) full_by: Option<u64>,
+}
+
+pub(super) fn forecast(samples: &[BackupUsageSample], reading: UsageReading) -> Option<Forecast> {
+    let latest_day = reading.read_at_ms / DAY_MS;
+    let earliest_day = latest_day.saturating_sub(WINDOW_DAYS - 1);
+    let earliest = samples.iter().find(|sample| {
+        let day = sample.read_at_ms / DAY_MS;
+        (earliest_day..latest_day).contains(&day)
+    })?;
+    let days = i128::from(latest_day - earliest.read_at_ms / DAY_MS);
+    let growth = i128::from(reading.used_bytes) - i128::from(earliest.used_bytes);
+    let bytes_per_day = i64::try_from(growth.div_euclid(days)).ok()?;
+    let full_by = if reading.used_bytes >= reading.limit_bytes {
+        Some(reading.read_at_ms)
+    } else if bytes_per_day > 0 {
+        let days = (reading.limit_bytes - reading.used_bytes).div_ceil(bytes_per_day as u64);
+        days.checked_mul(DAY_MS)
+            .and_then(|ms| reading.read_at_ms.checked_add(ms))
+    } else {
+        None
+    };
+    Some(Forecast {
+        bytes_per_day,
+        full_by,
+    })
+}
+
+impl EngramState {
+    pub(crate) fn usage_observer(&self) -> Option<UsageObserver> {
+        Some(UsageObserver {
+            cache: self.backup_usage_cache.clone(),
+            store: self.store.clone()?,
+            keystore: self.keystore.clone()?,
+        })
+    }
+
+    pub(super) fn usage_forecast(
+        &self,
+        account: [u8; 16],
+        reading: UsageReading,
+    ) -> Result<Option<Forecast>, Refusal> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let samples = store
+            .backup_usage_samples(account, reading.read_at_ms)
+            .map_err(store_error)?;
+        Ok(forecast(&samples, reading))
+    }
+
+    pub(super) fn fetch_usage(
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+    ) -> Result<UsageReading, Refusal> {
+        target.read_usage_state(ks).map_err(|_| {
+            (
+                "cloud_read_error".into(),
+                "Cloud backup storage use could not be read.".into(),
+            )
+        })
+    }
+
+    pub(crate) fn backup_usage(&self, params: &Value) -> Result<Value, Refusal> {
+        let ks = match self.enrollment_checked() {
+            Ok(Some(ks)) => ks,
+            Ok(None) => return Err(super::not_enrolled()),
+            Err(_) => return Ok(json!({})),
+        };
+        let target = self
+            .cloud_target_for_publish(params)?
+            .ok_or_else(super::no_cloud)?;
+        let reading = Self::fetch_usage(&target, &ks)?;
+        let mut reply = reading.reply();
+        if let Some(forecast) = self.usage_forecast(ks.account_id, reading)? {
+            let mut fields = json!({"bytesPerDay": forecast.bytes_per_day});
+            if let Some(full_by) = forecast.full_by {
+                fields["fullBy"] = json!(full_by);
+            }
+            reply["forecast"] = fields;
+        } else {
+            reply["forecastUnavailable"] = json!("too_few_samples");
+        }
+        Ok(reply)
+    }
+}
