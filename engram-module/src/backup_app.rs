@@ -80,6 +80,8 @@ impl EngramState {
 }
 
 #[cfg(test)]
+mod contract_samples;
+#[cfg(test)]
 mod list_computers_tests;
 #[cfg(test)]
 mod scheduling_tests;
