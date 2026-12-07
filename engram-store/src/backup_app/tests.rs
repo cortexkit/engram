@@ -1,0 +1,565 @@
+use super::*;
+use crate::{
+    tests::{descriptor_at, store, store_dir},
+    ChunkPolicy, GenerationTrigger, MIGRATIONS,
+};
+
+const ACCOUNT: [u8; 16] = [1; 16];
+const FOREIGN: [u8; 16] = [2; 16];
+const DAY: u64 = 86_400_000;
+const WEEK: u64 = 7 * DAY;
+
+fn count(store: &EngramStore, table: &str, account: [u8; 16]) -> u64 {
+    store
+        .inner
+        .with_conn(|conn| {
+            conn.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE account_id=?1"),
+                params![account],
+                |row| get_unsigned(row, 0),
+            )
+        })
+        .unwrap()
+}
+
+fn answer() -> BackupRequestAnswer {
+    BackupRequestAnswer {
+        params_hash: [9; 32],
+        answer: b"answer".to_vec(),
+    }
+}
+
+fn job(n: u8, at: u64) -> BackupJob {
+    BackupJob {
+        job_id: [n; 16],
+        kind: BackupJobKind::Restore,
+        started_at_ms: at,
+        status: b"planning".to_vec(),
+    }
+}
+
+fn run(start: u64) -> BackupRun {
+    BackupRun {
+        started_at_ms: start,
+        ended_at_ms: start + 1,
+        trigger: BackupRunTrigger::Capture(GenerationTrigger::Manual),
+        outcome: BackupRunOutcome::Published,
+        generation: Some(1),
+        bytes_uploaded: 42,
+        objects_uploaded: 3,
+        code: None,
+        reason: None,
+    }
+}
+
+fn capture(store: &EngramStore, byte: u8, trigger: Option<GenerationTrigger>) -> u64 {
+    let reservation = store.reserve_generation().unwrap();
+    match trigger {
+        Some(trigger) => store.record_generation_with_trigger(
+            reservation,
+            [byte; 16],
+            [byte; 32],
+            [byte; 16],
+            0,
+            ChunkPolicy::ContentDefined,
+            1,
+            50,
+            &[],
+            None,
+            Some(trigger),
+        ),
+        None => store.record_generation_full(
+            reservation,
+            [byte; 16],
+            [byte; 32],
+            [byte; 16],
+            0,
+            ChunkPolicy::ContentDefined,
+            1,
+            50,
+            &[],
+            None,
+        ),
+    }
+    .unwrap()
+}
+
+#[test]
+fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
+    let original = store_dir();
+    let copy = store_dir();
+    let original_descriptor = descriptor_at(&original);
+    let copy_descriptor = descriptor_at(&copy);
+    let previous_chain = &MIGRATIONS[..MIGRATIONS.iter().position(|m| m.version == 77).unwrap()];
+    let previous = EngramStore::open_with_chain(&original_descriptor, previous_chain).unwrap();
+    assert_eq!(previous.schema_head().unwrap(), 76);
+    assert_eq!(capture(&previous, 1, None), 1);
+    let first = previous.generation(Some(1)).unwrap().unwrap();
+    drop(previous);
+
+    let source = Connection::open(original.join("store.db")).unwrap();
+    let mut snapshot = Connection::open(copy.join("store.db")).unwrap();
+    rusqlite::backup::Backup::new(&source, &mut snapshot)
+        .unwrap()
+        .run_to_completion(64, std::time::Duration::from_millis(1), None)
+        .unwrap();
+    drop(snapshot);
+    drop(source);
+
+    let migrated = EngramStore::open(&copy_descriptor).unwrap();
+    assert_eq!(migrated.schema_head().unwrap(), 77);
+    assert_eq!(
+        migrated.generation_with_trigger(1).unwrap(),
+        Some((first.clone(), None))
+    );
+    assert_eq!(migrated.generation_with_trigger(2).unwrap(), None);
+    assert_eq!(capture(&migrated, 2, Some(GenerationTrigger::Scheduled)), 2);
+    assert_eq!(capture(&migrated, 3, Some(GenerationTrigger::Manual)), 3);
+    drop(migrated);
+
+    let previous = EngramStore::open_with_chain(&copy_descriptor, previous_chain).unwrap();
+    assert_eq!(
+        previous.schema_head().unwrap(),
+        77,
+        "reopen must not downgrade the schema"
+    );
+    assert_eq!(previous.generation(Some(1)).unwrap(), Some(first));
+    assert_eq!(
+        previous.generation(Some(2)).unwrap().unwrap().staged_bytes,
+        50
+    );
+    assert_eq!(capture(&previous, 4, None), 4);
+    drop(previous);
+
+    let reopened = EngramStore::open(&copy_descriptor).unwrap();
+    for (seq, expected) in [
+        (2, Some(GenerationTrigger::Scheduled)),
+        (3, Some(GenerationTrigger::Manual)),
+        (4, None),
+    ] {
+        assert_eq!(
+            reopened.generation_with_trigger(seq).unwrap().unwrap().1,
+            expected
+        );
+    }
+}
+
+#[test]
+fn usage_keeps_latest_read_of_each_day_and_at_most_ninety_days() {
+    let (_dir, store) = store();
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            for day in 0..=90 {
+                tx.record_usage_sample(BackupUsageSample {
+                    read_at_ms: day * DAY,
+                    used_bytes: day,
+                })?;
+            }
+            for (elapsed, used_bytes) in [(100, 1000), (50, 500)] {
+                tx.record_usage_sample(BackupUsageSample {
+                    read_at_ms: 90 * DAY + elapsed,
+                    used_bytes,
+                })?;
+            }
+            // A delayed write for the day that just aged out must not grow the table.
+            tx.record_usage_sample(BackupUsageSample {
+                read_at_ms: 0,
+                used_bytes: 0,
+            })
+        })
+        .unwrap();
+    assert_eq!(count(&store, "backup_usage_samples", ACCOUNT), 90);
+    let rows = store.backup_usage_samples(ACCOUNT, 90 * DAY + 100).unwrap();
+    assert_eq!(rows.len(), 90);
+    assert_eq!(rows.first().unwrap().read_at_ms, DAY);
+    assert_eq!(rows.last().unwrap().used_bytes, 1000);
+    assert!(store
+        .backup_usage_samples(ACCOUNT, 180 * DAY)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .backup_usage_samples(FOREIGN, 90 * DAY + 100)
+        .unwrap()
+        .is_empty());
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.record_usage_sample(BackupUsageSample {
+                read_at_ms: 180 * DAY,
+                used_bytes: 180,
+            })
+        })
+        .unwrap();
+    assert_eq!(count(&store, "backup_usage_samples", ACCOUNT), 1);
+}
+
+#[test]
+fn keys_are_immutable_scoped_capped_and_expire_at_seven_days() {
+    let (_dir, store) = store();
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            for n in 0..1001 {
+                tx.record_request_answer("restore.start", &n.to_string(), &answer(), 0)?;
+            }
+            tx.record_request_answer("export.start", "1000", &answer(), 1)
+        })
+        .unwrap();
+    assert_eq!(count(&store, "request_keys", ACCOUNT), 1_000);
+    assert_eq!(
+        store
+            .backup_request_answer(ACCOUNT, "restore.start", "1", 1)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .backup_request_answer(ACCOUNT, "restore.start", "1000", WEEK - 1)
+            .unwrap(),
+        Some(answer())
+    );
+    assert_eq!(
+        store
+            .backup_request_answer(ACCOUNT, "restore.start", "1000", WEEK)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .backup_request_answer(FOREIGN, "restore.start", "1000", 1)
+            .unwrap(),
+        None
+    );
+    let replacement = BackupRequestAnswer {
+        params_hash: [8; 32],
+        answer: b"new answer".to_vec(),
+    };
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.record_request_answer("restore.start", "1000", &replacement, WEEK)?;
+            assert_eq!(
+                tx.request_answer("restore.start", "1000", WEEK)?,
+                Some(replacement.clone())
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count(&store, "request_keys", ACCOUNT), 2);
+    assert_eq!(
+        store
+            .backup_request_answer(ACCOUNT, "export.start", "1000", WEEK)
+            .unwrap(),
+        Some(answer())
+    );
+}
+
+#[test]
+fn job_and_key_commit_together_and_a_duplicate_cannot_leave_a_second_job() {
+    let (dir, store) = store();
+    assert!(matches!(
+        store.with_backup_app_write(ACCOUNT, |tx| {
+            tx.insert_job(&job(1, 10), 10)?;
+            tx.record_request_answer("restore.start", "key", &answer(), 10)?;
+            Err::<(), _>(EngramStoreError::InvalidData("test abort".into()))
+        }),
+        Err(EngramStoreError::InvalidData(_))
+    ));
+    assert_eq!(count(&store, "backup_jobs", ACCOUNT), 0);
+    assert_eq!(count(&store, "request_keys", ACCOUNT), 0);
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.insert_job(&job(1, 10), 10)?;
+            tx.record_request_answer("restore.start", "key", &answer(), 10)
+        })
+        .unwrap();
+    drop(store);
+
+    let store = EngramStore::open(&descriptor_at(&dir)).unwrap();
+    assert!(matches!(
+        store.with_backup_app_write(ACCOUNT, |tx| {
+            tx.insert_job(&job(2, 20), 20)?;
+            tx.record_request_answer(
+                "restore.start",
+                "key",
+                &BackupRequestAnswer {
+                    params_hash: [7; 32],
+                    answer: b"attempted replacement".to_vec(),
+                },
+                20,
+            )
+        }),
+        Err(EngramStoreError::Conflict(crate::StoreConflict {
+            reason: "request_key_already_recorded"
+        }))
+    ));
+    assert_eq!(store.backup_jobs(ACCOUNT, 20).unwrap(), [job(1, 10)]);
+    assert_eq!(
+        store
+            .backup_request_answer(ACCOUNT, "restore.start", "key", 20)
+            .unwrap(),
+        Some(answer())
+    );
+}
+
+#[test]
+fn jobs_keep_twenty_and_expired_jobs_are_not_revived_by_progress() {
+    let (_dir, store) = store();
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            for n in 0..21 {
+                tx.insert_job(&job(n, 1), 1)?;
+            }
+            assert!(tx.update_job_status([20; 16], b"done", 2)?);
+            Ok(())
+        })
+        .unwrap();
+    let rows = store.backup_jobs(ACCOUNT, 2).unwrap();
+    assert_eq!(rows.len(), 20);
+    assert_eq!(rows.first().unwrap().job_id, [20; 16]);
+    assert_eq!(rows.last().unwrap().job_id, [1; 16]);
+    assert_eq!(
+        store
+            .backup_job(ACCOUNT, [20; 16], WEEK)
+            .unwrap()
+            .unwrap()
+            .status,
+        b"done"
+    );
+    assert!(store.backup_jobs(ACCOUNT, WEEK + 1).unwrap().is_empty());
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            assert!(!tx.update_job_status([20; 16], b"still done", WEEK + 1)?);
+            tx.insert_job(&job(21, WEEK + 1), WEEK + 1)
+        })
+        .unwrap();
+    assert_eq!(count(&store, "backup_jobs", ACCOUNT), 1);
+    assert_eq!(store.backup_job(ACCOUNT, [20; 16], WEEK + 1).unwrap(), None);
+}
+
+#[test]
+fn history_caps_at_one_hundred_and_uses_a_stable_position() {
+    let (_dir, store) = store();
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            for generation in 1..=101 {
+                tx.record_run(&BackupRun {
+                    generation: Some(generation),
+                    ..run(100)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count(&store, "backup_run_history", ACCOUNT), 100);
+    let rows = store.backup_run_history(ACCOUNT, None, 100).unwrap();
+    assert_eq!(rows.first().unwrap().run.generation, Some(101));
+    assert_eq!(rows.last().unwrap().run.generation, Some(2));
+    let boundary = store.backup_run_history(ACCOUNT, None, 1).unwrap()[0].position();
+    store
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM backup_run_history WHERE id=?1",
+                params![sql_u64(boundary.id)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .backup_run_history(ACCOUNT, Some(boundary), 1)
+            .unwrap()[0]
+            .run
+            .generation,
+        Some(100)
+    );
+    assert!(store
+        .backup_run_history(FOREIGN, Some(boundary), 1)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn consecutive_identical_skips_extend_one_row_but_retry_has_its_own_row() {
+    let (_dir, store) = store();
+    let skip = BackupRun {
+        trigger: BackupRunTrigger::Skipped,
+        outcome: BackupRunOutcome::Skipped,
+        generation: None,
+        bytes_uploaded: 0,
+        objects_uploaded: 0,
+        code: Some("not_ready".into()),
+        reason: Some("Not ready".into()),
+        ..run(1)
+    };
+    let staged = BackupRun {
+        outcome: BackupRunOutcome::Staged,
+        ..run(5)
+    };
+    let retry = BackupRun {
+        trigger: BackupRunTrigger::Retry,
+        ..run(7)
+    };
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.record_run(&skip)?;
+            tx.record_run(&BackupRun {
+                started_at_ms: 3,
+                ended_at_ms: 4,
+                ..skip.clone()
+            })?;
+            tx.record_run(&staged)?;
+            tx.record_run(&retry)
+        })
+        .unwrap();
+    let runs = store.backup_run_history(ACCOUNT, None, 100).unwrap();
+    assert_eq!(
+        runs.into_iter().map(|row| row.run).collect::<Vec<_>>(),
+        [
+            retry,
+            staged,
+            BackupRun {
+                ended_at_ms: 4,
+                ..skip
+            }
+        ]
+    );
+}
+
+#[test]
+fn pause_and_recovery_code_records_update_in_place_and_pause_expires() {
+    let (dir, store) = store();
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.put_pause(BackupPause {
+                started_at_ms: 10,
+                until_at_ms: Some(20),
+            })?;
+            tx.put_pause(BackupPause {
+                started_at_ms: 11,
+                until_at_ms: Some(30),
+            })?;
+            assert!(!tx.clear_expired_pause(20)?);
+            tx.record_recovery_code_set_at(12)?;
+            tx.record_recovery_code_set_at(13)
+        })
+        .unwrap();
+    drop(store);
+    let store = EngramStore::open(&descriptor_at(&dir)).unwrap();
+    assert_eq!(count(&store, "backup_pause", ACCOUNT), 1);
+    assert_eq!(count(&store, "recovery_code_record", ACCOUNT), 1);
+    assert_eq!(
+        store.backup_pause(ACCOUNT, 29).unwrap(),
+        Some(BackupPause {
+            started_at_ms: 10,
+            until_at_ms: Some(30)
+        })
+    );
+    assert_eq!(store.backup_pause(ACCOUNT, 30).unwrap(), None);
+    assert_eq!(store.backup_pause(FOREIGN, 29).unwrap(), None);
+    assert_eq!(store.recovery_code_set_at(ACCOUNT).unwrap(), Some(13));
+    assert_eq!(store.recovery_code_set_at(FOREIGN).unwrap(), None);
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            assert!(tx.clear_expired_pause(30)?);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count(&store, "backup_pause", ACCOUNT), 0);
+}
+
+#[test]
+fn account_adoption_prunes_every_foreign_table_and_unenroll_clears_the_rest() {
+    let (_dir, store) = store();
+    // Keep an independent inventory so omitting a table from the pruner fails.
+    let tables = [
+        "backup_usage_samples",
+        "request_keys",
+        "backup_jobs",
+        "backup_run_history",
+        "backup_pause",
+        "recovery_code_record",
+    ];
+    for account in [ACCOUNT, FOREIGN] {
+        store
+            .with_backup_app_write(account, |tx| {
+                tx.record_usage_sample(BackupUsageSample {
+                    read_at_ms: 11,
+                    used_bytes: 20,
+                })?;
+                tx.record_request_answer("restore.start", "key", &answer(), 11)?;
+                tx.insert_job(&job(1, 11), 11)?;
+                tx.record_run(&run(11))?;
+                tx.put_pause(BackupPause {
+                    started_at_ms: 11,
+                    until_at_ms: None,
+                })?;
+                tx.record_recovery_code_set_at(11)
+            })
+            .unwrap();
+        for table in tables {
+            assert_eq!(count(&store, table, account), 1, "{table} not seeded");
+        }
+    }
+    store.prune_backup_app_accounts(ACCOUNT).unwrap();
+    for table in tables {
+        assert_eq!(
+            count(&store, table, FOREIGN),
+            0,
+            "{table} leaked across enrollment"
+        );
+        assert_eq!(
+            count(&store, table, ACCOUNT),
+            1,
+            "{table} lost adopted data"
+        );
+    }
+    let old = store.enrollment_scope().unwrap();
+    store.clear_for_unenroll().unwrap();
+    assert!(matches!(
+        old.with_backup_app_write(ACCOUNT, |tx| tx.record_recovery_code_set_at(22)),
+        Err(EngramStoreError::Conflict(crate::StoreConflict {
+            reason: "enrollment_changed"
+        }))
+    ));
+    for table in tables {
+        assert_eq!(
+            count(&store, table, ACCOUNT),
+            0,
+            "{table} survived unenrollment"
+        );
+    }
+}
+
+#[test]
+fn same_account_backup_wipe_clears_usage_and_history_but_keeps_account_state() {
+    let (_dir, store) = store();
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.record_usage_sample(BackupUsageSample {
+                read_at_ms: 11,
+                used_bytes: 20,
+            })?;
+            tx.record_request_answer("restore.start", "key", &answer(), 11)?;
+            tx.insert_job(&job(1, 11), 11)?;
+            tx.record_run(&run(11))?;
+            tx.put_pause(BackupPause {
+                started_at_ms: 11,
+                until_at_ms: None,
+            })?;
+            tx.record_recovery_code_set_at(11)
+        })
+        .unwrap();
+    store.wipe_backup_plane().unwrap();
+    assert!(store.backup_usage_samples(ACCOUNT, 11).unwrap().is_empty());
+    assert!(store
+        .backup_run_history(ACCOUNT, None, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .backup_request_answer(ACCOUNT, "restore.start", "key", 11)
+            .unwrap(),
+        Some(answer())
+    );
+    assert_eq!(store.backup_jobs(ACCOUNT, 11).unwrap(), [job(1, 11)]);
+    assert!(store.backup_pause(ACCOUNT, 11).unwrap().is_some());
+    assert_eq!(store.recovery_code_set_at(ACCOUNT).unwrap(), Some(11));
+}
