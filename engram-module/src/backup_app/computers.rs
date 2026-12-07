@@ -74,6 +74,7 @@ fn system_name() -> Option<String> {
     let name = {
         let read = |command: &str, args: &[&str]| {
             let output = std::process::Command::new(command)
+                .env_clear()
                 .args(args)
                 .output()
                 .ok()?;
