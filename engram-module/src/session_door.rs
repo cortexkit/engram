@@ -402,6 +402,12 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
+        code: crate::hub_cut_jobs::MOVE_TOO_LARGE,
+        methods: &[CUT_SEAL],
+        meaning: "The hub move exceeds the entire store's capacity; `detail.sizeBytes` is the estimated storage size and `detail.limitBytes` is the cap.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
         code: "cut_item_duplicate",
         methods: &[CUT_SEAL],
         meaning: "The items repeat a container and stream pair; list each pair once.",

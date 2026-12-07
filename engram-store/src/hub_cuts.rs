@@ -615,7 +615,11 @@ impl EngramStore {
     }
 }
 
-use engram_core::{cut::CutItem, session_index::RunningSha256};
+use engram_core::{
+    cut::CutItem,
+    hub_cut::{CutIdentity, Manifest, ManifestItem, Midstate},
+    session_index::RunningSha256,
+};
 
 /// A held source range: its floor and the SHA-256 midstate there, the
 /// `(seq, end)` boundary of every record above the floor, and, for a page
@@ -630,6 +634,26 @@ pub struct HubSourceRange {
     pub records: Vec<(u64, u64)>,
     pub seq_head: u64,
     pub bytes: Vec<u8>,
+}
+
+impl HubSourceRange {
+    pub fn into_manifest_item(self, index: usize, item: &CutItem) -> ManifestItem {
+        ManifestItem {
+            digest: item.digest,
+            end_offset: item.end_offset,
+            floor: self.floor,
+            index,
+            midstate: Midstate {
+                chaining: self.chaining,
+                tail: self.tail,
+            },
+            plain_length: item.end_offset - self.floor,
+            records: self.records,
+            seq_head: self.seq_head,
+            session_ref: item.session_ref,
+            stream: item.stream.clone(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1127,6 +1151,15 @@ fn whole_containers(
     Ok(true)
 }
 
+fn stream_end(conn: &rusqlite::Connection, item: &CutItem) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+        params![item.session_ref, item.stream],
+        |r| get_unsigned(r, 0),
+    )
+    .optional()
+}
+
 enum SealDestination<'a> {
     Cloud,
     Hub([u8; 16]),
@@ -1167,6 +1200,51 @@ impl EngramStore {
         receiver: [u8; 16],
     ) -> Result<SealSessionCut, EngramStoreError> {
         self.seal_cut_on_route(id, items, author, Some(receiver))
+    }
+
+    /// Estimate storage before the seal's retained-payload walk. Use one read
+    /// snapshot for floors, heads and record boundaries. An incomplete or stale
+    /// request has no estimate; the ordinary seal checks report its refusal.
+    pub fn estimate_hub_move(
+        &self,
+        identity: CutIdentity,
+        items: &[CutItem],
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_read(|conn| {
+                let sessions: BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
+                if !whole_containers(conn, items, &sessions)? {
+                    return Ok(None);
+                }
+                let mut heads = BTreeMap::new();
+                for session in sessions {
+                    let head: u64 =
+                        conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| {
+                            get_unsigned(r, 0)
+                        })?;
+                    heads.insert(session, head);
+                }
+                let mut sorted: Vec<_> = items.iter().collect();
+                sorted.sort_by(|a, b| (a.session_ref, &a.stream).cmp(&(b.session_ref, &b.stream)));
+                let mut indexed = Vec::with_capacity(items.len());
+                for (index, item) in sorted.into_iter().enumerate() {
+                    if stream_end(conn, item)?.unwrap_or(0) != item.end_offset {
+                        return Ok(None);
+                    }
+                    let Some(range) =
+                        index_source_range(conn, item, heads[&item.session_ref], None)?
+                    else {
+                        return Ok(None);
+                    };
+                    indexed.push(range.into_manifest_item(index, item));
+                }
+                let manifest = Manifest::new(identity, indexed);
+                Ok(manifest
+                    .encode()
+                    .ok()
+                    .map(|encoded| manifest.estimated_store_bytes(encoded.len() as u64)))
+            })
+            .map_err(Into::into)
     }
 
     pub(crate) fn seal_cut_on_route(
@@ -1325,7 +1403,7 @@ impl EngramStore {
                 }
             }
             for item in items {
-                let end: Option<u64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| get_unsigned(r, 0)).optional()?;
+                let end = stream_end(conn, item)?;
                 let fail = |code: &str| refused(CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end });
                 if end.is_none() && (!hub_route || item.end_offset != 0) {
                     return fail("cut_item_unknown");

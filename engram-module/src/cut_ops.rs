@@ -2,7 +2,10 @@
 
 use crate::session_door::{invalid_field, unknown_method};
 use crate::{hub_cut_jobs, EngramState};
-use engram_core::cut::{self, CutItem};
+use engram_core::{
+    cut::{self, CutItem},
+    hub_cut::CutIdentity,
+};
 use engram_store::{archives::SessionCutKind, CutOutcome, CutRow, EngramStore, HubTakeoverPhase};
 use serde_json::{json, Value};
 
@@ -290,6 +293,19 @@ fn seal(
     }
     // Hold the session lanes so idle release cannot race the reservation.
     with_cut_lanes(state, &items, || {
+        let identity = CutIdentity {
+            author_box: author,
+            cut_id: id,
+            receiver_box: receiver,
+        };
+        let limit = state.hub_cuts.seal_size_limit();
+        if let Some(size) = store
+            .estimate_hub_move(identity, &items)
+            .map_err(storage)?
+            .filter(|&size| size > limit)
+        {
+            return Err(move_too_large(size, limit));
+        }
         let sealed = store
             .seal_hub_session_cut(id, &items, author, receiver)
             .map_err(storage)?;
@@ -297,6 +313,24 @@ fn seal(
             state.hub_cuts.wake_uploads();
         }
         seal_reply(store, sealed)
+    })
+}
+
+fn move_too_large(size: u64, limit: u64) -> Value {
+    let size_gb = size as f64 / 1_000_000_000.0;
+    let limit_gb = limit as f64 / 1_000_000_000.0;
+    // Keep the usual sentence short without rounding a close refusal to
+    // identical displayed values.
+    let precision = if format!("{size_gb:.2}") == format!("{limit_gb:.2}") {
+        9
+    } else {
+        2
+    };
+    json!({
+        "error": hub_cut_jobs::MOVE_TOO_LARGE,
+        "message": format!("This agent's history is too large to move through the hub ({size_gb:.precision$} GB, limit {limit_gb:.precision$} GB)."),
+        "sizeBytes": size,
+        "limitBytes": limit,
     })
 }
 

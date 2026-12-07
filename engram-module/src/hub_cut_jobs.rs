@@ -6,8 +6,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+use engram_core::cut::CutItem;
 use engram_core::{
-    cut::{self, CutItem},
+    cut,
     hub_cut::{
         self, CutIdentity, FrameSealer, Manifest, ManifestItem, Midstate, ObjectIndex,
         FRAME_PLAIN_LEN, FRAME_WIRE_LEN,
@@ -27,6 +29,10 @@ use crate::{
 };
 
 const STEP_UNAVAILABLE: &str = "hub_cut_step_unavailable";
+pub(crate) const MOVE_TOO_LARGE: &str = "hub_move_too_large";
+// The provisioned byte cap for the hub's OBJ_cuts object store. Upload also
+// checks the live stream config in case its limit is different.
+pub(crate) const CUTS_STORE_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const ACTIVE_POLL: Duration = Duration::from_secs(1);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 type DoorResult<T> = Result<T, Value>;
@@ -41,6 +47,8 @@ pub(crate) mod takeover;
 
 #[derive(Default)]
 pub(crate) struct Runtime {
+    #[cfg(test)]
+    pub(crate) seal_size_limit: Option<u64>,
     // Closing a cut must know whether the uploader can still publish to it.
     // Neither holds this lock while waiting on the network.
     uploading: Mutex<Option<[u8; 16]>>,
@@ -58,6 +66,14 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn seal_size_limit(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(limit) = self.seal_size_limit {
+            return limit;
+        }
+        CUTS_STORE_CAP_BYTES
+    }
+
     pub(crate) fn wake_uploads(&self) {
         self.upload_wake.notify_one();
     }
@@ -198,6 +214,9 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
                 "state":cut.upload_state,"objects":cut.objects,"objectCount":cut.object_count,"bytes":cut.bytes
             }});
             if let Some(code) = cut.failure_code {
+                if code == MOVE_TOO_LARGE {
+                    value["upload"]["code"] = json!(code);
+                }
                 value["failure"] = json!({"code":code});
             }
             value
@@ -367,46 +386,16 @@ fn gate(open: bool) -> UploadResult<()> {
     }
 }
 
-fn estimate(plain: u64) -> u64 {
-    const FRAME_OVERHEAD: u64 = (FRAME_WIRE_LEN - FRAME_PLAIN_LEN) as u64;
-    const MESSAGE_ALLOWANCE: u64 = 128;
-    const METADATA_ALLOWANCE: u64 = 1024;
-    let frames = plain.div_ceil(FRAME_PLAIN_LEN as u64).max(1);
-    plain
-        .saturating_add(frames.saturating_mul(FRAME_OVERHEAD + MESSAGE_ALLOWANCE))
-        .saturating_add(METADATA_ALLOWANCE)
-}
-
 fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<ManifestItem>> {
     let items = cut::decode_items(&row.items).map_err(|_| UploadStop::Failed("unavailable"))?;
     items
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let CutItem {
-                digest,
-                end_offset,
-                session_ref,
-                stream,
-            } = item;
             let range = store
                 .verify_hub_source_range(row, item)?
                 .ok_or(UploadStop::Failed("cut_range_not_local"))?;
-            Ok(ManifestItem {
-                digest: *digest,
-                end_offset: *end_offset,
-                floor: range.floor,
-                index,
-                midstate: Midstate {
-                    chaining: range.chaining,
-                    tail: range.tail,
-                },
-                plain_length: end_offset - range.floor,
-                records: range.records,
-                seq_head: range.seq_head,
-                session_ref: *session_ref,
-                stream: stream.clone(),
-            })
+            Ok(range.into_manifest_item(index, item))
         })
         .collect()
 }
@@ -474,18 +463,19 @@ async fn upload(
     // Every length here comes from the record index (`end_offset - floor`)
     // and the manifest encoding, so a cut that cannot fit is refused before
     // any payload is read.
-    let estimate = manifest
-        .items
-        .iter()
-        .fold(estimate(plaintext.len() as u64), |sum, item| {
-            sum.saturating_add(estimate(item.plain_length))
-        });
+    let estimate = manifest.estimated_store_bytes(plaintext.len() as u64);
     let hub = access.objects().await?;
     gate(store.hub_source_upload_pending(id)?)?;
     let info = hub.stream_info().await?;
     gate(store.hub_source_upload_pending(id)?)?;
-    if info.max_bytes > 0 && info.bytes_used.saturating_add(estimate) > info.max_bytes as u64 {
-        return Err(UploadStop::Failed("cut_store_full"));
+    if info.max_bytes > 0 {
+        let limit = info.max_bytes as u64;
+        if estimate > limit {
+            return Err(UploadStop::Failed(MOVE_TOO_LARGE));
+        }
+        if info.bytes_used.saturating_add(estimate) > limit {
+            return Err(UploadStop::Failed("cut_store_full"));
+        }
     }
     let generate_key =
         || hub_cut::generate_content_key().map_err(|_| UploadStop::Failed("unavailable"));

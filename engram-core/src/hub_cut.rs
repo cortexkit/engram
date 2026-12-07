@@ -503,6 +503,27 @@ impl Manifest {
         serde_json::to_vec(self).map_err(|_| Error::VerifyFailed)
     }
 
+    /// Estimate JetStream storage for the encoded manifest and every stream object.
+    pub fn estimated_store_bytes(&self, manifest_len: u64) -> u64 {
+        fn object_bytes(plain: u64) -> u64 {
+            // JetStream counts the chunk subject and message bookkeeping as well
+            // as its encrypted payload. ObjectStore also writes one metadata
+            // message per object. Leave room for both in the stream's byte cap.
+            const MESSAGE_ALLOWANCE: u64 = 128;
+            const METADATA_ALLOWANCE: u64 = 1024;
+            let frames = plain.div_ceil(FRAME_PLAIN_LEN as u64).max(1);
+            plain
+                .saturating_add(frames.saturating_mul(FRAME_OVERHEAD as u64 + MESSAGE_ALLOWANCE))
+                .saturating_add(METADATA_ALLOWANCE)
+        }
+
+        self.items
+            .iter()
+            .fold(object_bytes(manifest_len), |sum, item| {
+                sum.saturating_add(object_bytes(item.plain_length))
+            })
+    }
+
     /// Check the plaintext against the expected hash before interpreting any
     /// manifest field. The caller takes that hash from the signed move message,
     /// which is what makes the manifest tamper-evident.

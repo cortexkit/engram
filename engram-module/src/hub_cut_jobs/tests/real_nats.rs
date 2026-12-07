@@ -299,6 +299,39 @@ async fn many_one_byte_streams_fit_in_a_partly_filled_hub() {
     assert!(stock.info(old_name).await.is_ok());
 }
 
+#[tokio::test]
+async fn a_move_that_fits_gets_store_full_until_other_objects_are_removed() {
+    let (federation, client, mut stream) = ready().await;
+    let access = NatsAccess(NatsHubObjects::direct(client));
+    let stock = federation.admin.get_object_store("cuts").await.unwrap();
+    let other_name = "e0131122223333444455556666777700/0";
+    stock
+        .put(other_name, &mut [0_u8; 8 * 1024].as_slice())
+        .await
+        .unwrap();
+    let mut config = cuts_config();
+    config.max_bytes = stream.info().await.unwrap().state.bytes as i64 + 1024;
+    federation.admin.update_stream(config).await.unwrap();
+
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let items = [append(store, A, b"payload")];
+    assert_eq!(seal(&state, ID, &items).unwrap()["state"], "pending");
+    let mut driver = Driver::default();
+    driver.tick(store, &access).await.unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["upload"]["state"], "failed", "{status}");
+    assert_eq!(status["upload"]["bytes"], 0, "{status}");
+    assert_eq!(status["failure"]["code"], "cut_store_full", "{status}");
+
+    abort_source(&state, store, ID).unwrap();
+    stock.delete(other_name).await.unwrap();
+    let retry = [5; 16];
+    assert_eq!(seal(&state, retry, &items).unwrap()["state"], "pending");
+    driver.tick(store, &access).await.unwrap();
+    assert_eq!(source_status(store, retry).unwrap()["state"], "sealed");
+}
+
 #[derive(Clone, Copy)]
 enum Interrupt {
     DiscardNew,

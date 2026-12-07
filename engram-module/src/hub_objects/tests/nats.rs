@@ -125,7 +125,7 @@ async fn stock_and_engram_object_stores_interoperate_under_the_pinned_grant() {
     assert_eq!(adapter.info(STOCK_NAME).await.unwrap(), object.meta);
     assert_eq!(
         adapter.stream_info().await.unwrap().max_bytes,
-        4 * 1024 * 1024 * 1024
+        crate::hub_cut_jobs::CUTS_STORE_CAP_BYTES as i64
     );
 
     adapter.delete(NAME, &meta.token).await.unwrap();
