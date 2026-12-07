@@ -1147,6 +1147,7 @@ fn restore_journal_plan_bytes_are_linear_in_entry_count() {
         }
         let plan_bytes = serde_json::to_vec(&detail).unwrap().len() as u64;
         let mut journal = StoreJournal {
+            job: None,
             store: &store,
             restore_id: [42; 16],
             detail,
@@ -1212,6 +1213,7 @@ fn restore_journal_preparation_evidence_survives_reopen_and_progress() {
         original_absent: false,
     };
     let mut journal = StoreJournal {
+        job: None,
         store: &store,
         restore_id: id,
         detail,
@@ -1277,6 +1279,7 @@ fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
     }];
     store.delete_restore_run(id).unwrap();
     let mut journal = StoreJournal {
+        job: None,
         store: &store,
         restore_id: id,
         detail,
@@ -1333,6 +1336,7 @@ fn seed_shared_startup_restore(
     detail.consented_plan = plan;
     store.delete_restore_run(restore_id).unwrap();
     let mut journal = StoreJournal {
+        job: None,
         store,
         restore_id,
         detail,
@@ -2201,6 +2205,7 @@ fn store_journal_read_failure_is_not_an_empty_success() {
     )
     .unwrap();
     let journal = StoreJournal {
+        job: None,
         store: &store,
         restore_id,
         detail,
@@ -3095,6 +3100,7 @@ fn startup_retires_readonly_original_and_restored_trees() {
         };
         store.delete_restore_run(id).unwrap();
         let mut journal = StoreJournal {
+            job: None,
             store: &store,
             restore_id: id,
             detail,

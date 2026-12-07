@@ -27,7 +27,12 @@ struct Watch {
 pub(crate) struct Watches(Mutex<HashMap<Key, Watch>>);
 
 impl Watches {
-    fn register(&self, key: Key, token: Arc<CancellationToken>, stream: Arc<str>) -> bool {
+    pub(crate) fn register(
+        &self,
+        key: Key,
+        token: Arc<CancellationToken>,
+        stream: Arc<str>,
+    ) -> bool {
         let mut watches = self.0.lock().unwrap();
         if let std::collections::hash_map::Entry::Vacant(entry) = watches.entry(key) {
             entry.insert(Watch { token, stream });
@@ -37,7 +42,7 @@ impl Watches {
         }
     }
 
-    fn finish(&self, key: Key, token: &Arc<CancellationToken>) {
+    pub(crate) fn finish(&self, key: Key, token: &Arc<CancellationToken>) {
         let mut watches = self.0.lock().unwrap();
         if watches
             .get(&key)
@@ -97,8 +102,12 @@ pub(crate) fn is_request(frame: &Frame) -> bool {
         _params: Option<serde::de::IgnoredAny>,
     }
 
-    serde_json::from_slice::<MethodOnly<'_>>(&frame.body)
-        .is_ok_and(|request| request.method == session_door::OFFSETS_WATCH)
+    serde_json::from_slice::<MethodOnly<'_>>(&frame.body).is_ok_and(|request| {
+        matches!(
+            request.method.as_ref(),
+            session_door::OFFSETS_WATCH | crate::backup_app::jobs::WATCH
+        )
+    })
 }
 
 #[cfg(test)]
@@ -152,7 +161,7 @@ fn storage(error: impl std::fmt::Display) -> Value {
     json!({"error":"unavailable","message":error.to_string()})
 }
 
-async fn emit(
+pub(crate) async fn emit(
     writer: &mpsc::Sender<Frame>,
     request: &Frame,
     ty: FrameType,

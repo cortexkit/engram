@@ -415,6 +415,25 @@ impl EngramState {
         Some(("restore_recovery_pending".into(), format!("{count} restore runs need recovery before backups can run; restore ids: {ids}{}; inspect the journal and restart after repair", if count > failures.len() { " (additional ids omitted)" } else { "" })))
     }
 
+    pub(crate) fn job_recovery_refusal(&self, id: [u8; 16]) -> Option<(String, String)> {
+        let id = hex16(&id);
+        if let Some(ambiguity) = self
+            .restore_recovery_ambiguities
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|ambiguity| ambiguity.restore_id == id)
+        {
+            return Some(ambiguity.refusal());
+        }
+        self.restore_recovery_failures
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(restore_id, _)| restore_id == &id)
+            .map(|(_, reason)| ("restore_recovery_pending".into(), reason.clone()))
+    }
+
     pub(crate) fn recovery_request_refusal(&self) -> Option<(String, String)> {
         self.restore_recovery_refusal().or_else(|| {
             // Do not start an internal-service writer while boot is still
@@ -594,6 +613,7 @@ impl EngramState {
                     ),
                 };
                 let mut journal = StoreJournal {
+                    job: None,
                     store,
                     restore_id,
                     detail,

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use engram_core::commit::{DataRef, ObjRef};
 use engram_core::envelope::ObjectType;
 
-use crate::{cloud, hex16, hex_bytes as hex, keystore};
+use crate::{backup_app::jobs::Job, cloud, hex16, hex_bytes as hex, keystore};
 
 /// The enrollment's secret-free state, as `keystore.json` stores it.
 const KEYSTORE_EXPORT_NAME: &str = "keystore.json";
@@ -49,6 +49,8 @@ pub enum WrapperSource {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
+    #[error("export was cancelled")]
+    Cancelled,
     #[error("generation {0} is not present in the local ledger")]
     GenerationNotFound(u64),
     #[error("export directory must be outside module staging")]
@@ -137,6 +139,47 @@ pub fn export_generation(
     generation_seq: u64,
     dir: &Path,
 ) -> Result<ExportResult, ExportError> {
+    export_generation_inner(
+        store,
+        keystore_file,
+        keystore,
+        target,
+        generation_seq,
+        dir,
+        None,
+    )
+}
+
+pub(crate) fn validate_destination(
+    keystore_file: &keystore::KeystoreFile,
+    dir: &Path,
+) -> Result<(), ExportError> {
+    if resolves_inside(dir, &keystore_file.data_dir().join("staging")) {
+        return Err(ExportError::InsideStaging);
+    }
+    if dir.exists() {
+        return Err(ExportError::DirectoryExists(dir.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn export_boundary(job: Option<&Job>) -> Result<(), ExportError> {
+    if job.is_some_and(Job::cancelled) {
+        return Err(ExportError::Cancelled);
+    }
+    Ok(())
+}
+
+pub(crate) fn export_generation_inner(
+    store: &engram_store::EngramStore,
+    keystore_file: &keystore::KeystoreFile,
+    keystore: &keystore::Keystore,
+    target: &impl CloudObjectReader,
+    generation_seq: u64,
+    dir: &Path,
+    job: Option<&Job>,
+) -> Result<ExportResult, ExportError> {
+    export_boundary(job)?;
     let generation = store
         .generation(Some(generation_seq))
         .map_err(|error| {
@@ -151,8 +194,12 @@ pub fn export_generation(
         return Err(ExportError::InsideStaging);
     }
     let wrapper = export_wrapper(keystore, target, &generation)?;
+    export_boundary(job)?;
     let directories_to_flush = create_private_directory(dir)?;
-    let mut unfinished = UnfinishedExport(Some(dir));
+    let mut unfinished = UnfinishedExport {
+        dir: Some(dir),
+        job,
+    };
 
     let staging_dir = staging_root.join(hex16(&generation.pub_id));
     let manifest_name = hex16(&generation.manifest_object_id);
@@ -277,6 +324,9 @@ pub fn export_generation(
                 let plan = ids
                     .iter()
                     .map(|object_id| {
+                        if let Err(error) = export_boundary(job) {
+                            return ObjectRead::Ready(Err(PieceFetchFailed(error.to_string())));
+                        }
                         let path = staging_dir.join(hex16(object_id));
                         match fs::read(&path) {
                             Ok(wire) => ObjectRead::Ready(Ok(Some(wire))),
@@ -291,6 +341,7 @@ pub fn export_generation(
                     })
                     .collect();
                 ordered_cloud_reads(plan, |id| {
+                    export_boundary(job).map_err(|error| PieceFetchFailed(error.to_string()))?;
                     target
                         .get_object(id)
                         .map_err(|error| PieceFetchFailed(format!("cloud read failed: {error:?}")))
@@ -329,9 +380,11 @@ pub fn export_generation(
         dir: &staging_dir,
         keystore,
         target,
+        job,
     };
     for entry in entries {
         for item in entry.items {
+            export_boundary(job)?;
             if let Some(tip) = engram_core::restore::page_map_tip(&item) {
                 let map = engram_core::restore::fetch_page_map(&source, tip).map_err(|error| {
                     ExportError::ManifestInvalid {
@@ -356,6 +409,20 @@ pub fn export_generation(
         }
     }
 
+    if let Some(job) = job {
+        let mut plan: BTreeMap<_, _> = closure
+            .values()
+            .map(|(object, _)| (object.object_id, object.wire_len))
+            .collect();
+        plan.insert(generation.manifest_object_id, manifest_wire.len() as u64);
+        job.satisfied(generation.manifest_object_id);
+        for (id, wire) in &loaded.piece_wires {
+            plan.insert(*id, wire.len() as u64);
+            job.satisfied(*id);
+        }
+        job.plan(plan);
+    }
+
     // The manifest is already in hand; write it directly instead of fetching
     // or copying it again with the payloads.
     write_new_file(&dir.join(&manifest_name), &manifest_wire)?;
@@ -364,6 +431,7 @@ pub fn export_generation(
     let mut piece_objects: u64 = 0;
     let mut piece_bytes: u64 = 0;
     for (object_id, wire) in &loaded.piece_wires {
+        export_boundary(job)?;
         let name = super::hex16(object_id);
         write_new_file(&dir.join(&name), wire)?;
         piece_objects += 1;
@@ -371,6 +439,7 @@ pub fn export_generation(
     }
     let payloads = closure.into_values().collect::<Vec<_>>();
     let copied = copy_payloads(&payloads, &source, dir)?;
+    export_boundary(job)?;
 
     // The state written is that of the keystore that just opened the
     // manifest, so the export can never pair this closure with a keystore
@@ -400,7 +469,11 @@ pub fn export_generation(
     write_new_file(&dir.join(MANIFEST_SHA256_RECORD), record.as_bytes())?;
     confirm_export_directory(&directories_to_flush)?;
 
-    unfinished.0 = None;
+    if job.is_some_and(|job| !job.seal_export()) {
+        return Err(ExportError::Cancelled);
+    }
+
+    unfinished.dir = None;
     Ok(ExportResult {
         objects: copied.objects + piece_objects + 1,
         bytes: copied
@@ -581,6 +654,7 @@ struct ExportSource<'a, T> {
     dir: &'a Path,
     keystore: &'a keystore::Keystore,
     target: &'a T,
+    job: Option<&'a Job>,
 }
 
 struct VerifiedObject {
@@ -596,6 +670,7 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
         object: &ObjRef,
         object_type: ObjectType,
     ) -> Result<Option<VerifiedObject>, std::io::Error> {
+        export_boundary(self.job).map_err(std::io::Error::other)?;
         let name = hex16(&object.object_id);
         let verify = |wire: &[u8]| {
             verify_wire(
@@ -610,6 +685,9 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
         match fs::read(self.dir.join(&name)) {
             Ok(wire) => {
                 if let Some(plaintext) = verify(&wire) {
+                    if let Some(job) = self.job {
+                        job.satisfied(object.object_id);
+                    }
                     return Ok(Some(VerifiedObject { wire, plaintext }));
                 }
                 eprintln!("engram export: staged object {name} failed verification");
@@ -617,9 +695,13 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        export_boundary(self.job).map_err(std::io::Error::other)?;
         match self.target.get_object(&object.object_id) {
             Ok(Some(wire)) => {
                 if let Some(plaintext) = verify(&wire) {
+                    if let Some(job) = self.job {
+                        job.satisfied(object.object_id);
+                    }
                     return Ok(Some(VerifiedObject { wire, plaintext }));
                 }
                 eprintln!("engram export: cloud object {name} failed verification");
@@ -1075,14 +1157,20 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
     engram_core::durability::flush_writer(&file).map_err(|error| io(path, error))
 }
 
-struct UnfinishedExport<'a>(Option<&'a Path>);
+struct UnfinishedExport<'a> {
+    dir: Option<&'a Path>,
+    job: Option<&'a Job>,
+}
 
 impl Drop for UnfinishedExport<'_> {
     fn drop(&mut self) {
         // Only the directory created by this export is removed on failure;
         // pre-existing destinations never acquire this guard.
-        if let Some(dir) = self.0 {
+        if let Some(dir) = self.dir {
             if let Err(error) = fs::remove_dir_all(dir) {
+                if let Some(job) = self.job {
+                    job.export_cleanup_failed();
+                }
                 eprintln!(
                     "engram export: failed to remove incomplete export {}: {error}",
                     dir.display()
@@ -1220,6 +1308,8 @@ mod transport_tests {
             repo_roots_override: std::sync::Mutex::new(Some(Ok(Vec::new()))),
             run_slot: Default::default(),
             active_run: Default::default(),
+            backup_jobs: Default::default(),
+            backup_request_keys: Default::default(),
             unrecovered_restore_runs: Default::default(),
             restore_recovery_failures: Default::default(),
             restore_cleanup_pending: Default::default(),
@@ -1315,6 +1405,7 @@ mod transport_tests {
             .find_map(engram_core::restore::page_map_tip)
             .unwrap();
         let source = ExportSource {
+            job: None,
             dir: staging,
             keystore: &ks,
             target: &Offline,
@@ -1516,6 +1607,7 @@ mod transport_tests {
         let (path, state, _) = fixture();
         let ks = state.enrollment().unwrap();
         let source = ExportSource {
+            job: None,
             dir: &path,
             keystore: &ks,
             target: &Absent,
@@ -1672,6 +1764,7 @@ mod transport_tests {
             .find_map(engram_core::restore::page_map_tip)
             .expect("fixture must contain a PageDb entry");
         let source = ExportSource {
+            job: None,
             dir: &staging,
             keystore: &ks,
             target: &Offline,
@@ -2036,6 +2129,7 @@ mod transport_tests {
                     .find_map(engram_core::restore::page_map_tip)
                     .unwrap();
                 let source = ExportSource {
+                    job: None,
                     dir: &staging,
                     keystore: &ks,
                     target: &Offline,

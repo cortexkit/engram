@@ -2,6 +2,24 @@ use super::*;
 use crate::entry_floors::{FloorPage, FloorView};
 
 impl CloudTarget {
+    pub(crate) fn restore_generation_page(
+        &self,
+        account: &[u8; 16],
+        caller: &[u8; 16],
+        device: &[u8; 16],
+        rank: u64,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let after = engram_core::cloud::rows::generation_key_cursor(device, rank - 1);
+        let token = self.bearer().map_err(AttemptError::into_cloud_error)?;
+        let page = self
+            .read_generations_page(account, caller, Some(&after), token)
+            .map_err(AttemptError::into_cloud_error)?;
+        page.get("rows")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .ok_or_else(|| CloudError::Http("generations page omitted rows".into()))
+    }
+
     /// Management polls spend at most one mint and one generations request.
     pub(crate) fn backup_generation_page(
         &self,

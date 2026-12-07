@@ -400,6 +400,17 @@ pub(crate) async fn handle_management_request(
         )
         .await;
     }
+    use crate::backup_app::jobs;
+    if request.method == jobs::WATCH {
+        return jobs::watch(frame, writer, state, request.params).await;
+    }
+    if jobs::handles(&request.method) {
+        let _in_flight = InFlightOp::track(state, corr, &request.method);
+        return match jobs::handle(state, writer, &frame, &request.method, request.params).await {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(error) => jobs::refuse(writer, &frame, error).await,
+        };
+    }
     if !trusted_desktop
         && request.method.starts_with("archive.")
         && MANAGEMENT_OPS.contains(&request.method.as_str())
@@ -514,6 +525,13 @@ pub(crate) async fn handle_management_request(
 /// exactly these (a test holds the two together), and the unknown-method
 /// refusal lists them.
 pub(crate) const MANAGEMENT_OPS: &[&str] = &[
+    crate::backup_app::jobs::RESTORE_START,
+    crate::backup_app::jobs::RESTORE_STATUS,
+    crate::backup_app::jobs::RESTORE_CANCEL,
+    crate::backup_app::jobs::EXPORT_START,
+    crate::backup_app::jobs::EXPORT_STATUS,
+    crate::backup_app::jobs::EXPORT_CANCEL,
+    crate::backup_app::jobs::WATCH,
     session_door::OFFSETS_WATCH,
     archive::tickets::TICKET_OP,
     archive::ops::LIST_OP,

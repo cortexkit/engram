@@ -204,17 +204,50 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
-        let generation_seq = params["generationSeq"].as_u64().ok_or((
-            "invalid_request".into(),
-            "generationSeq must be an unsigned integer".into(),
-        ))?;
-        let dir = params["dir"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or((
-                "invalid_request".into(),
-                "dir must be a non-empty path".into(),
-            ))?;
+        self.export_generation_inner(params, None)
+    }
+
+    pub(crate) fn validate_export_job(
+        &self,
+        params: &serde_json::Value,
+        ks: &keystore::Keystore,
+    ) -> Result<(), (String, String)> {
+        let (generation_seq, dir) = export_params(params)?;
+        refuse_other_device_generation(
+            params,
+            &ks.device_pseudonym,
+            EXPORT_GENERATION_OP,
+            Some(generation_seq),
+        )?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        export::validate_destination(kf, std::path::Path::new(dir))
+            .map_err(|error| ("export_failed".into(), error.to_string()))?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        if store
+            .generation(Some(generation_seq))
+            .map_err(store_error)?
+            .is_none()
+        {
+            return Err((
+                "export_failed".into(),
+                export::ExportError::GenerationNotFound(generation_seq).to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export_generation_inner(
+        &self,
+        params: &serde_json::Value,
+        job: Option<&crate::backup_app::jobs::Job>,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let (generation_seq, dir) = export_params(params)?;
         let store = self
             .store
             .as_ref()
@@ -226,6 +259,9 @@ impl EngramState {
         let keystore = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        if job.is_some_and(|job| job.account() != keystore.account_id) {
+            return Err(("not_enrolled".into(), "The backup account changed.".into()));
+        }
         refuse_other_device_generation(
             params,
             &keystore.device_pseudonym,
@@ -249,14 +285,26 @@ impl EngramState {
                 return Err(("cloud_credential_failed".into(), format!("{error:?}")));
             }
         }
-        let result = export::export_generation(
-            store,
-            keystore_file,
-            &keystore,
-            &target,
-            generation_seq,
-            std::path::Path::new(dir),
-        )
+        let path = std::path::Path::new(dir);
+        let result = match job {
+            Some(job) => export::export_generation_inner(
+                store,
+                keystore_file,
+                &keystore,
+                &target,
+                generation_seq,
+                path,
+                Some(job),
+            ),
+            None => export::export_generation(
+                store,
+                keystore_file,
+                &keystore,
+                &target,
+                generation_seq,
+                path,
+            ),
+        }
         .map_err(|error| ("export_failed".into(), error.to_string()))?;
         if !result.missing.is_empty() {
             return Err((
@@ -1108,6 +1156,21 @@ impl EngramState {
             },
         }
     }
+}
+
+fn export_params(params: &serde_json::Value) -> Result<(u64, &str), (String, String)> {
+    let generation = params["generationSeq"].as_u64().ok_or((
+        "invalid_request".into(),
+        "generationSeq must be an unsigned integer".into(),
+    ))?;
+    let dir = params["dir"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or((
+            "invalid_request".into(),
+            "dir must be a non-empty path".into(),
+        ))?;
+    Ok((generation, dir))
 }
 
 fn resume_publication_journal(

@@ -42,6 +42,7 @@ fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
         cloud_account: false,
     };
     let source = StagingSource {
+        job_reads: None,
         staging_dir: path.clone(),
         staging_root: path.clone().into(),
         cloud: None,

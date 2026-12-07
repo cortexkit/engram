@@ -79,6 +79,7 @@ pub(crate) struct StagingSource {
     pub(crate) restore_pin: Option<cloud::CloudRestorePin>,
     pub(crate) keystore: Arc<keystore::Keystore>,
     pub(crate) missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
+    pub(crate) job_reads: Option<Arc<super::job_plan::JobReads>>,
 }
 
 /// The staging root and, listed once on first use, the generation
@@ -220,12 +221,32 @@ impl StagingSource {
         use ManifestResolveError::PieceReadUnavailable;
         let plan = ids
             .iter()
-            .map(|id| match self.find_staged(id) {
-                Ok(None) => ObjectRead::Cloud(id),
-                result => ObjectRead::Ready(result.map_err(PieceReadUnavailable)),
-            })
+            .map(
+                |id| match self.job_boundary(id).and_then(|()| self.find_staged(id)) {
+                    Ok(None) => ObjectRead::Cloud(id),
+                    result => ObjectRead::Ready(result.map_err(PieceReadUnavailable)),
+                },
+            )
             .collect();
-        ordered_cloud_reads(plan, |id| self.find_cloud(id).map_err(PieceReadUnavailable))
+        let results = ordered_cloud_reads(plan, |id| {
+            self.job_boundary(id)
+                .and_then(|()| self.find_cloud(id))
+                .map_err(PieceReadUnavailable)
+        });
+        if let Some(reads) = &self.job_reads {
+            for (id, result) in ids.iter().zip(&results) {
+                if let Ok(Some(wire)) = result {
+                    reads.piece(*id, wire.len() as u64);
+                }
+            }
+        }
+        results
+    }
+
+    fn job_boundary(&self, id: &[u8; 16]) -> Result<(), ObjectReadError> {
+        self.job_reads
+            .as_ref()
+            .map_or(Ok(()), |reads| reads.boundary(id))
     }
 
     /// `Ok(None)` when no source holds the object; local I/O, cloud and pin
@@ -409,6 +430,9 @@ pub(crate) fn echo_restore_paths(
 
 impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
+        if let Some(reads) = &self.job_reads {
+            return reads.fetch(self, object, object_type);
+        }
         let wire = self.find(&object.object_id);
         self.open_fetched(object, object_type, wire)
     }
@@ -422,6 +446,12 @@ impl engram_core::restore::ChunkSource for StagingSource {
     }
 
     fn fetch_batch(&self, objects: &[(ObjRef, ObjectType)]) -> Vec<Result<Vec<u8>, RestoreError>> {
+        if self.job_reads.is_some() {
+            return ordered_cloud_reads(
+                objects.iter().map(ObjectRead::Cloud).collect(),
+                |(object, kind)| self.fetch(object, *kind),
+            );
+        }
         let plan = objects
             .iter()
             .map(|(object, kind)| match self.find_staged(&object.object_id) {

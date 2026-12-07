@@ -66,7 +66,9 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
             path.display()
         );
     }
-    for recovered in state.recover_pending_restore_runs()? {
+    let recovered = state.recover_pending_restore_runs();
+    crate::backup_app::jobs::recover_jobs(state)?;
+    for recovered in recovered? {
         eprintln!(
             "engram: recovered restore run {} (rolled back: {})",
             hex16(&recovered.restore_id),

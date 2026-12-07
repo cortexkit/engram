@@ -1,0 +1,89 @@
+use super::{now_ms, storage, Phase, Refusal, Scope, Status};
+use crate::{EngramState, ModuleError};
+use engram_store::BackupJobKind;
+
+pub(crate) fn recover(state: &EngramState) -> Result<(), ModuleError> {
+    let result = match Scope::read(state) {
+        Ok(scope) => recover_scoped(state, scope),
+        Err(error) if matches!(error.code.as_str(), "not_enrolled" | "no_storage") => Ok(()),
+        Err(error) if error.code == "keystore_unreadable" => {
+            // Journal recovery still runs without the vault. If the account
+            // itself cannot be read, it cannot authorize a job table update.
+            eprintln!("engram: backup job recovery deferred: {}", error.detail);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| ModuleError::Message(format!("recover backup jobs: {}", error.detail)))
+}
+
+fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
+    let now = now_ms();
+    let rows = scope
+        .store
+        .backup_jobs(scope.account, now)
+        .map_err(storage)?;
+    for row in rows {
+        let mut status: Status = serde_json::from_slice(&row.status).map_err(storage)?;
+        if status.phase.terminal() {
+            continue;
+        }
+        let mut interruption = Refusal::new(
+            "interrupted_by_restart",
+            "The job stopped when Backup and Restore restarted.",
+        );
+        let mut committed = false;
+        if row.kind == BackupJobKind::Restore {
+            // A job and its restore journal use the same id. Treat the
+            // journal as authoritative if the crash came between its first
+            // Installing write and the job status update.
+            let (entries, _) = scope
+                .store
+                .restore_rows_shared(row.job_id)
+                .map_err(storage)?;
+            if let Some(refusal) = state.job_recovery_refusal(row.job_id) {
+                interruption = refusal.into();
+            } else if !entries.is_empty() && entries.iter().all(|entry| entry.state == "committed")
+            {
+                committed = true;
+            } else if status.phase == Phase::Installing
+                || entries.iter().any(|entry| entry.state != "prepared")
+            {
+                interruption = if entries.iter().any(|entry| {
+                    matches!(
+                        entry.state.as_str(),
+                        "installing" | "installed" | "validated_offline"
+                    )
+                }) {
+                    Refusal::new(
+                        "restore_recovery_pending",
+                        "The restore journal still needs recovery.",
+                    )
+                } else if entries.iter().any(|entry| entry.state == "committed") {
+                    Refusal::new("restore_failed", "The restore stopped after installing some entries; other entries were not restored.")
+                } else {
+                    Refusal::new(
+                        "restore_failed",
+                        "The restore was undone after a restart; your files are as they were.",
+                    )
+                };
+            }
+        }
+        if committed {
+            status.phase = Phase::Done;
+            status.eta_seconds = None;
+            status.bytes_done = status.bytes_total.unwrap_or(status.bytes_done);
+            status.objects_done = status.objects_total.unwrap_or(status.objects_done);
+            status.recovered = true;
+        } else {
+            status.fail(interruption);
+        }
+        scope
+            .store
+            .with_backup_app_write(scope.account, |write| {
+                write.update_job_status(row.job_id, &status.encode(), now)
+            })
+            .map_err(storage)?;
+    }
+    Ok(())
+}

@@ -636,6 +636,7 @@ fn pagedb_age_repack_expires_dead_versions_and_restores_exactly() {
     // predecessor map that still describes A's old slots.
     std::fs::remove_file(staging_dir_of(&state, &a_row).join(hex16(&a_slab))).unwrap();
     let source = StagingSource {
+        job_reads: None,
         staging_dir: staging_dir_of(&state, &b_row),
         staging_root: state
             .keystore

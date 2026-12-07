@@ -67,42 +67,52 @@ impl RunKind {
 /// probes went unanswered and the supervisor tore the module down mid-run
 /// (three production kills with the same ~100s signature: first tick ≤30s
 /// in + three ~35s probe deadlines).
-pub(crate) struct RunGuard<'a> {
-    pub(crate) run_slot: &'a std::sync::Mutex<Option<RunKind>>,
-    pub(crate) active_run: &'a std::sync::atomic::AtomicU8,
+pub(crate) struct RunGuard {
+    run_slot: Arc<std::sync::Mutex<Option<RunKind>>>,
+    active_run: Arc<std::sync::atomic::AtomicU8>,
 }
 
-impl<'a> RunGuard<'a> {
-    pub(crate) fn acquire(state: &'a EngramState, kind: RunKind) -> Result<Self, (String, String)> {
+impl RunGuard {
+    fn check(slot: Option<RunKind>) -> Result<(), (String, String)> {
+        if let Some(holder) = slot {
+            return Err((
+                "busy".into(),
+                format!(
+                    "another engram run is already active: {}",
+                    RunKind::name_for_metric_code(holder.metric_code())
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_available(state: &EngramState) -> Result<(), (String, String)> {
+        Self::check(
+            *state
+                .run_slot
+                .lock()
+                .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?,
+        )
+    }
+
+    pub(crate) fn acquire(state: &EngramState, kind: RunKind) -> Result<Self, (String, String)> {
         let guard = {
             let mut slot = state
                 .run_slot
                 .lock()
                 .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
-            if let Some(holder) = *slot {
-                // Name the holder. A bare "busy" left every refusal in the
-                // log unattributable, so a scheduler drain that lost two
-                // ticks in a row after a restart could only be blamed on a
-                // guess.
-                return Err((
-                    "busy".into(),
-                    format!(
-                        "another engram run is already active: {}",
-                        RunKind::name_for_metric_code(holder.metric_code())
-                    ),
-                ));
-            }
+            Self::check(*slot)?;
             *slot = Some(kind);
+            state
+                .active_run
+                .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
             Self {
-                run_slot: &state.run_slot,
-                active_run: &state.active_run,
+                run_slot: Arc::clone(&state.run_slot),
+                active_run: Arc::clone(&state.active_run),
             }
             // Lock released here: the slot VALUE carries the claim, and `guard`
             // already owns its release.
         };
-        state
-            .active_run
-            .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
         #[cfg(test)]
         if let Ok(mut acquisitions) = state.run_acquisitions.lock() {
             acquisitions.push(kind);
@@ -111,13 +121,13 @@ impl<'a> RunGuard<'a> {
     }
 }
 
-impl Drop for RunGuard<'_> {
+impl Drop for RunGuard {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.run_slot.lock() {
             *slot = None;
+            self.active_run
+                .store(0, std::sync::atomic::Ordering::Release);
         }
-        self.active_run
-            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -209,8 +219,10 @@ pub(crate) struct EngramState {
     pub(crate) connection_file_path: PathBuf,
     #[cfg(test)]
     pub(crate) repo_roots_override: std::sync::Mutex<Option<repos::RootReply>>,
-    pub(crate) run_slot: std::sync::Mutex<Option<RunKind>>,
-    pub(crate) active_run: std::sync::atomic::AtomicU8,
+    pub(crate) run_slot: Arc<std::sync::Mutex<Option<RunKind>>>,
+    pub(crate) active_run: Arc<std::sync::atomic::AtomicU8>,
+    pub(crate) backup_jobs: backup_app::jobs::Jobs,
+    pub(crate) backup_request_keys: backup_app::request_keys::RequestKeys,
     /// Pending runs left unresolved by the latest boot recovery pass.
     pub(crate) unrecovered_restore_runs: std::sync::atomic::AtomicUsize,
     /// Bounded diagnostic samples; the count above includes every unresolved run.
@@ -338,8 +350,10 @@ impl Default for EngramState {
             keystore: None,
             connection_file_path: PathBuf::new(),
             repo_roots_override: Default::default(),
-            run_slot: std::sync::Mutex::new(None),
-            active_run: std::sync::atomic::AtomicU8::new(0),
+            run_slot: Default::default(),
+            active_run: Default::default(),
+            backup_jobs: Default::default(),
+            backup_request_keys: Default::default(),
             unrecovered_restore_runs: Default::default(),
             restore_recovery_failures: Default::default(),
             restore_cleanup_pending: Default::default(),

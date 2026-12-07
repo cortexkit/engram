@@ -2339,6 +2339,8 @@ pub(crate) fn ceremony_test_state_at(
             repo_roots_override: std::sync::Mutex::new(Some(Ok(Vec::new()))),
             run_slot: Default::default(),
             active_run: Default::default(),
+            backup_jobs: Default::default(),
+            backup_request_keys: Default::default(),
             unrecovered_restore_runs: Default::default(),
             restore_recovery_failures: Default::default(),
             restore_cleanup_pending: Default::default(),

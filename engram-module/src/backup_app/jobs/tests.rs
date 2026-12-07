@@ -1,0 +1,480 @@
+use super::*;
+use crate::restore_runtime::{RESTORE_AFTER_ENTRY_SWAP, RESTORE_AT_CLEANUP_HANDOFF};
+use crate::test_support::{enrolled_local_state, restore_safety_fixture};
+use std::time::Duration;
+use subc_protocol::{session::OperatorConfirmReply, Flags, FrameType, FLAG_SUBSCRIPTION};
+
+pub(super) struct InstallHooks;
+
+impl InstallHooks {
+    pub(super) fn set(state: &EngramState) -> Option<Self> {
+        state
+            .backup_jobs
+            .test_before_run
+            .lock()
+            .unwrap()
+            .take()
+            .map(|install| {
+                install();
+                Self
+            })
+    }
+}
+
+impl Drop for InstallHooks {
+    fn drop(&mut self) {
+        RESTORE_AT_CLEANUP_HANDOFF.with(|hook| hook.borrow_mut().take());
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    }
+}
+
+async fn request(
+    state: &Arc<EngramState>,
+    writer: &mpsc::Sender<Frame>,
+    corr: u64,
+    method: &str,
+    params: Value,
+) {
+    let flags = Flags(
+        crate::control_flags().0
+            | if method == WATCH {
+                FLAG_SUBSCRIPTION
+            } else {
+                0
+            },
+    );
+    let frame = Frame::build(
+        FrameType::Request,
+        flags,
+        10,
+        2,
+        corr,
+        serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
+    )
+    .unwrap();
+    crate::handle_frame(frame, writer, state).await.unwrap();
+}
+
+async fn next(reader: &mut mpsc::Receiver<Frame>, ty: FrameType) -> (u64, Value) {
+    let frame = tokio::time::timeout(Duration::from_secs(8), reader.recv())
+        .await
+        .expect("expected a job frame")
+        .unwrap();
+    assert_eq!(
+        frame.header.ty,
+        ty,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let mut value: Value = serde_json::from_slice(&frame.body).unwrap();
+    if ty == FrameType::Response {
+        value = value["result"].take();
+    }
+    (frame.header.corr, value)
+}
+
+fn approve(state: &EngramState, corr: u64, prompt: Value) {
+    assert_eq!(prompt["op"], "operator.confirm");
+    assert!(prompt.get("kind").is_none());
+    let frame = Frame::build(
+        FrameType::Response,
+        crate::control_flags(),
+        0,
+        0,
+        corr,
+        serde_json::to_vec(&OperatorConfirmReply::confirmed()).unwrap(),
+    )
+    .unwrap();
+    assert!(state.operator.reply(&frame));
+}
+
+#[tokio::test]
+async fn validation_and_synchronous_guard_refuse_without_a_job_and_replay() {
+    let (path, mut state, account) = enrolled_local_state();
+    state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
+    let state = Arc::new(state);
+    let (tx, mut rx) = mpsc::channel(10);
+    request(&state, &tx, 1, RESTORE_START, json!({"dryRun":true})).await;
+    assert_eq!(
+        next(&mut rx, FrameType::Error).await.1["code"],
+        "invalid_request"
+    );
+    request(
+        &state,
+        &tx,
+        2,
+        RESTORE_START,
+        json!({"dryRun":true, "requestKey":"dry"}),
+    )
+    .await;
+    let first = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(first["code"], "invalid_request");
+    request(
+        &state,
+        &tx,
+        3,
+        RESTORE_START,
+        json!({"requestKey":"dry", "dryRun":true}),
+    )
+    .await;
+    assert_eq!(next(&mut rx, FrameType::Error).await.1, first);
+    request(&state, &tx, 4, RESTORE_START, json!({"requestKey":"dry"})).await;
+    assert_eq!(
+        next(&mut rx, FrameType::Error).await.1["code"],
+        "request_key_reused"
+    );
+    request(&state, &tx, 5, EXPORT_START, json!({"requestKey":"export", "device":"abcdabcdabcdabcdabcdabcdabcdabcd", "generationSeq":1, "dir":path.join("export")})).await;
+    assert_eq!(
+        next(&mut rx, FrameType::Error).await.1["code"],
+        "device_not_local"
+    );
+    request(&state, &tx, 6, WATCH, json!({"jobId":hex16(&[91; 16])})).await;
+    assert_eq!(
+        next(&mut rx, FrameType::Error).await.1["code"],
+        "unknown_job"
+    );
+    let guard = RunGuard::acquire(&state, RunKind::Restore).unwrap();
+    let busy = RunGuard::check_available(&state).unwrap_err();
+    request(&state, &tx, 7, RESTORE_START, json!({"requestKey":"guard"})).await;
+    let response = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(response["code"], busy.0);
+    assert_eq!(response["message"], busy.1);
+    assert!(response["detail"].get("jobId").is_none());
+    drop(guard);
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .backup_jobs(account, now_ms())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn simultaneous_starts_share_one_prompt_and_cancel_before_install_keeps_target() {
+    let (_path, mut state, generation, target, entry) = restore_safety_fixture(true);
+    state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
+    let (arrive, arrived) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let (begin, admitted) = std::sync::mpsc::channel();
+    *state.backup_jobs.test_before_run.lock().unwrap() = Some(Box::new(move || {
+        admitted.recv_timeout(Duration::from_secs(15)).unwrap();
+        let mut arrive = Some(arrive);
+        RESTORE_AT_CLEANUP_HANDOFF.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_, _| {
+                arrive.take().unwrap().send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(15)).unwrap();
+            }))
+        });
+    }));
+    let state = Arc::new(state);
+    let (tx, mut rx) = mpsc::channel(10);
+    let mut params = json!({"requestKey":"once", "generation": generation, "targetRoot": target, "overwrite": true});
+    request(&state, &tx, 1, RESTORE_START, params.clone()).await;
+    request(&state, &tx, 2, RESTORE_START, params.clone()).await;
+    let (corr, prompt) = next(&mut rx, FrameType::Request).await;
+    approve(&state, corr, prompt);
+    let (a, first) = next(&mut rx, FrameType::Response).await;
+    let (b, duplicate) = next(&mut rx, FrameType::Response).await;
+    assert_eq!([a.min(b), a.max(b)], [1, 2]);
+    assert_eq!(first, duplicate);
+    let id = first["jobId"].clone();
+    params["requestKey"] = "second".into();
+    request(&state, &tx, 3, RESTORE_START, params).await;
+    let busy = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(busy["code"], "busy");
+    assert_eq!(busy["detail"]["jobId"], id);
+    request(&state, &tx, 4, WATCH, json!({"jobId":id})).await;
+    let planning = next(&mut rx, FrameType::StreamData).await.1;
+    assert_eq!(planning["phase"], "planning");
+    assert_eq!(planning["bytesDone"], 0);
+    assert!(planning.get("bytesTotal").is_none());
+    begin.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let progress = next(&mut rx, FrameType::StreamData).await.1;
+    assert_eq!(progress["phase"], "downloading");
+    assert_eq!(progress["bytesDone"], progress["bytesTotal"]);
+    assert!(progress["bytesDone"].as_u64().unwrap() > 0);
+    request(
+        &state,
+        &tx,
+        5,
+        RESTORE_CANCEL,
+        json!({"jobId":id,"requestKey":"cancel"}),
+    )
+    .await;
+    let cancel = next(&mut rx, FrameType::Response).await.1;
+    assert_eq!(cancel["phase"], "downloading");
+    resume.send(()).unwrap();
+    let terminal = next(&mut rx, FrameType::StreamData).await.1;
+    assert_eq!(terminal["phase"], "cancelled");
+    assert_eq!(next(&mut rx, FrameType::StreamEnd).await.0, 4);
+    assert_eq!(
+        std::fs::read(entry.join("extra")).unwrap(),
+        b"newer live data"
+    );
+    assert_eq!(
+        std::fs::read(entry.join("data.bin")).unwrap(),
+        vec![0x5a; 96_000]
+    );
+    request(&state, &tx, 6, WATCH, json!({"jobId":id})).await;
+    assert_eq!(
+        next(&mut rx, FrameType::StreamData).await,
+        (6, terminal.clone())
+    );
+    assert_eq!(next(&mut rx, FrameType::StreamEnd).await.0, 6);
+    request(
+        &state,
+        &tx,
+        7,
+        RESTORE_CANCEL,
+        json!({"jobId":id,"requestKey":"cancel"}),
+    )
+    .await;
+    assert_eq!(next(&mut rx, FrameType::Response).await.1, cancel);
+    request(
+        &state,
+        &tx,
+        8,
+        RESTORE_CANCEL,
+        json!({"jobId":id,"requestKey":"late"}),
+    )
+    .await;
+    assert_eq!(next(&mut rx, FrameType::Response).await.1, terminal);
+    let scope = Scope::read(&state).unwrap();
+    assert_eq!(
+        scope
+            .store
+            .backup_jobs(scope.account, now_ms())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn progress_counts_only_unique_planned_objects() {
+    let (_path, state, _) = crate::test_support::enrolled_local_state();
+    let job = Job::new([1; 16], Scope::read(&state).unwrap());
+    job.satisfied([2; 16]);
+    job.plan([([2; 16], 25), ([3; 16], 40)].into());
+    job.satisfied([2; 16]);
+    job.satisfied([4; 16]);
+    assert_eq!(job.status().bytes_done, 25);
+    job.satisfied([3; 16]);
+    job.satisfied([3; 16]);
+    let status = job.status();
+    assert_eq!((status.bytes_done, status.bytes_total), (65, Some(65)));
+    assert_eq!((status.objects_done, status.objects_total), (2, Some(2)));
+}
+
+#[tokio::test]
+async fn cancel_after_journal_intent_refuses_and_restore_finishes() {
+    let (_path, mut state, generation, target, entry) = restore_safety_fixture(true);
+    state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
+    let (arrive, arrived) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    *state.backup_jobs.test_before_run.lock().unwrap() = Some(Box::new(move || {
+        let mut arrive = Some(arrive);
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_, _| {
+                arrive.take().unwrap().send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(15)).unwrap();
+                Ok(())
+            }))
+        });
+    }));
+    let state = Arc::new(state);
+    let (tx, mut rx) = mpsc::channel(10);
+    request(&state, &tx, 1, RESTORE_START, json!({"requestKey":"start", "generation": generation, "targetRoot": target, "overwrite": true})).await;
+    let (corr, prompt) = next(&mut rx, FrameType::Request).await;
+    approve(&state, corr, prompt);
+    let id = next(&mut rx, FrameType::Response).await.1["jobId"].clone();
+    tokio::time::timeout(Duration::from_secs(8), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    request(&state, &tx, 2, RESTORE_STATUS, json!({"jobId":id})).await;
+    assert_eq!(
+        next(&mut rx, FrameType::Response).await.1["phase"],
+        "installing"
+    );
+    request(
+        &state,
+        &tx,
+        3,
+        RESTORE_CANCEL,
+        json!({"jobId":id, "requestKey":"cancel"}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut rx, FrameType::Error).await.1["code"],
+        "restore_installing"
+    );
+    request(&state, &tx, 4, WATCH, json!({"jobId":id})).await;
+    assert_eq!(
+        next(&mut rx, FrameType::StreamData).await.1["phase"],
+        "installing"
+    );
+    resume.send(()).unwrap();
+    let terminal = next(&mut rx, FrameType::StreamData).await.1;
+    assert_eq!(terminal["phase"], "done");
+    assert_eq!(terminal["result"]["restored"], json!(["configs/tree"]));
+    assert!(!entry.join("extra").exists());
+    assert_eq!(next(&mut rx, FrameType::StreamEnd).await.0, 4);
+}
+
+#[tokio::test]
+async fn boot_reconciles_job_states_and_replays_an_unanswered_start() {
+    use crate::test_support::{
+        enroll_local_only, startup_restore_fixture, startup_restore_proofs, startup_restore_state,
+    };
+    // Each run starts with a durable Planning job row. Vary only the
+    // journal, including a crash before the Installing status was recorded.
+    for (journal, parked, phase, code) in [
+        ("prepared", false, "failed", Some("interrupted_by_restart")),
+        ("installed", true, "failed", Some("restore_failed")),
+        ("committed", false, "done", None),
+    ] {
+        let id = [94; 16];
+        let (path, descriptor, live) = startup_restore_fixture(id, journal, parked, true);
+        // A current journal stores the preimage plan and verification proof
+        // separately. Legacy rows alone cannot prove the installed tree is
+        // the one recovery may safely replace.
+        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        db.execute(
+            "INSERT INTO restore_run_details(restore_id,detail_blob,plan_recorded)
+             SELECT restore_id,detail_blob,1 FROM restore_journal WHERE restore_id=?1",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE restore_journal SET detail_blob=?2 WHERE restore_id=?1",
+            rusqlite::params![
+                id,
+                serde_json::to_vec(&startup_restore_proofs("configs/tree").1).unwrap()
+            ],
+        )
+        .unwrap();
+        drop(db);
+        let state = startup_restore_state(&path, &descriptor);
+        enroll_local_only(&state);
+        let scope = Scope::read(&state).unwrap();
+        let params = json!({"requestKey":"lost-reply", "targetRoot": live.parent().unwrap()});
+        let key = RequestKey::parse(RESTORE_START, &mut params.clone()).unwrap();
+        assert_eq!(
+            key.commit(&scope, |tx, now| {
+                tx.insert_job(
+                    &BackupJob {
+                        job_id: id,
+                        kind: BackupJobKind::Restore,
+                        started_at_ms: now,
+                        status: Status::planning(now).encode(),
+                    },
+                    now,
+                )?;
+                Ok(Ok(json!({"jobId":hex16(&id)})))
+            })
+            .unwrap()["jobId"],
+            hex16(&id)
+        );
+        drop(scope);
+        drop(state);
+        let state = Arc::new(startup_restore_state(&path, &descriptor));
+        state.recover_pending_restore_runs().unwrap();
+        recover_jobs(&state).unwrap();
+        let (tx, mut rx) = mpsc::channel(10);
+        request(&state, &tx, 1, RESTORE_START, params).await;
+        assert_eq!(
+            next(&mut rx, FrameType::Response).await.1["jobId"],
+            hex16(&id)
+        );
+        request(&state, &tx, 2, RESTORE_STATUS, json!({"jobId":hex16(&id)})).await;
+        let status = next(&mut rx, FrameType::Response).await.1;
+        assert_eq!(status["phase"], phase);
+        assert_eq!(status["refusal"]["code"].as_str(), code);
+        assert!(status.get("result").is_none());
+        if parked {
+            assert_eq!(
+                std::fs::read(live.join("data.bin")).unwrap(),
+                b"pre-restore data"
+            );
+        }
+        if phase == "done" {
+            assert_eq!(status["recovered"], true);
+        }
+        let scope = Scope::read(&state).unwrap();
+        assert_eq!(
+            scope
+                .store
+                .backup_jobs(scope.account, now_ms())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn cancelled_export_removes_the_new_directory() {
+    use crate::export::{CloudObjectReader, ExportError};
+    struct CancelAtObject<'a> {
+        job: &'a Job,
+        dir: &'a std::path::Path,
+        root: Vec<u8>,
+    }
+    impl CloudObjectReader for CancelAtObject<'_> {
+        fn get_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, crate::cloud::CloudError> {
+            assert!(self.dir.is_dir());
+            let key = RequestKey::parse(
+                EXPORT_CANCEL,
+                &mut json!({"requestKey":"stop", "jobId":hex16(&self.job.id())}),
+            )
+            .unwrap();
+            self.job.cancel(&key).unwrap();
+            Ok(Some(self.root.clone()))
+        }
+    }
+    let (path, state, generation) = crate::test_support::staged_local_publication();
+    let root = crate::test_support::staging_dir_of(&state, &generation)
+        .join(hex16(&generation.manifest_object_id));
+    let dir = path.join("new-export");
+    let job = Job::new([95; 16], Scope::read(&state).unwrap());
+    let reader = CancelAtObject {
+        job: &job,
+        dir: &dir,
+        root: std::fs::read(&root).unwrap(),
+    };
+    std::fs::remove_file(root).unwrap();
+    let result = crate::export::export_generation_inner(
+        state.store.as_ref().unwrap(),
+        state.keystore.as_ref().unwrap(),
+        &state.enrollment().unwrap(),
+        &reader,
+        generation.device_seq,
+        &dir,
+        Some(&job),
+    );
+    // A piece read may surface the cancellation through the manifest resolver.
+    assert!(
+        matches!(
+            result,
+            Err(ExportError::Cancelled | ExportError::ManifestInvalid { .. })
+        ),
+        "{result:?}"
+    );
+    job.finish(
+        Err(Refusal::new("export_failed", "test cancelled")),
+        &json!({}),
+        BackupJobKind::Export,
+    );
+    assert_eq!(job.status().phase, Phase::Cancelled);
+    assert_eq!(
+        job.status().json()["detail"]["message"],
+        "Export cancelled; no export was left behind."
+    );
+    assert!(!dir.exists());
+}

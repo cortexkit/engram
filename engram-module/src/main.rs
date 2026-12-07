@@ -345,6 +345,8 @@ where
         repo_roots_override: Default::default(),
         run_slot: Default::default(),
         active_run: Default::default(),
+        backup_jobs: Default::default(),
+        backup_request_keys: Default::default(),
         unrecovered_restore_runs: Default::default(),
         restore_recovery_failures: Default::default(),
         restore_cleanup_pending: Default::default(),
@@ -700,12 +702,17 @@ pub(crate) async fn handle_frame(
                 .collect();
             for channel in channels {
                 state.offsets_watches.close_route(channel, None);
+                state.backup_jobs.watches.close_route(channel, None);
             }
             Ok(false)
         }
         FrameType::Goodbye => {
             state
                 .offsets_watches
+                .close_route(frame.header.channel, Some(frame.header.epoch));
+            state
+                .backup_jobs
+                .watches
                 .close_route(frame.header.channel, Some(frame.header.epoch));
             state
                 .management_routes
@@ -721,6 +728,7 @@ pub(crate) async fn handle_frame(
         }
         FrameType::Cancel => {
             state.offsets_watches.cancel(&frame);
+            state.backup_jobs.watches.cancel(&frame);
             Ok(true)
         }
         FrameType::Request if frame.header.channel == 0 => {
@@ -1150,6 +1158,41 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Restore one module's unit from one of this device's generations and hand it to that module's owner for import.".to_string()),
                 },
                 ManagementOperation {
+                    name: backup_app::jobs::RESTORE_START.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Start a background restore.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::jobs::RESTORE_STATUS.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Report a restore job's status.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::jobs::RESTORE_CANCEL.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Cancel a restore before it starts installing.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::jobs::EXPORT_START.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Start a background export of this computer's backup.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::jobs::EXPORT_STATUS.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Report an export job's status.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::jobs::EXPORT_CANCEL.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Cancel an unfinished export.".into()),
+                },
+                ManagementOperation {
+                    name: backup_app::jobs::WATCH.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Watch a restore or export job through its terminal status.".into()),
+                },
+                ManagementOperation {
                     name: RETENTION_SET_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Set account retention: required keepGenerations (integer >= 1) and optional keepDays (integer 1..=4294967295). A generation is kept while it is among the newest generations or younger than the age window. Requires an account JWT and this device's signature.".to_string()),
@@ -1302,10 +1345,10 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     .provenance(Some(manifest_provenance()))
     .registration_channel(true)
     .confirm_operations(Some(approval::ROUTINE_CONFIRM_OPERATIONS.iter().map(|name| (*name).into()).collect()))
-    .operation_delivery(std::collections::BTreeMap::from([(
-        session_door::OFFSETS_WATCH.to_string(),
-        subc_protocol::manifest::OperationDelivery::WATCH,
-    )]))
+    .operation_delivery(std::collections::BTreeMap::from([
+        (session_door::OFFSETS_WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
+        (backup_app::jobs::WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
+    ]))
     .build()
 }
 

@@ -39,6 +39,7 @@ impl RestoreJournalDetail {
 /// Store-backed §9 restore journal: every state lands durably in the
 /// module store before the corresponding filesystem step.
 pub(crate) struct StoreJournal<'a> {
+    pub(crate) job: Option<&'a crate::backup_app::jobs::Job>,
     pub(crate) store: &'a engram_store::EngramStore,
     pub(crate) restore_id: [u8; 16],
     pub(crate) detail: RestoreJournalDetail,
@@ -304,13 +305,19 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         };
         // A journal write failure must surface loudly — the engine's
         // durability contract is what crash recovery stands on.
-        self.store
-            .record_restore_progress(self.restore_id, entry_id, state_str, || {
-                serde_json::to_vec(&self.detail)
-            })
-            .map_err(|error| {
-                engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
-            })?;
+        let write = || {
+            self.store
+                .record_restore_progress(self.restore_id, entry_id, state_str, || {
+                    serde_json::to_vec(&self.detail)
+                })
+                .map_err(|error| {
+                    engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
+                })
+        };
+        match self.job {
+            Some(job) => job.journal_transition(state, write)?,
+            None => write()?,
+        };
         Ok(())
     }
 

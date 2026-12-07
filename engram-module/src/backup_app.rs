@@ -4,8 +4,10 @@ use serde_json::{json, Value};
 
 mod browse;
 mod computers;
+pub(crate) mod jobs;
 mod list;
 mod overview;
+pub(crate) mod request_keys;
 mod usage;
 pub(crate) use browse::BrowseCache;
 pub(crate) use usage::UsageReading;

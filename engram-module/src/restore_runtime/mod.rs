@@ -1,6 +1,8 @@
+pub(crate) mod job_plan;
 pub(crate) mod journal;
 pub(crate) mod recovery;
 pub(crate) mod source;
+pub(crate) use job_plan::validate_job_params;
 
 pub(crate) use journal::*;
 pub(crate) use source::*;
@@ -346,6 +348,7 @@ impl EngramState {
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
+            job_reads: None,
         };
         // The authenticated root names the owners without opening any piece.
         // An unrelated owner's missing piece must not block this restore.
@@ -465,15 +468,30 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        self.restore_run_inner(params, None)
+    }
+
+    pub(crate) fn restore_run_inner(
+        &self,
+        params: &serde_json::Value,
+        job: Option<&Arc<crate::backup_app::jobs::Job>>,
+    ) -> Result<serde_json::Value, (String, String)> {
         self.check_global_restore_recovery()?;
         let target_root = restore_target_root(params)?;
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
         let ks = Arc::new(ks);
+        if let Some(job) = job {
+            if job.account() != ks.account_id {
+                return Err(("not_enrolled".into(), "The backup account changed.".into()));
+            }
+            job.restore_boundary()?;
+        }
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
         };
+        let store = job.map_or(store, |job| &job.scope().store);
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
@@ -575,8 +593,18 @@ impl EngramState {
                     return Err(missing());
                 };
                 if let Some(rank) = seq {
-                    let row = target
-                        .get_generations(&ks.account_id)
+                    // A job needs at most one page even for an old generation.
+                    let rows = if job.is_some() {
+                        target.restore_generation_page(
+                            &ks.account_id,
+                            &ks.device_pseudonym,
+                            &device,
+                            rank,
+                        )
+                    } else {
+                        target.get_generations(&ks.account_id)
+                    };
+                    let row = rows
                         .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?
                         .into_iter()
                         .find(|row| {
@@ -692,6 +720,9 @@ impl EngramState {
         // verification here is the authority: signature against the
         // device key, body against entries_hash). Local staging first,
         // cloud GET fallback — same policy as chunks.
+        if let Some(job) = job {
+            job.restore_boundary()?;
+        }
         let manifest_wire = read_manifest_wire_pinned(
             &staging_dir.join(hex16(&manifest_object_id)),
             cloud.as_ref(),
@@ -758,6 +789,9 @@ impl EngramState {
             control_chain.as_ref(),
             &ks,
         )?;
+        if let Some(job) = job {
+            job.satisfied(manifest_object_id);
+        }
         // Resolve selectors against the authenticated table before fetching
         // pieces: an unrelated entry's missing piece must not block restore.
         let selection = if requested_paths.is_none() && params["entry"].as_str().is_none() {
@@ -778,6 +812,7 @@ impl EngramState {
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
+            job_reads: job.map(|job| Arc::new(job_plan::JobReads::new(Arc::clone(job)))),
         };
         let piece_keys = pieced_keys_from_keystore(&ks);
         let loaded = engram_core::commit::load_entries_batched(
@@ -791,6 +826,14 @@ impl EngramState {
             },
         )
         .map_err(manifest_entries_refusal)?;
+        if let Some(reads) = &source.job_reads {
+            reads.plan(
+                &source,
+                &loaded,
+                manifest_object_id,
+                manifest_wire.len() as u64,
+            )?;
+        }
         let verified_commit = loaded.commit.clone();
         let entries = loaded.entries;
         if entries.is_empty() {
@@ -814,8 +857,13 @@ impl EngramState {
             )
         })?;
 
-        let mut restore_id = [0u8; 16];
-        fill_random(&mut restore_id)?;
+        let restore_id = if let Some(job) = job {
+            job.id()
+        } else {
+            let mut id = [0; 16];
+            fill_random(&mut id)?;
+            id
+        };
         let mut targets = std::collections::BTreeMap::new();
         let bound_roots = if target_root.is_none() {
             let need_target = entries
@@ -939,6 +987,7 @@ impl EngramState {
         let mut journal = StoreJournal {
             store,
             restore_id,
+            job: job.map(Arc::as_ref),
             detail: RestoreJournalDetail {
                 paths: requested_paths.clone(),
                 target_root: target_root.map(PathBuf::from).unwrap_or_default(),
@@ -1058,6 +1107,9 @@ impl EngramState {
         let mut retained_unconsented_data = Vec::new();
         let mut kept_copies = std::collections::BTreeMap::new();
         for entry in &entries {
+            if let Some(job) = job {
+                job.restore_boundary()?;
+            }
             // Final verification leaves the scratch guards armed to reclaim
             // prepared plaintext on refusal. Once verification passes, the
             // handoff preserves scratch: after the Installing record it can
@@ -1097,6 +1149,16 @@ impl EngramState {
                 )
                 .map_err(|error| {
                     use engram_core::restore::{RestoreError, RestoreJournal, RestoreState};
+
+                    if let Some(job) = job.filter(|job| job.cancelled()) {
+                        // The core hands off cleanup just before journaling the
+                        // install. If cancel won the journal lock, no live path
+                        // was touched and the handoff has nothing to preserve.
+                        let _work = ProvisionalDirectory::new(run.work_dir.clone());
+                        let _scratch =
+                            ProvisionalDirectory::new(run.scratch_dirs[&entry.entry_id].clone());
+                        return job.restore_boundary().expect_err("cancel was requested");
+                    }
 
                     // An install error alone does not tell us whether rollback
                     // finished. A journal still in the swap window could undo a
