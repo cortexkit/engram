@@ -3,7 +3,7 @@ use crate::{cloud, keystore, store_error};
 use engram_core::cloud::rows::{
     decode_generation_cursor, generation_key_cursor, GENERATIONS_PAGE_ROWS,
 };
-use engram_core::cloud::v3::decide::GRACE_MS;
+use engram_core::cloud::v3::decide::QUARANTINE_GRACE_MS;
 use engram_core::jwt::{b64url_decode, b64url_encode};
 use engram_store::EngramStore;
 use serde::{Deserialize, Serialize};
@@ -61,9 +61,10 @@ impl Generation {
             "deletableReason": "not_available",
         });
         if self.state == GenerationState::Quarantined {
-            let until = self
-                .restorable_until
-                .or_else(|| self.quarantined_at.and_then(|at| at.checked_add(GRACE_MS)));
+            let until = self.restorable_until.or_else(|| {
+                self.quarantined_at
+                    .and_then(|at| at.checked_add(QUARANTINE_GRACE_MS))
+            });
             if let Some(until) = until {
                 row["restorableUntil"] = json!(until);
             }
