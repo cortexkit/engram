@@ -183,6 +183,13 @@ impl Account {
             .get_v2(ACCOUNT, "generations", V2Credential::WorkerToken)
             .unwrap();
         assert_eq!(expect(device, 403)["code"], "account_deleted");
+        let mut wrapper = vec![0; 80];
+        wrapper[..4].copy_from_slice(b"ENGW");
+        let put = self
+            .client
+            .put_wrapper(&[45; 32], &wrapper, V2Credential::AccountJwt)
+            .unwrap();
+        assert_eq!(expect(put, 403)["code"], "account_deleted");
     }
 }
 
