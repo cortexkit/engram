@@ -15,17 +15,36 @@ pub(super) const MIGRATION: Migration = Migration {
     statements: include_str!("backup_app.sql"),
 };
 
+pub(super) const DELETE_RESTORE_POINTS_MIGRATION: Migration = Migration {
+    version: 78,
+    statements: "
+        ALTER TABLE request_keys ADD COLUMN pending BLOB;
+        CREATE TABLE deleted_restore_points (
+            account_id BLOB NOT NULL CHECK(length(account_id) = 16),
+            device BLOB NOT NULL CHECK(length(device) = 16),
+            rank INTEGER NOT NULL CHECK(rank > 0),
+            manifest_id BLOB NOT NULL CHECK(length(manifest_id) = 16),
+            PRIMARY KEY (account_id, device, rank, manifest_id)
+        ) STRICT, WITHOUT ROWID;
+    ",
+};
+
 // A cloud backup wipe resets generation ranks and removes the cloud usage
 // those samples measured. It does not change the enrolled account.
-pub(super) const BACKUP_WIPE_TABLES: [&str; 2] = ["backup_run_history", "backup_usage_samples"];
+pub(super) const BACKUP_WIPE_TABLES: [&str; 3] = [
+    "backup_run_history",
+    "backup_usage_samples",
+    "deleted_restore_points",
+];
 
-const TABLES: [&str; 6] = [
+const TABLES: [&str; 7] = [
     "backup_usage_samples",
     "request_keys",
     "backup_jobs",
     "backup_run_history",
     "backup_pause",
     "recovery_code_record",
+    "deleted_restore_points",
 ];
 const DAY_MS: i64 = 86_400_000;
 const USAGE_DAYS: i64 = 90;
@@ -44,6 +63,18 @@ pub struct BackupRequestAnswer {
     pub params_hash: [u8; 32],
     /// Opaque serialized answer, including refusals. The caller must not store secrets here.
     pub answer: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRequestPending {
+    pub params_hash: [u8; 32],
+    /// Opaque journal containing the exact signed wire and the answer to return on success.
+    pub journal: Vec<u8>,
+}
+
+pub enum BackupRequestUpdate<'a> {
+    Pending(&'a [u8]),
+    Answer(&'a [u8]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +125,7 @@ pub struct BackupAppWrite<'a> {
 
 impl EngramStore {
     /// Prune operational state from every account other than the one the
-    /// keystore just adopted. Unenrollment already clears all six tables.
+    /// keystore just adopted. Unenrollment also clears these tables.
     pub fn prune_backup_app_accounts(&self, account_id: [u8; 16]) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             for table in TABLES {
@@ -167,6 +198,59 @@ impl EngramStore {
     ) -> Result<Option<BackupRequestAnswer>, EngramStoreError> {
         self.inner
             .with_conn(|conn| request_answer(conn, account_id, operation, key, now_ms))
+            .map_err(Into::into)
+    }
+
+    pub fn backup_request_pending(
+        &self,
+        account_id: [u8; 16],
+        operation: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<Option<BackupRequestPending>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT params_hash, pending FROM request_keys
+                 WHERE account_id=?1 AND operation=?2 AND request_key=?3
+                   AND created_at_ms>?4 AND pending IS NOT NULL",
+                    params![
+                        account_id,
+                        operation,
+                        key,
+                        sql_u64(now_ms)? - KEY_JOB_TTL_MS
+                    ],
+                    |row| {
+                        Ok(BackupRequestPending {
+                            params_hash: fixed_bytes(
+                                row.get(0)?,
+                                "invalid request parameter hash",
+                            )?,
+                            journal: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn restore_point_marked_deleted(
+        &self,
+        account: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+        manifest: [u8; 16],
+    ) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deleted_restore_points
+                 WHERE account_id=?1 AND device=?2 AND rank=?3 AND manifest_id=?4)",
+                    params![account, device, sql_u64(rank)?, manifest],
+                    |row| row.get(0),
+                )
+            })
             .map_err(Into::into)
     }
 
@@ -271,7 +355,8 @@ fn request_answer(
 ) -> rusqlite::Result<Option<BackupRequestAnswer>> {
     conn.query_row(
         "SELECT params_hash, answer FROM request_keys
-         WHERE account_id=?1 AND operation=?2 AND request_key=?3 AND created_at_ms>?4",
+          WHERE account_id=?1 AND operation=?2 AND request_key=?3 AND created_at_ms>?4
+            AND pending IS NULL",
         params![
             account_id,
             operation,
@@ -340,15 +425,40 @@ impl BackupAppWrite<'_> {
         answer: &BackupRequestAnswer,
         now_ms: u64,
     ) -> Result<(), EngramStoreError> {
+        self.insert_request_key(operation, key, answer, None, now_ms)
+    }
+
+    pub fn record_request_pending(
+        &self,
+        operation: &str,
+        key: &str,
+        pending: &BackupRequestPending,
+        now_ms: u64,
+    ) -> Result<(), EngramStoreError> {
+        let binding = BackupRequestAnswer {
+            params_hash: pending.params_hash,
+            answer: Vec::new(),
+        };
+        self.insert_request_key(operation, key, &binding, Some(&pending.journal), now_ms)
+    }
+
+    fn insert_request_key(
+        &self,
+        operation: &str,
+        key: &str,
+        answer: &BackupRequestAnswer,
+        pending: Option<&[u8]>,
+        now_ms: u64,
+    ) -> Result<(), EngramStoreError> {
         let now = sql_u64(now_ms)?;
         self.conn.execute(
             "DELETE FROM request_keys WHERE account_id=?1 AND created_at_ms<=?2",
             params![self.account_id, now - KEY_JOB_TTL_MS],
         )?;
         let changed = self.conn.execute(
-            "INSERT INTO request_keys(account_id, operation, request_key, params_hash, answer, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(account_id, operation, request_key) DO NOTHING",
-            params![self.account_id, operation, key, answer.params_hash, answer.answer, now],
+            "INSERT INTO request_keys(account_id, operation, request_key, params_hash, answer, created_at_ms, pending)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(account_id, operation, request_key) DO NOTHING",
+            params![self.account_id, operation, key, answer.params_hash, answer.answer, now, pending],
         )?;
         if changed != 1 {
             return Err(store_conflict("request_key_already_recorded").into());
@@ -359,6 +469,55 @@ impl BackupAppWrite<'_> {
                  ORDER BY created_at_ms DESC, id DESC LIMIT -1 OFFSET ?2
              )",
             params![self.account_id, REQUEST_KEY_CAP],
+        )?;
+        Ok(())
+    }
+
+    /// Compare against the live pending binding. Completion clears `pending`
+    /// in the same transaction, so no replacement can overwrite a final answer.
+    pub fn advance_request_pending(
+        &self,
+        operation: &str,
+        key: &str,
+        expected: &BackupRequestPending,
+        update: BackupRequestUpdate<'_>,
+        now_ms: u64,
+    ) -> Result<(), EngramStoreError> {
+        let (pending, answer) = match update {
+            BackupRequestUpdate::Pending(journal) => (Some(journal), &[][..]),
+            BackupRequestUpdate::Answer(answer) => (None, answer),
+        };
+        let changed = self.conn.execute(
+            "UPDATE request_keys SET pending=?1, answer=?2
+             WHERE account_id=?3 AND operation=?4 AND request_key=?5 AND params_hash=?6
+               AND pending=?7 AND created_at_ms>?8",
+            params![
+                pending,
+                answer,
+                self.account_id,
+                operation,
+                key,
+                expected.params_hash,
+                expected.journal,
+                sql_u64(now_ms)? - KEY_JOB_TTL_MS
+            ],
+        )?;
+        if changed != 1 {
+            return Err(store_conflict("request_key_pending_changed").into());
+        }
+        Ok(())
+    }
+
+    pub fn mark_restore_point_deleted(
+        &self,
+        device: [u8; 16],
+        rank: u64,
+        manifest: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.conn.execute(
+            "INSERT INTO deleted_restore_points (account_id, device, rank, manifest_id)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            params![self.account_id, device, sql_u64(rank)?, manifest],
         )?;
         Ok(())
     }

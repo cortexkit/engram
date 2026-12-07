@@ -33,6 +33,16 @@ impl CloudTarget {
             .map_err(AttemptError::into_cloud_error)
     }
 
+    pub(crate) fn authenticated_generation_page(
+        &self,
+        ks: &crate::keystore::Keystore,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let token = self.bearer().map_err(AttemptError::into_cloud_error)?;
+        self.read_generations_page(&ks.account_id, &ks.device_pseudonym, after, token)
+            .map_err(AttemptError::into_cloud_error)
+    }
+
     pub(super) fn read_generations_page<B: std::fmt::Display>(
         &self,
         account: &[u8; 16],

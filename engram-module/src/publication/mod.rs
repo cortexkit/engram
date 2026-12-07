@@ -270,6 +270,11 @@ impl EngramState {
             EXPORT_GENERATION_OP,
             Some(generation_seq),
         )?;
+        self.note_generation_read(
+            keystore.account_id,
+            keystore.device_pseudonym,
+            generation_seq,
+        );
         let target = self.cloud_target_for_publish(params)?.ok_or((
             "export_cloud_not_configured".into(),
             "configure workerUrl before export".into(),

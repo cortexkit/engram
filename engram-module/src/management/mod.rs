@@ -400,9 +400,17 @@ pub(crate) async fn handle_management_request(
         )
         .await;
     }
+    use crate::backup_app::delete_restore_points;
     use crate::backup_app::jobs;
     if request.method == backup_app::watch::WATCH {
         return backup_app::watch::start(frame, writer, state).await;
+    }
+    if request.method == delete_restore_points::OPERATION {
+        let _in_flight = InFlightOp::track(state, corr, &request.method);
+        return match delete_restore_points::handle(state, writer, &frame, request.params).await {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(error) => jobs::refuse(writer, &frame, error).await,
+        };
     }
     if backup_app::pause::handles(&request.method) {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
@@ -544,6 +552,7 @@ pub(crate) async fn handle_management_request(
 /// exactly these (a test holds the two together), and the unknown-method
 /// refusal lists them.
 pub(crate) const MANAGEMENT_OPS: &[&str] = &[
+    backup_app::delete_restore_points::OPERATION,
     crate::backup_app::jobs::RESTORE_START,
     crate::backup_app::jobs::RESTORE_STATUS,
     crate::backup_app::jobs::RESTORE_CANCEL,

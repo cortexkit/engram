@@ -107,7 +107,7 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
     drop(source);
 
     let migrated = EngramStore::open(&copy_descriptor).unwrap();
-    assert_eq!(migrated.schema_head().unwrap(), 77);
+    assert_eq!(migrated.schema_head().unwrap(), 78);
     assert_eq!(
         migrated.generation_with_trigger(1).unwrap(),
         Some((first.clone(), None))
@@ -120,7 +120,7 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
     let previous = EngramStore::open_with_chain(&copy_descriptor, previous_chain).unwrap();
     assert_eq!(
         previous.schema_head().unwrap(),
-        77,
+        78,
         "reopen must not downgrade the schema"
     );
     assert_eq!(previous.generation(Some(1)).unwrap(), Some(first));
@@ -142,6 +142,140 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
             expected
         );
     }
+}
+
+#[test]
+fn schema_77_reopens_pending_deletion_and_can_still_write_ordinary_answers() {
+    let path = store_dir();
+    let descriptor = descriptor_at(&path);
+    let previous_chain = &MIGRATIONS[..MIGRATIONS.len() - 1];
+    assert_eq!(previous_chain.last().unwrap().version, 77);
+    let now = 15 * DAY;
+    let request = "backup.delete_restore_points";
+    let pending = BackupRequestPending {
+        params_hash: [9; 32],
+        journal: b"signed wire".to_vec(),
+    };
+    let updated = BackupRequestPending {
+        params_hash: pending.params_hash,
+        journal: b"replacement wire".to_vec(),
+    };
+    let first = EngramStore::open_with_chain(&descriptor, previous_chain).unwrap();
+    assert_eq!(first.schema_head().unwrap(), 77);
+    drop(first);
+
+    let migrated = EngramStore::open(&descriptor).unwrap();
+    migrated
+        .with_backup_app_write(ACCOUNT, |write| {
+            write.record_request_pending(request, "p", &pending, now)?;
+            write.mark_restore_point_deleted([2; 16], 8, [3; 16])
+        })
+        .unwrap();
+    assert_eq!(
+        migrated
+            .backup_request_answer(ACCOUNT, request, "p", now)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        migrated
+            .backup_request_pending(ACCOUNT, request, "p", now)
+            .unwrap(),
+        Some(pending.clone())
+    );
+    drop(migrated);
+
+    let previous = EngramStore::open_with_chain(&descriptor, previous_chain).unwrap();
+    assert_eq!(previous.schema_head().unwrap(), 78);
+    // Use the previous INSERT's column list: it does not know about pending.
+    previous.inner.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO request_keys(account_id, operation, request_key, params_hash, answer, created_at_ms)
+             VALUES (?1, 'backup.pause', 'prior-client', ?2, ?3, ?4)",
+            params![ACCOUNT, [7u8;32], b"legacy answer".as_slice(), sql_u64(now)?],
+        )
+    }).unwrap();
+    drop(previous);
+
+    let reopened = EngramStore::open(&descriptor).unwrap();
+    assert_eq!(
+        reopened
+            .backup_request_answer(ACCOUNT, "backup.pause", "prior-client", now)
+            .unwrap()
+            .unwrap()
+            .answer,
+        b"legacy answer"
+    );
+    assert!(reopened
+        .restore_point_marked_deleted(ACCOUNT, [2; 16], 8, [3; 16])
+        .unwrap());
+    assert!(!reopened
+        .restore_point_marked_deleted(FOREIGN, [2; 16], 8, [3; 16])
+        .unwrap());
+    reopened
+        .with_backup_app_write(ACCOUNT, |write| {
+            write.advance_request_pending(
+                request,
+                "p",
+                &pending,
+                BackupRequestUpdate::Pending(&updated.journal),
+                now,
+            )
+        })
+        .unwrap();
+    assert!(reopened
+        .with_backup_app_write(ACCOUNT, |write| {
+            write.advance_request_pending(
+                request,
+                "p",
+                &pending,
+                BackupRequestUpdate::Answer(b"wrong"),
+                now,
+            )
+        })
+        .is_err());
+    reopened
+        .with_backup_app_write(ACCOUNT, |write| {
+            write.advance_request_pending(
+                request,
+                "p",
+                &updated,
+                BackupRequestUpdate::Answer(b"first answer"),
+                now,
+            )
+        })
+        .unwrap();
+    assert!(reopened
+        .with_backup_app_write(ACCOUNT, |write| {
+            write.advance_request_pending(
+                request,
+                "p",
+                &updated,
+                BackupRequestUpdate::Pending(&pending.journal),
+                now,
+            )
+        })
+        .is_err());
+    assert_eq!(
+        reopened
+            .backup_request_pending(ACCOUNT, request, "p", now)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened
+            .backup_request_answer(ACCOUNT, request, "p", now)
+            .unwrap()
+            .unwrap()
+            .answer,
+        b"first answer"
+    );
+    assert_eq!(
+        reopened
+            .backup_request_answer(ACCOUNT, request, "p", now + WEEK)
+            .unwrap(),
+        None
+    );
 }
 
 #[test]

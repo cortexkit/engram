@@ -1,0 +1,383 @@
+use super::jobs::blocking;
+use super::request_keys::{storage, Answer, Refusal, RequestKey, Scope};
+use crate::{cloud, hex16, keystore, EngramState, RunGuard};
+use engram_core::control::LifecycleAct;
+use engram_store::{BackupRequestPending, BackupRequestUpdate};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use subc_protocol::Frame;
+use tokio::sync::mpsc;
+
+mod plan;
+use plan::{Plan, Query, Selector};
+
+pub(crate) const OPERATION: &str = "backup.delete_restore_points";
+
+fn invalid(message: impl Into<String>) -> Refusal {
+    Refusal::new("invalid_request", message)
+}
+
+struct Cloud {
+    target: cloud::CloudTarget,
+    ks: keystore::Keystore,
+}
+
+impl Cloud {
+    fn connect(state: &EngramState, scope: &Scope, params: &Value) -> Result<Self, Refusal> {
+        let target = state
+            .cloud_target_for_publish(params)?
+            .ok_or_else(super::no_cloud)?;
+        let enrollment = || {
+            state
+                .enrollment_checked()?
+                .filter(|ks| ks.account_id == scope.account)
+                .ok_or_else(super::not_enrolled)
+        };
+        let ks = enrollment()?;
+        crate::ensure_worker_token_resyncing(&target, &ks, state.keystore.as_ref()).map_err(
+            |_| Refusal::new("cloud_read_error", "The cloud account could not be read."),
+        )?;
+        Ok(Self {
+            target,
+            ks: enrollment()?,
+        })
+    }
+
+    fn sign(&self, plan: &Plan, signer: [u8; 16]) -> Result<Vec<u8>, Refusal> {
+        if self.ks.account_generation != plan.account_generation
+            || self.ks.device_pseudonym != signer
+        {
+            return Err(plan.changed());
+        }
+        let wire = self
+            .target
+            .prepare_lifecycle_act(
+                &self.ks.account_id,
+                &ed25519_dalek::SigningKey::from_bytes(&self.ks.device_seed),
+                LifecycleAct::DeleteGenerations {
+                    device: plan.device,
+                    ranks: plan.ranks(),
+                },
+            )
+            .map_err(|_| {
+                Refusal::new("cloud_read_error", "The control chain could not be read.")
+            })?;
+        // The signed record binds the current parent as well as the approved
+        // pairs. A change after this recheck is fenced by the Worker transaction.
+        plan.recheck(self)?;
+        Ok(wire)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    plan: Plan,
+    signer: [u8; 16],
+    wire: Vec<u8>,
+}
+
+impl Journal {
+    fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("signed deletion journal is serializable")
+    }
+}
+
+enum Prepared {
+    Reply(Answer),
+    Confirm {
+        plan: Plan,
+        signer: [u8; 16],
+        summary: String,
+    },
+    Resume(BackupRequestPending),
+}
+
+pub(crate) async fn handle(
+    state: &Arc<EngramState>,
+    writer: &mpsc::Sender<Frame>,
+    frame: &Frame,
+    mut params: Value,
+) -> Answer {
+    let request = RequestKey::parse(OPERATION, &mut params)?;
+    let query = Query::parse(&params)?;
+    let scope = blocking(state, |state| Scope::read(state)).await??;
+    let gate = state.backup_request_keys.gate(scope.account, &request);
+    let locked = gate.lock_owned().await;
+    let (prepared, request, scope, params, locked) = blocking(state, move |state| {
+        prepare(state, &request, &scope, &query, &params)
+            .map(|prepared| (prepared, request, scope, params, locked))
+    })
+    .await??;
+    match prepared {
+        Prepared::Reply(answer) => answer,
+        Prepared::Confirm {
+            plan,
+            signer,
+            summary,
+        } => {
+            // This permanently removes data, so even a trusted app gets a
+            // presence check rather than a routine-operation auto-approval.
+            state.operator.confirm(writer, frame, summary, None).await?;
+            blocking(state, move |state| {
+                let _locked = locked;
+                start(state, &request, &scope, &params, plan, signer)
+            })
+            .await?
+        }
+        Prepared::Resume(pending) => {
+            blocking(state, move |state| {
+                let _locked = locked;
+                resume(state, &request, &scope, &params, pending)
+            })
+            .await?
+        }
+    }
+}
+
+fn prepare(
+    state: &EngramState,
+    request: &RequestKey,
+    scope: &Scope,
+    query: &Query,
+    params: &Value,
+) -> Result<Prepared, Refusal> {
+    if let Some(answer) = request.replay(scope)? {
+        return Ok(Prepared::Reply(answer));
+    }
+    let pending = request.pending(scope)?;
+    if !query.dry_run {
+        if let Some(refusal) = state.recovery_request_refusal() {
+            return Err(refusal.into());
+        }
+    }
+    if let Some(pending) = pending {
+        return Ok(Prepared::Resume(pending));
+    }
+    let cloud = Cloud::connect(state, scope, params)?;
+    let plan = query.plan(&cloud)?;
+    let digest = plan.digest(scope.account);
+    let answer = if query.dry_run {
+        let mut reply = plan.reply(None);
+        reply["viewDigest"] = json!(digest);
+        Ok(reply)
+    } else if let Some(refusal) = matches!(query.selector, Selector::Ranks(_))
+        .then(|| plan::rank_refusal(&plan.keep))
+        .flatten()
+    {
+        Err(refusal)
+    } else {
+        match params.get("viewDigest") {
+            Some(approved) if approved.as_str() != Some(&digest) => Err(plan.changed()),
+            _ if plan.is_empty() => Ok(plan.reply(Some(false))),
+            Some(_) => return confirm(plan, cloud.ks.device_pseudonym),
+            None => Err(invalid("viewDigest from the dry run is required")),
+        }
+    };
+    Ok(Prepared::Reply(request.commit(scope, |_, _| Ok(answer))))
+}
+
+fn confirm(plan: Plan, signer: [u8; 16]) -> Result<Prepared, Refusal> {
+    let summary = plan.summary(signer)?;
+    Ok(Prepared::Confirm {
+        plan,
+        signer,
+        summary,
+    })
+}
+
+fn start(
+    state: &EngramState,
+    request: &RequestKey,
+    scope: &Scope,
+    params: &Value,
+    plan: Plan,
+    signer: [u8; 16],
+) -> Answer {
+    let _guard =
+        match RunGuard::acquire_for_deletion(state, scope.account, plan.device, &plan.ranks()) {
+            Ok(guard) => guard,
+            Err(refusal) => return request.commit(scope, |_, _| Ok(Err(refusal))),
+        };
+    let cloud = Cloud::connect(state, scope, params)?;
+    let wire = match cloud.sign(&plan, signer) {
+        Ok(wire) => wire,
+        Err(refusal) => return request.commit(scope, |_, _| Ok(Err(refusal))),
+    };
+    let journal = Journal { plan, signer, wire };
+    let pending = request.record_pending(scope, journal.encode())?;
+    post(state, request, scope, params, cloud, pending, journal)
+}
+
+fn resume(
+    state: &EngramState,
+    request: &RequestKey,
+    scope: &Scope,
+    params: &Value,
+    pending: BackupRequestPending,
+) -> Answer {
+    let journal: Journal = serde_json::from_slice(&pending.journal).map_err(storage)?;
+    let _guard = RunGuard::acquire_for_deletion(
+        state,
+        scope.account,
+        journal.plan.device,
+        &journal.plan.ranks(),
+    )?;
+    let cloud = Cloud::connect(state, scope, params)?;
+    // The points may already be Removing: replay the exact bytes before doing
+    // any freshness check. Only a stale-parent verdict permits a replacement.
+    post(state, request, scope, params, cloud, pending, journal)
+}
+
+fn post(
+    state: &EngramState,
+    request: &RequestKey,
+    scope: &Scope,
+    params: &Value,
+    mut cloud: Cloud,
+    mut pending: BackupRequestPending,
+    mut journal: Journal,
+) -> Answer {
+    let mut replaced = false;
+    let answer = loop {
+        match cloud
+            .target
+            .post_signed_lifecycle_act(&scope.account, &journal.wire)
+        {
+            Ok(_) => {
+                state.forget_deleted_ranks(
+                    scope.account,
+                    journal.plan.device,
+                    &journal.plan.ranks(),
+                )?;
+                break Ok(journal.plan.reply(Some(true)));
+            }
+            Err(cloud::CloudError::Rejected(409, ref body))
+                if crate::enrollment::is_stale_control_head_refusal(body) =>
+            {
+                if replaced {
+                    // Keep the new pending wire so another retry can resume.
+                    return Err(Refusal::new(
+                        "signed_operation_stale",
+                        "The control head changed again; retry the same requestKey.",
+                    ));
+                }
+                cloud = Cloud::connect(state, scope, params)?;
+                match cloud.sign(&journal.plan, journal.signer) {
+                    Ok(wire) => journal.wire = wire,
+                    Err(refusal) if refusal.code == "cloud_read_error" => return Err(refusal),
+                    Err(refusal) => break Err(refusal),
+                }
+                let next = journal.encode();
+                request.advance_pending(scope, &pending, BackupRequestUpdate::Pending(&next))?;
+                pending.journal = next;
+                replaced = true;
+            }
+            Err(error) => match worker_refusal(&error) {
+                Some(refusal) => break Err(refusal),
+                // Transport loss does not tell us whether the record committed.
+                None => {
+                    return Err(Refusal::new(
+                        "cloud_unreachable",
+                        "The cloud did not confirm the deletion; retry the same requestKey.",
+                    ))
+                }
+            },
+        }
+    };
+    let encoded = serde_json::to_vec(&answer).expect("JSON answer is serializable");
+    request.advance_pending(scope, &pending, BackupRequestUpdate::Answer(&encoded))?;
+    answer
+}
+
+fn worker_refusal(error: &cloud::CloudError) -> Option<Refusal> {
+    let cloud::CloudError::Rejected(409, body) = error else {
+        return None;
+    };
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let code = parsed["code"].as_str()?;
+    let detail = match code {
+        "restore_point_changed"
+        | "restore_point_deleted"
+        | "restore_point_is_newest"
+        | "restore_point_in_use"
+        | "restore_point_holds_last_copy" => {
+            json!({"ranks": parsed["detail"]["ranks"].as_array()?})
+        }
+        "delete_not_supported_by_all_computers" => {
+            json!({"computers": parsed["detail"]["computers"].as_array()?})
+        }
+        "control_chain_full" => {
+            return Some(
+                crate::cloud_route_error(cloud::CloudError::Rejected(409, body.clone())).into(),
+            )
+        }
+        _ => return None,
+    };
+    Some(Refusal {
+        code: code.into(),
+        detail,
+    })
+}
+
+impl EngramState {
+    /// Apply a verified deletion to this computer's matching local generations.
+    /// A reused rank is not the deleted point unless the manifest also matches.
+    pub(crate) fn forget_deleted_ranks(
+        &self,
+        account: [u8; 16],
+        device: [u8; 16],
+        ranks: &[(u64, [u8; 16])],
+    ) -> Result<(), Refusal> {
+        let Some(ks) = self.enrollment_checked()? else {
+            return Err(super::not_enrolled().into());
+        };
+        if ks.account_id != account {
+            return Err(super::not_enrolled().into());
+        }
+        if ks.device_pseudonym != device {
+            return Ok(());
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| Refusal::new("no_storage", "no managed storage"))?
+            .enrollment_scope()
+            .map_err(storage)?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| Refusal::new("no_storage", "no keystore home"))?;
+        let staging_root = kf.data_dir().join("staging");
+        for &(rank, manifest) in ranks {
+            if store
+                .restore_point_marked_deleted(account, device, rank, manifest)
+                .map_err(storage)?
+            {
+                continue;
+            }
+            if let Some(local) = store
+                .generation(Some(rank))
+                .map_err(storage)?
+                .filter(|row| row.published && row.manifest_object_id == manifest)
+            {
+                match std::fs::remove_dir_all(staging_root.join(hex16(&local.pub_id))) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(storage(error)),
+                }
+            }
+            // Mark after removing staging. A restart between those steps sees
+            // the missing directory and can finish without removing it twice.
+            store
+                .with_backup_app_write(account, |write| {
+                    write.mark_restore_point_deleted(device, rank, manifest)
+                })
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

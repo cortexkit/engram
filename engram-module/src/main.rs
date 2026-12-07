@@ -1134,6 +1134,11 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("List one page of restore points across the account's computers.".to_string()),
                 },
                 ManagementOperation {
+                    name: backup_app::delete_restore_points::OPERATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Preview or confirm deletion of old restore points on one computer.".into()),
+                },
+                ManagementOperation {
                     name: BACKUP_BROWSE_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("Browse entries or one directory of a published restore point.".to_string()),

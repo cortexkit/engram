@@ -20,6 +20,29 @@ pub(super) enum GenerationState {
     Removing,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+// Matches the Worker's refusal precedence, from highest to lowest.
+pub(super) enum Blocker {
+    Changed,
+    Removing,
+    Newest,
+    InUse,
+    HoldsLastCopy,
+}
+
+impl Blocker {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Changed => "restore_point_changed",
+            Self::Removing => "restore_point_deleted",
+            Self::Newest => "restore_point_is_newest",
+            Self::InUse => "restore_point_in_use",
+            Self::HoldsLastCopy => "restore_point_holds_last_copy",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Generation {
     #[serde(deserialize_with = "hex_id")]
@@ -31,9 +54,17 @@ pub(super) struct Generation {
     pub(super) captured_at: u64,
     pub(super) state: GenerationState,
     object_count: Option<u64>,
-    new_bytes: Option<u64>,
+    pub(super) new_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "read_blocked")]
+    pub(super) blocked: Option<Option<Blocker>>,
     quarantined_at: Option<u64>,
     restorable_until: Option<u64>,
+}
+
+fn read_blocked<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<Blocker>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 fn hex_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 16], D::Error> {
@@ -58,8 +89,11 @@ impl Generation {
                 GenerationState::Quarantined => "restorable_until",
                 GenerationState::Retired | GenerationState::Removing => "removing",
             },
-            "deletable": false,
-            "deletableReason": "not_available",
+            "deletable": self.blocked == Some(None),
+            "deletableReason": match self.blocked {
+                Some(blocker) => json!(blocker),
+                None => json!("not_available"),
+            },
         });
         if self.state == GenerationState::Quarantined {
             let until = self
@@ -117,6 +151,13 @@ impl GenerationPage {
         ks: &keystore::Keystore,
         after: Option<Key>,
     ) -> Result<Self, Refusal> {
+        Self::read_with(after, |after| target.backup_generation_page(ks, after))
+    }
+
+    pub(super) fn read_with(
+        after: Option<Key>,
+        fetch: impl FnOnce(Option<&str>) -> Result<Value, cloud::CloudError>,
+    ) -> Result<Self, Refusal> {
         let failure = || {
             (
                 "cloud_read_error".into(),
@@ -124,9 +165,7 @@ impl GenerationPage {
             )
         };
         let cursor = after.map(|(device, rank)| generation_key_cursor(&device, rank));
-        let response = target
-            .backup_generation_page(ks, cursor.as_deref())
-            .map_err(|_| failure())?;
+        let response = fetch(cursor.as_deref()).map_err(|_| failure())?;
         let page: Self = serde_json::from_value(response).map_err(|_| failure())?;
         let mut prev = after;
         for row in &page.rows {
@@ -151,6 +190,11 @@ impl GenerationPage {
     pub(super) fn incomplete_from(&self) -> Option<[u8; 16]> {
         self.next.as_ref()?;
         self.rows.last().map(|row| row.device)
+    }
+
+    pub(super) fn continuation(&self) -> Option<Key> {
+        self.next.as_ref()?;
+        self.rows.last().map(Generation::key)
     }
 }
 
