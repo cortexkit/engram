@@ -41,6 +41,7 @@ const ADD_PRUNE_SEED: &str =
     "ALTER TABLE v2_registers ADD COLUMN reservation_prune_seeded INTEGER NOT NULL DEFAULT 1";
 const ADD_AUDIT_MUTATION_SEQ: &str =
     "ALTER TABLE v2_registers ADD COLUMN audit_mutation_seq INTEGER NOT NULL DEFAULT 0";
+const ADD_GENERATION_NEW_BYTES: &str = "ALTER TABLE v3_generations ADD COLUMN new_bytes INTEGER";
 
 fn schema_error(error: Refusal) -> RowsError {
     RowsError::Storage(format!("claim schema: {}", error.code()))
@@ -79,6 +80,7 @@ pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> 
             ADD_CLAIM_HIGH_WATER,
         ),
         ("v2_registers", "reservation_prune_seeded", ADD_PRUNE_SEED),
+        ("v3_generations", "new_bytes", ADD_GENERATION_NEW_BYTES),
     ] {
         match rows.counting().query_typed::<serde::de::IgnoredAny>(
             &format!("SELECT {column} FROM {table} LIMIT 0"),
@@ -135,6 +137,13 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
             settlement::seed_reservation_pruning(rows, now)?;
             store.exec(ADD_PRUNE_SEED, &[]).map_err(schema_error)
         })?;
+    }
+    // A generation row cannot recover the sizes of its original uploads.
+    // Leave pre-upgrade rows NULL instead of reporting them as zero bytes.
+    if !has_column(&store, "v3_generations", "new_bytes").map_err(schema_error)? {
+        store
+            .exec(ADD_GENERATION_NEW_BYTES, &[])
+            .map_err(schema_error)?;
     }
     // Each activation re-runs these idempotent statements instead of probing
     // `sqlite_master` first: the catalog has no index, so every probe reads

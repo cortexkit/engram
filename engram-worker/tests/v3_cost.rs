@@ -29,6 +29,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "v3_cost/cold_activation.rs"]
 mod cold_activation;
+#[path = "v3_cost/generation_sizes.rs"]
+mod generation_sizes;
 #[path = "v3_cost/nonces.rs"]
 mod nonces;
 #[path = "v3_cost/pin_renewal.rs"]
@@ -931,7 +933,7 @@ fn floor_get(acct: &Acct, params: &[(&str, &str)]) -> Response {
         .unwrap()
 }
 
-fn floor_reads(cell: &Cell, predicate: impl Fn(&str) -> bool) -> (u64, u64) {
+fn statement_reads(cell: &Cell, predicate: impl Fn(&str) -> bool) -> (u64, u64) {
     cell.trace["reads_by_statement_calls_rows"]
         .as_object()
         .unwrap()
@@ -973,7 +975,7 @@ fn v3_cost_commit_and_retention_floor_reads_are_keyed() {
             1,
             "one entry-floor row update for one captured entry"
         );
-        let cost = floor_reads(&cell, |sql| {
+        let cost = statement_reads(&cell, |sql| {
             sql.starts_with("SELECT") && sql.contains("v3_entry_floors")
         });
         assert_eq!(
@@ -982,7 +984,7 @@ fn v3_cost_commit_and_retention_floor_reads_are_keyed() {
             "all floor reads in this commit are the same captured entry"
         );
         assert_eq!(
-            floor_reads(&cell, |sql| sql.starts_with("SELECT")
+            statement_reads(&cell, |sql| sql.starts_with("SELECT")
                 && sql.contains("v3_entry_floors")
                 && !sql.contains("entry IN (?)")),
             (0, 0)
@@ -999,14 +1001,14 @@ fn v3_cost_commit_and_retention_floor_reads_are_keyed() {
             serde_json::from_str::<Value>(&get.body).unwrap()["rows"][0]["entry"],
             entry
         );
-        let get_cost = floor_reads(&get, |sql| sql.contains("v3_entry_floors"));
+        let get_cost = statement_reads(&get, |sql| sql.contains("v3_entry_floors"));
         assert_eq!(get_cost, (1, 1), "the targeted read uses one entry key");
 
         acct.fixture(
             json!({"action":"sql", "sql":"UPDATE v3_generations SET state=2 WHERE rank=1"}),
         );
         let retire = measure(&acct, "retention active floor", || acct.run("Retention"));
-        let retire_cost = floor_reads(&retire, |sql| sql.contains("v3_entry_floors"));
+        let retire_cost = statement_reads(&retire, |sql| sql.contains("v3_entry_floors"));
         assert_eq!(
             retire_cost,
             (1, 2),

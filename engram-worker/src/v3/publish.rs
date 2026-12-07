@@ -562,6 +562,7 @@ struct Prepared {
     set: GenSet,
     generation: Generation,
     uploads: Vec<UploadProof>,
+    new_bytes: u64,
     entries: Vec<(Id, u8)>,
 }
 
@@ -768,6 +769,7 @@ fn prepare<B: SqlBackend>(
         .map(|b| (b.batch_id, b))
         .collect();
     let mut uploads = Vec::new();
+    let mut new_bytes = 0u64;
     for upload in declaration.uploads {
         let batch = batches
             .get(&upload.batch_id)
@@ -775,6 +777,9 @@ fn prepare<B: SqlBackend>(
         if !batch.claims.iter().any(|c| c == &upload.claim) {
             return Err(Refusal::AdditionWithoutClaim);
         }
+        new_bytes = new_bytes
+            .checked_add(upload.claim.wire_len)
+            .ok_or(Refusal::InvalidInput)?;
         uploads.push(UploadProof {
             key: batch.key,
             batch_id: upload.batch_id,
@@ -799,6 +804,7 @@ fn prepare<B: SqlBackend>(
         set,
         generation,
         uploads,
+        new_bytes,
         entries,
     })
 }
@@ -1027,7 +1033,7 @@ async fn commit<B: SqlBackend>(
             sets.put_chunks(owner,&chunks)?;
         }
         store.apply(&effects)?;
-        exec(rows,"UPDATE v3_generations SET commit_hash=?,head_hash=?,published_at=?,mirror_state=1 WHERE device=? AND rank=?", &[blob(hash),blob(head_hash.0),number(p.header.published_at)?,blob(device),number(*rank)?])?;
+        exec(rows,"UPDATE v3_generations SET commit_hash=?,head_hash=?,published_at=?,mirror_state=1,new_bytes=? WHERE device=? AND rank=?", &[blob(hash),blob(head_hash.0),number(p.header.published_at)?,number(p.new_bytes)?,blob(device),number(*rank)?])?;
         exec(rows,"UPDATE v2_registers SET current_rank=MAX(current_rank,?) WHERE id=1", &[number(*rank)?])?;
         // The legacy journal has no production writer or reader; commit leaves it empty.
         exec(rows,"DELETE FROM v3_staging WHERE pub_id=?", &[blob(pub_id.0)])?;
