@@ -329,17 +329,27 @@ impl EngramState {
 
         let local = store.generation(seq).map_err(store_error)?;
         let staging_root = kf.data_dir().join("staging");
-        let (cloud, cloud_reader) = self.verify_cloud(params, &ks, read_source)?;
+        let not_found = || ("not_found".into(), "no such generation".into());
+        let (cloud, cloud_reader) =
+            self.verify_cloud(params, &ks, read_source)
+                .map_err(|error| {
+                    if local.is_none()
+                        && matches!(error.0.as_str(), "cloud_unavailable" | "cloud_unreachable")
+                    {
+                        not_found()
+                    } else {
+                        error
+                    }
+                })?;
         let allow_offline = || {
-            Ok(match read_source {
-                VerifyReadSource::Local => {
-                    crate::generation_deletions::generation_allows_offline(store, local.as_ref())?
-                }
-                VerifyReadSource::Cloud => {
-                    // Unit tests can supply an object reader without a Worker.
-                    cfg!(test) && cloud.is_none() && cloud_reader.is_some()
-                }
-            } || (seq.is_none() && local.is_none() && cloud.is_none()))
+            // Both verify sources require a local ledger row. Still check a
+            // reachable chain before reporting a missing rank as not found.
+            Ok(local.is_none()
+                || (matches!(read_source, VerifyReadSource::Local)
+                    && crate::generation_deletions::generation_allows_offline(
+                        store,
+                        local.as_ref(),
+                    )?))
         };
         let chain = self.generation_read_chain(&ks, cloud.as_ref(), allow_offline)?;
         if let (Some(chain), Some(rank)) =
@@ -353,7 +363,7 @@ impl EngramState {
                 local.as_ref(),
             )?;
         }
-        let generation = local.ok_or(("not_found".into(), "no such generation".into()))?;
+        let generation = local.ok_or_else(not_found)?;
         self.note_generation_read(ks.account_id, ks.device_pseudonym, generation.device_seq);
         let control_chain = chain
             .as_ref()
@@ -626,28 +636,21 @@ impl EngramState {
             return Ok((None, Some(reader)));
         }
         let target = match read_source {
-            VerifyReadSource::Local => self
-                .cloud_worker_target(params, ks, self.keystore.as_ref())
-                .or_else(|| self.cloud_target(params)),
+            VerifyReadSource::Local => self.cloud_worker_target_for_read(params, ks)?,
             VerifyReadSource::Cloud => {
-                match self.cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()) {
-                    Ok(target) => Some(target),
-                    Err(WorkerTargetUnavailable::NotConfigured) => {
-                        return Err((
-                            "cloud_unavailable".into(),
-                            "source \"cloud\" needs a configured cloud target".into(),
-                        ))
-                    }
-                    Err(WorkerTargetUnavailable::ConfigInvalid(reason)) => {
-                        return Err(("cloud_config_invalid".into(), reason));
-                    }
-                    Err(WorkerTargetUnavailable::MintFailed(error)) => {
-                        return Err((
+                let target = self.cloud_target_for_read(params)?.ok_or((
+                    "cloud_unavailable".into(),
+                    "source \"cloud\" needs a configured cloud target".into(),
+                ))?;
+                ensure_worker_token_resyncing(&target, ks, self.keystore.as_ref()).map_err(
+                    |error| {
+                        (
                             "cloud_unreachable".into(),
                             format!("source \"cloud\": the worker token mint failed: {error:?}"),
-                        ))
-                    }
-                }
+                        )
+                    },
+                )?;
+                Some(target)
             }
         };
         let reader = target
