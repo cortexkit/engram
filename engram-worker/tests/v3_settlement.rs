@@ -1226,7 +1226,7 @@ fn commit_records_true_floor_rank_dispositions_and_exact_mirror_key() {
 
 #[test]
 fn successful_commit_arms_retention_that_retires_an_old_generation() {
-    use engram_core::cloud::v3::decide::GRACE_MS;
+    use engram_core::cloud::v3::decide::QUARANTINE_GRACE_MS;
     let mut a = Account::new();
     a.sql("UPDATE v2_registers SET v3_ready=1 RETURNING v3_ready");
     a.at = now() + 3_600_000;
@@ -1247,7 +1247,7 @@ fn successful_commit_arms_retention_that_retires_an_old_generation() {
     );
     a.sql(&format!(
         "UPDATE v3_generations SET state=1,quarantined_at={} WHERE rank=1 RETURNING rank",
-        a.at - GRACE_MS - 1
+        a.at - QUARANTINE_GRACE_MS - 1
     ));
     a.sql("DELETE FROM v2_tasks WHERE kind=100 RETURNING kind");
     let second = object(&a, 0x63, ObjectType::Manifest);

@@ -6,6 +6,7 @@ use engram_core::{
         token::{AncestryHeader, TokenHeaderBody},
         v3::{
             claim::{ClaimHeader, CLAIM_HEADER},
+            decide::SIGHTING_GRACE_MS,
             idset,
             publication::{self, Counts, Declaration, Entry, Page, Upload},
             publish_wire::{Begin, Envelope, Reply, Request, Source, Stored},
@@ -28,7 +29,6 @@ use std::{
 };
 
 const DAY: u64 = 86_400_000;
-const GRACE: u64 = 7 * DAY;
 const SESSION: [u8; 16] = [90; 16];
 const INSTANCE: [u8; 16] = [91; 16];
 fn hex(b: &[u8]) -> String {
@@ -175,7 +175,7 @@ impl Case {
     }
     fn candidate(&self, id: [u8; 16], bytes: u64) {
         self.fixture(
-            json!({"action":"candidate","id":id,"bytes":bytes,"first_seen":self.at-GRACE-1000}),
+            json!({"action":"candidate","id":id,"bytes":bytes,"first_seen":self.at-SIGHTING_GRACE_MS-1000}),
         );
     }
     fn object(&self, n: u8, kind: ObjectType) -> (PublishClaim, Vec<u8>) {

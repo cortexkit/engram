@@ -1187,9 +1187,10 @@ ancestry confirms the atomic CAS, completion records the local protected union,
 root confirmation and fold watermarks before attempting local pruning. The
 store still checks the completed/settled sequence, matching local root
 confirmation, unreleased cuts and the retained suffix; WAL/fallback bytes
-needed for recovery and floor rows remain. Dropped cloud objects become
-eligible for the account's mark-and-sweep only after the seven-day grace and
-deletion rechecks; trim adds no cloud delete route or early refund.
+needed for recovery and floor rows remain. The account's mark-and-sweep must
+see a dropped cloud object unreferenced, wait at least 48 hours and 8 minutes
+from that sighting, and recheck references before deletion. Trim adds no cloud
+delete route or early refund.
 
 ## Backup publication isolation
 

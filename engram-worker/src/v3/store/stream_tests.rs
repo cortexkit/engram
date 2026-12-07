@@ -233,7 +233,7 @@ fn streamed_mark_and_sweep_match_whole_set_oracle_many_seeds() {
             "mark seed {seed}"
         );
         let all_ids: Vec<_> = (0..220).map(id).collect();
-        let late = decide::GRACE_MS + 1;
+        let late = decide::QUARANTINE_GRACE_MS + 1;
         assert_eq!(
             decide::contributors_for(&sql, late, &all_ids).unwrap(),
             decide::live_contributors(&oracle, late)

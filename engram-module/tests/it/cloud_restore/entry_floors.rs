@@ -1,7 +1,7 @@
 use super::super::{bytes, read_keystore, required_runtime, rpc, rpc_error, serial, worker_chain};
 use crate::support;
 use engram_core::{
-    cloud::v3::decide::GRACE_MS,
+    cloud::v3::decide::QUARANTINE_GRACE_MS,
     control::{LifecycleAct, RecordBody},
 };
 use engram_worker_harness::{hex, proxy::RecordingProxy, V2Credential, WorkerHarness};
@@ -117,7 +117,7 @@ fn retained_entry_floors_list_release_and_refuse_through_the_real_worker() {
         assert!(matches!(&records.last().unwrap().body,
             RecordBody::Lifecycle(LifecycleAct::ReleaseEntryFloors { floors })
                 if floors.len() == 1 && floors[0].device == device && floors[0].rank == first_rank.as_u64().unwrap()));
-        hook(json!({"operation":"clock_offset","offset_ms": GRACE_MS + 60_000}));
+        hook(json!({"operation":"clock_offset","offset_ms": QUARANTINE_GRACE_MS + 60_000}));
         retention();
         let state = generation_state(first_rank).as_u64().unwrap();
         assert!(state == 2 || state == 3, "retention must retire the released generation, got {state}");

@@ -4,7 +4,7 @@ use engram_core::{
     client_ops::PublishClaim,
     cloud::v3::{
         claim::{ClaimHeader, CLAIM_HEADER},
-        decide::MAX_EDGE_UPLOAD_MS,
+        decide::{MAX_EDGE_UPLOAD_MS, SIGHTING_GRACE_MS},
         publication::{self, Counts, Declaration, Page, Upload},
         publish_wire::{Begin, Envelope, Reply, Request, Stored},
         session::Hex,
@@ -99,7 +99,7 @@ fn t_quota_recovers_each_named_await_and_late_put_after_absence_refund() {
     a.assert_quota(0, bytes + own.0.wire_len, wrapper);
 
     a.at += DAY;
-    a.fixture(json!({"action":"candidate","id":absent.0.object_id,"bytes":absent.0.wire_len,"first_seen":a.at-7*DAY-1,"uncharged":true}));
+    a.fixture(json!({"action":"candidate","id":absent.0.object_id,"bytes":absent.0.wire_len,"first_seen":a.at-SIGHTING_GRACE_MS-1,"uncharged":true}));
     success(a.phase("Mark"));
     success(a.phase("Scan"));
     a.assert_quota(0, bytes + own.0.wire_len, wrapper);

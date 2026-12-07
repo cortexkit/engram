@@ -526,6 +526,8 @@ to list, copy, import and delete the files.
 
 Retention policy in core `cloud/v3/decide.rs` and worker `v3/retention.rs`
 advances generations through Retained, Quarantined, Retired and Removing.
+The quarantine keeps the full closure eligible for new restore pins for two
+days after retention ends.
 Entry floors and full/entry restore pins protect the relevant sets. Generation
 record and mirror removal are separate from object deletion: they remove
 contributors, not ciphertext directly.
@@ -537,14 +539,16 @@ deadline one minute out so interrupted work resumes; an unfinished page
 re-arms for now without pushing back earlier work.
 
 The account alarm drives a daily mark-and-sweep (`v3/sweep.rs`). Mark unions
-Retained generation closures, protected entry sections, pins, container
-closures and Open/Resolving claims. An event watermark protects references
-admitted during the epoch. The R2 scan advances through listing pages until
-`truncated` is false and compares the listing with the mark and previous
-sightings. Normally an unreferenced object needs two sightings at least seven
-days apart; abandoned
-uploads that were never named have a separate path. A fresh claim check closes
-the mark-to-delete race before a deletion batch is persisted.
+Retained and still-protected Quarantined closures, protected entry sections,
+pins, container closures and Open/Resolving claims. An event watermark
+protects references admitted during the epoch. The R2 scan advances through
+listing pages until `truncated` is false and compares the listing with the
+mark and previous sightings. Normally an unreferenced object needs two
+sightings and cannot be claimed for deletion until 48 hours and 8 minutes
+after the first (the maximum reservation plus the edge-upload window and
+5 minutes). Abandoned uploads that were never named have a separate path.
+A fresh claim check closes the mark-to-delete race before a deletion batch
+is persisted.
 
 Deletion writes an intent under `{account}/retired/v3/` before issuing R2
 deletes. After R2 acknowledges a delete, `confirm_delete` refunds quota and marks

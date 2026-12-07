@@ -209,10 +209,7 @@ fn advance<B: SqlBackend>(rows: &SqlRows<B>, now: u64, state: &mut Cursor) -> R<
                     transition(rows, g, 1, Some(now))?;
                 }
             }
-            1 if now
-                >= g.quarantined_at
-                    .ok_or_else(corrupt)?
-                    .saturating_add(GRACE_MS)
+            1 if decide::quarantine_ended(g.quarantined_at.ok_or_else(corrupt)?, now)
                 && !live_pin(rows, key, now)? =>
             {
                 transition(rows, g, 2, None)?
@@ -631,7 +628,7 @@ mod tests {
                 assert_eq!(generation_state(&rows, device, rank), 0);
             }
         }
-        let later = NOW + GRACE_MS;
+        let later = NOW + decide::QUARANTINE_GRACE_MS;
         for _ in 0..6 {
             next_page(&rows, later);
         }
