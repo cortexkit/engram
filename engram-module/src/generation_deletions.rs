@@ -1,0 +1,233 @@
+use std::sync::{atomic::AtomicU8, Arc, Mutex};
+
+use engram_core::control::{record_hash, ControlRecord, LifecycleAct, RecordBody};
+use engram_store::{EngramStore, GenerationRow};
+
+use crate::{cloud::CloudTarget, keystore::Keystore, ActiveRun, EngramState, RunGuard};
+
+type Id = [u8; 16];
+type ReadError = (String, String);
+
+fn deleted_ranks(chain: &[ControlRecord], device: Id) -> impl Iterator<Item = (u64, Id)> + '_ {
+    chain
+        .iter()
+        .flat_map(move |record| match &record.body {
+            RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+                device: target,
+                ranks,
+            }) if *target == device => ranks.as_slice(),
+            _ => &[],
+        })
+        .copied()
+}
+
+pub(crate) struct ReadChain(Vec<ControlRecord>);
+
+impl ReadChain {
+    pub(crate) fn manifest_verifier(&self) -> Result<crate::ManifestVerifier, ReadError> {
+        crate::manifest_verifier(&self.0)
+    }
+
+    /// With no current row, a signed entry still identifies the purged rank.
+    pub(crate) fn check(
+        &self,
+        device: Id,
+        rank: u64,
+        manifest: Option<Id>,
+    ) -> Result<(), ReadError> {
+        if deleted_ranks(&self.0, device).any(|(deleted_rank, deleted_id)| {
+            deleted_rank == rank && manifest.is_none_or(|id| id == deleted_id)
+        }) {
+            return Err((
+                "restore_point_deleted".into(),
+                format!("Restore point {rank} was deleted."),
+            ));
+        }
+        Ok(())
+    }
+
+    /// With no local row, check a surviving cloud row's identity before
+    /// falling back to the signed deletion of the now-absent rank.
+    pub(crate) fn check_requested(
+        &self,
+        target: Option<&CloudTarget>,
+        ks: &Keystore,
+        device: Id,
+        rank: u64,
+        local: Option<&GenerationRow>,
+    ) -> Result<(), ReadError> {
+        let manifest = match local {
+            Some(row) => Some(row.manifest_object_id),
+            None if deleted_ranks(&self.0, device).any(|(deleted, _)| deleted == rank) => {
+                let target = target.ok_or_else(chain_unavailable)?;
+                cloud_generation_row(target, ks, device, rank, true)?
+                    .as_ref()
+                    .map(generation_manifest_id)
+                    .transpose()?
+            }
+            None => return Ok(()),
+        };
+        self.check(device, rank, manifest)
+    }
+}
+
+pub(crate) fn cloud_generation_row(
+    target: &CloudTarget,
+    ks: &Keystore,
+    device: Id,
+    rank: u64,
+    single_page: bool,
+) -> Result<Option<serde_json::Value>, ReadError> {
+    if rank == 0 {
+        return Ok(None);
+    }
+    let rows = if single_page {
+        target.restore_generation_page(&ks.account_id, &ks.device_pseudonym, &device, rank)
+    } else {
+        target.get_generations(&ks.account_id)
+    }
+    .map_err(cloud_read_error)?;
+    Ok(rows.into_iter().find(|row| {
+        row["device"].as_str().and_then(crate::hex_to_16) == Some(device)
+            && row["rank"].as_u64() == Some(rank)
+    }))
+}
+
+pub(crate) fn generation_manifest_id(row: &serde_json::Value) -> Result<Id, ReadError> {
+    row["manifest_id"]
+        .as_str()
+        .and_then(crate::hex_to_16)
+        .ok_or((
+            "cloud_unreachable".into(),
+            "generation manifest_id is malformed".into(),
+        ))
+}
+
+pub(crate) fn cloud_read_error(error: crate::cloud::CloudError) -> ReadError {
+    ("cloud_unreachable".into(), format!("{error:?}"))
+}
+
+fn chain_unavailable() -> ReadError {
+    (
+        "cloud_unreachable".into(),
+        "The cloud control chain is unavailable.".into(),
+    )
+}
+
+pub(crate) fn generation_allows_offline(
+    store: &EngramStore,
+    local: Option<&GenerationRow>,
+) -> Result<bool, ReadError> {
+    let Some(row) = local else {
+        return Ok(false);
+    };
+    let attempted = |rank| {
+        store
+            .publication_attempt(rank)
+            .map(|row| row.is_some())
+            .map_err(crate::store_error)
+    };
+    if !row.published {
+        return Ok(!attempted(row.device_seq)?);
+    }
+    let is_local_head = store
+        .newest_published_generation()
+        .map_err(crate::store_error)?
+        .is_some_and(|head| {
+            head.device_seq == row.device_seq && head.manifest_object_id == row.manifest_object_id
+        });
+    if !is_local_head {
+        return Ok(false);
+    }
+    // The Worker may have moved the head even though the publication reply
+    // never reached this daemon. An unresolved attempt makes the old head
+    // unsafe to restore without checking the chain.
+    for next in store
+        .list_unpublished_generations()
+        .map_err(crate::store_error)?
+    {
+        if next.device_seq > row.device_seq && attempted(next.device_seq)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl EngramState {
+    /// Called while holding the run guard, before a reader starts using staging.
+    pub(crate) fn generation_read_chain(
+        &self,
+        ks: &Keystore,
+        target: Option<&CloudTarget>,
+        allow_offline: impl FnOnce() -> Result<bool, ReadError>,
+    ) -> Result<Option<ReadChain>, ReadError> {
+        let Some(target) = target else {
+            return if allow_offline()? {
+                Ok(None)
+            } else {
+                Err(chain_unavailable())
+            };
+        };
+        let wires = match target.get_chain(&ks.account_id, 0) {
+            Ok(wires) => wires,
+            Err(error) => {
+                if !allow_offline()? {
+                    return Err(cloud_read_error(error));
+                }
+                eprintln!("engram: control chain unavailable ({error:?}); allowing the head or local-only restore point");
+                return Ok(None);
+            }
+        };
+        let chain = crate::decode_verified_chain(&wires)?;
+        let hashes: Vec<_> = chain.iter().map(record_hash).collect();
+        crate::check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
+        let own: Vec<_> = deleted_ranks(&chain, ks.device_pseudonym).collect();
+        if !own.is_empty() {
+            if let Err(error) = self.forget_deleted_ranks(ks.account_id, ks.device_pseudonym, &own)
+            {
+                eprintln!("engram: could not clean up deleted restore points: {error:?}");
+            }
+        }
+        Ok(Some(ReadChain(chain)))
+    }
+
+    pub(crate) fn deletion_cleanup(&self) -> Option<SyncDeletionCleanup> {
+        Some(SyncDeletionCleanup {
+            store: self.store.clone()?,
+            keystore: self.keystore.clone()?,
+            run_slot: Arc::clone(&self.run_slot),
+            active_run: Arc::clone(&self.active_run),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SyncDeletionCleanup {
+    store: EngramStore,
+    keystore: crate::keystore::KeystoreFile,
+    run_slot: Arc<Mutex<Option<ActiveRun>>>,
+    active_run: Arc<AtomicU8>,
+}
+
+impl SyncDeletionCleanup {
+    pub(crate) fn apply(&self, ks: &Keystore, chain: &[ControlRecord]) {
+        let mut own = deleted_ranks(chain, ks.device_pseudonym).peekable();
+        if own.peek().is_none() {
+            return;
+        }
+        // A sync may be a token refresh for a reader that is still using
+        // staging. Leave cleanup for a sync that can claim the run slot.
+        let Ok(_guard) = RunGuard::for_sync_cleanup(&self.run_slot, &self.active_run) else {
+            return;
+        };
+        if let Err(error) = crate::backup_app::delete_restore_points::forget_deleted_ranks(
+            &self.store,
+            &self.keystore,
+            ks.account_id,
+            ks.device_pseudonym,
+            &own.collect::<Vec<_>>(),
+        ) {
+            eprintln!("engram: could not clean up deleted restore points: {error:?}");
+        }
+    }
+}

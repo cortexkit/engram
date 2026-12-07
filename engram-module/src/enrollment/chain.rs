@@ -327,6 +327,7 @@ pub(crate) fn sync_chain_settling_with_cause(
             .map_err(crate::keystore::ceremony_failure)?;
     }
     kf.remember_roster_additions(&chain, &roster);
+    target.cleanup_synced_deletions(ks, &chain);
     Ok(roster.head)
 }
 

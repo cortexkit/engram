@@ -329,54 +329,63 @@ impl EngramState {
         device: [u8; 16],
         ranks: &[(u64, [u8; 16])],
     ) -> Result<(), Refusal> {
-        let Some(ks) = self.enrollment_checked()? else {
-            return Err(super::not_enrolled().into());
-        };
-        if ks.account_id != account {
-            return Err(super::not_enrolled().into());
-        }
-        if ks.device_pseudonym != device {
-            return Ok(());
-        }
         let store = self
             .store
             .as_ref()
-            .ok_or_else(|| Refusal::new("no_storage", "no managed storage"))?
-            .enrollment_scope()
-            .map_err(storage)?;
+            .ok_or_else(|| Refusal::new("no_storage", "no managed storage"))?;
         let kf = self
             .keystore
             .as_ref()
             .ok_or_else(|| Refusal::new("no_storage", "no keystore home"))?;
-        let staging_root = kf.data_dir().join("staging");
-        for &(rank, manifest) in ranks {
-            if store
-                .restore_point_marked_deleted(account, device, rank, manifest)
-                .map_err(storage)?
-            {
-                continue;
-            }
-            if let Some(local) = store
-                .generation(Some(rank))
-                .map_err(storage)?
-                .filter(|row| row.published && row.manifest_object_id == manifest)
-            {
-                match std::fs::remove_dir_all(staging_root.join(hex16(&local.pub_id))) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(storage(error)),
-                }
-            }
-            // Mark after removing staging. A restart between those steps sees
-            // the missing directory and can finish without removing it twice.
-            store
-                .with_backup_app_write(account, |write| {
-                    write.mark_restore_point_deleted(device, rank, manifest)
-                })
-                .map_err(storage)?;
-        }
-        Ok(())
+        forget_deleted_ranks(store, kf, account, device, ranks)
     }
+}
+
+pub(crate) fn forget_deleted_ranks(
+    store: &engram_store::EngramStore,
+    kf: &crate::keystore::KeystoreFile,
+    account: [u8; 16],
+    device: [u8; 16],
+    ranks: &[(u64, [u8; 16])],
+) -> Result<(), Refusal> {
+    let Some(ks) = kf.load().map_err(crate::enrollment_load_failure)? else {
+        return Err(super::not_enrolled().into());
+    };
+    if ks.account_id != account {
+        return Err(super::not_enrolled().into());
+    }
+    if ks.device_pseudonym != device {
+        return Ok(());
+    }
+    let store = store.enrollment_scope().map_err(storage)?;
+    let staging_root = kf.data_dir().join("staging");
+    for &(rank, manifest) in ranks {
+        if store
+            .restore_point_marked_deleted(account, device, rank, manifest)
+            .map_err(storage)?
+        {
+            continue;
+        }
+        if let Some(local) = store
+            .generation(Some(rank))
+            .map_err(storage)?
+            .filter(|row| row.manifest_object_id == manifest)
+        {
+            match std::fs::remove_dir_all(staging_root.join(hex16(&local.pub_id))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage(error)),
+            }
+        }
+        // Mark after removing staging. A restart between those steps sees
+        // the missing directory and can finish without removing it twice.
+        store
+            .with_backup_app_write(account, |write| {
+                write.mark_restore_point_deleted(device, rank, manifest)
+            })
+            .map_err(storage)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

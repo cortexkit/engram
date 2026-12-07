@@ -216,6 +216,7 @@ pub struct CloudTarget {
     /// refusal run one sync and share the token it mints.
     stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
     usage_observer: Option<crate::backup_app::UsageObserver>,
+    deletion_cleanup: Option<crate::generation_deletions::SyncDeletionCleanup>,
 }
 
 impl CloudTarget {
@@ -231,16 +232,8 @@ impl CloudTarget {
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: None,
+            deletion_cleanup: None,
         }
-    }
-
-    /// Install the sync `bearer()` runs, once, when its mid-run re-mint is
-    /// refused because the captured control head is no longer the cloud's.
-    pub fn set_stale_head_resync(&self, resync: StaleHeadResync) {
-        *self
-            .stale_head_resync
-            .lock()
-            .expect("stale head resync mutex") = Some(resync);
     }
 
     /// The bearer for non-bootstrap calls: a live worker token, cached or
@@ -1532,6 +1525,7 @@ impl CloudTarget {
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: self.usage_observer.clone(),
+            deletion_cleanup: self.deletion_cleanup.clone(),
         };
         if !cached {
             target.mint_worker_token_attempts(&creds, false)?;

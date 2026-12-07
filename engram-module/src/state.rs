@@ -134,31 +134,46 @@ impl RunGuard {
         kind: RunKind,
         check: impl FnOnce(Option<ActiveRun>) -> Result<(), (String, String)>,
     ) -> Result<Self, (String, String)> {
-        let guard = {
-            let mut slot = state
-                .run_slot
-                .lock()
-                .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
-            check(*slot)?;
-            *slot = Some(ActiveRun {
-                kind,
-                read_target: None,
-            });
-            state
-                .active_run
-                .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
-            Self {
-                run_slot: Arc::clone(&state.run_slot),
-                active_run: Arc::clone(&state.active_run),
-            }
-            // Lock released here: the slot VALUE carries the claim, and `guard`
-            // already owns its release.
-        };
+        let guard = Self::claim(&state.run_slot, &state.active_run, kind, check)?;
         #[cfg(test)]
         if let Ok(mut acquisitions) = state.run_acquisitions.lock() {
             acquisitions.push(kind);
         }
         Ok(guard)
+    }
+
+    pub(crate) fn for_sync_cleanup(
+        run_slot: &Arc<std::sync::Mutex<Option<ActiveRun>>>,
+        active_run: &Arc<std::sync::atomic::AtomicU8>,
+    ) -> Result<Self, (String, String)> {
+        Self::claim(
+            run_slot,
+            active_run,
+            RunKind::GarbageCollection,
+            Self::check,
+        )
+    }
+
+    fn claim(
+        run_slot: &Arc<std::sync::Mutex<Option<ActiveRun>>>,
+        active_run: &Arc<std::sync::atomic::AtomicU8>,
+        kind: RunKind,
+        check: impl FnOnce(Option<ActiveRun>) -> Result<(), (String, String)>,
+    ) -> Result<Self, (String, String)> {
+        let mut slot = run_slot
+            .lock()
+            .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
+        check(*slot)?;
+        *slot = Some(ActiveRun {
+            kind,
+            read_target: None,
+        });
+        active_run.store(kind.metric_code(), std::sync::atomic::Ordering::Release);
+        Ok(Self {
+            run_slot: Arc::clone(run_slot),
+            active_run: Arc::clone(active_run),
+        })
+        // The slot value keeps the claim after the mutex is released.
     }
 }
 

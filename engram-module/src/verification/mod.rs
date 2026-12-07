@@ -327,22 +327,38 @@ impl EngramState {
         let read_source = VerifyReadSource::parse(params)?;
         refuse_other_device_generation(params, &ks.device_pseudonym, VERIFY_OP, seq)?;
 
-        let generation = store
-            .generation(seq)
-            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
-            .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
-        self.note_generation_read(ks.account_id, ks.device_pseudonym, generation.device_seq);
+        let local = store.generation(seq).map_err(store_error)?;
         let staging_root = kf.data_dir().join("staging");
         let (cloud, cloud_reader) = self.verify_cloud(params, &ks, read_source)?;
-        // A local-source verify answers whether this machine can restore the
-        // generation, which an unreachable cloud does not change. A cloud-
-        // source verify exists to exercise the cloud, so there it stays fatal.
-        let control_chain = match read_source {
-            VerifyReadSource::Local => {
-                manifest_verifier_for_local_read(cloud.as_ref(), &ks.account_id, VERIFY_OP)?
-            }
-            VerifyReadSource::Cloud => fetch_manifest_verifier(cloud.as_ref(), &ks.account_id)?,
+        let allow_offline = || {
+            Ok(match read_source {
+                VerifyReadSource::Local => {
+                    crate::generation_deletions::generation_allows_offline(store, local.as_ref())?
+                }
+                VerifyReadSource::Cloud => {
+                    // Unit tests can supply an object reader without a Worker.
+                    cfg!(test) && cloud.is_none() && cloud_reader.is_some()
+                }
+            } || (seq.is_none() && local.is_none() && cloud.is_none()))
         };
+        let chain = self.generation_read_chain(&ks, cloud.as_ref(), allow_offline)?;
+        if let (Some(chain), Some(rank)) =
+            (&chain, local.as_ref().map(|row| row.device_seq).or(seq))
+        {
+            chain.check_requested(
+                cloud.as_ref(),
+                &ks,
+                ks.device_pseudonym,
+                rank,
+                local.as_ref(),
+            )?;
+        }
+        let generation = local.ok_or(("not_found".into(), "no such generation".into()))?;
+        self.note_generation_read(ks.account_id, ks.device_pseudonym, generation.device_seq);
+        let control_chain = chain
+            .as_ref()
+            .map(|chain| chain.manifest_verifier())
+            .transpose()?;
         let authorization = match (&cloud, &control_chain) {
             (_, Some(_)) => "control_chain",
             (Some(_), None) => "current_roster_cloud_unreachable",

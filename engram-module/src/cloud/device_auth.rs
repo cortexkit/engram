@@ -1,6 +1,6 @@
 use super::{
     base64url_decode, exchange, hex, now_ms, typed_refusal_code, AttemptError, CloudError,
-    CloudTarget, HttpReply, MintCreds, TokenState,
+    CloudTarget, HttpReply, MintCreds, StaleHeadResync, TokenState,
 };
 use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
 
@@ -18,6 +18,33 @@ fn control_reader_resource_id() -> [u8; 32] {
 }
 
 impl CloudTarget {
+    /// Install the sync `bearer()` runs, once, when its mid-run re-mint is
+    /// refused because the captured control head is no longer the cloud's.
+    pub fn set_stale_head_resync(&self, resync: StaleHeadResync) {
+        *self
+            .stale_head_resync
+            .lock()
+            .expect("stale head resync mutex") = Some(resync);
+    }
+
+    pub(crate) fn with_deletion_cleanup(
+        mut self,
+        cleanup: Option<crate::generation_deletions::SyncDeletionCleanup>,
+    ) -> Self {
+        self.deletion_cleanup = cleanup;
+        self
+    }
+
+    pub(crate) fn cleanup_synced_deletions(
+        &self,
+        ks: &crate::keystore::Keystore,
+        chain: &[engram_core::control::ControlRecord],
+    ) {
+        if let Some(cleanup) = &self.deletion_cleanup {
+            cleanup.apply(ks, chain);
+        }
+    }
+
     /// Mint a worker token, sending through `send`, which runs the signed
     /// request once or within a retry bound, and cache the token.
     pub(super) fn mint_worker_token_with(

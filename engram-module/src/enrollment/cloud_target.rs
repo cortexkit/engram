@@ -183,7 +183,8 @@ impl EngramState {
                         jwt.unwrap_or_default().to_string(),
                         params["enableAttestation"].as_str().map(str::to_string),
                     )
-                    .with_usage_observer(self.usage_observer()),
+                    .with_usage_observer(self.usage_observer())
+                    .with_deletion_cleanup(self.deletion_cleanup()),
                 ));
             }
             (None, None) => {}
@@ -209,7 +210,8 @@ impl EngramState {
                 String::new(),
                 params["enableAttestation"].as_str().map(str::to_string),
             )
-            .with_usage_observer(self.usage_observer()),
+            .with_usage_observer(self.usage_observer())
+            .with_deletion_cleanup(self.deletion_cleanup()),
         ))
     }
 }

@@ -31,6 +31,7 @@ mod cut_ops;
 mod entry_floors;
 mod export;
 mod fleet;
+mod generation_deletions;
 mod hub_cut_jobs;
 // Receiver-side key opening and object reads are not yet dispatched.
 #[allow(dead_code)]

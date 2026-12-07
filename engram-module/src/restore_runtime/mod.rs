@@ -7,6 +7,9 @@ pub(crate) use job_plan::validate_job_params;
 pub(crate) use journal::*;
 pub(crate) use source::*;
 
+use crate::generation_deletions::{
+    cloud_generation_row, cloud_read_error, generation_allows_offline, generation_manifest_id,
+};
 use crate::*;
 
 /// Test seam: runs before each `restore.run` entry install with the entry ID
@@ -264,36 +267,38 @@ impl EngramState {
             Some(generation_number),
         )?;
         self.note_generation_read(ks.account_id, ks.device_pseudonym, generation_number);
-        let generation = store
+        let local = store
             .generation(Some(generation_number))
-            .map_err(|error| ("store_failed".into(), error.to_string()))?
-            .ok_or((
-                "not_found".into(),
-                format!("no such generation {generation_number}"),
-            ))?;
+            .map_err(store_error)?;
+        let mut cloud = self
+            .cloud_worker_target(params, &ks, Some(kf))
+            .or_else(|| self.cloud_target(params));
+        let allow_offline = || generation_allows_offline(store, local.as_ref());
+        let chain = self.generation_read_chain(&ks, cloud.as_ref(), allow_offline)?;
+        if let Some(chain) = &chain {
+            chain.check_requested(
+                cloud.as_ref(),
+                &ks,
+                ks.device_pseudonym,
+                generation_number,
+                local.as_ref(),
+            )?;
+        } else {
+            // Offline reads must not fall through to unpinned cloud objects.
+            cloud = None;
+        }
+        let control_chain = chain
+            .as_ref()
+            .map(|chain| chain.manifest_verifier())
+            .transpose()?;
+        let generation = local.ok_or((
+            "not_found".into(),
+            format!("no such generation {generation_number}"),
+        ))?;
         let staging_dir = kf
             .data_dir()
             .join("staging")
             .join(hex16(&generation.pub_id));
-        let mut cloud = self
-            .cloud_worker_target(params, &ks, Some(kf))
-            .or_else(|| self.cloud_target(params));
-        // The generation is in the local ledger, so its staged objects may
-        // serve the whole unit; an unreachable cloud is not a reason to refuse.
-        // As in restore.run, such a unit is then served from staging alone,
-        // verified against the current roster, rather than by cloud reads
-        // that no restore pin protects.
-        let control_chain = match fetch_manifest_verifier(cloud.as_ref(), &ks.account_id) {
-            Err((code, detail)) if code == "cloud_unreachable" => {
-                eprintln!(
-                    "engram: {RESTORE_UNIT_OP}: the cloud is unreachable ({detail}); restoring \
-                     from staged objects, verified against the current roster"
-                );
-                cloud = None;
-                None
-            }
-            other => other?,
-        };
         // Pin the generation before the first object read while an owner
         // still needs artifacts, so retention cannot delete objects under a
         // running unit restore. Reads renew the pin. A replay whose owners all
@@ -472,6 +477,39 @@ impl EngramState {
         self.restore_run_inner(params, None)
     }
 
+    pub(crate) fn preflight_restore_job(
+        &self,
+        params: &serde_json::Value,
+        ks: &keystore::Keystore,
+    ) -> Result<(), (String, String)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let rank = params["generation"].as_u64();
+        let device = requested_generation_device(params)?.unwrap_or(ks.device_pseudonym);
+        let own = device == ks.device_pseudonym;
+        let local = if own {
+            store.generation(rank).map_err(store_error)?
+        } else {
+            None
+        };
+        let cloud = self
+            .cloud_worker_target(params, ks, self.keystore.as_ref())
+            .or_else(|| self.cloud_target(params));
+        let allow_offline = || {
+            Ok(generation_allows_offline(store, local.as_ref())?
+                || (own && rank.is_none() && local.is_none()))
+        };
+        if let (Some(chain), Some(rank)) = (
+            self.generation_read_chain(ks, cloud.as_ref(), allow_offline)?,
+            local.as_ref().map(|row| row.device_seq).or(rank),
+        ) {
+            chain.check_requested(cloud.as_ref(), ks, device, rank, local.as_ref())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_run_inner(
         &self,
         params: &serde_json::Value,
@@ -532,44 +570,42 @@ impl EngramState {
         if let Some(generation) = &local {
             self.note_generation_read(ks.account_id, device, generation.device_seq);
         }
-        // A generation this device still has staged can be restored without
-        // the cloud. When the cloud is configured but cannot be reached, such a
-        // restore runs offline: the manifest is authorized against the current
-        // roster, nothing is pinned, and an object missing from staging fails
-        // the restore rather than being fetched.
+        // Only a local-only capture or the newest published head can be
+        // restored from staging without checking for a signed deletion.
         let staged_locally = local.as_ref().is_some_and(|generation| {
             kf.data_dir()
                 .join("staging")
                 .join(hex16(&generation.pub_id))
                 .is_dir()
         });
-        let mut offline = false;
-        let (control_chain, cloud_state) = match cloud.as_ref() {
-            None => (None, None),
-            Some(target) => {
-                let reached =
-                    fetch_manifest_verifier(Some(target), &ks.account_id).and_then(|chain| {
-                        let state = target.get_state(&ks.account_id).map_err(|error| {
-                            ("cloud_unreachable".to_string(), format!("{error:?}"))
-                        })?;
-                        Ok((chain, state))
-                    });
-                match reached {
-                    Ok((chain, state)) => (chain, Some(state)),
-                    Err((code, detail)) if code == "cloud_unreachable" && staged_locally => {
-                        eprintln!(
-                            "engram: {RESTORE_RUN_OP}: the cloud is unreachable ({detail}); \
-                             restoring the staged generation offline"
-                        );
-                        offline = true;
-                        (None, None)
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+        let allow_offline = || generation_allows_offline(store, local.as_ref());
+        let read_chain = if job.is_none() {
+            self.generation_read_chain(&ks, cloud.as_ref(), || {
+                Ok((allow_offline()? && (staged_locally || cloud.is_none()))
+                    || (seq.is_none() && local.is_none() && for_this_device && cloud.is_none()))
+            })?
+        } else {
+            // The start request already refreshed the chain under this run
+            // guard. A job that has started does not recheck for deletions.
+            None
         };
-        if offline {
+        let control_chain = if job.is_some() {
+            if staged_locally && allow_offline()? {
+                manifest_verifier_for_local_read(cloud.as_ref(), &ks.account_id, RESTORE_RUN_OP)?
+            } else {
+                fetch_manifest_verifier(cloud.as_ref(), &ks.account_id)?
+            }
+        } else {
+            read_chain
+                .as_ref()
+                .map(|chain| chain.manifest_verifier())
+                .transpose()?
+        };
+        if control_chain.is_none() {
             cloud = None;
+        }
+        if let (Some(chain), Some(row)) = (&read_chain, &local) {
+            chain.check(device, row.device_seq, Some(row.manifest_object_id))?;
         }
         let (
             manifest_object_id,
@@ -600,36 +636,12 @@ impl EngramState {
                     return Err(missing());
                 };
                 if let Some(rank) = seq {
-                    // A job needs at most one page even for an old generation.
-                    let rows = if job.is_some() {
-                        target.restore_generation_page(
-                            &ks.account_id,
-                            &ks.device_pseudonym,
-                            &device,
-                            rank,
-                        )
-                    } else {
-                        target.get_generations(&ks.account_id)
-                    };
-                    let row = rows
-                        .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?
-                        .into_iter()
-                        .find(|row| {
-                            row.get("device")
-                                .and_then(serde_json::Value::as_str)
-                                .and_then(hex_to_16)
-                                == Some(device)
-                                && row.get("rank").and_then(serde_json::Value::as_u64) == Some(rank)
-                        })
-                        .ok_or_else(missing)?;
-                    let oid = row
-                        .get("manifest_id")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(hex_to_16)
-                        .ok_or((
-                            "cloud_unreachable".to_string(),
-                            "generation manifest_id is malformed".to_string(),
-                        ))?;
+                    let row = cloud_generation_row(target, &ks, device, rank, job.is_some())?;
+                    let oid = row.as_ref().map(generation_manifest_id).transpose()?;
+                    if let Some(chain) = &read_chain {
+                        chain.check(device, rank, oid)?;
+                    }
+                    let (row, oid) = row.zip(oid).ok_or_else(missing)?;
                     let hash = row
                         .get("commit_hash")
                         .and_then(serde_json::Value::as_str)
@@ -646,10 +658,6 @@ impl EngramState {
                         device,
                     )
                 } else {
-                    let state = cloud_state.as_ref().ok_or((
-                        "cloud_unreachable".to_string(),
-                        "cloud head state is unavailable".to_string(),
-                    ))?;
                     if !for_this_device {
                         return Err((
                             "generation_required".to_string(),
@@ -660,6 +668,7 @@ impl EngramState {
                             ),
                         ));
                     }
+                    let state = target.get_state(&ks.account_id).map_err(cloud_read_error)?;
                     let head = state
                         .get("calling_device_head")
                         .and_then(serde_json::Value::as_object)
@@ -690,6 +699,9 @@ impl EngramState {
                             "cloud_unreachable".to_string(),
                             "calling_device_head rank is malformed".to_string(),
                         ))?;
+                    if let Some(chain) = &read_chain {
+                        chain.check(device, rank, Some(oid))?;
+                    }
                     (
                         oid,
                         hash,

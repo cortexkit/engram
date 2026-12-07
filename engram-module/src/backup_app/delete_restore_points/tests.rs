@@ -8,6 +8,8 @@ use engram_worker_harness::{
 use std::time::Duration;
 use subc_protocol::{session::OperatorConfirmReply, FrameType};
 
+mod read_refusals;
+
 #[test]
 fn worker_refusal_preserves_the_full_ranks_detail() {
     let ranks = (1..=256)
@@ -35,6 +37,15 @@ struct Call {
 
 impl Call {
     async fn route(state: &Arc<EngramState>, params: Value, desktop: bool) -> Self {
+        Self::route_method(state, OPERATION, params, desktop).await
+    }
+
+    async fn route_method(
+        state: &Arc<EngramState>,
+        method: &str,
+        params: Value,
+        desktop: bool,
+    ) -> Self {
         let (writer, mut incoming) = mpsc::channel(10);
         let bind = if desktop {
             test_support::desktop_management_bind_frame()
@@ -53,7 +64,7 @@ impl Call {
             9,
             3,
             10,
-            serde_json::to_vec(&json!({"method":OPERATION,"params":params})).unwrap(),
+            serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
         )
         .unwrap();
         let task = tokio::spawn(async move {

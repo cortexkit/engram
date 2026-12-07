@@ -40,6 +40,75 @@ fn daemon_sync_folds_a_chain_with_delete_generations() {
 }
 
 #[test]
+fn sync_defers_staging_cleanup_during_a_running_restore() {
+    let _kdf_slot = kdf();
+    let (path, state, ks, _) = staged_successor_after_published_head();
+    let _home = crate::session::TestDirectory(path.clone());
+    let state = Arc::new(state);
+    let store = state.store.as_ref().unwrap();
+    let row = store.newest_published_generation().unwrap().unwrap();
+    let kf = state.keystore.as_ref().unwrap();
+    let stage = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+    assert!(stage.is_dir());
+    let genesis = control::record_from_bytes(&ks.genesis_wire).unwrap();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let deletion = control::sign_record(
+        control::record_hash(&genesis),
+        1,
+        &signer,
+        RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+            device: ks.device_pseudonym,
+            ranks: vec![(row.device_seq, row.manifest_object_id)],
+        }),
+    );
+    let head = control::record_hash(&deletion);
+    let worker = TestCloud::start(
+        vec![genesis, deletion],
+        Some(signer.verifying_key().to_bytes()),
+    );
+    let target = state
+        .cloud_target(&json!({"workerUrl": worker.url}))
+        .unwrap();
+    let marked = || {
+        store
+            .restore_point_marked_deleted(
+                ks.account_id,
+                ks.device_pseudonym,
+                row.device_seq,
+                row.manifest_object_id,
+            )
+            .unwrap()
+    };
+
+    let synced_during_restore = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+        let state = Arc::clone(&state);
+        let target = target.clone();
+        let stage = stage.clone();
+        let synced = Arc::clone(&synced_during_restore);
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            let updated = sync_cloud(&state, &target, state.keystore.as_ref().unwrap()).unwrap();
+            assert_eq!(updated.control_head, head);
+            assert!(
+                stage.is_dir(),
+                "sync must not remove staging under a running restore"
+            );
+            synced.store(true, std::sync::atomic::Ordering::Relaxed);
+        }));
+    });
+    let result =
+        state.restore_run(&json!({"generation":row.device_seq,"targetRoot":path.join("restored")}));
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+    assert_eq!(result.unwrap()["restored"], json!(["configs/tree"]));
+    assert!(synced_during_restore.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!marked());
+
+    sync_cloud(&state, &target, kf).unwrap();
+    assert!(!stage.exists());
+    assert!(marked());
+}
+
+#[test]
 fn the_persisted_root_is_accepted_at_its_own_sequence_number() {
     let _kdf_slot = crate::test_support::kdf();
     assert!(check_persisted_root(&chain_hashes(5), 3, [3; 32]).is_ok());

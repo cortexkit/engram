@@ -227,18 +227,41 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         export::validate_destination(kf, std::path::Path::new(dir))
             .map_err(|error| ("export_failed".into(), error.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn preflight_export_job(
+        &self,
+        params: &serde_json::Value,
+        ks: &keystore::Keystore,
+    ) -> Result<(), (String, String)> {
+        let (rank, _) = export_params(params)?;
+        let target = self
+            .cloud_worker_target(params, ks, self.keystore.as_ref())
+            .or_else(|| self.cloud_target(params));
+        self.preflight_export_point(ks, rank, target.as_ref())
+    }
+
+    fn preflight_export_point(
+        &self,
+        ks: &keystore::Keystore,
+        rank: u64,
+        target: Option<&cloud::CloudTarget>,
+    ) -> Result<(), (String, String)> {
         let store = self
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
-        if store
-            .generation(Some(generation_seq))
-            .map_err(store_error)?
-            .is_none()
-        {
+        let local = store.generation(Some(rank)).map_err(store_error)?;
+        let allow_offline =
+            || crate::generation_deletions::generation_allows_offline(store, local.as_ref());
+        if let Some(chain) = self.generation_read_chain(ks, target, allow_offline)? {
+            chain.check_requested(target, ks, ks.device_pseudonym, rank, local.as_ref())?;
+        }
+        if local.is_none() {
             return Err((
                 "export_failed".into(),
-                export::ExportError::GenerationNotFound(generation_seq).to_string(),
+                export::ExportError::GenerationNotFound(rank).to_string(),
             ));
         }
         Ok(())
@@ -275,23 +298,27 @@ impl EngramState {
             keystore.device_pseudonym,
             generation_seq,
         );
-        let target = self.cloud_target_for_publish(params)?.ok_or((
-            "export_cloud_not_configured".into(),
-            "configure workerUrl before export".into(),
-        ))?;
+        let target = self.cloud_target_for_publish(params)?;
         // No cloud-plane version preflight here: export only READS objects, and
         // the cutover runbook exports against the old Worker before deploying
         // the new one. The preflight guards mutating calls.
-        match ensure_worker_token_resyncing(&target, &keystore, Some(keystore_file)) {
-            Ok(_) => {}
-            // Staging may hold every object and a usable wrapper even when
-            // the Worker cannot issue a token. A credential refusal is not
-            // an outage and must not go through the local fallback.
-            Err(error) if export::wrapper_cloud_unavailable(&error) => {}
-            Err(error) => {
+        let token = target
+            .as_ref()
+            .map(|target| ensure_worker_token_resyncing(target, &keystore, Some(keystore_file)));
+        if job.is_none() {
+            self.preflight_export_point(&keystore, generation_seq, target.as_ref())?;
+        }
+        if let Some(Err(error)) = token {
+            // Staging may hold all the objects and a cached wrapper. The
+            // export can fall back to them on outage, not on credential refusal.
+            if !export::wrapper_cloud_unavailable(&error) {
                 return Err(("cloud_credential_failed".into(), format!("{error:?}")));
             }
         }
+        let target = target.ok_or((
+            "export_cloud_not_configured".into(),
+            "configure workerUrl before export".into(),
+        ))?;
         let path = std::path::Path::new(dir);
         let result = match job {
             Some(job) => export::export_generation_inner(

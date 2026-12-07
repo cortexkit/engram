@@ -208,7 +208,7 @@ impl Jobs {
         kind: BackupJobKind,
         params: Value,
     ) -> Answer {
-        let mut active = state.backup_jobs.active.lock().unwrap();
+        let active = state.backup_jobs.active.lock().unwrap();
         let guard = RunGuard::acquire(state, RunKind::Restore);
         if let Err(refusal) = Self::check_idle(
             &active,
@@ -218,6 +218,27 @@ impl Jobs {
             return request.commit(&scope, |_, _| Ok(Err(refusal)));
         }
         let guard = guard.expect("guard acquisition was checked");
+        drop(active);
+        let preflight = || {
+            let ks = state
+                .enrollment_checked()?
+                .filter(|ks| ks.account_id == scope.account)
+                .ok_or_else(|| {
+                    (
+                        "not_enrolled".to_string(),
+                        "The backup account changed.".to_string(),
+                    )
+                })?;
+            match kind {
+                BackupJobKind::Restore => state.preflight_restore_job(&params, &ks),
+                BackupJobKind::Export => state.preflight_export_job(&params, &ks),
+            }
+        };
+        if let Err(error) = preflight() {
+            let refusal = Refusal::from(error).redact_params(&params);
+            return request.commit(&scope, |_, _| Ok(Err(refusal)));
+        }
+        let mut active = state.backup_jobs.active.lock().unwrap();
         let mut id = [0; 16];
         crate::fill_random(&mut id)?;
         let job = Arc::new(Job::new(id, scope));
