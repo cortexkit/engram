@@ -443,7 +443,7 @@ impl EngramState {
             .then(|| {
                 (
                     "busy".into(),
-                    "boot recovery is running; only health and backup.status are available".into(),
+                    "boot recovery is running; only health and status reads are available".into(),
                 )
             })
         })

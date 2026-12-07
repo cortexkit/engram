@@ -233,27 +233,10 @@ async fn scheduler_failure_ceiling_stops_capture_until_environment_recovers() {
         })
         .await;
     }
-    let capture_acquisitions = || {
-        state
-            .run_acquisitions
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|kind| **kind == RunKind::Backup)
-            .count()
-    };
-    assert_eq!(capture_acquisitions(), CAPTURE_FAILURE_CEILING as usize);
-    assert_eq!(
-        state
-            .store
-            .as_ref()
-            .unwrap()
-            .capture_attempt()
-            .unwrap()
-            .unwrap()
-            .consecutive_failures,
-        CAPTURE_FAILURE_CEILING
-    );
+    let store = state.store.as_ref().unwrap();
+    let attempt = || store.capture_attempt().unwrap().unwrap();
+    let exhausted = attempt();
+    assert_eq!(exhausted.consecutive_failures, CAPTURE_FAILURE_CEILING);
 
     let descriptor = missing_descriptor.clone();
     let source_for_halted_tick = source.clone();
@@ -265,19 +248,18 @@ async fn scheduler_failure_ceiling_stops_capture_until_environment_recovers() {
         })
     })
     .await;
+    // Recording a skip acquires the backup guard so it can't report a skipped
+    // capture while another run is active. The attempt itself must not change.
     assert_eq!(
-        capture_acquisitions(),
-        CAPTURE_FAILURE_CEILING as usize,
-        "an exhausted scheduler circuit must perform no further capture work"
+        attempt(),
+        exhausted,
+        "the halted tick must not attempt capture"
     );
+    let history = state.backup_history(&json!({})).unwrap();
+    assert_eq!(history["items"][0]["outcome"], "skipped");
+    assert_eq!(history["items"][0]["code"], "capture_halted");
     assert_eq!(
-        state
-            .store
-            .as_ref()
-            .unwrap()
-            .generation_stats()
-            .unwrap()
-            .staged,
+        store.generation_stats().unwrap().staged,
         0,
         "the halted tick must not stage a generation"
     );
@@ -296,29 +278,12 @@ async fn scheduler_failure_ceiling_stops_capture_until_environment_recovers() {
     })
     .await;
     assert_eq!(
-        capture_acquisitions(),
-        CAPTURE_FAILURE_CEILING as usize + 1,
+        store.generation_stats().unwrap().staged,
+        1,
         "a changed environment must admit an automatic recovery capture"
     );
     assert_eq!(
-        state
-            .store
-            .as_ref()
-            .unwrap()
-            .generation_stats()
-            .unwrap()
-            .staged,
-        1
-    );
-    assert_eq!(
-        state
-            .store
-            .as_ref()
-            .unwrap()
-            .capture_attempt()
-            .unwrap()
-            .unwrap()
-            .consecutive_failures,
+        attempt().consecutive_failures,
         0,
         "the successful recovery probe resets the streak"
     );

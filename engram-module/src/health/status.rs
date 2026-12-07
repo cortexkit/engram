@@ -1143,8 +1143,12 @@ impl EngramState {
         // target keeps the reads live (status must report what the cloud
         // actually holds, so none of this may be cached) while paying for the
         // credential once.
+        // A cloud status read can write a usage sample or resync the enrollment
+        // while minting a token. Serve only local status during restore recovery.
+        let recovery_refusal = self.recovery_request_refusal();
         let worker_target_or_reason = enrollment
             .as_ref()
+            .filter(|_| recovery_refusal.is_none())
             .map(|ks| self.cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()));
         let worker_target = worker_target_or_reason
             .as_ref()
@@ -1238,20 +1242,21 @@ impl EngramState {
                 }
             });
         lifecycle_blockers.extend(degraded_rotation);
-        // Set when a cloud read was attempted and failed, so the blocker
-        // fields below read as unknown (null) rather than as an empty list.
-        let cloud_state_error: Option<String> =
-            config_error
-                .clone()
-                .or_else(|| match account_state_read.as_ref() {
-                    Some(Err(error)) => Some(format!("reading cloud account state: {error:?}")),
-                    None if key_error.is_some() && self.cloud_configured(params) => {
-                        key_error.clone()
-                    }
-                    _ => worker_token_failure
-                        .as_ref()
-                        .map(|detail| format!("worker token unavailable: {detail}")),
-                });
+        // If a cloud read failed or was deferred, the blocker fields must read
+        // as unknown (null) rather than as an empty list.
+        let recovery_cloud_error = recovery_refusal
+            .filter(|_| self.cloud_configured(params))
+            .map(|(_, reason)| reason);
+        let cloud_state_error: Option<String> = config_error
+            .clone()
+            .or_else(|| recovery_cloud_error.clone())
+            .or_else(|| match account_state_read.as_ref() {
+                Some(Err(error)) => Some(format!("reading cloud account state: {error:?}")),
+                None if key_error.is_some() && self.cloud_configured(params) => key_error.clone(),
+                _ => worker_token_failure
+                    .as_ref()
+                    .map(|detail| format!("worker token unavailable: {detail}")),
+            });
         // V3 settles uploads in CAS and has no session outbox or root attestation.
         let settlement_blockers = json!([]);
         let session_blockers = json!({
@@ -1287,6 +1292,11 @@ impl EngramState {
                     "worker token unavailable: {}",
                     worker_token_failure.as_deref().unwrap_or("unknown")
                 )),
+            ),
+            (Some(keystore), None) if recovery_cloud_error.is_some() => gc_status_unknown(
+                true,
+                Some(hex16(&keystore.account_id)),
+                recovery_cloud_error,
             ),
             (Some(keystore), None) if key_error.is_some() => gc_status_unknown(
                 cloud_state_error.is_some(),

@@ -1837,10 +1837,44 @@ fn restore_recovery_continues_after_bad_run() {
 
 #[tokio::test]
 async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
+    use backup_app::jobs;
+    use engram_store::{BackupJob, BackupJobKind};
+
     let _kdf_slot = crate::test_support::kdf();
     let id = [0x45; 16];
     let (path, descriptor, _) = startup_restore_fixture(id, "installed", true, false);
     let state = Arc::new(startup_restore_state(&path, &descriptor));
+    state.enroll(&json!({"localOnly": true})).unwrap();
+    let account = state.enrollment().unwrap().account_id;
+    let store = state.store.as_ref().unwrap();
+    let now = backup_app::now_ms();
+    let restore_job = [0x51; 16];
+    let export_job = [0x52; 16];
+    for (job_id, kind) in [
+        (restore_job, BackupJobKind::Restore),
+        (export_job, BackupJobKind::Export),
+    ] {
+        let job = BackupJob {
+            job_id,
+            kind,
+            started_at_ms: now,
+            status: serde_json::to_vec(&json!({
+                "phase":"done", "startedAt":now, "bytesDone":0, "objectsDone":0
+            }))
+            .unwrap(),
+        };
+        store
+            .with_backup_app_write(account, |write| write.insert_job(&job, now))
+            .unwrap();
+    }
+    let cached_at = now - 60 * 60 * 1000;
+    let reading = backup_app::UsageReading::from_state(
+        &json!({"used_bytes": 42, "quota_bytes": 100}),
+        cached_at,
+    )
+    .unwrap();
+    state.usage_observer().unwrap().observe(account, reading);
+    let cloud = ChainOnlyServer::start(vec![]);
     let error = state
         .recover_pending_restore_runs()
         .err()
@@ -1892,13 +1926,30 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
         ModuleControlResponse::RouteBindAck {}
     ));
     for method in MANAGEMENT_OPS {
+        let flags = if matches!(
+            *method,
+            jobs::WATCH | backup_app::watch::WATCH | session_door::OFFSETS_WATCH
+        ) {
+            subc_protocol::Flags(control_flags().0 | subc_protocol::FLAG_SUBSCRIPTION)
+        } else {
+            control_flags()
+        };
+        let job_id = if matches!(*method, jobs::EXPORT_STATUS | jobs::EXPORT_CANCEL) {
+            export_job
+        } else {
+            restore_job
+        };
         let request = Frame::build(
             FrameType::Request,
-            control_flags(),
+            flags,
             channel,
             epoch,
             51,
-            serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
+            serde_json::to_vec(&json!({"method":method,"params":{
+                "workerUrl": cloud.url,
+                "jobId": hex16(&job_id),
+            }}))
+            .unwrap(),
         )
         .unwrap();
         handle_management_request(request, &tx, &state)
@@ -1906,14 +1957,54 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
             .unwrap();
         let reply = rx.recv().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
-        if *method == BACKUP_STATUS_OP {
-            assert_eq!(reply.header.ty, FrameType::Response);
-            assert_eq!(body["result"]["unrecoveredRestoreRuns"], 1);
-        } else {
-            assert_eq!(reply.header.ty, FrameType::Error, "{method}");
-            assert_eq!(body["code"], "restore_recovery_pending", "{method}");
-            assert!(body["message"].as_str().unwrap().contains(&hex16(&id)));
+        match *method {
+            BACKUP_STATUS_OP => {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                assert_eq!(body["result"]["unrecoveredRestoreRuns"], 1);
+                assert!(body["result"]["cloudStateError"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&hex16(&id)));
+            }
+            BACKUP_OVERVIEW_OP => {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                let overview = &body["result"];
+                assert_eq!(overview["state"], "failing");
+                assert_eq!(overview["code"], "restore_recovery_pending");
+                assert!(overview["sentence"].as_str().unwrap().contains(&hex16(&id)));
+                assert_eq!(overview["usedBytes"], 42);
+                assert_eq!(overview["limitBytes"], 100);
+            }
+            BACKUP_COMPUTERS_OP => {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                assert_eq!(body["result"]["items"][0]["thisComputer"], true);
+            }
+            backup_app::history::HISTORY => {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                assert_eq!(body["result"]["items"], json!([]));
+            }
+            jobs::RESTORE_STATUS | jobs::EXPORT_STATUS => {
+                assert_eq!(reply.header.ty, FrameType::Response, "{method}");
+                assert_eq!(body["result"]["phase"], "done", "{method}");
+            }
+            jobs::WATCH => {
+                assert_eq!(reply.header.ty, FrameType::StreamData);
+                assert_eq!(body["phase"], "done");
+                assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::StreamEnd);
+            }
+            _ => {
+                assert_eq!(reply.header.ty, FrameType::Error, "{method}");
+                assert_eq!(body["code"], "restore_recovery_pending", "{method}");
+                assert!(body["message"].as_str().unwrap().contains(&hex16(&id)));
+            }
         }
+    }
+    {
+        let requests = cloud.requests.lock().unwrap();
+        assert!(
+            requests.is_empty(),
+            "cloud requests during recovery: {requests:?}"
+        );
     }
     {
         state.session_routes.lock().unwrap().insert(
