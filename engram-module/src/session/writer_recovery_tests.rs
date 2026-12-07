@@ -340,6 +340,20 @@ mod session_v3_writer_recovery {
     #[test]
     fn direct_folds_drain_large_backlog_on_successive_writer_passes_real_worker() {
         let _serial = serial();
+        struct LeaseClock;
+        impl Drop for LeaseClock {
+            fn drop(&mut self) {
+                cloud::SESSION_TEST_NOW_MS.set(None);
+                session::device_lease::TEST_ADMISSION_CLOCK.set(None);
+            }
+        }
+        // These passes run without the daemon's renewal loop. Freeze the
+        // Worker and the writer's local lease clocks so slow folds cannot
+        // expire the device's permission to publish.
+        let _clock = LeaseClock;
+        let now = session_wall_now_ms();
+        cloud::SESSION_TEST_NOW_MS.set(Some(now));
+        session::device_lease::TEST_ADMISSION_CLOCK.set(Some((now, std::time::Instant::now())));
         let id = [0x79; 16];
         let Some((_worker, proxy, path, state, target, _params)) = proxied(id, retention_plane()) else {
             return;
