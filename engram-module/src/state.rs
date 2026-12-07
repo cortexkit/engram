@@ -68,18 +68,24 @@ impl RunKind {
 /// (three production kills with the same ~100s signature: first tick ≤30s
 /// in + three ~35s probe deadlines).
 pub(crate) struct RunGuard {
-    run_slot: Arc<std::sync::Mutex<Option<RunKind>>>,
+    run_slot: Arc<std::sync::Mutex<Option<ActiveRun>>>,
     active_run: Arc<std::sync::atomic::AtomicU8>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ActiveRun {
+    kind: RunKind,
+    read_target: Option<([u8; 16], [u8; 16], u64)>,
+}
+
 impl RunGuard {
-    fn check(slot: Option<RunKind>) -> Result<(), (String, String)> {
+    fn check(slot: Option<ActiveRun>) -> Result<(), (String, String)> {
         if let Some(holder) = slot {
             return Err((
                 "busy".into(),
                 format!(
                     "another engram run is already active: {}",
-                    RunKind::name_for_metric_code(holder.metric_code())
+                    RunKind::name_for_metric_code(holder.kind.metric_code())
                 ),
             ));
         }
@@ -96,13 +102,48 @@ impl RunGuard {
     }
 
     pub(crate) fn acquire(state: &EngramState, kind: RunKind) -> Result<Self, (String, String)> {
+        Self::acquire_checked(state, kind, Self::check)
+    }
+
+    pub(crate) fn acquire_for_deletion(
+        state: &EngramState,
+        account: [u8; 16],
+        device: [u8; 16],
+        ranks: &[(u64, [u8; 16])],
+    ) -> Result<Self, crate::backup_app::request_keys::Refusal> {
+        let mut in_use = None;
+        Self::acquire_checked(state, RunKind::GarbageCollection, |slot| {
+            if let Some((a, d, rank)) = slot.and_then(|run| run.read_target) {
+                if (a, d) == (account, device) && ranks.iter().any(|entry| entry.0 == rank) {
+                    in_use = Some(rank);
+                }
+            }
+            Self::check(slot)
+        })
+        .map_err(|error| match in_use {
+            Some(generation) => crate::backup_app::request_keys::Refusal {
+                code: "restore_point_in_use".into(),
+                detail: json!({"ranks":[{"generation": generation, "reason":"in_use"}]}),
+            },
+            None => error.into(),
+        })
+    }
+
+    fn acquire_checked(
+        state: &EngramState,
+        kind: RunKind,
+        check: impl FnOnce(Option<ActiveRun>) -> Result<(), (String, String)>,
+    ) -> Result<Self, (String, String)> {
         let guard = {
             let mut slot = state
                 .run_slot
                 .lock()
                 .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
-            Self::check(*slot)?;
-            *slot = Some(kind);
+            check(*slot)?;
+            *slot = Some(ActiveRun {
+                kind,
+                read_target: None,
+            });
             state
                 .active_run
                 .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
@@ -219,7 +260,7 @@ pub(crate) struct EngramState {
     pub(crate) connection_file_path: PathBuf,
     #[cfg(test)]
     pub(crate) repo_roots_override: std::sync::Mutex<Option<repos::RootReply>>,
-    pub(crate) run_slot: Arc<std::sync::Mutex<Option<RunKind>>>,
+    pub(crate) run_slot: Arc<std::sync::Mutex<Option<ActiveRun>>>,
     pub(crate) active_run: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) backup_jobs: backup_app::jobs::Jobs,
     pub(crate) backup_request_keys: backup_app::request_keys::RequestKeys,
@@ -418,6 +459,16 @@ pub(crate) fn enrollment_load_failure(error: keystore::KeystoreError) -> (String
 }
 
 impl EngramState {
+    /// Called by a restore, export or verify while it holds the run slot, once
+    /// it knows the generation it is about to read.
+    pub(crate) fn note_generation_read(&self, account: [u8; 16], device: [u8; 16], rank: u64) {
+        if let Some(run) = self.run_slot.lock().unwrap().as_mut() {
+            if matches!(run.kind, RunKind::Restore | RunKind::Verify) {
+                run.read_target = Some((account, device, rank));
+            }
+        }
+    }
+
     pub(crate) fn reporting_enrollment(
         &self,
         include_keys: bool,

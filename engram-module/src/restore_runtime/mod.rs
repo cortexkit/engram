@@ -263,6 +263,7 @@ impl EngramState {
             RESTORE_UNIT_OP,
             Some(generation_number),
         )?;
+        self.note_generation_read(ks.account_id, ks.device_pseudonym, generation_number);
         let generation = store
             .generation(Some(generation_number))
             .map_err(|error| ("store_failed".into(), error.to_string()))?
@@ -503,6 +504,9 @@ impl EngramState {
         // device.
         let for_this_device = requested_device.is_none_or(|device| device == ks.device_pseudonym);
         let device = requested_device.unwrap_or(ks.device_pseudonym);
+        if let Some(rank) = seq {
+            self.note_generation_read(ks.account_id, device, rank);
+        }
         // MINT, not merely construct. Restore reads the chain, the head state
         // and the objects, all bearer-gated; on a device-auth deployment the
         // account JWT on disk is normally absent or long expired, so an
@@ -525,6 +529,9 @@ impl EngramState {
         } else {
             None
         };
+        if let Some(generation) = &local {
+            self.note_generation_read(ks.account_id, device, generation.device_seq);
+        }
         // A generation this device still has staged can be restored without
         // the cloud. When the cloud is configured but cannot be reached, such a
         // restore runs offline: the manifest is authorized against the current

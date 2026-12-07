@@ -262,8 +262,7 @@ const BACKUP_WIPE_PLANE_TABLES: [&str; 17] = [
 /// column: the persisted session token root set.
 const BACKUP_WIPE_SESSION_TABLES: [&str; 1] = ["root_store"];
 
-// Historical SQL retains redundant comments and singleton UNIQUE constraints so
-// already-applied migrations remain reproducible; schema cleanup is appended.
+// Keep historical SQL unchanged so migrations remain reproducible; append cleanup.
 // SQLite requires separate INSERT/UPDATE triggers, even when their bodies match.
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1406,6 +1405,7 @@ const MIGRATIONS: &[Migration] = &[
     archives::MIGRATION,
     hub_cuts::SEALED_KEY_SCHEME_MIGRATION,
     backup_app::MIGRATION,
+    backup_app::DELETE_RESTORE_POINTS_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.

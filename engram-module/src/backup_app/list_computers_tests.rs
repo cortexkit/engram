@@ -186,8 +186,15 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
             .unwrap()
             .iter()
             .map(|row| {
-                assert_eq!(row["deletableReason"], "not_available");
-                assert_eq!(row["deletable"], false);
+                // A retired peer row and a Removing own row have the same
+                // display state, but the Worker only blocks deletion of the latter.
+                if row["thisComputer"] == true {
+                    assert_eq!(row["deletableReason"], "removing");
+                    assert_eq!(row["deletable"], false);
+                } else {
+                    assert!(row["deletableReason"].is_null());
+                    assert_eq!(row["deletable"], true);
+                }
                 if row["state"] == "restorable_until" {
                     assert_eq!(row["restorableUntil"], QUARANTINED_AT + QUARANTINE_GRACE_MS);
                 } else {

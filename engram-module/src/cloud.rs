@@ -21,6 +21,7 @@ use tokio_util::bytes::Bytes;
 
 mod device_auth;
 mod http;
+mod lifecycle;
 use self::http::client_builder;
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
@@ -876,7 +877,7 @@ impl CloudTarget {
         self.post_signed_lifecycle_act(account_id, &wire)
     }
 
-    fn prepare_lifecycle_act(
+    pub(crate) fn prepare_lifecycle_act(
         &self,
         account_id: &[u8; 16],
         signer: &ed25519_dalek::SigningKey,
@@ -907,40 +908,6 @@ impl CloudTarget {
             engram_core::control::RecordBody::Lifecycle(act),
         );
         Ok(engram_core::control::record_to_bytes(&record))
-    }
-
-    /// Send the exact signed act, never signing against a newer head. Wipe
-    /// callers journal these bytes before sending so restarts reuse them.
-    pub fn post_signed_lifecycle_act(
-        &self,
-        account_id: &[u8; 16],
-        record_wire: &[u8],
-    ) -> Result<serde_json::Value, CloudError> {
-        let record = engram_core::control::record_from_bytes(record_wire)
-            .ok_or_else(|| CloudError::Http("malformed saved lifecycle record".into()))?;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "operation": "signed_act",
-            "record": record_wire,
-        }))
-        .map_err(|error| CloudError::Http(error.to_string()))?;
-        // Fenced: the record names the current head as its parent, so a resend
-        // after it landed is refused as `control_head_mismatch`
-        // (lifecycle_routes.rs:signed_act_effects). The chain at the record's
-        // sequence says whether it landed.
-        let reply = fenced_write(
-            "lifecycle act",
-            || self.post_family_with_device_or_account_once(account_id, "lifecycle", body.clone()),
-            || {
-                control_record_landing(
-                    self.get_chain_device_or_account(account_id, record.seq),
-                    record_wire,
-                )
-            },
-        )?;
-        Ok(match reply {
-            Fenced::Answered(reply) => reply,
-            Fenced::LandedUnanswered => serde_json::json!({ "applied": true }),
-        })
     }
 
     pub fn retention_set(
@@ -2843,33 +2810,6 @@ impl CloudTarget {
         let reply = exchange(request)?;
         if reply.status != 200 {
             return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-        }
-        serde_json::from_slice(&reply.body)
-            .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
-    }
-
-    /// One send of a POST to an account route family that admits both
-    /// credentials, presenting this device's worker token when one can be had
-    /// and the configured account JWT otherwise. The edge names the device
-    /// from the token, so no pseudonym header is sent.
-    fn post_family_with_device_or_account_once(
-        &self,
-        account_id: &[u8; 16],
-        family: &str,
-        body: Vec<u8>,
-    ) -> Result<serde_json::Value, AttemptError> {
-        let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
-        let reply = exchange(
-            self.client()
-                .post(url)
-                .bearer_auth(self.bearer_or_account_jwt())
-                .header("content-type", "application/json")
-                .body(body),
-        )?;
-        if reply.status != 200 {
-            let text = reply.error_text();
-            self.maybe_discard_stale_token(reply.status, &text);
-            return Err(CloudError::Rejected(reply.status, text).into());
         }
         serde_json::from_slice(&reply.body)
             .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())

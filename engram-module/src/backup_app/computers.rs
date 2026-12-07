@@ -69,7 +69,7 @@ fn remote_summaries(
     summaries
 }
 
-fn system_name() -> Option<String> {
+pub(super) fn system_name() -> Option<String> {
     #[cfg(target_os = "macos")]
     let name = {
         let read = |command: &str, args: &[&str]| {

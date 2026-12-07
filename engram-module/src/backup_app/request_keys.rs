@@ -1,6 +1,9 @@
 use super::now_ms;
 use crate::EngramState;
-use engram_store::{BackupAppWrite, BackupRequestAnswer, EngramStore, EngramStoreError};
+use engram_store::{
+    BackupAppWrite, BackupRequestAnswer, BackupRequestPending, BackupRequestUpdate, EngramStore,
+    EngramStoreError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -144,14 +147,62 @@ impl RequestKey {
         else {
             return Ok(None);
         };
-        if record.params_hash != self.hash {
+        self.check_hash(record.params_hash)?;
+        serde_json::from_slice(&record.answer)
+            .map(Some)
+            .map_err(storage)
+    }
+
+    fn check_hash(&self, hash: [u8; 32]) -> Result<(), Refusal> {
+        if hash != self.hash {
             return Err(Refusal::new(
                 "request_key_reused",
                 "requestKey was already used with different parameters",
             ));
         }
-        serde_json::from_slice(&record.answer)
-            .map(Some)
+        Ok(())
+    }
+
+    pub(crate) fn pending(&self, scope: &Scope) -> Result<Option<BackupRequestPending>, Refusal> {
+        let pending = scope
+            .store
+            .backup_request_pending(scope.account, self.operation, &self.key, now_ms())
+            .map_err(storage)?;
+        if let Some(record) = &pending {
+            self.check_hash(record.params_hash)?;
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn record_pending(
+        &self,
+        scope: &Scope,
+        journal: Vec<u8>,
+    ) -> Result<BackupRequestPending, Refusal> {
+        let pending = BackupRequestPending {
+            params_hash: self.hash,
+            journal,
+        };
+        scope
+            .store
+            .with_backup_app_write(scope.account, |write| {
+                write.record_request_pending(self.operation, &self.key, &pending, now_ms())
+            })
+            .map_err(storage)?;
+        Ok(pending)
+    }
+
+    pub(crate) fn advance_pending(
+        &self,
+        scope: &Scope,
+        expected: &BackupRequestPending,
+        update: BackupRequestUpdate<'_>,
+    ) -> Result<(), Refusal> {
+        scope
+            .store
+            .with_backup_app_write(scope.account, |write| {
+                write.advance_request_pending(self.operation, &self.key, expected, update, now_ms())
+            })
             .map_err(storage)
     }
 

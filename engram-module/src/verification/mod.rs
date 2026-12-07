@@ -331,6 +331,7 @@ impl EngramState {
             .generation(seq)
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
             .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
+        self.note_generation_read(ks.account_id, ks.device_pseudonym, generation.device_seq);
         let staging_root = kf.data_dir().join("staging");
         let (cloud, cloud_reader) = self.verify_cloud(params, &ks, read_source)?;
         // A local-source verify answers whether this machine can restore the
