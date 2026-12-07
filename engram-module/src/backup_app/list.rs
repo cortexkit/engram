@@ -92,6 +92,7 @@ impl Generation {
             "deletable": self.blocked == Some(None),
             "deletableReason": match self.blocked {
                 Some(blocker) => json!(blocker),
+                // Older Workers omit the field. Keep their rows visible without offering deletion.
                 None => json!("not_available"),
             },
         });
@@ -324,6 +325,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_row_uses_worker_blocker_independently_of_display_state() {
+        for (state, blocked, display_state, deletable) in [
+            ("removing", json!("removing"), "removing", false),
+            ("retired", Value::Null, "removing", true),
+            ("retained", json!("newest"), "kept", false),
+            ("quarantined", json!("in_use"), "restorable_until", false),
+            ("retained", json!("holds_last_copy"), "kept", false),
+        ] {
+            let row = serde_json::from_value::<Generation>(json!({
+                "device": "11".repeat(16), "rank": 1,
+                "manifest_id": "22".repeat(16), "captured_at": 10,
+                "state": state, "blocked": blocked,
+            }))
+            .unwrap()
+            .reply([0; 16], None)
+            .unwrap();
+            assert_eq!(row["state"], display_state, "{state}: {blocked}");
+            assert_eq!(row["deletable"], deletable, "{state}: {blocked}");
+            assert_eq!(
+                row.get("deletableReason"),
+                Some(&blocked),
+                "{state}: {blocked}"
+            );
+        }
+    }
+
+    #[test]
     fn quarantine_deadline_uses_worker_time_only_for_quarantined_rows() {
         let older_worker = json!({
             "device": "11".repeat(16), "rank": 1,
@@ -337,9 +365,10 @@ mod tests {
                 .reply([0; 16], None)
                 .unwrap()
         };
-        assert!(render(older_worker.clone())
-            .get("restorableUntil")
-            .is_none());
+        let legacy = render(older_worker.clone());
+        assert!(legacy.get("restorableUntil").is_none());
+        assert_eq!(legacy["deletable"], false);
+        assert_eq!(legacy["deletableReason"], "not_available");
         let mut worker_row = older_worker;
         worker_row["quarantined_at"] = json!(1_000);
         assert_eq!(render(worker_row.clone())["restorableUntil"], 172_801_000);
