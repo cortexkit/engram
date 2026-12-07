@@ -47,6 +47,7 @@ pub(crate) fn lifecycle_route(act: &engram_core::control::LifecycleAct) -> Optio
     match act {
         LifecycleAct::ReleaseEntryFloors { .. } => Some(routes::Route::ReleaseEntryFloors),
         LifecycleAct::RetentionPolicySet { .. } => Some(routes::Route::RetentionPolicySet),
+        LifecycleAct::DeleteGenerations { .. } => Some(routes::Route::DeleteGenerations),
         LifecycleAct::BackupWipe => Some(routes::Route::BackupWipe),
         LifecycleAct::PurgeRequest
         | LifecycleAct::ReclaimUnknown { .. }
@@ -54,8 +55,7 @@ pub(crate) fn lifecycle_route(act: &engram_core::control::LifecycleAct) -> Optio
         | LifecycleAct::ReseedConfirm { .. }
         | LifecycleAct::ReseedOverride { .. }
         | LifecycleAct::QuotaLower { .. }
-        | LifecycleAct::QuotaRaise { .. }
-        | LifecycleAct::DeleteGenerations { .. } => None,
+        | LifecycleAct::QuotaRaise { .. } => None,
     }
 }
 
@@ -177,8 +177,8 @@ pub(crate) fn admission_refusal<B: crate::rows_sql::SqlBackend>(
     }
 }
 
-/// Session and lease routes check readiness after their body await, with
-/// `admission_refusal`, instead of at entry.
+/// Session and lease routes check readiness after their body await. Deletion
+/// checks it in the lifecycle transaction after recognizing an exact replay.
 pub(crate) const fn readiness_deferred(route: routes::Route) -> bool {
     use routes::Route;
     matches!(
@@ -196,5 +196,6 @@ pub(crate) const fn readiness_deferred(route: routes::Route) -> bool {
             | Route::IndexFinalize
             | Route::CutHandoff
             | Route::CutTakeover
+            | Route::DeleteGenerations
     )
 }

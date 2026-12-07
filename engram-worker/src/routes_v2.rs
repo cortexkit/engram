@@ -577,11 +577,12 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         | Route::IndexFinalize
         | Route::CutHandoff
         | Route::CutTakeover => v3::sessions::handle(route, req, rows, account_do).await,
-        Route::ReleaseEntryFloors | Route::RetentionPolicySet | Route::BackupWipe => {
-            lifecycle_routes::dispatch(req, rows, account_do)
-                .await
-                .unwrap_or_else(|| crate::typed_error(400, "lifecycle_record_expected"))
-        }
+        Route::ReleaseEntryFloors
+        | Route::RetentionPolicySet
+        | Route::DeleteGenerations
+        | Route::BackupWipe => lifecycle_routes::dispatch(req, rows, account_do)
+            .await
+            .unwrap_or_else(|| crate::typed_error(400, "lifecycle_record_expected")),
     }
 }
 

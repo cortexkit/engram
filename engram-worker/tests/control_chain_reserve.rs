@@ -277,6 +277,25 @@ fn control_chain_reserves_eight_slots_for_active_revokers_and_remains_readable()
             .unwrap(),
         "lifecycle append at 4,088",
     );
+    let deletion = next(
+        &chain,
+        &key(1),
+        RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+            device: pseudonym(&key(1)),
+            ranks: vec![(1, [1; 16])],
+        }),
+    );
+    full(
+        other
+            .post_v2(
+                ACCOUNT,
+                "lifecycle",
+                &json!({ "operation": "signed_act", "record": record_to_bytes(&deletion) }),
+                V2Credential::WorkerToken,
+            )
+            .unwrap(),
+        "DeleteGenerations append at 4,088",
+    );
     // Recovery at 4,088 now succeeds and is covered by v3_control_capacity.
     // Leave these slots free to check that all eight revokers can rotate.
     assert_chain_bytes(&owner, &chain);

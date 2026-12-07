@@ -114,6 +114,16 @@ pub(super) fn live_pin<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey, now
 }
 
 pub(super) fn active_floor<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey) -> R<bool> {
+    active_floor_with_legacy(rows, key, || {
+        legacy_rank_entries(rows, key.device, key.rank)
+    })
+}
+
+pub(super) fn active_floor_with_legacy<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    key: GenerationKey,
+    legacy: impl FnOnce() -> R<Vec<Id>>,
+) -> R<bool> {
     // The device's primary-key range may contain many released floors.
     if !query::<_, serde::de::IgnoredAny>(
         rows,
@@ -126,7 +136,7 @@ pub(super) fn active_floor<B: SqlBackend>(rows: &SqlRows<B>, key: GenerationKey)
         return Ok(true);
     }
     // A row at another rank or marked released masks its legacy entry.
-    for batch in legacy_rank_entries(rows, key.device, key.rank)?.chunks(FLOOR_LOOKUP_BATCH) {
+    for batch in legacy()?.chunks(FLOOR_LOOKUP_BATCH) {
         if named_floor_rows(rows, key.device, batch)?.len() < batch.len() {
             return Ok(true);
         }
@@ -208,16 +218,16 @@ fn advance<B: SqlBackend>(rows: &SqlRows<B>, now: u64, state: &mut Cursor) -> R<
                     now >= u64::from(days) * DAY && g.published_at <= now - u64::from(days) * DAY
                 });
                 if g.rank < cutoff && age_ok {
-                    transition(rows, g, 1, Some(now))?;
+                    transition(rows, key, 1, Some(now))?;
                 }
             }
             1 if decide::quarantine_ended(g.quarantined_at.ok_or_else(corrupt)?, now)
                 && !live_pin(rows, key, now)? =>
             {
-                transition(rows, g, 2, None)?
+                transition(rows, key, 2, None)?
             }
             2 if !live_pin(rows, key, now)? && !active_floor(rows, key)? => {
-                transition(rows, g, 3, Some(state.scan))?
+                transition(rows, key, 3, Some(state.scan))?
             }
             _ => {}
         }

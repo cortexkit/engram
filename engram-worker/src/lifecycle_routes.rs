@@ -23,7 +23,7 @@
 //! chain fold checks the signer, the effect is derived from the decoded record
 //! (the request carries no other arguments), and the record becomes the new
 //! head. A record can be applied once: after it lands, its parent is no longer
-//! the head.
+//! the head. An exact replay of DeleteGenerations acknowledges that commit.
 
 use super::*;
 use crate::typed_error;
@@ -57,6 +57,7 @@ const RECORD_REQUIRED_OPERATIONS: &[&str] = &[
     "retention_policy_set",
     "release_entry_floor",
     "release_entry_floors",
+    "delete_generations",
     "reclaim_unknown",
     "reseed",
     "reseed_confirm",
@@ -138,21 +139,25 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(typed_error(400, "bad_account_id"));
     };
     if let LifecycleRequest::SignedAct { record } = request {
-        if let Some(device) = token_device {
+        let body = engram_core::control::record_from_bytes(&record).map(|record| record.body);
+        let is_delete = matches!(
+            body,
+            Some(RecordBody::Lifecycle(
+                LifecycleAct::DeleteGenerations { .. }
+            ))
+        );
+        // A deletion needs reports from already-bound signing keys. Do not
+        // backfill bindings on a request that may be refused without writes.
+        if let Some(device) = token_device.filter(|_| !is_delete) {
             if let Err(error) = signer_is_token_device(rows, &record, device, true) {
                 return Some(refusal(error));
             }
         }
-        let backup_wipe = engram_core::control::record_from_bytes(&record).is_some_and(|record| {
-            matches!(record.body, RecordBody::Lifecycle(LifecycleAct::BackupWipe))
-        });
-        let purge_request =
-            engram_core::control::record_from_bytes(&record).is_some_and(|record| {
-                matches!(
-                    record.body,
-                    RecordBody::Lifecycle(LifecycleAct::PurgeRequest)
-                )
-            });
+        let backup_wipe = matches!(body, Some(RecordBody::Lifecycle(LifecycleAct::BackupWipe)));
+        let purge_request = matches!(
+            body,
+            Some(RecordBody::Lifecycle(LifecycleAct::PurgeRequest))
+        );
         if backup_wipe {
             if let Err(error) = crate::v3::wipe::arm(account_do).await {
                 return Some(Err(error));
@@ -168,23 +173,30 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 if let Some(device) = token_device {
                     signer_is_token_device(write_rows, &record, device, false)?;
                 }
-                let (effects, new_head) =
-                    signed_act_effects_cached(&*write_rows, &record, Some(&cache))?;
-                write_rows.apply(&effects)?;
+                let plan = signed_act_effects_cached(&*write_rows, &record, Some(&cache))?;
+                if let Some(deletion) = plan.deletion {
+                    if let Some(refusal) = deletion.apply(write_rows)? {
+                        return Ok(Err(refusal));
+                    }
+                }
+                if !plan.effects.is_empty() {
+                    write_rows.apply(&plan.effects)?;
+                }
                 if backup_wipe {
                     crate::v3::wipe::begin_backup_wipe(write_rows)?;
                 }
                 if purge_request {
                     super::super::purge_lifecycle::preserve_receipt_deadline(write_rows)?;
                 }
-                Ok(new_head)
+                Ok(Ok(plan.head))
             })
             .await;
         return Some(match applied {
-            Ok(new_head) => Response::from_json(&serde_json::json!({
+            Ok(Ok(new_head)) => Response::from_json(&serde_json::json!({
                 "applied": true,
                 "control_head": hex(&new_head),
             })),
+            Ok(Err(refusal)) => Response::from_json(&refusal).map(|r| r.with_status(409)),
             Err(error) => refusal(error),
         });
     }
@@ -394,7 +406,7 @@ fn lifecycle_effects(
 ///
 /// Refusals: `control_record_malformed`, `lifecycle_record_expected` (a
 /// control record of another type), `control_head_mismatch` (stale parent,
-/// including a replay of a record that already landed),
+/// except for exact replays of a committed DeleteGenerations record),
 /// `control_sequence_conflict`, `control_chain_full`, `lifecycle_signer_unauthorized`,
 /// `control_record_invalid`, and the per-act refusals in `act_effects`.
 #[cfg(test)]
@@ -402,14 +414,21 @@ fn signed_act_effects(
     rows: &impl AccountRows,
     wire: &[u8],
 ) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
-    signed_act_effects_cached(rows, wire, None)
+    let plan = signed_act_effects_cached(rows, wire, None)?;
+    Ok((plan.effects, plan.head))
+}
+
+struct SignedActPlan {
+    effects: Vec<Effect>,
+    head: [u8; 32],
+    deletion: Option<crate::v3::retention::DeleteGenerations>,
 }
 
 fn signed_act_effects_cached(
     rows: &impl AccountRows,
     wire: &[u8],
     cache: Option<&VerifiedFoldCache>,
-) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
+) -> rows_sql::R<SignedActPlan> {
     let record = engram_core::control::record_from_bytes(wire)
         .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
     crate::bounded_sql_integer(record.seq).map_err(|code| RowsError::InvalidInput(code.into()))?;
@@ -421,6 +440,21 @@ fn signed_act_effects_cached(
         return Err(RowsError::Conflict("genesis_missing".into()));
     }
     if record.parent != head {
+        // Compare the stored wire, not just the current head: other valid
+        // appends may have landed while the sender was retrying a lost reply.
+        if matches!(act, LifecycleAct::DeleteGenerations { .. })
+            && rows
+                .chain_page(record.seq, None)?
+                .rows
+                .first()
+                .is_some_and(|row| row.seq == record.seq && row.wire == wire)
+        {
+            return Ok(SignedActPlan {
+                effects: Vec::new(),
+                head: engram_core::control::record_hash(&record),
+                deletion: None,
+            });
+        }
         return Err(RowsError::Conflict("control_head_mismatch".into()));
     }
     let mut fold = verified_fold(rows, cache)?;
@@ -445,13 +479,26 @@ fn signed_act_effects_cached(
     if let Some(cache) = cache {
         cache.remember(rows.registers()?.account_generation, fold);
     }
-    let mut effects = act_effects(rows, act, &roster, &record.signer_pubkey)?;
+    let (mut effects, deletion) = match record.body {
+        RecordBody::Lifecycle(LifecycleAct::DeleteGenerations { device, ranks }) => (
+            Vec::new(),
+            Some(crate::v3::retention::DeleteGenerations { device, ranks }),
+        ),
+        _ => (
+            act_effects(rows, act, &roster, &record.signer_pubkey)?,
+            None,
+        ),
+    };
     effects.push(Effect::SetControlHead(new_head));
     effects.push(Effect::InsertChain(rows_sql::ChainRow {
         seq: record.seq,
         wire: wire.to_vec(),
     }));
-    Ok((effects, new_head))
+    Ok(SignedActPlan {
+        effects,
+        head: new_head,
+        deletion,
+    })
 }
 
 /// The state change one verified act makes, derived only from its fields.
@@ -491,9 +538,12 @@ fn act_effects(
         LifecycleAct::RetentionPolicySet { .. } | LifecycleAct::ReleaseEntryFloors { .. } => {
             crate::v3::retention::lifecycle(rows, act)
         }
-        LifecycleAct::ReclaimUnknown { .. } | LifecycleAct::DeleteGenerations { .. } => Err(
-            RowsError::InvalidInput("lifecycle_act_not_supported".into()),
-        ),
+        LifecycleAct::ReclaimUnknown { .. } => Err(RowsError::InvalidInput(
+            "lifecycle_act_not_supported".into(),
+        )),
+        LifecycleAct::DeleteGenerations { .. } => {
+            unreachable!("planned separately from row effects")
+        }
         LifecycleAct::Reseed { account_generation } => {
             // The generation must advance by exactly one. Worker-token mint,
             // token verification and the module's sync all narrow it to u32
@@ -855,8 +905,8 @@ mod tests {
     }
 
     #[test]
-    fn signed_delete_generations_is_refused_without_row_effects() {
-        let mut fixture = Fixture::new(false);
+    fn signed_delete_generations_requires_a_roster_signer() {
+        let fixture = Fixture::new(false);
         let chain = fixture.rows.chain_page(0, None).unwrap().rows;
         let head = fixture.rows.control_head().unwrap();
         let registers = fixture.rows.registers().unwrap();
@@ -864,12 +914,15 @@ mod tests {
             device: [1; 16],
             ranks: vec![(3, [2; 16])],
         };
-        assert!(crate::v3::lifecycle_route(&act).is_none());
-        let wire = fixture.sign(&fixture.device, act);
+        assert_eq!(
+            crate::v3::lifecycle_route(&act),
+            Some(crate::v3::routes::Route::DeleteGenerations)
+        );
+        let wire = fixture.sign(&fixture.recovery, act);
 
         assert_eq!(
-            fixture.land(&wire),
-            Err("lifecycle_act_not_supported".into())
+            conflict(signed_act_effects(&fixture.rows, &wire)),
+            super::SIGNER_UNAUTHORIZED
         );
         assert_eq!(fixture.rows.chain_page(0, None).unwrap().rows, chain);
         assert_eq!(fixture.rows.control_head().unwrap(), head);

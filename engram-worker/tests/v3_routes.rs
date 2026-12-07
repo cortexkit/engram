@@ -41,6 +41,7 @@ const FIXTURE: &[(&str, &str, ReferenceKind)] = &[
     ("session", "v3.cut.takeover", ReferenceKind::BindingOnly),
     ("lifecycle", "release_entry_floors", ReferenceKind::None),
     ("lifecycle", "retention_policy_set", ReferenceKind::None),
+    ("lifecycle", "delete_generations", ReferenceKind::None),
     ("lifecycle", "backup_wipe", ReferenceKind::None),
 ];
 

@@ -27,7 +27,7 @@ impl<B: SqlBackend> SqlRows<B> {
 
     /// Active roster pseudonyms whose current key hasn't reported that it can
     /// read `DeleteGenerations`. An unbound roster row also blocks deletion.
-    #[allow(dead_code)] // Needed only when the Worker applies DeleteGenerations.
+    #[allow(dead_code)] // The SQL integration tests import SqlRows without lifecycle routes.
     pub(crate) fn devices_below_delete_generations_reader(&self) -> R<Vec<[u8; 16]>> {
         let rows = self
             .counting()

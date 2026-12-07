@@ -9,10 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use worker::{Request, Response, Result};
 
 mod alarm_pages;
+mod delete_generations;
 mod entry_floors;
 pub(super) use alarm_pages::pin_page;
 #[cfg(feature = "test-hooks")]
 use alarm_pages::scan_number;
+pub(crate) use delete_generations::DeleteGenerations;
+use delete_generations::{delete_blocker, DeleteBlocker};
 
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
@@ -932,15 +935,20 @@ fn generations<B: SqlBackend>(rows: &SqlRows<B>) -> R<Vec<Meta>> {
         }
     }
 }
-fn transition<B: SqlBackend>(rows: &SqlRows<B>, g: &Meta, state: u8, at: Option<u64>) -> R<()> {
+fn transition<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    key: GenerationKey,
+    state: u8,
+    at: Option<u64>,
+) -> R<()> {
     exec(
         rows,
         "UPDATE v3_generations SET state=?,quarantined_at=? WHERE device=? AND rank=?",
         &[
             SqlParam::Integer(i64::from(state)),
             at.map(number).transpose()?.unwrap_or(SqlParam::Null),
-            blob(&g.device),
-            number(g.rank)?,
+            blob(key.device),
+            number(key.rank)?,
         ],
     )
 }
@@ -1283,7 +1291,6 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
         };
         // A partial view of reservation sources cannot establish deletability.
         let sources = alarm_pages::sources(rows)?;
-        let now = rows.request_time();
         let mut values = vec![];
         for row in page {
             let state = generation_state(row.state, row.quarantined_at).map_err(core_error)?;
@@ -1291,25 +1298,11 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
                 device: row.device.as_slice().try_into().map_err(|_| corrupt())?,
                 rank: row.rank,
             };
-            let blocked = if state == GenerationState::Removing {
-                Some("removing")
-            } else if store
-                .head(key.device)
-                .map_err(core_error)?
-                .is_some_and(|id| id.as_slice() == row.manifest_id)
-            {
-                Some("newest")
-            } else if alarm_pages::live_pin(rows, key, now)?
-                || sources
-                    .as_ref()
-                    .is_none_or(|sources| sources.contains(&key))
-            {
-                Some("in_use")
-            } else if alarm_pages::active_floor(rows, key)? {
-                Some("holds_last_copy")
-            } else {
-                None
-            };
+            let blocked =
+                delete_blocker(rows, key, &row.manifest_id, state, sources.as_ref(), || {
+                    legacy_rank_entries(rows, key.device, key.rank)
+                })?
+                .map(DeleteBlocker::reason);
             let state_name = match state {
                 GenerationState::Retained => "retained",
                 GenerationState::Quarantined(_) => "quarantined",

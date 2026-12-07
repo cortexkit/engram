@@ -45,6 +45,7 @@ pub enum Route {
     CutTakeover,
     ReleaseEntryFloors,
     RetentionPolicySet,
+    DeleteGenerations,
     BackupWipe,
 }
 
@@ -77,7 +78,8 @@ pub(crate) const fn readiness_refusal(route: Route, ready: bool) -> Option<&'sta
         | Route::IndexFinalize
         | Route::CutHandoff
         | Route::CutTakeover
-        | Route::ReleaseEntryFloors => true,
+        | Route::ReleaseEntryFloors
+        | Route::DeleteGenerations => true,
     };
     if gated && !ready {
         Some("backup_wipe_required")
@@ -130,6 +132,7 @@ impl Route {
         Self::CutTakeover,
         Self::ReleaseEntryFloors,
         Self::RetentionPolicySet,
+        Self::DeleteGenerations,
         Self::BackupWipe,
     ];
 
@@ -163,6 +166,7 @@ impl Route {
             Self::CutTakeover => ("session", "v3.cut.takeover"),
             Self::ReleaseEntryFloors => ("lifecycle", "release_entry_floors"),
             Self::RetentionPolicySet => ("lifecycle", "retention_policy_set"),
+            Self::DeleteGenerations => ("lifecycle", "delete_generations"),
             Self::BackupWipe => ("lifecycle", "backup_wipe"),
         }
     }
@@ -184,9 +188,10 @@ impl Route {
 
     pub const fn credential(self) -> Credential {
         match self {
-            Self::ReleaseEntryFloors | Self::RetentionPolicySet | Self::BackupWipe => {
-                Credential::SignedRecord
-            }
+            Self::ReleaseEntryFloors
+            | Self::RetentionPolicySet
+            | Self::DeleteGenerations
+            | Self::BackupWipe => Credential::SignedRecord,
             Self::ObjectPut
             | Self::Reserve
             | Self::ClaimBatch
@@ -242,6 +247,7 @@ impl Route {
             | Self::CutTakeover
             | Self::ReleaseEntryFloors
             | Self::RetentionPolicySet
+            | Self::DeleteGenerations
             | Self::BackupWipe => engram_core::client_ops::MAX_SIGNED_OP_BYTES,
         }
     }
@@ -304,6 +310,7 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         | Route::IndexFinalize
         | Route::ReleaseEntryFloors
         | Route::RetentionPolicySet
+        | Route::DeleteGenerations
         | Route::BackupWipe => ReferenceKind::None,
     }
 }

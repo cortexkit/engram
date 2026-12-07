@@ -1801,9 +1801,15 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::SetReseedPending(_) => unreachable!("handled above"),
             Effect::SetFloorRelease { .. } | Effect::RetentionWake(_) => unreachable!("handled above"),
         };
-        self.counting
+        let _written = self
+            .counting
             .exec_direct(sql, &params)
             .map_err(RowsError::Storage)?;
+        // Signed v3 lifecycle acts share these control writes with v2.
+        #[cfg(all(feature = "test-hooks", target_arch = "wasm32"))]
+        if matches!(effect, Effect::SetControlHead(_) | Effect::InsertChain(_)) {
+            crate::v3::store::note_write(self, sql, _written);
+        }
         if let Effect::InsertChain(row) = effect {
             // The roster route has verified the record before applying it.
             // Retire ownership in the append transaction, never in the R2 step.

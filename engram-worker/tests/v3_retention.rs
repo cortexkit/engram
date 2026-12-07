@@ -14,6 +14,9 @@ use std::sync::{
     Mutex, MutexGuard, OnceLock,
 };
 
+#[path = "v3_retention/delete_generations.rs"]
+mod delete_generations;
+
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 const CLOCK_BASE: u64 = 10 * DAY;

@@ -188,3 +188,148 @@ fn v3_cost_generation_blockers_scan_reservations_once_and_batch_legacy_floors() 
         (0, 0)
     );
 }
+
+#[test]
+fn v3_cost_delete_generations_scans_reservations_once_and_batches_legacy_floors() {
+    const RESERVATIONS: u64 = 32;
+    const FLOOR_BATCH: u64 = 32;
+    // The full-page case can spread 256 × 4,096 entries across devices. The
+    // act targets one device, whose entire legacy block must fit in one SQL
+    // row (2 MB). Leave room for the row header, device, head and block header.
+    const LEGACY_ENTRIES: usize = (2_000_000 - 256) / 32;
+    const MAX_PER_RANK: usize = MAX_ENTRIES as usize;
+    let mut h = WorkerHarness::start(
+        runtime_or_skip().expect("generation deletion costs require workerd"),
+        &[],
+    )
+    .unwrap();
+    let mut acct = open(&h, [0x69; 16], [0x69; 32]);
+    floor_fixture(
+        &acct,
+        json!({"action":"metadata_pages", "device":acct.device}),
+    );
+
+    // The fixture names ranks 2 and 3 as sources and rank 257 as head.
+    let targets: Vec<_> = (1u32..=259).filter(|r| !matches!(r, 2 | 3 | 257)).collect();
+    assert_eq!(targets.len(), 256);
+    let legacy_counts: Vec<_> = (0..targets.len())
+        .map(|i| {
+            let remaining = LEGACY_ENTRIES - MAX_PER_RANK;
+            let tail = targets.len() - 1;
+            if i == 0 {
+                MAX_PER_RANK
+            } else {
+                remaining / tail + usize::from(i <= remaining % tail)
+            }
+        })
+        .collect();
+    assert_eq!(legacy_counts.iter().sum::<usize>(), LEGACY_ENTRIES);
+    h.with_worker_stopped(|persist| {
+        let (mut db, _) = engram_worker_harness::open_account_do(persist, acct.id)?;
+        let mut seed = || -> rusqlite::Result<()> {
+            let tx = db.transaction()?;
+            for rank in [258, 259] {
+                tx.execute(
+                    "INSERT INTO v3_generations(device,rank,manifest_id,head_hash,state,object_count,payload)
+                     VALUES(?,?,?,zeroblob(32),2,0,x'')",
+                    rusqlite::params![acct.device, rank, id_at(rank)],
+                )?;
+            }
+            let mut legacy = 1u32.to_le_bytes().to_vec();
+            legacy.extend((LEGACY_ENTRIES as u32).to_le_bytes());
+            {
+                let mut release = tx.prepare("INSERT INTO v3_entry_floors(device,entry,rank,released) VALUES(?1,?2,?3,?3)")?;
+                let mut entry = 0;
+                for (&rank, &count) in targets.iter().zip(&legacy_counts) {
+                    for _ in 0..count {
+                        entry += 1;
+                        let name = id_at(entry);
+                        legacy.extend(name);
+                        legacy.extend(u64::from(rank).to_le_bytes());
+                        legacy.extend(0u64.to_le_bytes());
+                        release.execute(rusqlite::params![acct.device, name, rank])?;
+                    }
+                }
+            }
+            tx.execute("UPDATE v3_floors SET floors=? WHERE device=?", rusqlite::params![legacy, acct.device])?;
+            tx.execute("INSERT INTO v2_control_readers VALUES(?,1)", [acct.key.verifying_key().as_bytes()])?;
+            tx.commit()
+        };
+        seed().map_err(|error| error.to_string())
+    }).unwrap();
+    acct.base = h.base_url();
+    assert_eq!(
+        acct.hook(json!({"operation":"manual_alarms", "paused":true}))
+            .status(),
+        200
+    );
+
+    let record = control::sign_record(
+        acct.head,
+        1,
+        &acct.key,
+        RecordBody::Lifecycle(control::LifecycleAct::DeleteGenerations {
+            device: acct.device,
+            ranks: targets
+                .iter()
+                .map(|rank| (u64::from(*rank), id_at(*rank)))
+                .collect(),
+        }),
+    );
+    let cost = measure(&acct, "delete generations", || {
+        acct.post_json(
+            "lifecycle",
+            &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+        )
+    });
+    assert_eq!(statement_reads(&cost, reservation_scan), (1, RESERVATIONS));
+    assert_eq!(
+        statement_reads(&cost, |sql| sql
+            == "SELECT payload FROM v3_reservations WHERE pub_id=?"),
+        (RESERVATIONS, RESERVATIONS)
+    );
+    for probe in [
+        "SELECT manifest_id,state,quarantined_at FROM v3_generations",
+        "SELECT head FROM v3_floors",
+        "SELECT 1 FROM v2_pins",
+        "SELECT 1 FROM v3_entry_floors",
+    ] {
+        let (calls, read) = statement_reads(&cost, |sql| sql.starts_with(probe));
+        assert_eq!(calls, 256, "one {probe} probe per rank");
+        assert!(read <= 256, "{probe} read {read} rows for 256 ranks");
+    }
+    assert_eq!(
+        statement_reads(&cost, |sql| sql.starts_with("SELECT floors FROM v3_floors")),
+        (1, 1)
+    );
+    let (batches, read) = statement_reads(&cost, |sql| {
+        sql.starts_with("SELECT entry,rank AS captured,released FROM v3_entry_floors")
+    });
+    assert_eq!(
+        batches,
+        legacy_counts
+            .iter()
+            .map(|&n| (n as u64).div_ceil(FLOOR_BATCH))
+            .sum::<u64>()
+    );
+    assert!(
+        read <= 2 * LEGACY_ENTRIES as u64,
+        "unrelated legacy floors were read"
+    );
+    // Include independent auth, chain and scheduler reads in the ceiling.
+    assert!(cost.rows_read <= 2 * LEGACY_ENTRIES as u64 + 5 * 256 + 2 * RESERVATIONS + 128);
+    for table in ["v2_control_meta", "v2_control_chain"] {
+        let statement = format!("INSERT OR REPLACE INTO {table} ");
+        assert_eq!(
+            cost.trace["writes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|hit| hit["statement"].as_str().unwrap().starts_with(&statement))
+                .count(),
+            1,
+        );
+    }
+    let rows = acct.fixture(json!({"action":"query", "sql":"SELECT COUNT(*) AS removing FROM v3_generations WHERE state=3"}));
+    assert_eq!(rows[0]["removing"], 256);
+}
