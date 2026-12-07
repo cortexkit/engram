@@ -136,38 +136,25 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
             store.exec(ADD_PRUNE_SEED, &[]).map_err(schema_error)
         })?;
     }
-    if store
-        .query::<serde::de::IgnoredAny>(
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='v3_pin_events_unscoped'",
-            &[],
-        )
-        .map_err(schema_error)?
-        .is_empty()
-    {
-        // The last index also marks the atomic installation on later activations.
-        store
-            .transaction(|| create_indexes(&store, ALARM_INDEXES))
-            .map_err(schema_error)?;
-    }
+    // Each activation re-runs these idempotent statements instead of probing
+    // `sqlite_master` first: the catalog has no index, so every probe reads
+    // every table, index and trigger row, and a cold object pays that on its
+    // first request. A statement that finds its object already present reads
+    // no row, and one that finds it missing still repairs a database an older
+    // Worker wrote.
+    store
+        .transaction(|| create_indexes(&store, ALARM_INDEXES))
+        .map_err(schema_error)?;
     // Older accounts may not have opened a session yet. Prepare those tables
     // before dispatch so session requests and alarms don't repeat the DDL.
-    let session_tables = store
-        .query::<serde::de::IgnoredAny>(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN
-             ('v3_session_headers','v3_session_indexes','v3_session_index_chunks')",
-            &[],
-        )
+    store
+        .transaction(|| {
+            for sql in super::super::sessions::SCHEMA {
+                store.exec(sql, &[])?;
+            }
+            Ok(())
+        })
         .map_err(schema_error)?;
-    if session_tables.len() != super::super::sessions::SCHEMA.len() {
-        store
-            .transaction(|| {
-                for sql in super::super::sessions::SCHEMA {
-                    store.exec(sql, &[])?;
-                }
-                Ok(())
-            })
-            .map_err(schema_error)?;
-    }
     prepare_audit_schema(&store).map_err(schema_error)
 }
 
@@ -217,22 +204,11 @@ const AUDIT_ROW_TRIGGERS: [&str; 6] = [
 /// writes leave the sequence unchanged and its quota audit can compare a
 /// listing that a concurrent write moved.
 ///
-/// The catalog probe reads `sqlite_master` once per activation, so an account
-/// that no longer has the triggers runs no schema statement. Genesis skips it:
-/// a database without the sequence column never had them.
+/// Each activation drops them with `DROP TRIGGER IF EXISTS`, which reads no
+/// row when they are already gone. Checking `sqlite_master` first would scan
+/// the whole catalog on every cold start. A database without the sequence
+/// column never had these triggers, so `prepare_audit_schema` skips this there.
 fn drop_audit_row_triggers<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
-    let names = AUDIT_ROW_TRIGGERS.map(|name| format!("'{name}'")).join(",");
-    if store
-        .query::<serde::de::IgnoredAny>(
-            &format!(
-                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN ({names}) LIMIT 1"
-            ),
-            &[],
-        )?
-        .is_empty()
-    {
-        return Ok(());
-    }
     store.transaction(|| {
         for name in AUDIT_ROW_TRIGGERS {
             store.exec(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
@@ -241,13 +217,22 @@ fn drop_audit_row_triggers<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()>
     })
 }
 
+/// Whether `table` has `column`. Selecting the column with `LIMIT 0` fails to
+/// prepare when either is missing and reads no row otherwise, whereas
+/// `pragma_table_info` reads one row per column of the table. Both names are
+/// constants of this module, never request input.
 fn has_column<B: SqlBackend>(store: &SqlStore<'_, B>, table: &str, column: &str) -> Result<bool> {
-    Ok(!store
-        .query::<serde::de::IgnoredAny>(
-            "SELECT 1 FROM pragma_table_info(?) WHERE name=?",
-            &[table.into(), column.into()],
-        )?
-        .is_empty())
+    match store
+        .rows
+        .counting()
+        .query_typed::<serde::de::IgnoredAny>(&format!("SELECT {column} FROM {table} LIMIT 0"), &[])
+    {
+        Ok(_) => Ok(true),
+        Err(error) if error.contains("no such column") || error.contains("no such table") => {
+            Ok(false)
+        }
+        Err(error) => Err(storage_error(error)),
+    }
 }
 
 fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {

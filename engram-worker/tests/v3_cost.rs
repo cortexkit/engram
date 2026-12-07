@@ -27,6 +27,8 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "v3_cost/cold_activation.rs"]
+mod cold_activation;
 #[path = "v3_cost/nonces.rs"]
 mod nonces;
 #[path = "v3_cost/pin_renewal.rs"]

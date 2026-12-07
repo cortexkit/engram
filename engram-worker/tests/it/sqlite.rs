@@ -49,15 +49,25 @@ impl SqlBackend for Sqlite {
         {
             return Err(format!("forced failure for `{sql}`"));
         }
-        self.connection
-            .lock()
-            .unwrap()
+        let connection = self.connection.lock().unwrap();
+        let before = connection.total_changes();
+        let changed = connection
             .execute(
                 sql,
                 rusqlite::params_from_iter(params.iter().map(sql_value)),
             )
             .map(|n| n as u64)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // SQLite leaves `changes()` at the previous row-changing statement's
+        // count after a schema statement such as `CREATE TABLE IF NOT EXISTS`
+        // or `DROP TRIGGER IF EXISTS`. The Durable Object runtime reports zero
+        // rows written for those, so report zero when this statement changed
+        // no row.
+        Ok(if connection.total_changes() == before {
+            0
+        } else {
+            changed
+        })
     }
     fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
         if self.fail_refund_reads
