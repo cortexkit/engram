@@ -273,7 +273,7 @@ fn revoke_under_attestation(crash_after_append: bool) {
         "workerUrl": worker.base_url(),
         "recoveryCode": genesis_code,
     }));
-    assert_eq!(old_code.unwrap_err().0, "recovery_rejected");
+    assert_eq!(old_code.unwrap_err().0, "recovery_key_wrong");
     assert!(fresh.enrollment().is_none());
     drop(fresh);
     std::fs::remove_dir_all(recovery_path).unwrap();

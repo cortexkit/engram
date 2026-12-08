@@ -3,6 +3,11 @@ use super::{genesis_confirmation, has_recovery_witness};
 use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::*;
 
+pub(super) enum RecoveryRekeyMode {
+    LegacyConfirmation { key_epoch: u32 },
+    OneCall,
+}
+
 pub(crate) fn derive_rotation_bytes<const N: usize>(
     ks: &keystore::Keystore,
     derivation_seed: &[u8; 32],
@@ -947,7 +952,9 @@ impl EngramState {
                 reset,
                 reset_wire,
                 pending.rekey_record.clone(),
-                pending.key_epoch,
+                RecoveryRekeyMode::LegacyConfirmation {
+                    key_epoch: pending.key_epoch,
+                },
             )?;
             // Read the enrollment whose rekey just committed before releasing
             // the lock. The optional cloud write must run outside the ceremony.
@@ -1018,7 +1025,7 @@ impl EngramState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_recovery_rekey(
+    pub(super) fn finish_recovery_rekey(
         &self,
         store: &engram_store::EngramStore,
         kf: &keystore::KeystoreFile,
@@ -1027,7 +1034,7 @@ impl EngramState {
         reset: engram_core::control::ControlRecord,
         reset_wire: Vec<u8>,
         rekey_record: Option<Vec<u8>>,
-        key_epoch: u32,
+        mode: RecoveryRekeyMode,
     ) -> Result<serde_json::Value, (String, String)> {
         let (bootstrap_pubkey, pseudonym) = match reset.body {
             engram_core::control::RecordBody::RecoveryReset {
@@ -1044,13 +1051,17 @@ impl EngramState {
             ));
         }
 
-        let wires = target
-            .get_chain(&ks.account_id, 0)
-            .map_err(cloud_route_error)?;
+        // After the rekey lands, even its old signing key can no longer mint
+        // a token. One-call recovery already has a JWT for exact readback.
+        let read_chain = || match mode {
+            RecoveryRekeyMode::LegacyConfirmation { .. } => target.get_chain(&ks.account_id, 0),
+            RecoveryRekeyMode::OneCall => target.get_chain_with_account_jwt(&ks.account_id, 0),
+        };
+        let wires = read_chain().map_err(cloud_route_error)?;
         let mut chain = decode_verified_chain(&wires)?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
-        if !wires.contains(&reset_wire) {
+        if roster.account_id != ks.account_id || !wires.contains(&reset_wire) {
             return Err((
                 "recovery_reset_conflict".into(),
                 "the exact witnessed RECOVERY_RESET is absent from the verified chain".into(),
@@ -1168,6 +1179,11 @@ impl EngramState {
                 "recovery_rekey_key_refused",
                 "the witnessed ROSTER_REKEY operational key",
             )?;
+            if matches!(mode, RecoveryRekeyMode::OneCall) {
+                target
+                    .mint_with_synced_head(&ks, roster.head, ks.account_generation)
+                    .map_err(cloud_route_error)?;
+            }
             let append_error = target
                 .control_append(
                     ks.account_id,
@@ -1177,7 +1193,7 @@ impl EngramState {
                 )
                 .err()
                 .map(|error| format!("{error:?}"));
-            let readback = target.get_chain(&ks.account_id, 0).map_err(|error| {
+            let readback = read_chain().map_err(|error| {
                 (
                     "recovery_rekey_reconcile_failed".into(),
                     match append_error.as_deref() {
@@ -1227,8 +1243,8 @@ impl EngramState {
             ));
         }
         // If interruption happens before this promotion, the keystore still
-        // holds both the enrolled bootstrap key and the prepared random key, and
-        // the operator still holds the code. A retry reconciles the exact record;
+        // holds both the enrolled bootstrap key and the prepared random key.
+        // A retry reopens the copy and reconciles the exact record;
         // it never costs account access or creates another roster identity.
         kf.complete_device_rekey(
             bootstrap_pubkey,
@@ -1242,18 +1258,15 @@ impl EngramState {
                 .collect(),
         )
         .map_err(crate::keystore::ceremony_failure)?;
-        crate::backup_app::record_recovery_code(store, ks.account_id)?;
+        let mut reply = super::lifecycle::completed_recovery_reply(&chain, &roster, &pseudonym);
+        if let RecoveryRekeyMode::LegacyConfirmation { key_epoch } = mode {
+            crate::backup_app::record_recovery_code(store, ks.account_id)?;
+            reply["keyEpoch"] = json!(key_epoch);
+        }
         store
             .complete_recovery_confirmation()
             .map_err(store_error)?;
 
-        Ok(json!({
-            "complete": true,
-            "keyEpoch": key_epoch,
-            "controlSeq": roster.head_seq,
-            "detail": "recovery confirmed; the derived bootstrap key was replaced by a fresh operational key",
-            "otherDevices": other_enrolled_devices(&chain, &roster, &pseudonym),
-            "otherDevicesNotice": OTHER_DEVICES_NOTICE,
-        }))
+        Ok(reply)
     }
 }

@@ -51,6 +51,28 @@ fn a_recovery_request_keeps_its_code_only_in_zeroizing_storage() {
     assert_eq!(request.params["recoveryCode"], "not a secret here");
 }
 
+#[test]
+fn a_recovery_request_keeps_its_derived_key_and_jwt_out_of_params_and_debug() {
+    let derived_key = "k".repeat(43);
+    let jwt = "secret-account-jwt";
+    let mut body = serde_json::to_vec(&json!({"method": RECOVER_OP, "params": {
+        "derivedKey": derived_key, "accountJwt": jwt,
+    }}))
+    .unwrap();
+    let (mut request, mut secrets) = crate::management::decode_request(&mut body).unwrap();
+    assert!(body.is_empty());
+    for (field, secret) in [("derivedKey", derived_key.as_str()), ("accountJwt", jwt)] {
+        assert!(request.params[field].is_null());
+        assert!(!format!("{request:?}").contains(secret));
+    }
+    secrets.lend(&mut request.params, |params| {
+        assert_eq!(params["derivedKey"], derived_key);
+        assert_eq!(params["accountJwt"], jwt);
+    });
+    assert!(request.params["derivedKey"].is_null());
+    assert!(request.params["accountJwt"].is_null());
+}
+
 /// A reply that returns a recovery code is written straight to the
 /// connection and its framed body is wiped once written; other replies are
 /// written as before.

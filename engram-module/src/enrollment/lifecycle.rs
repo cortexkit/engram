@@ -1,6 +1,11 @@
+use super::rotation::RecoveryRekeyMode;
 use crate::keystore::erasure::erasure_failure;
 use crate::keystore::{ceremony::lock as ceremony_lock, ceremony_failure};
 use crate::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use engram_core::account::{recover_account, RecoverError, RecoveryInput};
+use engram_core::control::{self, ControlRecord, RecordBody, RosterState};
+use zeroize::Zeroizing;
 
 /// `backup.status.roster`: how many devices are enrolled on the account, read
 /// from the roster the keystore saved from the last verified control chain this
@@ -29,8 +34,7 @@ pub(crate) fn roster_status(ks: &keystore::PersistedState) -> serde_json::Value 
 pub(crate) const OTHER_DEVICES_NOTICE: &str = "these devices are still enrolled on the account and can still back up, restore and change it until they are revoked with engram.revoke; revoke every device you no longer control";
 
 /// Every device OTHER than `own_pseudonym` that the verified chain still
-/// authorises, for the reply of total-loss recovery (`engram.recover` and the
-/// `engram.recovery_confirm` that completes it).
+/// authorises, for replies to total-loss recovery and legacy confirmation.
 ///
 /// Recovery adds the recovering machine and leaves every earlier device
 /// enrolled. Which of those were destroyed and which were stolen is the user's
@@ -586,14 +590,65 @@ impl EngramState {
         }))
     }
 
-    /// `engram.recover` — total-loss recovery (§2.6). The bootstrap device
+    pub(crate) fn check_recovery_rekey_pending(&self) -> Result<(), (String, String)> {
+        if let Some(store) = &self.store {
+            if store
+                .pending_recovery_confirm()
+                .map_err(store_error)?
+                .as_ref()
+                .is_some_and(super::has_recovery_witness)
+            {
+                return Err((
+                    "restore_recovery_pending".into(),
+                    "Finish backup recovery before restoring files.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recovery_worker_url(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<String, (String, String)> {
+        if let Some(url) = params.get("workerUrl") {
+            return url
+                .as_str()
+                .filter(|url| !url.is_empty())
+                .map(|url| url.trim_end_matches('/').to_owned())
+                .ok_or_else(|| ("invalid_request".into(), "workerUrl must be a URL".into()));
+        }
+        self.settings
+            .get()
+            .map_err(|detail| ("cloud_config_invalid".into(), detail))?
+            .worker_url
+            .clone()
+            .ok_or_else(|| {
+                (
+                    "invalid_request".into(),
+                    "No backup Worker URL is configured.".into(),
+                )
+            })
+    }
+
+    /// `engram.recover` — total-loss recovery. The bootstrap device
     /// identity is derived from the wrapper's recovery seed and public chain
     /// position, so response-loss retries and fresh machines reproduce it.
     pub(crate) fn recover(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _ceremony_guard = ceremony_lock();
+        let (account_hex, input) = recovery_request(params)?;
+        let account_id = hex_to_16(account_hex).expect("validated account id");
+        let target = cloud::CloudTarget::new(
+            self.recovery_worker_url(params)?,
+            params["accountJwt"]
+                .as_str()
+                .expect("validated account JWT")
+                .to_owned(),
+            None,
+        );
+        let ceremony_guard = ceremony_lock();
         let store = self
             .store
             .as_ref()
@@ -603,23 +658,13 @@ impl EngramState {
             "no managed storage: keystore has no home".into(),
         ))?;
         kf.require_no_erasure().map_err(ceremony_failure)?;
-        let existing_keystore = kf.load().map_err(crate::keystore::ceremony_failure)?;
-        let target = self.cloud_target(params).ok_or((
-            "invalid_request".into(),
-            "workerUrl and accountJwt required".into(),
-        ))?;
-        let account_hex = params["accountId"].as_str().ok_or((
-            "invalid_request".to_string(),
-            "accountId (hex) required".to_string(),
-        ))?;
-        let code = params["recoveryCode"].as_str().ok_or((
-            "invalid_request".to_string(),
-            "recoveryCode required".to_string(),
-        ))?;
-        let account_id = hex_to_16(account_hex).ok_or((
-            "invalid_request".to_string(),
-            "accountId must be 32 hex chars".to_string(),
-        ))?;
+        let enrollment = kf
+            .reporting_enrollment(false)
+            .map_err(crate::keystore::ceremony_failure)?;
+        let existing = enrollment.as_ref().map(|report| &report.state);
+        if existing.is_some_and(|state| state.account_id != account_id || !state.cloud_account) {
+            return Err(already_enrolled());
+        }
 
         let pending_confirmation = store.pending_recovery_confirm().map_err(store_error)?;
         if pending_confirmation.as_ref().is_some_and(|pending| {
@@ -630,23 +675,26 @@ impl EngramState {
                 "A different account has an unfinished recovery on this computer.".into(),
             ));
         }
-        let mut pending_reset = pending_confirmation
+        let pending_reset = pending_confirmation
             .as_ref()
             .and_then(|pending| pending.reset_record.as_ref())
-            .and_then(|wire| {
-                engram_core::control::record_from_bytes(wire).map(|record| (record, wire.clone()))
-            });
-        if existing_keystore.is_some()
-            && (pending_reset.is_none()
-                || pending_confirmation
-                    .as_ref()
-                    .is_none_or(|pending| pending.account_id != account_id))
-        {
-            return Err((
-                "already_enrolled".into(),
-                "this device already holds an enrollment; total-loss recovery is for empty machines"
-                    .into(),
-            ));
+            .map(|wire| {
+                control::record_from_bytes(wire)
+                    .filter(|record| matches!(record.body, RecordBody::RecoveryReset { .. }))
+                    .map(|record| (record, wire.as_slice()))
+                    .ok_or_else(|| {
+                        (
+                            "recovery_rekey_invalid".into(),
+                            "The durable RECOVERY_RESET witness is malformed.".into(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let pending_rekey = pending_confirmation
+            .as_ref()
+            .and_then(|row| row.rekey_record.clone());
+        if pending_reset.is_none() && existing.is_some_and(|state| !state.genesis_wire.is_empty()) {
+            return Err(already_enrolled());
         }
 
         // This machine is not on the roster, so it has no device key to mint a
@@ -665,19 +713,16 @@ impl EngramState {
                 "the recovery history belongs to another account".into(),
             ));
         }
-        let can_retire = existing_keystore.is_none()
-            && pending_confirmation
-                .as_ref()
-                .is_none_or(|pending| pending.rekey_record.is_none());
-        if let Some((_, wire)) = pending_reset
+        let can_retire = existing.is_none() && pending_rekey.is_none();
+        let displaced = pending_reset
             .as_ref()
-            .filter(|(reset, wire)| can_retire && reset_displaced(&chain, reset, wire))
-        {
-            store
-                .retire_pending_recovery_reset(account_id, wire)
-                .map_err(store_error)?;
-            pending_reset = None;
-        }
+            .filter(|(reset, wire)| can_retire && reset_displaced(&chain, reset, wire));
+        let completed_key = match existing.filter(|_| pending_reset.is_none()) {
+            Some(state) => {
+                Some(completed_recovery_key(&chain, &roster, state).ok_or_else(already_enrolled)?)
+            }
+            None => None,
+        };
         let wrapper_wire = target
             .get_wrapper(&roster.wrapper_locator)
             .map_err(cloud_route_error)?
@@ -685,21 +730,72 @@ impl EngramState {
                 "wrapper_missing".into(),
                 "the chain-named wrapper is not stored cloud-side".into(),
             ))?;
-        let mut recovered = engram_core::account::recover_account(
+        let rekey_landed = pending_rekey.as_ref().is_some_and(|wire| {
+            chain
+                .iter()
+                .any(|record| control::record_to_bytes(record) == *wire)
+        });
+        // The core opener only accepts pending resets whose bootstrap key is
+        // still active. After a rekey, it checks the current copy without that
+        // reset; the signed rekey and the local seed prove the device identity.
+        let reset_to_open = if rekey_landed || displaced.is_some() {
+            None
+        } else {
+            pending_reset.as_ref().map(|(record, _)| record)
+        };
+        let mut recovered = recover_account(
             &chain,
             &wrapper_wire,
-            code,
+            match &input {
+                RecoveryCredential::Code(code) => RecoveryInput::Code(code),
+                RecoveryCredential::Key(key) => RecoveryInput::DerivedKey(key),
+            },
             account_id,
-            pending_reset.as_ref().map(|(record, _)| record),
+            reset_to_open,
             now_micros(),
         )
-        .map_err(|error| match error {
-            engram_core::account::RecoverError::RecoveryWrapperIncomplete => (
-                "recovery_wrapper_incomplete".into(),
-                "the recovery wrapper does not contain all committed backup key epochs".into(),
-            ),
-            other => ("recovery_rejected".into(), format!("{other:?}")),
-        })?;
+        .map_err(recovery_open_refusal)?;
+        drop(input);
+        let existing_keystore = kf.load().map_err(crate::keystore::ceremony_failure)?;
+        if let Some(operational_pubkey) = completed_key {
+            let ks = existing_keystore
+                .filter(|ks| {
+                    ks.pending_device_seed.is_none()
+                        && ks.account_id == account_id
+                        && ks.keyset_id == roster.keyset_id
+                        && roster.devices.get(&operational_pubkey) == Some(&ks.device_pseudonym)
+                        && ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+                            .verifying_key()
+                            .to_bytes()
+                            == operational_pubkey
+                })
+                .ok_or_else(already_enrolled)?;
+            let mut reply = completed_recovery_reply(&chain, &roster, &ks.device_pseudonym);
+            add_recovered_fields(
+                &mut reply,
+                account_hex,
+                ks.device_pseudonym,
+                &recovered.bmks,
+            );
+            return Ok(reply);
+        }
+        if rekey_landed {
+            let (reset, reset_wire) = pending_reset.ok_or_else(already_enrolled)?;
+            let ks = existing_keystore.ok_or_else(already_enrolled)?;
+            let pseudonym = ks.device_pseudonym;
+            let mut reply = self.finish_recovery_rekey(
+                store,
+                kf,
+                &target,
+                ks,
+                reset,
+                reset_wire.to_vec(),
+                pending_rekey,
+                RecoveryRekeyMode::OneCall,
+            )?;
+            add_recovered_fields(&mut reply, account_hex, pseudonym, &recovered.bmks);
+            return Ok(reply);
+        }
         let reset_wire = engram_core::control::record_to_bytes(&recovered.reset_record);
         // A reset that no longer extends the served head is not this check's
         // to judge: the append below is refused and reconciled as a conflict.
@@ -716,13 +812,18 @@ impl EngramState {
             )?;
         }
 
-        if pending_reset.is_none() {
-            let normalized = engram_core::wrapper::normalize_code(code)
-                .map_err(|error| ("recovery_rejected".into(), format!("{error:?}")))?;
+        if let Some((_, wire)) = displaced {
+            store
+                .retire_pending_recovery_reset(account_id, wire)
+                .map_err(store_error)?;
+        }
+        if reset_to_open.is_none() {
             store
                 .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
                     account_id,
-                    code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+                    // This column is required by the legacy schema. The signed
+                    // records, not a hash of the input, witness new recoveries.
+                    code_hash: [0; 32],
                     key_epoch: recovered.roster_after.key_epoch,
                     derivation_seed: None,
                     reset_record: Some(reset_wire.clone()),
@@ -799,8 +900,13 @@ impl EngramState {
                     "Another computer changed the account keys during recovery. Add this computer from that computer through normal enrollment. The unfinished recovery entry can be removed from there.".into(),
                 ));
             }
-            recovered.roster_after = roster.clone();
-            recovered.reset_already_landed = true;
+            if roster.wrapper_locator != recovered.roster_after.wrapper_locator {
+                return Err((
+                    "recovery_reset_conflict".into(),
+                    "The recovery copy changed during recovery.".into(),
+                ));
+            }
+            recovered.roster_after = roster;
         }
 
         let recovered_pubkey = recovered.device_key.verifying_key().to_bytes();
@@ -813,7 +919,7 @@ impl EngramState {
                     .into(),
             ));
         }
-        let ks = keystore::Keystore {
+        let bootstrap = keystore::Keystore {
             unknown: Default::default(),
             account_id,
             keyset_id: recovered.roster_after.keyset_id,
@@ -841,38 +947,208 @@ impl EngramState {
             // the account is a cloud account even though no quota is known.
             cloud_account: true,
         };
-        if let Some(existing) = existing_keystore {
-            if existing.account_id != ks.account_id
-                || existing.keyset_id != ks.keyset_id
-                || existing.device_seed != ks.device_seed
-                || existing.device_pseudonym != ks.device_pseudonym
+        let ks = if let Some(existing) = existing_keystore {
+            if existing.account_id != bootstrap.account_id
+                || existing.keyset_id != bootstrap.keyset_id
+                || existing.device_seed != bootstrap.device_seed
+                || existing.device_pseudonym != bootstrap.device_pseudonym
             {
                 return Err((
                     "already_enrolled".into(),
                     "the existing enrollment is not the witnessed recovery identity".into(),
                 ));
             }
+            existing
         } else {
-            kf.store_recovered(&ks)
+            kf.store_recovered(&bootstrap)
                 .map_err(crate::keystore::ceremony_failure)?;
-        }
+            bootstrap
+        };
         store
             .prune_backup_app_accounts(ks.account_id)
             .map_err(store_error)?;
         kf.remember_roster_additions(&chain, &recovered.roster_after);
 
-        Ok(json!({
-            "account": account_hex,
-            "devicePseudonym": hex16(&recovered.device_pseudonym),
-            "recoveredEpochs": recovered.bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<u32>>(),
-            "controlSeq": recovered.roster_after.head_seq,
-            "complete": false,
-            "recoveryConfirmationRequired": true,
-            "detail": "recovered with a derived bootstrap key; re-enter the recovery code with cloud parameters in engram.recovery_confirm to install a fresh operational key",
-            "otherDevices": other_enrolled_devices(&chain, &recovered.roster_after, &recovered.device_pseudonym),
-            "otherDevicesNotice": OTHER_DEVICES_NOTICE,
-        }))
+        let mut reply = self.finish_recovery_rekey(
+            store,
+            kf,
+            &target,
+            ks,
+            recovered.reset_record,
+            reset_wire,
+            pending_rekey,
+            RecoveryRekeyMode::OneCall,
+        )?;
+        add_recovered_fields(
+            &mut reply,
+            account_hex,
+            recovered.device_pseudonym,
+            &recovered.bmks,
+        );
+        let current = kf.load().ok().flatten();
+        drop(ceremony_guard);
+        if let Some(current) = current {
+            if target.ensure_worker_token(&current).is_ok() {
+                super::device_name::publish(&target, kf, &current);
+            }
+        }
+        Ok(reply)
     }
+}
+
+pub(crate) fn validate_recovery_request(
+    params: &serde_json::Value,
+) -> Result<&str, (String, String)> {
+    recovery_request(params).map(|(account, _)| account)
+}
+
+enum RecoveryCredential<'a> {
+    Code(&'a str),
+    Key(Zeroizing<[u8; 32]>),
+}
+
+fn recovery_request(
+    params: &serde_json::Value,
+) -> Result<(&str, RecoveryCredential<'_>), (String, String)> {
+    if params["accountJwt"]
+        .as_str()
+        .is_none_or(|jwt| jwt.trim().is_empty())
+    {
+        return Err((
+            "account_jwt_required".into(),
+            "An account JWT is required to recover backups.".into(),
+        ));
+    }
+    let account = params["accountId"]
+        .as_str()
+        .filter(|value| hex_to_16(value).is_some())
+        .ok_or_else(|| {
+            (
+                "invalid_request".into(),
+                "accountId must be 32 hex chars".into(),
+            )
+        })?;
+    let credential = match (params.get("derivedKey"), params.get("recoveryCode")) {
+        (Some(serde_json::Value::String(encoded)), None) => {
+            RecoveryCredential::Key(decode_recovery_key(encoded)?)
+        }
+        (None, Some(serde_json::Value::String(code))) => RecoveryCredential::Code(code),
+        _ => {
+            return Err((
+                "invalid_request".into(),
+                "Supply exactly one of derivedKey or recoveryCode as a string.".into(),
+            ))
+        }
+    };
+    Ok((account, credential))
+}
+
+fn decode_recovery_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>, (String, String)> {
+    // The base64 decoder can require room for a third byte in the last group.
+    let invalid = || {
+        (
+            "invalid_request".into(),
+            "derivedKey must be 32 bytes encoded as unpadded base64url.".into(),
+        )
+    };
+    let mut decoded = Zeroizing::new([0; 33]);
+    if encoded.len() != 43
+        || URL_SAFE_NO_PAD
+            .decode_slice(encoded, decoded.as_mut())
+            .map_err(|_| invalid())?
+            != 32
+    {
+        return Err(invalid());
+    }
+    let mut key = Zeroizing::new([0; 32]);
+    key.copy_from_slice(&decoded[..32]);
+    Ok(key)
+}
+
+fn recovery_open_refusal(error: RecoverError) -> (String, String) {
+    let (code, message) = match error {
+        RecoverError::InputMismatch => ("recovery_input_mismatch", "The credential type does not match the current backup recovery copy."),
+        RecoverError::WrongKey => ("recovery_key_wrong", "The supplied key or code does not open the current backup recovery copy."),
+        RecoverError::RecoveryWrapperIncomplete => ("recovery_wrapper_incomplete", "The recovery copy does not contain all committed backup key epochs."),
+        _ => ("recovery_rejected", "The current backup recovery copy or recovery witness does not match the verified account history."),
+    };
+    (code.into(), message.into())
+}
+
+fn already_enrolled() -> (String, String) {
+    (
+        "already_enrolled".into(),
+        "This device already holds an enrollment; total-loss recovery is for empty machines."
+            .into(),
+    )
+}
+
+/// Once the pending row is gone, prove the earlier success from the verified
+/// chain and the local control root. An ordinary device rekey is not enough:
+/// the old public key must have been enrolled by a reset for this pseudonym.
+fn completed_recovery_key(
+    chain: &[ControlRecord],
+    roster: &RosterState,
+    state: &keystore::PersistedState,
+) -> Option<[u8; 32]> {
+    if state.keyset_id != roster.keyset_id
+        || !chain
+            .get(usize::try_from(state.control_seq).ok()?)
+            .is_some_and(|record| control::record_hash(record) == state.control_head)
+    {
+        return None;
+    }
+    let (&operational, _) = roster
+        .devices
+        .iter()
+        .find(|(_, pseudonym)| **pseudonym == state.device_pseudonym)?;
+    let mut records = chain
+        .iter()
+        .take_while(|record| record.seq <= state.control_seq);
+    let bootstrap = records.find_map(|record| match record.body {
+        RecordBody::RecoveryReset {
+            new_device_pubkey,
+            device_pseudonym,
+            ..
+        } if device_pseudonym == state.device_pseudonym => Some(new_device_pubkey),
+        _ => None,
+    })?;
+    let (old, new) = records.find_map(|record| match record.body {
+        RecordBody::RosterRekey {
+            old_pubkey,
+            new_pubkey,
+            device_pseudonym,
+            ..
+        } if device_pseudonym == state.device_pseudonym => Some((old_pubkey, new_pubkey)),
+        _ => None,
+    })?;
+    (old == bootstrap && new == operational).then_some(operational)
+}
+
+pub(super) fn completed_recovery_reply(
+    chain: &[ControlRecord],
+    roster: &RosterState,
+    pseudonym: &[u8; 16],
+) -> serde_json::Value {
+    json!({
+        "complete": true,
+        "keyEpoch": roster.key_epoch,
+        "controlSeq": roster.head_seq,
+        "detail": "The bootstrap key was replaced by a fresh operational key.",
+        "otherDevices": other_enrolled_devices(chain, roster, pseudonym),
+        "otherDevicesNotice": OTHER_DEVICES_NOTICE,
+    })
+}
+
+fn add_recovered_fields(
+    reply: &mut serde_json::Value,
+    account: &str,
+    pseudonym: [u8; 16],
+    bmks: &[(u32, [u8; 32])],
+) {
+    reply["account"] = json!(account);
+    reply["devicePseudonym"] = json!(hex16(&pseudonym));
+    reply["recoveredEpochs"] = json!(bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<_>>());
 }
 
 fn quota_below_used_refusal(error: &cloud::CloudError) -> Option<(String, String)> {

@@ -168,8 +168,7 @@ fn read_keystore(temp_dir: &std::path::Path) -> Value {
     .unwrap()
 }
 
-/// Recover on the fresh machine behind `consumer` with A's recovery code:
-/// `engram.recover`, then `engram.recovery_confirm`. Returns both replies.
+/// Recover on the fresh machine behind `consumer` with A's legacy code.
 async fn recover_on_fresh_machine(
     consumer: &mut tokio::net::TcpStream,
     route: (u16, u32),
@@ -177,7 +176,7 @@ async fn recover_on_fresh_machine(
     account_jwt: &str,
     account_id: [u8; 16],
     recovery_code: &str,
-) -> (Value, Value) {
+) {
     let recovered = rpc(
         consumer,
         route,
@@ -191,24 +190,10 @@ async fn recover_on_fresh_machine(
         }),
     )
     .await;
-    assert_eq!(
-        recovered["result"]["recoveryConfirmationRequired"], true,
-        "{recovered}"
-    );
-    let confirmed = rpc(
-        consumer,
-        route,
-        31,
-        "engram.recovery_confirm",
-        serde_json::json!({
-            "recoveryCode": recovery_code,
-            "workerUrl": worker_url,
-            "accountJwt": account_jwt,
-        }),
-    )
-    .await;
-    assert_eq!(confirmed["result"]["complete"], true, "{confirmed}");
-    (recovered, confirmed)
+    assert_eq!(recovered["result"]["complete"], true, "{recovered}");
+    assert!(recovered["result"]
+        .get("recoveryConfirmationRequired")
+        .is_none());
 }
 
 async fn open_supervised_engram_for_door(

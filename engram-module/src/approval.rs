@@ -569,11 +569,10 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             }
         }
         RECOVER_OP => {
-            let account = hex16_field(params, "accountId")?;
-            let code = text(params, "recoveryCode")?;
-            engram_core::wrapper::normalize_code(code)
-                .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
-            format!("replace device keys by recovering backup account {account}")
+            let account = enrollment::validate_recovery_request(params)?;
+            format!(
+                "recover backup account {account} and enroll this computer with a fresh device key"
+            )
         }
         RECOVERY_CONFIRM_OP => {
             let code = text(params, "recoveryCode")?;
@@ -766,8 +765,12 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
             | SESSION_FORCE_TAKE_OP
             | SESSION_PARK_REPAIR_OP
     );
-    let current = state.enrollment_checked()?;
-    if needs_enrollment && current.is_none() {
+    if method == RESTORE_RUN_OP {
+        state.check_recovery_rekey_pending()?;
+    }
+    // Loading an older keystore can migrate its secrets. Recovery must first
+    // authenticate the chain-named copy, including when it resumes a journal.
+    if method != RECOVER_OP && state.enrollment_checked()?.is_none() && needs_enrollment {
         return Err(("not_enrolled".into(), "run engram.enroll first".into()));
     }
     state
@@ -806,20 +809,17 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
             return Err(invalid("workerUrl must be an HTTP(S) URL"));
         }
     }
+    if method == RECOVER_OP {
+        state.recovery_worker_url(params)?;
+    }
     if matches!(
         method,
-        RETENTION_SET_OP
-            | QUOTA_SET_OP
-            | PURGE_OP
-            | BACKUP_WIPE_OP
-            | RECOVER_OP
-            | EXPORT_GENERATION_OP
+        RETENTION_SET_OP | QUOTA_SET_OP | PURGE_OP | BACKUP_WIPE_OP | EXPORT_GENERATION_OP
     ) {
         let target = state.cloud_target_for_publish(params)?;
         let code = match method {
             RETENTION_SET_OP => "cloud_unconfigured",
             EXPORT_GENERATION_OP => "export_cloud_not_configured",
-            RECOVER_OP => "invalid_request",
             _ => "cloud_required",
         };
         target.ok_or_else(|| {
@@ -902,7 +902,7 @@ mod tests {
             (ENROLL_OP, json!({"localOnly":true})),
             (
                 RECOVER_OP,
-                json!({"accountId":"11".repeat(16),"recoveryCode":code.as_str()}),
+                json!({"accountId":"11".repeat(16),"accountJwt":"fixture-account-jwt","recoveryCode":code.as_str()}),
             ),
             (RECOVERY_CONFIRM_OP, json!({"recoveryCode":code.as_str()})),
             (

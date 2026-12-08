@@ -229,11 +229,11 @@ pub(crate) async fn handle_control_request(
 }
 
 /// Request fields that hold a secret, by method: the archive ticket's
-/// password and the recovery code.
+/// password and the credentials used for backup recovery.
 fn secret_fields(method: &str) -> &'static [&'static str] {
     match method {
         archive::tickets::TICKET_OP => &["password"],
-        RECOVER_OP => &["recoveryCode"],
+        RECOVER_OP => &["derivedKey", "recoveryCode", "accountJwt"],
         RECOVERY_CONFIRM_OP => &["code", "recoveryCode"],
         _ => &[],
     }
@@ -295,7 +295,7 @@ impl RequestSecrets {
 }
 
 /// Decode a management request body. For a method that carries a secret
-/// (the archive ticket's password, the recovery code), wipe the raw body and
+/// (such as an archive password or recovery key), wipe the raw body and
 /// move the secret out of `params` into zeroizing storage at once, so every
 /// refusal before the handler drops only zeroized copies.
 pub(crate) fn decode_request(

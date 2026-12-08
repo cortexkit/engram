@@ -522,8 +522,15 @@ impl EngramState {
         job: Option<&Arc<crate::backup_app::jobs::Job>>,
     ) -> Result<serde_json::Value, (String, String)> {
         self.check_global_restore_recovery()?;
+        // Read both the pending witness and the enrollment under the ceremony
+        // lock, so recovery cannot install its bootstrap key between the reads.
+        let ks = {
+            let _guard = keystore::ceremony::lock();
+            self.check_recovery_rekey_pending()?;
+            self.enrollment_checked()?
+        };
         let target_root = restore_target_root(params)?;
-        let Some(ks) = self.enrollment_checked()? else {
+        let Some(ks) = ks else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
         let ks = Arc::new(ks);

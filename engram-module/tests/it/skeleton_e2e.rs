@@ -805,6 +805,7 @@ async fn live_cloud_backup_publishes() {
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["recoveredEpochs"], serde_json::json!([0]));
+    assert_eq!(body["result"]["complete"], true);
 
     // The recovered machine's status: enrolled, same account.
     let frame = route_request(

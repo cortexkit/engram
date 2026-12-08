@@ -251,6 +251,53 @@ fn enrollment_does_not_erase_epoch_zero_recovery_or_rekey_witness() {
 }
 
 #[test]
+fn daemon_recover_finishes_an_installed_legacy_reset_with_the_old_code() {
+    let _slot = crate::test_support::kdf();
+    let recovery = Recovery::new(true);
+    let cloud = TestCloud::start(recovery.chain.clone(), None);
+    cloud.state.lock().unwrap().wrappers.insert(
+        crate::hex32(&recovery.original.wrapper_locator),
+        recovery.original.wrapper_wire.clone(),
+    );
+    let params = json!({
+        "accountId": crate::hex16(&recovery.original.account_id),
+        "accountJwt": "fixture-account-jwt",
+        "recoveryCode": recovery.code.as_str(),
+        "workerUrl": cloud.url,
+    });
+    let reply = recovery.state.recover(&params).unwrap();
+    assert_eq!(reply["complete"], true);
+    assert!(recovery.pending().is_none());
+    let remote = cloud.state.lock().unwrap();
+    assert_eq!(
+        remote.sent.len(),
+        1,
+        "the already-landed reset was not resent"
+    );
+    assert!(matches!(
+        remote.chain.last().unwrap().body,
+        RecordBody::RosterRekey { .. }
+    ));
+    drop(remote);
+    recovery.clean();
+}
+
+#[test]
+fn daemon_recover_restore_waits_for_a_pending_bootstrap_rekey() {
+    let _slot = crate::test_support::kdf();
+    let recovery = Recovery::new(true);
+    let target = recovery.path.join("restore-target");
+    std::fs::create_dir(&target).unwrap();
+    let error = recovery
+        .state
+        .restore_run(&json!({"targetRoot": target}))
+        .unwrap_err();
+    assert_eq!(error.0, "restore_recovery_pending");
+    assert_eq!(std::fs::read_dir(target).unwrap().count(), 0);
+    recovery.clean();
+}
+
+#[test]
 fn recovery_confirmation_succeeds_when_worker_refuses_computer_name() {
     let _slot = crate::test_support::kdf();
     let recovery = Recovery::new(true);

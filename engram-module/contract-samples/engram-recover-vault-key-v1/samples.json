@@ -1,0 +1,113 @@
+{
+  "contract": "engram-recover-vault-key-v1",
+  "samples": {
+    "request-vault-key": {
+      "frame": "request",
+      "request": {
+        "method": "engram.recover",
+        "params": {
+          "accountId": "11111111111111111111111111111111",
+          "accountJwt": "<account JWT>",
+          "derivedKey": "lu2Ps5UzJvPPp2UoAKu7dtzxdzSeG49qDcFr4DkIt7Y"
+        }
+      }
+    },
+    "request-legacy-code": {
+      "frame": "request",
+      "request": {
+        "method": "engram.recover",
+        "params": {
+          "accountId": "11111111111111111111111111111111",
+          "accountJwt": "<account JWT>",
+          "recoveryCode": "<legacy backup recovery code>",
+          "workerUrl": "https://backup.example.com"
+        }
+      }
+    },
+    "success": {
+      "frame": "response",
+      "method": "engram.recover",
+      "reply": {
+        "result": {
+          "account": "11111111111111111111111111111111",
+          "complete": true,
+          "controlSeq": 2,
+          "detail": "The bootstrap key was replaced by a fresh operational key.",
+          "devicePseudonym": "<recovered-device>",
+          "keyEpoch": 0,
+          "otherDevices": [{
+            "addedAtMicros": 1,
+            "addedBy": "genesis",
+            "addedSeq": 0,
+            "devicePseudonym": "<source-device>"
+          }],
+          "otherDevicesNotice": "these devices are still enrolled on the account and can still back up, restore and change it until they are revoked with engram.revoke; revoke every device you no longer control",
+          "recoveredEpochs": [0]
+        }
+      }
+    },
+    "account_jwt_required": {
+      "frame": "error",
+      "method": "engram.recover",
+      "reply": {
+        "code": "account_jwt_required",
+        "detail": {},
+        "message": "An account JWT is required to recover backups."
+      }
+    },
+    "recovery_input_mismatch": {
+      "frame": "error",
+      "method": "engram.recover",
+      "reply": {
+        "code": "recovery_input_mismatch",
+        "detail": {},
+        "message": "The credential type does not match the current backup recovery copy."
+      }
+    },
+    "recovery_key_wrong": {
+      "frame": "error",
+      "method": "engram.recover",
+      "reply": {
+        "code": "recovery_key_wrong",
+        "detail": {},
+        "message": "The supplied key or code does not open the current backup recovery copy."
+      }
+    },
+    "invalid_request": {
+      "frame": "error",
+      "method": "engram.recover",
+      "reply": {
+        "code": "invalid_request",
+        "detail": {},
+        "message": "Supply exactly one of derivedKey or recoveryCode as a string."
+      }
+    },
+    "wrapper_missing": {
+      "frame": "error",
+      "method": "engram.recover",
+      "reply": {
+        "code": "wrapper_missing",
+        "detail": {},
+        "message": "the chain-named wrapper is not stored cloud-side"
+      }
+    },
+    "gateway_refused": {
+      "frame": "error",
+      "method": "engram.recover",
+      "reply": {
+        "code": "gateway_refused",
+        "detail": {},
+        "message": "gateway rejected operation (401): unauthorized"
+      }
+    },
+    "restore_recovery_pending": {
+      "frame": "error",
+      "method": "restore.run",
+      "reply": {
+        "code": "restore_recovery_pending",
+        "detail": {},
+        "message": "Finish backup recovery before restoring files."
+      }
+    }
+  }
+}

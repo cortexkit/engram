@@ -3384,8 +3384,8 @@ fn device_auth(
 }
 
 /// Total-loss recovery against the real Worker: device A enrolls and publishes,
-/// then a SEPARATE fresh module with no keystore recovers with A's recovery
-/// code alone (`engram.recover`, then `engram.recovery_confirm`).
+/// then a SEPARATE fresh module with no keystore recovers with A's legacy
+/// recovery code in one `engram.recover` call.
 ///
 /// Before the Worker admitted it, this path failed on its first call: the
 /// fresh machine has no device token, and the Worker refused the account JWT
@@ -3412,6 +3412,7 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         .expect("account client");
     let account_jwt = worker_client.account_jwt().to_string();
     let worker_url = worker.base_url();
+    let proxy = RecordingProxy::start(worker_url.clone()).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -3428,6 +3429,31 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         )
         .await;
         let a_pseudonym = bytes::<16>(&device_a, "device_pseudonym");
+        let bootstrap = tokio::task::block_in_place(|| {
+            let reader = worker.client_for_account(account_id).unwrap();
+            let (_, chain) = worker_chain(&reader, account_id);
+            let roster = engram_core::control::verify_chain(&chain).unwrap();
+            let copy = reader.get_wrapper(&roster.wrapper_locator, V2Credential::AccountJwt).unwrap();
+            assert_eq!(copy.status, 200, "{}", copy.text());
+            engram_core::account::recover_account(&chain, &copy.body, recovery_code.as_str(), account_id, None, 1).unwrap()
+        });
+        let bootstrap_key = bootstrap.device_key;
+        let recovered_pseudonym = bootstrap.device_pseudonym;
+        assert_ne!(recovered_pseudonym, engram_core::cloud::sync::device_pseudonym(&bootstrap_key.verifying_key().to_bytes()));
+        let mut reader = worker_client;
+        let transient_key = bootstrap_key.clone();
+        proxy.set_refusal(Some(Box::new(move |request| {
+            if request.method == "POST" && request.path.ends_with("/roster") {
+                // Assert the reset key's chain binding before the one-call
+                // recovery retires that key, not after the RPC has returned.
+                let (_, chain) = worker_chain(&reader, account_id);
+                let head = engram_core::control::record_hash(chain.last().unwrap());
+                let minted = device_auth(&mut reader, account_id, &transient_key, head, 0x31);
+                assert_eq!(minted.status, 200, "bootstrap key mints: {}", minted.text());
+                assert_eq!(sync_status(&reader, account_id, &transient_key), 200, "bootstrap key syncs");
+            }
+            false
+        })));
 
         // The fresh machine: its own module and storage, no keystore.
         let (fresh, _fresh_module, mut fresh_consumer, fresh_route) =
@@ -3440,54 +3466,16 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
             30,
             "engram.recover",
             serde_json::json!({
-                "workerUrl": worker_url,
+                "workerUrl": proxy.url(),
                 "accountJwt": account_jwt,
                 "accountId": hex(&account_id),
                 "recoveryCode": recovery_code,
             }),
         )
         .await;
-        assert_eq!(
-            recovered["result"]["recoveryConfirmationRequired"], true,
-            "{recovered}"
-        );
-        let bootstrap: Value =
-            serde_json::from_slice(&crate::support::keystore_bytes(&keystore_path)).unwrap();
-        let bootstrap_key = SigningKey::from_bytes(&bytes::<32>(&bootstrap, "device_seed"));
-        let recovered_pseudonym = bytes::<16>(&bootstrap, "device_pseudonym");
-        let bootstrap_head = bytes::<32>(&bootstrap, "control_head");
-        assert_ne!(
-            recovered_pseudonym,
-            engram_core::cloud::sync::device_pseudonym(&bootstrap_key.verifying_key().to_bytes()),
-            "the recovered pseudonym comes from the recovery seed, not the key"
-        );
-
-        // Between the reset and the rekey, the bootstrap key is the recovered
-        // device: the Worker must identify it by its chain binding.
-        tokio::task::block_in_place(|| {
-            let mut reader = worker.client_for_account(account_id).unwrap();
-            let minted = device_auth(&mut reader, account_id, &bootstrap_key, bootstrap_head, 0x31);
-            assert_eq!(minted.status, 200, "bootstrap key mints: {}", minted.text());
-            assert_eq!(
-                sync_status(&reader, account_id, &bootstrap_key),
-                200,
-                "bootstrap key syncs"
-            );
-        });
-
-        let confirmed = rpc(
-            &mut fresh_consumer,
-            fresh_route,
-            31,
-            "engram.recovery_confirm",
-            serde_json::json!({
-                "recoveryCode": recovery_code,
-                "workerUrl": worker_url,
-                "accountJwt": account_jwt,
-            }),
-        )
-        .await;
-        assert_eq!(confirmed["result"]["complete"], true, "{confirmed}");
+        assert_eq!(recovered["result"]["complete"], true, "{recovered}");
+        assert!(recovered["result"].get("recoveryConfirmationRequired").is_none());
+        assert!(proxy.take_requests().iter().any(|request| request.method == "POST" && request.path.ends_with("/roster")));
         let operational: Value =
             serde_json::from_slice(&crate::support::keystore_bytes(&keystore_path)).unwrap();
         let operational_key = SigningKey::from_bytes(&bytes::<32>(&operational, "device_seed"));
@@ -3495,7 +3483,7 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         assert_ne!(
             operational_key.verifying_key(),
             bootstrap_key.verifying_key(),
-            "confirmation replaces the derived bootstrap key"
+            "recovery replaces the derived bootstrap key"
         );
         assert_eq!(bytes::<16>(&operational, "device_pseudonym"), recovered_pseudonym);
 
@@ -3920,8 +3908,7 @@ fn read_keystore(temp_dir: &std::path::Path) -> Value {
     .unwrap()
 }
 
-/// Recover on the fresh machine behind `consumer` with A's recovery code:
-/// `engram.recover`, then `engram.recovery_confirm`. Returns both replies.
+/// Recover on the fresh machine behind `consumer` with A's legacy code.
 async fn recover_on_fresh_machine(
     consumer: &mut tokio::net::TcpStream,
     route: (u16, u32),
@@ -3929,7 +3916,7 @@ async fn recover_on_fresh_machine(
     account_jwt: &str,
     account_id: [u8; 16],
     recovery_code: &str,
-) -> (Value, Value) {
+) -> Value {
     let recovered = rpc(
         consumer,
         route,
@@ -3943,24 +3930,11 @@ async fn recover_on_fresh_machine(
         }),
     )
     .await;
-    assert_eq!(
-        recovered["result"]["recoveryConfirmationRequired"], true,
-        "{recovered}"
-    );
-    let confirmed = rpc(
-        consumer,
-        route,
-        31,
-        "engram.recovery_confirm",
-        serde_json::json!({
-            "recoveryCode": recovery_code,
-            "workerUrl": worker_url,
-            "accountJwt": account_jwt,
-        }),
-    )
-    .await;
-    assert_eq!(confirmed["result"]["complete"], true, "{confirmed}");
-    (recovered, confirmed)
+    assert_eq!(recovered["result"]["complete"], true, "{recovered}");
+    assert!(recovered["result"]
+        .get("recoveryConfirmationRequired")
+        .is_none());
+    recovered
 }
 
 /// `backup.status.roster` on the module behind `consumer`.
@@ -4184,7 +4158,7 @@ async fn back_up_and_restore_after_rotation(
 /// The second half of total-loss recovery, against the real Worker. Device A
 /// enrolls and publishes; a fresh machine B recovers with A's recovery code.
 /// Recovery leaves A enrolled, so a stolen A could still act on the account:
-/// `engram.recovery_confirm` must say so by listing A in `otherDevices`, and
+/// `engram.recover` must say so by listing A in `otherDevices`, and
 /// `backup.status` must count two devices. B then revokes A with
 /// `engram.revoke`, which appends ROSTER_REVOKE through `control_append` and
 /// rotates the account key.
@@ -4239,7 +4213,7 @@ fn revoking_a_lost_device_after_recovery_rotates_the_account_on_the_real_worker(
         });
 
         let (b, _b_module, mut consumer, route) = open_engram_route_with_storage().await;
-        let (recovered, confirmed) = recover_on_fresh_machine(
+        let recovered = recover_on_fresh_machine(
             &mut consumer,
             route,
             &worker_url,
@@ -4255,16 +4229,15 @@ fn revoking_a_lost_device_after_recovery_rotates_the_account_on_the_real_worker(
             "addedBy": "genesis",
         }]);
         assert_eq!(
-            confirmed["result"]["otherDevices"], lost,
-            "recovery_confirm must list the device still enrolled: {confirmed}"
+            recovered["result"]["otherDevices"], lost,
+            "recover must list the device still enrolled: {recovered}"
         );
         assert!(
-            confirmed["result"]["otherDevicesNotice"]
+            recovered["result"]["otherDevicesNotice"]
                 .as_str()
                 .is_some_and(|notice| notice.contains("until they are revoked")),
-            "{confirmed}"
+            "{recovered}"
         );
-        assert_eq!(recovered["result"]["otherDevices"], lost, "{recovered}");
         assert_eq!(
             roster_status(&mut consumer, route, 32).await,
             serde_json::json!({ "enrolledDevices": 2, "onlyDevice": false, "controlSeq": 2 }),

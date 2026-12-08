@@ -26,15 +26,28 @@ fn recovery_conflict_quota_race_allows_retry_with_same_code_real_worker() {
     let client = worker.client_for_account(account).unwrap();
     let params = json!({"accountId": hex16(&account), "recoveryCode": code,
                         "workerUrl": proxy.url(), "accountJwt": client.account_jwt()});
+    let mut wrong_kind = params.clone();
+    wrong_kind.as_object_mut().unwrap().remove("recoveryCode");
+    wrong_kind["derivedKey"] = json!(engram_core::jwt::b64url_encode(&[0_u8; 32]));
+    assert_eq!(
+        recovering.recover(&wrong_kind).unwrap_err().0,
+        "recovery_input_mismatch"
+    );
     assert_eq!(
         recovering.recover(&params).unwrap_err().0,
         "recovery_reset_conflict"
     );
     let recovered = recovering.recover(&params).unwrap();
-    assert_eq!(recovered["recoveryConfirmationRequired"], true);
-    assert_eq!(recovered["controlSeq"], 2);
-    let confirmed = recovering.recovery_confirm(&params).unwrap();
-    assert_eq!(confirmed["complete"], true);
+    assert_eq!(recovered["complete"], true);
+    assert!(recovered.get("recoveryConfirmationRequired").is_none());
+    assert_eq!(recovered["controlSeq"], 3);
+    assert!(recovering
+        .store
+        .as_ref()
+        .unwrap()
+        .pending_recovery_confirm()
+        .unwrap()
+        .is_none());
     drop((source, recovering));
     std::fs::remove_dir_all(path).unwrap();
     std::fs::remove_dir_all(source_path).unwrap();

@@ -23,6 +23,7 @@ pub(super) struct CloudState {
     pub after_reset: Option<control::ControlRecord>,
     pub wrappers: std::collections::BTreeMap<String, Vec<u8>>,
     pub drop_append_and_readback: bool,
+    pub drop_rekey_and_readback: bool,
     pub enforce_capacity: bool,
     pub observe_send: Option<ObserveControlSend>,
     pub sync_fault: Option<SyncFault>,
@@ -64,6 +65,7 @@ impl TestCloud {
             after_reset: None,
             wrappers: Default::default(),
             drop_append_and_readback: false,
+            drop_rekey_and_readback: false,
             enforce_capacity: false,
             observe_send: None,
             sync_fault: None,
@@ -336,6 +338,8 @@ fn serve(
                     .unwrap();
                 return;
             }
+            let drop_rekey = state.drop_rekey_and_readback
+                && matches!(record.body, control::RecordBody::RosterRekey { .. });
             state.chain.push(record);
             control::verify_chain(&state.chain).unwrap();
             if family == "recovery" {
@@ -344,8 +348,9 @@ fn serve(
                     control::verify_chain(&state.chain).unwrap();
                 }
             }
-            if state.drop_append_and_readback {
+            if state.drop_append_and_readback || drop_rekey {
                 state.drop_append_and_readback = false;
+                state.drop_rekey_and_readback = false;
                 state.unreadable = true;
                 return;
             }
