@@ -71,6 +71,10 @@ fn resource_id(reader: u32) -> [u8; 32] {
 }
 
 fn request(key: &SigningKey, nonce: u8, id: [u8; 32]) -> Vec<u8> {
+    request_at_head(key, nonce, id, HEAD)
+}
+
+fn request_at_head(key: &SigningKey, nonce: u8, id: [u8; 32], head: [u8; 32]) -> Vec<u8> {
     let body = b"\x0dengram-worker\x84\x03\x00\x00";
     let signed = req_to_bytes(&sign_req(
         key,
@@ -81,7 +85,7 @@ fn request(key: &SigningKey, nonce: u8, id: [u8; 32]) -> Vec<u8> {
         [nonce; 16],
         [nonce; 24],
         NOW + 120_000,
-        HEAD,
+        head,
         1,
     ));
     let mut wire = (signed.len() as u32).to_le_bytes().to_vec();
@@ -91,7 +95,8 @@ fn request(key: &SigningKey, nonce: u8, id: [u8; 32]) -> Vec<u8> {
 }
 
 fn mint(rows: &SqlRows<Sqlite>, wire: &[u8]) -> rows_sql::R<String> {
-    rows.atomic(|| mint_and_record_auth(&mut rows.fork(), ACCOUNT, wire, Some([5; 32])))
+    rows.atomic(|| mint_and_record_auth(&mut rows.fork(), ACCOUNT, wire, Some([5; 32])))?
+        .ok_or_else(|| RowsError::Conflict("device_not_enrolled".into()))
 }
 
 fn stored_reader(backend: &Sqlite, key: &SigningKey) -> Option<u32> {
@@ -201,6 +206,50 @@ fn below_threshold_includes_unreported_but_not_revoked_devices() {
         rows.devices_below_delete_generations_reader().unwrap(),
         [DEVICE, never_id]
     );
+}
+
+#[test]
+fn refused_mint_commits_roster_backfill_without_recording_auth() {
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+    use rows_sql::ChainRow;
+
+    let (backend, mut rows, enrolled) = setup();
+    let genesis = sign_record(
+        [0; 32],
+        0,
+        &enrolled,
+        RecordBody::Genesis {
+            account_id: ACCOUNT,
+            keyset_id: [6; 16],
+            device_pseudonym: DEVICE,
+            recovery_authority_pubkey: [7; 32],
+            bmk_commitment: [8; 32],
+            wrapper_locator: [9; 32],
+            ts: 1,
+        },
+    );
+    let head = record_hash(&genesis);
+    rows.apply(&[
+        Effect::InsertChain(ChainRow {
+            seq: 0,
+            wire: record_to_bytes(&genesis),
+        }),
+        Effect::SetControlHead(head),
+    ])
+    .unwrap();
+    rows.replace_roster_bindings(&[]).unwrap();
+    let enrolled_key = enrolled.verifying_key().to_bytes();
+    assert_eq!(rows.bound_device(&enrolled_key).unwrap(), None);
+
+    let stranger = SigningKey::from_bytes(&[10; 32]);
+    let wire = request_at_head(&stranger, 1, resource_id(1), head);
+    assert!(matches!(
+        mint(&rows, &wire),
+        Err(RowsError::Conflict(code)) if code == "device_not_enrolled"
+    ));
+    assert_eq!(rows.bound_device(&enrolled_key).unwrap(), Some(DEVICE));
+    assert!(!rows.nonce_seen(&[1; 24]).unwrap());
+    assert_eq!(stored_reader(&backend, &stranger), None);
 }
 
 #[test]

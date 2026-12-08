@@ -38,8 +38,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         })
         .await;
     Some(match result {
-        Ok(token) => Response::from_json(&serde_json::json!({"token": token})),
-        Err(RowsError::Conflict(code)) if code == "device_not_enrolled" => typed_error(403, &code),
+        Ok(Some(token)) => Response::from_json(&serde_json::json!({"token": token})),
+        Ok(None) => typed_error(403, "device_not_enrolled"),
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => typed_error(409, &code),
         Err(error) => crate::internal_error("auth", &error),
     })
@@ -65,7 +65,7 @@ fn mint_and_record_auth<B: rows_sql::SqlBackend>(
     account: [u8; 16],
     wire: &[u8],
     seed: Option<[u8; 32]>,
-) -> rows_sql::R<String> {
+) -> rows_sql::R<Option<String>> {
     let length: [u8; 4] = wire
         .get(..4)
         .and_then(|value| value.try_into().ok())
@@ -112,7 +112,9 @@ fn mint_and_record_auth<B: rows_sql::SqlBackend>(
     // The token names the pseudonym the chain bound to this key, so a
     // recovered or rekeyed device mints under its own roster identity.
     let Some(pseudonym) = rows.resolve_bound_device(&signed.signer_pubkey)? else {
-        return Err(RowsError::Conflict("device_not_enrolled".into()));
+        // A missing key still refuses the mint, but the verified roster
+        // backfill must commit even when it did not find this signer.
+        return Ok(None);
     };
     let mut roster = engram_core::control::RosterState {
         account_id: signed.account_id,
@@ -125,7 +127,7 @@ fn mint_and_record_auth<B: rows_sql::SqlBackend>(
         .map_err(|error| RowsError::Conflict(format!("device_auth_refused:{error:?}")))?;
     record_nonce(rows, signed.nonce, now)?;
     rows.store_control_reader(signed.signer_pubkey, reader)?;
-    Ok(mint.token)
+    Ok(Some(mint.token))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
