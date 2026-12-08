@@ -46,15 +46,17 @@ enum Work {
 pub(crate) struct Completion {
     pub(crate) response: Response,
     pub(crate) incarnation: Option<[u8; 16]>,
+    pub(crate) started_wipe: bool,
 }
 
 // Iteration order is the tie break. Only canonical singleton task rows count.
-const TASKS: [(i64, &str); 5] = [
+const TASKS: [(i64, &str); 6] = [
     (task_kinds::PUBLISH_EXPIRY, "v3"),
     (task_kinds::RESOLUTION, "v3"),
     (task_kinds::RETENTION, ""),
     (task_kinds::PIN_SWEEP, ""),
     (task_kinds::SWEEP, ""),
+    (task_kinds::CREDIT_EXPIRY, ""),
 ];
 
 fn select<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<(Work, [u8; 16])>> {
@@ -64,13 +66,14 @@ fn select<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<(Work, [u8; 16
             .counting()
             .query_typed::<Task>(
                 "SELECT kind,deadline FROM v2_tasks WHERE (kind,task_key) IN
-                 (VALUES (?,'v3'),(?,'v3'),(?,''),(?,''),(?,'')) AND deadline<=?",
+                 (VALUES (?,'v3'),(?,'v3'),(?,''),(?,''),(?,''),(?,'')) AND deadline<=?",
                 &[
                     TASKS[0].0.into(),
                     TASKS[1].0.into(),
                     TASKS[2].0.into(),
                     TASKS[3].0.into(),
                     TASKS[4].0.into(),
+                    TASKS[5].0.into(),
                     now_param.clone(),
                 ],
             )
@@ -217,6 +220,7 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
         return Ok(Some(Completion {
             response: Response::from_json(&())?,
             incarnation: Some(incarnation),
+            started_wipe: false,
         }));
     };
     crate::do_rows::route(match kind {
@@ -225,6 +229,7 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
         task_kinds::RETENTION => "retention",
         task_kinds::PIN_SWEEP => "pin-sweep",
         task_kinds::SWEEP => "sweep",
+        task_kinds::CREDIT_EXPIRY => "credit-expiry",
         _ => unreachable!("selected a maintenance task"),
     });
     // Do not rely on a successful return to schedule the retry: the isolate
@@ -234,6 +239,16 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
         return Ok(Some(Completion {
             response: Response::ok("maintenance superseded")?,
             incarnation: None,
+            started_wipe: false,
+        }));
+    }
+    if kind == task_kinds::CREDIT_EXPIRY {
+        let started_wipe =
+            crate::credit::confirm_expiry(rows, &account.env, now, retry, incarnation).await?;
+        return Ok(Some(Completion {
+            response: Response::from_json(&serde_json::json!({"creditWipeStarted": started_wipe}))?,
+            incarnation: (!started_wipe).then_some(incarnation),
+            started_wipe,
         }));
     }
     let (response, next) = match kind {
@@ -273,5 +288,6 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
     Ok(Some(Completion {
         response,
         incarnation: Some(incarnation),
+        started_wipe: false,
     }))
 }

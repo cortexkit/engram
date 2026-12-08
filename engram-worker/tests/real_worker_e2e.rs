@@ -5,6 +5,8 @@ use engram_worker_harness as real_worker;
 #[allow(dead_code, unused_imports)]
 mod metering;
 
+#[path = "support/credit_runtime.rs"]
+mod credit_runtime;
 #[path = "support/retired_routes.rs"]
 mod retired_routes;
 #[path = "support/v3_fixture.rs"]
@@ -503,6 +505,7 @@ fn main() -> ExitCode {
             .iter()
             .map(|(name, scenario, _)| trial(name, Arc::clone(&fixture), *scenario)),
     );
+    trials.extend(credit_runtime::trials());
     libtest_mimic::run(&arguments, trials).exit_code()
 }
 

@@ -578,6 +578,10 @@ pub struct IngestResponse {
     /// the acknowledgement.
     #[serde(default)]
     pub watermark: Option<BatchAck>,
+    /// Decode independently of fact acknowledgements: an older or malformed
+    /// credit payload must not strand the usage facts in this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<serde_json::Value>,
 }
 
 /// What the producer does with one fact after the ingest answered.

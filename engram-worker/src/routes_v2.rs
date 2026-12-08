@@ -384,7 +384,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Ok(fields) => fields,
             Err(error) => return Some(crate::internal_error(&path, &error)),
         };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
         "quota_bytes": registers.quota_bytes,
@@ -415,6 +415,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "usage": usage,
         "migration_pending_count": state_counts["migration_pending_count"],
     });
+    if crate::credit::enabled(&account_do.env) {
+        match crate::credit::status(rows) {
+            Ok(Some(credit)) => payload["credit"] = credit,
+            Ok(None) => {}
+            Err(error) => return Some(crate::internal_error(&path, &error)),
+        }
+    }
     Some(Response::from_json(&payload))
 }
 

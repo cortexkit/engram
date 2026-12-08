@@ -1100,6 +1100,7 @@ impl EngramAccountDo {
                 Response::ok("armed")
             }
             Some("wrapper_retirement_alarm") => self.alarm_inner().await,
+            Some("maintenance_alarm") => self.alarm_inner_at(rows.request_time()).await,
             Some("seed_followup_wrapper") => {
                 rows.prepare_unenrolled_schema()
                     .map_err(|e| Error::RustError(e.to_string()))?;
@@ -1667,8 +1668,13 @@ impl EngramAccountDo {
         if let Some(crate::v3::alarms::Completion {
             response,
             incarnation,
+            started_wipe,
         }) = crate::v3::alarms::run_due(&rows, self, now).await?
         {
+            if started_wipe {
+                crate::v3::wipe::arm(self).await?;
+                return Ok(response);
+            }
             if let Some(incarnation) =
                 incarnation.filter(|_| (200..300).contains(&response.status_code()))
             {
@@ -1966,9 +1972,20 @@ impl EngramAccountDo {
         };
         match result {
             Ok(response) => {
+                let credit = if crate::credit::enabled(&self.env) {
+                    response
+                        .credit
+                        .clone()
+                        .and_then(crate::credit::Credit::decode)
+                } else {
+                    None
+                };
                 let report = self
                     .in_row_transaction(rows, move |page| {
                         let report = usage::apply_outcomes(page, &sent, &response, fields, now)?;
+                        if let Some(credit) = &credit {
+                            crate::credit::observe(page, credit, 0)?;
+                        }
                         let progressed = report.settled + report.flagged > 0;
                         let next = usage::next_drain_deadline(page, now, progressed)?;
                         usage::set_drain_deadline(page, next)?;

@@ -1226,7 +1226,7 @@ impl<B: SqlBackend> SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2CountSqlRow>(
-                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?) AND (task_key='' OR (kind<>? AND kind<>? AND kind<>?))",
+                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?,?) AND (task_key='' OR (kind<>? AND kind<>? AND kind<>? AND kind<>?))",
                 &[
                     SqlParam::Integer(MAX_SQL_INTEGER),
                     usage_rows::USAGE_DRAIN_TASK.into(),
@@ -1241,9 +1241,11 @@ impl<B: SqlBackend> SqlRows<B> {
                     task_kinds::BACKUP_WIPE_DRAIN.into(),
                     task_kinds::RETIRED_STREAM_CLEANUP.into(),
                     task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
+                    task_kinds::CREDIT_EXPIRY.into(),
                     task_kinds::PIN_SWEEP.into(),
                     task_kinds::RETIRED_STREAM_CLEANUP.into(),
                     task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
+                    task_kinds::CREDIT_EXPIRY.into(),
                 ],
             )
             .map_err(RowsError::Storage)?;

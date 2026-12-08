@@ -686,6 +686,14 @@ Independently, an hourly `engram-account-state/v1` snapshot goes through `USAGE_
 when `ENGRAM_ACCOUNT_STATE=1`; its refusals never share or gate usage delivery
 (`account_state.rs`, `engram-worker/METERING.md`).
 
+## Credit
+
+With `ENGRAM_CREDIT=1` (off by default), the account object keeps the newest
+credit state from the account service. Out-of-credit prepaid accounts can read
+and restore but receive no new upload permissions. At the end of the grace
+period the Worker confirms the same exhausted episode with the account service
+and runs the backup wipe, retaining enrollment and recovery data.
+
 ## Code map
 
 Paths are relative to each crate's `src/` (core, module, worker).

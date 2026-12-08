@@ -1155,6 +1155,7 @@ pub struct WorkerHarness {
     spawn_log_start: u64,
     spawn_collision: bool,
     test_clock: bool,
+    credit: bool,
     bindings: HarnessBindings,
     session_databases: std::collections::BTreeMap<String, PathBuf>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
@@ -1192,7 +1193,12 @@ impl WorkerHarness {
         fixtures: &[R2Fixture],
         bindings: HarnessBindings,
     ) -> Result<Self, String> {
-        Self::start_configured(wrangler, fixtures, true, bindings)
+        Self::start_configured(wrangler, fixtures, true, false, bindings)
+    }
+
+    /// Exercise the prepaid account contract without changing the deploy switch.
+    pub fn start_with_credit(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
+        Self::start_configured(wrangler, fixtures, true, true, HarnessBindings::default())
     }
 
     pub fn start_without_test_clock(
@@ -1207,13 +1213,20 @@ impl WorkerHarness {
         fixtures: &[R2Fixture],
         test_clock: bool,
     ) -> Result<Self, String> {
-        Self::start_configured(wrangler, fixtures, test_clock, HarnessBindings::default())
+        Self::start_configured(
+            wrangler,
+            fixtures,
+            test_clock,
+            false,
+            HarnessBindings::default(),
+        )
     }
 
     fn start_configured(
         wrangler: PathBuf,
         fixtures: &[R2Fixture],
         test_clock: bool,
+        credit: bool,
         bindings: HarnessBindings,
     ) -> Result<Self, String> {
         // Build before creating any state, so a build failure fails the test
@@ -1267,6 +1280,7 @@ impl WorkerHarness {
             spawn_log_start: 0,
             spawn_collision: false,
             test_clock,
+            credit,
             bindings,
             session_databases: std::collections::BTreeMap::new(),
             workerd_wrapper,
@@ -1649,6 +1663,9 @@ impl WorkerHarness {
             if self.bindings.test_row_counters {
                 command.arg("--var").arg("TEST_ROW_COUNTERS:1");
             }
+            if self.credit {
+                command.arg("--var").arg("ENGRAM_CREDIT:1");
+            }
         } else {
             let mut bindings = serde_json::json!({
                 "ACCOUNT_JWKS_URL": jwks_url,
@@ -1664,6 +1681,9 @@ impl WorkerHarness {
             }
             if self.test_clock {
                 bindings["TEST_CLOCK"] = "1".into();
+            }
+            if self.credit {
+                bindings["ENGRAM_CREDIT"] = "1".into();
             }
             command
                 .current_dir(&build.dir)

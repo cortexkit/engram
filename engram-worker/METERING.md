@@ -319,6 +319,17 @@ floor, the drain deadline, `usage.metered_since` (ms, ISO, and source),
 `usage.ledger_watermark`: `{outcome, stored, at, incident}`, where a null
 outcome means no batch carried the field yet.
 
+## Account credit
+
+A successful usage reply can include `credit: {mode, state, since_ms,
+delete_after_ms, version}`. With `ENGRAM_CREDIT=1` the account object keeps the
+highest valid version; older replies and replies without credit leave the
+stored state alone. Credit is decoded separately from the fact acknowledgements.
+The named `USAGE_INGEST.creditState(accountId)` RPC uses the same ULID as the
+usage batch. The Worker reads it directly at enrollment, when refusing new
+upload permission (at most once a minute per account), and before starting a
+credit wipe. No credit data is added to usage requests.
+
 ## Account storage snapshots
 
 `ENGRAM_ACCOUNT_STATE=1` enables an independent `accountState(body: string)`

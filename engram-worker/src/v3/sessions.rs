@@ -949,6 +949,28 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     let Some((account_id, generation)) = trusted_context(req)? else {
         return crate::typed_error(403, "device_token_required");
     };
+    if let wire::Request::ClaimBatch { client_key, .. } = &envelope.request {
+        if crate::credit::enabled(&account.env) {
+            let replay = || {
+                Ok(store
+                    .batch(BatchKey {
+                        domain: Domain::Session,
+                        owner: envelope.session_ref.0,
+                        seq_key: SeqKey::ClientKey(client_key.0),
+                    })?
+                    .is_some())
+            };
+            if let Some(response) =
+                crate::credit::upload_refusal(rows, &account.env, account_id, now, replay).await?
+            {
+                return Ok(response);
+            }
+            // A wipe or purge can start while the direct credit read is pending.
+            if let Some(refused) = super::admission_refusal(rows)? {
+                return Ok(refused);
+            }
+        }
+    }
     let keys = ReceiptKeys::derive(&crate::receipt_key(&account.env)?);
     let writer = Writer {
         device,

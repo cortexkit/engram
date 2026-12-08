@@ -34,12 +34,14 @@
 //            sent plus AHEAD_HOURS. `emptyBatch`: `reject` simulates the
 //            older ledger's 400 response for batches with no events.
 //            `batchStatus`/`batchCode` refuse the whole batch with that status.
+//            `credit` sets the credit returned by both ingest and creditState;
+//            `creditReadError` overrides just the direct read response.
 //   received returns every batch this account's events arrived in
 //   reset    forgets this account's batches, rules and ledger
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const state = { batches: [], accountStates: [], rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
+const state = { batches: [], accountStates: [], creditReads: new Map(), rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
 const REGISTERED_RESOURCES = new Set([
   "r2_storage_byte_hours", "r2_class_a_ops", "r2_class_b_ops", "do_sql_rows_written",
   "do_sql_rows_read", "do_requests", "worker_requests", "egress_bytes",
@@ -140,7 +142,7 @@ async function control(op, request) {
     return json({ status: "set" });
   }
   if (op === "received") {
-    return json({ batches: state.batches.filter(owns), accountStates: state.accountStates.filter((body) => JSON.parse(body).account === account) });
+    return json({ batches: state.batches.filter(owns), accountStates: state.accountStates.filter((body) => JSON.parse(body).account === account), creditReads: state.creditReads.get(account) ?? 0 });
   }
   if (op === "ledger") {
     return json({
@@ -152,6 +154,7 @@ async function control(op, request) {
   if (op === "reset") {
     state.batches = state.batches.filter((batch) => !owns(batch));
     state.accountStates = state.accountStates.filter((body) => JSON.parse(body).account !== account);
+    state.creditReads.delete(account);
     state.rules.delete(account);
     for (const key of [...state.ledger.keys()]) {
       if (key.startsWith(`${account}:`)) state.ledger.delete(key);
@@ -227,6 +230,7 @@ async function handle(request) {
     return json({ error: "malformed watermark", code: "bad_request" }, 400);
   }
   const reply = { outcomes: batch.events.map(outcomeFor) };
+  if (rules.credit !== undefined) reply.credit = rules.credit;
   if (batch.watermarkThroughHour) {
     const allRejected = batch.events.length > 0 &&
       reply.outcomes.every(({ outcome }) => outcome === "rejected" || outcome === "conflict");
@@ -250,6 +254,19 @@ async function handle(request) {
 }
 
 export class EngramUsageIngest extends WorkerEntrypoint {
+  async creditState(accountId) {
+    if (typeof accountId !== "string" || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(accountId)) {
+      return { ok: false, status: 400, code: "bad_request" };
+    }
+    state.creditReads.set(accountId, (state.creditReads.get(accountId) ?? 0) + 1);
+    const delay = rulesFor(accountId).creditReadDelayMs;
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const rules = rulesFor(accountId);
+    if (rules.creditReadError) return { ok: false, ...rules.creditReadError };
+    if (rules.credit === undefined) return { ok: false, status: 409, code: "account_not_active" };
+    return { ok: true, credit: rules.credit };
+  }
+
   async accountState(body) {
     const refused = { ok: false, status: 400, code: "invalid_account_state" };
     if (typeof body !== "string") return refused;

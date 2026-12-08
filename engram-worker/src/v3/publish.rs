@@ -454,6 +454,29 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Ok(e) => e,
         Err(_) => return crate::typed_error(400, "invalid_request"),
     };
+    if matches!(
+        &envelope.request,
+        PublishRequest::Reserve { .. } | PublishRequest::ClaimBatch { .. }
+    ) {
+        let replay = || match &envelope.request {
+            PublishRequest::Reserve { pub_id, .. } => Ok(store.reservation(pub_id.0)?.is_some()),
+            PublishRequest::ClaimBatch {
+                pub_id, batch_seq, ..
+            } => Ok(store
+                .batch(BatchKey {
+                    domain: Domain::Publish,
+                    owner: pub_id.0,
+                    seq_key: SeqKey::BatchSeq(*batch_seq),
+                })?
+                .is_some()),
+            _ => Ok(false),
+        };
+        if let Some(response) =
+            crate::credit::upload_refusal(rows, &account.env, account_id, now, replay).await?
+        {
+            return Ok(response);
+        }
+    }
     match envelope.request {
         PublishRequest::Reserve {
             pub_id,
