@@ -1,4 +1,4 @@
-//! Restoring an export from its directory and recovery code alone, the
+//! Restoring an export from its directory and recovery credential alone, the
 //! wrapper an export carries, and the secret scan: what it finds, and that it
 //! finds no key in any file engram writes once the keystore has migrated to
 //! the vault.
@@ -142,6 +142,121 @@ fn edit_exported_state(dir: &Path, field: &str, value: serde_json::Value) {
     fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
 }
 
+#[test]
+fn exports_vault_key_copies_from_genesis_and_recovery_renew() {
+    use crate::enrollment::recovery_seal::with_test_reply;
+    use engram_core::control::{record_hash, record_to_bytes, sign_record};
+    use engram_core::wrapper::seal_wrapper_v2;
+    use serde_json::json;
+
+    let _kdf = crate::test_support::kdf();
+    for renew in [false, true] {
+        let home = crate::test_support::ceremony_test_dir();
+        let (_, state) = crate::test_support::ceremony_test_state_at(home.join("engram"));
+        let vault = include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
+        let key = with_test_reply(vault, || state.recovery_seal_key().unwrap());
+        if renew {
+            state.enroll(&json!({"localOnly":true})).unwrap();
+        } else {
+            with_test_reply(vault, || state.enroll(&json!({"localOnly":true}))).unwrap();
+        }
+        crate::test_support::write_fleet_module_entries(
+            &home,
+            "configs",
+            &[("configs/tree", "tree", 0x11)],
+        );
+        state
+            .backup_run_management(&json!({"captureOnly":true}))
+            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let generation = store
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap()
+            .device_seq;
+        let ks = state.enrollment().unwrap();
+        let mut chain = genesis_chain(&state);
+        let (locator, wire) = if renew {
+            let locator = [0x93; 32];
+            let recovery = ed25519_dalek::SigningKey::from_bytes(&[0x97; 32]);
+            let payload = engram_core::account::build_wrapper_payload(
+                &ks.keyset_id,
+                &ks.bmks,
+                &recovery,
+                &record_hash(&chain[0]),
+            );
+            let wire = seal_wrapper_v2(
+                &key.key,
+                &ks.account_id,
+                &ks.keyset_id,
+                0,
+                key.id,
+                [0x91; 24],
+                &payload,
+            )
+            .unwrap();
+            chain.push(sign_record(
+                record_hash(&chain[0]),
+                1,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                RecordBody::RecoveryRenew {
+                    new_recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                    new_wrapper_locator: locator,
+                    new_wrapper_ct_hash: *blake3::hash(&wire).as_bytes(),
+                    wrapper_epoch: 0,
+                    ts: 1,
+                },
+            ));
+            (locator, wire)
+        } else {
+            (ks.wrapper_locator, ks.wrapper_wire.clone())
+        };
+        let mut cloud = ChainAndWrappers {
+            chain: Some(chain.iter().map(record_to_bytes).collect()),
+            wrappers: [(locator, wire.clone())].into(),
+        };
+        let output = export_dir(&home);
+        let kf = state.keystore.as_ref().unwrap();
+        let exported = export_generation(store, kf, &ks, &cloud, generation, &output);
+        let result =
+            exported.unwrap_or_else(|error| panic!("format-2 export (renewed={renew}): {error}"));
+        assert!(result.missing.is_empty());
+        assert_eq!(result.wrapper_source, WrapperSource::Cloud);
+        let saved: keystore::PersistedState =
+            serde_json::from_slice(&fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap()).unwrap();
+        assert_eq!(saved.wrapper_locator, locator);
+        assert_eq!(saved.wrapper_wire, wire);
+        if renew {
+            *cloud
+                .wrappers
+                .get_mut(&locator)
+                .unwrap()
+                .last_mut()
+                .unwrap() ^= 1;
+            assert!(matches!(
+                export_generation(store, kf, &ks, &cloud, generation, &home.join("wrong-hash")),
+                Err(ExportError::WrapperUnavailable { detail, .. }) if detail.contains("digest disagrees")
+            ));
+        }
+        drop(ks);
+        fresh_context(&home, state);
+        let opened = open_export(&output, RecoveryInput::DerivedKey(&key.key)).unwrap();
+        let restored = output.join("restored");
+        engram_core::restore::materialize_selected(&opened.entries, None, &opened, &restored)
+            .expect("restore needs only the export and the derived key");
+        assert_eq!(
+            fs::read(restored.join(&opened.entries[0].items[0].path)).unwrap(),
+            vec![0x11; 96_000]
+        );
+        let wrong = zeroize::Zeroizing::new([0x42; 32]);
+        assert!(matches!(
+            open_export(&output, RecoveryInput::DerivedKey(&wrong)),
+            Err(OpenExportError::WrapperUnopened(_))
+        ));
+        fs::remove_dir_all(output).unwrap();
+    }
+}
+
 /// A generation captured under BMK epoch 2, after two rotations, restores in
 /// a fresh context from the export directory and the latest recovery code.
 /// The manifest's signature is checked against the exported roster: with the
@@ -176,7 +291,7 @@ fn a_generation_after_rotations_restores_from_the_export_and_recovery_code_alone
     drop(ks);
     fresh_context(&path, state);
 
-    let opened = open_export(&output, &code).unwrap();
+    let opened = open_export(&output, RecoveryInput::Code(&code)).unwrap();
     assert_eq!(opened.key_epoch, 2);
     assert_eq!(
         opened.keys.bmks.keys().copied().collect::<Vec<_>>(),
@@ -185,7 +300,7 @@ fn a_generation_after_rotations_restores_from_the_export_and_recovery_code_alone
     assert_restores(&opened, &output, &expected);
     assert!(
         matches!(
-            open_export(&output, &genesis_code),
+            open_export(&output, RecoveryInput::Code(&genesis_code)),
             Err(OpenExportError::WrapperUnopened(_))
         ),
         "the exported wrapper is the rotated one, which the genesis code does not open"
@@ -193,7 +308,7 @@ fn a_generation_after_rotations_restores_from_the_export_and_recovery_code_alone
     edit_exported_state(&output, "roster_devices", serde_json::json!([]));
     assert!(
         matches!(
-            open_export(&output, &code),
+            open_export(&output, RecoveryInput::Code(&code)),
             Err(OpenExportError::ManifestInvalid(_))
         ),
         "a manifest whose signer is in no exported roster or chain is refused"
@@ -280,7 +395,7 @@ fn export_of_an_old_generation_opens_with_the_current_recovery_code() {
     assert_eq!(reply["wrapperSource"], "cloud");
     drop(ks);
     fresh_context(&path, state);
-    let opened = open_export(&output, rotated.code.as_ref().unwrap())
+    let opened = open_export(&output, RecoveryInput::Code(rotated.code.as_ref().unwrap()))
         .expect("the current recovery code opens the export");
     assert_restores(&opened, &output, &expected);
     fs::remove_dir_all(output).unwrap();
@@ -324,13 +439,13 @@ fn a_generation_signed_by_a_revoked_device_restores_through_the_exported_chain()
     );
     fresh_context(&path, state);
 
-    let opened = open_export(&output, &code).unwrap();
+    let opened = open_export(&output, RecoveryInput::Code(&code)).unwrap();
     assert_restores(&opened, &output, &expected);
     drop(opened);
     fs::remove_file(output.join(CONTROL_CHAIN_EXPORT_NAME)).unwrap();
     assert!(
         matches!(
-            open_export(&output, &code),
+            open_export(&output, RecoveryInput::Code(&code)),
             Err(OpenExportError::ManifestInvalid(_))
         ),
         "without the chain, the revoked signer is not authorized"
@@ -379,7 +494,7 @@ fn an_export_without_a_wrapper_that_reaches_the_epoch_takes_the_chain_named_one(
             serde_json::from_slice(&fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap()).unwrap();
         assert_eq!(exported.wrapper_wire, rotated.wrapper_wire, "{case}");
         assert_eq!(exported.wrapper_locator, rotated.wrapper_locator, "{case}");
-        let opened = open_export(&output, &code).unwrap();
+        let opened = open_export(&output, RecoveryInput::Code(&code)).unwrap();
         assert_eq!(opened.key_epoch, 1, "{case}");
 
         for (refusal, cloud) in [

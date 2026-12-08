@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use engram_core::account::RecoveryInput;
 use engram_core::commit::{DataRef, ObjRef};
 use engram_core::envelope::ObjectType;
 
@@ -506,19 +507,6 @@ fn write_json_file(
     write_new_file(&path, &body)
 }
 
-/// The epoch a recovery wrapper was sealed at, read from its unencrypted
-/// frame: the magic, the format byte, then the epoch, little-endian. Genesis
-/// seals at epoch 0 and each KEY_ROTATE at its new epoch, carrying every
-/// earlier BMK forward, so this tells which generations a wrapper can open
-/// without the recovery code. `None` for an empty or unrecognised wire.
-fn wrapper_epoch(wire: &[u8]) -> Option<u32> {
-    let frame = wire.get(..engram_core::wrapper::WRAPPER_FRAME_LEN)?;
-    if frame[..4] != engram_core::fmt::WRAPPER_MAGIC || frame[4] != engram_core::fmt::ENGRAM_FMT {
-        return None;
-    }
-    Some(u32::from_le_bytes([frame[5], frame[6], frame[7], frame[8]]))
-}
-
 /// Decode and verify a control chain fetched or exported as record wires.
 fn verified_chain(
     wires: &[Vec<u8>],
@@ -555,9 +543,9 @@ pub(crate) fn wrapper_cloud_unavailable(error: &cloud::CloudError) -> bool {
     )
 }
 
-/// A historical generation can still open with today's recovery code because
-/// each rotation carries the earlier backup master keys forward. Prefer that wrapper even
-/// if this device's cached copy could open the generation with an older code.
+/// Each rotation carries earlier backup keys forward, so an older generation
+/// can use today's recovery copy. Prefer the one the chain names over the
+/// cached copy, which may have been sealed under a different credential.
 fn export_wrapper(
     keystore: &keystore::Keystore,
     target: &impl CloudObjectReader,
@@ -568,7 +556,12 @@ fn export_wrapper(
         generation: generation.device_seq,
         detail,
     };
-    let fallback = |reason| match wrapper_epoch(&keystore.wrapper_wire) {
+    let epoch_of = |wire: &[u8]| {
+        engram_core::wrapper::parse_wrapper_frame(wire)
+            .ok()
+            .map(|frame| frame.wrapper_epoch)
+    };
+    let fallback = |reason| match epoch_of(&keystore.wrapper_wire) {
         Some(sealed) if sealed >= epoch => Ok(ExportWrapper {
             locator: keystore.wrapper_locator,
             wire: keystore.wrapper_wire.clone(),
@@ -624,19 +617,13 @@ fn export_wrapper(
             )))
         }
     };
-    if wrapper_epoch(&wire) != Some(roster.key_epoch) {
+    if epoch_of(&wire) != Some(roster.key_epoch) {
         return Err(refuse(
             "the wrapper epoch disagrees with the verified control chain".into(),
         ));
     }
-    let signed_hash = chain.iter().rev().find_map(|record| match &record.body {
-        engram_core::control::RecordBody::KeyRotate {
-            new_wrapper_ct_hash,
-            ..
-        } => Some(new_wrapper_ct_hash),
-        _ => None,
-    });
-    if signed_hash.is_some_and(|hash| blake3::hash(&wire).as_bytes() != hash) {
+    let signed_hash = crate::enrollment::recovery_seal::named_copy_hash(&chain, &roster);
+    if signed_hash.is_some_and(|hash| blake3::hash(&wire).as_bytes() != &hash) {
         return Err(refuse(
             "the wrapper digest disagrees with the verified control chain".into(),
         ));
@@ -768,7 +755,7 @@ pub enum OpenExportError {
     },
     #[error("the export is malformed: {0}")]
     Malformed(String),
-    #[error("the recovery code does not open the exported wrapper: {0}")]
+    #[error("the recovery credential does not open the exported wrapper: {0}")]
     WrapperUnopened(String),
     #[error("the exported wrapper holds no key for epoch {0}")]
     KeyEpochMissing(u32),
@@ -776,7 +763,7 @@ pub enum OpenExportError {
     ManifestInvalid(String),
 }
 
-/// An export directory opened with its recovery code: the generation's
+/// An export directory opened with its recovery credential: the generation's
 /// authenticated entries, and a [`engram_core::restore::ChunkSource`] that
 /// reads and verifies their objects from the directory alone.
 // Read only by the export tests until something outside them restores an
@@ -815,8 +802,9 @@ impl engram_core::restore::ChunkSource for OpenedExport {
 }
 
 /// Open an export directory written by [`export_generation`] with the
-/// recovery code that opens its wrapper, reading nothing outside `dir`: no
-/// keystore, vault, ledger, staging or cloud. The wrapper supplies the BMKs.
+/// vault-derived key for a format-2 wrapper or the old backup recovery code
+/// for format 1. Nothing outside `dir` is needed: no keystore, vault, ledger,
+/// staging or cloud. The wrapper supplies the backup keys.
 /// The manifest must open under the generation's epoch and carry a signature
 /// from a device in the exported roster or, failing that, one the exported
 /// control chain authorizes at the manifest's control head. Every index piece
@@ -825,7 +813,7 @@ impl engram_core::restore::ChunkSource for OpenedExport {
 // The daemon has no operation that restores an export; this is the reference
 // reader of the export format, exercised by the export tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn open_export(dir: &Path, recovery_code: &str) -> Result<OpenedExport, OpenExportError> {
+pub fn open_export(dir: &Path, input: RecoveryInput<'_>) -> Result<OpenedExport, OpenExportError> {
     let read = |name: &str| {
         let path = dir.join(name);
         fs::read(&path).map_err(|source| OpenExportError::Io { path, source })
@@ -850,12 +838,20 @@ pub fn open_export(dir: &Path, recovery_code: &str) -> Result<OpenedExport, Open
         ));
     }
 
-    let (_, payload) = engram_core::wrapper::open_wrapper(
-        recovery_code,
-        &state.account_id,
-        &state.keyset_id,
-        &state.wrapper_wire,
-    )
+    let (_, payload) = match input {
+        RecoveryInput::Code(code) => engram_core::wrapper::open_wrapper(
+            code,
+            &state.account_id,
+            &state.keyset_id,
+            &state.wrapper_wire,
+        ),
+        RecoveryInput::DerivedKey(key) => engram_core::wrapper::open_wrapper_v2(
+            key,
+            &state.account_id,
+            &state.keyset_id,
+            &state.wrapper_wire,
+        ),
+    }
     .map_err(|error| OpenExportError::WrapperUnopened(format!("{error:?}")))?;
     let payload = engram_core::account::parse_wrapper_payload(&payload)
         .ok_or_else(|| malformed(KEYSTORE_EXPORT_NAME, "the wrapper payload".into()))?;
@@ -1912,7 +1908,7 @@ mod transport_tests {
         drop(cloud);
 
         // The export directory and the recovery code are all restore reads.
-        let opened = open_export(&output, &code).unwrap();
+        let opened = open_export(&output, RecoveryInput::Code(&code)).unwrap();
         assert_eq!(opened.generation_seq, seq);
         assert_eq!(opened.key_epoch, generation.key_epoch);
         let restored = path.join("restored");
@@ -1998,7 +1994,7 @@ mod transport_tests {
         // With staging gone, every piece the restore loads comes from the
         // export directory.
         fs::remove_dir_all(path.join("staging")).unwrap();
-        let opened = open_export(&output, &code).unwrap();
+        let opened = open_export(&output, RecoveryInput::Code(&code)).unwrap();
         assert_eq!(opened.generation_seq, generation.device_seq);
         assert_eq!(opened.entries, staged_entries);
         let source = &opened;
@@ -2312,7 +2308,7 @@ mod transport_tests {
         assert_eq!(exported.keyset_id, ks.keyset_id);
         assert_eq!(exported.wrapper_wire, ks.wrapper_wire);
         // The wrapper it carries yields the keystore's BMKs.
-        let opened = open_export(&output, &code).unwrap();
+        let opened = open_export(&output, RecoveryInput::Code(&code)).unwrap();
         assert_eq!(
             opened
                 .keys

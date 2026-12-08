@@ -87,7 +87,7 @@ pub(crate) fn current_frame(
     current_copy(target, chain, roster).map(|(_, frame)| frame)
 }
 
-pub(super) fn named_copy_hash(chain: &[ControlRecord], roster: &RosterState) -> Option<[u8; 32]> {
+pub(crate) fn named_copy_hash(chain: &[ControlRecord], roster: &RosterState) -> Option<[u8; 32]> {
     chain.iter().rev().find_map(|record| match record.body {
         RecordBody::KeyRotate {
             new_wrapper_locator,
