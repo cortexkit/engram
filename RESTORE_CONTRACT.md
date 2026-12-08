@@ -290,6 +290,26 @@ file appears as `replace` with `page_db_preview_identity_unconfirmed`: the
 manifest stores a page-map digest, not a file digest. An actual restore
 compares the verified assembled database byte-for-byte by digest.
 
+`restore.run` (including `dryRun`) and `restore.unit` identify a `page-db` or
+`whole-db` entry by its entry id. If a current catalog still declares that id
+with a database mechanism, restore uses the catalog path's final file name
+under the entry's restore root. Fleet discovery rejects unsafe catalog paths,
+such as absolute paths and paths containing `..`. If no valid current catalog
+declares the database, restore uses the name recorded in the generation.
+Page-db capture records the entry id as the item path, so the fallback for
+such a generation places the database at that path under its restore root
+(for example, `magic-context/context-db`, not `context.db`).
+Folder entries (`filetree` and `repo`) and exports keep their recorded paths.
+
+For a renamed database, either spelling of the path selects the same
+database. In `restore.run`, both `entry-id/recorded-name` and
+`entry-id/current-name` select the database entry; `restore.unit` also accepts
+either spelling in an owner's configured `paths` or `source`. The dry-run plan
+and journal use the name that will actually be written, and `restore.run`
+reports `entry-id/current-name` in `restored` for a renamed database. The
+database snapshot does not contain `-wal` or `-shm` companions. A database
+entry swap parks the old directory, including any live companions, together.
+
 When supplied to `restore.run` or `restore.unit`, `targetRoot` must be an
 absolute path; a relative root is `invalid_request` and names `targetRoot`.
 Windows planning treats name-surrogate reparse points (such as symlinks and

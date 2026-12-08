@@ -580,6 +580,58 @@ mod module_reader_tests {
     }
 
     #[test]
+    fn restore_catalog_renames_a_page_db_with_a_recorded_basename() {
+        let _kdf_slot = kdf();
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        let kf = state.keystore.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let mut page = local_generation_manifest_entries(&fixture.row, kf, &ks)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.entry_id == "mixed/pages")
+            .unwrap();
+        // Define the recorded spelling in the signed manifest rather than
+        // changing capture, which records an entry-id path for page-db.
+        page.items[0].path = "context.db".into();
+        let (generation, _) = stage_legacy_generation(&fixture, &[page]);
+
+        let module = fixture.data_home.join("mixed");
+        std::fs::create_dir(&module).unwrap();
+        let catalog = module.join("engram-catalog.json");
+        std::fs::write(
+            &catalog,
+            r#"{"schema_version":1,"module_id":"mixed","entries":[
+            {"entry_id":"mixed/pages","class":"portable","mechanism":"page-db",
+             "writer_interaction":"read-transaction-live","path":"stores/mc.db"}
+        ]}"#,
+        )
+        .unwrap();
+
+        for (root, name, restored) in [
+            ("renamed", "mc.db", "mixed/pages/mc.db"),
+            ("fallback", "context.db", "mixed/pages"),
+        ] {
+            let target = fixture.data_home.join(root);
+            let result = state
+                .restore_run(&json!({"generation": generation, "targetRoot": target}))
+                .unwrap();
+            assert_eq!(result["restored"], json!([restored]));
+            let entry = target.join("mixed_pages");
+            assert_eq!(
+                std::fs::read_dir(entry)
+                    .unwrap()
+                    .map(|item| item.unwrap().file_name())
+                    .collect::<Vec<_>>(),
+                [name]
+            );
+            if root == "renamed" {
+                std::fs::remove_file(&catalog).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn full_cloud_whole_db_verification_fetches_each_chunk_once() {
         let _kdf_slot = crate::test_support::kdf();
         let (home, state) = fleet_backup_test_fixture();

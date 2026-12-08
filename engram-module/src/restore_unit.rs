@@ -601,12 +601,14 @@ pub struct RestoreUnitContext<'a> {
     pub store: &'a EngramStore,
     pub connection_file_path: &'a Path,
     pub recovery: &'a crate::EngramState,
+    pub database_names: &'a crate::restore_runtime::database_names::DatabaseRestoreNames,
 }
 
 struct HandoffContext<'a> {
     staging_root: &'a Path,
     store: &'a EngramStore,
     recovery: Option<&'a crate::EngramState>,
+    database_names: &'a crate::restore_runtime::database_names::DatabaseRestoreNames,
 }
 
 pub(crate) struct UnitRun<'a> {
@@ -748,6 +750,7 @@ pub(crate) fn execute(
             staging_root: context.staging_root,
             store: context.store,
             recovery: Some(context.recovery),
+            database_names: context.database_names,
         },
     )
     .map(|mut result| {
@@ -778,6 +781,7 @@ fn execute_with_caller(
             staging_root,
             store,
             recovery: None,
+            database_names: &Default::default(),
         },
     )
 }
@@ -794,6 +798,7 @@ fn execute_with_recovery(
         staging_root,
         store,
         recovery,
+        database_names,
     } = handoff;
     let UnitRun {
         kind,
@@ -820,7 +825,7 @@ fn execute_with_recovery(
 
     // Validate every pending selection before any owner sees plaintext. An
     // owner with a durable outcome no longer needs its artifacts.
-    let owned_entries = resolved_plan
+    let mut owned_entries = resolved_plan
         .iter()
         .map(|participant| {
             if prior_owner_is_terminal(&prior_outcomes, &participant.module) {
@@ -910,13 +915,7 @@ fn execute_with_recovery(
             continue;
         }
         let root = temp_root.join(format!("participant-{index}"));
-        restore::materialize_selected(
-            &owned_entries[index],
-            participant.paths.as_deref(),
-            source,
-            &root,
-        )
-        .map_err(|error| match error {
+        let materialization_error = |error| match error {
             restore::RestoreError::ObjectReadUnavailable(error) => {
                 crate::object_read_refusal(&error, &participant.module)
             }
@@ -924,8 +923,31 @@ fn execute_with_recovery(
                 "materialization_failed".into(),
                 format!("{}: {error:?}", participant.module),
             ),
-        })?;
-        let source = match participant.source.as_deref() {
+        };
+        let owned = &mut owned_entries[index];
+        let paths = participant
+            .paths
+            .as_ref()
+            .map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| database_names.unit_path(owned, path))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()
+            .map_err(materialization_error)?;
+        let owner_source = participant
+            .source
+            .as_ref()
+            .map(|path| database_names.unit_path(owned, path))
+            .transpose()
+            .map_err(materialization_error)?;
+        database_names
+            .project(owned)
+            .map_err(materialization_error)?;
+        restore::materialize_selected(owned, paths.as_deref(), source, &root)
+            .map_err(materialization_error)?;
+        let source = match owner_source {
             Some(path) => root.join(path),
             None => root.clone(),
         };
@@ -1134,6 +1156,9 @@ impl Drop for TempTreeGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod catalog_name_tests;
 
 #[cfg(test)]
 mod tests {
