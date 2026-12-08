@@ -64,10 +64,13 @@ pub(crate) fn record_recovery_code(store: &EngramStore, account: [u8; 16]) -> Re
 }
 
 impl EngramState {
-    pub(crate) fn recovery_code_status(&self, account: Option<[u8; 16]>) -> Value {
-        let Some(account) = account else {
+    pub(crate) fn recovery_code_status(&self, copy: Option<([u8; 16], &[u8])>) -> Value {
+        let Some((account, wire)) = copy else {
             return json!({"set": false});
         };
+        if crate::enrollment::recovery_seal::uses_vault_key(wire) {
+            return json!({"set": false});
+        }
         let mut status = json!({"set": true});
         if let Some(store) = &self.store {
             match store.recovery_code_set_at(account) {

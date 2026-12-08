@@ -127,9 +127,18 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
             .pending_recovery_confirm()
             .map_err(store_error)?
             .filter(|pending| {
-                supplied.is_none()
-                    || pending.reset_record.is_some()
+                pending.reset_record.is_some()
                     || pending.rekey_record.is_some()
+                    || (supplied.is_none()
+                        && !state.keystore.as_ref().is_some_and(|kf| {
+                            kf.reporting_enrollment(false).ok().flatten().is_some_and(
+                                |enrollment| {
+                                    enrollment::recovery_seal::uses_vault_key(
+                                        &enrollment.state.wrapper_wire,
+                                    )
+                                },
+                            )
+                        }))
             })
         {
             return Ok(RevokePlan::ShowRecoveryCode(pending.code_hash));
@@ -536,12 +545,16 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 }
             }
             if let Some(existing) = existing {
-                format!(
-                    "display the pending recovery code for account {}",
-                    hex16(&existing.account_id)
-                )
+                let action = if existing.genesis_recovery_confirmed
+                    || enrollment::recovery_seal::uses_vault_key(&existing.wrapper_wire)
+                {
+                    "check the existing backup enrollment for account"
+                } else {
+                    "display the pending recovery code for account"
+                };
+                format!("{action} {}", hex16(&existing.account_id))
             } else if local_only {
-                "create a local backup account and display its recovery code".into()
+                "create a local backup account and protect its recovery copy".into()
             } else {
                 format!(
                     "enable cloud backup with a quota of {} bytes and protect recovery with your vault's recovery key",
@@ -557,13 +570,10 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             format!("replace device keys by recovering backup account {account}")
         }
         RECOVERY_CONFIRM_OP => {
-            let code = params["code"]
-                .as_str()
-                .or_else(|| params["recoveryCode"].as_str())
-                .ok_or_else(|| invalid("code is required"))?;
+            let code = text(params, "recoveryCode")?;
             engram_core::wrapper::normalize_code(code)
                 .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
-            "confirm the recovery code and commit pending account key replacement".into()
+            "finish a pending legacy recovery-code confirmation".into()
         }
         REVOKE_OP => prepare_revoke(state, params)?.description(),
         ENROLL_APPROVE_OP => {
@@ -888,7 +898,7 @@ mod tests {
                 RECOVER_OP,
                 json!({"accountId":"11".repeat(16),"recoveryCode":code.as_str()}),
             ),
-            (RECOVERY_CONFIRM_OP, json!({"code":code.as_str()})),
+            (RECOVERY_CONFIRM_OP, json!({"recoveryCode":code.as_str()})),
             (
                 REVOKE_OP,
                 json!({"confirm":true,"devicePseudonym":"22".repeat(16)}),
@@ -1181,12 +1191,14 @@ mod tests {
         )
         .is_err());
         let code = engram_core::wrapper::generate_code(&[8; 16]);
-        assert!(
-            !describe(&state, RECOVERY_CONFIRM_OP, &json!({"code":code.as_str()}))
-                .unwrap()
-                .unwrap()
-                .contains(code.as_str())
-        );
+        assert!(!describe(
+            &state,
+            RECOVERY_CONFIRM_OP,
+            &json!({"recoveryCode":code.as_str()})
+        )
+        .unwrap()
+        .unwrap()
+        .contains(code.as_str()));
     }
 }
 

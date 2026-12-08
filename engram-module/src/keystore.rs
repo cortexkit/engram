@@ -750,6 +750,7 @@ impl KeystoreFile {
     /// Persist a fresh enrollment. Refuses to overwrite an existing
     /// keystore — un-enrolling is an explicit destructive op, never a
     /// side effect.
+    #[cfg(test)]
     pub fn store_genesis(
         &self,
         out: &GenesisOutput,
@@ -759,8 +760,31 @@ impl KeystoreFile {
         control_head: [u8; 32],
         cloud_quota_bytes: Option<u64>,
     ) -> Result<(), KeystoreError> {
+        self.install_code_genesis(
+            out,
+            account_id,
+            keyset_id,
+            device_pseudonym,
+            control_head,
+            (cloud_quota_bytes, false),
+        )
+    }
+
+    pub(crate) fn install_code_genesis(
+        &self,
+        out: &GenesisOutput,
+        account_id: [u8; 16],
+        keyset_id: [u8; 16],
+        device_pseudonym: [u8; 16],
+        control_head: [u8; 32],
+        (cloud_quota_bytes, complete): (Option<u64>, bool),
+    ) -> Result<(), KeystoreError> {
+        let mut unknown = state_file::UnknownFields::default();
+        if complete {
+            unknown.record_missing_recovery_key(true);
+        }
         let ks = Keystore {
-            unknown: Default::default(),
+            unknown: unknown.into_inner(),
             account_id,
             keyset_id,
             device_pseudonym,
@@ -775,7 +799,7 @@ impl KeystoreFile {
             wrapper_wire: out.wrapper_wire.clone(),
             roster_devices: vec![(out.device_key.verifying_key().to_bytes(), device_pseudonym)],
             cloud_purged: false,
-            genesis_recovery_confirmed: false,
+            genesis_recovery_confirmed: complete,
             account_generation: 0,
             cloud_quota_bytes,
             cloud_account: false,

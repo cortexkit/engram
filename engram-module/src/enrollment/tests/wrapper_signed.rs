@@ -283,10 +283,7 @@ fn revoke_under_attestation(crash_after_append: bool) {
         .rotation_wal()
         .unwrap()
         .is_none());
-    let confirmed = state
-        .recovery_confirm(&json!({"recoveryCode": resumed["recoveryCode"]}))
-        .unwrap();
-    assert_eq!(confirmed["complete"], true, "{confirmed}");
+    assert_eq!(resumed["complete"], true, "{resumed}");
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

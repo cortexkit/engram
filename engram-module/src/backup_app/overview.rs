@@ -170,7 +170,7 @@ impl EngramState {
             inputs.progress = None;
         }
         let mut reply = inputs.render();
-        reply["recoveryCode"] = self.recovery_code_status(Some(ks.account_id));
+        reply["recoveryCode"] = self.recovery_code_status(Some((ks.account_id, &ks.wrapper_wire)));
         if let Some(reading) = reading {
             reply["usedBytes"] = json!(reading.used_bytes);
             reply["limitBytes"] = json!(reading.limit_bytes);

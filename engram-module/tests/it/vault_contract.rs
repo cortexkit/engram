@@ -240,20 +240,7 @@ async fn enroll_locally(consumer: &mut TcpStream, route: (u16, u32)) {
         String::from_utf8_lossy(&frame.body)
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    let code = body["result"]["recoveryCode"].as_str().unwrap().to_string();
-    let frame = route_request(
-        consumer,
-        route,
-        4,
-        json!({ "method": "engram.recovery_confirm", "params": { "recoveryCode": code } }),
-    )
-    .await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "engram.recovery_confirm: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
+    assert_eq!(body["result"]["complete"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

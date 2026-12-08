@@ -19,6 +19,25 @@ pub(crate) struct RecoverySealKey {
     pub(crate) key: Zeroizing<[u8; 32]>,
 }
 
+pub(crate) fn uses_vault_key(wire: &[u8]) -> bool {
+    parse_wrapper_frame(wire).is_ok_and(|frame| frame.recovery_key_id.is_some())
+}
+
+/// Retire the old code's metadata after caching the current recovery copy
+/// sealed with the vault's recovery key.
+/// Safe to retry if the daemon stops between the file write and SQLite cleanup.
+pub(crate) fn clear_moved_recovery_state(
+    store: &engram_store::EngramStore,
+    kf: &keystore::KeystoreFile,
+    account_id: [u8; 16],
+) -> Result<(), Refusal> {
+    kf.confirm_genesis_recovery(account_id)
+        .map_err(keystore::ceremony_failure)?;
+    store
+        .clear_superseded_recovery_code(account_id)
+        .map_err(crate::store_error)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SealPlan {
     Code,
@@ -233,7 +252,7 @@ fn decode_reply(body: &[u8]) -> Result<RecoverySealKey, Refusal> {
 
 pub(super) fn vault_genesis(
     account_id: [u8; 16],
-    quota: u64,
+    quota: Option<u64>,
     seal_key: RecoverySealKey,
 ) -> Result<keystore::Keystore, Refusal> {
     use ed25519_dalek::SigningKey;
@@ -307,7 +326,7 @@ pub(super) fn vault_genesis(
         cloud_purged: false,
         genesis_recovery_confirmed: true,
         account_generation: 0,
-        cloud_quota_bytes: Some(quota),
+        cloud_quota_bytes: quota,
         cloud_account: false,
     })
 }

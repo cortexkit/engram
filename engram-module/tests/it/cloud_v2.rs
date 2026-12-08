@@ -1976,15 +1976,7 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
         serde_json::json!({ "localOnly": true }),
     )
     .await;
-    let code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-    rpc(
-        &mut consumer,
-        route,
-        61,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": code }),
-    )
-    .await;
+    assert_eq!(enrolled["result"]["complete"], true);
 
     // Control: an unreachable cloud must leave the enrollment alone. Port 1 on
     // loopback refuses immediately, which is a transport failure rather than an
@@ -2273,15 +2265,7 @@ async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
         serde_json::json!({ "localOnly": true }),
     )
     .await;
-    let code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-    rpc(
-        &mut consumer,
-        route,
-        31,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": code }),
-    )
-    .await;
+    assert_eq!(enrolled["result"]["complete"], true);
     let source = daemon.temp_dir.join("rb2-source");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("value"), b"rb2").unwrap();
@@ -2332,15 +2316,7 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
         serde_json::json!({ "localOnly": true }),
     )
     .await;
-    let code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-    rpc(
-        &mut consumer,
-        route,
-        41,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": code }),
-    )
-    .await;
+    assert_eq!(enrolled["result"]["complete"], true);
     let dir = daemon.temp_dir.join("rb1-export");
     let frame = route_request_with(
         &mut consumer,
@@ -4324,18 +4300,8 @@ fn revoking_a_lost_device_after_recovery_rotates_the_account_on_the_real_worker(
             .expect("rotation shows a new recovery code")
             .to_string();
         assert_ne!(new_code, recovery_code);
-        let confirmed_rotation = rpc(
-            &mut consumer,
-            route,
-            34,
-            "engram.recovery_confirm",
-            serde_json::json!({ "recoveryCode": new_code }),
-        )
-        .await;
-        assert_eq!(
-            confirmed_rotation["result"]["keyEpoch"], 1,
-            "{confirmed_rotation}"
-        );
+        assert_eq!(revoked["result"]["complete"], true);
+        assert_eq!(revoked["result"]["keyEpoch"], 1);
 
         let b_keystore = read_keystore(&b.temp_dir);
         assert_revocation_on_worker(&worker, account_id, a_seed, &b_keystore, &new_code);
@@ -4519,14 +4485,7 @@ fn a_revocation_interrupted_after_the_key_rotation_landed_resumes_on_the_real_wo
                 .any(|request| request.method == "PUT" && request.path.contains("/wrapper/")),
             "the resumed run must reuse the wrapper the interrupted run uploaded"
         );
-        rpc(
-            &mut consumer,
-            route,
-            35,
-            "engram.recovery_confirm",
-            serde_json::json!({ "recoveryCode": new_code }),
-        )
-        .await;
+        assert_eq!(resumed["result"]["complete"], true);
 
         let b_keystore = read_keystore(&b.temp_dir);
         assert_revocation_on_worker(&worker, account_id, a_seed, &b_keystore, &new_code);

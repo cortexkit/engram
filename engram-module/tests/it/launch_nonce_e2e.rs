@@ -469,20 +469,7 @@ async fn enrolled_engram_route(daemon: &TestDaemon) -> (TcpStream, (u16, u32)) {
         String::from_utf8_lossy(&frame.body)
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    let code = body["result"]["recoveryCode"].as_str().unwrap().to_string();
-    let frame = route_request(
-        &mut consumer,
-        route,
-        4,
-        json!({ "method": "engram.recovery_confirm", "params": { "recoveryCode": code } }),
-    )
-    .await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "engram.recovery_confirm: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
+    assert_eq!(body["result"]["complete"], true);
     (consumer, route)
 }
 

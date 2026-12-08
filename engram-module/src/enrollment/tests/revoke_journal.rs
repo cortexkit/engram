@@ -42,7 +42,7 @@ fn unrelated(chain: &[ControlRecord], signer: &SigningKey) -> ControlRecord {
 impl Fixture {
     fn new(length: usize) -> Self {
         let (path, state) = ceremony_test_state();
-        let reply = state.enroll(&json!({"localOnly": true})).unwrap();
+        let reply = state.enroll_legacy(&json!({"localOnly": true})).unwrap();
         let code = zeroize::Zeroizing::new(reply["recoveryCode"].as_str().unwrap().to_owned());
         state
             .recovery_confirm(&json!({"recoveryCode": code.as_str()}))
@@ -163,6 +163,151 @@ const VAULT_RECOVERY_KEY: &[u8] = include_bytes!("recovery-derived-key-v1/succes
 const UNFINISHED_RECOVERY_KEY: &[u8] =
     include_bytes!("recovery-derived-key-v1/recovery_change_unfinished.json");
 
+fn stage_legacy_confirmation(f: &Fixture, epoch: u32, code: &str, reset_record: Option<Vec<u8>>) {
+    let ks = f.state.enrollment().unwrap();
+    let normalized = engram_core::wrapper::normalize_code(code).unwrap();
+    let store = f.state.store.as_ref().unwrap();
+    store
+        .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+            account_id: ks.account_id,
+            code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+            key_epoch: epoch,
+            derivation_seed: None,
+            reset_record,
+            rekey_record: None,
+        })
+        .unwrap();
+    store
+        .with_backup_app_write(ks.account_id, |tx| tx.record_recovery_code_set_at(123))
+        .unwrap();
+}
+
+fn unconfirm_genesis(f: &Fixture) {
+    let path = f.path.join("keystore.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["genesis_recovery_confirmed"] = json!(false);
+    std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+#[test]
+fn legacy_state_code_status_ignores_a_stale_row_on_a_moved_account() {
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let f = Fixture::new(3);
+    with_test_reply(VAULT_RECOVERY_KEY, || f.revoke()).unwrap();
+    stage_legacy_confirmation(&f, 0, &f.code, None);
+    assert_eq!(
+        f.state.status(&json!({}))["recoveryCode"],
+        json!({"set": false})
+    );
+    f.finish();
+}
+
+#[test]
+fn legacy_state_startup_discards_only_confirmation_for_the_superseded_code() {
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    let code = f.code.clone();
+    with_test_reply(VAULT_RECOVERY_KEY, || f.revoke()).unwrap();
+    unconfirm_genesis(&f);
+    stage_legacy_confirmation(&f, 0, &code, None);
+
+    f.restart();
+    let moved = f.state.enrollment().unwrap();
+    assert!(moved.genesis_recovery_confirmed);
+    let store = f.state.store.as_ref().unwrap();
+    assert!(store.pending_recovery_confirm().unwrap().is_none());
+    assert!(store
+        .recovery_code_set_at(moved.account_id)
+        .unwrap()
+        .is_none());
+
+    stage_legacy_confirmation(&f, 1, &code, Some(vec![1, 2, 3]));
+    f.restart();
+    let store = f.state.store.as_ref().unwrap();
+    let pending = store.pending_recovery_confirm().unwrap().unwrap();
+    assert_eq!(pending.reset_record, Some(vec![1, 2, 3]));
+    assert!(store
+        .recovery_code_set_at(moved.account_id)
+        .unwrap()
+        .is_none());
+    f.finish();
+}
+
+#[test]
+fn legacy_state_moved_account_can_publish_name_with_a_stale_flag() {
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let f = Fixture::new(3);
+    with_test_reply(VAULT_RECOVERY_KEY, || f.revoke()).unwrap();
+    unconfirm_genesis(&f);
+    let ks = f.state.enrollment().unwrap();
+    assert!(!ks.genesis_recovery_confirmed);
+    let target = f.state.cloud_target(&f.params).unwrap();
+    target.ensure_worker_token(&ks).unwrap();
+    let kf = f.state.keystore.as_ref().unwrap();
+    super::device_names::with_name("Moved computer", || device_name::publish(&target, kf, &ks));
+    let roster = target.get_roster(&ks.account_id).unwrap();
+    assert_eq!(
+        device_name::roster_names(&ks, &roster)
+            .get(&ks.device_pseudonym)
+            .map(String::as_str),
+        Some("Moved computer")
+    );
+    f.finish();
+}
+
+#[test]
+fn legacy_state_moved_account_can_revoke_with_a_stale_flag_and_row() {
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    with_test_reply(VAULT_RECOVERY_KEY, || f.revoke()).unwrap();
+    unconfirm_genesis(&f);
+    stage_legacy_confirmation(&f, 0, &f.code, None);
+    f.params["devicePseudonym"] = json!(hex16(&engram_core::cloud::sync::device_pseudonym(
+        &f.other.verifying_key().to_bytes()
+    )));
+    f.params["declineRotation"] = json!(true);
+    let reply = f.revoke().unwrap();
+    assert_eq!(reply["revoked"], true);
+    let store = f.state.store.as_ref().unwrap();
+    assert!(store.pending_recovery_confirm().unwrap().is_none());
+    assert!(f.state.enrollment().unwrap().genesis_recovery_confirmed);
+    f.finish();
+}
+
+#[test]
+fn legacy_state_reopens_and_finishes_a_rotation_confirmation() {
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    let rotated = f.revoke().unwrap();
+    let code = rotated["recoveryCode"].as_str().unwrap();
+    stage_legacy_confirmation(&f, 1, code, None);
+    f.restart();
+    let reply = f
+        .state
+        .recovery_confirm(&json!({"recoveryCode": code}))
+        .unwrap();
+    assert_eq!(reply["complete"], true);
+    assert_eq!(reply["keyEpoch"], 1);
+    assert!(f
+        .state
+        .store
+        .as_ref()
+        .unwrap()
+        .pending_recovery_confirm()
+        .unwrap()
+        .is_none());
+    f.finish();
+}
+
 #[test]
 fn vault_recovery_seal_revoke_moves_an_unmoved_account_with_its_approval() {
     use engram_core::wrapper::{
@@ -171,8 +316,10 @@ fn vault_recovery_seal_revoke_moves_an_unmoved_account_with_its_approval() {
     use enrollment::recovery_seal::with_test_reply;
 
     let _kdf = kdf();
-    let f = Fixture::new(3);
+    let mut f = Fixture::new(3);
+    unconfirm_genesis(&f);
     let old = f.state.enrollment().unwrap();
+    assert!(!old.genesis_recovery_confirmed);
     let store = f.state.store.as_ref().unwrap();
     store
         .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
@@ -188,6 +335,8 @@ fn vault_recovery_seal_revoke_moves_an_unmoved_account_with_its_approval() {
         .recovery_code_set_at(old.account_id)
         .unwrap()
         .is_some());
+    f.restart();
+    let store = f.state.store.as_ref().unwrap();
     with_test_reply(VAULT_RECOVERY_KEY, || {
         let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
         assert!(approval.summary.unwrap().contains("and moves backup recovery to your vault's recovery key; the old backup code stops working"));
@@ -199,6 +348,7 @@ fn vault_recovery_seal_revoke_moves_an_unmoved_account_with_its_approval() {
         assert!(reply.get("recoveryCode").is_none());
         assert!(reply.get("recoveryConfirmationRequired").is_none());
         let ks = f.state.enrollment().unwrap();
+        assert!(ks.genesis_recovery_confirmed);
         let cloud = f.cloud.state.lock().unwrap();
         let roster = control::verify_chain(&cloud.chain).unwrap();
         assert!(!roster
@@ -255,7 +405,16 @@ fn vault_recovery_seal_revoke_uses_code_and_reports_missing_key_on_an_unmoved_ac
         .state
         .revoke_prepared(&f.params, approval.revoke.as_ref())
         .unwrap();
-    assert_eq!(reply["recoveryConfirmationRequired"], true);
+    assert_eq!(reply["complete"], true);
+    assert!(reply.get("recoveryConfirmationRequired").is_none());
+    assert!(f
+        .state
+        .store
+        .as_ref()
+        .unwrap()
+        .pending_recovery_confirm()
+        .unwrap()
+        .is_none());
     let ks = f.state.enrollment().unwrap();
     assert_eq!(
         parse_wrapper_frame(&ks.wrapper_wire).unwrap().format,
@@ -936,13 +1095,13 @@ fn exact_committed_rotation_repairs_missing_bmk_after_boot_without_sqlite_secret
         .rotation_wal()
         .unwrap()
         .is_none());
-    assert_eq!(f.revoke().unwrap()["recoveryCode"], code.as_str());
     check_at_rest(&f);
     assert_eq!(
         f.state
             .recovery_confirm(&json!({"recoveryCode": code.as_str()}))
-            .unwrap()["complete"],
-        true
+            .unwrap_err()
+            .0,
+        "no_confirmation_pending"
     );
     check_at_rest(&f);
     f.finish();

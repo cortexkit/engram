@@ -87,7 +87,7 @@ async fn a_reply_with_a_recovery_code_is_wiped_after_it_is_written() {
 async fn a_decoded_recovery_confirmation_still_reaches_its_handler() {
     let _kdf = crate::test_support::kdf();
     let (path, state) = crate::test_support::ceremony_test_state();
-    let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
+    let enrolled = state.enroll_legacy(&json!({"localOnly": true})).unwrap();
     let state = Arc::new(state);
     let mut body = serde_json::to_vec(&json!({"method": RECOVERY_CONFIRM_OP, "params": {
         "recoveryCode": enrolled["recoveryCode"]

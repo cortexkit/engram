@@ -109,7 +109,7 @@ impl Recovery {
     }
 
     fn params(&self, cloud: &TestCloud) -> Value {
-        json!({"code": self.code.as_str(), "workerUrl": cloud.url})
+        json!({"recoveryCode": self.code.as_str(), "workerUrl": cloud.url})
     }
 
     fn prepare(&self, cloud: &TestCloud) -> Vec<u8> {
@@ -304,7 +304,10 @@ fn enrollment_can_replace_an_interrupted_genesis_before_keystore_write() {
         VaultError::Unavailable("interrupted before genesis install".into()),
     ));
     let params = json!({"localOnly": true});
-    assert_eq!(state.enroll(&params).unwrap_err().0, "keys_unavailable");
+    assert_eq!(
+        state.enroll_legacy(&params).unwrap_err().0,
+        "keys_unavailable"
+    );
     assert!(state.enrollment().is_none());
     assert!(state
         .store
@@ -317,12 +320,14 @@ fn enrollment_can_replace_an_interrupted_genesis_before_keystore_write() {
 
     let (_, restarted) = ceremony_test_state_at(path.clone());
     let enrollment = restarted.enroll(&params).unwrap();
-    assert_eq!(
-        restarted
-            .recovery_confirm(&json!({"code": enrollment["recoveryCode"]}))
-            .unwrap()["complete"],
-        true
-    );
+    assert_eq!(enrollment["complete"], true);
+    assert!(restarted
+        .store
+        .as_ref()
+        .unwrap()
+        .pending_recovery_confirm()
+        .unwrap()
+        .is_none());
     drop(restarted);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -332,7 +337,7 @@ fn enrollment_redisplays_genesis_from_its_witness_not_the_epoch_field() {
     let _slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     let params = json!({"localOnly": true});
-    let first = state.enroll(&params).unwrap();
+    let first = state.enroll_legacy(&params).unwrap();
     let store = state.store.as_ref().unwrap();
     let mut pending = store.pending_recovery_confirm().unwrap().unwrap();
     pending.key_epoch = 7;
@@ -343,7 +348,7 @@ fn enrollment_redisplays_genesis_from_its_witness_not_the_epoch_field() {
         "genesis code changed on redisplay"
     );
     state
-        .recovery_confirm(&json!({"code": resumed["recoveryCode"]}))
+        .recovery_confirm(&json!({"recoveryCode": resumed["recoveryCode"]}))
         .unwrap();
     assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
     assert!(store.pending_recovery_confirm().unwrap().is_none());
@@ -356,7 +361,7 @@ fn legacy_genesis_witness_can_be_confirmed_but_cannot_redisplay_the_code() {
     let _slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     let params = json!({"localOnly": true});
-    let first = state.enroll(&params).unwrap();
+    let first = state.enroll_legacy(&params).unwrap();
     let store = state.store.as_ref().unwrap();
     let mut pending = store.pending_recovery_confirm().unwrap().unwrap();
     pending.derivation_seed = None;
@@ -368,7 +373,7 @@ fn legacy_genesis_witness_can_be_confirmed_but_cannot_redisplay_the_code() {
     );
     assert!(store.pending_recovery_confirm().unwrap().is_some());
     state
-        .recovery_confirm(&json!({"code": first["recoveryCode"]}))
+        .recovery_confirm(&json!({"recoveryCode": first["recoveryCode"]}))
         .unwrap();
     assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
     assert!(store.pending_recovery_confirm().unwrap().is_none());

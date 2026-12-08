@@ -2453,9 +2453,7 @@ pub(crate) fn staged_manifest_commit(
 
 pub(crate) fn enroll_local_only(state: &EngramState) {
     let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
-    state
-        .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
-        .unwrap();
+    assert_eq!(enrolled["complete"], true);
 }
 
 /// Supply a live device bind and its local Active mirror for door-only tests.
@@ -3797,11 +3795,7 @@ pub(crate) fn enrollment_intent_fixture(
 
 pub(crate) fn enrolled_local_state() -> (std::path::PathBuf, EngramState, [u8; 16]) {
     let (path, state) = ceremony_test_state();
-    let enrollment = state.enroll(&json!({ "localOnly": true })).unwrap();
-    let code = enrollment["recoveryCode"].as_str().unwrap();
-    state
-        .recovery_confirm(&json!({ "recoveryCode": code }))
-        .unwrap();
+    enroll_local_only(&state);
     let account_id = state.enrollment().unwrap().account_id;
     (path, state, account_id)
 }

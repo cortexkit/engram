@@ -1278,7 +1278,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: RECOVERY_CONFIRM_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Confirm the recovery code was recorded, completing enrollment.".to_string()),
+                    description: Some("Finish a pending legacy recovery-code confirmation.".to_string()),
                 },
                 ManagementOperation {
                     name: PURGE_OP.to_string(),

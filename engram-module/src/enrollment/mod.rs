@@ -145,10 +145,12 @@ fn genesis_response(ks: &keystore::Keystore, code: Option<&str>) -> serde_json::
         } else {
             "local_only"
         },
-        "complete": code.is_none(),
+        "complete": ks.genesis_recovery_confirmed,
     });
     if let Some(code) = code {
         reply["recoveryCode"] = json!(code);
+    }
+    if !ks.genesis_recovery_confirmed {
         reply["recoveryConfirmationRequired"] = json!(true);
         reply["detail"] = json!("type the recovery code again with engram.recovery_confirm before treating enrollment as complete");
     }
@@ -238,7 +240,7 @@ impl EngramState {
         ceremony::open(self, &ceremony_guard, store, kf, params)?;
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
         if let Some(ks) = kf.load().map_err(crate::keystore::ceremony_failure)? {
-            if ks.genesis_recovery_confirmed {
+            if ks.genesis_recovery_confirmed || recovery_seal::uses_vault_key(&ks.wrapper_wire) {
                 return Err(("already_enrolled".into(), "this device already holds a confirmed enrollment; unenroll is an explicit destructive operation".into()));
             }
             return match pending.as_ref().and_then(|row| genesis_confirmation(&ks, row)) {
@@ -297,20 +299,6 @@ impl EngramState {
             ))?;
             Some(account_id_from_jwt_sub(jwt)?)
         };
-        if let (false, Some(account_id), Some(quota)) =
-            (legacy_fixture, adopted_account, cloud_quota_bytes)
-        {
-            let key = self.recovery_seal_key()?;
-            let ks = recovery_seal::vault_genesis(account_id, quota, key)?;
-            kf.install(&ks).map_err(crate::keystore::ceremony_failure)?;
-            store
-                .prune_backup_app_accounts(account_id)
-                .map_err(store_error)?;
-            store
-                .clear_pending_recovery_confirm()
-                .map_err(store_error)?;
-            return Ok(genesis_response(&ks, None));
-        }
         let rand = |n: usize| -> Result<Vec<u8>, (String, String)> {
             let mut value = vec![0u8; n];
             fill_random(&mut value)?;
@@ -322,6 +310,25 @@ impl EngramState {
             Some(account_id) => account_id,
             None => to16(rand(16)?),
         };
+        if !legacy_fixture {
+            let key = if local_only {
+                self.choose_recovery_seal(false)?.1
+            } else {
+                Some(self.recovery_seal_key()?)
+            };
+            if let Some(key) = key {
+                let ks = recovery_seal::vault_genesis(account_id, cloud_quota_bytes, key)?;
+                kf.install(&ks).map_err(crate::keystore::ceremony_failure)?;
+                store
+                    .prune_backup_app_accounts(account_id)
+                    .map_err(store_error)?;
+                recovery_seal::clear_moved_recovery_state(store, kf, account_id)?;
+                store
+                    .clear_pending_recovery_confirm()
+                    .map_err(store_error)?;
+                return Ok(genesis_response(&ks, None));
+            }
+        }
         let keyset_id = to16(rand(16)?);
         let device_seed = to32(rand(32)?);
         let derivation_seed = to32(rand(32)?);
@@ -366,37 +373,33 @@ impl EngramState {
                 format!("genesis ceremony: {error:?}"),
             )
         })?;
-        let normalized =
-            engram_core::wrapper::normalize_code(&out.recovery_code).map_err(|error| {
-                (
-                    "ceremony_failed".into(),
-                    format!("recovery code: {error:?}"),
-                )
-            })?;
-        let pending = engram_store::PendingRecoveryConfirm {
-            account_id,
-            code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
-            key_epoch: 0,
-            derivation_seed: Some(derivation_seed),
-            reset_record: None,
-            rekey_record: None,
-        };
-
-        // During enrollment, SQLite records only a non-secret PRF input;
-        // the keystore's device seed supplies the key for deriving the code.
-        // The pending row must commit first so a crash after the keystore write
-        // can reproduce the exact code needed to open the durable wrapper.
-        store
-            .put_pending_recovery_confirm(&pending)
-            .map_err(store_error)?;
+        if legacy_fixture {
+            let normalized =
+                engram_core::wrapper::normalize_code(&out.recovery_code).map_err(|error| {
+                    (
+                        "ceremony_failed".into(),
+                        format!("recovery code: {error:?}"),
+                    )
+                })?;
+            store
+                .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                    account_id,
+                    code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+                    key_epoch: 0,
+                    derivation_seed: Some(derivation_seed),
+                    reset_record: None,
+                    rekey_record: None,
+                })
+                .map_err(store_error)?;
+        }
         let control_head = engram_core::control::record_hash(&out.genesis);
-        kf.store_genesis(
+        kf.install_code_genesis(
             &out,
             account_id,
             keyset_id,
             device_pseudonym,
             control_head,
-            cloud_quota_bytes,
+            (cloud_quota_bytes, !legacy_fixture),
         )
         .map_err(|error| {
             crate::keystore::vault_failure(&error).unwrap_or_else(|| {
@@ -410,6 +413,11 @@ impl EngramState {
             .prune_backup_app_accounts(account_id)
             .map_err(store_error)?;
         crate::backup_app::record_recovery_code(store, account_id)?;
+        if !legacy_fixture {
+            store
+                .clear_pending_recovery_confirm()
+                .map_err(store_error)?;
+        }
         let ks = kf
             .load()
             .map_err(crate::keystore::ceremony_failure)?

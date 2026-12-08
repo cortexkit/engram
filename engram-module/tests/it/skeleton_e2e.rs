@@ -114,7 +114,7 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
 
 /// The enroll → backup.run → generation-advance loop over the real
 /// wire: the module receives managed storage via HELLO_ACK, enrolls
-/// (real ceremony: BMK, device key, recovery code), captures a real
+/// (backup master key, device key, and recovery copy), captures a real
 /// source tree through the full local pipeline, and status reflects
 /// every step from persisted state — including across a second
 /// backup.run (device_seq advances).
@@ -138,7 +138,7 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(body["result"]["enrolled"], serde_json::json!(false));
     assert_eq!(body["result"]["storeReady"], serde_json::json!(true));
 
-    // Enroll: a recovery code comes back and remains resumable until typed confirmation.
+    // Enrollment with the vault key completes without revealing a backup code.
     let frame = route_request(
         &mut consumer,
         route_channel,
@@ -148,32 +148,11 @@ async fn enroll_and_backup_over_the_wire() {
     .await;
     assert_eq!(frame.header.ty, FrameType::Response);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    let code = body["result"]["recoveryCode"].as_str().unwrap().to_string();
-    assert_eq!(code.len(), 34, "26+2 symbols in 7 dash-joined groups");
+    assert_eq!(body["result"]["complete"], true);
+    assert!(body["result"].get("recoveryCode").is_none());
     let account = body["result"]["account"].as_str().unwrap().to_string();
 
-    // An uncertain-response retry returns the identical code, not fresh material.
-    let frame = route_request(
-        &mut consumer,
-        route_channel,
-        22,
-        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
-    )
-    .await;
-    assert_eq!(frame.header.ty, FrameType::Response);
-    let retry: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(retry["result"]["recoveryCode"], serde_json::json!(code));
-
-    let frame = route_request(
-        &mut consumer,
-        route_channel,
-        220,
-        serde_json::json!({ "method": "engram.recovery_confirm", "params": {"recoveryCode": code} }),
-    )
-    .await;
-    assert_eq!(frame.header.ty, FrameType::Response);
-
-    // Confirmation completes enrollment and prevents subsequent enrollment attempts.
+    // Completed enrollment prevents re-enrollment on the same keystore.
     let frame = route_request(
         &mut consumer,
         route_channel,
@@ -648,7 +627,8 @@ async fn live_cloud_backup_publishes() {
 
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
-    // Enroll (local ceremony).
+    // Keep a backup code to test recovery after losing the original enrollment.
+    daemon.vault.state().no_recovery_key = true;
     let frame = route_request(
         &mut consumer,
         route,

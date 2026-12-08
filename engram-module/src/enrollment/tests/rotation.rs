@@ -41,7 +41,7 @@ fn lost_genesis_response_retries_with_identical_recovery_code() {
 
     // Treat the first successful return as the response that was lost after
     // the keystore commit. A retry must reproduce that wrapper's exact code.
-    let first = state.enroll(&params).unwrap();
+    let first = state.enroll_legacy(&params).unwrap();
     let first_code = first["recoveryCode"].as_str().unwrap().to_string();
     let pending = state
         .store
@@ -310,7 +310,7 @@ fn interrupted_recovery_rekey_reuses_exact_random_key_and_confirmation_clears_wi
 }
 
 #[test]
-fn recovery_confirm_is_resumable_until_typed_reentry_matches() {
+fn legacy_state_rotation_confirmation_requires_recovery_code_field() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     let code = engram_core::wrapper::generate_code(&[0xA5; 16]);
@@ -326,10 +326,13 @@ fn recovery_confirm_is_resumable_until_typed_reentry_matches() {
             rekey_record: None,
         })
         .unwrap();
-    let wrong = state.recovery_confirm(&json!({ "code": "00000000" }));
+    let alias = state.recovery_confirm(&json!({ "code": code.as_str() }));
+    assert_eq!(alias.unwrap_err().0, "invalid_request");
+    assert!(store.pending_recovery_confirm().unwrap().is_some());
+    let wrong = state.recovery_confirm(&json!({ "recoveryCode": "00000000" }));
     assert_eq!(wrong.unwrap_err().0, "recovery_code_invalid");
     assert!(store.pending_recovery_confirm().unwrap().is_some());
-    let right = state.recovery_confirm(&json!({ "code": code.as_str() }));
+    let right = state.recovery_confirm(&json!({ "recoveryCode": code.as_str() }));
     assert_eq!(right.unwrap()["complete"], json!(true));
     assert!(store.pending_recovery_confirm().unwrap().is_none());
     let _ = std::fs::remove_dir_all(path);

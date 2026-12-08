@@ -1615,14 +1615,7 @@ async fn account_samples(mut device: Device, samples: &mut Samples) {
         .mgmt
         .call("engram.enroll", json!({"localOnly":true}), None)
         .await;
-    device
-        .mgmt
-        .call(
-            "engram.recovery_confirm",
-            json!({"recoveryCode":enrolled["result"]["recoveryCode"]}),
-            None,
-        )
-        .await;
+    assert_eq!(enrolled["result"]["complete"], true);
     let keystore = device.home().join("keystore.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&keystore).unwrap()).unwrap();
     state["cloud_account"] = json!(true);

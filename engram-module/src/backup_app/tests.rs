@@ -330,11 +330,12 @@ fn recovery_code_status_records_enable_and_omits_unknown_members() {
         state.backup_overview(&json!({})).unwrap_err().0,
         "not_enrolled"
     );
-    let enrolled = with_test_clock(NOW, || state.enroll(&json!({"localOnly": true}))).unwrap();
+    let enrolled =
+        with_test_clock(NOW, || state.enroll_legacy(&json!({"localOnly": true}))).unwrap();
     let kv = json!({"set": true, "setAt": NOW});
     assert_eq!(state.status(&json!({}))["recoveryCode"], kv);
     with_test_clock(NOW + HOUR, || {
-        state.recovery_confirm(&json!({"code": enrolled["recoveryCode"]}))
+        state.recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
     })
     .unwrap();
     assert_eq!(state.status(&json!({}))["recoveryCode"], kv);

@@ -43,7 +43,11 @@ pub(crate) fn system_name() -> Option<String> {
 }
 
 fn name_epoch(ks: &Keystore) -> Option<u32> {
-    if ks.cloud_purged || !ks.genesis_recovery_confirmed || !ks.is_cloud_enrollment() {
+    if ks.cloud_purged
+        || !ks.is_cloud_enrollment()
+        || (!ks.genesis_recovery_confirmed
+            && !super::recovery_seal::uses_vault_key(&ks.wrapper_wire))
+    {
         return None;
     }
     ks.verified_key_epoch

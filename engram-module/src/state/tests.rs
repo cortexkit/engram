@@ -459,7 +459,7 @@ fn legacy_genesis_without_a_pending_seed_reports_confirmation_pending() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     let params = json!({ "localOnly": true });
-    let enrolled = state.enroll(&params).unwrap();
+    let enrolled = state.enroll_legacy(&params).unwrap();
     let code = enrolled["recoveryCode"].as_str().unwrap().to_string();
     state
         .recovery_confirm(&json!({ "recoveryCode": code }))
@@ -481,6 +481,9 @@ fn legacy_genesis_without_a_pending_seed_reports_confirmation_pending() {
         .unwrap()
         .remove("genesis_recovery_confirmed");
     std::fs::write(&keystore_path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
+    drop(state);
+    let (_, state) = crate::test_support::ceremony_test_state_at(path.clone());
+    state.reconcile_ceremony_vault().unwrap();
     assert!(!state.enrollment().unwrap().genesis_recovery_confirmed);
 
     let retry = state.enroll(&params).unwrap_err();

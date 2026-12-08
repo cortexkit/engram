@@ -141,8 +141,7 @@ fn revoke(a: &EngramState, worker: &WorkerHarness, device: &str) -> serde_json::
     })
     .unwrap();
     assert_eq!(result["rotation"], "landed");
-    a.recovery_confirm(&json!({"recoveryCode": result["recoveryCode"]}))
-        .unwrap();
+    assert_eq!(result["complete"], true);
     result
 }
 

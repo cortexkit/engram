@@ -307,9 +307,7 @@ fn browse_caches_historical_roots_even_after_the_signing_device_is_removed() {
         }))
         .unwrap();
     assert_eq!(revoked["rotation"], "landed", "{revoked}");
-    state
-        .recovery_confirm(&json!({"recoveryCode":revoked["recoveryCode"]}))
-        .unwrap();
+    assert_eq!(revoked["complete"], true);
     assert!(!state
         .enrollment()
         .unwrap()

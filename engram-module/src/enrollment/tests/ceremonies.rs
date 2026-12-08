@@ -224,7 +224,7 @@ fn unenroll_wrong_phrase_names_the_required_confirmation() {
 fn live_enrollment_refuses_unenroll_and_keeps_the_keystore_readable() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
-    let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
+    let enrolled = state.enroll_legacy(&json!({"localOnly": true})).unwrap();
     state
         .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
         .unwrap();

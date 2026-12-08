@@ -171,8 +171,7 @@ impl Setup {
     fn approvals(self) -> usize {
         match self {
             Self::Empty | Self::Retirement | Self::Transfer | Self::Session => 0,
-            Self::PendingRecovery => 1,
-            _ => 2,
+            _ => 1,
         }
     }
 }
@@ -184,18 +183,18 @@ async fn setup(
     kind: Setup,
 ) -> Option<String> {
     let code = if kind.approvals() > 0 {
-        let enrolled = rpc(stream, route, "engram.enroll", json!({"localOnly":true})).await;
-        let code = enrolled["recoveryCode"].as_str().unwrap().to_owned();
-        if kind.approvals() == 2 {
-            rpc(
-                stream,
-                route,
-                "engram.recovery_confirm",
-                json!({"code":code}),
-            )
-            .await;
+        if matches!(kind, Setup::PendingRecovery) {
+            daemon.vault.state().no_recovery_key = true;
         }
-        Some(code)
+        let enrolled = rpc(stream, route, "engram.enroll", json!({"localOnly":true})).await;
+        assert_eq!(enrolled["complete"], true);
+        if matches!(kind, Setup::PendingRecovery) {
+            let path = home(daemon).join("keystore.json");
+            let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            state["genesis_recovery_confirmed"] = json!(false);
+            std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        enrolled["recoveryCode"].as_str().map(str::to_owned)
     } else {
         None
     };
@@ -275,7 +274,7 @@ fn ordinary_params(method: &str, daemon: &TestDaemon, code: Option<&str>) -> Val
     let mut params = match method {
         "engram.enroll" => json!({"localOnly":true}),
         "engram.recover" => json!({"accountId":"11".repeat(16),"recoveryCode":generated.as_str()}),
-        "engram.recovery_confirm" => json!({"code":code.unwrap()}),
+        "engram.recovery_confirm" => json!({"recoveryCode":code.unwrap()}),
         "engram.enroll_approve" => {
             json!({"confirm":true,"challengeId":engram_core::jwt::b64url_encode(&[3;32])})
         }
@@ -526,50 +525,42 @@ decline_case!(
 );
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn approval_is_never_cached_even_for_recovery_code_redisplay() {
+async fn approval_is_never_cached_for_legacy_confirmation_retries() {
     if support::run_as_ckdev_test() {
         return;
     }
     let _kdf_slot = support::kdf();
-    let (daemon, _module, mut stream, route) = fixture("approve\napprove\n", None).await;
-    assert!(!home(&daemon).join("keystore.json").exists());
+    let (daemon, _module, mut stream, route) = fixture("approve\napprove\napprove\n", None).await;
+    let code = setup(&daemon, &mut stream, route, Setup::PendingRecovery)
+        .await
+        .unwrap();
+    let params = json!({"recoveryCode": code});
     let first = rpc(
         &mut stream,
         route,
-        "engram.enroll",
-        json!({"localOnly":true}),
+        "engram.recovery_confirm",
+        params.clone(),
     )
     .await;
-    assert!(
-        home(&daemon).join("keystore.json").is_file(),
-        "approval must let the enrollment write run"
-    );
-    let persisted: Value =
-        serde_json::from_slice(&std::fs::read(home(&daemon).join("keystore.json")).unwrap())
-            .unwrap();
-    assert!(!persisted["genesis_recovery_confirmed"].as_bool().unwrap());
-    assert_eq!(support::prompt_events(&daemon.operator_events).len(), 1);
-    let second = rpc(
+    assert_eq!(first["complete"], true);
+    assert_eq!(support::prompt_events(&daemon.operator_events).len(), 2);
+    refused(
         &mut stream,
         route,
-        "engram.enroll",
-        json!({"localOnly":true}),
+        "engram.recovery_confirm",
+        params,
+        "no_confirmation_pending",
     )
     .await;
-    assert_eq!(
-        first["recoveryCode"], second["recoveryCode"],
-        "an uncertain-response retry redisplays the same code"
-    );
     let prompts = support::prompt_events(&daemon.operator_events);
     assert_eq!(
         prompts.len(),
-        2,
-        "a second call needs a second approval, even when idempotent"
+        3,
+        "a second confirmation needs its own approval, even with no work left"
     );
-    assert!(prompts.iter().all(|event| !event["text"]
-        .as_str()
-        .unwrap()
-        .contains(first["recoveryCode"].as_str().unwrap())));
+    assert!(prompts
+        .iter()
+        .all(|event| !event["text"].as_str().unwrap().contains(&code)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -634,7 +625,7 @@ async fn malformed_requests_do_not_consume_any_presence_prompt() {
             "engram.recover",
             json!({"accountId":"bad","recoveryCode":"bad"}),
         ),
-        ("engram.recovery_confirm", json!({"code":"bad"})),
+        ("engram.recovery_confirm", json!({"recoveryCode":"bad"})),
         (
             "engram.enroll_approve",
             json!({"confirm":true,"challengeId":"AQ"}),

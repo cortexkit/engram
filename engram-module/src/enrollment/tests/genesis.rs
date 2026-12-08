@@ -50,6 +50,54 @@ fn account_identity_is_adopted_from_jwt_sub() {
 const VAULT_RECOVERY_KEY: &[u8] = include_bytes!("recovery-derived-key-v1/success.json");
 
 #[test]
+fn legacy_state_local_genesis_keeps_a_recovery_copy_without_confirmation() {
+    use crate::enrollment::recovery_seal::with_test_reply;
+    use crate::test_support::{ceremony_test_state, kdf};
+    use engram_core::wrapper::{
+        open_wrapper, parse_wrapper_frame, WRAPPER_FORMAT_V1, WRAPPER_FORMAT_V2,
+    };
+
+    let _slot = kdf();
+    for (vault_reply, format) in [
+        (VAULT_RECOVERY_KEY, WRAPPER_FORMAT_V2),
+        (
+            include_bytes!("recovery-derived-key-v1/no_recovery_key.json").as_slice(),
+            WRAPPER_FORMAT_V1,
+        ),
+    ] {
+        let (path, state) = ceremony_test_state();
+        let reply =
+            with_test_reply(vault_reply, || state.enroll(&json!({"localOnly": true}))).unwrap();
+        assert_eq!(reply["complete"], true);
+        assert_eq!(reply["cloud"], "local_only");
+        assert!(reply.get("recoveryConfirmationRequired").is_none());
+        let ks = state.enrollment().unwrap();
+        assert!(!ks.is_cloud_enrollment());
+        assert_eq!(
+            parse_wrapper_frame(&ks.wrapper_wire).unwrap().format,
+            format
+        );
+        if format == WRAPPER_FORMAT_V1 {
+            let code = reply["recoveryCode"].as_str().unwrap();
+            assert!(open_wrapper(code, &ks.account_id, &ks.keyset_id, &ks.wrapper_wire).is_ok());
+            state.refresh_health_cache();
+            assert!(state.health_report().1.contains("Create your recovery key"));
+        } else {
+            assert!(reply.get("recoveryCode").is_none());
+        }
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_recovery_confirm()
+            .unwrap()
+            .is_none());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
 fn vault_recovery_seal_cloud_genesis_has_no_code() {
     use crate::enrollment::recovery_seal::with_test_reply;
     use crate::test_support::ceremony_test_state;

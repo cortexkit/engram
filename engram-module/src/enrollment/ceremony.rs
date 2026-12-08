@@ -204,6 +204,15 @@ impl EngramState {
             let guard = ceremony::lock();
             if !kf.erasure_pending().map_err(ceremony_failure)? {
                 open(self, &guard, store, kf, &json!({}))?;
+                if let Ok(Some(enrollment)) = kf.reporting_enrollment(false) {
+                    if super::recovery_seal::uses_vault_key(&enrollment.state.wrapper_wire) {
+                        super::recovery_seal::clear_moved_recovery_state(
+                            store,
+                            kf,
+                            enrollment.state.account_id,
+                        )?;
+                    }
+                }
             }
         }
         Ok(())

@@ -409,13 +409,17 @@ impl EngramState {
             return self.resume_rotation(&ks, kf, store, &target, wal, None, None);
         }
         ks.require_current_bmks()?;
+        if super::recovery_seal::uses_vault_key(&ks.wrapper_wire) {
+            super::recovery_seal::clear_moved_recovery_state(store, kf, ks.account_id)?;
+        }
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
         if matches!(plan, RevokePlan::ShowRecoveryCode(_)) {
             check_plan(&plan)?;
-            return legacy_rotation_confirmation(
-                &ks,
-                pending.as_ref().expect("pending confirmation plan"),
-            );
+            let pending = pending.as_ref().ok_or((
+                "revoke_changed".into(),
+                "The pending confirmation was cleared; please retry".into(),
+            ))?;
+            return legacy_rotation_confirmation(&ks, pending);
         }
         if ks.cloud_purged && self.cloud_target(params).is_some() {
             return Err((
@@ -440,13 +444,20 @@ impl EngramState {
         let key = plan.resolve_seal(self, &target, (&verified.0, &verified.1))?;
         check_plan(&plan)?;
         if let Some(pending) = pending.as_ref() {
-            if !matches!(
-                plan,
+            let supersedes_code = match &plan {
                 RevokePlan::Remove {
                     seal: Some(SealPlan::Vault(_)),
                     ..
-                }
-            ) {
+                } => true,
+                RevokePlan::Remove {
+                    decline_rotation: true,
+                    ..
+                } => super::recovery_seal::current_frame(&target, &verified.0, &verified.1)?
+                    .recovery_key_id
+                    .is_some(),
+                _ => false,
+            };
+            if !supersedes_code {
                 return legacy_rotation_confirmation(&ks, pending);
             }
         }
@@ -770,27 +781,15 @@ impl EngramState {
                 .collect(),
         )
         .map_err(crate::keystore::ceremony_failure)?;
-        if let Some(code) = &material.code {
+        if material.code.is_some() {
             if wal.seal_format == Some(1) {
                 kf.record_missing_recovery_key(ks.account_id)
                     .map_err(crate::keystore::ceremony_failure)?;
             }
-            let normalized = engram_core::wrapper::normalize_code(code)
-                .map_err(|error| ("rotation_failed".into(), format!("{error:?}")))?;
-            store
-                .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
-                    account_id: ks.account_id,
-                    code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
-                    key_epoch: wal.new_epoch,
-                    derivation_seed: Some(wal.derivation_seed),
-                    reset_record: None,
-                    rekey_record: None,
-                })
-                .map_err(store_error)?;
+            kf.confirm_genesis_recovery(ks.account_id)
+                .map_err(crate::keystore::ceremony_failure)?;
         } else {
-            store
-                .clear_superseded_recovery_code(ks.account_id)
-                .map_err(store_error)?;
+            super::recovery_seal::clear_moved_recovery_state(store, kf, ks.account_id)?;
         }
         if wal.state != engram_store::RotationWalState::Applied {
             if material.code.is_some() {
@@ -818,12 +817,10 @@ impl EngramState {
             "revoked": true,
             "rotation": "landed",
             "keyEpoch": wal.new_epoch,
-            "complete": material.code.is_none(),
+            "complete": true,
         });
         if let Some(code) = &material.code {
             reply["recoveryCode"] = json!(code.as_str());
-            reply["recoveryConfirmationRequired"] = json!(true);
-            reply["detail"] = json!("type the recovery code again with engram.recovery_confirm before treating rotation as complete");
         }
         Ok(reply)
     }
@@ -843,14 +840,18 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         kf.require_no_erasure()
             .map_err(crate::keystore::ceremony_failure)?;
-        let value = params["code"]
+        let value = params["recoveryCode"]
             .as_str()
-            .or_else(|| params["recoveryCode"].as_str())
-            .ok_or(("invalid_request".into(), "code is required".into()))?;
+            .ok_or(("invalid_request".into(), "recoveryCode is required".into()))?;
         let normalized = engram_core::wrapper::normalize_code(value)
             .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
-        let pending = store.pending_recovery_confirm().map_err(store_error)?;
         let ks = kf.load().map_err(crate::keystore::ceremony_failure)?;
+        if let Some(ks) = &ks {
+            if super::recovery_seal::uses_vault_key(&ks.wrapper_wire) {
+                super::recovery_seal::clear_moved_recovery_state(store, kf, ks.account_id)?;
+            }
+        }
+        let pending = store.pending_recovery_confirm().map_err(store_error)?;
 
         let Some(pending) = pending else {
             let Some(ks) = ks else {
@@ -859,7 +860,9 @@ impl EngramState {
                     "no recovery-code confirmation is pending".into(),
                 ));
             };
-            if ks.genesis_recovery_confirmed {
+            if ks.genesis_recovery_confirmed
+                || super::recovery_seal::uses_vault_key(&ks.wrapper_wire)
+            {
                 return Err((
                     "no_confirmation_pending".into(),
                     "no recovery-code confirmation is pending".into(),
