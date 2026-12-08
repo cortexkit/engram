@@ -292,8 +292,9 @@ pub(crate) async fn confirm_expiry<B: SqlBackend>(
         Ok(fresh) => fresh,
         Err(ReadError::Unavailable) => return Ok(false),
         Err(ReadError::AccountDeleted) => {
-            // Account erasure has a separate, authenticated order. A ledger
-            // read can retire this credit task, not start either wipe.
+            // A deleted account is erased only by the account service's own
+            // erase order. This read may retire the credit task, but must not
+            // start a backup wipe or an erase.
             rows.atomic(|| {
                 if rows.account_wipe_state()? == Some(false)
                     && rows.registers()?.account_incarnation == incarnation

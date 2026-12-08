@@ -149,7 +149,8 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
 fn schema_77_reopens_pending_deletion_and_can_still_write_ordinary_answers() {
     let path = store_dir();
     let descriptor = descriptor_at(&path);
-    // The build before schema 78: later migrations don't change what it reads.
+    // Open with the migration chain ending at schema 77, as the build before
+    // schema 78 did. Migrations after 78 don't touch these tables.
     let previous_chain = &MIGRATIONS[..MIGRATIONS.iter().position(|m| m.version == 78).unwrap()];
     assert_eq!(previous_chain.last().unwrap().version, 77);
     let now = 15 * DAY;
