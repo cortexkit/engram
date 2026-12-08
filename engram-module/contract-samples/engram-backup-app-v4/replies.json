@@ -313,6 +313,26 @@
         "message": "delete_not_supported_by_all_computers"
       }
     },
+    "enable-never-funded": {
+      "frame": "error",
+      "method": "backup.run",
+      "reply": {
+        "code": "credit_exhausted",
+        "detail": {
+          "neverFunded": true
+        },
+        "message": "Your CortexKit account has no credit yet. Add credit to turn on cloud backup."
+      }
+    },
+    "enable-out-of-credit": {
+      "frame": "error",
+      "method": "backup.run",
+      "reply": {
+        "code": "credit_exhausted",
+        "detail": {},
+        "message": "Add credit to your CortexKit account to turn on cloud backup."
+      }
+    },
     "export-cancel": {
       "frame": "response",
       "method": "export.cancel",
@@ -471,27 +491,109 @@
           "lastBackupAt": 1800000000000,
           "limitBytes": 1000000000,
           "nextBackupAt": 1800086400000,
-          "recoveryKey": {
-            "id": "98eb754175c8f03265af4994858466a0",
-            "set": true
+          "recoveryCode": {
+            "set": true,
+            "setAt": 1799999940000
           },
           "state": "up_to_date",
-          "usedBytes": 12602
+          "usedBytes": 12615
         }
       }
     },
-    "overview-local-only": {
+    "overview-deleted-for-credit": {
       "frame": "response",
       "method": "backup.overview",
       "reply": {
         "result": {
-          "code": "publish_cloud_not_configured",
-          "recoveryKey": {
-            "id": null,
-            "set": false
+          "code": "out_of_credit",
+          "credit": {
+            "deleteAfterMs": 1897819200000,
+            "deletedForCreditAtMs": 1897819200000,
+            "mode": "prepaid",
+            "sinceMs": 1895227200000,
+            "state": "out_of_credit"
           },
-          "sentence": "This computer isn't set up for cloud backup.",
-          "state": "failing"
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryCode": {
+            "set": true,
+            "setAt": 1799999940000
+          },
+          "sentence": "Your cloud backups were deleted on 2030-02-20 because your account ran out of credit. Add credit to start backing up again.",
+          "state": "out_of_credit",
+          "usedBytes": 25032
+        }
+      }
+    },
+    "overview-never-funded": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "out_of_credit",
+          "credit": {
+            "deleteAfterMs": 1897819200000,
+            "mode": "prepaid",
+            "neverFunded": true,
+            "sinceMs": 1895227200000,
+            "state": "out_of_credit"
+          },
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryCode": {
+            "set": true,
+            "setAt": 1799999940000
+          },
+          "sentence": "Your CortexKit account has no credit yet. Add credit to start backing up.",
+          "state": "out_of_credit",
+          "usedBytes": 25032
+        }
+      }
+    },
+    "overview-not-billed": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "credit": {
+            "deleteAfterMs": null,
+            "mode": "not_billed",
+            "sinceMs": null,
+            "state": "ok"
+          },
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "nextBackupAt": 1800086400000,
+          "recoveryCode": {
+            "set": true,
+            "setAt": 1799999940000
+          },
+          "state": "up_to_date",
+          "usedBytes": 25032
+        }
+      }
+    },
+    "overview-out-of-credit": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "out_of_credit",
+          "credit": {
+            "deleteAfterMs": 1897819200000,
+            "mode": "prepaid",
+            "sinceMs": 1895227200000,
+            "state": "out_of_credit"
+          },
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryCode": {
+            "set": true,
+            "setAt": 1799999940000
+          },
+          "sentence": "Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2030-02-20 unless credit is added.",
+          "state": "out_of_credit",
+          "usedBytes": 25032
         }
       }
     },
@@ -503,13 +605,13 @@
         "lastBackupAt": 1800000000000,
         "limitBytes": 1000000000,
         "paused": {},
-        "recoveryKey": {
-          "id": "98eb754175c8f03265af4994858466a0",
-          "set": true
+        "recoveryCode": {
+          "set": true,
+          "setAt": 1799999940000
         },
         "sentence": "Backups are paused until you resume them.",
         "state": "paused",
-        "usedBytes": 12602
+        "usedBytes": 12615
       }
     },
     "pause": {
@@ -539,7 +641,7 @@
         "code": "quota_below_used",
         "detail": {
           "quotaBytes": 0,
-          "usedBytes": 25019
+          "usedBytes": 25032
         },
         "message": "The quota cannot be lowered below the bytes already stored."
       },
@@ -1012,8 +1114,8 @@
           "forecastUnavailable": "too_few_samples",
           "limitBytes": 1000000000,
           "liveBytes": 12417,
-          "recoveryCopyBytes": 185,
-          "usedBytes": 12602
+          "recoveryCopyBytes": 198,
+          "usedBytes": 12615
         }
       }
     }

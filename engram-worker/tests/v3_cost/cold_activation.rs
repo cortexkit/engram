@@ -1,39 +1,31 @@
 use super::*;
 
-fn session_reads(harness: &WorkerHarness) -> Vec<(u64, u64)> {
+fn session_costs(harness: &WorkerHarness) -> Vec<Value> {
     harness
         .logs()
         .lines()
         .filter(|l| l.contains("\"engram_do_rows\"") && l.contains("\"route\":\"session\""))
-        .map(|line| {
-            let value: Value = serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap();
-            (
-                value["reads"].as_u64().unwrap(),
-                value["stmts"].as_u64().unwrap(),
-            )
-        })
+        .map(|line| serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap())
         .collect()
 }
 
-/// Run `request` and return the `engram_do_rows` summary (rows read,
-/// statements) the Worker logs for it: every SQL row the invocation read,
-/// including activation work that the metered `x-engram-rows-read` header
-/// leaves out. The log line can arrive after the response, so wait for it.
-fn logged_session_reads(harness: &WorkerHarness, request: impl FnOnce()) -> (u64, u64) {
-    let before = session_reads(harness).len();
+/// Unlike the route counters, the invocation summary includes schema
+/// activation and usage bookkeeping. The log can arrive after the response.
+fn logged_session_cost(harness: &WorkerHarness, request: impl FnOnce()) -> Value {
+    let before = session_costs(harness).len();
     request();
     for _ in 0..100 {
-        let lines = session_reads(harness);
+        let mut lines = session_costs(harness);
         if lines.len() > before {
             assert_eq!(lines.len(), before + 1, "one session invocation");
-            return lines[before];
+            return lines.pop().unwrap();
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     panic!("the Worker logged no session invocation");
 }
 
-/// A device lease renews every 20 seconds, so an idle account object is
+/// A device lease renews every two minutes, so an idle account object is
 /// often evicted between renewals and activates again on the next one.
 /// Activation must not scan the schema catalog: `sqlite_master` has no index,
 /// so each probe of it read every table, index and trigger row, about 600 rows
@@ -69,8 +61,16 @@ fn v3_cost_cold_activation_reads_do_not_grow_with_the_schema() {
         h.restart().unwrap();
         acct.base = h.base_url();
         // The first request after a restart activates a new object instance.
-        let first = logged_session_reads(&h, || renew(&acct));
-        let warm = logged_session_reads(&h, || renew(&acct));
+        let reads = || {
+            let cost = logged_session_cost(&h, || renew(&acct));
+            assert_eq!(cost["writes"], 1, "renewal invocation: {cost}");
+            (
+                cost["reads"].as_u64().unwrap(),
+                cost["stmts"].as_u64().unwrap(),
+            )
+        };
+        let first = reads();
+        let warm = reads();
         say(format!(
             "cold renewal with {extra} extra tables: reads={} stmts={}, warm reads={} stmts={}",
             first.0, first.1, warm.0, warm.1
@@ -88,4 +88,43 @@ fn v3_cost_cold_activation_reads_do_not_grow_with_the_schema() {
         [true, true],
         "each first renewal after a restart must have activated"
     );
+}
+
+#[test]
+fn v3_cost_explicit_lease_renewal_writes_exactly_one_row() {
+    let h =
+        WorkerHarness::start(runtime_or_skip().expect("lease cost requires workerd"), &[]).unwrap();
+    let acct = open(&h, [0x59; 16], [0x69; 32]);
+    let instance = hex_of(&[0x47; 16]);
+    let at = now_ms();
+    let ok = |response: Response| {
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    };
+    ok(acct.hook(json!({"operation":"freeze_clock","now":at})));
+    logged_session_cost(&h, || {
+        let grant = acct.post_json(
+            "session",
+            &json!({"operation":"v3.device_lease","instance_id":instance}),
+        );
+        assert_eq!(grant.status(), 200, "{}", grant.text().unwrap());
+    });
+    // Exercise renewal with no pending usage drain, so the invocation budget
+    // includes the task insert if renewal accidentally takes the metered path.
+    ok(acct.hook(json!({"operation":"freeze_clock","now":at + 1})));
+    ok(acct.post_json(
+        "test-v3?quiet_wipe=1",
+        &json!({"operation":"sweep_fixture", "data":{
+            "action":"sql", "sql":"DELETE FROM v2_tasks WHERE kind=20"
+        }}),
+    ));
+    let cost = logged_session_cost(&h, || {
+        let response = acct.post_json(
+            "session",
+            &json!({"operation":"v3.device_lease_renew","term":1,"instance_id":instance}),
+        );
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+        let reply: Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+        assert_eq!(reply["renewed_at"], (at + 1).to_string());
+    });
+    assert_eq!(cost["writes"], 1, "renewal invocation: {cost}");
 }

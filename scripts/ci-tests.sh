@@ -39,6 +39,8 @@ worker_runtime_skips() {
     hub_cut_jobs::tests::real_nats::received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_nats \
     session::device_lease::tests::claim_refusal_clears_cached_device_term \
     session::device_lease::tests::clock_step_reacquires_and_extends_a_still_live_term \
+    session::device_lease::tests::compat::daemon_lease_round_trips_real_worker \
+    session::device_lease::tests::compat::daemon_takeover_waits_for_crashed_devices_full_grant_real_worker \
     session::device_lease::tests::index_refusal_clears_cached_device_term \
     session::device_lease::tests::local_and_persisted_deadlines_leave_five_second_margin \
     session::device_lease::tests::sleep_past_worker_expiry_binds_at_a_new_term \

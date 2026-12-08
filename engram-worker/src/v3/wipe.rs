@@ -71,7 +71,7 @@ const V3_WIPE_ORDER: &[&str] = &[
     "v3_floor_migration",
 ];
 #[cfg(any(test, feature = "test-hooks", target_arch = "wasm32"))]
-const ENROLLMENT_TABLES: &[&str] = &["v3_device_names"];
+const ACCOUNT_TABLES: &[&str] = &["v3_device_names", "v3_credit"];
 
 pub(crate) async fn arm(account: &EngramAccountDo) -> Result<()> {
     let delay = 1i64;
@@ -96,13 +96,13 @@ pub(crate) fn v3_tables() -> Vec<&'static str> {
         .chain(super::sessions::SCHEMA)
         .filter_map(|sql| sql.strip_prefix("CREATE TABLE IF NOT EXISTS "))
         .filter_map(|sql| sql.split_whitespace().next())
-        .filter(|table| !ENROLLMENT_TABLES.contains(table))
+        .filter(|table| !ACCOUNT_TABLES.contains(table))
         .collect::<Vec<_>>();
     tables.sort_unstable();
     tables.dedup();
-    // Purge resumes by table index. Append enrollment tables without moving
-    // the existing backup tables; the backup-only wipe skips enrollment.
-    tables.extend_from_slice(ENROLLMENT_TABLES);
+    // Purge resumes by table index. Append account metadata without moving
+    // the existing tables; a backup-only wipe retains account metadata.
+    tables.extend_from_slice(ACCOUNT_TABLES);
     tables
 }
 
@@ -162,7 +162,8 @@ struct Drain {
 /// Persisted alarm task that wakes the drain at its deadline.
 pub(crate) const DRAIN_TASK: i64 = crate::rows_sql::task_kinds::BACKUP_WIPE_DRAIN;
 
-/// Called only after signature verification, in the chain-append transaction.
+/// Begin in the transaction that appends the verified act or records a
+/// confirmed credit deletion.
 pub(crate) fn begin_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     refuse_write(rows)?;
     // Refuse an unclassified task before committing either the act or its
@@ -253,6 +254,8 @@ fn delete_raw_task(kind: i64) -> R<bool> {
         | crate::rows_sql::usage_rows::HELD_SEAL_TASK
         // The cleanup must finish before this wipe can rebuild used_bytes.
         | crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP
+        // The grace period belongs to the account, not its stored backups.
+        | crate::rows_sql::task_kinds::CREDIT_EXPIRY
         // This independent cleanup continues during and after the wipe.
         | crate::rows_sql::task_kinds::RETIRED_AGENT_SYNC_CLEANUP => Ok(false),
         kind if LEGACY_TASK_KINDS.contains(&kind) => Ok(true),
@@ -851,7 +854,7 @@ mod tests {
         let sources = std::fs::read_dir(src.join("v3"))
             .unwrap()
             .map(|entry| entry.unwrap().path());
-        for path in sources.chain(std::iter::once(src.join("device_name_rows.rs"))) {
+        for path in sources.chain([src.join("device_name_rows.rs"), src.join("credit.rs")]) {
             if path.file_name().and_then(|p| p.to_str()) == Some("wipe.rs") {
                 continue;
             }
@@ -867,7 +870,11 @@ mod tests {
                     let (_, value) = line.split_once(": i64 = ").unwrap();
                     if let Ok(kind) = value.trim_end_matches(';').parse::<i64>() {
                         if kind >= 100 {
-                            assert!(delete_raw_task(kind).unwrap(), "task {kind}");
+                            assert_eq!(
+                                delete_raw_task(kind).unwrap(),
+                                kind != crate::rows_sql::task_kinds::CREDIT_EXPIRY,
+                                "task {kind}"
+                            );
                         }
                     }
                 }
@@ -876,12 +883,12 @@ mod tests {
         assert_eq!(actual, v3_tables().iter().map(|s| s.to_string()).collect());
         assert_eq!(
             actual
-                .difference(&ENROLLMENT_TABLES.iter().map(|s| s.to_string()).collect())
+                .difference(&ACCOUNT_TABLES.iter().map(|s| s.to_string()).collect())
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>(),
             V3_WIPE_ORDER.iter().map(|s| s.to_string()).collect()
         );
-        assert_eq!(actual.len(), V3_WIPE_ORDER.len() + ENROLLMENT_TABLES.len());
+        assert_eq!(actual.len(), V3_WIPE_ORDER.len() + ACCOUNT_TABLES.len());
         for table in [
             "v3_session_headers",
             "v3_session_indexes",

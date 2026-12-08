@@ -27,14 +27,21 @@ content-shaped dimension exists.
 | `restore_ops` | product counted | Creation of a new cloud restore pin, inside its effect transaction. | Once per new pin; renewals, set replays and releases do not count. A restore that fails immediately after pinning still counts one operation. |
 | `restored_bytes` | product counted, **metered only, not billable** | Successful object GET bodies whose `x-engram-restore-pin` identifies an active pin of the authenticated account, validated by that account's DO on the edge egress report. | Lossy in the user's favour: failed reports are never retried; delayed reports after expiry/release undercount. |
 | `r2_storage_byte_hours` | derived | The transactional `used_bytes` register, folded over completed UTC hours. The fold runs inside the storage transaction of every effect that writes the register, so the gauge is constant between two fold calls. | Exact at the request clock's millisecond resolution (see "Decimal quantities"). |
-| `r2_class_a_ops` | counted | Object PUTs: one per new `Upload` claim a claim batch admits (see below). Wrapper PUTs, delete-intent PUTs by the delete executor and purge LIST calls: counted in the account object. | Known undercount: retried object PUTs are not seen. |
-| `r2_class_b_ops` | counted | Object GETs carrying a restore pin and wrapper GETs, hits and misses: the edge's meter post. The existence HEAD before each object PUT: one per new `Upload` claim. The wrapper PUT's existence HEAD, the HEADs the publish route makes to verify uploads and the delete executor's HEADs: counted in the account object. | Excludes unpinned object GETs, HEADs on retried object PUTs, and the second HEAD the edge makes when a conditional PUT loses a race. |
-| `worker_requests` | counted | Client requests the edge forwards to the account object (including wrapper PUTs; unauthenticated sync is counted on its first hop), object GETs carrying a restore pin and wrapper GETs via the meter post, and one per new `Upload` claim for its PUT. | Excludes unpinned object GETs, retried object PUTs, requests the edge refuses before forwarding (bad token, oversize body), and session-domain uploads. |
+| `r2_class_a_ops` | counted | Object PUTs: one when each upload commits (see below). Wrapper PUTs, delete-intent PUTs by the delete executor and purge LIST calls: counted in the account object. | Excludes retried object PUTs and uploads that never commit. |
+| `r2_class_b_ops` | counted | Object GETs carrying a restore pin and wrapper GETs, hits and misses: the edge's meter post. The existence HEAD before an object PUT: one when each upload commits. The wrapper PUT's existence HEAD, upload verification HEADs, expired-claim settlement and sweep HEADs, and the delete executor's HEADs: counted in the account object. | Excludes unpinned object GETs, PUT-path HEADs for retried PUTs or uploads that never commit, and the second HEAD the edge makes when a conditional PUT loses a race. |
+| `worker_requests` | counted | Client requests the edge forwards to the account object (including claims and wrapper PUTs; unauthenticated sync is counted on its first hop), object GETs carrying a restore pin and wrapper GETs via the meter post, and one for the PUT when each upload commits. | Excludes unpinned object GETs, retried object PUTs, PUTs for uploads that never commit, and requests the edge refuses before forwarding (bad token, oversize body). |
 | `do_requests` | counted | One per account-object fetch, the edge's meter posts included (each is a real billed request), and one per maintenance alarm invocation. | Drain and snapshot-only wakes are reporting overhead and are not counted. |
 | `do_sql_rows_read` | approximated in the contract | The SQLite cursor's `rows_read` for every statement the account object issues through `CountingSql`: route reads (including session routes), reads made by write statements, and the usage buffer's own reads. | Uses the same cursor counters Cloudflare bills; excludes the statement that records a request's totals and the reporting overhead described below. |
 | `do_sql_rows_written` | approximated in the contract | The cursor's `rows_written`, likewise, including the usage buffer's own writes. | Exact likewise; the recording statement itself is added as one row. |
 | `egress_bytes` | counted | Bytes of object GET bodies when the request carries a restore pin, and of wrapper GET bodies, from the edge's meter post. R2 egress costs us nothing, but the contract registry lists the resource. | Exact for those bodies when the report lands; unpinned object GETs and account-object JSON responses are not counted. |
 | `worker_cpu_ms` | approximated | Not emitted: workers-rs exposes no trustworthy per-account CPU clock, and no value is fabricated. | n/a |
+
+Successful standalone `v3.device_lease_renew` requests are excluded from the
+durable `worker_requests`, `do_requests`, and `do_sql_rows_*` totals reported
+to CLOUD. They update only the deadline on the existing device lease row and
+do not upsert the hourly usage buffer, insert a drain task, or re-arm its alarm.
+The invocation log still counts their physical SQL work. Acquire, release,
+takeover, refused renewals, and every other session route remain metered.
 
 `do_storage_byte_hours` and `do_compute_gb_s` are in the contract registry
 and are not emitted either.
@@ -43,22 +50,19 @@ R2 `DeleteObject` is a free operation in Cloudflare's price list, so the
 deletes made by the delete executor, intent revokes and purge are not
 counted as class A.
 
-### Object PUTs and claim batches
+### Object PUTs and commits
 
 Object PUTs run at the edge with no Durable Object call: the edge checks the
-claim receipt instead, and that invariant is kept. The account object counts
-them when it admits the claim that authorises them: each claim batch counts
-its NEW `Upload` claims (`upload_claim_count` in `rows_sql.rs`), recorded in
-the claim batch's own storage transaction. Reused objects are not uploads. A
-retried claim batch reports its uploads as `upload: true` again so the
-client may resend them, but creates no new claim and counts nothing.
+claim receipt instead. The account object counts one PUT, one existence HEAD
+and one Worker request when a backup or session commit first names the claim,
+in the same storage transaction as the settlement. Reused objects, replayed
+commits and claims that never get named add no upload charges. The claim
+request itself still counts as a Worker and Durable Object request.
 
-So the count is an undercount, never an overcount: a PUT the client retries
-after a lost response, or resends because a batch was retried, is a real R2
-operation the account object does not see. Only the edge sees every PUT, and
-a meter call per PUT is the Durable Object round trip the upload path is
-designed to avoid. Session-domain uploads use a different claim path and are
-not counted yet.
+This undercounts actual traffic: the account object does not see a PUT the
+client retries after a lost response, or a PUT for an upload that never
+commits. A meter call per PUT would add the Durable Object round trip the
+upload path is designed to avoid.
 
 ### The edge's meter post
 
@@ -315,6 +319,22 @@ floor, the drain deadline, `usage.metered_since` (ms, ISO, and source),
 `usage.ledger_watermark`: `{outcome, stored, at, incident}`, where a null
 outcome means no batch carried the field yet.
 
+## Account credit
+
+A successful usage reply can include `credit: {mode, state, since_ms,
+delete_after_ms, version}`. With `ENGRAM_CREDIT=1` the account object keeps the
+highest valid version; older replies and replies without credit leave the
+stored state alone. Credit is decoded independently so an invalid credit field
+cannot prevent the Worker from settling the reported usage facts.
+The named `USAGE_INGEST.creditState(accountId)` RPC uses the same ULID as the
+usage batch. The Worker reads it directly at enrollment, when refusing new
+upload permission (at most once a minute per account), and before starting a
+credit wipe. No credit data is added to usage requests.
+The recorded [credit reply fixtures](tests/fixtures/usage-credit-vectors-v1/)
+exercise both surfaces. A version-zero exhausted prepaid account has never
+had a balance row; the Worker adds `neverFunded: true` to its status and
+credit-exhaustion refusal detail.
+
 ## Account storage snapshots
 
 `ENGRAM_ACCOUNT_STATE=1` enables an independent `accountState(body: string)`
@@ -378,11 +398,11 @@ observed. Full hours and fractions that terminate are exact.
 - A metered GET's post can be lost (a failure, or the edge evicted before the
   post lands); that request is undercounted. Unpinned object GETs are excluded
   by design.
-- Retried object PUTs and session-domain uploads are undercounted, as above.
+- Retried object PUTs and uploads that never commit are undercounted, as above.
 - A purge deletes the account object's storage, usage buffer included, so
   facts not yet delivered when a purge completes are lost with it.
 - A crash between a route's commit and the end-of-request flush loses that
-  request's counts (never doubles them). Claim-batch uploads and storage are
+  request's counts (never doubles them). Committed uploads and storage are
   recorded inside the route's own transaction and are not exposed to this.
 
 ## Contract and implementation notes
@@ -411,7 +431,7 @@ Points where the contract, the account service and this worker differ:
 
 `tests/it/usage_metering.rs` drives the buffer over real SQLite: sealing, the
 fold through register effects, the ingest batch shape, outcome handling and
-the watermark, and the class A count from claim batches. The real-Worker
+the watermark, and upload operation counts at commit. The real-Worker
 suite (`tests/real_worker_e2e.rs`) runs a stand-in ingest
 (`tests/usage-ingest-stub`) as a second worker in the same `wrangler dev`
 process, under the production service name, so the `USAGE_INGEST` binding

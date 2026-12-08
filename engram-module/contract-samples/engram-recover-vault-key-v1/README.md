@@ -18,7 +18,9 @@ handler after recovery against a local Worker. Pass `privateTarget: true`,
 choose the backup with `device` and `generation`, and name its vault entry
 IDs in `paths`. `targetRoot` must be an existing, empty, daemon-owned 0700
 directory outside the vault's data root. A preview with `dryRun: true` does
-not write to the target or show a confirmation. Send the same request without
+not write to the target or show a confirmation. A private-target restore uses
+the names recorded in the backup, not names from a local catalog, and the
+dry run lists those same names. Send the same request without
 `dryRun` to restore. The success reply lists the verified entries in `restored`.
 The recorded refusals cover an unsafe target and a pending recovery rekey.
 [`restore-run-windows.json`](restore-run-windows.json) is a hand-written

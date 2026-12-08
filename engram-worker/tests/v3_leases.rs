@@ -154,6 +154,10 @@ fn release(term: u64, instance: &str, gen: u64) -> Value {
         "instance_id":instance,"expected_seq":0,"expected_bind_gen":gen})
 }
 
+fn release_device(term: u64, instance: &str) -> Value {
+    json!({"operation":"v3.device_lease_release","term":term,"instance_id":instance})
+}
+
 fn take(term: u64, instance: &str, gen: u64, force: bool) -> Value {
     json!({"operation":"v3.container_take","session_ref":SESSION,"term":term,
         "instance_id":instance,"expected_seq":0,"expected_bind_gen":gen,"force":force})
@@ -166,7 +170,7 @@ fn v3_device_lease_other_instance_and_server_clock_terms() {
     };
     let first = acquire(&f.first, f.now, INSTANCE);
     assert_eq!(first.term, 1);
-    assert_eq!(first.expires_at, f.now + 60_000);
+    assert_eq!(first.expires_at, f.now + 300_000);
     assert_eq!(first.renewed_at, f.now);
     assert_eq!(first.previous_instance_id, None);
     let reply = refused(
@@ -182,14 +186,45 @@ fn v3_device_lease_other_instance_and_server_clock_terms() {
     assert_eq!(reply["instance_id"], INSTANCE);
     let same = acquire(&f.first, f.now + 10, INSTANCE);
     assert_eq!(same.term, 1);
-    assert_eq!(same.expires_at, f.now + 60_010);
-    let next = acquire(&f.first, f.now + 60_010, OTHER);
+    assert_eq!(same.expires_at, f.now + 300_010);
+    let next = acquire(&f.first, f.now + 300_010, OTHER);
     assert_eq!(next.term, 2);
     assert_eq!(next.previous_instance_id.unwrap().0, [0x11; 16]);
     refused(
-        send(&f.first, f.now + 60_011, bind(1, INSTANCE, 0)),
+        send(&f.first, f.now + 300_011, bind(1, INSTANCE, 0)),
         "device_lease_not_active",
     );
+}
+
+#[test]
+fn v3_device_lease_release_fences_old_instance_without_resetting_term() {
+    let Some(f) = start() else {
+        return;
+    };
+    let first = acquire(&f.first, f.now, INSTANCE);
+    ok(send(
+        &f.first,
+        f.now + 1,
+        release_device(first.term, INSTANCE),
+    ));
+    refused(
+        send(
+            &f.first,
+            f.now,
+            json!({"operation":"v3.device_lease_renew","term":first.term,"instance_id":INSTANCE}),
+        ),
+        "device_lease_not_active",
+    );
+    let restarted = acquire(&f.first, f.now + 1, OTHER);
+    assert_eq!(restarted.term, first.term + 1);
+    assert_eq!(restarted.previous_instance_id.unwrap().0, [0x11; 16]);
+    for (term, instance) in [(first.term, OTHER), (restarted.term, INSTANCE)] {
+        refused(
+            send(&f.first, f.now + 2, release_device(term, instance)),
+            "device_lease_not_active",
+        );
+    }
+    ok(send(&f.first, f.now + 2, bind(restarted.term, OTHER, 0)));
 }
 
 #[test]
@@ -202,7 +237,7 @@ fn v3_device_lease_explicit_renew_and_fence_every_mutation() {
     let renewed: DeviceLeaseReply =
         serde_json::from_value(ok(send(&f.first, f.now + 1, renew.clone()))).unwrap();
     assert_eq!(renewed.renewed_at, f.now + 1);
-    assert_eq!(renewed.expires_at, f.now + 60_001);
+    assert_eq!(renewed.expires_at, f.now + 300_001);
     for mut body in [
         renew.clone(),
         bind(1, INSTANCE, 0),
@@ -225,7 +260,7 @@ fn v3_device_lease_explicit_renew_and_fence_every_mutation() {
         take(1, INSTANCE, 0, true),
     ] {
         refused(
-            send(&f.first, f.now + 60_001, body),
+            send(&f.first, f.now + 300_001, body),
             "device_lease_not_active",
         );
     }
@@ -246,7 +281,7 @@ fn v3_device_renewal_writes_one_row() {
     ok(send(&f.first, f.now + 20_002, bind(1, INSTANCE, 0)));
     // Repeating the same bind leaves the container untouched, isolating the
     // opportunistic device renewal's one device-lease row write from binding writes.
-    let response = send(&f.first, f.now + 40_003, bind(1, INSTANCE, 0));
+    let response = send(&f.first, f.now + 140_003, bind(1, INSTANCE, 0));
     assert_eq!(response.row_counters().unwrap().rows_written, 1);
     ok(response);
 }
@@ -340,56 +375,58 @@ fn v3_container_takeover_after_lease_expiry_and_rebind_after_lapse() {
     };
     acquire(&f.first, f.now, INSTANCE);
     ok(send(&f.first, f.now, bind(1, INSTANCE, 0)));
-    acquire(&f.second, f.now + 59_999, OTHER);
-    refused(
-        send(&f.second, f.now + 59_999, take(1, OTHER, 1, false)),
-        "taken_over",
-    );
+    acquire(&f.second, f.now + 60_000, OTHER);
+    for offset in [60_000, 299_999] {
+        refused(
+            send(&f.second, f.now + offset, take(1, OTHER, 1, false)),
+            "taken_over",
+        );
+    }
     let mut wrong_gen = take(1, OTHER, 0, false);
     refused(
-        send(&f.second, f.now + 60_000, wrong_gen.clone()),
+        send(&f.second, f.now + 300_000, wrong_gen.clone()),
         "taken_over",
     );
     wrong_gen["expected_bind_gen"] = 1.into();
     wrong_gen["expected_seq"] = 1.into();
-    refused(send(&f.second, f.now + 60_000, wrong_gen), "head_conflict");
+    refused(send(&f.second, f.now + 300_000, wrong_gen), "head_conflict");
     assert_eq!(
-        ok(send(&f.second, f.now + 60_000, take(1, OTHER, 1, false)))["bind_gen"],
+        ok(send(&f.second, f.now + 300_000, take(1, OTHER, 1, false)))["bind_gen"],
         2
     );
-    let next = acquire(&f.first, f.now + 60_001, INSTANCE);
+    let next = acquire(&f.first, f.now + 300_001, INSTANCE);
     assert_eq!(next.term, 2);
     refused(
-        send(&f.first, f.now + 60_001, bind(2, INSTANCE, 1)),
+        send(&f.first, f.now + 300_001, bind(2, INSTANCE, 1)),
         "taken_over",
     );
-    let second_next = acquire(&f.second, f.now + 120_001, OTHER);
+    let second_next = acquire(&f.second, f.now + 600_000, OTHER);
     assert_eq!(second_next.term, 2);
     assert_eq!(
-        ok(send(&f.second, f.now + 120_001, bind(2, OTHER, 2)))["bind_gen"],
+        ok(send(&f.second, f.now + 600_000, bind(2, OTHER, 2)))["bind_gen"],
         3
     );
 }
 
 #[test]
-fn v3_session_request_renews_only_after_one_third_and_keeps_binding() {
+fn v3_session_request_renews_only_after_two_minutes_and_keeps_binding() {
     let Some(f) = start() else {
         return;
     };
     acquire(&f.first, f.now, INSTANCE);
-    ok(send(&f.first, f.now + 20_000, bind(1, INSTANCE, 0)));
-    acquire(&f.second, f.now + 60_000, OTHER);
-    // At exactly one third of the lease duration the bind did not renew.
-    ok(send(&f.second, f.now + 60_000, take(1, OTHER, 1, false)));
-    acquire(&f.first, f.now + 60_000, INSTANCE);
-    ok(send(&f.first, f.now + 60_000, take(2, INSTANCE, 2, true)));
-    ok(send(&f.first, f.now + 80_001, bind(2, INSTANCE, 2)));
-    acquire(&f.second, f.now + 120_000, OTHER);
+    ok(send(&f.first, f.now + 120_000, bind(1, INSTANCE, 0)));
+    acquire(&f.second, f.now + 300_000, OTHER);
+    // At exactly two minutes the bind did not renew.
+    ok(send(&f.second, f.now + 300_000, take(1, OTHER, 1, false)));
+    acquire(&f.first, f.now + 300_000, INSTANCE);
+    ok(send(&f.first, f.now + 300_000, take(2, INSTANCE, 2, true)));
+    ok(send(&f.first, f.now + 420_001, bind(2, INSTANCE, 2)));
+    acquire(&f.second, f.now + 600_000, OTHER);
     refused(
-        send(&f.second, f.now + 120_000, take(2, OTHER, 3, false)),
+        send(&f.second, f.now + 600_000, take(2, OTHER, 3, false)),
         "taken_over",
     );
-    ok(send(&f.second, f.now + 140_001, take(2, OTHER, 3, false)));
+    ok(send(&f.second, f.now + 720_001, take(2, OTHER, 3, false)));
 }
 
 #[test]
@@ -399,11 +436,11 @@ fn v3_release_and_take_also_renew_current_device_lease() {
     };
     acquire(&f.first, f.now, INSTANCE);
     ok(send(&f.first, f.now, bind(1, INSTANCE, 0)));
-    ok(send(&f.first, f.now + 20_001, release(1, INSTANCE, 1)));
-    assert_eq!(acquire(&f.first, f.now + 60_000, INSTANCE).term, 1);
-    acquire(&f.second, f.now + 60_000, OTHER);
-    ok(send(&f.second, f.now + 80_001, take(1, OTHER, 2, false)));
-    assert_eq!(acquire(&f.second, f.now + 120_000, OTHER).term, 1);
+    ok(send(&f.first, f.now + 120_001, release(1, INSTANCE, 1)));
+    assert_eq!(acquire(&f.first, f.now + 300_000, INSTANCE).term, 1);
+    acquire(&f.second, f.now + 300_000, OTHER);
+    ok(send(&f.second, f.now + 420_001, take(1, OTHER, 2, false)));
+    assert_eq!(acquire(&f.second, f.now + 600_000, OTHER).term, 1);
 }
 
 #[test]
@@ -451,6 +488,7 @@ fn v3_revoked_device_cannot_force_take_or_use_any_lease_mutation() {
     for body in [
         json!({"operation":"v3.device_lease","instance_id":INSTANCE}),
         json!({"operation":"v3.device_lease_renew","term":1,"instance_id":INSTANCE}),
+        release_device(1, INSTANCE),
         bind(1, INSTANCE, 0),
         release(1, INSTANCE, 1),
         take(1, INSTANCE, 1, true),

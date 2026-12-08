@@ -5,7 +5,17 @@
 //! Its effects describe what the driver must persist before a network action.
 
 /// Maximum server-issued session lease lifetime.
-pub const LEASE_TTL_MS: u64 = 60_000;
+pub const LEASE_TTL_MS: u64 = 300_000;
+
+/// Renewal cadence for a full device grant. Legacy Workers issue one-minute
+/// grants; keep their original one-third cadence until a longer grant arrives.
+pub const fn device_renewal_interval_ms(lifetime_ms: u64) -> u64 {
+    if lifetime_ms >= LEASE_TTL_MS {
+        120_000
+    } else {
+        lifetime_ms / 3
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseState {

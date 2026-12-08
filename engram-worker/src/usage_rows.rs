@@ -735,7 +735,7 @@ pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u
     rows.counting()
         .counters()
         .usage
-        .prepaid_uploads
+        .named_uploads
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .add_assign(delta);

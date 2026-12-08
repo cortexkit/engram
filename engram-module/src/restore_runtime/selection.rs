@@ -1,4 +1,4 @@
-use super::restore_plan_error;
+use super::{database_names::DatabaseRestoreNames, restore_plan_error};
 use engram_core::commit::{Entry, ItemKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -100,6 +100,7 @@ impl RestoreSelection {
         entries: Vec<Entry>,
         targets: &mut BTreeMap<String, PathBuf>,
         original_location: bool,
+        database_names: &DatabaseRestoreNames,
     ) -> Result<(Vec<Entry>, ScopedPaths), Refusal> {
         // Check the original manifest spelling before dropping prefixes or
         // siblings, which could otherwise hide an unsafe name or collision.
@@ -108,6 +109,17 @@ impl RestoreSelection {
         let mut labels = ScopedPaths::default();
         for entry in entries {
             let request = &self.entries[&entry.entry_id];
+            if database_names.current(&entry.entry_id).is_some() {
+                for (child, path) in &request.children {
+                    if !database_names.is_alias(&entry.entry_id, child) {
+                        return Err(unmatched(std::slice::from_ref(path)));
+                    }
+                }
+                // A database child names the whole database. Keep the
+                // directory swap that parks its existing WAL companions.
+                scoped.push(entry);
+                continue;
+            }
             let mut selected = BTreeMap::new();
             for (child, path) in &request.children {
                 let items = entry

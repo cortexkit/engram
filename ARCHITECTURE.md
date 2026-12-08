@@ -448,8 +448,10 @@ on a five-minute cadence; cover, session handoff, trim and checkpoint bypass
 the cadence. A backlog permits back-to-back cycles; an idle released container
 makes no requests.
 
-**Cloud.** One 60-second lease per device is fenced by daemon `instance_id`
-and term, rather than one lease per session. A restart or lease lapse makes the
+**Cloud.** One five-minute lease per device is fenced by daemon `instance_id`
+and term, rather than one lease per session. A busy device renews every two
+minutes. An orderly stop tries to expire its device term immediately; a crash
+can leave the lease live for up to five minutes. A restart or lease lapse makes the
 door answer `lease_acquiring` until the daemon acquires a lease and binds the
 container. Admission also fences on the persisted wall-clock deadline and
 invalidates a grant when wall and monotonic time diverge by more than five
@@ -701,6 +703,14 @@ make no meter request and their request counts come from Cloudflare analytics.
 Independently, an hourly `engram-account-state/v1` snapshot goes through `USAGE_INGEST.accountState`
 when `ENGRAM_ACCOUNT_STATE=1`; its refusals never share or gate usage delivery
 (`account_state.rs`, `engram-worker/METERING.md`).
+
+## Credit
+
+With `ENGRAM_CREDIT=1` (off by default), the account object keeps the newest
+credit state from the account service. Out-of-credit prepaid accounts can read
+and restore but receive no new upload permissions. At the end of the grace
+period the Worker confirms the same exhausted episode with the account service
+and runs the backup wipe, retaining enrollment and recovery data.
 
 ## Code map
 

@@ -1946,8 +1946,10 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         for turn in 0..270u64 {
             if turn==1 {
                 // An empty native container is intentionally idle. The first
-                // real record makes it busy before we wait for renewal.
-                let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(60);
+                // real record makes it busy before we wait for renewal, which
+                // comes one renewal interval after the grant.
+                let renewal=engram_core::cloud::session_lease::device_renewal_interval_ms(engram_core::cloud::session_lease::LEASE_TTL_MS);
+                let deadline=tokio::time::Instant::now()+std::time::Duration::from_millis(renewal)+std::time::Duration::from_secs(60);
                 while !stalled.load(std::sync::atomic::Ordering::SeqCst) {
                     assert!(tokio::time::Instant::now()<deadline,"busy device lease renewal never started");
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;

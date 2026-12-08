@@ -230,6 +230,19 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ) {
             return Some(typed_error(403, code));
         }
+        if crate::credit::enabled(&account_do.env) {
+            let account = crate::metering::account_ulid(account_id);
+            match crate::credit::read(&account_do.env, &account).await {
+                Ok(credit) if credit.exhausted() => return Some(credit.refusal()),
+                Ok(_) => {}
+                Err(crate::credit::ReadError::AccountDeleted) => {
+                    return Some(typed_error(403, "account_deleted"));
+                }
+                Err(crate::credit::ReadError::Unavailable) => {
+                    return Some(typed_error(503, "unavailable"))
+                }
+            }
+        }
     }
     let bindings = match &request {
         LifecycleRequest::GenesisCreate { control_record, .. } => {

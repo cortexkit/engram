@@ -1,9 +1,11 @@
 use super::{
     exchange, hex, observe_sweep_health, retrying, AttemptError, CloudError, CloudTarget, MintCreds,
 };
+use crate::backup_app::credit::{self, Exhausted};
 use crate::backup_app::{now_ms, UsageObserver, UsageReading};
 use crate::keystore::Keystore;
 use serde_json::Value;
+use std::time::Instant;
 
 impl CloudTarget {
     pub(super) fn mint_credentials(keystore: &Keystore) -> MintCreds {
@@ -20,6 +22,43 @@ impl CloudTarget {
     pub(crate) fn with_usage_observer(mut self, observer: Option<UsageObserver>) -> Self {
         self.usage_observer = observer;
         self
+    }
+
+    pub(super) fn admit_credit_upload(&self, account: [u8; 16]) -> Result<(), CloudError> {
+        if let Some(observer) = &self.usage_observer {
+            observer
+                .credit()
+                .admit(account, Instant::now())
+                .map_err(|refusal| CloudError::Rejected(402, refusal.body()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_credit_upload<T>(
+        &self,
+        account: [u8; 16],
+        result: &Result<T, CloudError>,
+    ) {
+        let Some(observer) = &self.usage_observer else {
+            return;
+        };
+        match result {
+            Ok(_) => {
+                if observer.credit().admitted(account) {
+                    // The Worker may have returned a receipt issued before
+                    // credit ran out. Read /state to confirm whether credit returned.
+                    let _ = self.get_state(&account);
+                }
+            }
+            Err(error) => {
+                if let Some(detail) = credit_refusal(error) {
+                    observer.credit().refused(account, Instant::now(), detail);
+                    if detail.grace_expired(now_ms()) {
+                        let _ = self.get_state(&account);
+                    }
+                }
+            }
+        }
     }
 
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<Value, CloudError> {
@@ -86,9 +125,20 @@ impl CloudTarget {
             .map_err(|e| CloudError::InvalidStateReply(format!("bad json: {e}")))?;
         observe_sweep_health(*account_id, &state)?;
         let usage = UsageReading::from_state(&state, now_ms());
-        if let Some((observer, reading)) = usage_observer.zip(usage) {
-            observer.observe(*account_id, reading);
+        if let Some(observer) = usage_observer {
+            observer.credit().observe(*account_id, &state);
+            if let Some(reading) = usage {
+                observer.observe(*account_id, reading);
+            }
         }
         Ok((state, usage))
+    }
+}
+
+pub(crate) fn credit_refusal(error: &CloudError) -> Option<credit::Exhausted> {
+    match error {
+        CloudError::Rejected(status, body) => Exhausted::parse(*status, body),
+        CloudError::PublishRefusal(refusal) => Exhausted::parse(refusal.status, &refusal.detail),
+        _ => None,
     }
 }

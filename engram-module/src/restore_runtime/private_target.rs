@@ -1,5 +1,6 @@
 use super::{
-    object_read_refusal, restore_plan_error, restore_plan_json, RestoreSelection, ScopedPaths,
+    database_names::DatabaseRestoreNames, object_read_refusal, restore_plan_error,
+    restore_plan_json, RestoreSelection, ScopedPaths,
 };
 use crate::{hex16, hex_to_16, ProvisionalDirectory};
 use engram_core::commit::Entry;
@@ -112,8 +113,15 @@ impl PrivateTarget {
                 Ok((entry.entry_id.clone(), absent.join(key)))
             })
             .collect::<Result<BTreeMap<_, _>, Refusal>>()?;
+        // Vault recovery can run before the modules are installed. Use the
+        // names in the backup rather than depending on a local catalog.
         let (entries, labels) = match requested.filter(RestoreSelection::has_children) {
-            Some(requested) => requested.scope(entries, &mut targets, false)?,
+            Some(requested) => requested.scope(
+                entries,
+                &mut targets,
+                false,
+                &DatabaseRestoreNames::default(),
+            )?,
             None => (entries, ScopedPaths::default()),
         };
         if dry_run {

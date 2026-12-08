@@ -1,5 +1,6 @@
 use crate::test_support::*;
 use crate::*;
+use engram_core::cloud::session_lease::LEASE_TTL_MS;
 use engram_core::session_index::RunningSha256;
 use engram_store::{EngramStore, LeaseState};
 use std::path::Path;
@@ -316,7 +317,7 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
     let mut scheduler = SessionWriterScheduler::default();
     let mut head = None;
     for pass in 0..8 {
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000 + pass * 1_000));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000 + pass * 1_000));
         local.session_writer_scheduler_tick(&observed, &mut scheduler);
         let journal = read_fold_journal(store, session).unwrap();
         assert_eq!(journal.history_unrepairable, None);
@@ -1097,7 +1098,7 @@ fn recover_forced_take(restart: bool) {
     assert_eq!(store.accepted_hub_import_cut(id).unwrap(), Some(cut));
     if restart {
         session::device_lease::TEST_INSTANCE_ID.set(Some([0x78; 16]));
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + 60_001));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1));
         let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
         let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
         state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());

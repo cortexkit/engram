@@ -380,6 +380,16 @@ pub(crate) struct ModuleProcess {
     child: ModuleChild,
 }
 
+impl ModuleProcess {
+    #[cfg(unix)]
+    pub(crate) async fn stop(&self) {
+        let ModuleChild::Supervised(module) = &self.child else {
+            panic!("orderly shutdown needs a supervised module");
+        };
+        module.stop().await.expect("stop the module");
+    }
+}
+
 enum ModuleChild {
     Direct(Box<Child>),
     Supervised(subc_daemon::SupervisedModule),

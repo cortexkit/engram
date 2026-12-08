@@ -3,6 +3,7 @@ use crate::account_do::{
     rows_sql::{AccountRows, SqlBackend, SqlParam, SqlRows},
     EngramAccountDo,
 };
+use engram_core::cloud::session_lease::{device_renewal_interval_ms, LEASE_TTL_MS};
 use engram_core::cloud::v3::{
     decide,
     lease_wire::{DeviceLeaseRefusal, DeviceLeaseReply, DeviceLeaseRequest},
@@ -10,9 +11,8 @@ use engram_core::cloud::v3::{
     session::{Hex, SessionReply, SessionRequest},
     store::{Container, Effect, Lease, MemStore, Store, Writer},
 };
+use std::sync::atomic::Ordering;
 use worker::{Request, Response, Result};
-
-const LEASE_MS: u64 = 60_000;
 type Decision<T> = std::result::Result<T, Refusal>;
 
 #[derive(serde::Deserialize)]
@@ -30,7 +30,7 @@ struct LeaseRow {
 /// operation-specific preconditions. No caller may await between this fence
 /// and its synchronous load/decide/apply transaction.
 /// Only DeviceLeaseRenew sets `explicit`; other session requests renew only
-/// after one third of the lease duration has elapsed.
+/// after the cadence for the existing grant has elapsed.
 pub(crate) fn fence_and_renew<B: SqlBackend>(
     store: &SqlStore<'_, B>,
     writer: Writer,
@@ -57,12 +57,31 @@ pub(crate) fn fence_and_renew<B: SqlBackend>(
         snapshot.leases.insert(writer.device, lease.clone());
         decide::device_fence(&snapshot, writer, now)?;
         let mut renewed_at = row.renewed_at;
-        if explicit || now.saturating_sub(renewed_at) > LEASE_MS / 3 {
-            lease.expires_at = now.checked_add(LEASE_MS).ok_or(Refusal::InvalidInput)?;
+        let cadence = device_renewal_interval_ms(lease.expires_at.saturating_sub(renewed_at));
+        if explicit || now.saturating_sub(renewed_at) > cadence {
+            lease.expires_at = now.checked_add(LEASE_TTL_MS).ok_or(Refusal::InvalidInput)?;
             renewed_at = now;
             store.put_lease(writer.device, &lease, renewed_at)?;
         }
         Ok(lease_reply(lease, None, renewed_at))
+    })
+}
+
+fn release_device<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    writer: Writer,
+    now: u64,
+) -> Decision<()> {
+    store.transaction(|| {
+        decide::device_fence(store, writer, now)?;
+        // Keep the term, but use an always-expired deadline. A delayed renew
+        // may have sampled its request clock before the release committed.
+        let expired = Lease {
+            term: writer.term,
+            instance: writer.instance,
+            expires_at: 0,
+        };
+        store.put_lease(writer.device, &expired, now)
     })
 }
 
@@ -128,7 +147,10 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Ok(store) => store,
         Err(code) => return refusal(code),
     };
-    if matches!(route, Route::DeviceLease | Route::DeviceLeaseRenew) {
+    if matches!(
+        route,
+        Route::DeviceLease | Route::DeviceLeaseRenew | Route::DeviceLeaseRelease
+    ) {
         let request = match serde_json::from_value::<DeviceLeaseRequest>(body) {
             Ok(request) => request,
             Err(_) => return refusal(Refusal::InvalidInput),
@@ -154,7 +176,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                     let lease = Lease {
                         term,
                         instance,
-                        expires_at: now.checked_add(LEASE_MS).ok_or(Refusal::InvalidInput)?,
+                        expires_at: now.checked_add(LEASE_TTL_MS).ok_or(Refusal::InvalidInput)?,
                     };
                     store.put_lease(device, &lease, now)?;
                     Ok(Ok(lease_reply(
@@ -187,7 +209,34 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                     true,
                 );
                 match result {
-                    Ok(reply) => Response::from_json(&reply),
+                    Ok(reply) => {
+                        let response = Response::from_json(&reply)?;
+                        rows.counting()
+                            .counters()
+                            .usage
+                            .lease_renewal_only
+                            .store(true, Ordering::Relaxed);
+                        Ok(response)
+                    }
+                    Err(code) => refusal(code),
+                }
+            }
+            DeviceLeaseRequest::Release {
+                term,
+                instance_id: Hex(instance),
+            } if route == Route::DeviceLeaseRelease => {
+                match release_device(
+                    &store,
+                    Writer {
+                        device,
+                        term,
+                        instance,
+                    },
+                    now,
+                ) {
+                    Ok(()) => {
+                        Response::from_json(&serde_json::json!({"ok":"device_lease_released"}))
+                    }
                     Err(code) => refusal(code),
                 }
             }

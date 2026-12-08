@@ -20,13 +20,15 @@ use tokio::sync::mpsc;
 #[cfg(unix)]
 mod vault_restore;
 
-const CONTRACT: &str = "engram-backup-app-v4";
+const CONTRACT: &str = "engram-backup-app-v5";
 const V1: &str = "engram-backup-app-v1";
 const V2: &str = "engram-backup-app-v2";
 const V3: &str = "engram-backup-app-v3";
+const V4: &str = "engram-backup-app-v4";
 const V1_REPLIES_SHA256: &str = "f80424b0b241240389563da66e3a1059597363f3d2f77a780ce7c0c59042fe29";
 const V2_REPLIES_SHA256: &str = "3207cfd6d2c74f54aa3a4b6eb1929a9a64bcfb23a75d0a38d33a4d5e97d7a0bc";
 const V3_REPLIES_SHA256: &str = "7b1d250bab8b1dd32b99068426a77813d3e4545ad578873f53323da38d25f644";
+const V4_REPLIES_SHA256: &str = "7d8f6cebd68a0d8be63549cd50d228a02ddfd0cd236c0842b3dedd4bcb732d11";
 const VAULT_RECOVERY_KEY: &[u8] =
     include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
 const RECOVERY_KEY_ID: &str = "98eb754175c8f03265af4994858466a0";
@@ -61,6 +63,13 @@ fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&
         Value::Null => panic!("unexpected null at {at}"),
         Value::Object(fields) => {
             for (field, child) in fields {
+                if at == "/result/credit"
+                    && value["state"] == "ok"
+                    && matches!(field.as_str(), "sinceMs" | "deleteAfterMs")
+                {
+                    assert!(child.is_null(), "accounts with credit have no deadline");
+                    continue;
+                }
                 if list
                     && at
                         .strip_prefix("/result/items/")
@@ -193,6 +202,8 @@ impl Samples<'_> {
                     "capturedAt" | "lastBackupAt" | "startedAt" => SAMPLE_AT,
                     "endedAt" => SAMPLE_AT + 1_000,
                     "nextBackupAt" => SAMPLE_AT + 86_400_000,
+                    "sinceMs" => credit_sample_at(chrono::Utc) - 30 * 86_400_000,
+                    "deleteAfterMs" | "deletedForCreditAtMs" => credit_sample_at(chrono::Utc),
                     _ => return,
                 };
                 assert!(
@@ -912,7 +923,8 @@ fn restore_start_refuses_a_standalone_symlink_child() {
 fn backup_app_contract_samples_match_production_replies() {
     verify_previous(V1, V1_REPLIES_SHA256);
     verify_previous(V2, V2_REPLIES_SHA256);
-    let v3 = verify_previous(V3, V3_REPLIES_SHA256);
+    verify_previous(V3, V3_REPLIES_SHA256);
+    let v4 = verify_previous(V4, V4_REPLIES_SHA256);
     let _kdf = test_support::kdf();
     let runtime = match engram_worker_harness::runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -926,7 +938,8 @@ fn backup_app_contract_samples_match_production_replies() {
             return;
         }
     };
-    let worker = WorkerHarness::start(runtime, &[]).unwrap();
+    let worker = WorkerHarness::start(runtime.clone(), &[]).unwrap();
+    let worker_runtime = runtime;
     let account = [0x19; 16];
     let client = worker.client_for_account(account).unwrap();
     let jwt = client.account_jwt();
@@ -1046,9 +1059,178 @@ fn backup_app_contract_samples_match_production_replies() {
         head,
     ));
     runtime.block_on(quota_replies(&mut route, &mut samples));
+    runtime.block_on(credit_replies(&mut route, &mut samples, account));
+    recovery_move_reply(&worker, &runtime, &mut samples, &params);
+    credit_enable_replies(worker_runtime, &runtime, &mut samples, &params);
     drop(route);
     fs::remove_dir_all(&path).unwrap();
-    samples.check(&v3);
+    samples.check(&v4);
+}
+
+fn credit_sample_at(zone: impl chrono::TimeZone) -> u64 {
+    zone.with_ymd_and_hms(2030, 2, 20, 12, 0, 0)
+        .unwrap()
+        .timestamp_millis() as u64
+}
+
+fn recovery_move_reply(
+    worker: &WorkerHarness,
+    runtime: &tokio::runtime::Runtime,
+    samples: &mut Samples<'_>,
+    source: &Value,
+) {
+    let account = [0x1c; 16];
+    let client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt();
+    let (path, state) = test_support::ceremony_test_state();
+    state.settings.test_worker_url(&worker.base_url());
+    let enrolled = state
+        .enroll_legacy(&json!({"accountJwt":jwt,"quotaBytes":1_000_000_000}))
+        .unwrap();
+    state
+        .recovery_confirm(&json!({"recoveryCode":enrolled["recoveryCode"]}))
+        .unwrap();
+    let mut params = source.clone();
+    params["accountJwt"] = jwt.into();
+    assert_eq!(
+        state.backup_run_management(&params).unwrap()["published"],
+        true
+    );
+    state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .update_recovery_move(account, |record| {
+            record.gate = Some(crate::keystore::RecoveryMoveGate::Ready);
+        })
+        .unwrap();
+    let mut route = Route::new(state);
+    let overview = runtime.block_on(route.call(
+        samples,
+        "overview-recovery-move-ready",
+        "backup.overview",
+        json!({}),
+        None,
+    ));
+    assert_eq!(
+        overview["result"]["recoveryKey"],
+        json!({"set":false,"id":null})
+    );
+    assert_eq!(
+        overview["result"]["recoveryMove"],
+        json!({"state":"ready","waitingFor":[]})
+    );
+    drop(route);
+    fs::remove_dir_all(path).unwrap();
+}
+
+async fn credit_replies(route: &mut Route, samples: &mut Samples<'_>, account: [u8; 16]) {
+    let at = credit_sample_at(chrono::Local);
+    let since = at - 30 * 86_400_000;
+    for (name, state, expected) in [
+        (
+            "overview-not-billed",
+            json!({"credit":{"mode":"not_billed","state":"ok","sinceMs":null,"deleteAfterMs":null}}),
+            "up_to_date",
+        ),
+        (
+            "overview-out-of-credit",
+            json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":since,"deleteAfterMs":at}}),
+            "out_of_credit",
+        ),
+        (
+            "overview-never-funded",
+            json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":since,"deleteAfterMs":at,"neverFunded":true}}),
+            "out_of_credit",
+        ),
+        (
+            "overview-deleted-for-credit",
+            json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":since,"deleteAfterMs":at,"deletedForCreditAtMs":at},"v3":{},"calling_device_head":null}),
+            "out_of_credit",
+        ),
+    ] {
+        route
+            .state
+            .backup_usage_cache
+            .credit
+            .observe(account, &state);
+        let reply = route
+            .call(samples, name, "backup.overview", json!({}), None)
+            .await;
+        assert_eq!(reply["result"]["credit"], state["credit"]);
+        assert_eq!(reply["result"]["state"], expected, "{reply}");
+    }
+}
+
+fn credit_enable_replies(
+    worker_runtime: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+    samples: &mut Samples<'_>,
+    source: &Value,
+) {
+    let worker = WorkerHarness::start_with_credit(worker_runtime, &[]).unwrap();
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../engram-worker/tests/fixtures/usage-credit-vectors-v1/samples.json"
+    ))
+    .unwrap();
+    for (marker, case, name, message) in [
+        (
+            0x1a,
+            "prepaid_no_row",
+            "enable-never-funded",
+            "Your CortexKit account has no credit yet. Add credit to turn on cloud backup.",
+        ),
+        (
+            0x1b,
+            "prepaid_out_of_credit",
+            "enable-out-of-credit",
+            "Add credit to your CortexKit account to turn on cloud backup.",
+        ),
+    ] {
+        let account = [marker; 16];
+        let client = worker.client_for_account(account).unwrap();
+        let controls = client
+            .post_v2(
+                account,
+                "test-usage",
+                &json!({"op":"stub","path":"/__stub/rules","body":{
+                    "account": engram_core::ulid::encode(account), "creditSample": vectors[case]
+                }}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        engram_worker_harness::assert_response(&controls, 200, "set ledger credit recording")
+            .unwrap();
+
+        let (path, state) = test_support::ceremony_test_state();
+        state.settings.test_worker_url(&worker.base_url());
+        let jwt = client.account_jwt();
+        let enrolled = state
+            .enroll_legacy(&json!({"accountJwt":jwt,"quotaBytes":1_000_000_000}))
+            .unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode":enrolled["recoveryCode"]}))
+            .unwrap();
+        let mut params = source.clone();
+        params["workerUrl"] = worker.base_url().into();
+        params["accountJwt"] = jwt.into();
+        let mut route = Route::new(state);
+        let reply = runtime.block_on(route.call(
+            samples,
+            name,
+            "backup.run",
+            params,
+            Some("credit_exhausted"),
+        ));
+        assert_eq!(reply["message"], message);
+        if case == "prepaid_no_row" {
+            assert_eq!(reply["detail"], json!({"neverFunded":true}));
+        } else {
+            assert_eq!(reply["detail"], json!({}));
+        }
+        drop(route);
+        fs::remove_dir_all(path).unwrap();
+    }
 }
 
 async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {

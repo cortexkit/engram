@@ -1019,7 +1019,12 @@ impl EngramAccountDo {
         } else {
             None
         };
-        if !purge_request {
+        if !purge_request
+            && !counters
+                .usage
+                .lease_renewal_only
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             if let Some((incarnation, error)) = self
                 .finish_request(&rows, incarnation, !enrolled, identity, meter)
                 .await?
@@ -1095,6 +1100,7 @@ impl EngramAccountDo {
                 Response::ok("armed")
             }
             Some("wrapper_retirement_alarm") => self.alarm_inner().await,
+            Some("maintenance_alarm") => self.alarm_inner_at(rows.request_time()).await,
             Some("seed_followup_wrapper") => {
                 rows.prepare_unenrolled_schema()
                     .map_err(|e| Error::RustError(e.to_string()))?;
@@ -1662,8 +1668,13 @@ impl EngramAccountDo {
         if let Some(crate::v3::alarms::Completion {
             response,
             incarnation,
+            started_wipe,
         }) = crate::v3::alarms::run_due(&rows, self, now).await?
         {
+            if started_wipe {
+                crate::v3::wipe::arm(self).await?;
+                return Ok(response);
+            }
             if let Some(incarnation) =
                 incarnation.filter(|_| (200..300).contains(&response.status_code()))
             {
@@ -1961,9 +1972,20 @@ impl EngramAccountDo {
         };
         match result {
             Ok(response) => {
+                let credit = if crate::credit::enabled(&self.env) {
+                    response
+                        .credit
+                        .clone()
+                        .and_then(crate::credit::Credit::decode)
+                } else {
+                    None
+                };
                 let report = self
                     .in_row_transaction(rows, move |page| {
                         let report = usage::apply_outcomes(page, &sent, &response, fields, now)?;
+                        if let Some(credit) = &credit {
+                            crate::credit::observe(page, credit, 0)?;
+                        }
                         let progressed = report.settled + report.flagged > 0;
                         let next = usage::next_drain_deadline(page, now, progressed)?;
                         usage::set_drain_deadline(page, next)?;
@@ -2243,22 +2265,22 @@ impl EngramAccountDo {
             let headers = response.headers_mut();
             #[cfg(feature = "test-hooks")]
             {
-                let prepaid = *counters
+                let named_uploads = *counters
                     .usage
-                    .prepaid_uploads
+                    .named_uploads
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 headers.set(
-                    "x-engram-test-prepaid-worker-requests",
-                    &prepaid.worker_requests.to_string(),
+                    "x-engram-test-named-upload-worker-requests",
+                    &named_uploads.worker_requests.to_string(),
                 )?;
                 headers.set(
-                    "x-engram-test-prepaid-r2-class-a",
-                    &prepaid.r2_class_a_ops.to_string(),
+                    "x-engram-test-named-upload-r2-class-a",
+                    &named_uploads.r2_class_a_ops.to_string(),
                 )?;
                 headers.set(
-                    "x-engram-test-prepaid-r2-class-b",
-                    &prepaid.r2_class_b_ops.to_string(),
+                    "x-engram-test-named-upload-r2-class-b",
+                    &named_uploads.r2_class_b_ops.to_string(),
                 )?;
             }
             headers.set(rows_sql::HEADER_ROWS_READ, &snapshot.rows_read.to_string())?;

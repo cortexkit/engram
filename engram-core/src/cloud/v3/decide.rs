@@ -398,20 +398,21 @@ fn name(
     pos: usize,
     seq: u64,
     r: &mut Registers,
-) -> Result<()> {
+) -> Result<bool> {
     let row = batches.entry(b.key).or_insert_with(|| {
         let mut b = (*b).clone();
         b.named_seq = seq;
         b
     });
-    if row.settlements[pos] == Settlement::Pending {
+    let newly_named = row.settlements[pos] == Settlement::Pending;
+    if newly_named {
         r.pending_claim_bytes = sub(r.pending_claim_bytes, row.claims[pos].wire_len)?;
         r.pending_claim_objects = sub(r.pending_claim_objects, 1)?;
         r.uploaded_bytes = add(r.uploaded_bytes, row.claims[pos].wire_len)?;
         row.settlements[pos] = Settlement::Named;
     }
     row.named_seq = seq;
-    Ok(())
+    Ok(newly_named)
 }
 
 fn finish_named_batches(batches: &mut BTreeMap<BatchKey, Batch>) {
@@ -472,6 +473,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
     let seq = event(&mut r)?;
     let mut batches = BTreeMap::new();
     let mut uploads = BTreeSet::new();
+    let mut named_uploads = 0;
     for proof in &c.uploads {
         if proof.key.domain != Domain::Publish
             || proof.key.owner != p.pub_id
@@ -488,7 +490,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
         {
             return invalid();
         }
-        name(&mut batches, b, pos, seq, &mut r)?;
+        named_uploads += u64::from(name(&mut batches, b, pos, seq, &mut r)?);
     }
     if !uploads.contains(&g.manifest) || uploads.iter().any(|id| g.full.binary_search(id).is_err())
     {
@@ -530,6 +532,10 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
         Effect::Head(g.key.device, g.manifest),
         Effect::Generation(g),
         batch_effect(s, batches.into_values().collect(), vec![])?,
+        Effect::NamedUploads {
+            count: named_uploads,
+            at: now,
+        },
     ]);
     Ok(effects)
 }
@@ -726,6 +732,7 @@ pub fn session_cas(
     let mut r = s.registers()?;
     let seq = event(&mut r)?;
     let mut batches = BTreeMap::new();
+    let mut named_uploads = 0;
     for id in &new {
         if old.binary_search(id).is_ok() {
             continue;
@@ -739,7 +746,7 @@ pub fn session_cas(
             .find(|p| p.object_id == *id)
             .ok_or(Refusal::AdditionWithoutClaim)?;
         let (b, pos) = session_upload(s, c.session_ref, cas.writer, proof, receipts, now)?;
-        name(&mut batches, b, pos, seq, &mut r)?;
+        named_uploads += u64::from(name(&mut batches, b, pos, seq, &mut r)?);
     }
     finish_named_batches(&mut batches);
     c.set_version = c.set_version.checked_add(1).ok_or(Refusal::InvalidInput)?;
@@ -748,6 +755,10 @@ pub fn session_cas(
         Effect::Container(c),
         Effect::Registers(r),
         batch_effect(s, batches.into_values().collect(), vec![])?,
+        Effect::NamedUploads {
+            count: named_uploads,
+            at: now,
+        },
     ])
 }
 

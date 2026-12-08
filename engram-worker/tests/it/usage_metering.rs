@@ -1,6 +1,6 @@
-//! Host tests of the account object's usage buffer (`src/usage_rows.rs`) and
-//! of the class A count taken from claim batches, over a real SQLite
-//! database. The ingest is simulated by building its outcome vector.
+//! Host tests of the account object's usage buffer (`src/usage_rows.rs`)
+//! over a real SQLite database. The ingest is simulated by building its
+//! outcome vector.
 
 use super::rows_sql;
 use super::sqlite::Sqlite;
@@ -207,6 +207,7 @@ fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts
         metered_since_by_resource: Default::default(),
         metered_since: None,
         watermark: None,
+        credit: None,
         outcomes: vec![
             outcome(&id("r2_class_a_ops"), "accepted", None),
             outcome(&id("r2_class_b_ops"), "duplicate", None),
@@ -246,6 +247,7 @@ fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts
         metered_since_by_resource: Default::default(),
         metered_since: None,
         watermark: None,
+        credit: None,
         outcomes: vec![outcome(&sent[0].0, "accepted", None)],
     };
     let report = usage::apply_outcomes(
@@ -272,6 +274,7 @@ fn the_watermark_advances_through_hours_whose_facts_all_settled() {
         metered_since_by_resource: Default::default(),
         metered_since: None,
         watermark: None,
+        credit: None,
         outcomes: sent
             .iter()
             .map(|(id, _)| outcome(id, "accepted", None))
@@ -471,6 +474,7 @@ fn settle_all(rows: &mut SqlRows<Sqlite>, now: u64) -> usage::OutcomeReport {
             .collect(),
         metered_since: None,
         watermark: None,
+        credit: None,
     };
     usage::apply_outcomes(rows, &sent, &response, usage::BatchFields::default(), now).unwrap()
 }
@@ -613,6 +617,7 @@ fn reply(
             .collect(),
         metered_since,
         watermark,
+        credit: None,
     };
     let report =
         usage::apply_outcomes(rows, &sent, &response, usage::BatchFields::of(&batch), now).unwrap();
@@ -701,6 +706,7 @@ fn zero_storage_can_send_empty_watermark_batches_without_requests() {
             metered_since_by_resource: Default::default(),
             outcomes: vec![],
             watermark: ack("applied", &batch.watermark_through_hour.clone().unwrap()),
+            credit: None,
             metered_since: ack("unchanged", &batch.metered_since.clone().unwrap()),
         };
         usage::apply_outcomes(

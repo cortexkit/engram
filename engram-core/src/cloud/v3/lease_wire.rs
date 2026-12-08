@@ -10,6 +10,8 @@ pub enum DeviceLeaseRequest {
     Acquire { instance_id: Hex<16> },
     #[serde(rename = "v3.device_lease_renew")]
     Renew { term: u64, instance_id: Hex<16> },
+    #[serde(rename = "v3.device_lease_release")]
+    Release { term: u64, instance_id: Hex<16> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +59,7 @@ mod tests {
         for text in [
             r#"{"operation":"v3.device_lease","instance_id":"01010101010101010101010101010101"}"#,
             r#"{"operation":"v3.device_lease_renew","term":4,"instance_id":"01010101010101010101010101010101"}"#,
+            r#"{"operation":"v3.device_lease_release","term":4,"instance_id":"01010101010101010101010101010101"}"#,
         ] {
             let value: serde_json::Value = serde_json::from_str(text).unwrap();
             let request: DeviceLeaseRequest = serde_json::from_value(value.clone()).unwrap();

@@ -263,9 +263,8 @@ pub(crate) fn handle(
 ///   head in the cloud;
 /// - the account is v3-ready and not draining, so any wipe has finished, and
 ///   `/state` names no head for this device although it published one;
-/// - the verified control chain carries a signed `BackupWipe` act this device
-///   has not recorded. Its own wipe journal records every wipe it ran or
-///   adopted, so an act already recorded clears nothing a second time.
+/// - the verified control chain carries a signed `BackupWipe` the device has
+///   not recorded, or the account status reports an unadopted credit deletion.
 ///
 /// A healthy device fails the second test: its head is in the cloud. A device
 /// that published after the wipe fails it too, which is the rule
@@ -298,6 +297,11 @@ pub(crate) fn adopt_wipe_by_another_device(
         || !cloud["calling_device_head"].is_null()
     {
         return Ok(false);
+    }
+    if let Some(at) = crate::backup_app::credit::completed_deletion(&cloud) {
+        if adopt_credit_wipe(state, store, ks, at)? {
+            return Ok(true);
+        }
     }
     let wire = match joined_act(target, ks.account_id) {
         Ok(wire) => wire,
@@ -333,6 +337,69 @@ pub(crate) fn adopt_wipe_by_another_device(
         );
     }
     Ok(adopted)
+}
+
+fn adopt_credit_wipe(
+    state: &EngramState,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    at: u64,
+) -> Result<bool, (String, String)> {
+    if store
+        .adopted_credit_wipe_at(ks.account_id)
+        .map_err(store_error)?
+        .is_some_and(|prior| prior >= at)
+    {
+        return Ok(false);
+    }
+    let adopted = state.with_session_clear(store, || {
+        let adopted = store.adopt_credit_wipe(ks.account_id, at)?;
+        if adopted {
+            session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+        }
+        Ok(adopted)
+    })?;
+    if adopted {
+        SESSION_WRITER_WAKE.notify_one();
+        let staging_removed = state.reclaim_unindexed_staging().len();
+        eprintln!("engram: adopted cloud credit deletion; cleared local backup upload state ({staging_removed} staging directories removed)");
+    }
+    Ok(adopted)
+}
+
+/// A session writer may have uploaded conversation history even if this
+/// device has no published backup head. Adopt a completed credit wipe before
+/// using those old upload records. Read again under the backup run guard so a
+/// cached status cannot clear a backup that has since published.
+pub(crate) fn adopt_credit_wipe_for_sessions(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+) -> Result<bool, (String, String)> {
+    let Some(at) = state
+        .backup_usage_cache
+        .credit
+        .latest(ks.account_id)
+        .and_then(|reading| reading.deleted)
+    else {
+        return Ok(false);
+    };
+    if store
+        .adopted_credit_wipe_at(ks.account_id)
+        .map_err(store_error)?
+        .is_some_and(|prior| prior >= at)
+    {
+        return Ok(false);
+    }
+    let _guard = RunGuard::acquire(state, RunKind::Lifecycle)?;
+    let cloud = target
+        .get_state(&ks.account_id)
+        .map_err(cloud_route_error)?;
+    match crate::backup_app::credit::completed_deletion(&cloud) {
+        Some(at) => adopt_credit_wipe(state, store, ks, at),
+        None => Ok(false),
+    }
 }
 
 /// The rank of this device's publication head on the account, or `None` when
@@ -416,6 +483,22 @@ fn act_landed(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credit_wipe_adoption_clears_the_local_head_without_a_control_act() {
+        let _kdf = crate::test_support::kdf();
+        let (path, state) = crate::test_support::publish_staleness_fixture(Some(1), 0);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        assert!(store.newest_published_generation().unwrap().is_some());
+        assert!(super::adopt_credit_wipe(&state, store, &ks, 5000).unwrap());
+        assert!(store.newest_published_generation().unwrap().is_none());
+        assert!(store.backup_wipe_journal().unwrap().is_none());
+        assert_eq!(state.enrollment().unwrap().control_head, ks.control_head);
+        assert!(!super::adopt_credit_wipe(&state, store, &ks, 5000).unwrap());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn backup_wipe_is_registered_and_refuses_before_work_without_an_enrollment() {
         let state = crate::EngramState::default();

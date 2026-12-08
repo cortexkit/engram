@@ -269,6 +269,20 @@ pub(crate) async fn finish_egress(
     }
 }
 
+async fn supervisor_stop() {
+    // The supervisor sends SIGTERM for a plain module stop, rather than a
+    // control-channel goodbye. Use the same cleanup for both on Unix.
+    #[cfg(all(unix, not(test)))]
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            terminate.recv().await;
+            return;
+        }
+        Err(error) => eprintln!("engram: cannot listen for supervisor stop: {error}"),
+    }
+    std::future::pending().await
+}
+
 async fn connect_to_subc(
     connection_file_path: &PathBuf,
 ) -> Result<Box<dyn subc_client_rs::ModuleStream>, ModuleError> {
@@ -438,6 +452,8 @@ where
         boot_recovery_allows_work(&state, result)
     };
 
+    let stop = supervisor_stop();
+    tokio::pin!(stop);
     let result = async {
         loop {
             // The read is pinned outside the select so a boot completion
@@ -447,6 +463,7 @@ where
             let frame = loop {
                 tokio::select! {
                     biased;
+                    _ = &mut stop => break Ok(None),
                     joined = &mut boot_task, if !boot_finished => {
                         boot_finished = true;
                         let allow_work = boot_outcome(joined)?;
@@ -464,7 +481,7 @@ where
                 }
             };
             let frame = frame.map_err(|e| ModuleError::Message(e.to_string()))?;
-            // Clean EOF (subc closed the connection) or a graceful goodbye.
+            // A supervisor stop, clean EOF, or graceful goodbye.
             // A recovery still running is finished first: it is rolling back
             // or reclaiming state, and a failure must still end in an error.
             let keep_serving = match frame {
@@ -498,9 +515,17 @@ where
     let verification = Arc::clone(&state.session_background.verification);
     let uploads = Arc::clone(&state.session_background.uploads);
     let budget = shutdown_budget_remaining();
-    let (verifying, uploading) = tokio::join!(
+    let release = async {
+        // In-process protocol tests share their process and the device
+        // registry with other tests; the supervised process exits here.
+        if !cfg!(test) && result.is_ok() {
+            session::device_lease::release_on_shutdown(state.store.clone(), budget).await;
+        }
+    };
+    let (verifying, uploading, ()) = tokio::join!(
         tokio::task::spawn_blocking(move || verification.stop(budget)),
         tokio::task::spawn_blocking(move || uploads.stop(budget)),
+        release,
     );
     let (verifying, uploading) = (verifying.unwrap_or(0), uploading.unwrap_or(0));
     if verifying > 0 || uploading > 0 {

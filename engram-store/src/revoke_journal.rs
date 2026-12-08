@@ -34,7 +34,7 @@ pub(crate) const SUPERSEDED_MIGRATION: Migration = Migration {
 };
 
 pub(crate) const RECOVERY_SEAL_MIGRATION: Migration = Migration {
-    version: 79,
+    version: 80,
     statements: r#"
     ALTER TABLE revoke_journal ADD COLUMN seal_format INTEGER CHECK(seal_format IN (1, 2));
     ALTER TABLE revoke_journal ADD COLUMN recovery_key_id BLOB
@@ -447,19 +447,24 @@ impl EngramStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{descriptor_at, store_dir};
+    use crate::{
+        tests::{descriptor_at, store_dir},
+        MIGRATIONS,
+    };
 
     #[test]
     fn recovery_seal_migration_preserves_legacy_rows_and_old_open() {
         let dir = store_dir();
         let descriptor = descriptor_at(&dir);
-        let first_sealing = crate::MIGRATIONS
-            .iter()
-            .position(|migration| migration.version == RECOVERY_SEAL_MIGRATION.version)
-            .unwrap();
-        let previous = &crate::MIGRATIONS[..first_sealing];
-        assert_eq!(previous.last().unwrap().version, 78);
-        let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+        assert_eq!(RECOVERY_SEAL_MIGRATION.version, 80);
+        let through_78 =
+            &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 78)];
+        let through_79 =
+            &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 79)];
+        assert_eq!(through_78.last().unwrap().version, 78);
+        assert_eq!(through_79.last().unwrap().version, 79);
+        let old = EngramStore::open_with_chain(&descriptor, through_78).unwrap();
+        assert_eq!(old.schema_head().unwrap(), 78);
         let seed = [6u8; 32];
         old.with_conn_fenced(|conn| {
             conn.execute(
@@ -476,6 +481,11 @@ mod tests {
         }).unwrap();
         drop(old);
         let new = EngramStore::open(&descriptor).unwrap();
+        let upgraded_head = new.schema_head().unwrap();
+        assert!(upgraded_head >= 80);
+        let account = [3; 16];
+        assert_eq!(new.adopted_credit_wipe_at(account).unwrap(), None);
+        assert!(new.adopt_credit_wipe(account, 7_000).unwrap());
         let mut revoke = new.revoke_journal().unwrap().unwrap();
         let mut rotation = new.rotation_wal().unwrap().unwrap();
         assert_eq!((revoke.seal_format, revoke.recovery_key_id), (None, None));
@@ -495,7 +505,9 @@ mod tests {
         assert_eq!(new.rotation_wal().unwrap(), Some(rotation));
         drop(new);
 
-        let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+        let old = EngramStore::open_with_chain(&descriptor, through_79).unwrap();
+        assert_eq!(old.schema_head().unwrap(), upgraded_head);
+        assert_eq!(old.adopted_credit_wipe_at(account).unwrap(), Some(7_000));
         old.inner.with_conn(|conn| {
             let legacy_attempts: Vec<u8> = conn.query_row(
                 "SELECT attempts FROM revoke_journal WHERE completed_decline IS NULL AND superseded=0",

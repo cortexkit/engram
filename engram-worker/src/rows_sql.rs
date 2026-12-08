@@ -8,7 +8,7 @@ pub use engram_core::cloud::rows::*;
 
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[path = "control_reader.rs"]
@@ -165,10 +165,13 @@ impl<T: Clone> Clone for Tracked<T> {
 #[derive(Debug, Default)]
 pub struct UsageTally {
     pub counted: Mutex<metering::MeterDelta>,
-    /// Upload costs attributed at admission, not operations performed by this
+    /// A successful standalone renewal extends a device deadline without
+    /// scheduling an alarm or recording durable usage.
+    pub lease_renewal_only: AtomicBool,
+    /// Upload costs attributed at commit, not operations performed by this
     /// invocation. Runtime cost tests separate them from physical calls.
     #[cfg(feature = "test-hooks")]
-    pub prepaid_uploads: Mutex<metering::MeterDelta>,
+    pub named_uploads: Mutex<metering::MeterDelta>,
     pub restore_reads: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Rows read by write statements (`INSERT ... SELECT`, `UPDATE ...
     /// WHERE`). SQLite bills them; the route counters count only rows
@@ -1227,7 +1230,7 @@ impl<B: SqlBackend> SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2CountSqlRow>(
-                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?) AND (task_key='' OR (kind<>? AND kind<>? AND kind<>?))",
+                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?,?) AND (task_key='' OR (kind<>? AND kind<>? AND kind<>? AND kind<>?))",
                 &[
                     SqlParam::Integer(MAX_SQL_INTEGER),
                     usage_rows::USAGE_DRAIN_TASK.into(),
@@ -1242,9 +1245,11 @@ impl<B: SqlBackend> SqlRows<B> {
                     task_kinds::BACKUP_WIPE_DRAIN.into(),
                     task_kinds::RETIRED_STREAM_CLEANUP.into(),
                     task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
+                    task_kinds::CREDIT_EXPIRY.into(),
                     task_kinds::PIN_SWEEP.into(),
                     task_kinds::RETIRED_STREAM_CLEANUP.into(),
                     task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
+                    task_kinds::CREDIT_EXPIRY.into(),
                 ],
             )
             .map_err(RowsError::Storage)?;

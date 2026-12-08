@@ -575,7 +575,6 @@ fn mutate<B: SqlBackend>(
             };
             let mut batch_id = [0; 16];
             getrandom::getrandom(&mut batch_id).map_err(storage_error)?;
-            let upload_count = claims.len() as u64;
             let effects = decide::claim_admission(
                 store,
                 decide::ClaimRequest {
@@ -588,16 +587,6 @@ fn mutate<B: SqlBackend>(
                 now,
             )?;
             store.apply(&effects)?;
-            // Exact claim replays return no effects; charge admitted uploads
-            // once, in the transaction that creates their claim batch.
-            if !effects.is_empty() {
-                crate::rows_sql::usage_rows::record_counts(
-                    rows,
-                    crate::metering::MeterDelta::for_uploads(upload_count),
-                    now,
-                )
-                .map_err(storage_error)?;
-            }
             let b = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
             if b.state != BatchState::Open || b.expires_at <= now {
                 return Err(Refusal::ClaimExpired);
@@ -960,6 +949,28 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     let Some((account_id, generation)) = trusted_context(req)? else {
         return crate::typed_error(403, "device_token_required");
     };
+    if let wire::Request::ClaimBatch { client_key, .. } = &envelope.request {
+        if crate::credit::enabled(&account.env) {
+            let replay = || {
+                Ok(store
+                    .batch(BatchKey {
+                        domain: Domain::Session,
+                        owner: envelope.session_ref.0,
+                        seq_key: SeqKey::ClientKey(client_key.0),
+                    })?
+                    .is_some())
+            };
+            if let Some(response) =
+                crate::credit::upload_refusal(rows, &account.env, account_id, now, replay).await?
+            {
+                return Ok(response);
+            }
+            // A wipe or purge can start while the direct credit read is pending.
+            if let Some(refused) = super::admission_refusal(rows)? {
+                return Ok(refused);
+            }
+        }
+    }
     let keys = ReceiptKeys::derive(&crate::receipt_key(&account.env)?);
     let writer = Writer {
         device,

@@ -414,12 +414,16 @@ pub(crate) fn recover_stale_publish_plan(
 
 pub(crate) fn publish_phase_error(error: (String, String)) -> (String, String) {
     let (code, detail) = error;
+    if code == crate::backup_app::credit::CHECK_UNAVAILABLE {
+        return ("unavailable".into(), detail);
+    }
     if code == "nothing_to_publish"
         || code == STAGED_GENERATION_RETIRED
         || code == "keys_out_of_date"
         || code == "staging_missing"
         || code == "stale_dedup_plan"
         || code == "stale_publication_base"
+        || code == crate::backup_app::credit::REFUSAL
         || code.ends_with("_version_mismatch")
         || code.starts_with("publish_")
     {

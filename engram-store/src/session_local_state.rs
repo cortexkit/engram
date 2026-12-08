@@ -39,6 +39,13 @@ pub struct SessionWatchFence {
 }
 
 impl EngramStore {
+    /// Cross the same writer fence as a door append after closing admission.
+    /// A caller releasing cloud authority must wait for already-authorized
+    /// transactions to finish first.
+    pub fn drain_session_appends(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|_| Ok(()))
+    }
+
     /// Omit only idle releases with no durable recovery or retention work and
     /// no handoff state to report. Keep unrecognized journals in the scan.
     pub fn session_writer_candidates(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {

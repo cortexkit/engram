@@ -416,6 +416,12 @@ pub enum Effect {
         remove: Vec<BatchKey>,
         open: BTreeSet<BatchKey>,
     },
+    /// Uploads newly named by this commit. Usage is recorded with the batch
+    /// settlements, never when the decision runs as a preflight.
+    NamedUploads {
+        count: u64,
+        at: u64,
+    },
     Generation(Generation),
     /// Displace these entries without changing the generation's closure or metadata.
     RemoveGenerationFloors {
@@ -492,6 +498,7 @@ impl MemStore {
                     }
                     next.open_batches = open;
                 }
+                Effect::NamedUploads { .. } => {}
                 Effect::Generation(g) => {
                     next.generations.insert(g.key, g);
                 }

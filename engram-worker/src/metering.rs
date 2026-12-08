@@ -170,11 +170,9 @@ impl MeterDelta {
         ]
     }
 
-    /// What one edge object PUT costs, for each upload the account object
-    /// admits: the edge checks R2 for the key (one HEAD, class B), writes it
-    /// (one PUT, class A), and served one Worker request. The edge makes no
-    /// Durable Object call on that path by design, so the account object
-    /// counts it when it admits the upload claim; see `upload_claim_count`.
+    /// Each newly named upload counts one edge Worker request, one existence
+    /// HEAD (class B), and one object PUT (class A). The edge does not call
+    /// the account object on the PUT path, so charge at commit instead.
     pub const fn for_uploads(uploads: u64) -> Self {
         Self {
             r2_class_a_ops: uploads,
@@ -580,6 +578,10 @@ pub struct IngestResponse {
     /// the acknowledgement.
     #[serde(default)]
     pub watermark: Option<BatchAck>,
+    /// Decode independently of fact acknowledgements: an older or malformed
+    /// credit payload must not strand the usage facts in this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<serde_json::Value>,
 }
 
 /// What the producer does with one fact after the ingest answered.

@@ -1,0 +1,120 @@
+use super::{
+    get_unsigned, sql_u64, wipe_backup_plane_rows, EngramStore, EngramStoreError, Migration,
+};
+use rusqlite::params;
+
+pub(super) const CREDIT_WIPE_MIGRATION: Migration = Migration {
+    version: 79,
+    statements: "
+        ALTER TABLE generation_seq_watermark ADD COLUMN adopted_credit_wipe_account BLOB
+            CHECK(length(adopted_credit_wipe_account) = 16);
+        ALTER TABLE generation_seq_watermark ADD COLUMN adopted_credit_wipe_at_ms INTEGER
+            CHECK(adopted_credit_wipe_at_ms >= 0 AND
+                (adopted_credit_wipe_at_ms IS NULL) = (adopted_credit_wipe_account IS NULL));
+    ",
+};
+
+impl EngramStore {
+    /// Record the verified signed act and clear local backup and session upload
+    /// state in one transaction. Replays and unfinished local wipes do nothing.
+    pub fn adopt_backup_wipe(
+        &self,
+        account_id: [u8; 16],
+        record_wire: &[u8],
+        result_json: &str,
+    ) -> Result<bool, EngramStoreError> {
+        if record_wire.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "an adopted backup wipe needs its signed act".into(),
+            ));
+        }
+        self.adopt_wipe(|conn| conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,result_json) VALUES(1,?1,?2,'complete',?3) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase='complete',result_json=excluded.result_json WHERE backup_wipe_journal.phase='complete' AND backup_wipe_journal.record_wire<>excluded.record_wire", params![account_id, record_wire, result_json]))
+    }
+
+    pub fn adopted_credit_wipe_at(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            use rusqlite::OptionalExtension;
+            conn
+                .query_row(
+                    "SELECT adopted_credit_wipe_at_ms FROM generation_seq_watermark WHERE id=1 AND adopted_credit_wipe_account=?",
+                    [account_id],
+                    |row| get_unsigned(row, 0),
+                )
+                .optional()
+        })
+    }
+
+    /// Adopt authenticated credit-deletion evidence without putting it into the
+    /// signed-act journal. Clear only when advancing this account's marker.
+    pub fn adopt_credit_wipe(
+        &self,
+        account_id: [u8; 16],
+        deleted_at_ms: u64,
+    ) -> Result<bool, EngramStoreError> {
+        let deleted_at_ms = sql_u64(deleted_at_ms)?;
+        self.adopt_wipe(|conn| conn.execute(
+            "UPDATE generation_seq_watermark SET adopted_credit_wipe_account=?1,adopted_credit_wipe_at_ms=?2
+             WHERE id=1 AND NOT EXISTS(SELECT 1 FROM backup_wipe_journal WHERE phase<>'complete')
+             AND (adopted_credit_wipe_account IS NOT ?1 OR adopted_credit_wipe_at_ms<?2)",
+            params![account_id, deleted_at_ms],
+        ))
+    }
+
+    fn adopt_wipe(
+        &self,
+        record: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize>,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let changed = record(conn)? == 1;
+            if changed {
+                wipe_backup_plane_rows(conn)?;
+            }
+            Ok(changed)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credit_wipe_marker_is_idempotent_and_previous_store_still_opens() {
+        let directory = crate::tests::store_dir();
+        let descriptor = crate::tests::descriptor_at(&directory);
+        let account = [3; 16];
+        let store = EngramStore::open(&descriptor).unwrap();
+        assert!(store
+            .adopt_backup_wipe(account, b"signed-record", "{}")
+            .unwrap());
+        assert!(store.adopt_credit_wipe(account, 7_000).unwrap());
+        assert!(!store.adopt_credit_wipe(account, 7_000).unwrap());
+        assert!(!store.adopt_credit_wipe(account, 6_999).unwrap());
+        assert_eq!(store.adopted_credit_wipe_at(account).unwrap(), Some(7_000));
+        drop(store);
+
+        let prior_chain = &crate::MIGRATIONS[..crate::MIGRATIONS
+            .iter()
+            .position(|migration| migration.version == CREDIT_WIPE_MIGRATION.version)
+            .unwrap()];
+        let old = EngramStore::open_with_chain(&descriptor, prior_chain).unwrap();
+        let journal = old.backup_wipe_journal().unwrap().unwrap();
+        assert_eq!(journal.record_wire, b"signed-record");
+        assert_eq!(journal.phase, "complete");
+        assert_eq!(old.generation_stats().unwrap().last_publish_unix, None);
+        assert!(old
+            .adopt_backup_wipe(account, b"next-signed-record", "{}")
+            .unwrap());
+        drop(old);
+        let current = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            current.adopted_credit_wipe_at(account).unwrap(),
+            Some(7_000)
+        );
+        drop(current);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

@@ -1927,8 +1927,13 @@ impl EngramState {
         // latch, until this write existed, still reported the PREVIOUS
         // attempt's outcome for its whole duration.
         note_capture_phase(store, "publishing");
+        let mut credit_pause = None;
         let cloud_result = match self.publish_generation(params, &generation) {
             Ok(result) => result,
+            Err((code, sentence)) if code == crate::backup_app::credit::PAUSED => {
+                credit_pause = Some(sentence);
+                None
+            }
             Err((code, _))
                 if code == "stale_publication_base"
                     && params["stalePublicationBaseRetry"].as_bool() != Some(true) =>
@@ -2075,7 +2080,9 @@ impl EngramState {
             "skipped": skipped,
             "pageDb": page_db,
             "filetree": filetree,
-            "detail": if published {
+            "detail": if let Some(sentence) = &credit_pause {
+                sentence.as_str()
+            } else if published {
                 "captured, committed, and published to the cloud plane"
             } else if params["captureOnly"].as_bool() == Some(true) {
                 "captured + committed locally; captureOnly skipped publication"

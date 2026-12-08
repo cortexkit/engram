@@ -2823,7 +2823,9 @@ pub(crate) fn v3_verification_after_expiry(foreign_holder: bool) {
     let union = store.session_protected_union(session).unwrap();
     let uploaded = store.writer_uploaded_through(session).unwrap();
     let runtime = target.session_runtime(ks.account_id).unwrap();
-    let future = session_wall_now_ms() + 120_000;
+    let future = target.session_status(ks.account_id, session).unwrap()["expiryDoMs"]
+        .as_u64()
+        .unwrap();
     let jwt = params["accountJwt"].as_str().unwrap().to_owned();
     let url = target.base_url.clone();
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -3217,15 +3219,13 @@ pub(crate) fn run_takeover_with_speculative_union(with_active_speculative: bool)
         store.session_root(marker).unwrap().unwrap().token_seq,
         confirmed.body.token_seq
     );
-    assert_eq!(
-        target.session_status(ks.account_id, marker).unwrap()["tokenSeq"],
-        confirmed.body.token_seq
-    );
+    let remote = target.session_status(ks.account_id, marker).unwrap();
+    assert_eq!(remote["tokenSeq"], confirmed.body.token_seq);
 
-    // Release fences the old term without relying on a wall-clock sleep.
-    // Seed the LocalOnly/Expired state that renewal readback records after
-    // sleep, then use the real expired-lease acquisition and verifier.
-    cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(session_wall_now_ms() + 120_000)));
+    // Advance the test clock to the grant's expiry and model the LocalOnly
+    // state renewal readback would record, then run acquisition and verification.
+    let expiry = remote["expiryDoMs"].as_u64().unwrap();
+    cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(expiry)));
     target
         .session_runtime(ks.account_id)
         .unwrap()

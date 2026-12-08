@@ -110,6 +110,7 @@ fn changes_audited_rows(effect: &Effect) -> bool {
     match effect {
         Effect::Reservation(_) | Effect::Batches { .. } => true,
         Effect::Registers(_)
+        | Effect::NamedUploads { .. }
         | Effect::Generation(_)
         | Effect::RemoveGenerationFloors { .. }
         | Effect::Head(_, _)
@@ -1307,6 +1308,13 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             let mut uncharged = BTreeMap::new();
             for effect in effects {
                 match effect {
+                    Effect::NamedUploads { count, at } => {
+                        crate::rows_sql::usage_rows::record_counts(
+                            self.rows,
+                            crate::metering::MeterDelta::for_uploads(*count),
+                            *at,
+                        ).map_err(storage_error)?;
+                    }
                     Effect::Candidate(_)|Effect::RemoveCandidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates=>{}
                     Effect::RemoveGenerationFloors { .. } => {} // Already applied to entry floors.
                     Effect::Uncharged(id, at) => { uncharged.insert(*id, Some(*at)); }
@@ -1462,7 +1470,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 self.exec("INSERT INTO v3_deletion_batches(epoch,seq,batch_id,state,members,bytes,decremented,deleted_at) VALUES(?,0,?,?,?,?,?,?) ON CONFLICT(epoch,seq) DO UPDATE SET batch_id=excluded.batch_id,state=excluded.state,members=excluded.members,bytes=excluded.bytes,decremented=excluded.decremented,deleted_at=excluded.deleted_at",&[blob(d.batch_id),blob(d.batch_id),SqlParam::Integer(match d.state{DeleteState::Claimed=>0,DeleteState::IntentWritten=>1,DeleteState::Deleted=>2}),blob(payload),number(bytes)?,SqlParam::Integer(i64::from(d.decremented)),d.deleted_at.map_or(Ok(SqlParam::Null),number)?])
             }
             Effect::RemoveDeletion(id)=>self.delete_records("v3_deletion_batches","members","epoch=? AND seq=0",&[blob(id)]),
-            Effect::RemoveGenerationFloors {..}|Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)|Effect::MarkReset|Effect::MarkChunk {..}|Effect::MarkStored {..}=>unreachable!("coalesced effects are handled by apply"),
+            Effect::NamedUploads {..}|Effect::RemoveGenerationFloors {..}|Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)|Effect::MarkReset|Effect::MarkChunk {..}|Effect::MarkStored {..}=>unreachable!("handled by apply"),
         }
     }
 }
@@ -1664,6 +1672,41 @@ mod snapshot_tests {
     use engram_core::cloud::v3::decide::{self, ClaimRequest};
     use engram_core::envelope::ObjectType;
     use std::sync::Arc;
+
+    #[test]
+    fn named_upload_costs_roll_back_and_use_the_commit_hour() {
+        use crate::metering::HOUR_MS;
+
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("upload-costs".into()))),
+        ))
+        .with_request_time(HOUR_MS as u64 - 10);
+        let store = SqlStore::new(&rows).unwrap();
+        let named = [Effect::NamedUploads {
+            count: 2,
+            at: HOUR_MS as u64 + 10,
+        }];
+        let result = store.transaction(|| {
+            store.apply(&named)?;
+            Err::<(), _>(Refusal::InvalidInput)
+        });
+        assert_eq!(result, Err(Refusal::InvalidInput));
+        store.apply(&named).unwrap();
+
+        let counts = store
+            .query::<serde_json::Value>(
+                "SELECT hour,r2_class_a_ops,r2_class_b_ops,worker_requests FROM v2_usage_open",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            counts,
+            [
+                serde_json::json!({"hour":HOUR_MS,"r2_class_a_ops":2,"r2_class_b_ops":2,"worker_requests":2})
+            ]
+        );
+    }
 
     #[test]
     fn baseline_account_sized_mark_and_purge_structures() {

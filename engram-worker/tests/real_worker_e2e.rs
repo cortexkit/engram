@@ -5,6 +5,8 @@ use engram_worker_harness as real_worker;
 #[allow(dead_code, unused_imports)]
 mod metering;
 
+#[path = "support/credit_runtime.rs"]
+mod credit_runtime;
 #[path = "support/retired_routes.rs"]
 mod retired_routes;
 #[path = "support/v3_fixture.rs"]
@@ -503,6 +505,7 @@ fn main() -> ExitCode {
             .iter()
             .map(|(name, scenario, _)| trial(name, Arc::clone(&fixture), *scenario)),
     );
+    trials.extend(credit_runtime::trials());
     libtest_mimic::run(&arguments, trials).exit_code()
 }
 
@@ -3601,7 +3604,7 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
             "deterministic factId",
         )?;
     }
-    // Two admitted uploads account for two PUTs and two existence HEADs;
+    // Two committed uploads account for two PUTs and two existence HEADs;
     // v3 additionally writes one generation mirror and serves two pinned GETs.
     assert_equal(
         total(&events, "r2_class_a_ops")?,
@@ -4415,7 +4418,7 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
             .map_err(|e| e.to_string())?
             .expires_at,
         ),
-        Some(clock + 60_000),
+        Some(clock + 300_000),
         "test clock reached the account object",
     )?;
     let RuntimeAvailability::Available(wrangler) = runtime_availability() else {

@@ -71,7 +71,7 @@ internal code, such as `storage_ceiling_exceeded` or `batch_floor`.
 |---|---|---|---|---|
 | `429` | `batch_floor` with positive integer `retryAfterDoMs` | `BatchFloor { retry_after_do_ms }` | Preserve the pending claim and persist a retry deadline across restart; wait at most 30 seconds before re-observing. A successful retry resets the debounce to 250 ms. | `unavailable` |
 | `409` | `device_lease_not_active` | `DeviceLeaseNotActive` | Acquire the device lease and bind the container in its current term before any local write. | `lease_acquiring` |
-| `409` | `device_lease_other_instance` | `DeviceLeaseOtherInstance` | Wait for the other daemon instance's lease to lapse, then acquire and bind. A restart within the 60-second device lease does not authorize two instances. | `lease_acquiring` |
+| `409` | `device_lease_other_instance` | `DeviceLeaseOtherInstance` | Wait for the other daemon instance's lease to lapse, then acquire and bind. A restart within the five-minute device lease does not authorize two instances. | `lease_acquiring` |
 | `409` | `container_not_bound` | `ContainerNotBound` | Complete `container_bind` before admitting bytes or claiming/CASing; claim and CAS never create a container. A bind in progress also answers `lease_acquiring`. | `lease_acquiring` |
 | `409` | `taken_over` | `TakenOver` | Verify the takeover (read the container's cloud head and history and check they extend what this device holds) before making the local lease writable; if another device holds the container, stop this writer and use that holder or arrange handoff. | `lease_held_elsewhere` |
 | `409` | `container_handed_off` | `ContainerHandedOff` | Keep the container non-writable here and continue on the receiver. | `container_handed_off` |
@@ -1031,12 +1031,25 @@ trim and checkpoint request an immediate cycle; a remaining backlog starts
 another cycle without waiting five minutes.
 
 Device-lease renewal runs independently of the capture/publication guard and
-session upload lock. It renews the shared 60-second device lease while any
-container is busy, using server lease timing rather than replaying the control
-chain or checking every protected object. Slow uploads run in a separate job.
-With no busy container it sends no renewal; an idle released container makes no
-cloud requests. The next acquisition advances the device term and requires a
-container bind before writes.
+session upload lock. While any container is busy, the daemon renews the
+shared five-minute device lease every two minutes unless session traffic has
+already extended it. It schedules from the server's granted lifetime: a
+legacy Worker issues a one-minute grant, renewed every twenty seconds. Older
+daemons can still use the same acquire and renew messages and keep their
+shorter local schedule. The server alone decides when a holder's lease has
+expired; the waiting device's own grant length does not affect that decision.
+Do not roll the Worker back while live five-minute grants may still be cached:
+an older Worker can shorten an already-issued grant on ordinary session traffic
+without reporting the new deadline to its holder.
+
+Slow uploads run in a separate job. With no busy container the daemon sends
+no renewal; an idle released container makes no cloud requests. At orderly
+shutdown the daemon closes local admission and makes a bounded, best-effort
+`v3.device_lease_release` with its exact term and instance. The Worker expires
+that grant without deleting the device row or releasing individual bindings.
+A crash or failed release can leave the grant live until its original expiry.
+The next acquisition advances the device term and requires a container bind
+before writes.
 
 ## Plane-3 retention formats and replay
 

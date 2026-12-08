@@ -1,4 +1,6 @@
-use super::{exchange, hex, AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
+use super::{
+    exchange, hex, retrying, AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS,
+};
 use crate::session::device_lease;
 
 #[cfg(test)]
@@ -11,6 +13,65 @@ impl CloudTarget {
 }
 
 impl CloudTarget {
+    /// Retry the original request, including its expected head and lease term.
+    /// On a lost session compare-and-swap reply, the caller reads the head to
+    /// find out whether the change landed before attempting another write.
+    pub(crate) fn v3_session_request(
+        &self,
+        account: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, CloudError> {
+        if body["operation"] == "v3.session_cas" {
+            return self
+                .session_once(account, body)
+                .map_err(AttemptError::into_cloud_error);
+        }
+        let claims = body["operation"] == "v3.session_claim_batch";
+        if claims {
+            self.admit_credit_upload(account)?;
+        }
+        let result = retrying("v3 session request", || self.session_once(account, body));
+        if claims {
+            self.observe_credit_upload(account, &result);
+        }
+        result
+    }
+
+    pub(crate) fn release_device_lease_once(
+        &self,
+        account: [u8; 16],
+        device: [u8; 16],
+        term: u64,
+        instance: [u8; 16],
+        deadline: std::time::Instant,
+    ) {
+        use engram_core::cloud::v3::{lease_wire::DeviceLeaseRequest, session::Hex};
+        // Use the bearer for this exact lease owner. A reused target can now
+        // hold a different account's credentials, and minting or syncing at
+        // shutdown would compete with the release for the remaining budget.
+        let Some(bearer) = self.token.lock().ok().and_then(|state| {
+            state
+                .as_ref()
+                .filter(|state| {
+                    state.credentials.account_id == account
+                        && state.credentials.device_pseudonym == device
+                        && state.exp_unix > super::now_ms() / 1000
+                })
+                .map(|state| state.token.clone())
+        }) else {
+            return;
+        };
+        let wire = serde_json::to_vec(&DeviceLeaseRequest::Release {
+            term,
+            instance_id: Hex(instance),
+        })
+        .expect("device lease release serializes");
+        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        if !timeout.is_zero() {
+            let _ = exchange(self.session_http_request(account, device, bearer, wire, timeout));
+        }
+    }
+
     pub(super) fn session_once(
         &self,
         account_id: [u8; 16],
@@ -43,14 +104,7 @@ impl CloudTarget {
         let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
         let bearer = self.bearer()?;
         let timeout = timeout()?;
-        let request = self
-            .client()
-            .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
-            .timeout(timeout)
-            .bearer_auth(bearer)
-            .header("content-type", "application/json")
-            .header("x-engram-device-pseudonym", hex(&pseudonym))
-            .body(wire);
+        let request = self.session_http_request(account_id, pseudonym, bearer, wire, timeout);
         #[cfg(test)]
         let request = super::SESSION_TEST_NOW_MS.with(|clock| match clock.get() {
             Some(now) => request.header("x-engram-test-now-ms", now.to_string()),
@@ -85,5 +139,22 @@ impl CloudTarget {
         }
         serde_json::from_slice(&reply.body)
             .map_err(|error| CloudError::Http(format!("bad session response: {error}")).into())
+    }
+
+    fn session_http_request(
+        &self,
+        account: [u8; 16],
+        device: [u8; 16],
+        bearer: String,
+        wire: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> reqwest::blocking::RequestBuilder {
+        self.client()
+            .post(format!("{}/a/{}/session", self.base_url, hex(&account)))
+            .timeout(timeout)
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&device))
+            .body(wire)
     }
 }

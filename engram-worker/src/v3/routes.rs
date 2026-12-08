@@ -32,6 +32,7 @@ pub enum Route {
     Generations,
     DeviceLease,
     DeviceLeaseRenew,
+    DeviceLeaseRelease,
     ContainerBind,
     ContainerRelease,
     ContainerTake,
@@ -67,6 +68,7 @@ pub(crate) const fn readiness_refusal(route: Route, ready: bool) -> Option<&'sta
         | Route::Generations
         | Route::DeviceLease
         | Route::DeviceLeaseRenew
+        | Route::DeviceLeaseRelease
         | Route::ContainerBind
         | Route::ContainerRelease
         | Route::ContainerTake
@@ -119,6 +121,7 @@ impl Route {
         Self::Generations,
         Self::DeviceLease,
         Self::DeviceLeaseRenew,
+        Self::DeviceLeaseRelease,
         Self::ContainerBind,
         Self::ContainerRelease,
         Self::ContainerTake,
@@ -153,6 +156,7 @@ impl Route {
             Self::Generations => ("generations", ""),
             Self::DeviceLease => ("session", "v3.device_lease"),
             Self::DeviceLeaseRenew => ("session", "v3.device_lease_renew"),
+            Self::DeviceLeaseRelease => ("session", "v3.device_lease_release"),
             Self::ContainerBind => ("session", "v3.container_bind"),
             Self::ContainerRelease => ("session", "v3.container_release"),
             Self::ContainerTake => ("session", "v3.container_take"),
@@ -205,6 +209,7 @@ impl Route {
             | Self::Generations
             | Self::DeviceLease
             | Self::DeviceLeaseRenew
+            | Self::DeviceLeaseRelease
             | Self::ContainerBind
             | Self::ContainerRelease
             | Self::ContainerTake
@@ -234,6 +239,7 @@ impl Route {
             | Self::PinRelease
             | Self::DeviceLease
             | Self::DeviceLeaseRenew
+            | Self::DeviceLeaseRelease
             | Self::ContainerBind
             | Self::ContainerRelease
             | Self::ContainerTake
@@ -291,6 +297,7 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         Route::Commit | Route::SessionCas | Route::PinSet | Route::PinRenew => ReferenceKind::Event,
         Route::DeviceLease
         | Route::DeviceLeaseRenew
+        | Route::DeviceLeaseRelease
         | Route::ContainerBind
         | Route::ContainerRelease
         | Route::ContainerTake

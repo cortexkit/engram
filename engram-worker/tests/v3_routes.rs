@@ -24,6 +24,11 @@ const FIXTURE: &[(&str, &str, ReferenceKind)] = &[
         "v3.device_lease_renew",
         ReferenceKind::BindingOnly,
     ),
+    (
+        "session",
+        "v3.device_lease_release",
+        ReferenceKind::BindingOnly,
+    ),
     ("session", "v3.container_bind", ReferenceKind::BindingOnly),
     (
         "session",

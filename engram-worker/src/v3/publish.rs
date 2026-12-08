@@ -454,6 +454,29 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Ok(e) => e,
         Err(_) => return crate::typed_error(400, "invalid_request"),
     };
+    if matches!(
+        &envelope.request,
+        PublishRequest::Reserve { .. } | PublishRequest::ClaimBatch { .. }
+    ) {
+        let replay = || match &envelope.request {
+            PublishRequest::Reserve { pub_id, .. } => Ok(store.reservation(pub_id.0)?.is_some()),
+            PublishRequest::ClaimBatch {
+                pub_id, batch_seq, ..
+            } => Ok(store
+                .batch(BatchKey {
+                    domain: Domain::Publish,
+                    owner: pub_id.0,
+                    seq_key: SeqKey::BatchSeq(*batch_seq),
+                })?
+                .is_some()),
+            _ => Ok(false),
+        };
+        if let Some(response) =
+            crate::credit::upload_refusal(rows, &account.env, account_id, now, replay).await?
+        {
+            return Ok(response);
+        }
+    }
     match envelope.request {
         PublishRequest::Reserve {
             pub_id,
@@ -499,7 +522,6 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             };
             let mut batch_id = [0; 16];
             getrandom::getrandom(&mut batch_id).map_err(corrupt)?;
-            let upload_count = claims.len() as u64;
             let effects = decide::claim_admission(
                 &store,
                 ClaimRequest {
@@ -512,16 +534,6 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 now,
             )?;
             store.apply(&effects)?;
-            // Exact claim replays return no effects; charge admitted uploads
-            // once, in the transaction that creates their claim batch.
-            if !effects.is_empty() {
-                crate::rows_sql::usage_rows::record_counts(
-                    rows,
-                    crate::metering::MeterDelta::for_uploads(upload_count),
-                    now,
-                )
-                .map_err(corrupt)?;
-            }
             super::settlement::arm(rows, now).map_err(corrupt)?;
             let batch = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
             let context = ReceiptContext::from_verified_account(account_id, generation);
