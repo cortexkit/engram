@@ -1,5 +1,6 @@
 use super::*;
 use crate::typed_error;
+use engram_core::control::{record_from_bytes, ControlRecord};
 use engram_core::device_name::{DeviceNameRecord, MAX_SEALED_LEN, MIN_SEALED_LEN};
 use rows_sql::{AccountRows, Effect, RowsError};
 use serde::Deserialize;
@@ -17,6 +18,13 @@ enum RosterRequest {
         record: Vec<u8>,
         devices: Vec<[u8; 16]>,
     },
+}
+
+impl RosterRequest {
+    fn decode_record(&self) -> Option<ControlRecord> {
+        let Self::ControlHeadCas { record, .. } = self;
+        record_from_bytes(record)
+    }
 }
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
@@ -50,18 +58,56 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_roster_request")),
     };
+    let candidate = request.decode_record();
+    let copy = match candidate.as_ref().map(|record| &record.body) {
+        Some(RecordBody::RecoveryRenew {
+            new_wrapper_locator,
+            new_wrapper_ct_hash,
+            wrapper_epoch,
+            ..
+        }) => Some(
+            check_renewal_copy(
+                rows,
+                account_do,
+                &req.path(),
+                new_wrapper_locator,
+                new_wrapper_ct_hash,
+                *wrapper_epoch,
+            )
+            .await,
+        ),
+        _ => None,
+    };
     let cache = std::rc::Rc::clone(&account_do.verified_fold);
     Some(
         match account_do
             .in_row_transaction(rows, move |page| {
                 require_enrolled(&*page, &caller)?;
-                let (effects, bindings) = roster_effects_cached(&*page, request, Some(&cache))?;
+                let (effects, bindings) =
+                    roster_effects_cached(&*page, request, candidate, Some(&cache))?;
+                if let Some(copy) = copy {
+                    let devices = page.devices_below_control_reader(
+                        rows_sql::control_reader::RECOVERY_RENEW_CONTROL_READER,
+                    )?;
+                    if !devices.is_empty() {
+                        return Ok(devices);
+                    }
+                    copy?;
+                }
                 page.apply(&effects)?;
-                page.replace_roster_bindings(&bindings)
+                page.replace_roster_bindings(&bindings)?;
+                Ok(Vec::new())
             })
             .await
         {
-            Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Ok(devices) if devices.is_empty() => {
+                Response::from_json(&serde_json::json!({"applied": true}))
+            }
+            Ok(devices) => Response::from_json(&serde_json::json!({
+                "code": "readers_not_ready",
+                "detail": {"computers": devices.iter().map(|id| hex(id)).collect::<Vec<_>>()},
+            }))
+            .map(|response| response.with_status(409)),
             Err(RowsError::Conflict(code)) if code == RECORD_KIND_NOT_ALLOWED => {
                 typed_error(403, &code)
             }
@@ -70,6 +116,55 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Err(error) => crate::internal_error("roster", &error),
         },
     )
+}
+
+async fn check_renewal_copy<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    path: &str,
+    locator: &[u8; 32],
+    hash: &[u8; 32],
+    epoch: u32,
+) -> rows_sql::R<()> {
+    let missing = || RowsError::Conflict("wrapper_missing".into());
+    let mismatch = || RowsError::Conflict("wrapper_hash_mismatch".into());
+    let storage_error = |error: worker::Error| RowsError::Storage(error.to_string());
+    // The account dispatcher holds the wrapper-writer lock until the append
+    // commits. A bound row alone cannot prove the replacement bytes exist.
+    let row = rows.wrapper(locator)?.ok_or_else(missing)?;
+    if row.wire_b3 != *hash {
+        return Err(mismatch());
+    }
+    let account = path.split('/').nth(2).unwrap_or_default();
+    let key = crate::wrapper_routes::key(account, &hex(locator));
+    let bucket = account_do
+        .env
+        .bucket("ENGRAM_OBJECTS")
+        .map_err(storage_error)?;
+    rows.counting()
+        .counters()
+        .add_usage(crate::metering::MeterDelta {
+            r2_class_b_ops: 1,
+            ..Default::default()
+        });
+    let object = bucket
+        .get(key)
+        .execute()
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(missing)?;
+    if object.size() != row.wire_len {
+        return Err(mismatch());
+    }
+    let body = object.body().ok_or_else(missing)?;
+    let wire = body.bytes().await.map_err(storage_error)?;
+    if blake3::hash(&wire).as_bytes() != hash {
+        return Err(mismatch());
+    }
+    if crate::wrapper_routes::format_2_epoch(&wire) != Some(epoch) {
+        return Err(RowsError::Conflict("wrapper_frame_mismatch".into()));
+    }
+    Ok(())
 }
 
 async fn put_device_name<B: rows_sql::SqlBackend + 'static>(
@@ -115,11 +210,13 @@ fn roster_effects(
     rows: &impl AccountRows,
     request: RosterRequest,
 ) -> std::result::Result<(Vec<Effect>, Vec<rows_sql::RosterKeyBinding>), RowsError> {
-    roster_effects_cached(rows, request, None)
+    let candidate = request.decode_record();
+    roster_effects_cached(rows, request, candidate, None)
 }
 fn roster_effects_cached(
     rows: &impl AccountRows,
     request: RosterRequest,
+    candidate: Option<ControlRecord>,
     cache: Option<&VerifiedFoldCache>,
 ) -> std::result::Result<(Vec<Effect>, Vec<rows_sql::RosterKeyBinding>), RowsError> {
     match request {
@@ -133,7 +230,7 @@ fn roster_effects_cached(
             if rows.control_head()? != expected_head {
                 return Err(RowsError::Conflict("control_head_mismatch".into()));
             }
-            let candidate = engram_core::control::record_from_bytes(&record)
+            let candidate = candidate
                 .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
             crate::bounded_sql_integer(candidate.seq)
                 .map_err(|code| RowsError::InvalidInput(code.into()))?;
@@ -141,17 +238,14 @@ fn roster_effects_cached(
                 RecordBody::RosterAdd { .. }
                 | RecordBody::RosterRevoke { .. }
                 | RecordBody::KeyRotate { .. }
-                | RecordBody::RosterRekey { .. } => {}
+                | RecordBody::RosterRekey { .. }
+                | RecordBody::RecoveryRenew { .. } => {}
                 // Genesis cannot extend an enrolled roster. Keep the existing
                 // sequence and fold checks for its refusal.
                 RecordBody::Genesis { .. } => {}
                 // A valid recovery signature does not replace the account JWT
                 // required by /recovery.
-                // Renewal requires verifying the replacement recovery wrapper
-                // and ensuring all roster devices can read the control record.
-                RecordBody::RecoveryReset { .. }
-                | RecordBody::GcPlan { .. }
-                | RecordBody::RecoveryRenew { .. } => {
+                RecordBody::RecoveryReset { .. } | RecordBody::GcPlan { .. } => {
                     return Err(RowsError::Conflict(RECORD_KIND_NOT_ALLOWED.into()));
                 }
                 // The lifecycle route applies the signed effect atomically

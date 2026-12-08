@@ -816,6 +816,10 @@ fn chain_wrapper(body: engram_core::control::RecordBody) -> Option<[u8; 32]> {
         RecordBody::KeyRotate {
             new_wrapper_locator,
             ..
+        }
+        | RecordBody::RecoveryRenew {
+            new_wrapper_locator,
+            ..
         } => Some(new_wrapper_locator),
         _ => None,
     }
@@ -1823,17 +1827,21 @@ impl<B: SqlBackend> SqlRows<B> {
                     engram_core::control::RecordBody::KeyRotate {
                         new_wrapper_locator,
                         ..
+                    }
+                    | engram_core::control::RecordBody::RecoveryRenew {
+                        new_wrapper_locator,
+                        ..
                     },
                 ..
             }) = engram_core::control::record_from_bytes(&row.wire)
             {
-                self.retire_rotated_wrappers(row.seq, new_wrapper_locator)?;
+                self.retire_superseded_wrappers(row.seq, new_wrapper_locator)?;
             }
         }
         Ok(())
     }
 
-    fn retire_rotated_wrappers(&self, seq: u64, current: [u8; 32]) -> R<()> {
+    fn retire_superseded_wrappers(&self, seq: u64, current: [u8; 32]) -> R<()> {
         self.ack_wrapper_deletes(&[current])?;
         let owned = self
             .counting
@@ -1850,7 +1858,7 @@ impl<B: SqlBackend> SqlRows<B> {
             }
         }
         if !older.is_empty() {
-            // A live rotation must retire even the old locators that the
+            // A live replacement must retire even the old locators that the
             // background scan has not reached yet. The chain and owned set
             // are both capped; ordinary roster appends never replay here.
             let named = stored_control_chain(self)?

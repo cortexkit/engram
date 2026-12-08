@@ -13,13 +13,12 @@ const ENROLLED_WRAPPERS: u64 = 64;
 /// control head.
 const WRAPPER_SIGNATURE_REQUIRED: &str = "wrapper_signature_required";
 
-/// `rotation_epochs` is `Some((requested, committed))` for a roster device's
-/// signed upload and `None` for an unsigned account sign-in upload.
+/// `signed_epoch_allowed` is `None` for an unsigned account sign-in upload.
 fn wrapper_effects(
     rows: &impl AccountRows,
     account: &str,
     row: &WrapperRow,
-    rotation_epochs: Option<(u64, u32)>,
+    signed_epoch_allowed: Option<bool>,
 ) -> rows_sql::R<Vec<Effect>> {
     let mut registers = rows.registers()?;
     if registers.purging {
@@ -33,7 +32,7 @@ fn wrapper_effects(
     // revoke or key rotation for good. A byte-identical repeat of the
     // bootstrap upload is refused too; the daemon never sends one after
     // genesis.
-    if enrolled && rotation_epochs.is_none() {
+    if enrolled && signed_epoch_allowed.is_none() {
         return Err(RowsError::Conflict(WRAPPER_SIGNATURE_REQUIRED.into()));
     }
     if let Some(existing) = rows.wrapper(&row.locator)? {
@@ -47,7 +46,7 @@ fn wrapper_effects(
             ))
         };
     }
-    if rotation_epochs.is_some_and(|(requested, committed)| requested != u64::from(committed) + 1) {
+    if signed_epoch_allowed == Some(false) {
         return Err(RowsError::Conflict("wrapper_epoch_mismatch".into()));
     }
     let (count, _) = rows.wrapper_totals()?;
@@ -81,6 +80,13 @@ fn wrapper_effects(
         effects.push(Effect::UpdateRegisters(registers));
     }
     Ok(effects)
+}
+
+fn upload_epoch_allowed(format_2_epoch: Option<u32>, requested: u64, current: u32) -> bool {
+    // Rotation keeps the existing next-epoch admission. A new copy at the
+    // current epoch is only for renewal and must say so in its format-2 frame.
+    requested == u64::from(current) + 1
+        || (requested == u64::from(current) && format_2_epoch == Some(current))
 }
 
 fn active_signing_key(
@@ -154,7 +160,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         .unwrap_or_default()
         .to_owned();
     let mut authorization = None;
-    let mut rotation_epochs = None;
+    let mut signed_epoch_allowed = None;
     if let Some(device) = signed_device {
         let Some(device) = crate::decode_hex::<16>(&device) else {
             return typed_error(400, "malformed_wrapper_binding");
@@ -186,10 +192,15 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         }) {
             return typed_error(403, "wrapper_signature_invalid");
         }
-        authorization = Some((device, pubkey, headers.epoch));
-        rotation_epochs = Some((headers.epoch, roster.key_epoch));
+        let frame_epoch = wrapper_routes::format_2_epoch(&body);
+        authorization = Some((device, pubkey, headers.epoch, frame_epoch));
+        signed_epoch_allowed = Some(upload_epoch_allowed(
+            frame_epoch,
+            headers.epoch,
+            roster.key_epoch,
+        ));
     }
-    if let Err(error) = wrapper_effects(rows, &account, &row, rotation_epochs) {
+    if let Err(error) = wrapper_effects(rows, &account, &row, signed_epoch_allowed) {
         return wrapper_error(error);
     }
     let key = wrapper_routes::key(&account, &hex(&locator));
@@ -248,17 +259,18 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     let cache = std::rc::Rc::clone(&account_do.verified_fold);
     let committed = account_do
         .in_ownership_transaction(rows, move |page| {
-            let epochs = if let Some((device, signed_by, epoch)) = authorization {
-                let fold = verified_fold(&*page, Some(&cache))?;
-                let roster = fold.state();
-                if active_signing_key(roster, &device)? != signed_by {
-                    return Err(RowsError::Conflict("wrapper_signature_invalid".into()));
-                }
-                Some((epoch, roster.key_epoch))
-            } else {
-                None
-            };
-            let effects = wrapper_effects(&*page, &account, &row, epochs)?;
+            let signed_epoch_allowed =
+                if let Some((device, signed_by, epoch, frame_epoch)) = authorization {
+                    let fold = verified_fold(&*page, Some(&cache))?;
+                    let roster = fold.state();
+                    if active_signing_key(roster, &device)? != signed_by {
+                        return Err(RowsError::Conflict("wrapper_signature_invalid".into()));
+                    }
+                    Some(upload_epoch_allowed(frame_epoch, epoch, roster.key_epoch))
+                } else {
+                    None
+                };
+            let effects = wrapper_effects(&*page, &account, &row, signed_epoch_allowed)?;
             page.apply(&effects)?;
             // A new binding can reuse a locator whose old ownership was
             // retired. The writer lock keeps an R2 delete from racing it.
@@ -336,8 +348,7 @@ mod tests {
         }
     }
 
-    /// The signed upload of a roster device at key epoch 0.
-    const SIGNED: Option<(u64, u32)> = Some((1, 0));
+    const SIGNED: Option<bool> = Some(true);
 
     /// A stored quota of 0 means the default 10 GiB ceiling, as publish
     /// reservations read it: a wrapper that lands exactly on that ceiling is

@@ -58,9 +58,16 @@ impl SignedHeaders {
     }
 }
 
-// The smallest ENGW frame is 62 bytes plus the AEAD tag.
+// Keep the existing wire-size floor: the format-1 frame plus the authentication tag.
 pub(crate) const MIN_WRAPPER_BYTES: usize = 78;
 pub(crate) const MAX_WRAPPER_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn format_2_epoch(wire: &[u8]) -> Option<u32> {
+    use engram_core::wrapper::{parse_wrapper_frame, WRAPPER_FORMAT_V2};
+    let frame = parse_wrapper_frame(wire).ok()?;
+    (frame.format == WRAPPER_FORMAT_V2).then_some(frame.wrapper_epoch)
+}
+
 pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(c) => c,

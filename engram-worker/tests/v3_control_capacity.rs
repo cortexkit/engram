@@ -97,6 +97,23 @@ fn at_capacity_boundary(records: usize) {
             "control_chain_full",
             "ordinary append in reserve",
         );
+        let renewal = next(
+            head,
+            &owner,
+            RecordBody::RecoveryRenew {
+                new_recovery_authority_pubkey: authority.verifying_key().to_bytes(),
+                new_wrapper_locator: [8; 32],
+                new_wrapper_ct_hash: [9; 32],
+                wrapper_epoch: 0,
+                ts: 4,
+            },
+        );
+        expect(
+            roster_append(&client, &renewal, &devices),
+            409,
+            "control_chain_full",
+            "recovery renewal in reserve",
+        );
     }
     let reset = next(head, &authority, reset(&bootstrap, &authority, 0));
     let response = recovery_append(&client, &reset);

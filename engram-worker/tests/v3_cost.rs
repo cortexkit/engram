@@ -35,6 +35,8 @@ mod generation_sizes;
 mod nonces;
 #[path = "v3_cost/pin_renewal.rs"]
 mod pin_renewal;
+#[path = "v3_cost/recovery_renew.rs"]
+mod recovery_renew;
 #[path = "v3_cost/request_history.rs"]
 mod request_history;
 #[path = "v3_cost/roster_reads.rs"]
