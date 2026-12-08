@@ -70,6 +70,45 @@ pub(crate) struct PersistedState {
 #[derive(Default, Clone)]
 pub(crate) struct UnknownFields(BTreeMap<String, serde_json::Value>);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecoveryRenewalState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_matched_id: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) journal: Option<RecoveryRenewalJournal>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) different_key: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecoveryRenewalJournal {
+    pub(crate) derivation_seed: [u8; 32],
+    pub(crate) recovery_key_id: [u8; 16],
+}
+
+impl RecoveryRenewalState {
+    pub(crate) fn matched(id: [u8; 16]) -> Self {
+        Self {
+            last_matched_id: Some(id),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn read(fields: &BTreeMap<String, serde_json::Value>) -> Self {
+        fields
+            .get("recovery_renewal")
+            .and_then(|value| Self::deserialize(value).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record(self, fields: &mut BTreeMap<String, serde_json::Value>) {
+        fields.insert(
+            "recovery_renewal".into(),
+            serde_json::to_value(self).expect("fixed recovery journal fields"),
+        );
+    }
+}
+
 impl UnknownFields {
     /// Keep every field except the secret names.
     pub(crate) fn new(mut fields: BTreeMap<String, serde_json::Value>) -> Self {
@@ -96,6 +135,14 @@ impl UnknownFields {
         } else {
             self.0.remove("recovery_key_missing");
         }
+    }
+
+    pub(crate) fn recovery_renewal(&self) -> RecoveryRenewalState {
+        RecoveryRenewalState::read(&self.0)
+    }
+
+    pub(crate) fn record_recovery_renewal(&mut self, recovery: RecoveryRenewalState) {
+        recovery.record(&mut self.0);
     }
 }
 

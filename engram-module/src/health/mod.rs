@@ -179,6 +179,7 @@ pub(crate) struct HealthSnapshot {
     /// loaded, and health reports an unreadable keystore rather than no setup.
     pub(crate) keystore_error: Option<String>,
     pub(crate) missing_recovery_key: bool,
+    pub(crate) recovery_health: Option<crate::enrollment::recovery_renewal::RecoveryHealth>,
     pub(crate) keys_out_of_date: bool,
     pub(crate) staged: u64,
     pub(crate) staged_unpublished: u64,
@@ -567,6 +568,9 @@ fn health_detail_with_publish_reason(
     }
     if snap.missing_recovery_key {
         conditions.push("Create your recovery key".into());
+    }
+    if let Some(recovery) = snap.recovery_health {
+        conditions.push(recovery.detail().into());
     }
     if snap.capture_halted || snapshot.capture_failure_halted == Some(true) {
         let reason = match (snap.capture_halted, snapshot.capture_failure_halted) {
@@ -1841,6 +1845,9 @@ impl EngramState {
                     && enrollment.state.unknown.missing_recovery_key()
                     && engram_core::wrapper::parse_wrapper_frame(&enrollment.state.wrapper_wire)
                         .is_ok_and(|frame| frame.recovery_key_id.is_none())
+            }),
+            recovery_health: enrollment.as_ref().and_then(|enrollment| {
+                crate::enrollment::recovery_renewal::health(&enrollment.state)
             }),
             keys_out_of_date: enrollment
                 .as_ref()

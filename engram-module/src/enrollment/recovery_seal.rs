@@ -84,10 +84,11 @@ pub(crate) fn current_frame(
     chain: &[ControlRecord],
     roster: &RosterState,
 ) -> Result<WrapperFrame, Refusal> {
-    let wire = target
-        .get_wrapper_as_device(&roster.wrapper_locator)
-        .map_err(cloud_route_error)?;
-    let expected_hash = chain.iter().rev().find_map(|record| match record.body {
+    current_copy(target, chain, roster).map(|(_, frame)| frame)
+}
+
+pub(super) fn named_copy_hash(chain: &[ControlRecord], roster: &RosterState) -> Option<[u8; 32]> {
+    chain.iter().rev().find_map(|record| match record.body {
         RecordBody::KeyRotate {
             new_wrapper_locator,
             new_wrapper_ct_hash,
@@ -99,10 +100,23 @@ pub(crate) fn current_frame(
             ..
         } if new_wrapper_locator == roster.wrapper_locator => Some(new_wrapper_ct_hash),
         _ => None,
-    });
+    })
+}
+
+pub(super) fn current_copy(
+    target: &cloud::CloudTarget,
+    chain: &[ControlRecord],
+    roster: &RosterState,
+) -> Result<(Vec<u8>, WrapperFrame), Refusal> {
+    let wire = target
+        .get_wrapper_as_device(&roster.wrapper_locator)
+        .map_err(cloud_route_error)?;
+    let expected_hash = named_copy_hash(chain, roster);
     wire.filter(|wire| expected_hash.is_none_or(|hash| blake3::hash(wire).as_bytes() == &hash))
-        .and_then(|wire| parse_wrapper_frame(&wire).ok())
-        .filter(|frame| frame.wrapper_epoch == roster.key_epoch)
+        .and_then(|wire| {
+            let frame = parse_wrapper_frame(&wire).ok()?;
+            (frame.wrapper_epoch == roster.key_epoch).then_some((wire, frame))
+        })
         .ok_or((
             "recovery_key_unavailable".into(),
             "The current recovery copy could not be read".into(),
@@ -307,9 +321,11 @@ pub(super) fn vault_genesis(
             "could not seal the recovery copy".into(),
         )
     })?;
+    let mut unknown = Default::default();
+    keystore::RecoveryRenewalState::matched(seal_key.id).record(&mut unknown);
     drop(seal_key);
     Ok(keystore::Keystore {
-        unknown: Default::default(),
+        unknown,
         account_id,
         keyset_id,
         device_pseudonym,

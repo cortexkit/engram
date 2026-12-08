@@ -48,8 +48,8 @@ pub(crate) use retry::KeyFailure;
 use retry::VaultRetry;
 #[cfg(test)]
 use state_file::LegacyFile;
-pub(crate) use state_file::PersistedState;
 use state_file::{FileShape, UnknownFields};
+pub(crate) use state_file::{PersistedState, RecoveryRenewalJournal, RecoveryRenewalState};
 use vault::{KeysVault, VaultError, VaultSession};
 
 /// Serializes this process's keystore mutations, migrations and cold vault
@@ -201,6 +201,10 @@ impl Drop for Keystore {
 }
 
 impl Keystore {
+    pub(crate) fn recovery_renewal(&self) -> RecoveryRenewalState {
+        RecoveryRenewalState::read(&self.unknown)
+    }
+
     pub(crate) fn require_current_bmks(&self) -> Result<(), (String, String)> {
         // Older state files did not record the verified epoch. Until the next
         // sync, the newest held key is the best local evidence of rotation.
@@ -1331,11 +1335,15 @@ impl KeystoreFile {
             };
             check_control_advance(state, control_head, control_seq)?;
             state.wrapper_locator = wrapper_locator;
-            if engram_core::wrapper::parse_wrapper_frame(&wrapper_wire)
-                .is_ok_and(|frame| frame.recovery_key_id.is_some())
+            if let Some(id) = engram_core::wrapper::parse_wrapper_frame(&wrapper_wire)
+                .ok()
+                .and_then(|frame| frame.recovery_key_id)
             {
                 state.genesis_recovery_confirmed = true;
                 state.unknown.record_missing_recovery_key(false);
+                state
+                    .unknown
+                    .record_recovery_renewal(state_file::RecoveryRenewalState::matched(id));
             }
             state.wrapper_wire = wrapper_wire;
             state.control_head = control_head;
@@ -1491,8 +1499,20 @@ impl KeystoreFile {
         roster: &engram_core::control::RosterState,
         generation: Option<u32>,
     ) -> Result<(), KeystoreError> {
+        self.advance_verified_roster_with_copy(roster, generation, None)
+    }
+
+    pub(crate) fn advance_verified_roster_with_copy(
+        &self,
+        roster: &engram_core::control::RosterState,
+        generation: Option<u32>,
+        wrapper_wire: Option<Vec<u8>>,
+    ) -> Result<(), KeystoreError> {
         self.update_state(|state| {
-            if state.account_id != roster.account_id || state.keyset_id != roster.keyset_id {
+            if state.account_id != roster.account_id
+                || state.keyset_id != roster.keyset_id
+                || (wrapper_wire.is_some() && state.cloud_purged)
+            {
                 return Err(KeystoreError::Conflict(
                     "the roster belongs to another enrollment",
                 ));
@@ -1506,7 +1526,43 @@ impl KeystoreFile {
                 state.account_generation = generation;
             }
             state.roster_devices = roster.devices.iter().map(|(key, id)| (*key, *id)).collect();
+            if let Some(wire) = wrapper_wire {
+                if state.wrapper_locator != roster.wrapper_locator {
+                    let mut recovery = state.unknown.recovery_renewal();
+                    if recovery.different_key {
+                        recovery.different_key = false;
+                        state.unknown.record_recovery_renewal(recovery);
+                    }
+                }
+                state.wrapper_locator = roster.wrapper_locator;
+                state.wrapper_wire = wire;
+            }
             Ok(true)
+        })
+    }
+
+    pub(crate) fn update_recovery_renewal(
+        &self,
+        ks: &Keystore,
+        locator: [u8; 32],
+        expected: state_file::RecoveryRenewalState,
+        next: state_file::RecoveryRenewalState,
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if state.account_id != ks.account_id
+                || state.keyset_id != ks.keyset_id
+                || state.cloud_purged
+                || state.wrapper_locator != locator
+                || state.unknown.recovery_renewal() != expected
+            {
+                return Err(KeystoreError::Conflict(
+                    "the recovery copy or journal changed",
+                ));
+            }
+            if next != expected {
+                state.unknown.record_recovery_renewal(next);
+            }
+            Ok(next != expected)
         })
     }
 

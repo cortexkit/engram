@@ -457,6 +457,7 @@ where
                         if allow_work {
                             background_tasks.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
+                            background_tasks.push(tokio::spawn(enrollment::recovery_renewal::run(Arc::clone(&state))));
                         }
                     }
                     frame = &mut read => break frame,

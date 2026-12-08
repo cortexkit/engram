@@ -10,6 +10,7 @@ mod keys_out_of_date;
 mod lifecycle;
 mod promotion;
 mod real_conflicts;
+mod recovery_renewal;
 mod revoke_journal;
 mod rotation;
 mod test_cloud;

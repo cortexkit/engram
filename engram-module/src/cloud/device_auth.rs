@@ -6,14 +6,14 @@ use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
 
 // Mirror the Worker's reader threshold and DeviceAuth resource ID. The
 // signed mint test checks the reported version and bytes against that contract.
-const DELETE_GENERATIONS_CONTROL_READER: u32 = 1;
+const RECOVERY_RENEW_CONTROL_READER: u32 = 2;
 const CONTROL_READER_RESOURCE_TAG: &[u8; 13] = b"controlReader";
 const LEGACY_RESOURCE_ID: [u8; 32] = [0; 32];
 
 fn control_reader_resource_id() -> [u8; 32] {
     let mut id = [0; 32];
     id[..13].copy_from_slice(CONTROL_READER_RESOURCE_TAG);
-    id[13..17].copy_from_slice(&DELETE_GENERATIONS_CONTROL_READER.to_le_bytes());
+    id[13..17].copy_from_slice(&RECOVERY_RENEW_CONTROL_READER.to_le_bytes());
     id
 }
 
@@ -27,11 +27,11 @@ impl CloudTarget {
             .expect("stale head resync mutex") = Some(resync);
     }
 
-    pub(crate) fn with_deletion_cleanup(
+    pub(crate) fn with_sync_cleanup(
         mut self,
-        cleanup: Option<crate::generation_deletions::SyncDeletionCleanup>,
+        cleanup: Option<crate::generation_deletions::SyncCleanup>,
     ) -> Self {
-        self.deletion_cleanup = cleanup;
+        self.sync_cleanup = cleanup;
         self
     }
 
@@ -40,8 +40,18 @@ impl CloudTarget {
         ks: &crate::keystore::Keystore,
         chain: &[engram_core::control::ControlRecord],
     ) {
-        if let Some(cleanup) = &self.deletion_cleanup {
-            cleanup.apply(ks, chain);
+        if let Some(cleanup) = &self.sync_cleanup {
+            cleanup.apply_deletions(ks, chain);
+        }
+    }
+
+    pub(crate) fn cleanup_synced_recovery_copy(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        match &self.sync_cleanup {
+            Some(cleanup) => cleanup.clear_superseded_recovery_code(account_id),
+            None => Ok(()),
         }
     }
 

@@ -110,6 +110,7 @@ fn vault_recovery_seal_retires_the_old_copy_on_the_real_worker() {
                 WRAPPER_FORMAT_V2
             );
             let key = state.recovery_seal_key().unwrap();
+            assert_eq!(new.recovery_renewal().last_matched_id, Some(key.id));
             assert_eq!(
                 open_wrapper_v2(&key.key, &new.account_id, &new.keyset_id, &wire)
                     .unwrap()

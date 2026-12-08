@@ -6,7 +6,7 @@ use ed25519_dalek::SigningKey;
 use engram_core::signed_req::{req_from_bytes, verify_req_signature, Operation, SignedReq};
 use serde_json::json;
 
-const WORKER_READER_ID: [u8; 32] = *b"controlReader\x01\x00\x00\x00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const WORKER_READER_ID: [u8; 32] = *b"controlReader\x02\x00\x00\x00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 const LEGACY_WORKER_REFUSAL: &str = "device_auth_operation_mismatch";
 
 fn worker_reader_threshold() -> u32 {
@@ -18,7 +18,7 @@ fn worker_reader_threshold() -> u32 {
     ))
     .lines()
     .find_map(|line| {
-        line.strip_prefix("pub const DELETE_GENERATIONS_CONTROL_READER: u32 = ")?
+        line.strip_prefix("pub const RECOVERY_RENEW_CONTROL_READER: u32 = ")?
             .strip_suffix(';')
     })
     .expect("Worker reader threshold declaration")

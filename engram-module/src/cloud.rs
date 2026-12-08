@@ -217,7 +217,7 @@ pub struct CloudTarget {
     /// refusal run one sync and share the token it mints.
     stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
     usage_observer: Option<crate::backup_app::UsageObserver>,
-    deletion_cleanup: Option<crate::generation_deletions::SyncDeletionCleanup>,
+    sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
 }
 
 impl CloudTarget {
@@ -233,7 +233,7 @@ impl CloudTarget {
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: None,
-            deletion_cleanup: None,
+            sync_cleanup: None,
         }
     }
 
@@ -1501,7 +1501,7 @@ impl CloudTarget {
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: self.usage_observer.clone(),
-            deletion_cleanup: self.deletion_cleanup.clone(),
+            sync_cleanup: self.sync_cleanup.clone(),
         };
         if !cached {
             target.mint_worker_token_attempts(&creds, false)?;

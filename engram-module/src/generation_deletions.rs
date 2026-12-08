@@ -188,8 +188,8 @@ impl EngramState {
         Ok(Some(ReadChain(chain)))
     }
 
-    pub(crate) fn deletion_cleanup(&self) -> Option<SyncDeletionCleanup> {
-        Some(SyncDeletionCleanup {
+    pub(crate) fn sync_cleanup(&self) -> Option<SyncCleanup> {
+        Some(SyncCleanup {
             store: self.store.clone()?,
             keystore: self.keystore.clone()?,
             run_slot: Arc::clone(&self.run_slot),
@@ -199,15 +199,26 @@ impl EngramState {
 }
 
 #[derive(Clone)]
-pub(crate) struct SyncDeletionCleanup {
+pub(crate) struct SyncCleanup {
     store: EngramStore,
     keystore: crate::keystore::KeystoreFile,
     run_slot: Arc<Mutex<Option<ActiveRun>>>,
     active_run: Arc<AtomicU8>,
 }
 
-impl SyncDeletionCleanup {
-    pub(crate) fn apply(&self, ks: &Keystore, chain: &[ControlRecord]) {
+impl SyncCleanup {
+    pub(crate) fn clear_superseded_recovery_code(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        crate::enrollment::recovery_seal::clear_moved_recovery_state(
+            &self.store,
+            &self.keystore,
+            account_id,
+        )
+    }
+
+    pub(crate) fn apply_deletions(&self, ks: &Keystore, chain: &[ControlRecord]) {
         let mut own = deleted_ranks(chain, ks.device_pseudonym).peekable();
         if own.peek().is_none() {
             return;

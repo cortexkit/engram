@@ -316,15 +316,44 @@ pub(crate) fn sync_chain_settling_with_cause(
         .map(engram_core::control::record_hash)
         .collect();
     check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
+    let wrapper_changed =
+        super::recovery_seal::named_copy_hash(&chain, &roster).is_some_and(|hash| {
+            ks.wrapper_locator != roster.wrapper_locator
+                || *blake3::hash(&ks.wrapper_wire).as_bytes() != hash
+        });
+    let wrapper = if wrapper_changed {
+        match super::recovery_seal::current_copy(target, &chain, &roster) {
+            Ok(copy) => Some(copy),
+            Err((code, detail)) => {
+                // A failed copy download must not hide a verified key epoch
+                // from offline capture. Leave the cache for the next sync to retry.
+                eprintln!("engram: recovery copy cache refresh [{code}]: {detail}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let moved = wrapper
+        .as_ref()
+        .is_some_and(|(_, frame)| frame.recovery_key_id.is_some());
     if roster.head_seq > ks.control_seq
         || synced_generation != ks.account_generation
         || ks.verified_key_epoch != Some(roster.key_epoch)
         || !ks.cloud_account
+        || wrapper.is_some()
     {
         // Record a verified cloud enrollment even when the cloud head is
         // still the locally created genesis and the roster has not changed.
-        kf.advance_verified_roster(&roster, Some(synced_generation))
-            .map_err(crate::keystore::ceremony_failure)?;
+        kf.advance_verified_roster_with_copy(
+            &roster,
+            Some(synced_generation),
+            wrapper.map(|(wire, _)| wire),
+        )
+        .map_err(crate::keystore::ceremony_failure)?;
+    }
+    if moved {
+        target.cleanup_synced_recovery_copy(ks.account_id)?;
     }
     kf.remember_roster_additions(&chain, &roster);
     target.cleanup_synced_deletions(ks, &chain);
