@@ -1,3 +1,4 @@
+pub(crate) mod database_names;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
 pub(crate) mod recovery;
@@ -5,6 +6,7 @@ mod selection;
 pub(crate) mod source;
 pub(crate) use job_plan::validate_job_params;
 
+use database_names::DatabaseRestoreNames;
 pub(crate) use journal::*;
 use selection::{RestoreSelection, ScopedPaths};
 pub(crate) use source::*;
@@ -438,6 +440,7 @@ impl EngramState {
         let warnings = restore_origin_warnings(origin);
         log_restore_origin(origin, RESTORE_UNIT_OP, &entries);
         let staging_root = kf.data_dir().join("staging");
+        let database_names = DatabaseRestoreNames::discover(&kf.data_dir(), &entries);
         restore_unit::execute(
             params,
             run,
@@ -450,6 +453,7 @@ impl EngramState {
                 store,
                 connection_file_path: &self.connection_file_path,
                 recovery: self,
+                database_names: &database_names,
             },
         )
         .map(|mut result| {
@@ -855,7 +859,7 @@ impl EngramState {
         )
         .map_err(manifest_entries_refusal)?;
         let verified_commit = loaded.commit.clone();
-        let entries = loaded.entries;
+        let mut entries = loaded.entries;
         if entries.is_empty() {
             return Err(("not_found".to_string(), "no entries match".to_string()));
         }
@@ -921,9 +925,18 @@ impl EngramState {
                 },
             );
         }
+        let database_names = DatabaseRestoreNames::discover(&kf.data_dir(), &entries);
+        database_names
+            .project(&mut entries)
+            .map_err(restore_plan_error)?;
         let scoped = requested.filter(RestoreSelection::has_children);
         let (entries, labels) = match &scoped {
-            Some(requested) => requested.scope(entries, &mut targets, target_root.is_none())?,
+            Some(requested) => requested.scope(
+                entries,
+                &mut targets,
+                target_root.is_none(),
+                &database_names,
+            )?,
             None => (entries, ScopedPaths::default()),
         };
         if let Some(reads) = &source.job_reads {
@@ -1235,7 +1248,10 @@ impl EngramState {
             if let Some(copy) = outcome.pre_restore_copy {
                 kept_copies.insert(entry.entry_id.clone(), copy);
             }
-            installed.push(labels.selector(&entry.entry_id).to_owned());
+            installed.push(match database_names.current(&entry.entry_id) {
+                Some(name) => format!("{}/{name}", entry.entry_id),
+                None => labels.selector(&entry.entry_id).to_owned(),
+            });
         }
         // Keep the work directory available for boot recovery when undo is
         // still pending. The remover also preserves retained safety copies.
