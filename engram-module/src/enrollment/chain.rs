@@ -316,11 +316,9 @@ pub(crate) fn sync_chain_settling_with_cause(
         .map(engram_core::control::record_hash)
         .collect();
     check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
-    let wrapper_changed =
-        super::recovery_seal::named_copy_hash(&chain, &roster).is_some_and(|hash| {
-            ks.wrapper_locator != roster.wrapper_locator
-                || *blake3::hash(&ks.wrapper_wire).as_bytes() != hash
-        });
+    let wrapper_ct_hash = super::recovery_seal::named_copy_hash(&chain, &roster);
+    let wrapper_changed = ks.wrapper_locator != roster.wrapper_locator
+        || wrapper_ct_hash.is_some_and(|hash| *blake3::hash(&ks.wrapper_wire).as_bytes() != hash);
     let wrapper = if wrapper_changed {
         match super::recovery_seal::current_copy(target, &chain, &roster) {
             Ok(copy) => Some(copy),
@@ -342,6 +340,10 @@ pub(crate) fn sync_chain_settling_with_cause(
         || ks.verified_key_epoch != Some(roster.key_epoch)
         || !ks.cloud_account
         || wrapper.is_some()
+        || ks.verified_recovery_copy().is_none_or(|copy| {
+            copy.locator != roster.wrapper_locator
+                || wrapper_ct_hash.is_some_and(|hash| copy.ct_hash != Some(hash))
+        })
     {
         // Record a verified cloud enrollment even when the cloud head is
         // still the locally created genesis and the roster has not changed.
@@ -349,6 +351,7 @@ pub(crate) fn sync_chain_settling_with_cause(
             &roster,
             Some(synced_generation),
             wrapper.map(|(wire, _)| wire),
+            wrapper_ct_hash,
         )
         .map_err(crate::keystore::ceremony_failure)?;
     }

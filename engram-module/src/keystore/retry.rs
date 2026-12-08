@@ -58,7 +58,7 @@ impl KeyFailure {
             Self::Unavailable(_) => "The backup keys are unavailable from the vault.",
             Self::Conflict(_) => "The vault's backup keys do not match the keystore.",
             Self::Missing => {
-                "The vault has no backup keys. Recover this computer with your recovery code."
+                "The vault has no backup keys. Recover this computer or add it again from another computer that already backs up."
             }
         }
     }

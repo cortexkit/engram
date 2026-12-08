@@ -65,6 +65,40 @@ pub(crate) struct PersistedState {
     pub(crate) unknown: UnknownFields,
 }
 
+impl PersistedState {
+    pub(crate) fn current_recovery_frame(&self) -> Option<engram_core::wrapper::WrapperFrame> {
+        use engram_core::control::{record_from_bytes, record_hash, RecordBody};
+
+        let current = self.unknown.verified_recovery_copy().or_else(|| {
+            // An older keystore has no separate locator witness. Only the
+            // saved genesis record can prove it without replaying the chain.
+            let genesis = record_from_bytes(&self.genesis_wire)?;
+            if self.control_seq != 0 || record_hash(&genesis) != self.control_head {
+                return None;
+            }
+            let RecordBody::Genesis {
+                wrapper_locator, ..
+            } = genesis.body
+            else {
+                return None;
+            };
+            Some(VerifiedRecoveryCopy {
+                locator: wrapper_locator,
+                ct_hash: None,
+            })
+        })?;
+        if current.locator != self.wrapper_locator
+            || current
+                .ct_hash
+                .is_some_and(|hash| blake3::hash(&self.wrapper_wire).as_bytes() != &hash)
+        {
+            return None;
+        }
+        let frame = engram_core::wrapper::parse_wrapper_frame(&self.wrapper_wire).ok()?;
+        (self.verified_key_epoch.unwrap_or(0) == frame.wrapper_epoch).then_some(frame)
+    }
+}
+
 /// Fields this build does not know. Serializing skips the secret names, so the
 /// state file's writer cannot write a secret through this catch-all.
 #[derive(Default, Clone)]
@@ -84,6 +118,21 @@ pub(crate) struct RecoveryRenewalState {
 pub(crate) struct RecoveryRenewalJournal {
     pub(crate) derivation_seed: [u8; 32],
     pub(crate) recovery_key_id: [u8; 16],
+}
+
+/// The copy named by the last verified roster. The cached copy can lag when
+/// the control chain was readable but the copy download failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VerifiedRecoveryCopy {
+    pub(crate) locator: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ct_hash: Option<[u8; 32]>,
+}
+
+impl VerifiedRecoveryCopy {
+    pub(super) fn read(fields: &BTreeMap<String, serde_json::Value>) -> Option<Self> {
+        Self::deserialize(fields.get("verified_recovery_copy")?).ok()
+    }
 }
 
 /// What this computer last learned about moving a format-1 account's
@@ -142,6 +191,17 @@ impl RecoveryRenewalState {
 }
 
 impl UnknownFields {
+    pub(super) fn verified_recovery_copy(&self) -> Option<VerifiedRecoveryCopy> {
+        VerifiedRecoveryCopy::read(&self.0)
+    }
+
+    pub(crate) fn record_verified_recovery_copy(&mut self, copy: VerifiedRecoveryCopy) {
+        self.0.insert(
+            "verified_recovery_copy".into(),
+            serde_json::to_value(copy).expect("fixed recovery copy fields"),
+        );
+    }
+
     /// Keep every field except the secret names.
     pub(crate) fn new(mut fields: BTreeMap<String, serde_json::Value>) -> Self {
         for name in SECRET_FIELDS {

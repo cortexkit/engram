@@ -1114,7 +1114,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: BACKUP_OVERVIEW_OP.to_string(),
                     kind: ManagementOperationKind::Query,
-                    description: Some("Summarize backup health, timing and account storage use.".to_string()),
+                    description: Some("Summarize backup health, timing, storage use and the recovery key id of the current recovery copy.".to_string()),
                 },
                 ManagementOperation {
                     name: backup_app::watch::WATCH.into(),
@@ -1184,7 +1184,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: RESTORE_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Restore a generation, or selected paths from it, to a target tree. `generation` numbers are per device: `device` names whose generation to restore, and omitting it means this device.".to_string()),
+                    description: Some("Restore a generation, or selected paths from it, to a target tree. `generation` numbers are per device: `device` names whose generation to restore, and omitting it means this device. For vault recovery, use `privateTarget: true` and an existing empty, user-owned 0700 `targetRoot`. `dryRun: true` previews without writing or asking for confirmation.".to_string()),
                 },
                 ManagementOperation {
                     name: RESTORE_UNIT_OP.to_string(),
@@ -1244,12 +1244,12 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: ENROLL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Enroll this device, creating the account if it does not exist.".to_string()),
+                    description: Some("Enable cloud backup on this device using the Credential Vault's recovery key, or create a local-only account.".to_string()),
                 },
                 ManagementOperation {
                     name: RECOVER_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Recover account access on a new device using the recovery code.".to_string()),
+                    description: Some("Recover account access and install this computer's operational key in one call. Supply `accountId`, `accountJwt` and `derivedKey` from the Credential Vault, or `recoveryCode` only for an unmoved account.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_REQUEST_OP.to_string(),
@@ -1274,7 +1274,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: REVOKE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Revoke a device and rotate the account keyset away from it.".to_string()),
+                    description: Some("Revoke a device and rotate the backup keys away from it, sealing the next recovery copy with the Credential Vault's recovery key. Only an unmoved account without a vault recovery key retains the legacy fallback.".to_string()),
                 },
                 ManagementOperation {
                     name: RECOVERY_CONFIRM_OP.to_string(),
@@ -1284,7 +1284,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: RECOVERY_MOVE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Move backup recovery from the old recovery code to the vault's recovery key, with the computer's check. Waits until every computer has updated; the old code then stops working.".to_string()),
+                    description: Some("With the computer's check, append RecoveryRenew to move backup recovery to the vault's recovery key without rotating backup keys. Every enrolled computer must have updated; the old backup recovery code then stops working.".to_string()),
                 },
                 ManagementOperation {
                     name: PURGE_OP.to_string(),

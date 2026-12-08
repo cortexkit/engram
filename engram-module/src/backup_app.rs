@@ -1,5 +1,4 @@
-use crate::{store_error, EngramState};
-use engram_store::EngramStore;
+use crate::EngramState;
 use serde_json::{json, Value};
 
 mod browse;
@@ -57,30 +56,14 @@ fn no_cloud() -> Refusal {
     (NO_CLOUD_CODE.into(), NO_CLOUD_SENTENCE.into())
 }
 
-pub(crate) fn record_recovery_code(store: &EngramStore, account: [u8; 16]) -> Result<(), Refusal> {
-    store
-        .with_backup_app_write(account, |write| write.record_recovery_code_set_at(now_ms()))
-        .map_err(store_error)
-}
-
-impl EngramState {
-    pub(crate) fn recovery_code_status(&self, copy: Option<([u8; 16], &[u8])>) -> Value {
-        let Some((account, wire)) = copy else {
-            return json!({"set": false});
-        };
-        if crate::enrollment::recovery_seal::uses_vault_key(wire) {
-            return json!({"set": false});
+pub(crate) fn recovery_key_status(ks: Option<&crate::keystore::PersistedState>) -> Option<Value> {
+    let id = match ks {
+        Some(ks) if (ks.cloud_quota_bytes.is_some() || ks.cloud_account) && !ks.cloud_purged => {
+            ks.current_recovery_frame()?.recovery_key_id
         }
-        let mut status = json!({"set": true});
-        if let Some(store) = &self.store {
-            match store.recovery_code_set_at(account) {
-                Ok(Some(set_at)) => status["setAt"] = json!(set_at),
-                Ok(None) => {}
-                Err(error) => eprintln!("engram: recovery code timestamp unavailable: {error}"),
-            }
-        }
-        status
-    }
+        _ => None,
+    };
+    Some(json!({"set": id.is_some(), "id": id.as_ref().map(crate::hex16)}))
 }
 
 #[cfg(test)]

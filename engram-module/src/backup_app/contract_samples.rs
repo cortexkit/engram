@@ -17,11 +17,19 @@ use std::{
 use subc_protocol::{session::OperatorConfirmReply, Flags, Frame, FrameType, FLAG_SUBSCRIPTION};
 use tokio::sync::mpsc;
 
-const CONTRACT: &str = "engram-backup-app-v3";
+#[cfg(unix)]
+mod vault_restore;
+
+const CONTRACT: &str = "engram-backup-app-v4";
 const V1: &str = "engram-backup-app-v1";
 const V2: &str = "engram-backup-app-v2";
+const V3: &str = "engram-backup-app-v3";
 const V1_REPLIES_SHA256: &str = "f80424b0b241240389563da66e3a1059597363f3d2f77a780ce7c0c59042fe29";
 const V2_REPLIES_SHA256: &str = "3207cfd6d2c74f54aa3a4b6eb1929a9a64bcfb23a75d0a38d33a4d5e97d7a0bc";
+const V3_REPLIES_SHA256: &str = "7b1d250bab8b1dd32b99068426a77813d3e4545ad578873f53323da38d25f644";
+const VAULT_RECOVERY_KEY: &[u8] =
+    include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
+const RECOVERY_KEY_ID: &str = "98eb754175c8f03265af4994858466a0";
 const SAMPLE_AT: u64 = 1_800_000_000_000;
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -34,8 +42,13 @@ fn sample_dir(contract: &str) -> PathBuf {
 fn verify_previous(contract: &str, digest: &str) -> Value {
     // Desktop builds pin the historical fixtures. Current handlers are only
     // a source for the new contract, never a way to regenerate old replies.
-    let bytes = fs::read(sample_dir(contract).join("replies.json")).unwrap();
+    let dir = sample_dir(contract);
+    let bytes = fs::read(dir.join("replies.json")).unwrap();
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+    assert_eq!(
+        fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+        format!("{digest}  replies.json\n"),
+    );
     serde_json::from_slice(&bytes).unwrap()
 }
 
@@ -56,6 +69,13 @@ fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&
                     && value["deletable"] == true
                 {
                     assert!(child.is_null(), "deletable rows have no blocker");
+                    continue;
+                }
+                if matches!(at, "/result/recoveryKey" | "/recoveryKey")
+                    && field == "id"
+                    && value["set"] == false
+                {
+                    assert!(child.is_null(), "an unset recovery key has no id");
                     continue;
                 }
                 assert_no_unexpected_nulls(child, &format!("{at}/{field}"), embedded_result, list);
@@ -217,9 +237,14 @@ async fn backup_replies(route: &mut Route, samples: &mut Samples<'_>, generation
     route
         .call(samples, "usage", "backup.usage", json!({}), None)
         .await;
-    route
+    let overview = route
         .call(samples, "overview", "backup.overview", json!({}), None)
         .await;
+    assert_eq!(
+        overview["result"]["recoveryKey"],
+        json!({"set":true, "id":RECOVERY_KEY_ID})
+    );
+    assert!(overview["result"].get("recoveryCode").is_none());
     let points = route
         .call(samples, "restore-points", "backup.list", json!({}), None)
         .await;
@@ -304,6 +329,8 @@ async fn backup_replies(route: &mut Route, samples: &mut Samples<'_>, generation
     let corr = route.request("backup.overview_watch", json!({})).await;
     let event = route.next(corr, FrameType::StreamData).await;
     assert_eq!(event["state"], "paused");
+    assert_eq!(event["recoveryKey"], overview["result"]["recoveryKey"]);
+    assert!(event.get("recoveryCode").is_none());
     samples.save(
         "overview-watch",
         "backup.overview_watch",
@@ -884,7 +911,8 @@ fn restore_start_refuses_a_standalone_symlink_child() {
 #[test]
 fn backup_app_contract_samples_match_production_replies() {
     verify_previous(V1, V1_REPLIES_SHA256);
-    let v2 = verify_previous(V2, V2_REPLIES_SHA256);
+    verify_previous(V2, V2_REPLIES_SHA256);
+    let v3 = verify_previous(V3, V3_REPLIES_SHA256);
     let _kdf = test_support::kdf();
     let runtime = match engram_worker_harness::runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -905,12 +933,12 @@ fn backup_app_contract_samples_match_production_replies() {
     let (path, state) = test_support::ceremony_test_state();
     state.settings.test_worker_url(&worker.base_url());
     let quota = 1_000_000_000;
-    let enrolled = state
-        .enroll_legacy(&json!({"accountJwt":jwt,"quotaBytes":quota}))
-        .unwrap();
-    state
-        .recovery_confirm(&json!({"recoveryCode":enrolled["recoveryCode"]}))
-        .unwrap();
+    let enrolled = crate::enrollment::recovery_seal::with_test_reply(VAULT_RECOVERY_KEY, || {
+        state.enroll(&json!({"accountJwt":jwt,"quotaBytes":quota}))
+    })
+    .unwrap();
+    assert_eq!(enrolled["complete"], true);
+    assert!(enrolled.get("recoveryCode").is_none());
     let enrollment = state.enrollment().unwrap();
     let bootstrap = crate::cloud::CloudTarget::new(worker.base_url(), jwt.into(), None);
     bootstrap
@@ -966,10 +994,30 @@ fn backup_app_contract_samples_match_production_replies() {
         .enable_all()
         .build()
         .unwrap();
+    let (local_path, local) = test_support::ceremony_test_state();
+    crate::enrollment::recovery_seal::with_test_reply(VAULT_RECOVERY_KEY, || {
+        local.enroll(&json!({"localOnly":true})).unwrap();
+    });
+    let mut local = Route::new(local);
     runtime.block_on(async {
+        let reply = local
+            .call(
+                &mut samples,
+                "overview-local-only",
+                "backup.overview",
+                json!({}),
+                None,
+            )
+            .await;
+        assert_eq!(
+            reply["result"]["recoveryKey"],
+            json!({"set":false, "id":null})
+        );
         backup_replies(&mut route, &mut samples, generation).await;
         job_replies(&mut route, &mut samples, generation, &missing_copy.url()).await;
     });
+    drop(local);
+    fs::remove_dir_all(local_path).unwrap();
     worker_hook(
         &client,
         account,
@@ -1000,7 +1048,7 @@ fn backup_app_contract_samples_match_production_replies() {
     runtime.block_on(quota_replies(&mut route, &mut samples));
     drop(route);
     fs::remove_dir_all(&path).unwrap();
-    samples.check(&v2);
+    samples.check(&v3);
 }
 
 async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {
@@ -1040,6 +1088,7 @@ struct Route {
     tx: mpsc::Sender<Frame>,
     rx: mpsc::Receiver<Frame>,
     corr: u64,
+    approvals: Vec<String>,
 }
 
 impl Route {
@@ -1051,6 +1100,7 @@ impl Route {
             tx,
             rx,
             corr: 0,
+            approvals: Vec::new(),
         }
     }
 
@@ -1086,6 +1136,8 @@ impl Route {
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
             if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
                 assert_eq!(body["op"], "operator.confirm");
+                self.approvals
+                    .push(body["summary"].as_str().unwrap().into());
                 let approval = Frame::build(
                     FrameType::Response,
                     control_flags(),

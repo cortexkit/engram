@@ -105,7 +105,6 @@
       "method": "restore.run",
       "reply": {
         "code": "restore_recovery_pending",
-        "detail": {},
         "message": "Finish backup recovery before restoring files."
       }
     }

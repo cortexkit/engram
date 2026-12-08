@@ -46,12 +46,12 @@ use zeroize::Zeroizing;
 use keys_item::{KeysItem, KEYS_ITEM_NAME};
 pub(crate) use retry::KeyFailure;
 use retry::VaultRetry;
+use state_file::FileShape;
 #[cfg(test)]
 use state_file::LegacyFile;
-use state_file::{FileShape, UnknownFields};
 pub(crate) use state_file::{
     PersistedState, RecoveryMoveGate, RecoveryMoveState, RecoveryRenewalJournal,
-    RecoveryRenewalState,
+    RecoveryRenewalState, UnknownFields, VerifiedRecoveryCopy,
 };
 use vault::{KeysVault, VaultError, VaultSession};
 
@@ -204,6 +204,10 @@ impl Drop for Keystore {
 }
 
 impl Keystore {
+    pub(crate) fn verified_recovery_copy(&self) -> Option<VerifiedRecoveryCopy> {
+        VerifiedRecoveryCopy::read(&self.unknown)
+    }
+
     pub(crate) fn recovery_renewal(&self) -> RecoveryRenewalState {
         RecoveryRenewalState::read(&self.unknown)
     }
@@ -1342,6 +1346,12 @@ impl KeystoreFile {
             };
             check_control_advance(state, control_head, control_seq)?;
             state.wrapper_locator = wrapper_locator;
+            state
+                .unknown
+                .record_verified_recovery_copy(VerifiedRecoveryCopy {
+                    locator: wrapper_locator,
+                    ct_hash: Some(*blake3::hash(&wrapper_wire).as_bytes()),
+                });
             if let Some(id) = engram_core::wrapper::parse_wrapper_frame(&wrapper_wire)
                 .ok()
                 .and_then(|frame| frame.recovery_key_id)
@@ -1506,7 +1516,7 @@ impl KeystoreFile {
         roster: &engram_core::control::RosterState,
         generation: Option<u32>,
     ) -> Result<(), KeystoreError> {
-        self.advance_verified_roster_with_copy(roster, generation, None)
+        self.advance_verified_roster_with_copy(roster, generation, None, None)
     }
 
     pub(crate) fn advance_verified_roster_with_copy(
@@ -1514,6 +1524,7 @@ impl KeystoreFile {
         roster: &engram_core::control::RosterState,
         generation: Option<u32>,
         wrapper_wire: Option<Vec<u8>>,
+        wrapper_ct_hash: Option<[u8; 32]>,
     ) -> Result<(), KeystoreError> {
         self.update_state(|state| {
             if state.account_id != roster.account_id
@@ -1533,6 +1544,25 @@ impl KeystoreFile {
                 state.account_generation = generation;
             }
             state.roster_devices = roster.devices.iter().map(|(key, id)| (*key, *id)).collect();
+            let ct_hash = wrapper_ct_hash
+                .or_else(|| {
+                    wrapper_wire
+                        .as_ref()
+                        .map(|wire| *blake3::hash(wire).as_bytes())
+                })
+                .or_else(|| {
+                    state
+                        .unknown
+                        .verified_recovery_copy()
+                        .filter(|copy| copy.locator == roster.wrapper_locator)
+                        .and_then(|copy| copy.ct_hash)
+                });
+            state
+                .unknown
+                .record_verified_recovery_copy(VerifiedRecoveryCopy {
+                    locator: roster.wrapper_locator,
+                    ct_hash,
+                });
             if let Some(wire) = wrapper_wire {
                 if state.wrapper_locator != roster.wrapper_locator {
                     let mut recovery = state.unknown.recovery_renewal();

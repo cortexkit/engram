@@ -319,50 +319,43 @@ fn overview_explains_no_cloud_without_degrading_local_health() {
 }
 
 #[test]
-fn recovery_code_status_records_enable_and_omits_unknown_members() {
+fn overview_reports_no_cloud_recovery_key_for_local_only_accounts() {
     let _kdf = kdf();
-    let (path, state) = ceremony_test_state();
-    assert_eq!(
-        state.status(&json!({}))["recoveryCode"],
-        json!({"set": false})
-    );
-    assert_eq!(
-        state.backup_overview(&json!({})).unwrap_err().0,
-        "not_enrolled"
-    );
-    let enrolled =
-        with_test_clock(NOW, || state.enroll_legacy(&json!({"localOnly": true}))).unwrap();
-    let kv = json!({"set": true, "setAt": NOW});
-    assert_eq!(state.status(&json!({}))["recoveryCode"], kv);
-    with_test_clock(NOW + HOUR, || {
-        state.recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
-    })
-    .unwrap();
-    assert_eq!(state.status(&json!({}))["recoveryCode"], kv);
-    assert_eq!(
-        state.backup_overview(&json!({})).unwrap()["recoveryCode"],
-        kv
-    );
+    let vault = include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
+    let no_key = include_bytes!("../enrollment/tests/recovery-derived-key-v1/no_recovery_key.json");
+    for (vault_reply, format) in [(no_key.as_slice(), 1), (vault.as_slice(), 2)] {
+        let (path, state) = ceremony_test_state();
+        let unset = json!({"set": false, "id": null});
+        assert_eq!(state.status(&json!({}))["recoveryKey"], unset);
+        assert_eq!(
+            state.backup_overview(&json!({})).unwrap_err().0,
+            "not_enrolled"
+        );
+        crate::enrollment::recovery_seal::with_test_reply(vault_reply, || {
+            state.enroll(&json!({"localOnly": true})).unwrap();
+        });
+        let ks = state.enrollment().unwrap();
+        let frame = engram_core::wrapper::parse_wrapper_frame(&ks.wrapper_wire).unwrap();
+        assert_eq!(frame.format, format);
+        for reply in [
+            state.status(&json!({})),
+            state.backup_overview(&json!({})).unwrap(),
+        ] {
+            assert_eq!(reply["recoveryKey"], unset);
+            assert!(reply.get("recoveryCode").is_none());
+        }
 
-    let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
-    conn.execute("DELETE FROM recovery_code_record", [])
-        .unwrap();
-    assert_eq!(
-        state.status(&json!({}))["recoveryCode"],
-        json!({"set": true})
-    );
-    let kf = state.keystore.as_ref().unwrap();
-    std::fs::write(kf.data_dir().join("keystore.json"), b"malformed").unwrap();
-    assert!(state.status(&json!({})).get("recoveryCode").is_none());
-    assert!(state
-        .backup_overview(&json!({}))
-        .unwrap()
-        .get("recoveryCode")
-        .is_none());
-    assert_eq!(state.backup_usage(&json!({})).unwrap(), json!({}));
-    drop(conn);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+        std::fs::write(path.join("keystore.json"), b"malformed").unwrap();
+        assert!(state.status(&json!({})).get("recoveryKey").is_none());
+        assert!(state
+            .backup_overview(&json!({}))
+            .unwrap()
+            .get("recoveryKey")
+            .is_none());
+        assert_eq!(state.backup_usage(&json!({})).unwrap(), json!({}));
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
 
 #[test]

@@ -797,9 +797,6 @@ impl EngramState {
             super::recovery_seal::clear_moved_recovery_state(store, kf, ks.account_id)?;
         }
         if wal.state != engram_store::RotationWalState::Applied {
-            if material.code.is_some() {
-                crate::backup_app::record_recovery_code(store, ks.account_id)?;
-            }
             store
                 .advance_rotation_wal(wal.derivation_seed, engram_store::RotationWalState::Applied)
                 .map_err(store_error)?;
@@ -888,7 +885,6 @@ impl EngramState {
             })?;
             kf.confirm_genesis_recovery(ks.account_id)
                 .map_err(crate::keystore::ceremony_failure)?;
-            crate::backup_app::record_recovery_code(store, ks.account_id)?;
             return Ok(json!({
                 "complete": true,
                 "keyEpoch": 0,
@@ -995,13 +991,6 @@ impl EngramState {
             // fails, re-entry is idempotent and can finish deleting the row.
             kf.confirm_genesis_recovery(ks.account_id)
                 .map_err(crate::keystore::ceremony_failure)?;
-            if store
-                .recovery_code_set_at(ks.account_id)
-                .map_err(store_error)?
-                .is_none()
-            {
-                crate::backup_app::record_recovery_code(store, ks.account_id)?;
-            }
         } else if ks.as_ref().is_some_and(|ks| !ks.genesis_recovery_confirmed)
             || (ks.is_none() && pending.derivation_seed.is_some())
         {
@@ -1260,7 +1249,6 @@ impl EngramState {
         .map_err(crate::keystore::ceremony_failure)?;
         let mut reply = super::lifecycle::completed_recovery_reply(&chain, &roster, &pseudonym);
         if let RecoveryRekeyMode::LegacyConfirmation { key_epoch } = mode {
-            crate::backup_app::record_recovery_code(store, ks.account_id)?;
             reply["keyEpoch"] = json!(key_epoch);
         }
         store

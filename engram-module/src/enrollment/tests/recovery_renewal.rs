@@ -366,7 +366,15 @@ fn recovery_renewal_sync_only_caches_the_verified_copy_named_by_rotate_or_renew(
         let target = cloud::CloudTarget::new(authenticated.url.clone(), String::new(), None)
             .with_sync_cleanup(local.state.sync_cleanup());
         let store = local.state.store.as_ref().unwrap();
-        crate::backup_app::record_recovery_code(store, original.account_id).unwrap();
+        store
+            .with_backup_app_write(original.account_id, |tx| {
+                tx.record_recovery_code_set_at(123)
+            })
+            .unwrap();
+        assert_eq!(
+            local.state.backup_overview(&json!({})).unwrap()["recoveryKey"],
+            json!({"set": true, "id": "01".repeat(16)})
+        );
         let (record, wire, locator) = {
             let cloud = server.state.lock().unwrap();
             if renew {
@@ -421,6 +429,12 @@ fn recovery_renewal_sync_only_caches_the_verified_copy_named_by_rotate_or_renew(
         );
         assert_eq!(unusable.wrapper_locator, original.wrapper_locator);
         assert_eq!(unusable.wrapper_wire, original.wrapper_wire);
+        assert!(local
+            .state
+            .backup_overview(&json!({}))
+            .unwrap()
+            .get("recoveryKey")
+            .is_none());
         assert!(store
             .recovery_code_set_at(original.account_id)
             .unwrap()
@@ -434,6 +448,10 @@ fn recovery_renewal_sync_only_caches_the_verified_copy_named_by_rotate_or_renew(
         assert_eq!(sync_chain(&target, &unusable, local.kf()).unwrap(), head);
         assert_eq!(local.load().wrapper_locator, locator);
         assert_eq!(local.load().wrapper_wire, wire);
+        assert_eq!(
+            local.state.backup_overview(&json!({})).unwrap()["recoveryKey"],
+            json!({"set": true, "id": "03".repeat(16)})
+        );
         assert!(store
             .recovery_code_set_at(original.account_id)
             .unwrap()

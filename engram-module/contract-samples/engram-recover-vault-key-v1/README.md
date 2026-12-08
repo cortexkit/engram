@@ -1,10 +1,10 @@
 # `engram-recover-vault-key-v1`
 
-`samples.json` shows the operator management request and reply bodies for
-`engram.recover`. Use an account JWT and either the unpadded base64url vault key
-for a copy sealed by the vault key (format 2), or the backup recovery code for
-a copy still sealed by the old code (format 1). If the request omits
-`workerUrl`, the daemon uses its managed Worker setting.
+[`samples.json`](samples.json) shows the request and reply bodies for
+`engram.recover`. Use an account JWT and either `derivedKey`, the unpadded
+base64url 32-byte key derived by the vault for `engram/recovery-copy/v1`
+(format 2), or `recoveryCode` for an unmoved account (format 1). If the
+request omits `workerUrl`, the daemon uses its managed Worker setting.
 
 The derived key in the sample is a synthetic test vector, not an account
 credential. Angle-bracket placeholders must be replaced with actual values.
@@ -12,3 +12,27 @@ Only `complete: true` means the computer holds an operational key. If the
 reply is lost, retry with the same credential. A pending rekey blocks
 `restore.run` until recovery finishes. The device list shows computers that
 remain enrolled; recovery does not revoke them.
+
+[`restore-run.json`](restore-run.json) was captured from the live `restore.run`
+handler after recovery against a local Worker. Pass `privateTarget: true`,
+choose the backup with `device` and `generation`, and name its vault entry
+IDs in `paths`. `targetRoot` must be an existing, empty, daemon-owned 0700
+directory outside the vault's data root. A preview with `dryRun: true` does
+not write to the target or show a confirmation. Send the same request without
+`dryRun` to restore. The success reply lists the verified entries in `restored`.
+The recorded refusals cover an unsafe target and a pending recovery rekey.
+[`restore-run-windows.json`](restore-run-windows.json) is a hand-written
+Windows-only `unsupported` sample; private-target restore is not available
+on Windows.
+
+Both `engram.recover` and `restore.run` are operator management operations.
+Before acting, they ask for the computer's own confirmation (except restore
+previews). The displayed summaries are:
+
+- `recover backup account <accountId> using your vault's recovery key and enroll this computer with a fresh device key`
+- `restore <source-device>/<generation> paths="claustrum/store","claustrum/trust" into "<targetRoot>"; overwrite=false, backup=7 days`
+
+To regenerate the live restore samples after installing the local Worker,
+set `ENGRAM_VAULT_RESTORE_SAMPLE_OUTPUT` to an absolute path to a new file and
+run `cargo test --locked -p engram-module --bin ck-engram -- vault_restore_contract_samples_match_production_replies`.
+The same test without that variable checks the recorded replies.

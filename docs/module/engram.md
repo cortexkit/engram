@@ -62,11 +62,11 @@ Without cloud backup, no backup leaves this computer. Session history is still s
 
 Turning on cloud backup needs the person at the computer to confirm. It uses your CortexKit account and a storage size you choose. Uploads also need the cloud backup address in the `workerUrl` setting.
 
-Setup shows your recovery code. Type the code back in to finish setup. The cloud copy of your account is created with the first upload.
+Create a recovery key in the Credential Vault before turning on cloud backup. Your vault's recovery key protects the cloud recovery copy, which is created with the first upload. Backup and Restore does not issue a separate code for cloud setup.
 
 ### Add a second computer
 
-Adding a computer links it to the same backup account. You need both computers, and the recovery code is not used.
+Adding a computer links it to the same backup account. You need both computers, but you don't need to enter your vault's recovery key.
 
 1. On the new computer, start a request with your backup account ID. Copy the request to a computer that already backs up.
 2. On that computer, answer the request and copy the answer back to the new computer.
@@ -76,15 +76,17 @@ Adding a computer links it to the same backup account. You need both computers, 
 
 If another account change displaced the approved join, start a new challenge and compare the new short code before approving again. Do not retry the displaced challenge.
 
-### Keep your recovery code safe
+### Move existing backups to your vault's recovery key
 
-The recovery code is 28 letters and digits, shown in seven groups of four. Case, spaces and hyphens don't matter, and `I` and `L` read as `1` and `O` as `0`. The code has a built-in check, so most typos are caught right away.
+If your backups still use a separate backup recovery code, update every enrolled computer and create a recovery key in the Credential Vault. Then request the move (`engram.recovery_move`) and approve it at this computer. The move replaces the recovery copy, not the backup keys. The old code stops working, but your other computers keep backing up without joining again.
 
-After setup, you need the code again if you lose every computer on the account, or if this computer's keys go missing from the Credential Vault. Removing a computer normally rotates the keys, and older recovery codes stop working once rotation commits. If you explicitly remove the computer without rotating, the current recovery code still works and that computer may still have the old keys.
+Removing a computer normally rotates the backup keys. On an unmoved account that has a vault recovery key, approving the rotation also moves backup recovery to the vault. If that account has no vault recovery key yet, it can still remove a computer and receive a replacement legacy code. Explicitly removing a computer without rotating leaves the recovery copy unchanged and the removed computer may still hold the old backup keys.
 
 ### Recover after losing every computer
 
-On a new computer, start a recovery with your CortexKit account, your backup account ID and the recovery code. Then enter the code again to finish. A person must confirm both steps at the computer. If another of your computers changes the account keys while recovery runs, recovery stops. Add the new computer from that computer instead.
+On a new computer, use `ck auth recover` with your CortexKit account and the vault's recovery key (the recovery words or the password-protected key file). It passes a derived key to `engram.recover`, which recovers access and gives the new computer its own operational key in one confirmed call. A separate confirmed restore puts the selected vault entries into a private folder. You can then restore the rest of your backups normally. Recovery does not remove other computers; revoke any you no longer control.
+
+If your backups have not moved yet, `engram.recover` still accepts the old backup recovery code instead of a derived key. If another of your computers rotates keys during recovery, recovery stops. Add this computer from that computer instead.
 
 ### Check backup status
 
@@ -142,15 +144,15 @@ Everything is encrypted on this computer before it uploads. Each piece of data g
 
 Your backup keys are stored in the Credential Vault. The rest of the setup, such as account and computer IDs, is in a file only you can read, in the data folder. That file is never included in a backup.
 
-### The recovery code
+### The recovery copy
 
-The cloud keeps a recovery copy of your keys, locked with your recovery code. Opening it runs a deliberately slow, memory-heavy step, which makes guessing codes expensive. Only the recovery code opens the recovery copy.
+The cloud keeps an encrypted recovery copy of your backup keys. The Credential Vault derives the key that locks it; Backup and Restore never sees the recovery words or stores the derived key. If you replace your vault's recovery key, the computer that last matched the cloud copy renews it when it detects the change. On other computers, import the new recovery key when health says the keys differ.
 
 ### Actions that need the person at the computer
 
 These actions ask the person at the computer to confirm before they start:
 
-- turning on backup, and showing or confirming the recovery code
+- turning on backup or moving an existing account to the vault's recovery key
 - recovery after losing every computer
 - adding a computer, on both computers
 - removing a computer
@@ -310,7 +312,7 @@ The health summary is one line. It may show these sentences:
 - **"This computer's backup keys are out of date; enroll it again."** Another computer changed the account keys. Add this computer again from one that is up to date.
 - **"The backup keys are unavailable from the vault."** The Credential Vault didn't answer. Backup and Restore keeps trying.
 - **"The vault's backup keys do not match the keystore."** The keys in the vault and the setup file disagree.
-- **"The vault has no backup keys. Recover this computer with your recovery code."** This computer is set up for backup, but its keys are gone from the Credential Vault. Recover this computer with your recovery code, as in "Recover after losing every computer".
+- **"The vault has no backup keys. Recover this computer or add it again from another computer that already backs up."** This computer is set up for backup, but its backup keys are gone from the Credential Vault. See [Recover after losing every computer](#recover-after-losing-every-computer) if no other computer backs up.
 - **"The backup keystore could not be read."** The setup file in the data folder can't be read. The verbose output gives the reason.
 - **"Settings are invalid: …"** A setting is wrong. Backup and Restore keeps using the last valid settings. Fix the setting named in the sentence.
 - **"The backup store could not be read for at least 10 minutes. Backup status may be out of date."** Check local store access before relying on the reported backup state.

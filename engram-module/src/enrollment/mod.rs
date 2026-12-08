@@ -248,9 +248,6 @@ impl EngramState {
             return match pending.as_ref().and_then(|row| genesis_confirmation(&ks, row)) {
                 Some(GenesisConfirmation::Reproducible(code)) => {
                     store.prune_backup_app_accounts(ks.account_id).map_err(store_error)?;
-                    if store.recovery_code_set_at(ks.account_id).map_err(store_error)?.is_none() {
-                        crate::backup_app::record_recovery_code(store, ks.account_id)?;
-                    }
                     Ok(genesis_response(&ks, Some(&code)))
                 }
                 None if pending.is_some() => Err((
@@ -414,7 +411,6 @@ impl EngramState {
         store
             .prune_backup_app_accounts(account_id)
             .map_err(store_error)?;
-        crate::backup_app::record_recovery_code(store, account_id)?;
         if !legacy_fixture {
             store
                 .clear_pending_recovery_confirm()

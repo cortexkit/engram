@@ -419,7 +419,7 @@ fn recovery_move_readers_not_ready_after_the_prompt_waits_and_appends_nothing() 
     let _kdf = kdf();
     let local = Local::format_one();
     let ks = local.load();
-    let member = SigningKey::from_bytes(&[0x95; 32]);
+    let member = SigningKey::from_bytes(&[0x96; 32]);
     let (server, pseudonym) = fake_worker(&ks, &member);
     let params = params(&server);
     let Ok(Prepared::Confirm(approved)) = prepare(&local.state, &params, key_one) else {
@@ -517,6 +517,7 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
     // The second computer's new build reports reader 2 when it mints a token.
     tokio::task::block_in_place(|| {
         ensure_worker_token_resyncing(&target_b, &b.load(), Some(b.kf())).unwrap();
+        sync_chain(&target_b, &b.load(), b.kf()).unwrap();
         a.check(&target_a, || Ok(key(1))).unwrap();
     });
     assert_eq!(a.health().as_deref(), Some(READY_LINE));
@@ -557,15 +558,16 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
         // The other computer refreshes its cached copy and keeps its keys,
         // with no new enrollment and no renewal of its own.
         let before = b.load();
+        assert_eq!(
+            b.state.backup_overview(&json!({})).unwrap()["recoveryKey"],
+            json!({"set": false, "id": null})
+        );
         b.check(&target_b, || Ok(key(1))).unwrap();
         let refreshed = b.load();
         assert_eq!(refreshed.wrapper_wire, wire);
         assert_eq!(
-            parse_wrapper_frame(&refreshed.wrapper_wire)
-                .unwrap()
-                .recovery_key_id,
-            Some([1; 16]),
-            "recoveryKey.set reads true"
+            b.state.backup_overview(&json!({})).unwrap()["recoveryKey"],
+            json!({"set": true, "id": "01".repeat(16)})
         );
         assert_eq!(refreshed.recovery_renewal().last_matched_id, Some([1; 16]));
         assert_eq!(refreshed.device_seed, before.device_seed);
@@ -593,6 +595,56 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
         b.state
             .publish_generation(&json!({"workerUrl": url}), &generation)
             .unwrap();
+
+        let revoke = json!({"confirm": true, "workerUrl": url, "devicePseudonym": hex16(&refreshed.device_pseudonym)});
+        let vault = include_bytes!("recovery-derived-key-v1/success.json");
+        enrollment::recovery_seal::with_test_reply(vault, || {
+            let approval = crate::approval::prepare_call(&a.state, REVOKE_OP, &revoke).unwrap();
+            let summary = approval.summary.unwrap();
+            assert!(
+                summary.contains("backup recovery uses your vault's recovery key"),
+                "{summary}"
+            );
+            assert!(!summary.contains("old backup code"), "{summary}");
+            let reply = a
+                .state
+                .revoke_prepared(&revoke, approval.revoke.as_ref())
+                .unwrap();
+            assert_eq!(reply["revoked"], true);
+            assert_eq!(reply["complete"], true);
+            assert_eq!(reply["keyEpoch"], 1);
+            assert!(reply.get("recoveryCode").is_none());
+
+            let chain = decode_verified_chain(&target_a.get_chain(&account, 0).unwrap()).unwrap();
+            let roster = control::verify_chain(&chain).unwrap();
+            assert!(!roster
+                .devices
+                .values()
+                .any(|id| id == &refreshed.device_pseudonym));
+            assert!(matches!(
+                chain.last().unwrap().body,
+                RecordBody::KeyRotate { .. }
+            ));
+            assert_ne!(roster.wrapper_locator, moved.wrapper_locator);
+            let wire = target_a
+                .get_wrapper(&roster.wrapper_locator)
+                .unwrap()
+                .unwrap();
+            let key = a.state.recovery_seal_key().unwrap();
+            let frame = parse_wrapper_frame(&wire).unwrap();
+            assert_eq!(frame.format, engram_core::wrapper::WRAPPER_FORMAT_V2);
+            assert_eq!(frame.recovery_key_id, Some(key.id));
+            assert_eq!(
+                engram_core::wrapper::open_wrapper_v2(&key.key, &account, &old.keyset_id, &wire)
+                    .unwrap()
+                    .0,
+                1
+            );
+            assert_eq!(
+                a.state.backup_overview(&json!({})).unwrap()["recoveryKey"],
+                json!({"set": true, "id": hex16(&key.id)})
+            );
+        });
     });
     drop(worker);
     a.clear();

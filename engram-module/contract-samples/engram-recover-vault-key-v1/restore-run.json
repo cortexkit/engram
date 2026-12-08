@@ -1,0 +1,156 @@
+{
+  "contract": "engram-recover-vault-key-v1",
+  "samples": {
+    "dry-run": {
+      "frame": "response",
+      "reply": {
+        "result": {
+          "detail": "dry run: no payload fetched or files written",
+          "dryRun": true,
+          "generation": 1,
+          "origin": {
+            "author": "<source-device>",
+            "thisMachine": false
+          },
+          "paths": [
+            "claustrum/store",
+            "claustrum/trust"
+          ],
+          "plan": [
+            {
+              "action": "add",
+              "bytes": 96000,
+              "entry": "claustrum/store",
+              "path": "data.bin"
+            },
+            {
+              "action": "add",
+              "bytes": 96000,
+              "entry": "claustrum/trust",
+              "path": "data.bin"
+            }
+          ],
+          "report": [],
+          "warnings": [
+            {
+              "author": "<source-device>",
+              "code": "restore_from_another_machine"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "restore.run",
+        "params": {
+          "device": "<source-device>",
+          "dryRun": true,
+          "generation": 1,
+          "paths": [
+            "claustrum/store",
+            "claustrum/trust"
+          ],
+          "privateTarget": true,
+          "targetRoot": "/example/vault-recovery/private-target"
+        }
+      }
+    },
+    "restore_recovery_pending": {
+      "frame": "error",
+      "reply": {
+        "code": "restore_recovery_pending",
+        "message": "Finish backup recovery before restoring files."
+      },
+      "request": {
+        "method": "restore.run",
+        "params": {
+          "device": "<source-device>",
+          "generation": 1,
+          "paths": [
+            "claustrum/store",
+            "claustrum/trust"
+          ],
+          "privateTarget": true,
+          "targetRoot": "/example/vault-recovery/private-target"
+        }
+      }
+    },
+    "restore_target_unsafe": {
+      "frame": "error",
+      "reply": {
+        "code": "restore_target_unsafe",
+        "message": "privateTarget needs an existing, empty, daemon-owned directory with mode 0700 and no symlink at targetRoot"
+      },
+      "request": {
+        "method": "restore.run",
+        "params": {
+          "device": "<source-device>",
+          "generation": 1,
+          "paths": [
+            "claustrum/store",
+            "claustrum/trust"
+          ],
+          "privateTarget": true,
+          "targetRoot": "/example/vault-recovery/unsafe-target"
+        }
+      }
+    },
+    "success": {
+      "frame": "response",
+      "reply": {
+        "result": {
+          "detail": "restored to the verified private target",
+          "generation": 1,
+          "origin": {
+            "author": "<source-device>",
+            "thisMachine": false
+          },
+          "paths": [
+            "claustrum/store",
+            "claustrum/trust"
+          ],
+          "plan": [
+            {
+              "action": "add",
+              "bytes": 96000,
+              "entry": "claustrum/store",
+              "path": "data.bin"
+            },
+            {
+              "action": "add",
+              "bytes": 96000,
+              "entry": "claustrum/trust",
+              "path": "data.bin"
+            }
+          ],
+          "preRestoreBackup": null,
+          "preRestoreBackups": {},
+          "report": [],
+          "restored": [
+            "claustrum/store",
+            "claustrum/trust"
+          ],
+          "retainedUnconsentedData": [],
+          "warnings": [
+            {
+              "author": "<source-device>",
+              "code": "restore_from_another_machine"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "restore.run",
+        "params": {
+          "device": "<source-device>",
+          "generation": 1,
+          "paths": [
+            "claustrum/store",
+            "claustrum/trust"
+          ],
+          "privateTarget": true,
+          "targetRoot": "/example/vault-recovery/private-target"
+        }
+      }
+    }
+  }
+}

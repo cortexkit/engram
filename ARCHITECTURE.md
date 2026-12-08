@@ -627,18 +627,35 @@ route and no implemented server reconstruction from R2 mirrors. See
   after rotation re-seals only if the approver has the required keys. Boot and
   the approval timer retire expired intents; boot also removes unreferenced
   ceremony entries.
-- **Recovery.** The recovery code opens the Argon2id-keyed wrapper
-  (`wrapper.rs`, `PUT/GET /wrapper/:locator`), which must contain every epoch
-  committed on the chain. It yields the key material for a recovery-reset
-  record, appended through `/recovery` under the account JWT after reading
-  `/chain`. Enrollment cannot clear a pending recovery confirmation. If a
-  different record takes the position reserved by confirmation's saved, signed
-  `ROSTER_REKEY`, confirmation can sign a replacement only after proving the
-  old record absent and its bootstrap device still active. A reset needs two
-  free history slots so the confirming `ROSTER_REKEY` always fits. If another
-  computer rotates keys while recovery runs, recovery stops with
-  `recovery_epoch_advanced` before installing older keys; that computer adds
-  this one through normal enrollment.
+- **Recovery copy and move-over.** Cloud enable seals an `ENGW` format-2
+  copy (`wrapper.rs`, `PUT/GET /wrapper/:locator`) containing every committed
+  backup key and the recovery signing seed. The local vault derives a 32-byte
+  sealing key for `engram/recovery-copy/v1`; Engram holds it only in memory.
+  The authenticated frame carries the public recovery key id and wrapper epoch.
+  A copied legacy format-1 wrapper still opens with its old code. To move it
+  over, wait until each roster computer reports control reader 2 and approve
+  `engram.recovery_move`. The signed `RecoveryRenew` names a new authority,
+  locator and ciphertext hash at the same epoch. The Worker verifies the stored
+  format-2 copy against the record before committing it and deleting and
+  refunding the old copy. The backup keys, epoch and roster do not change.
+  Replaying a verified change refreshes the cached copy; status does not show a stale key id
+  while the copy at the verified locator is unavailable. At the start-up and
+  daily checks, only the computer whose vault key changed from the matching key
+  renews without approval; other computers ask the person to import that key.
+- **Recovery on a new computer.** `engram.recover` takes `accountId`,
+  `accountJwt` and an unpadded base64url `derivedKey`, or the old `recoveryCode`
+  for an unmoved account. It opens the chain-named copy before changing local
+  state, then appends `RECOVERY_RESET` through `/recovery` under the account JWT
+  and `ROSTER_REKEY` through `/roster` under the bootstrap device's token. A
+  reset needs two free history slots. Only after installing the fresh
+  operational key does the call return `complete: true`. It records the exact
+  signed records, not the derived key, to reconcile a lost reply. Restore is
+  blocked while the rekey is pending. If another computer rotates keys during
+  recovery, recovery stops with `recovery_epoch_advanced`; add this computer
+  through normal enrollment instead. The vault caller then uses `restore.run`
+  with `privateTarget: true` and selected vault entries. Engram pins the empty,
+  daemon-owned 0700 target directory by descriptor and verifies the files before
+  reporting success.
 - **Revoke.** `engram.revoke` removes a device and rotates the keyset; the new
   BMK and recovery secret are derived from a journalled non-secret input and
   the device signing secret in the vault. The daemon journals the signed
@@ -651,12 +668,13 @@ route and no implemented server reconstruction from R2 mirrors. See
   Before appending the revoke, the daemon uploads the next epoch's recovery
   wrapper; a full wrapper table refuses the revoke as `recovery_copy_limit`
   with nothing appended. Rotation's own upload of the same bytes is then a
-  retry. When `KEY_ROTATE` commits, the Worker deletes wrappers no current
-  record names and refunds their bytes (clamped at zero, mismatches logged), so
-  older recovery codes stop working. A computer that loses a key-change race
-  is told to enroll again. Rotation uploads its recovery wrapper before
-  appending `KEY_ROTATE`. The
-  upload is signed by the worker token's active roster device, binding its
+  retry. Rotation seals format 2, including when a vault key is present and
+  the account has not yet moved. Only the unmoved no-vault-key fallback still
+  seals format 1 and returns a replacement legacy code. When `KEY_ROTATE`
+  commits, the Worker deletes wrappers no current record names and refunds
+  their bytes (clamped at zero, mismatches logged). A computer that loses a
+  key-change race is told to enroll again. The upload is signed by the worker
+  token's active roster device, binding its
   account, locator, ciphertext hash and next key epoch. A byte-identical
   retry at the same locator is allowed; account-JWT bootstrap PUTs retain
   their attestation path, and only before genesis: once the account has a

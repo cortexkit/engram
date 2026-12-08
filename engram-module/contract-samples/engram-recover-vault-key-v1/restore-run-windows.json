@@ -1,0 +1,22 @@
+{
+  "contract": "engram-recover-vault-key-v1",
+  "samples": {
+    "unsupported": {
+      "frame": "error",
+      "request": {
+        "method": "restore.run",
+        "params": {
+          "device": "<source-device>",
+          "generation": 1,
+          "paths": ["claustrum/store", "claustrum/trust"],
+          "privateTarget": true,
+          "targetRoot": "C:\\Example\\vault-recovery"
+        }
+      },
+      "reply": {
+        "code": "unsupported",
+        "message": "privateTarget is not supported on this platform"
+      }
+    }
+  }
+}

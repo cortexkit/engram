@@ -81,18 +81,18 @@ impl RevokePlan {
                 } else if matches!(seal, Some(SealPlan::Vault(_))) {
                     format!("{effect} device {target} and rotate account keys; backup recovery uses your vault's recovery key")
                 } else {
-                    format!("{effect} device {target}, rotate account keys and display the replacement recovery code")
+                    format!("{effect} device {target}, rotate account keys and display the replacement recovery code for this unmoved account")
                 }
             }
             Self::FinishRotation(_, SealPlan::Code) => {
-                "resume pending account key rotation and display the replacement recovery code"
+                "resume pending account key rotation and display the replacement recovery code for this unmoved account"
                     .into()
             }
             Self::FinishRotation(_, SealPlan::Vault(_)) => {
                 "resume pending account key rotation using your vault's recovery key".into()
             }
             Self::ShowRecoveryCode(_) => {
-                "display the recovery code for the pending key confirmation".into()
+                "display the legacy backup recovery code for the pending key confirmation".into()
             }
         }
     }
@@ -556,7 +556,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 {
                     "check the existing backup enrollment for account"
                 } else {
-                    "display the pending recovery code for account"
+                    "display the pending legacy backup recovery code for account"
                 };
                 format!("{action} {}", hex16(&existing.account_id))
             } else if local_only {
@@ -570,8 +570,13 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
         }
         RECOVER_OP => {
             let account = enrollment::validate_recovery_request(params)?;
+            let credential = if params.get("derivedKey").is_some() {
+                "your vault's recovery key"
+            } else {
+                "the old backup recovery code"
+            };
             format!(
-                "recover backup account {account} and enroll this computer with a fresh device key"
+                "recover backup account {account} using {credential} and enroll this computer with a fresh device key"
             )
         }
         RECOVERY_CONFIRM_OP => {

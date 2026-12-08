@@ -919,8 +919,13 @@ impl EngramState {
                     .into(),
             ));
         }
+        let mut unknown = keystore::UnknownFields::default();
+        unknown.record_verified_recovery_copy(keystore::VerifiedRecoveryCopy {
+            locator: recovered.roster_after.wrapper_locator,
+            ct_hash: Some(*blake3::hash(&wrapper_wire).as_bytes()),
+        });
         let bootstrap = keystore::Keystore {
-            unknown: Default::default(),
+            unknown: unknown.into_inner(),
             account_id,
             keyset_id: recovered.roster_after.keyset_id,
             device_pseudonym: recovered.device_pseudonym,

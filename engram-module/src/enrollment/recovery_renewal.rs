@@ -141,8 +141,11 @@ pub(super) fn cache_copy(
         || ks.wrapper_wire != wire
         || ks.control_head != roster.head
         || ks.verified_key_epoch != Some(roster.key_epoch)
+        || ks
+            .verified_recovery_copy()
+            .is_none_or(|copy| copy.locator != roster.wrapper_locator || copy.ct_hash.is_none())
     {
-        kf.advance_verified_roster_with_copy(roster, None, Some(wire))
+        kf.advance_verified_roster_with_copy(roster, None, Some(wire), None)
             .map_err(ceremony_failure)?;
     }
     if frame.recovery_key_id.is_some() {

@@ -396,7 +396,7 @@ fn vault_failures_degrade_health_without_losing_readable_enrollment() {
         ),
         (
             "keys_missing",
-            "The vault has no backup keys. Recover this computer with your recovery code.",
+            "The vault has no backup keys. Recover this computer or add it again from another computer that already backs up.",
         ),
     ] {
         let kf = KeystoreFile::new(&tempdir());

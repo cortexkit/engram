@@ -191,17 +191,23 @@ fn unconfirm_genesis(f: &Fixture) {
 }
 
 #[test]
-fn legacy_state_code_status_ignores_a_stale_row_on_a_moved_account() {
+fn recovery_key_status_ignores_a_stale_code_row_on_a_moved_account() {
     use enrollment::recovery_seal::with_test_reply;
 
     let _kdf = kdf();
     let f = Fixture::new(3);
     with_test_reply(VAULT_RECOVERY_KEY, || f.revoke()).unwrap();
     stage_legacy_confirmation(&f, 0, &f.code, None);
-    assert_eq!(
-        f.state.status(&json!({}))["recoveryCode"],
-        json!({"set": false})
-    );
+    for reply in [
+        f.state.status(&json!({})),
+        f.state.backup_overview(&json!({})).unwrap(),
+    ] {
+        assert_eq!(
+            reply["recoveryKey"],
+            json!({"set": true, "id": "98eb754175c8f03265af4994858466a0"})
+        );
+        assert!(reply.get("recoveryCode").is_none());
+    }
     f.finish();
 }
 
@@ -330,6 +336,9 @@ fn vault_recovery_seal_revoke_moves_an_unmoved_account_with_its_approval() {
             reset_record: None,
             rekey_record: None,
         })
+        .unwrap();
+    store
+        .with_backup_app_write(old.account_id, |tx| tx.record_recovery_code_set_at(123))
         .unwrap();
     assert!(store
         .recovery_code_set_at(old.account_id)
@@ -586,14 +595,19 @@ fn lost_revoke_reply_resumes_exact_record_and_boot_keeps_uncommitted_rotation() 
         wal
     );
     f.cloud.state.lock().unwrap().refuse_rotation = false;
-    let rotated_at = 2_208_988_800_000;
-    crate::backup_app::with_test_clock(rotated_at, || {
-        assert_eq!(f.revoke().unwrap()["rotation"], "landed");
-    });
-    assert_eq!(
-        f.state.status(&json!({}))["recoveryCode"],
-        json!({"set": true, "setAt": rotated_at})
-    );
+    let reply = f.revoke().unwrap();
+    assert_eq!(reply["rotation"], "landed");
+    let ks = f.state.enrollment().unwrap();
+    assert!(engram_core::wrapper::open_wrapper(
+        reply["recoveryCode"].as_str().unwrap(),
+        &ks.account_id,
+        &ks.keyset_id,
+        &ks.wrapper_wire,
+    )
+    .is_ok());
+    let status = f.state.status(&json!({}));
+    assert_eq!(status["recoveryKey"], json!({"set": false, "id": null}));
+    assert!(status.get("recoveryCode").is_none());
     assert!(f.journal().is_none());
     let cloud = f.cloud.state.lock().unwrap();
     assert_eq!(cloud.sent.iter().filter(|wire| **wire == revoke).count(), 1);

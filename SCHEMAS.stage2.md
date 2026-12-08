@@ -47,7 +47,8 @@ The terminal and agent shells cannot skip prompts.
 Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.retention_set`,
 `engram.release_entry_floors`,
 `engram.quota_set`, `engram.enroll`, `engram.recover`,
-`engram.recovery_confirm`, `engram.revoke`, `engram.enroll_approve`,
+`engram.recovery_confirm` (legacy), `engram.recovery_move` when a move is needed,
+`engram.revoke`, `engram.enroll_approve`,
 `engram.enroll_complete` when installing `approveBlob`,
 `engram.export_generation`, `engram.generation_retirement_backfill`,
 `restore.run` except `dryRun:true`, `restore.unit`, `session.force_take`,
@@ -84,8 +85,11 @@ token, and reads `/chain` with that token. Account credentials are
 never read from disk: settings supply `workerUrl` alone, including for session
 renewal and uploads. Enrollment (`engram.enroll`), unsigned quota changes and
 total-loss recovery (`engram.recover`) take a fresh `accountJwt` in the call.
-Cloud enrollment without it refuses with `account_jwt_required`;
-`localOnly:true` enrolls without an account token.
+Cloud enrollment without it refuses with `account_jwt_required`. Cloud
+enrollment also requires a Credential Vault recovery key (`recovery_key_missing`
+otherwise), seals a format-2 recovery copy and returns no code. `localOnly:true`
+enrolls without an account token or cloud recovery copy. Local-only enrollment
+without a vault recovery key retains the format-1 fallback for compatibility.
 
 A removed device cannot mint its own worker token. To erase that device's
 local enrollment without purging the live account, call `engram.unenroll`
@@ -107,7 +111,7 @@ and keyset before deleting secrets so a later call can finish that erasure.
 These errors include `detail.daemonCode` with the daemon's refusal code (or
 a local diagnostic such as `unsupported_control_frame` for an older daemon).
 Every failure refuses the operation. Approval authorizes only that one
-in-flight operation: recovery-code redisplays and idempotent sets ask again,
+in-flight operation: legacy recovery-code redisplays and idempotent sets ask again,
 and no approval is cached. One operation asks once: a call without `fresh`
 that resumes this device's recorded, unfinished `engram.backup_wipe`, and an
 `engram.purge` call that resumes this device's recorded purge, ask nothing,
@@ -137,15 +141,24 @@ the intent can be retired; follow the returned message.
 ## Worker roster and recovery appends
 
 `POST /a/:id/roster` takes an enrolled device's worker token and appends only
-`RosterAdd`, `RosterRevoke`, `KeyRotate` and `RosterRekey`. A recovery-authority
+`RosterAdd`, `RosterRevoke`, `KeyRotate`, `RosterRekey` and `RecoveryRenew`. A recovery-authority
 signature does not authorize a `RecoveryReset` on this route. Send the reset
 to `POST /a/:id/recovery` with the account JWT, then use `/roster` with the
-bootstrap device's worker token to confirm with a `RosterRekey`.
+bootstrap device's worker token to append a `RosterRekey`.
+
+`RecoveryRenew` changes only the recovery authority and the current copy
+locator. Its active roster signer names a different locator, the current key
+epoch (`wrapper_epoch`), and the BLAKE3 ciphertext hash (`new_wrapper_ct_hash`)
+of a stored format-2 copy. A refusal leaves the prior copy in place; a commit
+retires and refunds it. All active roster computers must report control reader
+2 or later; an older, unreported or unbound reader blocks the append. The record
+uses ordinary capacity, not the recovery or rotation reserve.
 
 | HTTP | Refusal code | Meaning |
 | --- | --- | --- |
 | 403 | `record_kind_not_allowed` | `/roster` does not accept `RecoveryReset` or `GcPlan`; recovery resets require the account JWT on `/recovery`. |
 | 409 | `control_chain_full` | The append has no eligible slot. The last eight of 4,096 slots are reserved for resets, rekeys, and rotations finishing a revoke by the same active signer. A reset needs two free slots; if a reset awaits confirmation, only a rekey of a pending bootstrap key can take the final slot. The refused append does not change the chain or roster. |
+| 409 | `readers_not_ready` | An active computer does not yet report a reader that understands `RecoveryRenew`. |
 
 ## Removing a computer and recovery
 
@@ -154,19 +167,41 @@ appends the revoke, so the key rotation that follows never waits for a free copy
 The rotation's own upload is then a byte-identical retry. When the rotation
 commits, the Worker deletes recovery copies that no current control record
 names and refunds their bytes, clamping at zero and logging any mismatch.
-Older recovery codes stop working when rotation commits, not when the revoke
-alone commits. `declineRotation:true` explicitly removes the device without
-changing the keys or current recovery code. A successful reply for that choice
+Rotation seals format 2 under the vault's recovery key and returns no code. On
+an unmoved account, approving a vault-key rotation also moves backup recovery;
+the old backup code stops working when rotation commits. Only when an unmoved
+account has no vault recovery key does rotation retain format 1 and return a
+replacement legacy code. `declineRotation:true` removes the device without
+changing the keys or recovery copy. A successful reply for that choice
 includes `revoked:true`, `rotationDeclined:true` and `complete:true`; the
 removed device may still hold the old keys. A retry of a recorded revoke uses
 the choice saved in its journal, even if the request supplies a different one.
-A landed rotation that awaits recovery-code confirmation reports
+An installed legacy rotation that still awaits confirmation reports
 `rotation:"landed"`, `complete:false` and `recoveryConfirmationRequired:true`.
+`engram.recovery_confirm` takes `recoveryCode` only for pending legacy state;
+new flows do not call it.
+
+`engram.recovery_move` asks the computer's check once the reader gate is open
+and this vault has a recovery key. It uses `RecoveryRenew`, so the backup keys,
+key epoch and roster do not change. If another computer already moved the
+account, it returns `moved:true` without another prompt. A format-1 copy does
+not renew silently. For format 2, the startup and daily checks renew only
+when this computer's vault key changed from the key that matched the copy.
+
+`engram.recover` takes `accountId`, `accountJwt` and exactly one of `derivedKey`
+(32 bytes, unpadded base64url) or `recoveryCode` (unmoved format 1 only).
+`workerUrl` defaults to the managed setting. After the computer's check it
+opens the verified chain's current copy, appends the reset and rekey, and
+returns `complete:true` only after installing this computer's operational
+key. If the reply is lost, retry with the same input. It never stores the
+derived key. See the [vault recovery samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
 
 | Refusal code | Operation | Meaning |
 | --- | --- | --- |
 | `recovery_copy_limit` | `engram.revoke` | The account has no free recovery copy slot (the Worker answered `wrapper_count_limit`). The revoke was not appended and its journal entry is dropped, so nothing is left half done. |
 | `wrapper_count_limit` | recovery copy upload | The Worker's typed refusal for a recovery copy PUT when the account already holds the maximum number of copies. |
+| `recovery_input_mismatch` | `engram.recover` | The credential kind does not match the current copy's format. Nothing is written. |
+| `recovery_key_wrong` | `engram.recover` | The supplied credential did not open the current copy. Nothing is written. |
 | `recovery_epoch_advanced` | `engram.recover` | Another computer changed the account keys while recovery ran. Recovery stops before it installs older keys under the newer roster. Add this computer from that computer through normal enrollment; the unfinished recovery entry can be removed from there. |
 | `recovery_reset_conflict` | `engram.recover` | Another record occupied the sequence saved for the proposed reset, or the reset landed but its bootstrap device is no longer active. If verified history proves the proposed reset did not land and another record took its place, Engram can retire its saved reset request. An ambiguous read is not proof. |
 
@@ -240,6 +275,16 @@ An invalid delivery is reported by Engram without replacing the last usable
 settings. The daemon reports invalid edits it does not deliver.
 
 ## Restore replies and refusals
+
+After vault-key recovery, `ck auth recover` calls `restore.run` with
+`privateTarget:true`, `targetRoot` and `paths` selecting the vault's entries.
+The caller supplies an existing empty directory outside the vault's data root.
+It must be owned by the daemon user, have mode exactly 0700, and not be a symlink.
+Engram pins the directory by descriptor and verifies all selected files before
+reporting success. `dryRun:true` previews without writing the target and does
+not ask for confirmation. An unsafe target refuses `restore_target_unsafe`;
+an unfinished recovery rekey refuses `restore_recovery_pending`. Windows
+does not support private targets and refuses `unsupported`.
 
 A successful `restore.run` reply lists the committed entry IDs in `restored`.
 If undo retirement fails after a commit, the entry is still in `restored` and
@@ -528,13 +573,14 @@ cloud access is unavailable and a local copy covers the selected generation.
 refusal is not a reason to fall back. `export_incomplete` means the output
 directory was retained for inspection but is not a complete export.
 
-## Backup app (`engram-backup-app-v3`)
+## Backup app (`engram-backup-app-v4`)
 
-The [v3 reply samples](engram-module/contract-samples/engram-backup-app-v3/replies.json)
+The [v4 reply samples](engram-module/contract-samples/engram-backup-app-v4/replies.json)
 are the complete current set of management frame bodies generated by the
 production handlers against a local Worker. The historical [v1 samples](engram-module/contract-samples/engram-backup-app-v1/replies.json)
-and [v2 samples](engram-module/contract-samples/engram-backup-app-v2/replies.json)
-are unchanged. Request parameters are described below. Samples are keyed by
+[v2 samples](engram-module/contract-samples/engram-backup-app-v2/replies.json), and
+[v3 samples](engram-module/contract-samples/engram-backup-app-v3/replies.json)
+are frozen and pinned by hash. Request parameters are described below. Samples are keyed by
 scenario and label the `method`, frame type (`response`, `error`, `stream_data`,
 or `stream_end`), and `reply` body. IDs, local paths, the hostname, cursors and
 wall-clock timestamps use fixture values in the recorded bodies; they are not
@@ -542,11 +588,11 @@ inputs to replay against a live account. Quota scenarios also record the
 request parameters in `request`.
 
 After installing the local Worker runtime, run the sample test to compare
-fresh replies byte-for-byte with the checked-in v3 JSON and verify the sample
+fresh replies byte-for-byte with the checked-in v4 JSON and verify the sample
 checksums. To regenerate the current set, set `ENGRAM_BACKUP_APP_SAMPLE_OUTPUT`
 to an absolute path to a new file and run the same test. Review the output
 before replacing the current `replies.json` and updating its `SHA256SUMS` with
-`shasum -a 256 replies.json > SHA256SUMS` in its directory. Do not regenerate v1 or v2.
+`shasum -a 256 replies.json > SHA256SUMS` in its directory. Do not regenerate v1–v3.
 
 ```sh
 cargo test --locked -p engram-module --bin ck-engram -- backup_app_contract_samples_match_production_replies
@@ -593,8 +639,15 @@ action result.
   omitted while paused or failing. `usedBytes`, `limitBytes` and `fullBy` are
   available only after a successful cloud usage read for this account, and
   `fullBy` only when the forecast can compute it. A usage reading less than
-  ten minutes old can be reused. `progress` is present while backing up;
-  `recoveryCode` has the same shape as in `backup.status`.
+   ten minutes old can be reused. `progress` is present while backing up.
+   `recoveryKey` is `{set:true, id}` for a format-2 recovery copy, with its
+   32-character lowercase hexadecimal id from the current copy's frame.
+   Format 1 and local-only accounts report `{set:false, id:null}`. If the
+   cached frame cannot be read or does not match the last verified chain
+   locator, the member is omitted. Offline, the last verified value still
+   applies when the cache matches. `recoveryMove` can accompany a format-1
+   cloud copy and reports whether the move can run (`ready`, `waiting`, or
+   `declined`); `waitingFor` names blocking computers when known.
 - **`backup.overview_watch {}`** uses a management subscription like
   `session.offsets_watch`. The first `StreamData` body is the current overview
   object without a `result` wrapper; further events send the changed object.
@@ -620,11 +673,9 @@ action result.
   and the applicable counters: `entriesDone`, `entriesTotal`, `bytesUploaded`,
   `bytesToUpload`, `objectsUploaded`, `objectsToUpload`, `etaSeconds`. Publish
   totals are wire bytes and objects in the upload plan; retries do not count
-  twice. `recoveryCode` is `{set, setAt?}`: enrolled accounts report `set:true`
-  even without a timestamp, and not enrolled reports `set:false`. An
-  unreadable keystore omits the member rather than claiming no code. `setAt`
-  records when Engram last set or replaced the code. No code material is
-  returned. The additions do not change legacy `enrolled`, `skippedEntries`,
+   twice. `recoveryKey` has the same shape as in overview; an unenrolled
+   computer reports `{set:false, id:null}` and an unreadable keystore omits the
+   member. The additions do not change legacy `enrolled`, `skippedEntries`,
   `lastVerify`, `capturedUnix`, or `lastPublishUnix`.
 
 ### Restore points and computers
@@ -885,7 +936,7 @@ the user need and the API that covers it.
 | 12: delete restore points | `backup.delete_restore_points`; preview, confirm, then delete eligible restore points. |
 | 14: computers | `backup.computers` with optional names for all computers; last backup size for other computers is deferred. |
 | 16: export progress | `export.start`, `export.status`, `export.cancel`, `job.watch`. |
-| 17: recovery-code status | `backup.status.recoveryCode` and overview/watch. Making a new code is deferred. |
+| 17: recovery key status | `recoveryKey` in `backup.status` and overview/watch reports the key id from the current recovery copy. |
 
 ## Agent archives
 

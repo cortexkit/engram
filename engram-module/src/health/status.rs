@@ -1482,11 +1482,9 @@ impl EngramState {
             .snapshot(plain.as_ref().map(|ks| ks.account_id))
             .unwrap_or_else(|| json!({"phase": "idle"}));
         if !file_unreadable && key_error.is_none() {
-            status["recoveryCode"] = self.recovery_code_status(
-                plain
-                    .as_ref()
-                    .map(|ks| (ks.account_id, ks.wrapper_wire.as_slice())),
-            );
+            if let Some(key) = crate::backup_app::recovery_key_status(plain.as_ref()) {
+                status["recoveryKey"] = key;
+            }
         }
         status
     }
