@@ -46,6 +46,8 @@ pub(crate) const REVOKE_OP: &str = "engram.revoke";
 
 pub(crate) const RECOVERY_CONFIRM_OP: &str = "engram.recovery_confirm";
 
+pub(crate) const RECOVERY_MOVE_OP: &str = "engram.recovery_move";
+
 pub(crate) const PURGE_OP: &str = "engram.purge";
 
 pub(crate) const BACKUP_WIPE_OP: &str = "engram.backup_wipe";
@@ -486,6 +488,19 @@ pub(crate) async fn handle_management_request(
             Err(error) => jobs::refuse(writer, &frame, error).await,
         };
     }
+    if request.method == RECOVERY_MOVE_OP {
+        let _in_flight = InFlightOp::track(state, corr, &request.method);
+        // The op asks the computer's check itself, after its gate check and
+        // under its own lock, and records a decline.
+        let result = crate::enrollment::recovery_move::handle(
+            state,
+            request.params,
+            EngramState::recovery_seal_key,
+            |summary| state.operator.confirm(writer, &frame, summary, None),
+        )
+        .await;
+        return send_route_result(writer, ver, channel, epoch, corr, result).await;
+    }
     // Track this op for the health lane's oldest-in-flight metric; the
     // guard drops on every return path (including early errors).
     let _in_flight = InFlightOp::track(state, corr, &request.method);
@@ -614,6 +629,7 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     ENROLL_COMPLETE_OP,
     REVOKE_OP,
     RECOVERY_CONFIRM_OP,
+    RECOVERY_MOVE_OP,
     PURGE_OP,
     BACKUP_WIPE_OP,
     UNENROLL_OP,

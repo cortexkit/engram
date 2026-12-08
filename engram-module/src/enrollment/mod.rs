@@ -4,6 +4,7 @@ pub(crate) mod chain;
 pub(crate) mod cloud_target;
 pub(crate) mod device_name;
 pub(crate) mod lifecycle;
+pub(crate) mod recovery_move;
 pub(crate) mod recovery_renewal;
 pub(crate) mod recovery_seal;
 pub(crate) mod rotation;

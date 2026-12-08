@@ -379,6 +379,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
+    // Daemons wait for every active computer to read RecoveryRenew before they
+    // offer to move backup recovery to the vault's recovery key. Older daemons
+    // ignore this member.
+    let recovery_renew_readers_pending = match rows
+        .devices_below_control_reader(rows_sql::control_reader::RECOVERY_RENEW_CONTROL_READER)
+    {
+        Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
+    };
     let (sweep_halted, v3, state_counts, backup_wipe_draining) =
         match crate::v3::sweep::state_fields(rows) {
             Ok(fields) => fields,
@@ -403,6 +412,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "session_reseed_unacked": session_reseed_unacked,
         // The devices that must still confirm the latest reseed.
         "reseed_pending": reseed_pending,
+        // Active computers that have not reported a control reader able to
+        // decode RecoveryRenew, including unbound or unreported ones.
+        "recovery_renew_readers_pending": recovery_renew_readers_pending,
         "pending_deletion": state_counts["pending_deletion"],
         // Per-state object count and bytes from maintained counters: the
         // reclamation backlog an operator watches drain.

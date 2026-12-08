@@ -28,6 +28,9 @@ pub(super) struct CloudState {
     pub sync_fault: Option<SyncFault>,
     pub requests: Vec<(String, String)>,
     pub refuse_device_name: bool,
+    /// Computers reported as not yet reading RecoveryRenew. A RecoveryRenew
+    /// append is refused `readers_not_ready` while any are listed.
+    pub readers_pending: Vec<[u8; 16]>,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
@@ -66,6 +69,7 @@ impl TestCloud {
             sync_fault: None,
             requests: Vec::new(),
             refuse_device_name: false,
+            readers_pending: Vec::new(),
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -258,6 +262,7 @@ fn serve(
             "calling_device_head": null,
             "used_bytes": 0,
             "quota_bytes": 10_000_000,
+            "recovery_renew_readers_pending": state.readers_pending.iter().map(crate::hex16).collect::<Vec<_>>(),
         }),
         // Record publication attempts but stop before the upload protocol:
         // the fixture tests admission, not a successful v3 commit.
@@ -297,6 +302,22 @@ fn serve(
             }
             if record.seq != state.chain.len() as u64 {
                 return reject(stream, 409, "control_head_mismatch");
+            }
+            if !state.readers_pending.is_empty()
+                && matches!(record.body, control::RecordBody::RecoveryRenew { .. })
+            {
+                let body = json!({
+                    "code": "readers_not_ready",
+                    "detail": {"computers": state.readers_pending.iter().map(crate::hex16).collect::<Vec<_>>()},
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                return;
             }
             if state.enforce_capacity
                 && state.chain.len() >= 4_088

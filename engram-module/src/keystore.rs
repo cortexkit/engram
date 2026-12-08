@@ -49,7 +49,10 @@ use retry::VaultRetry;
 #[cfg(test)]
 use state_file::LegacyFile;
 use state_file::{FileShape, UnknownFields};
-pub(crate) use state_file::{PersistedState, RecoveryRenewalJournal, RecoveryRenewalState};
+pub(crate) use state_file::{
+    PersistedState, RecoveryMoveGate, RecoveryMoveState, RecoveryRenewalJournal,
+    RecoveryRenewalState,
+};
 use vault::{KeysVault, VaultError, VaultSession};
 
 /// Serializes this process's keystore mutations, migrations and cold vault
@@ -203,6 +206,10 @@ impl Drop for Keystore {
 impl Keystore {
     pub(crate) fn recovery_renewal(&self) -> RecoveryRenewalState {
         RecoveryRenewalState::read(&self.unknown)
+    }
+
+    pub(crate) fn recovery_move(&self) -> RecoveryMoveState {
+        RecoveryMoveState::read(&self.unknown)
     }
 
     pub(crate) fn require_current_bmks(&self) -> Result<(), (String, String)> {
@@ -1563,6 +1570,30 @@ impl KeystoreFile {
                 state.unknown.record_recovery_renewal(next);
             }
             Ok(next != expected)
+        })
+    }
+
+    /// Change this enrollment's recovery move record. A keystore enrolled in
+    /// another account is refused rather than changed.
+    pub(crate) fn update_recovery_move(
+        &self,
+        account_id: [u8; 16],
+        change: impl FnOnce(&mut state_file::RecoveryMoveState),
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if state.account_id != account_id {
+                return Err(KeystoreError::Conflict(
+                    "the keystore is enrolled in another account",
+                ));
+            }
+            let before = state.unknown.recovery_move();
+            let mut next = before.clone();
+            change(&mut next);
+            if next == before {
+                return Ok(false);
+            }
+            state.unknown.record_recovery_move(&next);
+            Ok(true)
         })
     }
 

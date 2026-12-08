@@ -180,6 +180,9 @@ pub(crate) struct HealthSnapshot {
     pub(crate) keystore_error: Option<String>,
     pub(crate) missing_recovery_key: bool,
     pub(crate) recovery_health: Option<crate::enrollment::recovery_renewal::RecoveryHealth>,
+    /// Moving a format-1 recovery copy to the vault's recovery key: waiting,
+    /// ready or declined.
+    pub(crate) recovery_move_health: Option<String>,
     pub(crate) keys_out_of_date: bool,
     pub(crate) staged: u64,
     pub(crate) staged_unpublished: u64,
@@ -571,6 +574,9 @@ fn health_detail_with_publish_reason(
     }
     if let Some(recovery) = snap.recovery_health {
         conditions.push(recovery.detail().into());
+    }
+    if let Some(line) = &snap.recovery_move_health {
+        conditions.push(line.clone());
     }
     if snap.capture_halted || snapshot.capture_failure_halted == Some(true) {
         let reason = match (snap.capture_halted, snapshot.capture_failure_halted) {
@@ -1849,6 +1855,9 @@ impl EngramState {
             recovery_health: enrollment.as_ref().and_then(|enrollment| {
                 crate::enrollment::recovery_renewal::health(&enrollment.state)
             }),
+            recovery_move_health: enrollment
+                .as_ref()
+                .and_then(|enrollment| crate::enrollment::recovery_move::health(&enrollment.state)),
             keys_out_of_date: enrollment
                 .as_ref()
                 .and_then(|enrollment| enrollment.keys.as_ref())

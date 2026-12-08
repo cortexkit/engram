@@ -171,6 +171,9 @@ impl EngramState {
         }
         let mut reply = inputs.render();
         reply["recoveryCode"] = self.recovery_code_status(Some((ks.account_id, &ks.wrapper_wire)));
+        if let Some(recovery_move) = crate::enrollment::recovery_move::overview(&ks) {
+            reply["recoveryMove"] = recovery_move;
+        }
         if let Some(reading) = reading {
             reply["usedBytes"] = json!(reading.used_bytes);
             reply["limitBytes"] = json!(reading.limit_bytes);

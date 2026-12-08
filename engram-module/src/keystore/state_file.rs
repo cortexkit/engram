@@ -86,6 +86,38 @@ pub(crate) struct RecoveryRenewalJournal {
     pub(crate) recovery_key_id: [u8; 16],
 }
 
+/// What this computer last learned about moving a format-1 account's
+/// recovery copy to the vault's recovery key. It holds device pseudonyms,
+/// never computer names, which stay sealed on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecoveryMoveState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gate: Option<RecoveryMoveGate>,
+    /// The person declined the computer's check for the move. The move is
+    /// no longer offered, but `engram.recovery_move` can still run it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) declined: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecoveryMoveGate {
+    /// Every active computer reads RecoveryRenew and this vault has a
+    /// recovery key.
+    Ready,
+    /// These computers have not reported a reader that knows RecoveryRenew.
+    Waiting(Vec<[u8; 16]>),
+}
+
+impl RecoveryMoveState {
+    pub(super) fn read(fields: &BTreeMap<String, serde_json::Value>) -> Self {
+        fields
+            .get("recovery_move")
+            .and_then(|value| Self::deserialize(value).ok())
+            .unwrap_or_default()
+    }
+}
+
 impl RecoveryRenewalState {
     pub(crate) fn matched(id: [u8; 16]) -> Self {
         Self {
@@ -143,6 +175,21 @@ impl UnknownFields {
 
     pub(crate) fn record_recovery_renewal(&mut self, recovery: RecoveryRenewalState) {
         recovery.record(&mut self.0);
+    }
+
+    pub(crate) fn recovery_move(&self) -> RecoveryMoveState {
+        RecoveryMoveState::read(&self.0)
+    }
+
+    pub(crate) fn record_recovery_move(&mut self, recovery_move: &RecoveryMoveState) {
+        if *recovery_move == RecoveryMoveState::default() {
+            self.0.remove("recovery_move");
+        } else {
+            self.0.insert(
+                "recovery_move".into(),
+                serde_json::to_value(recovery_move).expect("fixed recovery move fields"),
+            );
+        }
     }
 }
 

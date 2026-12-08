@@ -26,6 +26,12 @@ pub(crate) struct PreparedApproval {
     pub(crate) unenroll: Option<enrollment::unenroll::UnenrollPlan>,
 }
 
+/// The computer's check for `engram.recovery_move`. Approving ends the old
+/// backup recovery code; the other computers keep their keys and backups.
+pub(crate) fn recovery_move_summary() -> String {
+    "move backup recovery to your vault's recovery key; the old backup recovery code stops working, and your other computers keep backing up".into()
+}
+
 pub(crate) fn routine_confirmation_operation(
     method: &str,
     quota_raise_only: bool,

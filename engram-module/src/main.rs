@@ -1282,6 +1282,11 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Finish a pending legacy recovery-code confirmation.".to_string()),
                 },
                 ManagementOperation {
+                    name: RECOVERY_MOVE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Move backup recovery from the old recovery code to the vault's recovery key, with the computer's check. Waits until every computer has updated; the old code then stops working.".to_string()),
+                },
+                ManagementOperation {
                     name: PURGE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Permanently delete this account and every object it holds in the cloud.".to_string()),

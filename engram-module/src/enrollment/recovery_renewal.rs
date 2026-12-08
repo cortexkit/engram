@@ -97,17 +97,38 @@ fn check_enrollment(state: &EngramState) -> Result<(), Refusal> {
         .load()
         .map_err(ceremony_failure)?
         .ok_or_else(enrollment_changed)?;
-    check(&target, kf, store, ks, || state.recovery_seal_key())
+    check_all(&target, kf, store, ks, || state.recovery_seal_key())
 }
 
-fn enrollment_changed() -> Refusal {
+/// The start-up and daily check: renew a format-2 copy whose vault key
+/// changed, then, for a format-1 copy, record whether backup recovery can
+/// move to the vault's recovery key.
+pub(super) fn check_all(
+    target: &CloudTarget,
+    kf: &KeystoreFile,
+    store: &EngramStore,
+    ks: Keystore,
+    get_key: impl Fn() -> Result<RecoverySealKey, Refusal>,
+) -> Result<(), Refusal> {
+    check(target, kf, store, ks, &get_key)?;
+    let ks = kf
+        .load()
+        .map_err(ceremony_failure)?
+        .ok_or_else(enrollment_changed)?;
+    if super::recovery_seal::uses_vault_key(&ks.wrapper_wire) {
+        return Ok(());
+    }
+    super::recovery_move::observe_gate(target, kf, &ks, &get_key).map(|_| ())
+}
+
+pub(super) fn enrollment_changed() -> Refusal {
     (
         "keystore_changed".into(),
         "the enrollment changed during the recovery key check".into(),
     )
 }
 
-fn cache_copy(
+pub(super) fn cache_copy(
     target: &CloudTarget,
     kf: &KeystoreFile,
     store: &EngramStore,
@@ -140,7 +161,11 @@ fn derive(ks: &Keystore, row: RecoveryRenewalJournal, epoch: u32) -> RecoveryRen
     )
 }
 
-fn journal_landed(ks: &Keystore, row: RecoveryRenewalJournal, chain: &[ControlRecord]) -> bool {
+pub(super) fn journal_landed(
+    ks: &Keystore,
+    row: RecoveryRenewalJournal,
+    chain: &[ControlRecord],
+) -> bool {
     let signer = SigningKey::from_bytes(&ks.device_seed)
         .verifying_key()
         .to_bytes();
@@ -230,31 +255,116 @@ pub(super) fn check(
             .update_recovery_renewal(&ks, roster.wrapper_locator, recovery, next)
             .map_err(ceremony_failure);
     };
-    kf.update_recovery_renewal(&ks, roster.wrapper_locator, recovery, next)
+    let at = Current {
+        target,
+        kf,
+        store,
+        ks: &ks,
+        chain: &chain,
+        roster: &roster,
+    };
+    renew(at, recovery, next, row, key).map_err(RenewFailure::into_refusal)
+}
+
+/// The verified account state a renewal starts from.
+pub(super) struct Current<'a> {
+    pub(super) target: &'a CloudTarget,
+    pub(super) kf: &'a KeystoreFile,
+    pub(super) store: &'a EngramStore,
+    pub(super) ks: &'a Keystore,
+    pub(super) chain: &'a [ControlRecord],
+    pub(super) roster: &'a RosterState,
+}
+
+pub(super) enum RenewFailure {
+    /// The Worker refused the append because these active computers have not
+    /// reported a control reader that decodes RecoveryRenew. Nothing landed.
+    ReadersNotReady(Vec<[u8; 16]>),
+    Refused(Refusal),
+}
+
+impl From<Refusal> for RenewFailure {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl RenewFailure {
+    pub(super) fn into_refusal(self) -> Refusal {
+        match self {
+            Self::ReadersNotReady(_) => (
+                "readers_not_ready".into(),
+                "Another computer must update before backups use your vault's recovery key".into(),
+            ),
+            Self::Refused(refusal) => refusal,
+        }
+    }
+}
+
+/// The computers a `readers_not_ready` append refusal names, or `None` for
+/// any other outcome.
+fn readers_not_ready(error: &crate::cloud::CloudError) -> Option<Vec<[u8; 16]>> {
+    let crate::cloud::CloudError::Rejected(409, body) = error else {
+        return None;
+    };
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    if body["code"] != "readers_not_ready" {
+        return None;
+    }
+    body["detail"]["computers"]
+        .as_array()?
+        .iter()
+        .map(|id| id.as_str().and_then(crate::hex_to_16))
+        .collect()
+}
+
+/// Persist `next` (whose journal names the seed and vault key id), upload the
+/// copy it derives, append RecoveryRenew and reconcile against the chain. A
+/// lost reply or a competing append is settled by reading the chain back.
+pub(super) fn renew(
+    at: Current<'_>,
+    recovery: RecoveryRenewalState,
+    next: RecoveryRenewalState,
+    row: RecoveryRenewalJournal,
+    key: RecoverySealKey,
+) -> Result<(), RenewFailure> {
+    let Current {
+        target,
+        kf,
+        store,
+        ks,
+        chain,
+        roster,
+    } = at;
+    kf.update_recovery_renewal(ks, roster.wrapper_locator, recovery, next)
         .map_err(ceremony_failure)?;
     let signer = SigningKey::from_bytes(&ks.device_seed);
-    let record = upload_copy(target, &ks, &chain, &roster, row, key, &signer)?;
+    let record = upload_copy(target, ks, chain, roster, row, key, &signer)?;
     let append = target.control_append(
         ks.account_id,
         &signer,
         roster.head,
         control::record_to_bytes(&record),
     );
-    let (current_chain, current_roster) = read_revoke_chain(target, &ks)?;
-    let landed = journal_landed(&ks, row, &current_chain);
+    let (current_chain, current_roster) = read_revoke_chain(target, ks)?;
+    let landed = journal_landed(ks, row, &current_chain);
     if !landed && current_roster.head == roster.head {
-        return Err(append.err().map(cloud_route_error).unwrap_or_else(|| {
-            (
+        return Err(match append {
+            Err(error) => match readers_not_ready(&error) {
+                Some(computers) => RenewFailure::ReadersNotReady(computers),
+                None => RenewFailure::Refused(cloud_route_error(error)),
+            },
+            Ok(_) => RenewFailure::Refused((
                 "recovery_renew_reconcile_failed".into(),
                 "the verified chain does not contain the recovery renewal".into(),
-            )
-        }));
+            )),
+        });
     }
 
-    let current_frame = cache_copy(target, kf, store, &ks, &current_chain, &current_roster)?;
+    let current_frame = cache_copy(target, kf, store, ks, &current_chain, &current_roster)?;
     if landed || current_frame.recovery_key_id == Some(row.recovery_key_id) {
         kf.update_recovery_renewal(
-            &ks,
+            ks,
             current_roster.wrapper_locator,
             next,
             RecoveryRenewalState::matched(row.recovery_key_id),
@@ -265,7 +375,7 @@ pub(super) fn check(
         // renewal against the new locator.
         // Keep the old match until a subsequent check sees the vault match.
         kf.update_recovery_renewal(
-            &ks,
+            ks,
             current_roster.wrapper_locator,
             next,
             RecoveryRenewalState {
