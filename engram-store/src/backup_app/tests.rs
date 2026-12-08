@@ -106,8 +106,9 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
     drop(snapshot);
     drop(source);
 
+    let head = u64::from(MIGRATIONS.last().unwrap().version);
     let migrated = EngramStore::open(&copy_descriptor).unwrap();
-    assert_eq!(migrated.schema_head().unwrap(), 78);
+    assert_eq!(migrated.schema_head().unwrap(), head);
     assert_eq!(
         migrated.generation_with_trigger(1).unwrap(),
         Some((first.clone(), None))
@@ -120,7 +121,7 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
     let previous = EngramStore::open_with_chain(&copy_descriptor, previous_chain).unwrap();
     assert_eq!(
         previous.schema_head().unwrap(),
-        78,
+        head,
         "reopen must not downgrade the schema"
     );
     assert_eq!(previous.generation(Some(1)).unwrap(), Some(first));
@@ -148,7 +149,8 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
 fn schema_77_reopens_pending_deletion_and_can_still_write_ordinary_answers() {
     let path = store_dir();
     let descriptor = descriptor_at(&path);
-    let previous_chain = &MIGRATIONS[..MIGRATIONS.len() - 1];
+    // The build before schema 78: later migrations don't change what it reads.
+    let previous_chain = &MIGRATIONS[..MIGRATIONS.iter().position(|m| m.version == 78).unwrap()];
     assert_eq!(previous_chain.last().unwrap().version, 77);
     let now = 15 * DAY;
     let request = "backup.delete_restore_points";
@@ -186,7 +188,10 @@ fn schema_77_reopens_pending_deletion_and_can_still_write_ordinary_answers() {
     drop(migrated);
 
     let previous = EngramStore::open_with_chain(&descriptor, previous_chain).unwrap();
-    assert_eq!(previous.schema_head().unwrap(), 78);
+    assert_eq!(
+        previous.schema_head().unwrap(),
+        u64::from(MIGRATIONS.last().unwrap().version)
+    );
     // Use the previous INSERT's column list: it does not know about pending.
     previous.inner.with_conn(|conn| {
         conn.execute(
