@@ -96,6 +96,25 @@ impl RevokePlan {
             }
         }
     }
+
+    pub(crate) fn require_unchanged(&self, current: &Self) -> Result<(), Refusal> {
+        if self == current {
+            return Ok(());
+        }
+        let approved_effect = self.description();
+        let current_effect = current.description();
+        let change = if approved_effect == current_effect {
+            "The pending removal or its recovery key changed.".into()
+        } else {
+            format!(
+                "You confirmed: {approved_effect}. The current request would: {current_effect}."
+            )
+        };
+        Err((
+            "revoke_changed".into(),
+            format!("{change} Review the current request and try again."),
+        ))
+    }
 }
 
 pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<RevokePlan, Refusal> {
@@ -163,11 +182,7 @@ impl RevokePlan {
     pub(crate) fn resolve_seal(
         &mut self,
         state: &EngramState,
-        target: &cloud::CloudTarget,
-        (chain, roster): (
-            &[engram_core::control::ControlRecord],
-            &engram_core::control::RosterState,
-        ),
+        already_moved: impl FnOnce() -> Result<bool, Refusal>,
     ) -> Result<Option<enrollment::recovery_seal::RecoverySealKey>, Refusal> {
         if let Self::Remove {
             journal: None,
@@ -177,8 +192,7 @@ impl RevokePlan {
             ..
         } = self
         {
-            let frame = enrollment::recovery_seal::current_frame(target, chain, roster)?;
-            let moved = frame.recovery_key_id.is_some();
+            let moved = already_moved()?;
             let (plan, key) = state.choose_recovery_seal(moved)?;
             *moves_recovery = !moved && matches!(plan, SealPlan::Vault(_));
             *seal = Some(plan);
@@ -203,21 +217,21 @@ impl RevokePlan {
 fn prepare_revoke_prompt(state: &EngramState, params: &Value) -> Result<RevokePlan, Refusal> {
     let mut plan = prepare_revoke(state, params)?;
     validate_cloud_arguments(params)?;
+    // Loading keys can migrate the keystore, and syncing the roster signs
+    // requests and writes state. Until approval, use only the cached copy and
+    // a local vault read. Execution checks the plan against the cloud again.
+    let enrollment = state
+        .keystore
+        .as_ref()
+        .map_or(Ok(None), |kf| kf.reporting_enrollment(false))
+        .map_err(crate::state::enrollment_load_failure)?
+        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
     preflight(state, REVOKE_OP, params)?;
-    if matches!(
-        plan,
-        RevokePlan::Remove {
-            journal: None,
-            decline_rotation: false,
-            ..
-        }
-    ) {
-        if let (Some(kf), Some(target)) = (&state.keystore, state.cloud_target(params)) {
-            let ks = sync_cloud(state, &target, kf)?;
-            let (chain, roster) = enrollment::revoke::read_revoke_chain(&target, &ks)?;
-            plan.resolve_seal(state, &target, (&chain, &roster))?;
-        }
-    }
+    drop(plan.resolve_seal(state, || {
+        Ok(enrollment::recovery_seal::uses_vault_key(
+            &enrollment.state.wrapper_wire,
+        ))
+    })?);
     Ok(plan)
 }
 
@@ -774,8 +788,12 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
         state.check_recovery_rekey_pending()?;
     }
     // Loading an older keystore can migrate its secrets. Recovery must first
-    // authenticate the chain-named copy, including when it resumes a journal.
-    if method != RECOVER_OP && state.enrollment_checked()?.is_none() && needs_enrollment {
+    // authenticate the chain-named copy, and revoke checks only metadata until
+    // the operator approves.
+    if !matches!(method, RECOVER_OP | REVOKE_OP)
+        && state.enrollment_checked()?.is_none()
+        && needs_enrollment
+    {
         return Err(("not_enrolled".into(), "run engram.enroll first".into()));
     }
     state

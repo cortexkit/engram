@@ -505,16 +505,23 @@ fn vault_recovery_seal_does_not_move_under_a_legacy_approval() {
     let _kdf = kdf();
     let f = Fixture::new(3);
     let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
-    assert_eq!(
-        with_test_reply(VAULT_RECOVERY_KEY, || {
-            f.state.revoke_prepared(&f.params, approval.revoke.as_ref())
-        })
-        .unwrap_err()
-        .0,
-        "revoke_changed"
+    let prompt = approval.summary.unwrap();
+    assert!(prompt.contains("replacement recovery code"), "{prompt}");
+    assert!(f.cloud.state.lock().unwrap().requests.is_empty());
+    let (code, message) = with_test_reply(VAULT_RECOVERY_KEY, || {
+        f.state.revoke_prepared(&f.params, approval.revoke.as_ref())
+    })
+    .unwrap_err();
+    assert_eq!(code, "revoke_changed");
+    assert!(
+        message.contains("old backup code stops working"),
+        "{message}"
     );
     assert!(f.journal().is_none());
-    assert!(f.cloud.state.lock().unwrap().sent.is_empty());
+    let cloud = f.cloud.state.lock().unwrap();
+    assert!(cloud.sent.is_empty());
+    assert!(!cloud.requests.iter().any(|(method, _)| method == "PUT"));
+    drop(cloud);
     f.finish();
 }
 

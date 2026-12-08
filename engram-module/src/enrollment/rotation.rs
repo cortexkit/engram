@@ -358,10 +358,7 @@ impl EngramState {
         use crate::approval::RevokePlan;
         let mut plan = crate::approval::prepare_revoke(self, params)?;
         let check_plan = |plan: &RevokePlan| {
-            if approved.is_some_and(|approved| approved != plan) {
-                return Err(("revoke_changed".into(), "The pending removal or key change changed while you were confirming. Review the current request and try again.".into()));
-            }
-            Ok(())
+            approved.map_or(Ok(()), |approved| approved.require_unchanged(plan))
         };
         let store = self
             .store
@@ -446,7 +443,10 @@ impl EngramState {
         let ks = sync_cloud(self, &target, kf)?;
         let verified = read_revoke_chain(&target, &ks)?;
         require_verified_roster_bmks(&ks, kf, &verified.1)?;
-        let key = plan.resolve_seal(self, &target, (&verified.0, &verified.1))?;
+        let key = plan.resolve_seal(self, || {
+            let frame = super::recovery_seal::current_frame(&target, &verified.0, &verified.1)?;
+            Ok(frame.recovery_key_id.is_some())
+        })?;
         check_plan(&plan)?;
         if let Some(pending) = pending.as_ref() {
             let supersedes_code = match &plan {

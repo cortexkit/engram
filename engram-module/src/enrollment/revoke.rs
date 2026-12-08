@@ -8,7 +8,7 @@ const ORDINARY_CONTROL_LIMIT: usize = 4_088;
 
 type Refusal = (String, String);
 
-pub(crate) fn read_revoke_chain(
+pub(super) fn read_revoke_chain(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
 ) -> Result<(Vec<ControlRecord>, RosterState), Refusal> {

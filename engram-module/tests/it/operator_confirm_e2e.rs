@@ -278,7 +278,6 @@ fn ordinary_params(method: &str, daemon: &TestDaemon, code: Option<&str>) -> Val
         "engram.enroll_approve" => {
             json!({"confirm":true,"challengeId":engram_core::jwt::b64url_encode(&[3;32])})
         }
-        "engram.revoke" => json!({"confirm":true,"devicePseudonym":"22".repeat(16)}),
         "engram.purge" => json!({"confirmPhrase":"delete my cloud backups permanently"}),
         "engram.unenroll" => json!({"confirmPhrase":"delete my local engram enrollment"}),
         "engram.retention_set" => json!({"keepGenerations":3,"keepDays":7}),
@@ -468,11 +467,99 @@ decline_case!(
     "engram.enroll_complete",
     Transfer
 );
-decline_case!(
-    decline_revoke_preserves_store_and_disk,
-    "engram.revoke",
-    Enrolled
-);
+#[test]
+fn decline_revoke_preserves_store_and_disk() {
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let proxy = RecordingProxy::start("http://127.0.0.1:1".into()).unwrap();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for legacy in [false, true] {
+                let (daemon, _module, mut stream, route) =
+                    fixture("approve\ndecline\n", None).await;
+                daemon.vault.state().no_recovery_key = legacy;
+                let enrolled = rpc(
+                    &mut stream,
+                    route,
+                    "engram.enroll",
+                    json!({"localOnly":true}),
+                )
+                .await;
+                assert_eq!(enrolled["complete"], true);
+                assert_eq!(enrolled["recoveryCode"].is_string(), legacy);
+                let dir = home(&daemon);
+                let keystore = std::fs::read(dir.join("keystore.json")).unwrap();
+                let state: Value = serde_json::from_slice(&keystore).unwrap();
+                let wrapper =
+                    serde_json::from_value::<Vec<u8>>(state["wrapper_wire"].clone()).unwrap();
+                let frame = engram_core::wrapper::parse_wrapper_frame(&wrapper).unwrap();
+                assert_eq!(frame.recovery_key_id.is_none(), legacy);
+                let before = snapshot(&daemon);
+                // Where SQLite permits another process to read its open files,
+                // also check the database and WAL bytes, not just the rows.
+                #[cfg(unix)]
+                let read_store = || {
+                    ["store.db", "store.db-wal"].map(|name| match std::fs::read(dir.join(name)) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => panic!("reading {name}: {error}"),
+                    })
+                };
+                #[cfg(unix)]
+                let store = read_store();
+                assert_eq!(support::prompt_events(&daemon.operator_events).len(), 1);
+                let device = "22".repeat(16);
+                let error = refused(
+                    &mut stream,
+                    route,
+                    "engram.revoke",
+                    json!({"confirm":true,"devicePseudonym":device,"workerUrl":proxy.url()}),
+                    "operator_declined",
+                )
+                .await;
+                assert_eq!(error["detail"]["daemonCode"], "operator_declined");
+                let requests = proxy.take_requests();
+                assert!(requests.is_empty(), "declined revoke sent {requests:?}");
+                assert_eq!(std::fs::read(dir.join("keystore.json")).unwrap(), keystore);
+                #[cfg(unix)]
+                assert!(
+                    read_store() == store,
+                    "declined revoke changed the SQLite database or WAL"
+                );
+                assert_eq!(
+                    snapshot(&daemon),
+                    before,
+                    "declined revoke changed disk or store state"
+                );
+                let prompts = support::prompt_events(&daemon.operator_events);
+                assert_eq!(prompts.len(), 2, "revoke must ask exactly once");
+                let text = prompts[1]["text"].as_str().unwrap();
+                assert!(
+                    text.starts_with("approve a request from engram: "),
+                    "{text}"
+                );
+                assert!(text.ends_with("(requested by a local program)"), "{text}");
+                assert!(text.contains(&device), "{text}");
+                if let Some(code) = enrolled["recoveryCode"].as_str() {
+                    assert!(text.contains("replacement recovery code"), "{text}");
+                    assert!(
+                        !text.contains(code),
+                        "recovery codes must not enter presence prompts"
+                    );
+                } else {
+                    assert!(text.contains("your vault's recovery key"), "{text}");
+                }
+            }
+        });
+}
 decline_case!(
     decline_purge_preserves_store_and_disk,
     "engram.purge",
