@@ -393,9 +393,11 @@ mod format2_tests {
             recovery_key_id: [u8; 16],
         }
 
-        // The vault's synthetic test vector, frozen from claustrum commit
-        // 1f69ee8ceb631a5f97590e169ff596fe0d74e41c:
-        // crates/credentials-module/tests/fixtures/recovery-derived-key-v1/derivation.json.
+        // The Credential Vault's own derivation vector: a fixed test recovery
+        // key and the key it derives for `engram/recovery-copy/v1`. Sealing
+        // under that derived key proves engram uses the vault's key unchanged.
+        // Copied from the vault repository (claustrum) at commit 1f69ee8c,
+        // `crates/credentials-module/tests/fixtures/recovery-derived-key-v1/derivation.json`.
         let vector: Vector<'_> = serde_json::from_str(include_str!(
             "../tests/vectors/recovery-derived-key-v1.json"
         ))
