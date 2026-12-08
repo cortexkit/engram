@@ -719,6 +719,7 @@ impl EngramState {
         if observed_attempt.is_none() {
             ensure_cloud_plane_version(&target)?;
         }
+        let had_cloud_enrollment = ks.cloud_account;
         if let Some(Err(failure)) = observed_attempt
             .is_none()
             .then(|| sync_chain_settling_with_cause(&target, &ks, kf))
@@ -780,6 +781,9 @@ impl EngramState {
             "keystore vanished during v3 cloud sync".into(),
         ))?;
         ks.require_current_bmks()?;
+        if !had_cloud_enrollment && ks.cloud_account {
+            crate::enrollment::device_name::publish(&target, kf, &ks);
+        }
         if ks
             .verified_key_epoch
             .is_some_and(|epoch| generation.key_epoch < epoch)

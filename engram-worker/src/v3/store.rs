@@ -90,6 +90,7 @@ pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v3_device_leases (device BLOB PRIMARY KEY, term INTEGER NOT NULL, instance_id BLOB NOT NULL, expires_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_index_sets (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, kind INTEGER NOT NULL, finalized INTEGER NOT NULL, declared_at INTEGER NOT NULL DEFAULT 0, expected_digest BLOB, expected_count INTEGER NOT NULL, last_named_at INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
+    crate::rows_sql::DEVICE_NAMES_SCHEMA,
 ];
 
 /// Advances the sequence the sweep's quota audit compares across an R2

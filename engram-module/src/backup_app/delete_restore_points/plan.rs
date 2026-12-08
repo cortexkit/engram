@@ -238,7 +238,7 @@ impl Plan {
     pub fn summary(&self, own: [u8; 16]) -> Result<String, Refusal> {
         let device = hex16(&self.device);
         let local = (self.device == own)
-            .then(super::super::computers::system_name)
+            .then(crate::enrollment::device_name::system_name)
             .flatten()
             .map(|name| crate::operator_confirm::quoted(&name))
             .filter(|name| name.len() <= 38);

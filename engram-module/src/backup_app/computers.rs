@@ -1,5 +1,6 @@
 use super::list::{GenerationPage, GenerationState};
 use super::{EngramState, Refusal};
+use crate::enrollment::{device_name, ensure_worker_token_resyncing};
 use crate::{hex16, store_error};
 use engram_store::EngramStore;
 use serde_json::{json, Value};
@@ -69,36 +70,43 @@ fn remote_summaries(
     summaries
 }
 
-pub(super) fn system_name() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    let name = {
-        let read = |command: &str, args: &[&str]| {
-            let output = std::process::Command::new(command)
-                .env_clear()
-                .args(args)
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            String::from_utf8(output.stdout).ok()
-        };
-        read("/usr/sbin/scutil", &["--get", "ComputerName"]).or_else(|| read("/bin/hostname", &[]))
-    };
-    #[cfg(target_os = "linux")]
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
-    #[cfg(windows)]
-    let name = std::env::var("COMPUTERNAME").ok();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let name: Option<String> = None;
-    name.map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-}
-
 impl EngramState {
     pub(crate) fn backup_computers(&self, params: &Value) -> Result<Value, Refusal> {
         let ks = self.enrollment_checked()?.ok_or_else(super::not_enrolled)?;
         let own = ks.device_pseudonym;
+        let target = self.cloud_target_for_publish(params);
+        let target = if ks.roster_devices.iter().any(|(_, device)| *device != own) {
+            target?
+        } else {
+            target.ok().flatten()
+        };
+        let target = target.filter(|target| {
+            ks.is_cloud_enrollment()
+                && ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref()).is_ok()
+        });
+        let names_reply = target
+            .as_ref()
+            .and_then(|target| target.get_roster(&ks.account_id).ok());
+        // Refreshing a token at a stale head may have verified and saved a new roster.
+        // Only the local, verified membership selects rows, never the name reply.
+        let ks = target
+            .as_ref()
+            .and_then(|_| self.enrollment_checked().ok().flatten())
+            .filter(|current| {
+                current.account_id == ks.account_id
+                    && current.keyset_id == ks.keyset_id
+                    && current.device_pseudonym == own
+            })
+            .unwrap_or(ks);
+        let mut names = names_reply
+            .as_ref()
+            .map(|reply| device_name::roster_names(&ks, reply))
+            .unwrap_or_default();
+        if !ks.is_cloud_enrollment() {
+            if let Some(name) = device_name::system_name() {
+                names.insert(own, name);
+            }
+        }
         let roster: BTreeSet<_> = ks
             .roster_devices
             .iter()
@@ -113,15 +121,20 @@ impl EngramState {
         let remote = if roster.iter().any(|device| *device != own) {
             // The local verified roster is still useful if the Worker cannot
             // supply optional publication summaries.
-            self.cloud_target_for_publish(params)?
-                .and_then(|target| GenerationPage::read(&target, &ks, None).ok())
+            target
+                .as_ref()
+                .and_then(|target| {
+                    GenerationPage::read_with(None, |after| {
+                        target.authenticated_generation_page(&ks, after)
+                    })
+                    .ok()
+                })
                 .map(|page| remote_summaries(&roster, own, page))
                 .unwrap_or_default()
         } else {
             BTreeMap::new()
         };
         let now = super::now_ms();
-        let name = system_name();
         let mut items = Vec::with_capacity(roster.len());
         for computer in roster {
             let this = computer == own;
@@ -129,10 +142,8 @@ impl EngramState {
             if let Some(at) = added_at.get(&computer) {
                 item["addedAt"] = json!(at);
             }
-            if this {
-                if let Some(name) = &name {
-                    item["name"] = json!(name);
-                }
+            if let Some(name) = names.remove(&computer) {
+                item["name"] = json!(name);
             }
             if let Some(summary) = if this {
                 local.as_ref()

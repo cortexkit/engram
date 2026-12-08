@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 
 #[path = "control_reader.rs"]
 pub mod control_reader;
+#[path = "device_name_rows.rs"]
+mod device_name_rows;
+pub(crate) use device_name_rows::SCHEMA as DEVICE_NAMES_SCHEMA;
 #[path = "metering.rs"]
 pub mod metering;
 #[path = "v3/task_kinds.rs"]
@@ -1605,6 +1608,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE INDEX IF NOT EXISTS v2_wrapper_backfill_incomplete ON v2_wrapper_backfill(next_seq) WHERE next_seq>0",
             "CREATE TABLE IF NOT EXISTS v2_control_chain (seq INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
+            DEVICE_NAMES_SCHEMA,
             // Which device key the control chain binds to each roster
             // pseudonym. See `SqlRows::bound_device`.
             "CREATE TABLE IF NOT EXISTS v2_roster_backfill_meta (id INTEGER PRIMARY KEY CHECK(id=1), control_head BLOB NOT NULL, missing_count INTEGER NOT NULL)",
@@ -1752,6 +1756,7 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map(|device| vec![SqlParam::Blob(device.to_vec())])
                 .collect::<Vec<_>>();
             self.write_values("INSERT INTO v2_roster(device) VALUES", &values, "", false)?;
+            self.remove_unrostered_device_names()?;
             return Ok(());
         }
         if let Effect::SetReseedPending(devices) = effect {

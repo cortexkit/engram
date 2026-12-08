@@ -18,6 +18,8 @@ use std::collections::BTreeSet;
 use subc_protocol::FrameType;
 #[path = "cloud_restore.rs"]
 mod cloud_restore;
+#[path = "computer_names.rs"]
+mod computer_names;
 #[path = "joined_export.rs"]
 mod joined_export;
 #[path = "cloud_restore/rolling.rs"]

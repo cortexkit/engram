@@ -11,6 +11,46 @@ const FIELD_INSTANCE_NONCE: &str = "instance_nonce";
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+#[test]
+fn device_names_survive_roster_updates_and_are_removed_by_revocation_and_purge() {
+    use engram_core::device_name::DeviceNameRecord;
+
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("device-name".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    let roster = |devices| Effect::UpdateRoster(RosterState { devices });
+    let (a, b) = ([1; 16], [2; 16]);
+    rows.apply(&[roster(vec![a, b])]).unwrap();
+    for (device, byte) in [(a, 11), (b, 22)] {
+        rows.put_device_name(
+            &DeviceNameRecord {
+                device,
+                epoch: 1,
+                sealed: vec![byte; 64],
+            },
+            123,
+        )
+        .unwrap();
+    }
+    rows.apply(&[roster(vec![a, b])]).unwrap();
+    assert_eq!(rows.device_names().unwrap().len(), 2);
+    rows.apply(&[roster(vec![a])]).unwrap();
+    let remaining = rows.device_names().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].device, a);
+    assert_eq!(remaining[0].sealed, vec![11; 64]);
+
+    let mut progress = purge_rows::WipeProgress {
+        v3_tables: vec!["v3_device_names".into()],
+        ..Default::default()
+    };
+    purge_rows::wipe_sql_page(&rows, &mut progress).unwrap();
+    assert!(progress.sql_done);
+    assert!(rows.device_names().unwrap().is_empty());
+}
+
 fn mock_with_rows(rows: Vec<Vec<u8>>) -> MockSqlBackend {
     MockSqlBackend {
         rows: std::sync::Mutex::new(rows),

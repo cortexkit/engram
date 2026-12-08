@@ -98,7 +98,7 @@ impl Session {
             } else {
                 state.settings.refuse(managed_settings_path_error());
             }
-            return None;
+            return crate::enrollment::device_name::at_start(&state);
         }
         match config_declaration(managed_path) {
             Ok(declaration) => {
@@ -174,6 +174,9 @@ impl Session {
         match self.call::<ConfigDeclareReply>(writer, &declaration).await {
             Ok(_) => self.refresh_with_retry(&mut delivery, state, writer).await,
             Err(error) => state.settings.refuse(error.to_string()),
+        }
+        if let Some(refresh) = crate::enrollment::device_name::at_start(state) {
+            let _ = refresh.await;
         }
         // Even when declaration was refused, it was the one declaration for this
         // connection. A new hint triggers another settings refresh.

@@ -262,6 +262,10 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 }
 
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
+    if route == "device-name" {
+        // JSON encodes each sealed byte as up to three digits and a comma.
+        return Some((engram_core::device_name::MAX_SEALED_LEN * 4 + 128) as u64);
+    }
     if route == "session-index" {
         return Some(510);
     }
@@ -871,6 +875,11 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
             trailing_segment: None,
         },
         (Method::Post, ["a", account_id, "auth"]) => EdgeRoute::DeviceAuth { account_id },
+        (Method::Put, ["a", account_id, "device-name"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "device-name",
+            trailing_segment: None,
+        },
         (Method::Delete, ["a", account_id, "purge"]) => EdgeRoute::AccountDo {
             account_id,
             route: "purge",
@@ -1016,7 +1025,7 @@ pub(crate) fn account_route_credential_denial(
         (
             auth::CredentialProfile::AccountJwt,
             "publish" | "roster" | "restore" | "session" | "generations" | "purge"
-            | "session-index",
+            | "session-index" | "device-name",
         ) => Some("device_token_required"),
         _ => None,
     }

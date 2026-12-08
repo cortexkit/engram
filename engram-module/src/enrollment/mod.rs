@@ -2,6 +2,7 @@ mod approval;
 mod ceremony;
 pub(crate) mod chain;
 pub(crate) mod cloud_target;
+pub(crate) mod device_name;
 pub(crate) mod lifecycle;
 pub(crate) mod rotation;
 pub(crate) mod unenroll;
@@ -1171,6 +1172,7 @@ impl EngramState {
             pending.request_digest,
         )?;
         kf.remember_roster_additions(&cloud_chain, &cloud_roster);
+        device_name::publish(&target, kf, &ks);
         Ok(completed(device_pseudonym))
     }
 }

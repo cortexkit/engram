@@ -20,6 +20,7 @@ use engram_core::client_ops;
 use tokio_util::bytes::Bytes;
 
 mod device_auth;
+mod device_name;
 mod http;
 mod lifecycle;
 use self::http::client_builder;
@@ -1047,31 +1048,6 @@ impl CloudTarget {
                 None => return Ok(records),
             }
         }
-    }
-
-    pub fn get_roster(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let pseudonym = self
-            .mint_creds
-            .lock()
-            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
-            .as_ref()
-            .map(|creds| creds.device_pseudonym)
-            .ok_or_else(|| CloudError::Http("/roster requires minted credentials".into()))?;
-        let url = format!("{}/a/{}/roster", self.base_url, hex(account_id));
-        let reply = retrying("roster read", || {
-            let reply = exchange(
-                self.client()
-                    .get(&url)
-                    .bearer_auth(self.bearer()?)
-                    .header("x-engram-device-pseudonym", hex(&pseudonym)),
-            )?;
-            if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-            }
-            Ok(reply)
-        })?;
-        serde_json::from_slice(&reply.body)
-            .map_err(|error| CloudError::Http(format!("bad roster response: {error}")))
     }
 
     pub fn get_generations(

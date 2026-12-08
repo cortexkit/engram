@@ -1,5 +1,6 @@
 use super::*;
 use crate::typed_error;
+use engram_core::device_name::{DeviceNameRecord, MAX_SEALED_LEN, MIN_SEALED_LEN};
 use rows_sql::{AccountRows, Effect, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, Response, Result};
@@ -23,6 +24,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
+    if req.method() == Method::Put && req.path().ends_with("/device-name") {
+        return Some(put_device_name(req, rows, account_do).await);
+    }
     if req.method() != Method::Post || !req.path().ends_with("/roster") {
         return None;
     }
@@ -66,6 +70,43 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Err(error) => crate::internal_error("roster", &error),
         },
     )
+}
+
+async fn put_device_name<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Result<Response> {
+    let Some(caller) = req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)?
+        .and_then(|value| hex_to_array::<16>(&value))
+    else {
+        return typed_error(403, "device_token_required");
+    };
+    let Ok(record) = req.json::<DeviceNameRecord>().await else {
+        return typed_error(400, "malformed_device_name");
+    };
+    if record.device != caller {
+        return typed_error(403, "device_name_owner_mismatch");
+    }
+    if !(MIN_SEALED_LEN..=MAX_SEALED_LEN).contains(&record.sealed.len()) {
+        return typed_error(400, "invalid_sealed_device_name_size");
+    }
+    let now = crate::request_now(req, &account_do.env)?;
+    match account_do
+        .in_ownership_transaction(rows, move |page| {
+            // The roster can change while the body is read or the transaction is opened.
+            require_enrolled(&*page, &caller)?;
+            page.put_device_name(&record, now)
+        })
+        .await
+    {
+        Ok(()) => Ok(Response::empty()?.with_status(204)),
+        Err(RowsError::Conflict(code)) if code == "device_not_enrolled" => typed_error(403, &code),
+        Err(RowsError::Conflict(code)) => typed_error(409, &code),
+        Err(error) => crate::internal_error("device-name", &error),
+    }
 }
 
 /// The effects of a roster CAS, and the key bindings of the chain it produces.

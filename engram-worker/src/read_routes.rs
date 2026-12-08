@@ -28,11 +28,17 @@ pub fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Ok(registers) => registers.account_generation,
             Err(error) => return Some(row_error(error)),
         };
-        return Some(Response::from_json(&serde_json::json!({
+        let mut reply = serde_json::json!({
             "devices": roster.devices.into_iter().map(|device| hex(&device)).collect::<Vec<_>>(),
             "head": hex(&head),
             "generation": generation,
-        })));
+        });
+        match rows.device_names() {
+            Ok(names) if !names.is_empty() => reply["names"] = serde_json::json!(names),
+            Ok(_) => {}
+            Err(error) => return Some(row_error(error)),
+        }
+        return Some(Response::from_json(&reply));
     }
     if !path.ends_with("/chain") && !path.ends_with("/generations") {
         return None;

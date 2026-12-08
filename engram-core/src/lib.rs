@@ -28,6 +28,7 @@ pub mod control;
 pub mod cut;
 #[cfg(feature = "client")]
 pub mod dedup;
+pub mod device_name;
 #[cfg(feature = "client")]
 pub mod durability;
 pub mod enrollment;

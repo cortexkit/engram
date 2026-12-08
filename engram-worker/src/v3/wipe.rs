@@ -70,6 +70,8 @@ const V3_WIPE_ORDER: &[&str] = &[
     "v3_entry_floors",
     "v3_floor_migration",
 ];
+#[cfg(any(test, feature = "test-hooks", target_arch = "wasm32"))]
+const ENROLLMENT_TABLES: &[&str] = &["v3_device_names"];
 
 pub(crate) async fn arm(account: &EngramAccountDo) -> Result<()> {
     let delay = 1i64;
@@ -94,9 +96,13 @@ pub(crate) fn v3_tables() -> Vec<&'static str> {
         .chain(super::sessions::SCHEMA)
         .filter_map(|sql| sql.strip_prefix("CREATE TABLE IF NOT EXISTS "))
         .filter_map(|sql| sql.split_whitespace().next())
+        .filter(|table| !ENROLLMENT_TABLES.contains(table))
         .collect::<Vec<_>>();
     tables.sort_unstable();
     tables.dedup();
+    // Purge resumes by table index. Append enrollment tables without moving
+    // the existing backup tables; the backup-only wipe skips enrollment.
+    tables.extend_from_slice(ENROLLMENT_TABLES);
     tables
 }
 
@@ -841,8 +847,11 @@ mod tests {
     #[test]
     fn g1a_inventory_covers_every_v3_schema_and_raw_task_kind() {
         let mut actual = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/v3")).unwrap() {
-            let path = entry.unwrap().path();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let sources = std::fs::read_dir(src.join("v3"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        for path in sources.chain(std::iter::once(src.join("device_name_rows.rs"))) {
             if path.file_name().and_then(|p| p.to_str()) == Some("wipe.rs") {
                 continue;
             }
@@ -866,10 +875,13 @@ mod tests {
         }
         assert_eq!(actual, v3_tables().iter().map(|s| s.to_string()).collect());
         assert_eq!(
-            actual,
+            actual
+                .difference(&ENROLLMENT_TABLES.iter().map(|s| s.to_string()).collect())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
             V3_WIPE_ORDER.iter().map(|s| s.to_string()).collect()
         );
-        assert_eq!(actual.len(), V3_WIPE_ORDER.len());
+        assert_eq!(actual.len(), V3_WIPE_ORDER.len() + ENROLLMENT_TABLES.len());
         for table in [
             "v3_session_headers",
             "v3_session_indexes",

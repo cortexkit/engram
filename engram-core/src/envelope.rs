@@ -24,6 +24,7 @@ pub enum Role {
     Manifest,
     Index,
     Journal,
+    DeviceName,
 }
 
 impl Role {
@@ -33,6 +34,7 @@ impl Role {
             Role::Manifest => "manifest",
             Role::Index => "index",
             Role::Journal => "journal",
+            Role::DeviceName => "device-name",
         }
     }
 }
@@ -248,17 +250,39 @@ pub enum EnvelopeError {
 /// the key is inside the info string, so two contexts differing in any
 /// field derive unrelated keys.
 pub fn object_key(bmk: &[u8; 32], ctx: &ObjectContext) -> Zeroizing<[u8; 32]> {
-    let hk = Hkdf::<Sha256>::new(Some(&ctx.keyset_id), bmk);
+    role_key(
+        bmk,
+        &ctx.keyset_id,
+        ctx.object_type.role(),
+        &ctx.account_id,
+        ctx.key_epoch,
+        &[
+            &[ctx.object_type as u8],
+            &ctx.object_id,
+            &[ctx.encoding as u8],
+        ],
+    )
+}
+
+pub(crate) fn role_key(
+    bmk: &[u8; 32],
+    keyset_id: &[u8; 16],
+    role: Role,
+    account: &[u8; 16],
+    epoch: u32,
+    fields: &[&[u8]],
+) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(keyset_id), bmk);
     let mut info = Vec::with_capacity(64);
     info.extend_from_slice(b"engram/v1/");
-    info.extend_from_slice(ctx.object_type.role().tag().as_bytes());
+    info.extend_from_slice(role.tag().as_bytes());
     info.push(b'/');
     info.push(fmt::ENGRAM_FMT);
-    info.extend_from_slice(&ctx.account_id);
-    info.extend_from_slice(&ctx.key_epoch.to_le_bytes());
-    info.push(ctx.object_type as u8);
-    info.extend_from_slice(&ctx.object_id);
-    info.push(ctx.encoding as u8);
+    info.extend_from_slice(account);
+    info.extend_from_slice(&epoch.to_le_bytes());
+    for field in fields {
+        info.extend_from_slice(field);
+    }
 
     let mut okm = Zeroizing::new([0u8; 32]);
     hk.expand(&info, okm.as_mut())

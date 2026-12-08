@@ -695,6 +695,9 @@ impl EngramState {
                 .clear_rotation_wal(wal.derivation_seed)
                 .map_err(store_error)?;
         }
+        if let Some(current) = kf.load().ok().flatten() {
+            device_name::publish(target, kf, &current);
+        }
 
         Ok(json!({
             "revoked": true,
@@ -1112,6 +1115,11 @@ impl EngramState {
         store
             .complete_recovery_confirmation()
             .map_err(store_error)?;
+        if let Some(current) = kf.load().ok().flatten() {
+            if ensure_worker_token_resyncing(target, &current, Some(kf)).is_ok() {
+                device_name::publish(target, kf, &current);
+            }
+        }
 
         Ok(json!({
             "complete": true,

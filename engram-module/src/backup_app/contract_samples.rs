@@ -17,9 +17,11 @@ use std::{
 use subc_protocol::{session::OperatorConfirmReply, Flags, Frame, FrameType, FLAG_SUBSCRIPTION};
 use tokio::sync::mpsc;
 
-const CONTRACT: &str = "engram-backup-app-v2";
+const CONTRACT: &str = "engram-backup-app-v3";
 const V1: &str = "engram-backup-app-v1";
+const V2: &str = "engram-backup-app-v2";
 const V1_REPLIES_SHA256: &str = "f80424b0b241240389563da66e3a1059597363f3d2f77a780ce7c0c59042fe29";
+const V2_REPLIES_SHA256: &str = "3207cfd6d2c74f54aa3a4b6eb1929a9a64bcfb23a75d0a38d33a4d5e97d7a0bc";
 const SAMPLE_AT: u64 = 1_800_000_000_000;
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -29,11 +31,11 @@ fn sample_dir(contract: &str) -> PathBuf {
         .join(contract)
 }
 
-fn verify_v1() -> Value {
-    // Desktop builds pin this historical fixture. Current handlers are only
+fn verify_previous(contract: &str, digest: &str) -> Value {
+    // Desktop builds pin the historical fixtures. Current handlers are only
     // a source for the new contract, never a way to regenerate old replies.
-    let bytes = fs::read(sample_dir(V1).join("replies.json")).unwrap();
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), V1_REPLIES_SHA256);
+    let bytes = fs::read(sample_dir(contract).join("replies.json")).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
     serde_json::from_slice(&bytes).unwrap()
 }
 
@@ -106,12 +108,22 @@ impl Samples<'_> {
             for row in reply["result"]["items"].as_array_mut().unwrap() {
                 let own = row["thisComputer"] == true;
                 if let Some(name) = row.get_mut("name") {
-                    assert!(name.is_string() && own);
-                    *name = json!("Example computer");
+                    assert!(name.is_string());
+                    *name = json!(if own {
+                        "Example computer"
+                    } else {
+                        "Example peer"
+                    });
                 }
             }
         }
         self.normalize(&mut reply, "");
+        if method == "backup.computers" {
+            reply["result"]["items"]
+                .as_array_mut()
+                .unwrap()
+                .sort_by_cached_key(|row| row["computer"].as_str().unwrap().to_owned());
+        }
         assert!(self
             .replies
             .insert(
@@ -174,8 +186,8 @@ impl Samples<'_> {
         }
     }
 
-    fn check(self, v1: &Value) {
-        for scenario in v1["samples"].as_object().unwrap().keys() {
+    fn check(self, previous: &Value) {
+        for scenario in previous["samples"].as_object().unwrap().keys() {
             assert!(
                 self.replies.contains_key(scenario),
                 "missing {scenario} in {CONTRACT}"
@@ -668,7 +680,7 @@ async fn delete_replies(
             RecordBody::RosterAdd {
                 new_pubkey: peer.verifying_key().to_bytes(),
                 device_pseudonym: peer_id,
-                ts: 2,
+                ts: (SAMPLE_AT - 60_000) * 1000,
             },
         );
         target
@@ -703,7 +715,37 @@ async fn delete_replies(
         peer_ks.control_head = control::record_hash(&roster_add);
         peer_ks.control_seq = roster_add.seq;
         target.ensure_worker_token(&peer_ks).unwrap();
+        let epoch = peer_ks.verified_key_epoch.unwrap();
+        let record = engram_core::device_name::seal(
+            peer_ks.bmk_ref_for_epoch(epoch).unwrap(),
+            &peer_ks.keyset_id,
+            &peer_ks.account_id,
+            peer_id,
+            epoch,
+            "Example peer",
+        )
+        .unwrap();
+        target
+            .put_device_name(&peer_ks.account_id, &record)
+            .unwrap();
     });
+    let computers = route
+        .call(
+            samples,
+            "computers-with-names",
+            "backup.computers",
+            json!({}),
+            None,
+        )
+        .await;
+    let rows = computers["result"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|row| row["thisComputer"] == true && row["name"].is_string()));
+    assert!(rows
+        .iter()
+        .any(|row| row["thisComputer"] == false && row["name"] == "Example peer"));
     let deleted = route
         .call(samples, "delete-committed", DELETE, act("delete"), None)
         .await;
@@ -841,7 +883,8 @@ fn restore_start_refuses_a_standalone_symlink_child() {
 
 #[test]
 fn backup_app_contract_samples_match_production_replies() {
-    let v1 = verify_v1();
+    verify_previous(V1, V1_REPLIES_SHA256);
+    let v2 = verify_previous(V2, V2_REPLIES_SHA256);
     let _kdf = test_support::kdf();
     let runtime = match engram_worker_harness::runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -957,7 +1000,7 @@ fn backup_app_contract_samples_match_production_replies() {
     runtime.block_on(quota_replies(&mut route, &mut samples));
     drop(route);
     fs::remove_dir_all(&path).unwrap();
-    samples.check(&v1);
+    samples.check(&v2);
 }
 
 async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {

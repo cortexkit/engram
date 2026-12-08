@@ -898,7 +898,15 @@ pub(crate) async fn open_route_on(
 /// connection drop and removed its registration.
 pub(crate) async fn crash_and_restart_engram_route(
     daemon: &TestDaemon,
+    module: ModuleProcess,
+) -> (ModuleProcess, TcpStream, (u16, u32)) {
+    crash_and_restart_engram_route_with_log(daemon, module, None).await
+}
+
+pub(crate) async fn crash_and_restart_engram_route_with_log(
+    daemon: &TestDaemon,
     mut module: ModuleProcess,
+    log: Option<&ModuleLog>,
 ) -> (ModuleProcess, TcpStream, (u16, u32)) {
     module.child.kill().await.expect("kill the module process");
     let deadline = Instant::now() + SETUP_TIMEOUT;
@@ -909,7 +917,7 @@ pub(crate) async fn crash_and_restart_engram_route(
         );
         sleep(Duration::from_millis(20)).await;
     }
-    start_module_route(daemon).await
+    start_module_route_with(daemon, log).await
 }
 
 async fn start_module_route(daemon: &TestDaemon) -> (ModuleProcess, TcpStream, (u16, u32)) {

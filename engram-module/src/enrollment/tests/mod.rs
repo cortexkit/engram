@@ -4,6 +4,7 @@ mod chain;
 mod cloud_target;
 mod confirmation;
 mod custody;
+mod device_names;
 mod genesis;
 mod keys_out_of_date;
 mod lifecycle;
