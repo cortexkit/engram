@@ -566,6 +566,7 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         }
         Route::DeviceLease
         | Route::DeviceLeaseRenew
+        | Route::DeviceLeaseRelease
         | Route::ContainerBind
         | Route::ContainerRelease
         | Route::ContainerTake

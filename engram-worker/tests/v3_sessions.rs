@@ -357,7 +357,7 @@ fn d2_first_bind_claim_retry_cas_and_lease_free_read() {
     );
     let read = ok(f.send_with(
         &f.client,
-        f.now + 60_001,
+        f.now + 300_001,
         json!({"operation":"v3.container_read","session_ref":hex(&SESSION)}),
     ));
     assert_eq!(read["container"]["head"], committed["head"]);
@@ -1214,7 +1214,7 @@ fn d2_mutations_fence_before_binding_and_renew_on_refusals() {
         refused(f.send(body.clone()), "device_lease_not_active");
     }
     for (i, body) in bodies.iter_mut().enumerate() {
-        let base = f.now + i as u64 * 90_000;
+        let base = f.now + i as u64 * 450_000;
         let lease = ok(f.send_with(
             &f.client,
             base,
@@ -1226,12 +1226,12 @@ fn d2_mutations_fence_before_binding_and_renew_on_refusals() {
             lease["term"].as_u64().unwrap().to_string().into()
         };
         refused(
-            f.send_with(&f.client, base + 20_001, body.clone()),
+            f.send_with(&f.client, base + 120_001, body.clone()),
             "container_not_bound",
         );
         let renewed = ok(f.send_with(
             &f.client,
-            base + 60_000,
+            base + 300_000,
             json!({"operation":"v3.device_lease","instance_id":hex(&INSTANCE)}),
         ));
         assert_eq!(renewed["term"], lease["term"], "{}", body["operation"]);

@@ -9,6 +9,7 @@ use crate::*;
 const HEALTH_DETAIL_LIMIT: usize = 160;
 /// Normal post-restart recovery is healthy only inside this monotonic window;
 /// beyond it, an unfinished recovery must be visible as a degraded problem.
+/// It includes one full five-minute crash wait and time to verify history.
 pub(crate) const STARTING_UP_HEALTH_WINDOW: std::time::Duration =
     std::time::Duration::from_secs(10 * 60);
 pub(crate) const STARTING_UP_HEALTH_SUMMARY: &str =

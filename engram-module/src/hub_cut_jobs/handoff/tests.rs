@@ -4,6 +4,7 @@ use crate::hub_cut_jobs::{
     tests::{append, append_to, lifecycle::call, seal, setup, FixtureHub, A, ID, SESSION},
     Driver,
 };
+use engram_core::cloud::session_lease::LEASE_TTL_MS;
 use engram_core::cloud::v3::session::{Hex, SessionReply};
 use engram_store::{LeasePubOk, LeaseRow, LeaseState};
 use serde_json::json;
@@ -532,7 +533,7 @@ fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
     let mut instance = device_lease::instance_id();
     instance[0] ^= 1;
     device_lease::TEST_INSTANCE_ID.set(Some(instance));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
     let (path, source) = ceremony_test_state_at(path);
     let store = source.store.as_ref().unwrap();
     assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, true)));

@@ -36,6 +36,13 @@ content-shaped dimension exists.
 | `egress_bytes` | counted | Bytes of object GET bodies when the request carries a restore pin, and of wrapper GET bodies, from the edge's meter post. R2 egress costs us nothing, but the contract registry lists the resource. | Exact for those bodies when the report lands; unpinned object GETs and account-object JSON responses are not counted. |
 | `worker_cpu_ms` | approximated | Not emitted: workers-rs exposes no trustworthy per-account CPU clock, and no value is fabricated. | n/a |
 
+Successful standalone `v3.device_lease_renew` requests are excluded from the
+durable `worker_requests`, `do_requests`, and `do_sql_rows_*` totals reported
+to CLOUD. They update only the deadline on the existing device lease row and
+do not upsert the hourly usage buffer, insert a drain task, or re-arm its alarm.
+The invocation log still counts their physical SQL work. Acquire, release,
+takeover, refused renewals, and every other session route remain metered.
+
 `do_storage_byte_hours` and `do_compute_gb_s` are in the contract registry
 and are not emitted either.
 

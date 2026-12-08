@@ -71,6 +71,9 @@ pub trait LeaseTransport {
         force: bool,
     ) -> Result<AcquireReply, TransportError>;
     fn renew(&mut self, session_ref: [u8; 16], term: u64) -> Result<RenewReply, TransportError>;
+    fn takeover_refresh_window_ms(&self) -> u64 {
+        LEASE_TTL_MS / 2
+    }
     fn release(&mut self, session_ref: [u8; 16], term: u64) -> Result<(), TransportError>;
     fn bind_generation(&self, _session: [u8; 16]) -> Option<u64> {
         None
@@ -311,7 +314,8 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         if !read.unexpired || read.expiry_do_ms <= read.now_do_ms {
             return self.acquire_takeover(false).map(|reply| reply.term);
         }
-        if read.expiry_do_ms - read.now_do_ms <= LEASE_TTL_MS / 2 {
+        let refresh_window = self.transport.takeover_refresh_window_ms();
+        if read.expiry_do_ms - read.now_do_ms <= refresh_window {
             let renewed = self.transport.renew(self.session_ref, self.state.term);
             let (expiry, now) = match renewed {
                 Ok(reply)
@@ -335,7 +339,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
                     if !read.unexpired || read.expiry_do_ms <= read.now_do_ms {
                         return self.acquire_takeover(false).map(|reply| reply.term);
                     }
-                    if read.expiry_do_ms <= read.now_do_ms.saturating_add(LEASE_TTL_MS / 2) {
+                    if read.expiry_do_ms <= read.now_do_ms.saturating_add(refresh_window) {
                         return Err(DriverError::Transport(error));
                     }
                     (read.expiry_do_ms, read.now_do_ms)
@@ -1064,6 +1068,20 @@ impl CloudLeaseTransport {
 }
 
 impl LeaseTransport for CloudLeaseTransport {
+    fn takeover_refresh_window_ms(&self) -> u64 {
+        self.target
+            .session_runtime(self.account_id)
+            .ok()
+            .and_then(|lease| {
+                lease
+                    .lock()
+                    .ok()
+                    .map(|lease| lease.takeover_refresh_window_ms())
+            })
+            .filter(|window| *window != 0)
+            .unwrap_or(LEASE_TTL_MS / 2)
+    }
+
     fn bind_generation(&self, session: [u8; 16]) -> Option<u64> {
         self.target
             .session_runtime(self.account_id)

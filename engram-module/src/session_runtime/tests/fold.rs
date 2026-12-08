@@ -1,5 +1,6 @@
 use crate::test_support::*;
 use crate::*;
+use engram_core::cloud::session_lease::LEASE_TTL_MS;
 
 #[test]
 fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_worker() {
@@ -84,7 +85,7 @@ fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_wo
     }
     let _clock = SessionClock(
         cloud::SESSION_TEST_NOW_MS
-            .with(|clock| clock.replace(Some(session_wall_now_ms() + 61_000))),
+            .with(|clock| clock.replace(Some(session_wall_now_ms() + LEASE_TTL_MS + 1_000))),
     );
     next.session_runtime(ks.account_id)
         .unwrap()

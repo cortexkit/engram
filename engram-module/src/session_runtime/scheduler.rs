@@ -494,8 +494,8 @@ impl EngramState {
         }) {
             return Outcome::Idle;
         }
-        // Do not acquire RunGuard here: a backup may hold it for minutes,
-        // while the cloud lease expires after sixty seconds without renewal.
+        // Do not acquire RunGuard here: a long backup must not postpone
+        // renewal past the device grant's deadline.
         let Some(target) = target() else {
             return Outcome::RetrySetup;
         };

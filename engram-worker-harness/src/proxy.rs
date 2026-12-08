@@ -50,7 +50,7 @@ pub struct ProxiedRequest {
     pub fault: Option<ProxyFault>,
 }
 
-/// Inject a refusal, drop a request/reply, or stall reply delivery.
+/// Inject an answered refusal, transport failure, or request timing change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyFault {
     /// Answer with the Worker's storage-error envelope without forwarding.
@@ -60,6 +60,8 @@ pub enum ProxyFault {
     DropRequest,
     DropResponse,
     DelayResponse(Duration),
+    /// Forward a request at this test-only Worker clock, in Unix milliseconds.
+    ForwardAt(u64),
     /// Answer with this status and a typed `injected_fault` body without
     /// forwarding the request.
     Status(u16),
@@ -370,6 +372,10 @@ fn serve_one(
         }
     };
     let mut forwarded = client.request(method, format!("{upstream}{}", record.path));
+    if let Some(ProxyFault::ForwardAt(now_ms)) = record.fault {
+        headers.retain(|(name, _)| name != "x-engram-test-now-ms");
+        headers.push(("x-engram-test-now-ms".into(), now_ms.to_string()));
+    }
     for (name, value) in &headers {
         if matches!(
             name.as_str(),

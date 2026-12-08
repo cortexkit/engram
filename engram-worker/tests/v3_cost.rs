@@ -1572,23 +1572,6 @@ fn publish_before_idle(acct: &Acct) {
     );
 }
 
-fn lease_renewal(acct: &Acct) {
-    let instance = hex_of(&[0x44; 16]);
-    let acquired = acct.post_json(
-        "session",
-        &json!({"operation": "v3.device_lease", "instance_id": instance}),
-    );
-    assert_eq!(acquired.status(), 200, "{}", acquired.text().unwrap());
-    let cell = measure(acct, "device lease renewal", || {
-        acct.post_json(
-            "session",
-            &json!({"operation": "v3.device_lease_renew", "term": 1, "instance_id": instance}),
-        )
-    });
-    // Only the keyed device-lease row changes.
-    cell.gate_session_statements("device lease renewal", 16, 1);
-}
-
 fn retained_claim_bound(acct: &Acct) {
     acct.fixture(json!({"action": "trace_clear"}));
     let reserved = acct.publish(Request::Reserve {
@@ -1641,7 +1624,6 @@ fn v3_cost_cells_and_closure_read_bound() {
     probe.fixture(json!({"action": "init"}));
     retained_claim_bound(&probe);
     one_put(&probe);
-    lease_renewal(&probe);
     let acct = open(&harness, [0x71; 16], [0x31; 32]);
     acct.fixture(json!({"action": "init"}));
     acct.fixture(json!({"action": "inflight_deletions", "start": 4_000_000_000u32, "batches": 2, "members": 1000}));

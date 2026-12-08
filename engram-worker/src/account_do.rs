@@ -1019,7 +1019,12 @@ impl EngramAccountDo {
         } else {
             None
         };
-        if !purge_request {
+        if !purge_request
+            && !counters
+                .usage
+                .lease_renewal_only
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             if let Some((incarnation, error)) = self
                 .finish_request(&rows, incarnation, !enrolled, identity, meter)
                 .await?

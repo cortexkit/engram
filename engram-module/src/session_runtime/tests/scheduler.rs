@@ -1,5 +1,6 @@
 use crate::test_support::*;
 use crate::*;
+use engram_core::cloud::session_lease::LEASE_TTL_MS;
 
 pub(super) struct RecoveryClock;
 
@@ -279,7 +280,7 @@ fn recover_previous_instance(lease_state: engram_store::LeaseState, sibling: boo
     if !sibling {
         // A previous instance is still authoritative just before expiry. The
         // scheduler should wait, then try again on its short retry deadline.
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + 59_000));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + (LEASE_TTL_MS - 1_000)));
         state.session_writer_scheduler_tick(&target, &mut scheduler);
         let progress = state.session_progress_health.lock().unwrap();
         assert!(progress.previous_lease_waits.contains(&id));
@@ -303,10 +304,10 @@ fn recover_previous_instance(lease_state: engram_store::LeaseState, sibling: boo
             ks.device_pseudonym,
             id
         ));
-        assert_eq!(scheduler.retry_after[&id], started + 64_000);
+        assert_eq!(scheduler.retry_after[&id], started + LEASE_TTL_MS + 4_000);
         cloud::SESSION_TEST_NOW_MS.set(Some(scheduler.retry_after[&id]));
     } else {
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + 60_001));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1));
         // The sibling reactivates the shared device lease, but only binds itself.
         params["sessionRef"] = json!(hex16(&other));
         state.session_register(&params).unwrap();
@@ -470,7 +471,7 @@ fn restart_exact_head_queue(change_queued_term: bool) {
             report.send(recovered(&restarted)).unwrap();
         }
     }));
-    let expired = started + 60_001;
+    let expired = started + LEASE_TTL_MS + 1;
     cloud::SESSION_TEST_NOW_MS.set(Some(expired));
     let (first, lines) = capture_history_log(|| {
         restarted.session_writer_scheduler_tick_detached(&target, &mut scheduler);
@@ -511,13 +512,13 @@ fn restart_exact_head_queue(change_queued_term: bool) {
 
 #[test]
 fn restart_recovery_twelve_sessions_with_history_real_worker() {
-    restart_recovery_with_history(1, 64 * 1024, std::time::Duration::from_secs(135));
+    restart_recovery_with_history(1, 64 * 1024, std::time::Duration::from_secs(75));
 }
 
 #[test]
-#[ignore = "production-scale history transfer and wall-clock lease expiry"]
+#[ignore = "production-scale history transfer"]
 fn restart_recovery_twelve_large_histories_real_worker() {
-    restart_recovery_with_history(24, 100 * 1024 * 1024, std::time::Duration::from_secs(480));
+    restart_recovery_with_history(24, 100 * 1024 * 1024, std::time::Duration::from_secs(420));
 }
 
 fn restart_read_inventory(
@@ -789,7 +790,7 @@ fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
 
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
     let (path, restarted) = ceremony_test_state_at(path);
     let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
     let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
@@ -863,7 +864,7 @@ fn stale_control_head_after_exact_head_restart_real_worker() {
 
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
     let (path, restarted) = ceremony_test_state_at(path);
     let _dir = session::TestDirectory(path);
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
@@ -1052,7 +1053,7 @@ fn stored_tail_restart(id: [u8; 16], case: StoredTailRestart) {
     let restart_at = if case == StoredTailRestart::ExpiredBatch {
         started + 16 * 60_000
     } else {
-        started + 61_000
+        started + LEASE_TTL_MS + 1_000
     };
     cloud::SESSION_TEST_NOW_MS.set(Some(restart_at));
     let (path, restarted) = ceremony_test_state_at(path);
@@ -1185,7 +1186,7 @@ fn door_resumes_restart(id: [u8; 16], scheduler_waits_first: bool) {
 
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
     let (path, restarted) = ceremony_test_state_at(path);
     assert!(
         restarted
@@ -1202,7 +1203,7 @@ fn door_resumes_restart(id: [u8; 16], scheduler_waits_first: bool) {
     if scheduler_waits_first {
         // The previous instance's device lease is still live a second before
         // it expires, so the scheduler's recovery bind is refused.
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + 59_000));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + (LEASE_TTL_MS - 1_000)));
         restarted.session_writer_scheduler_tick(
             &restarted.cloud_target(&json!({})).unwrap(),
             &mut SessionWriterScheduler::default(),
@@ -1218,7 +1219,7 @@ fn door_resumes_restart(id: [u8; 16], scheduler_waits_first: bool) {
                 .state,
             engram_store::LeaseState::AcquireAmbiguous
         );
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
     }
     let wake = door_admit(&restarted, id, offset, b"wake");
     assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
@@ -1295,7 +1296,7 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
         .unwrap();
 
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + 59_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + (LEASE_TTL_MS - 1_000)));
     let (path, restarted) = ceremony_test_state_at(path);
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
@@ -1311,8 +1312,10 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
     }
     // The walked session's retry comes due first; the sibling's is still
     // ahead, so only the drain after a successful bind can serve it early.
-    scheduler.retry_after.insert(walked, started + 61_000);
-    assert!(scheduler.retry_after[&waiting] > started + 61_000);
+    scheduler
+        .retry_after
+        .insert(walked, started + LEASE_TTL_MS + 1_000);
+    assert!(scheduler.retry_after[&waiting] > started + LEASE_TTL_MS + 1_000);
 
     let (events, observed_events) = std::sync::mpsc::channel();
     let tick_events = events.clone();
@@ -1342,10 +1345,10 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
         }
         None
     })));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
     let (first, after_hold, health) = std::thread::scope(|threads| {
         threads.spawn(|| {
-            cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+            cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
             session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
             restarted.session_writer_scheduler_tick(&observed, &mut scheduler);
             let _ = tick_events.send(StalledWalkEvent::TickReturned);
@@ -1591,7 +1594,7 @@ fn restart_health_drops_previous_lease_waits_once_this_process_holds_the_lease_r
         door_admit(&state, id, 0, b"not yet uploaded").unwrap();
     }
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x76; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(start + 58_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + (LEASE_TTL_MS - 2_000)));
     let mut scheduler = SessionWriterScheduler::default();
     state.session_writer_scheduler_tick(&target, &mut scheduler);
     state.record_capture_failure_gate_evaluation(false);
@@ -1606,8 +1609,10 @@ fn restart_health_drops_previous_lease_waits_once_this_process_holds_the_lease_r
     // tick cannot retry it.
     let lane = state.session_lane_for(second);
     let busy = lane.lock().unwrap();
-    scheduler.retry_after.insert(first, start + 60_001);
-    cloud::SESSION_TEST_NOW_MS.set(Some(start + 60_001));
+    scheduler
+        .retry_after
+        .insert(first, start + LEASE_TTL_MS + 1);
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + LEASE_TTL_MS + 1));
     state.session_writer_scheduler_tick(&target, &mut scheduler);
     drop(busy);
     let first_state = state
@@ -2436,6 +2441,9 @@ fn restart_recovery_with_history(folds: usize, bytes: usize, limit: std::time::D
         .unwrap()
         .classification_term
         .unwrap();
+    let expiry = target.session_status(ks.account_id, sessions[0]).unwrap()["expiryDoMs"]
+        .as_u64()
+        .unwrap();
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(None);
     let (path, restarted) = ceremony_test_state_at(path);
@@ -2522,6 +2530,9 @@ fn restart_recovery_with_history(folds: usize, bytes: usize, limit: std::time::D
             if !due {
                 break;
             }
+            // Measure history recovery after the old grant lapses, without
+            // spending the lease lifetime waiting on a wall clock.
+            cloud::SESSION_TEST_NOW_MS.set(Some(expiry + started.elapsed().as_millis() as u64));
             restarted.session_writer_scheduler_tick(&observed, &mut scheduler);
             if store
                 .lease_states()
@@ -2566,8 +2577,8 @@ fn restart_recovery_with_history(folds: usize, bytes: usize, limit: std::time::D
     assert!(
         finished
             .iter()
-            .all(|time| time.is_some_and(|time| time <= Duration::from_secs(90))),
-        "each of the 12 sessions must be Active on a new term within 90s; observed: {finished:?}"
+            .all(|time| time.is_some_and(|time| time <= Duration::from_secs(30))),
+        "each session must be Active on a new term within 30s of expiry; observed: {finished:?}"
     );
     assert!(
         reads.iter().all(|reads| reads[2].0 == 0),
@@ -2598,12 +2609,14 @@ fn restart_recovery_drains_siblings_before_their_wait_deadlines_real_worker() {
     }
     let store = state.store.as_ref().unwrap();
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x73; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(start + 58_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + (LEASE_TTL_MS - 2_000)));
     let mut scheduler = SessionWriterScheduler::default();
     state.session_writer_scheduler_tick(&target, &mut scheduler);
-    assert_eq!(scheduler.retry_after[&second], start + 63_000);
-    scheduler.retry_after.insert(first, start + 60_001);
-    cloud::SESSION_TEST_NOW_MS.set(Some(start + 60_001));
+    assert_eq!(scheduler.retry_after[&second], start + LEASE_TTL_MS + 3_000);
+    scheduler
+        .retry_after
+        .insert(first, start + LEASE_TTL_MS + 1);
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + LEASE_TTL_MS + 1));
     state.session_writer_scheduler_tick(&target, &mut scheduler);
     for id in [first, second] {
         assert_eq!(
@@ -2636,7 +2649,7 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
     let old = store.get_lease_state(id).unwrap().unwrap();
 
     let foreign = super::fold::fold_scale_worker::second_device(&worker, &state);
-    cloud::SESSION_TEST_NOW_MS.set(Some(start + 60_001));
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + LEASE_TTL_MS + 1));
     let foreign_target = target.session_renewal_target(&foreign).unwrap();
     let mut foreign_transport = session::lease_driver::CloudLeaseTransport {
         target: foreign_target.clone(),
@@ -2669,7 +2682,7 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
         let mut scheduler = SessionWriterScheduler::default();
         state.session_writer_scheduler_tick(&observed, &mut scheduler);
         assert_eq!(store.get_lease_state(id).unwrap(), Some(row));
-        assert_eq!(scheduler.retry_after[&id], start + 90_001);
+        assert_eq!(scheduler.retry_after[&id], start + LEASE_TTL_MS + 30_001);
         assert!(state
             .session_progress_health
             .lock()
@@ -2767,7 +2780,7 @@ fn check_restart_flush_retry(persistent_fault: bool) {
     drop(state);
 
     session::device_lease::TEST_INSTANCE_ID.set(Some([0xb2; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
     let (_, restarted) = ceremony_test_state_at(path);
     let state = Arc::new(restarted);
     let store = state.store.as_ref().unwrap();
@@ -2835,7 +2848,7 @@ fn check_restart_flush_retry(persistent_fault: bool) {
     } else {
         &[30_000]
     };
-    let mut failed_at = started + 61_000;
+    let mut failed_at = started + LEASE_TTL_MS + 1_000;
     for (index, &delay) in retry_delays.iter().enumerate() {
         let last_attempt = read_fold_journal(store, id).unwrap().cycle_started_unix_ms;
         for early in [failed_at, failed_at + delay - 1] {

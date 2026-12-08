@@ -10,6 +10,79 @@ fn operation(request: &ProxiedRequest, operation: &str) -> bool {
 }
 
 #[test]
+#[cfg(unix)]
+fn f1_orderly_module_stop_releases_the_device_lease_real_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let _serial = serial();
+    let Some(runtime) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(runtime, &[]).unwrap();
+    let account = [0xf8; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let url = worker.base_url();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (daemon, module, mut stream, route) = open_engram_route_with_storage().await;
+            let (_, keys) =
+                enroll_and_publish_for_recovery(&mut stream, route, &daemon.temp_dir, &url, &jwt)
+                    .await;
+            tokio::task::block_in_place(|| {
+                client
+                    .mint_worker_token(
+                        account,
+                        &SigningKey::from_bytes(&bytes(&keys, "device_seed")),
+                        bytes(&keys, "control_head"),
+                        keys["account_generation"].as_u64().unwrap() as u32,
+                    )
+                    .unwrap()
+            });
+            let session = [0xf9; 16];
+            let params = json!({"sessionRef":hex(&session),"workerUrl":url,"accountJwt":jwt});
+            rpc(&mut stream, route, 50, "session.register", params.clone()).await;
+            let _ = rpc_error(&mut stream, route, 51, "session.admit", params).await;
+            let acquire = || {
+                client
+                    .post_v2(
+                        account,
+                        "session",
+                        &json!({"operation":"v3.device_lease", "instance_id":hex(&[0x89;16])}),
+                        V2Credential::WorkerToken,
+                    )
+                    .unwrap()
+            };
+            let before = tokio::task::block_in_place(acquire);
+            assert_eq!(
+                before.status,
+                409,
+                "the process did not hold the lease: {}",
+                before.text()
+            );
+            assert_eq!(
+                before.json().unwrap()["code"],
+                "device_lease_other_instance"
+            );
+            module.stop().await;
+            let after = tokio::task::block_in_place(acquire);
+            assert_eq!(
+                after.status,
+                200,
+                "the stopped process still holds the lease: {}",
+                after.text()
+            );
+            assert_eq!(after.json().unwrap()["term"], 2);
+        });
+}
+
+#[test]
 fn f1_kill_after_upload_reuses_tail_receipts_in_a_fresh_term_real_worker() {
     crash_checkpoint(false);
 }
@@ -90,9 +163,16 @@ fn crash_checkpoint(after_cas: bool) {
         let refusal_run = proxy.take_requests();
         assert!(refusal_run.iter().any(|r| operation(r,"v3.device_lease")));
         assert!(!refusal_run.iter().any(|r| operation(r,"v3.container_bind") || operation(r,"v3.container_take")),"another instance's live device lease must be refused before binding");
-        // Let the old instance's real lease expire. Moving the account's test
-        // clock would also mint future-dated auth tokens in the restarted daemon.
-        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        let expiry: u64 = tokio::task::block_in_place(|| {
+            let rows = worker.account_rows(account, "SELECT expires_at FROM v3_device_leases").unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0][0].as_ref().unwrap().parse().unwrap()
+        });
+        // Expire only the session grant's clock. DeviceAuth envelopes and
+        // token mints still have to agree with the daemon's real clock.
+        proxy.set_fault(Some(Box::new(move |request| {
+            request.path.ends_with("/session").then_some(ProxyFault::ForwardAt(expiry))
+        })));
         // A nonempty head is verified independently before admission opens.
         // No attempt during that verification may append another byte.
         let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);

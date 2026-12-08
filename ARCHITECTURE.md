@@ -448,8 +448,10 @@ on a five-minute cadence; cover, session handoff, trim and checkpoint bypass
 the cadence. A backlog permits back-to-back cycles; an idle released container
 makes no requests.
 
-**Cloud.** One 60-second lease per device is fenced by daemon `instance_id`
-and term, rather than one lease per session. A restart or lease lapse makes the
+**Cloud.** One five-minute lease per device is fenced by daemon `instance_id`
+and term, rather than one lease per session. A busy device renews every two
+minutes. An orderly stop tries to expire its device term immediately; a crash
+can leave the lease live for up to five minutes. A restart or lease lapse makes the
 door answer `lease_acquiring` until the daemon acquires a lease and binds the
 container. Admission also fences on the persisted wall-clock deadline and
 invalidates a grant when wall and monotonic time diverge by more than five

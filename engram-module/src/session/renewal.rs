@@ -90,40 +90,42 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn renewal_timer_survives_a_31_second_tick_delay() {
+    async fn renewal_timer_survives_a_backstop_delayed_past_expiry() {
+        use engram_core::cloud::session_lease::{device_renewal_interval_ms, LEASE_TTL_MS};
+        let lifetime = Duration::from_millis(LEASE_TTL_MS);
+        let cadence = Duration::from_millis(device_renewal_interval_ms(LEASE_TTL_MS));
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         let origin = Instant::now();
-        let mut expiry = origin + Duration::from_secs(60);
+        let mut expiry = origin + lifetime;
         let delayed_tick =
-            tokio::time::interval_at(origin + Duration::from_secs(61), Duration::from_secs(30));
+            tokio::time::interval_at(expiry + Duration::from_secs(1), Duration::from_secs(30));
         let job = tokio::spawn(run_with_backstop(
             move || {
                 let now = Instant::now();
                 let alive = now < expiry;
-                expiry = now + Duration::from_secs(60);
+                expiry = now + lifetime;
                 sent.send((now.duration_since(origin), alive)).unwrap();
                 Outcome::Scheduled {
-                    remaining: Duration::from_secs(60),
-                    after: Duration::from_secs(20),
+                    remaining: lifetime,
+                    after: cadence,
                 }
             },
             delayed_tick,
         ));
         let mut renewals = Vec::new();
-        // Paused time jumps to each real scheduler wake. The thirty-second tick
-        // arrives thirty-one seconds late: at 61 seconds the initial lease has
-        // expired unless the independent timer has already extended it.
+        // The backstop's first wake is past the initial expiry. Only the
+        // independent timer can keep the grant live until then.
         for _ in 0..4 {
             renewals.push(received.recv().await.unwrap());
         }
         job.abort();
         assert!(renewals.iter().all(|(_, alive)| *alive), "{renewals:?}");
         assert_eq!(renewals[0].0, Duration::ZERO);
-        assert_eq!(renewals[1].0, Duration::from_secs(20), "{renewals:?}");
+        assert_eq!(renewals[1].0, Duration::from_secs(120), "{renewals:?}");
         assert!(
             renewals
                 .windows(2)
-                .all(|pair| pair[1].0 - pair[0].0 <= Duration::from_secs(20)),
+                .all(|pair| pair[1].0 - pair[0].0 <= cadence),
             "{renewals:?}"
         );
     }

@@ -4415,7 +4415,7 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
             .map_err(|e| e.to_string())?
             .expires_at,
         ),
-        Some(clock + 60_000),
+        Some(clock + 300_000),
         "test clock reached the account object",
     )?;
     let RuntimeAvailability::Available(wrangler) = runtime_availability() else {

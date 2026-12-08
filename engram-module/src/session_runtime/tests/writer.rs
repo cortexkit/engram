@@ -1,5 +1,6 @@
 use crate::test_support::*;
 use crate::*;
+use engram_core::cloud::session_lease::LEASE_TTL_MS;
 
 fn session_history_digest(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest;
@@ -1271,7 +1272,8 @@ fn session_expired_backlog_recovers_on_writer_tick_real_worker() {
     params["walBytes"] = "deadbeef".into();
     let reply = state.session_admit(&params).unwrap();
     assert_eq!(reply["writerUpload"]["deferred"], "publication_blocked");
-    cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(session_wall_now_ms() + 120_000)));
+    cloud::SESSION_TEST_NOW_MS
+        .with(|clock| clock.set(Some(session_wall_now_ms() + LEASE_TTL_MS + 60_000)));
     target
         .session_runtime(ks.account_id)
         .unwrap()

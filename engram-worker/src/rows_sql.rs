@@ -8,7 +8,7 @@ pub use engram_core::cloud::rows::*;
 
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[path = "control_reader.rs"]
@@ -165,6 +165,9 @@ impl<T: Clone> Clone for Tracked<T> {
 #[derive(Debug, Default)]
 pub struct UsageTally {
     pub counted: Mutex<metering::MeterDelta>,
+    /// A successful standalone renewal extends a device deadline without
+    /// scheduling an alarm or recording durable usage.
+    pub lease_renewal_only: AtomicBool,
     /// Upload costs attributed at admission, not operations performed by this
     /// invocation. Runtime cost tests separate them from physical calls.
     #[cfg(feature = "test-hooks")]

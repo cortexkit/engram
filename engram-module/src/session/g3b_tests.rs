@@ -1053,7 +1053,8 @@ mod session_v3_g3b_ancestry {
             journal.publications.clear();
             journal.expiries.clear();
             write_fold_journal(store, id, &journal).unwrap();
-            cloud::SESSION_TEST_NOW_MS.with(|p| p.set(Some(session_wall_now_ms() + 120_000)));
+            let expired = session_wall_now_ms() + engram_core::cloud::session_lease::LEASE_TTL_MS + 60_000;
+            cloud::SESSION_TEST_NOW_MS.with(|p| p.set(Some(expired)));
             target
                 .session_runtime(ks.account_id)
                 .unwrap()
