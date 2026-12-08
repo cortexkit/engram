@@ -678,6 +678,9 @@ fn build_worker_once() -> Result<WorkerBuild, String> {
             run_worker_build(&manifest_dir)
         })?;
     }
+    let entry = manifest_dir.join("entrypoint.mjs");
+    fs::copy(&entry, dir.join("entrypoint.mjs"))
+        .map_err(|error| format!("snapshot {}: {error}", entry.display()))?;
     let config = dir.join("wrangler.toml");
     fs::write(
         &config,
@@ -939,8 +942,8 @@ fn declares_build(text: &str) -> bool {
 
 /// Derive the config the harness serves from the real `wrangler.toml` text:
 /// the `[build]` table is dropped and `main` is rewritten to an absolute path,
-/// into `snapshot_dir` when it names build output and into `manifest_dir`
-/// otherwise. Everything else is copied verbatim. A key that holds another
+/// into `snapshot_dir` when it names the entry shim or build output and into
+/// `manifest_dir` otherwise. Everything else is copied verbatim. A key that holds another
 /// relative path is refused rather than copied, since it would resolve against
 /// the snapshot directory and silently point at nothing.
 fn derive_dev_config(
@@ -993,6 +996,7 @@ fn derive_dev_config(
             let relative = Path::new(value);
             let absolute = match relative.strip_prefix("build") {
                 Ok(inside_build) => snapshot_dir.join("build").join(inside_build),
+                Err(_) if relative == Path::new("entrypoint.mjs") => snapshot_dir.join(relative),
                 Err(_) => manifest_dir.join(relative),
             };
             let absolute = absolute.to_string_lossy();
@@ -3073,7 +3077,9 @@ version = "0.2.126"
         let derived = derive_dev_config(&text, &manifest_dir, snapshot).unwrap();
         assert!(!declares_build(&derived), "{derived}");
         assert!(!derived.contains("worker-build"), "{derived}");
-        let main = snapshot.join("build/worker/shim.mjs");
+        // `main` is the checked-in entry module that re-exports the generated
+        // shim and adds the named account-erase entrypoint.
+        let main = snapshot.join("entrypoint.mjs");
         assert!(
             derived.contains(&format!("main = \"{}\"\n", main.display())),
             "{derived}"

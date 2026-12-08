@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use worker::*;
 
+#[path = "account_erase.rs"]
+mod account_erase;
+
 #[path = "purge_lifecycle.rs"]
 mod purge_lifecycle;
 #[path = "routes_v2.rs"]
@@ -174,6 +177,7 @@ pub struct EngramAccountDo {
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
     wrapper_wake: Cell<Option<bool>>,
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
+    usage_writer: futures_util::lock::Mutex<()>,
     /// Window start and count of verified `POST /sync` requests this minute
     /// (`sync_routes::take_budget`).
     pub(super) sync_window: Cell<(u64, u32)>,
@@ -517,6 +521,7 @@ impl DurableObject for EngramAccountDo {
             wrapper_writer: futures_util::lock::Mutex::new(()),
             wrapper_wake: Cell::new(None),
             purge_finish_writer: futures_util::lock::Mutex::new(()),
+            usage_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
             #[cfg(feature = "test-hooks")]
@@ -537,6 +542,10 @@ impl DurableObject for EngramAccountDo {
     /// log line retains the internal detail without exposing it to clients.
     async fn fetch(&self, req: Request) -> Result<Response> {
         let route = req.path();
+        #[cfg(feature = "test-hooks")]
+        let erase_alarm_test = self.is_erase_alarm_test(&req)?;
+        #[cfg(not(feature = "test-hooks"))]
+        let erase_alarm_test = false;
         let result = crate::do_rows::invocation(
             "account",
             "fetch",
@@ -544,6 +553,14 @@ impl DurableObject for EngramAccountDo {
             self.fetch_inner(req),
         )
         .await;
+        // A request suspended in a route may have been refused by its write
+        // transaction after the order arrived. Return the same permanent code.
+        if route != crate::account_erase_rpc::PATH
+            && !erase_alarm_test
+            && self.is_account_deleted()?
+        {
+            return crate::typed_error(403, "account_deleted");
+        }
         match result {
             Ok(response) => Ok(response),
             Err(error) => crate::internal_error(&format!("account {route}"), &error),
@@ -618,6 +635,9 @@ impl EngramAccountDo {
     ) -> Result<Option<([u8; 16], Option<rows_sql::RowsError>)>> {
         let page = rows.fork();
         let work = move || -> rows_sql::R<_> {
+            if account_erase::record(&page)?.is_some() {
+                return Ok(None);
+            }
             // A request's admission is not authorization to write after an await:
             // purge can erase the account, or replace it with a new enrollment.
             let Some(incarnation) = page.active_request_incarnation()? else {
@@ -671,6 +691,18 @@ impl EngramAccountDo {
     }
 
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
+        if req.method() == Method::Post && req.path() == crate::account_erase_rpc::PATH {
+            return self.accept_account_erase(&mut req).await;
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.is_erase_alarm_test(&req)? {
+            return self
+                .alarm_inner_at(crate::request_now(&req, &self.env)?)
+                .await;
+        }
+        if self.is_account_deleted()? {
+            return crate::typed_error(403, "account_deleted");
+        }
         self.ensure_claim_schema()?;
         let request_now = crate::request_now(&req, &self.env)?;
         #[cfg(feature = "test-hooks")]
@@ -1476,7 +1508,21 @@ impl EngramAccountDo {
     }
 
     async fn alarm_inner(&self) -> Result<Response> {
-        self.ensure_claim_schema()?;
+        self.alarm_inner_at(self.maintenance_now()).await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn is_erase_alarm_test(&self, req: &Request) -> Result<bool> {
+        Ok(crate::test_hooks_enabled(&self.env)
+            && req.method() == Method::Post
+            && req.path().ends_with("/test-usage")
+            && req.url()?.query() == Some("erase-alarm=1"))
+    }
+
+    async fn alarm_inner_at(&self, now: u64) -> Result<Response> {
+        if !self.is_account_deleted()? {
+            self.ensure_claim_schema()?;
+        }
         #[cfg(feature = "test-hooks")]
         if crate::test_hooks_enabled(&self.env) {
             self.v3_hooks.borrow_mut().alarm_passes += 1;
@@ -1526,7 +1572,6 @@ impl EngramAccountDo {
                 .await?;
             return Response::ok("alarm retry completed");
         }
-        let now = self.maintenance_now();
         if let (Some(followup), _) = self.purge_runtime_state().await? {
             if !followup.ready || followup.deadline <= now {
                 crate::do_rows::route("purge-followup");
@@ -1537,6 +1582,9 @@ impl EngramAccountDo {
             crate::do_rows::storage(&self.state)
                 .set_alarm(followup.deadline.saturating_sub(now).max(1) as i64)
                 .await?;
+        }
+        if self.is_account_deleted()? {
+            return Response::ok("account deleted");
         }
         #[cfg(target_arch = "wasm32")]
         let backend = Arc::new(self.worker_sql.clone());
@@ -1750,6 +1798,10 @@ impl EngramAccountDo {
         rows: &mut rows_sql::SqlRows<B>,
         now: u64,
     ) -> Result<serde_json::Value> {
+        let _writer = self.usage_writer.lock().await;
+        if self.is_account_deleted()? {
+            return Ok(serde_json::json!({"sent": 0}));
+        }
         let result = self.usage_facts_drain(rows, now).await;
         self.maybe_send_account_state(rows, now).await;
         result
@@ -2095,6 +2147,15 @@ impl EngramAccountDo {
             let mut write_rows = rows.fork();
             let transaction = crate::do_rows::storage(&self.state)
                 .transaction(move |txn| async move {
+                    match account_erase::record(&write_rows) {
+                        Ok(Some(_)) => {
+                            *captured.borrow_mut() =
+                                Some(Err(rows_sql::RowsError::Conflict("account_deleted".into())));
+                            return Err(Error::RustError("account deleted".into()));
+                        }
+                        Err(error) => return Err(Error::RustError(error.to_string())),
+                        Ok(None) => {}
+                    }
                     if ownership {
                         let entries = txn
                             .list_with_options(ListOptions::new().prefix("purge_followup").limit(1))

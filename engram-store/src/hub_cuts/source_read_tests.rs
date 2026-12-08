@@ -111,68 +111,112 @@ fn hub_seal_and_upload_check_read_no_payload_on_the_writer() {
     );
 }
 
-#[test]
-fn hub_seal_refuses_a_missing_payload_found_by_its_read_walk() {
-    let (dir, store, item) = source("source-read-missing");
-    raw_db(&dir)
-        .execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=7",
-            params![SESSION],
-        )
+fn prune_confirmed_prefix(store: &EngramStore) {
+    store
+        .put_lease_state(&crate::LeaseRow {
+            session_ref: SESSION,
+            state: crate::LeaseState::Active,
+            classification_term: Some(1),
+            classification_token_hash: Some([0; 32]),
+            classification_cloud_durable: Some(true),
+            pub_ok: crate::LeasePubOk::Ok,
+            last_token_hash: None,
+            acquire_id: None,
+            ack_through_seq: RECORDS as u64,
+            renewal_deadline_unix_ms: None,
+        })
         .unwrap();
-    let seal = store
-        .seal_hub_session_cut(ID, std::slice::from_ref(&item), [1; 16], [2; 16])
+    let header_hash = [1; 32];
+    let plan = crate::WriterFoldPlan {
+        kind: crate::WriterFoldKind::Fold,
+        plane_version: 2,
+        confirmed_state: None,
+        dropped_entries: Vec::new(),
+        written_summaries: Vec::new(),
+        bytes_verified: Default::default(),
+        next_compaction_seq: None,
+        covered_through: RECORDS as u64,
+        last_seq: RECORDS as u64,
+        retention_floor: 13,
+        lease_term: 1,
+        account_generation: 1,
+        token_seq: 1,
+        token_header_hash: header_hash,
+        signed_token_header: Vec::new(),
+        objects: Vec::new(),
+        memberships: Vec::new(),
+    };
+    store.put_writer_fold_plan(SESSION, &plan, &[]).unwrap();
+    store
+        .complete_writer_fold_plan(SESSION, header_hash)
         .unwrap();
+    assert_eq!(
+        store.session_wal_held_range(SESSION).unwrap(),
+        Some((13, 24))
+    );
+}
+
+fn seal_source(store: &EngramStore, item: &CutItem) -> CutOutcome {
+    store
+        .seal_hub_session_cut(ID, std::slice::from_ref(item), [1; 16], [2; 16])
+        .unwrap()
+        .outcome
+}
+
+fn assert_range_refused(outcome: CutOutcome) {
     assert!(
-        matches!(&seal.outcome, CutOutcome::Refused { code, .. } if code == "cut_range_not_local"),
-        "{:?}",
-        seal.outcome
+        matches!(&outcome, CutOutcome::Refused { code, .. } if code == "cut_range_not_local"),
+        "{outcome:?}"
     );
 }
 
 #[test]
-fn a_walk_is_accepted_only_while_its_floor_index_and_payloads_are_unchanged() {
-    let (dir, store, item) = source("source-read-moved");
-    let walked = store
-        .prewalk_hub_seal(ID, std::slice::from_ref(&item))
-        .unwrap()
-        .unwrap()
-        .remove(&hub_floor_key(&item))
-        .unwrap();
-    let recheck = || {
-        store
-            .inner
-            .with_conn(|conn| {
-                recheck_prewalked(conn, &item, RECORDS as u64, Some(&walked))
-                    .map(|range| range.is_some())
-            })
-            .unwrap()
-    };
-    assert!(recheck());
+fn hub_seal_accepts_a_confirmed_fold_pruned_prefix() {
+    let (_dir, store, item) = source("source-read-confirmed-fold");
+    let store = store.enrollment_scope().unwrap();
+    prune_confirmed_prefix(&store);
+    let outcome = seal_source(&store, &item);
+    assert!(
+        matches!(&outcome, CutOutcome::Row(row) if row.hub_floors[&hub_floor_key(&item)] == 0),
+        "{outcome:?}"
+    );
+}
 
-    // A payload pruned after the walk.
-    let db = raw_db(&dir);
-    let saved: Vec<u8> = db
-        .query_row(
-            "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=9",
+#[test]
+fn hub_seal_refuses_a_missing_payload_without_enrollment() {
+    let (dir, store, item) = source("source-read-missing");
+    prune_confirmed_prefix(&store);
+    assert_range_refused(seal_source(&store, &item));
+    let store = store.enrollment_scope().unwrap();
+    raw_db(&dir)
+        .execute(
+            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=13",
             params![SESSION],
-            |r| r.get(0),
         )
         .unwrap();
-    db.execute(
-        "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=9",
-        params![SESSION],
-    )
-    .unwrap();
-    assert!(!recheck());
-    db.execute(
-        "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,9,?2)",
-        params![SESSION, saved],
-    )
-    .unwrap();
-    assert!(recheck());
+    assert_range_refused(seal_source(&store, &item));
+}
 
-    // A floor raised after the walk.
+#[test]
+fn hub_seal_refuses_a_pruned_range_from_a_foreign_head() {
+    let (dir, store, item) = source("source-read-foreign-head");
+    let store = store.enrollment_scope().unwrap();
+    prune_confirmed_prefix(&store);
+    raw_db(&dir)
+        .execute(
+            "UPDATE lease_state SET loss_cause='foreign_holder' WHERE session_ref=?1",
+            params![SESSION],
+        )
+        .unwrap();
+    assert_range_refused(seal_source(&store, &item));
+}
+
+#[test]
+fn hub_seal_requires_contiguity_from_the_trim_floor_even_with_a_confirmed_fold() {
+    let (dir, store, item) = source("source-read-index-gap");
+    let store = store.enrollment_scope().unwrap();
+    prune_confirmed_prefix(&store);
+    let db = raw_db(&dir);
     let (_, chaining, tail) = retention::indexed_state(&db, SESSION, STREAM, (4 * RECORD) as u64)
         .unwrap()
         .unwrap();
@@ -181,7 +225,12 @@ fn a_walk_is_accepted_only_while_its_floor_index_and_payloads_are_unchanged() {
         params![SESSION, STREAM, (4 * RECORD) as i64, chaining, tail],
     )
     .unwrap();
-    assert!(!recheck());
+    db.execute(
+        "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=9",
+        params![SESSION],
+    )
+    .unwrap();
+    assert_range_refused(seal_source(&store, &item));
 }
 
 #[test]
@@ -193,19 +242,18 @@ fn an_upload_frame_read_rejects_payload_bytes_that_disagree_with_the_index() {
     let row = store.hub_source_cut(ID).unwrap().unwrap().row;
     let range = store.verify_hub_source_range(&row, &item).unwrap().unwrap();
     let frame = |take: std::ops::Range<u64>| {
-        store
-            .read_hub_source_frame(
-                SESSION,
-                STREAM,
-                HubFrameRange {
-                    floor: range.floor,
-                    chaining: range.chaining,
-                    tail: &range.tail,
-                    records: &range.records,
-                },
-                take,
-            )
-            .unwrap()
+        store.read_hub_source_frame(
+            SESSION,
+            STREAM,
+            HubFrameRange {
+                floor: range.floor,
+                chaining: range.chaining,
+                tail: &range.tail,
+                records: &range.records,
+            },
+            take,
+            |_| panic!("a held record must not contact the cloud"),
+        )
     };
     // A frame starting mid-record starts from the indexed state before it.
     let take = (5 * RECORD + 100) as u64..(7 * RECORD) as u64;
@@ -222,6 +270,6 @@ fn an_upload_frame_read_rejects_payload_bytes_that_disagree_with_the_index() {
             params![SESSION, forged],
         )
         .unwrap();
-    assert_eq!(frame(take), None);
-    assert!(frame(0..(5 * RECORD) as u64).is_some());
+    assert!(matches!(frame(take), Err(HubSourceReadError::Mismatch)));
+    assert!(frame(0..(5 * RECORD) as u64).is_ok());
 }

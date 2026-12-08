@@ -15,6 +15,23 @@ pub(super) struct Followup {
     pub candidates: Vec<String>,
     #[serde(default)]
     pub wrappers_only: bool,
+    #[serde(default)]
+    pub erase_objects: bool,
+}
+
+impl Followup {
+    pub(super) fn new(account: String, deadline: u64) -> Self {
+        Self {
+            account,
+            deadline,
+            cursor: None,
+            ready: false,
+            wipe: None,
+            candidates: Vec::new(),
+            wrappers_only: false,
+            erase_objects: false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -140,15 +157,7 @@ impl EngramAccountDo {
                 {
                     txn.put(
                         "purge_followup",
-                        Followup {
-                            account,
-                            deadline: Date::now().as_millis() + 1,
-                            cursor: None,
-                            ready: false,
-                            wipe: None,
-                            candidates: Vec::new(),
-                            wrappers_only: false,
-                        },
+                        Followup::new(account, Date::now().as_millis() + 1),
                     )
                     .await?;
                 }
@@ -182,7 +191,7 @@ impl EngramAccountDo {
         }
     }
 
-    fn invalidate_purge_runtime_state(&self) {
+    pub(super) fn invalidate_purge_runtime_state(&self) {
         self.purge_cache_epoch
             .set(self.purge_cache_epoch.get().wrapping_add(1));
         *self.purge_state_cache.borrow_mut() = None;
@@ -275,6 +284,16 @@ impl EngramAccountDo {
             self.rearm_publish_alarm(rows).await?;
             return Ok(false);
         }
+        self.begin_purge_wipe(rows, account).await
+    }
+
+    async fn begin_purge_wipe<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        account: &str,
+    ) -> Result<bool> {
+        let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+        rows.prepare_purge_schema().map_err(failed)?;
         let deadline = rows
             .counting()
             .query_typed::<Deadline>("SELECT expires_at FROM v2_receipt_deadline WHERE id=1", &[])
@@ -285,10 +304,14 @@ impl EngramAccountDo {
         let mut expiry = deadline.first().map_or(0, |row| {
             row.expires_at.saturating_add(crate::MAX_EDGE_UPLOAD_MS)
         });
-        if let Some(deadline) = crate::v3::store::SqlStore::existing(rows)
-            .latest_claim_expiry()
-            .map_err(|error| Error::RustError(error.code().into()))?
-        {
+        let last_claim = if rows.account_exists().map_err(failed)? {
+            crate::v3::store::SqlStore::existing(rows)
+                .latest_claim_expiry()
+                .map_err(|error| Error::RustError(error.code().into()))?
+        } else {
+            None
+        };
+        if let Some(deadline) = last_claim {
             expiry = expiry.max(deadline.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
         }
         let deadline = expiry
@@ -298,13 +321,8 @@ impl EngramAccountDo {
             .put(
                 "purge_followup",
                 Followup {
-                    account: account.to_owned(),
-                    deadline,
-                    cursor: None,
-                    ready: false,
                     wipe: Some(rows_sql::purge_rows::WipeProgress::default()),
-                    candidates: Vec::new(),
-                    wrappers_only: false,
+                    ..Followup::new(account.to_owned(), deadline)
                 },
             )
             .await?;
@@ -412,6 +430,9 @@ impl EngramAccountDo {
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<Response> {
         let _finish = self.purge_finish_writer.lock().await;
+        if self.is_account_deleted()? {
+            return crate::typed_error(403, "account_deleted");
+        }
         let followup = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?;
@@ -451,6 +472,25 @@ impl EngramAccountDo {
                 backend,
                 rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
             ));
+            if followup.erase_objects {
+                let progress = execute_purge_slice(
+                    self,
+                    &format!("{}/", followup.account),
+                    followup.cursor.as_deref(),
+                )
+                .await?;
+                if progress.complete {
+                    self.begin_purge_wipe(&rows, &followup.account).await?;
+                } else {
+                    followup.cursor = progress.cursor;
+                    crate::do_rows::storage(&self.state)
+                        .put("purge_followup", followup)
+                        .await?;
+                    self.invalidate_purge_runtime_state();
+                    crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
+                }
+                return Response::ok("account erase object page complete");
+            }
             if followup.wipe.is_none() {
                 let rows = rows
                     .with_request_time(now)
@@ -467,6 +507,12 @@ impl EngramAccountDo {
     }
 
     async fn purge_followup_page(&self, followup: &mut Followup, now: u64) -> Result<Response> {
+        if followup.deadline > now {
+            crate::do_rows::storage(&self.state)
+                .set_alarm(followup.deadline.saturating_sub(now).max(1) as i64)
+                .await?;
+            return Response::ok("waiting for late-upload deadline");
+        }
         #[cfg(target_arch = "wasm32")]
         let backend = Arc::new(self.worker_sql.clone());
         #[cfg(not(target_arch = "wasm32"))]
@@ -586,9 +632,31 @@ impl EngramAccountDo {
             self.invalidate_purge_runtime_state();
             crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
         } else {
-            crate::do_rows::storage(&self.state)
-                .delete("purge_followup")
-                .await?;
+            let storage = crate::do_rows::storage(&self.state);
+            if self.is_account_deleted()? {
+                // A page that found and deleted keys is not proof of an empty
+                // prefix. Re-list after the wrapper writers have drained.
+                let residue = self.list_purge_page(&prefix, None, 1).await?;
+                if residue.truncated || !residue.keys.is_empty() {
+                    followup.cursor = None;
+                    followup.wrappers_only = false;
+                    followup.candidates.clear();
+                    storage.put("purge_followup", &*followup).await?;
+                    self.invalidate_purge_runtime_state();
+                    storage.set_alarm(1i64).await?;
+                    return Response::ok("account erase prefix not yet empty");
+                }
+                let rows = rows.fork();
+                storage
+                    .transaction(move |txn| async move {
+                        super::account_erase::complete(&rows)?;
+                        txn.delete_multiple(vec!["purge_followup"]).await?;
+                        Ok(())
+                    })
+                    .await?;
+            } else {
+                storage.delete("purge_followup").await?;
+            }
             crate::do_rows::page(true);
             self.invalidate_purge_runtime_state();
             self.rearm_publish_alarm(&rows).await?;

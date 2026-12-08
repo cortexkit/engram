@@ -150,7 +150,7 @@ pub(crate) fn seal(
             let SealSessionCut {
                 outcome,
                 cancelled_floors,
-            } = store
+            } = super::source::seal_store(state, store)?
                 .seal_archive_session_cut(id, items, ARCHIVE_NO_SENDING_BOX, &request)
                 .map_err(door_store)?;
             cut_ops::row(outcome)?;
@@ -357,12 +357,24 @@ enum Failure {
     DiskFull,
     Verify(&'static str),
     Interrupted(Option<&'static str>),
+    Source(&'static str),
+    Retry(String),
 }
 
 impl Failure {
     fn io(detail: &'static str) -> impl FnOnce(io::Error) -> Self {
         move |error| {
-            if error.kind() == io::ErrorKind::StorageFull {
+            if let Some(source) = error.get_ref().and_then(|error| {
+                error.downcast_ref::<engram_store::hub_cuts::HubSourceReadError>()
+            }) {
+                use engram_store::hub_cuts::HubSourceReadError;
+                match source {
+                    HubSourceReadError::Gone => Self::Source("cut_range_not_local"),
+                    HubSourceReadError::Mismatch => Self::Source("cut_digest_mismatch"),
+                    HubSourceReadError::Unavailable(message) => Self::Retry(message.clone()),
+                    HubSourceReadError::Store(_) => Self::Verify(detail),
+                }
+            } else if error.kind() == io::ErrorKind::StorageFull {
                 Self::DiskFull
             } else {
                 Self::Verify(detail)
@@ -375,6 +387,8 @@ impl Failure {
             Self::DiskFull => ("disk_full", None),
             Self::Verify(step) => ("verify_failed", Some(step)),
             Self::Interrupted(detail) => ("interrupted", detail),
+            Self::Source(code) => (code, None),
+            Self::Retry(_) => unreachable!("retryable reads do not fail the archive"),
         }
     }
 }
@@ -524,8 +538,13 @@ impl Attempt {
         hooks: WriteHooks<impl FnOnce(&File) -> io::Result<()>, impl FnOnce(&Path)>,
     ) -> Result<Option<VerifiedFile>, Failure> {
         let id = self.id;
+        let items = manifest_items(store, &source.row).map_err(|error| match error {
+            super::UploadStop::Failed("cut_range_not_local") => {
+                Failure::Source("cut_range_not_local")
+            }
+            _ => Failure::Verify("write"),
+        })?;
         let keys = Keys::for_write(state, id, source.job.protection)?;
-        let items = manifest_items(store, &source.row).map_err(|_| Failure::Verify("write"))?;
         let label =
             serde_json::from_str(&source.job.label_json).map_err(|_| Failure::Verify("write"))?;
         let manifest = ArchiveManifest::new(id, items, label);
@@ -540,6 +559,8 @@ impl Attempt {
             self.temp_created = true;
             file
         };
+        let mut reader = super::source::Reader::default();
+        let mut stream_index = None;
         archive_file::write_archive(
             &mut file,
             &manifest,
@@ -548,8 +569,14 @@ impl Attempt {
             |item, range| {
                 #[cfg(test)]
                 (hooks.before_stream_frame)();
-                store
-                    .read_hub_source_frame(
+                if stream_index != Some(item.index) {
+                    stream_index = Some(item.index);
+                    reader = super::source::Reader::default();
+                }
+                reader
+                    .frame(
+                        Some(state),
+                        store,
                         item.session_ref,
                         &item.stream,
                         engram_store::HubFrameRange {
@@ -560,8 +587,7 @@ impl Attempt {
                         },
                         range,
                     )
-                    .map_err(io::Error::other)?
-                    .ok_or_else(|| io::Error::other("archive source range no longer local"))
+                    .map_err(io::Error::other)
             },
         )
         .map_err(|error| match error {
@@ -595,7 +621,7 @@ impl Attempt {
         let _guard = lock.lock().unwrap();
         let finished = match &self.result {
             Ok(Some(file)) => store.finish_archive_write(self.id, file.size, file.sha256)?,
-            Ok(None) => false,
+            Ok(None) | Err(Failure::Retry(_)) => false,
             Err(error) => {
                 let (code, detail) = error.outcome();
                 store.fail_archive_write(self.id, code, detail)?;
@@ -653,52 +679,67 @@ pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
     let data_dir = Arc::new(PathBuf::from(data_dir));
     loop {
         let work = state.hub_cuts.archive_writer.next().await;
-        let attempt = loop {
-            let state = Arc::clone(state);
-            let data_dir = Arc::clone(&data_dir);
-            match tokio::task::spawn_blocking(move || {
-                Attempt::start(
-                    &state,
-                    state.store.as_ref().unwrap(),
-                    &data_dir,
-                    work,
-                    WriteHooks::new(flush_writer, |_: &Path| {}),
-                )
-            })
-            .await
-            {
-                Ok(Ok(attempt)) => break attempt,
-                Ok(Err(error)) => eprintln!("archive job lookup deferred: {error}"),
-                Err(error) => {
-                    eprintln!("archive writer stopped: {error}");
-                    break None;
-                }
-            }
-            tokio::time::sleep(super::Duration::from_secs(1)).await;
-        };
-        let Some(mut attempt) = attempt else { continue };
-        // Retry only the journal and cleanup if they fail. The same cut must
-        // not create a second file because its completion transaction failed.
-        loop {
-            let state = Arc::clone(state);
-            match tokio::task::spawn_blocking(move || {
-                let result = attempt.settle(&state, state.store.as_ref().unwrap());
-                (attempt, result)
-            })
-            .await
-            {
-                Ok((_, Ok(()))) => break,
-                Ok((pending, Err(error))) => {
-                    eprintln!("archive completion deferred: {error}");
-                    attempt = pending;
-                }
-                Err(error) => {
-                    eprintln!("archive completion stopped: {error}");
-                    break;
-                }
-            }
-            tokio::time::sleep(super::Duration::from_secs(1)).await;
+        if run_work(state, &data_dir, work).await {
+            tokio::time::sleep(super::ACTIVE_POLL).await;
+            state.hub_cuts.archive_writer.enqueue(work);
         }
+    }
+}
+
+async fn run_work(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>, work: Work) -> bool {
+    let attempt = loop {
+        let state = Arc::clone(state);
+        let data_dir = Arc::clone(data_dir);
+        match tokio::task::spawn_blocking(move || {
+            Attempt::start(
+                &state,
+                state.store.as_ref().unwrap(),
+                &data_dir,
+                work,
+                WriteHooks::new(flush_writer, |_: &Path| {}),
+            )
+        })
+        .await
+        {
+            Ok(Ok(attempt)) => break attempt,
+            Ok(Err(error)) => eprintln!("archive job lookup deferred: {error}"),
+            Err(error) => {
+                eprintln!("archive writer stopped: {error}");
+                break None;
+            }
+        }
+        tokio::time::sleep(super::Duration::from_secs(1)).await;
+    };
+    let Some(mut attempt) = attempt else {
+        return false;
+    };
+    let retry = if let Err(Failure::Retry(message)) = &attempt.result {
+        eprintln!("archive source read deferred: {message}");
+        true
+    } else {
+        false
+    };
+    // Retry only the journal and cleanup if they fail. The same cut must
+    // not create a second file because its completion transaction failed.
+    loop {
+        let state = Arc::clone(state);
+        match tokio::task::spawn_blocking(move || {
+            let result = attempt.settle(&state, state.store.as_ref().unwrap());
+            (attempt, result)
+        })
+        .await
+        {
+            Ok((_, Ok(()))) => return retry,
+            Ok((pending, Err(error))) => {
+                eprintln!("archive completion deferred: {error}");
+                attempt = pending;
+            }
+            Err(error) => {
+                eprintln!("archive completion stopped: {error}");
+                return false;
+            }
+        }
+        tokio::time::sleep(super::Duration::from_secs(1)).await;
     }
 }
 

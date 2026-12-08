@@ -481,7 +481,8 @@ format 3 enables checkpoints, trims and compaction. With
 checkpoints (`session.checkpoint`) and raise a stream's floor (`session.trim`);
 retention writes use ESC2 commits and ESI2 indexes that sign each stream's
 floor and SHA-256 midstate. History below the floor is pruned locally and
-released in the cloud. Unreleased hub cuts protect their local history until `cut.release`.
+released in the cloud. Unreleased hub cuts keep trim and discard from advancing
+the retained history until `cut.release`.
 A client that cannot decode the retention format must refuse it, not downgrade
 it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 
@@ -490,11 +491,13 @@ it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 Entorhinal keeps its identity log, checkout claims and move records in the
 shared hub. Computer-to-computer moves use encrypted objects in the shared hub's
 `OBJ_cuts` bucket, whether or not either computer uses cloud backup. Engram
-freezes the source WAL ranges and seals the manifest for the named receiver.
-The receiver verifies and imports those ranges before accepting the cut.
-Cut-bound `session.read` serves only local cut data, returning the frozen
-stream end and digest, floor and SHA-256 midstate. An agent with no sessions
-can move with a manifest that names no items.
+freezes the source ranges from the local record index and seals the manifest
+for the named receiver. A cloud-enrolled source can read records pruned after
+a confirmed fold from its cloud history, verifying them against the local
+index without writing them back to the WAL. This applies to moves, archives,
+and cut-bound `session.read` on the source. The receiver verifies and imports
+the full frozen ranges before accepting the cut and serves its copy locally.
+An agent with no sessions can move with a manifest that names no items.
 
 Engram relies on Entorhinal calling `cut.accept` successfully
 on the receiver before calling `cut.handoff` on the source. The two computers
@@ -601,6 +604,13 @@ route and no implemented server reconstruction from R2 mirrors. See
   fence late uploads through the later of the issued claim-expiry high-water
   mark and surviving batch expiries, plus the 180-second upload window.
   Deleting batch rows does not lower that deadline.
+  The account service can instead order a permanent erase through the named
+  `AccountErase` service binding, with no public route or device signature.
+  The account object immediately refuses genesis and device requests with
+  `403 account_deleted`, and sends no further usage or account-state records.
+  Edge-only object routes keep working until a previously issued token expires
+  (at most 30 minutes); PUTs also need a valid claim. Erase reports completion
+  only after both windows close and a final R2 listing finds the prefix empty.
 - **Second device.** Enrollment is the three-blob REQUEST, CHALLENGE, APPROVE
   ceremony, confirmed by comparing a short authentication string. The approving
   device appends the roster record with `ControlHeadCas` on `/roster`; the new

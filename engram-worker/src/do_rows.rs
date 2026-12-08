@@ -271,7 +271,6 @@ impl Storage {
 pub(crate) struct Transaction(worker::Transaction);
 
 impl Transaction {
-    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> worker::Result<T> {
         kv();
         self.0.get(key).await
@@ -294,7 +293,6 @@ impl Transaction {
         result
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn get_multiple(
         &self,
         keys: Vec<impl std::ops::Deref<Target = str>>,
@@ -303,7 +301,6 @@ impl Transaction {
         self.0.get_multiple(keys).await
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn delete_multiple(
         &self,
         keys: Vec<impl std::ops::Deref<Target = str>>,

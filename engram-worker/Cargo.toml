@@ -27,6 +27,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_bytes = "0.11"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
 [dev-dependencies]
 ed25519-dalek = { workspace = true }
 engram-core = { workspace = true, features = ["client", "capture-db"] }

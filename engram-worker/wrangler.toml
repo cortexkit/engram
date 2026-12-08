@@ -4,7 +4,7 @@
 # prod tokens live in CI. Secrets via `wrangler secret put`.
 
 name = "engram-worker"
-main = "build/worker/shim.mjs"
+main = "entrypoint.mjs"
 compatibility_date = "2026-07-01"
 
 [build]
@@ -58,6 +58,9 @@ service = "cortexkit-account"
 entrypoint = "EngramUsageIngest"
 
 [vars]
+# Keep account erasure off until deletion of a test account has been verified
+# across all hosted services.
+ENGRAM_ACCOUNT_ERASE = "0"
 # Production posture (cutover 2026-07-19): live CKCRED JWKS + genesis
 # attestation enforcement.
 #

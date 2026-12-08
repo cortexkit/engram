@@ -8,29 +8,32 @@ const fs = require("node:fs");
 
 async function main() {
   const [config, stubConfig, persistence, port, inspectorPort, bindings] = process.argv.slice(2);
-  const resolveWorker = (file) => {
+  const resolveWorker = (file, rollbackBuild) => {
     const { workerOptions, main, externalWorkers } = unstable_getMiniflareWorkerOptions(file);
     if (externalWorkers.length !== 0) throw new Error("Unexpected external workers in local runtime");
     // Miniflare 5 requires an explicit module manifest, not V4 discovery rules.
     // worker-build emits a shim importing index.js and its adjacent Wasm binary.
-    const root = file === config ? path.dirname(file) : path.dirname(main);
-    const modules = [{ type: "ESModule", path: main }];
+    const root = rollbackBuild ?? (file === config ? path.dirname(file) : path.dirname(main));
+    const entrypoint = rollbackBuild ? path.join(rollbackBuild, "worker/shim.mjs") : main;
+    const modules = [{ type: "ESModule", path: entrypoint }];
     const collect = (directory) => {
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
         const filename = path.join(directory, entry.name);
         if (entry.isDirectory()) collect(filename);
-        else if (filename !== main) {
+        else if (filename !== entrypoint) {
           const type = /\.(mjs|js)$/.test(filename) ? "ESModule"
             : filename.endsWith(".wasm") ? "CompiledWasm" : undefined;
           if (type) modules.push({ type, path: filename });
         }
       }
     };
-    collect(file === config ? path.join(root, "build") : root);
+    collect(file === config && !rollbackBuild ? path.join(root, "build") : root);
     delete workerOptions.modulesRules;
     return { ...workerOptions, modulesRoot: root, modules };
   };
-  const worker = resolveWorker(config);
+  const rollbackBuild = fs.existsSync(path.join(persistence, "account-erase-test-rollback"))
+    ? process.env.ENGRAM_TEST_ROLLBACK_WORKER_BUILD : undefined;
+  const worker = resolveWorker(config, rollbackBuild);
   worker.name = "engram-worker";
   worker.bindings = { ...worker.bindings, ...JSON.parse(bindings) };
   // ENGRAM_PRODUCT_METERS is the deploy-ordering switch for the product
@@ -59,6 +62,17 @@ async function main() {
   }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
+  if (fs.existsSync(path.join(persistence, "account-erase-test"))) {
+    stub.routes = ["*/__account-erase-test/*"];
+    stub.serviceBindings = {
+      ...stub.serviceBindings,
+      ERASE_ENGRAM: { name: worker.name, entrypoint: "AccountErase" },
+    };
+    stub.r2Buckets = worker.r2Buckets;
+    if (fs.existsSync(path.join(persistence, "account-erase-enabled"))) {
+      worker.bindings.ENGRAM_ACCOUNT_ERASE = "1";
+    }
+  }
   const runtime = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1",
     port: Number(port),

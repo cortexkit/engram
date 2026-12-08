@@ -415,6 +415,114 @@ async fn account_restore_resumes_at_the_archive_epoch_after_restart() {
     assert_archived_read(&reopened, B, LONGER, ARCHIVE);
 }
 
+#[test]
+fn pruned_cloud_prefix_can_be_archived_and_restored_real_worker() {
+    use crate::hub_cut_jobs::tests::{folded_source, FoldedSource};
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf = test_support::kdf();
+    let _serial = test_support::SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(FoldedSource {
+        worker,
+        path,
+        source,
+        item,
+        bytes,
+        closed_slab,
+        ..
+    }) = folded_source()
+    else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    source.settings.test_worker_url(&proxy.url());
+    let marker = crate::hex16(&closed_slab);
+    proxy.set_fault(Some(Box::new(move |request| {
+        (request.method == "GET" && request.path.contains(&marker))
+            .then_some(ProxyFault::Status(404))
+    })));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let seal = |id| {
+        let mut params = crate::cut_ops::view([0; 16], std::slice::from_ref(&item));
+        params["cutId"] = json!(crate::hex16(&id));
+        params["archive"] = json!({"label":label()});
+        call(&source, "cut.seal", &params).unwrap();
+        params
+    };
+    let wait = |params: &Value| {
+        runtime.block_on(async {
+            let state = Arc::clone(&source);
+            let dir = path.clone();
+            let writer = tokio::spawn(async move { archive::run(&state, &dir).await });
+            let result = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let status = call(&source, "cut.status", params).unwrap();
+                    if status["archive"]["state"] != "writing" {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            writer.abort();
+            assert!(writer.await.unwrap_err().is_cancelled());
+            result
+        })
+    };
+    let missing = wait(&seal(OTHER));
+    assert_eq!(missing["archive"]["state"], "failed", "{missing}");
+    assert_eq!(
+        store(&source)
+            .archive_job(OTHER)
+            .unwrap()
+            .unwrap()
+            .failure_code
+            .as_deref(),
+        Some("cut_range_not_local")
+    );
+    let marker = crate::hex16(&closed_slab);
+    let mut fail_once = true;
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.method == "GET" && request.path.contains(&marker) && fail_once {
+            fail_once = false;
+            Some(ProxyFault::Status(503))
+        } else {
+            None
+        }
+    })));
+    let params = seal(ARCHIVE);
+    let saved = wait(&params);
+    assert_eq!(saved["archive"]["state"], "written", "{saved}");
+    assert!(proxy
+        .take_requests()
+        .iter()
+        .any(|request| request.fault == Some(ProxyFault::Status(503))));
+    assert_eq!(
+        store(&source).session_wal_held_range(SESSION).unwrap(),
+        Some((4, 4))
+    );
+    call(&source, "cut.release", &params).unwrap();
+
+    let restore = request(RESTORE, ARCHIVE, None);
+    call(&source, "cut.takeover", &restore).unwrap();
+    runtime.block_on(drive(&source, &path, u64::MAX));
+    let status = call(&source, "cut.status", &restore).unwrap();
+    assert_eq!(status["takeover"]["state"], "taken", "{status}");
+    for (page, expected) in bytes.chunks(900_000).enumerate() {
+        let reply = session_door::execute(&source, A, "session.read", &json!({"sessionRef":crate::hex16(&SESSION),"cutId":crate::hex16(&RESTORE),"fromOffset":page * 900_000,"limit":expected.len()})).unwrap();
+        assert_eq!(reply["bytes"], crate::hex_bytes(expected));
+        assert_eq!(reply["digest"], crate::hex_bytes(&item.digest));
+    }
+    drop(source);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn password_restore_restart_refuses_reads_and_accept_until_abort() {
     let (dir, state) = setup();
