@@ -251,6 +251,32 @@ fn enrollment_does_not_erase_epoch_zero_recovery_or_rekey_witness() {
 }
 
 #[test]
+fn recovery_confirmation_succeeds_when_worker_refuses_computer_name() {
+    let _slot = crate::test_support::kdf();
+    let recovery = Recovery::new(true);
+    let cloud = TestCloud::start(recovery.chain.clone(), None);
+    recovery.prepare(&cloud);
+    cloud.state.lock().unwrap().refuse_device_name = true;
+
+    let completed = super::device_names::with_name("Recovered computer", || {
+        recovery.state.recovery_confirm(&recovery.params(&cloud))
+    })
+    .unwrap();
+    assert_eq!(completed["complete"], true);
+    assert!(recovery.pending().is_none());
+    let recovered = recovery.state.enrollment().unwrap();
+    let remote = cloud.state.lock().unwrap();
+    let rekey = remote.chain.last().unwrap();
+    assert!(matches!(rekey.body, RecordBody::RosterRekey { .. }));
+    assert_eq!(recovered.control_head, control::record_hash(rekey));
+    let (method, path) = remote.requests.last().unwrap();
+    assert_eq!(method, "PUT");
+    assert!(path.ends_with("/device-name"), "{path}");
+    drop(remote);
+    recovery.clean();
+}
+
+#[test]
 fn enrollment_refuses_to_replace_a_reset_witness_before_keystore_write() {
     let _slot = crate::test_support::kdf();
     let recovery = Recovery::new(false);

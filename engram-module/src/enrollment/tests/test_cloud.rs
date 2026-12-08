@@ -1,6 +1,8 @@
 use crate::test_support::{mock_read_request, mock_respond};
+use engram_core::device_name::{DeviceNameRecord, MAX_SEALED_LEN, MIN_SEALED_LEN};
 use engram_core::{cloud::sync, control, jwt::b64url_encode};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,8 @@ pub(super) struct CloudState {
     pub observe_send: Option<ObserveControlSend>,
     pub sync_fault: Option<SyncFault>,
     pub requests: Vec<(String, String)>,
+    pub refuse_device_name: bool,
+    device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +65,8 @@ impl TestCloud {
             observe_send: None,
             sync_fault: None,
             requests: Vec::new(),
+            refuse_device_name: false,
+            device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
     }
@@ -167,6 +173,9 @@ fn serve(
         return;
     }
     let roster = control::verify_chain(&state.chain).unwrap();
+    state
+        .device_names
+        .retain(|device, _| roster.devices.values().any(|enrolled| enrolled == device));
     let response = match (method.as_str(), family) {
         ("GET", "sync-challenge") => json!(sync::issue_challenge(
             sync_key,
@@ -203,11 +212,40 @@ fn serve(
             );
             json!({"token": format!("test.{claims}.test")})
         }
-        ("GET", "roster") => json!({
-            "head": crate::hex32(&roster.head),
-            "generation": 0,
-            "devices": roster.devices.values().map(crate::hex16).collect::<Vec<_>>(),
-        }),
+        ("GET", "roster") => {
+            let mut reply = json!({
+                "head": crate::hex32(&roster.head),
+                "generation": 0,
+                "devices": roster.devices.values().map(crate::hex16).collect::<Vec<_>>(),
+            });
+            if !state.device_names.is_empty() {
+                reply["names"] = json!(state.device_names.values().collect::<Vec<_>>());
+            }
+            reply
+        }
+        ("PUT", "device-name") => {
+            if state.refuse_device_name {
+                return reject(stream, 404, "not_found");
+            }
+            let Ok(record) = serde_json::from_slice::<DeviceNameRecord>(&body) else {
+                return reject(stream, 400, "malformed_device_name");
+            };
+            if !roster
+                .devices
+                .values()
+                .any(|device| device == &record.device)
+            {
+                return reject(stream, 403, "device_not_enrolled");
+            }
+            if !(MIN_SEALED_LEN..=MAX_SEALED_LEN).contains(&record.sealed.len()) {
+                return reject(stream, 400, "invalid_sealed_device_name_size");
+            }
+            state.device_names.insert(record.device, record);
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            return;
+        }
         ("GET", "state") => json!({
             "calling_device_head": null,
             "used_bytes": 0,

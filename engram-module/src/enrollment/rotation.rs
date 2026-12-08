@@ -714,7 +714,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _ceremony_guard = ceremony_lock();
+        let ceremony_guard = ceremony_lock();
         let store = self
             .store
             .as_ref()
@@ -818,7 +818,7 @@ impl EngramState {
                     "confirming a recovered device requires the cloud control plane so its bootstrap key can be replaced"
                         .into(),
                 ))?;
-            return self.finish_recovery_rekey(
+            let completed = self.finish_recovery_rekey(
                 store,
                 kf,
                 &target,
@@ -827,7 +827,17 @@ impl EngramState {
                 reset_wire,
                 pending.rekey_record.clone(),
                 pending.key_epoch,
-            );
+            )?;
+            // Read the enrollment whose rekey just committed before releasing
+            // the lock. The optional cloud write must run outside the ceremony.
+            let current = kf.load().ok().flatten();
+            drop(ceremony_guard);
+            if let Some(current) = current {
+                if target.ensure_worker_token(&current).is_ok() {
+                    device_name::publish(&target, kf, &current);
+                }
+            }
+            return Ok(completed);
         }
 
         if pending.rekey_record.is_some() {
@@ -1115,11 +1125,6 @@ impl EngramState {
         store
             .complete_recovery_confirmation()
             .map_err(store_error)?;
-        if let Some(current) = kf.load().ok().flatten() {
-            if ensure_worker_token_resyncing(target, &current, Some(kf)).is_ok() {
-                device_name::publish(target, kf, &current);
-            }
-        }
 
         Ok(json!({
             "complete": true,

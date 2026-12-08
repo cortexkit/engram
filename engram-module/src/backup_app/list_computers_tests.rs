@@ -45,11 +45,23 @@ fn enroll_peer(worker: &WorkerHarness, state: &EngramState) {
     crate::enrollment::sync_chain(&target, &ks, state.keystore.as_ref().unwrap()).unwrap();
 }
 
-fn assert_one_page(proxy: &RecordingProxy) -> Option<String> {
+fn assert_one_page(proxy: &RecordingProxy, reads_roster: bool) -> Option<String> {
     let requests = proxy.take_requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(requests[0].path.ends_with("/auth"));
-    let url = reqwest::Url::parse(&format!("http://local{}", requests[1].path)).unwrap();
+    let expected: &[(&str, &str)] = if reads_roster {
+        &[("POST", "auth"), ("GET", "roster"), ("GET", "generations")]
+    } else {
+        &[("POST", "auth"), ("GET", "generations")]
+    };
+    assert_eq!(requests.len(), expected.len(), "{requests:?}");
+    for (request, &(method, route)) in requests.iter().zip(expected) {
+        assert_eq!(request.method, method);
+        assert_eq!(
+            request.path.split('?').next().unwrap().rsplit('/').next(),
+            Some(route)
+        );
+    }
+    let url =
+        reqwest::Url::parse(&format!("http://local{}", requests.last().unwrap().path)).unwrap();
     assert!(url.path().ends_with("/generations"));
     let query: Vec<_> = url.query_pairs().into_owned().collect();
     match query.as_slice() {
@@ -62,6 +74,7 @@ fn assert_one_page(proxy: &RecordingProxy) -> Option<String> {
 #[test]
 fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     const QUARANTINED_AT: u64 = CAPTURED + 60_000;
+    const OWN_NAME: &str = "Fixtures desk computer";
     let _kdf = crate::test_support::kdf();
     let (worker, path, state, params) = crate::test_support::upload_retry_fixture([0x96; 16])
         .expect("backup list paging and costs require a real Worker");
@@ -73,6 +86,19 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     let ks = state.enrollment().unwrap();
     let own = crate::hex16(&ks.device_pseudonym);
     let other = crate::hex16(&PEER);
+    let target = crate::cloud::CloudTarget::new(worker.base_url(), String::new(), None);
+    target.ensure_worker_token(&ks).unwrap();
+    let epoch = ks.verified_key_epoch.unwrap();
+    let name = engram_core::device_name::seal(
+        ks.bmk_ref_for_epoch(epoch).unwrap(),
+        &ks.keyset_id,
+        &ks.account_id,
+        ks.device_pseudonym,
+        epoch,
+        OWN_NAME,
+    )
+    .unwrap();
+    target.put_device_name(&ks.account_id, &name).unwrap();
     let store = state.store.as_ref().unwrap();
     let local = store.newest_published_generation().unwrap().unwrap();
     let rank = local.device_seq;
@@ -117,7 +143,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     };
     let _guard = crate::RunGuard::acquire(&state, crate::RunKind::Backup).unwrap();
     let first = read(BACKUP_LIST_OP, json!({"limit":1})).unwrap();
-    assert_eq!(assert_one_page(&proxy), None);
+    assert_eq!(assert_one_page(&proxy, false), None);
     assert_eq!(first["items"].as_array().unwrap().len(), 1);
     assert_eq!(first["items"][0]["computer"], other);
     assert_eq!(first["items"][0]["capturedAt"], CAPTURED);
@@ -135,7 +161,10 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     }
     assert!(proxy.take_requests().is_empty());
     let second = read(BACKUP_LIST_OP, json!({"limit":1,"cursor":cursor})).unwrap();
-    assert_eq!(assert_one_page(&proxy), Some(format!("{other}{:016x}", 1)));
+    assert_eq!(
+        assert_one_page(&proxy, false),
+        Some(format!("{other}{:016x}", 1))
+    );
     assert!(second.get("nextCursor").is_none());
     assert_eq!(second["items"].as_array().unwrap().len(), 1);
     let row = &second["items"][0];
@@ -157,7 +186,10 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
         "UPDATE v3_generations SET new_bytes=NULL WHERE device=X'{own}' AND rank={rank}"
     ));
     let older = read(BACKUP_LIST_OP, json!({"computer":own,"limit":1})).unwrap();
-    assert_eq!(assert_one_page(&proxy), Some(format!("{own}{:016x}", 0)));
+    assert_eq!(
+        assert_one_page(&proxy, false),
+        Some(format!("{own}{:016x}", 0))
+    );
     assert_eq!(older["items"][0]["newBytes"], local.new_bytes.unwrap());
     assert!(older["items"][0].get("objects").is_none());
     assert!(older.get("nextCursor").is_none());
@@ -178,7 +210,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     seed_peer(3, 2);
     fixture(json!({"action":"trace_clear"}));
     let listed = read(BACKUP_LIST_OP, json!({})).unwrap();
-    assert_eq!(assert_one_page(&proxy), None);
+    assert_eq!(assert_one_page(&proxy, false), None);
     assert_page_sql_rows(&fixture, 4);
     assert_eq!(
         listed["items"]
@@ -224,7 +256,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
 
     fixture(json!({"action":"trace_clear"}));
     let computers = with_test_clock(CAPTURED, || read(BACKUP_COMPUTERS_OP, json!({}))).unwrap();
-    assert_eq!(assert_one_page(&proxy), None);
+    assert_eq!(assert_one_page(&proxy, true), None);
     assert_page_sql_rows(&fixture, 4);
     assert_eq!(
         computers["items"][0],
@@ -235,7 +267,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     let computer = &computers["items"][1];
     assert_eq!(computer["computer"], own);
     assert_eq!(computer["thisComputer"], true);
-    assert!(computer["name"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(computer["name"], OWN_NAME);
     assert!(computer["addedAt"].is_u64());
     assert_eq!(computer["lastGeneration"], rank);
     assert_eq!(computer["lastBackupAt"], CAPTURED);
@@ -247,7 +279,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
         FROM n CROSS JOIN v3_generations WHERE device=X'{other}' AND v3_generations.rank=1"));
     fixture(json!({"action":"trace_clear"}));
     let computers = with_test_clock(CAPTURED, || read(BACKUP_COMPUTERS_OP, json!({}))).unwrap();
-    assert_eq!(assert_one_page(&proxy), None);
+    assert_eq!(assert_one_page(&proxy, true), None);
     assert_page_sql_rows(&fixture, 256);
     assert_eq!(
         computers["items"][0],
@@ -265,7 +297,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
         read(BACKUP_LIST_OP, json!({})).unwrap_err().0,
         "cloud_read_error"
     );
-    assert_eq!(assert_one_page(&proxy), None);
+    assert_eq!(assert_one_page(&proxy, false), None);
 
     drop(_guard);
     drop(state);

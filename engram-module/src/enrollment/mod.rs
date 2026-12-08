@@ -1172,6 +1172,10 @@ impl EngramState {
             pending.request_digest,
         )?;
         kf.remember_roster_additions(&cloud_chain, &cloud_roster);
+        // The promoted enrollment no longer needs the ceremony lock. A name
+        // upload is optional and must not hold up another ceremony.
+        drop(ceremonies);
+        drop(guard);
         device_name::publish(&target, kf, &ks);
         Ok(completed(device_pseudonym))
     }

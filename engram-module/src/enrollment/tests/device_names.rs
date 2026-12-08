@@ -7,7 +7,7 @@ use engram_worker_harness::WorkerHarness;
 const PRIMARY: &str = "Alder work computer";
 const SECONDARY: &str = "Beech travel computer";
 
-fn with_name<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+pub(super) fn with_name<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<&'static str>);
     impl Drop for Reset {
         fn drop(&mut self) {
