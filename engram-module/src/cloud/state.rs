@@ -45,8 +45,8 @@ impl CloudTarget {
         match result {
             Ok(_) => {
                 if observer.credit().admitted(account) {
-                    // This might have been a replay of an admitted receipt.
-                    // Only /state can tell us whether the pause actually ended.
+                    // The Worker may have returned a receipt issued before
+                    // credit ran out. Read /state to confirm whether credit returned.
                     let _ = self.get_state(&account);
                 }
             }

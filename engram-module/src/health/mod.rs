@@ -1148,7 +1148,11 @@ impl EngramState {
             pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
         );
         if let Some(credit_notice) = credit_notice {
-            detail = format!("{credit_notice} {detail}");
+            detail = if status == HealthStatus::Ok {
+                credit_notice
+            } else {
+                format!("{credit_notice} {detail}")
+            };
         }
         if snap.keys_out_of_date {
             detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);

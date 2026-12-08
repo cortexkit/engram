@@ -149,7 +149,7 @@ impl Tracker {
         let prior = entry.as_ref().filter(|prior| prior.account == account);
         let mut published_after_deletion = prior.and_then(|prior| prior.published_after_deletion);
         if state["v3"].is_object() && state["calling_device_head"].is_object() {
-            // A head present after this wipe proves the device has published again.
+            // A head present after the credit deletion proves the device has published again.
             published_after_deletion =
                 published_after_deletion.max(status.deleted_for_credit_at_ms);
         }

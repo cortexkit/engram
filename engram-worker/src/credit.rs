@@ -80,6 +80,10 @@ impl Stored {
     fn credit(&self) -> R<Credit> {
         serde_json::from_str(&self.body).map_err(|error| RowsError::Storage(error.to_string()))
     }
+
+    fn deleted_in(&self, credit: &Credit) -> bool {
+        self.deleted_since_ms.is_some() && self.deleted_since_ms == credit.since_ms
+    }
 }
 
 fn load<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Stored>> {
@@ -89,7 +93,7 @@ fn load<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Stored>> {
     ) {
         Ok(mut found) => Ok(found.pop().map(|row| row.into_inner())),
         // The table is first created when the ledger returns credit for this account.
-        Err(error) if error.contains("no such table") => Ok(None),
+        Err(error) if error.contains("no such table: v3_credit") => Ok(None),
         Err(error) => Err(RowsError::Storage(error)),
     }
 }
@@ -129,7 +133,7 @@ pub(crate) fn observe<B: SqlBackend>(rows: &SqlRows<B>, credit: &Credit, earlies
             return Ok(());
         }
         if current.version == credit.version {
-            if current.exhausted() && stored.deleted_since_ms != current.since_ms {
+            if current.exhausted() && !stored.deleted_in(&current) {
                 if let Some(at) = current.delete_after_ms {
                     // A due task is removed while credit enforcement is off.
                     // The same version can re-arm it when enforcement resumes.
@@ -152,7 +156,7 @@ pub(crate) fn observe<B: SqlBackend>(rows: &SqlRows<B>, credit: &Credit, earlies
     let body =
         serde_json::to_string(credit).map_err(|error| RowsError::Storage(error.to_string()))?;
     write(rows, "INSERT INTO v3_credit(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body", &[body.into()])?;
-    let already_deleted = prior.is_some_and(|stored| stored.deleted_since_ms == credit.since_ms);
+    let already_deleted = prior.is_some_and(|stored| stored.deleted_in(credit));
     let at = (credit.exhausted() && !already_deleted)
         .then_some(credit.delete_after_ms)
         .flatten()
@@ -211,14 +215,21 @@ pub(crate) async fn upload_refusal<B: SqlBackend>(
             &[(now as i64).into()],
         )
         .map_err(failed)?;
-        if let Ok(fresh) = read(env, &crate::metering::account_ulid(account_id)).await {
-            rows.atomic(|| {
-                if rows.account_exists()? && rows.registers()?.account_incarnation == incarnation {
-                    observe(rows, &fresh, 0)?;
-                }
-                Ok(())
-            })
-            .map_err(failed)?;
+        match read(env, &crate::metering::account_ulid(account_id)).await {
+            Ok(fresh) => rows
+                .atomic(|| {
+                    if rows.account_exists()?
+                        && rows.registers()?.account_incarnation == incarnation
+                    {
+                        observe(rows, &fresh, 0)?;
+                    }
+                    Ok(())
+                })
+                .map_err(failed)?,
+            Err(ReadError::AccountDeleted) => {
+                return crate::typed_error(403, "account_deleted").map(Some)
+            }
+            Err(ReadError::Unavailable) => {}
         }
         // Other requests and the metering alarm can update credit during the RPC.
         let Some(stored) = load(rows).map_err(failed)? else {
@@ -252,7 +263,7 @@ pub(crate) async fn confirm_expiry<B: SqlBackend>(
         return Ok(false);
     };
     let prior_credit = prior.credit().map_err(failed)?;
-    if !prior_credit.exhausted() || prior.deleted_since_ms == prior_credit.since_ms {
+    if !prior_credit.exhausted() || prior.deleted_in(&prior_credit) {
         deadline(rows, None).map_err(failed)?;
         return Ok(false);
     }
@@ -265,8 +276,23 @@ pub(crate) async fn confirm_expiry<B: SqlBackend>(
         .map_err(failed)?
         .and_then(|hex| crate::decode_hex(&hex))
         .ok_or_else(|| worker::Error::RustError("credit expiry account identity missing".into()))?;
-    let Ok(fresh) = read(env, &crate::metering::account_ulid(identity)).await else {
-        return Ok(false);
+    let fresh = match read(env, &crate::metering::account_ulid(identity)).await {
+        Ok(fresh) => fresh,
+        Err(ReadError::Unavailable) => return Ok(false),
+        Err(ReadError::AccountDeleted) => {
+            // Account erasure has a separate, authenticated order. A ledger
+            // read can retire this credit task, not start either wipe.
+            rows.atomic(|| {
+                if rows.account_wipe_state()? == Some(false)
+                    && rows.registers()?.account_incarnation == incarnation
+                {
+                    deadline(rows, None)?;
+                }
+                Ok(())
+            })
+            .map_err(failed)?;
+            return Ok(false);
+        }
     };
     rows.atomic(|| {
         if rows.account_wipe_state()? != Some(false) {
@@ -287,7 +313,7 @@ pub(crate) async fn confirm_expiry<B: SqlBackend>(
             && fresh.since_ms == prior_credit.since_ms
             && fresh.since_ms == current_credit.since_ms
             && current_credit.exhausted()
-            && current.deleted_since_ms != fresh.since_ms
+            && !current.deleted_in(&fresh)
             && (fresh.version > current_credit.version || fresh == current_credit)
             && fresh.delete_after_ms.is_some_and(|at| at <= now);
         observe(rows, &fresh, retry)?;
@@ -309,8 +335,34 @@ pub(crate) async fn confirm_expiry<B: SqlBackend>(
     .map_err(failed)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadError {
+    AccountDeleted,
+    Unavailable,
+}
+
+fn decode_read(mut reply: serde_json::Value) -> std::result::Result<Credit, ReadError> {
+    match (
+        reply["ok"].as_bool(),
+        reply["status"].as_u64(),
+        reply["code"].as_str(),
+    ) {
+        (Some(true), _, _) => Credit::decode(reply["credit"].take()).ok_or(ReadError::Unavailable),
+        (Some(false), Some(403), Some("account_deleted")) => Err(ReadError::AccountDeleted),
+        _ => Err(ReadError::Unavailable),
+    }
+}
+
+pub(crate) async fn read(env: &Env, account_id: &str) -> std::result::Result<Credit, ReadError> {
+    decode_read(
+        read_rpc(env, account_id)
+            .await
+            .map_err(|_| ReadError::Unavailable)?,
+    )
+}
+
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn read(env: &Env, account_id: &str) -> Result<Credit> {
+async fn read_rpc(env: &Env, account_id: &str) -> Result<serde_json::Value> {
     use worker::{
         js_sys::{Array, Function, Promise, Reflect, JSON},
         wasm_bindgen::{JsCast, JsValue},
@@ -339,19 +391,12 @@ pub(crate) async fn read(env: &Env, account_id: &str) -> Result<Credit> {
             return Err(worker::Error::RustError("creditState RPC timed out".into()));
         }
     };
-    if Reflect::get(&reply, &JsValue::from_str("ok"))?.as_bool() != Some(true) {
-        return Err(worker::Error::RustError("creditState refused".into()));
-    }
-    let value = Reflect::get(&reply, &JsValue::from_str("credit"))?;
-    let value = JSON::stringify(&value)?.as_string().unwrap_or_default();
-    serde_json::from_str(&value)
-        .ok()
-        .and_then(Credit::decode)
-        .ok_or_else(|| worker::Error::RustError("invalid creditState reply".into()))
+    let value = JSON::stringify(&reply)?.as_string().unwrap_or_default();
+    serde_json::from_str(&value).map_err(|error| worker::Error::RustError(error.to_string()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn read(_: &Env, _: &str) -> Result<Credit> {
+async fn read_rpc(_: &Env, _: &str) -> Result<serde_json::Value> {
     Err(worker::Error::RustError(
         "creditState requires the Worker runtime".into(),
     ))

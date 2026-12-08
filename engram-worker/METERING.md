@@ -324,7 +324,8 @@ outcome means no batch carried the field yet.
 A successful usage reply can include `credit: {mode, state, since_ms,
 delete_after_ms, version}`. With `ENGRAM_CREDIT=1` the account object keeps the
 highest valid version; older replies and replies without credit leave the
-stored state alone. Credit is decoded separately from the fact acknowledgements.
+stored state alone. Credit is decoded independently so an invalid credit field
+cannot prevent the Worker from settling the reported usage facts.
 The named `USAGE_INGEST.creditState(accountId)` RPC uses the same ULID as the
 usage batch. The Worker reads it directly at enrollment, when refusing new
 upload permission (at most once a minute per account), and before starting a

@@ -158,6 +158,11 @@ fn genesis(h: &WorkerHarness) -> Result<(), String> {
             json!({"creditReadError":{"status":409,"code":"account_not_active"}}),
             "unavailable",
         ),
+        (
+            0x71,
+            json!({"creditReadError":{"status":403,"code":"account_deleted"}}),
+            "account_deleted",
+        ),
     ] {
         rules(h, marker, body)?;
         let Err(error) = Account::create(h, marker, QUOTA) else {

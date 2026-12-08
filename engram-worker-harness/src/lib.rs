@@ -3521,6 +3521,7 @@ mod runtime_gate_tests {
             spawn_log_start: 0,
             spawn_collision: false,
             test_clock: true,
+            credit: false,
             bindings: HarnessBindings::default(),
             session_databases: Default::default(),
             workerd_wrapper: None,

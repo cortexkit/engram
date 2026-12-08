@@ -216,7 +216,7 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
     let (health, sentence, metrics) = state.health_report();
     assert_eq!(health, crate::HealthStatus::Ok, "{sentence}");
     assert!(metrics.get("backupProblem").is_none());
-    assert!(sentence.starts_with(expected), "{sentence}");
+    assert_eq!(sentence, expected);
     let overview = read_overview(&state);
     assert_eq!(overview["state"], "out_of_credit");
     assert_eq!(overview["sentence"], expected);
@@ -268,7 +268,7 @@ fn credit_deletion_health_notice_survives_topup_until_publish() {
     let (health, sentence, metrics) = state.health_report();
     assert_eq!(health, crate::HealthStatus::Ok, "{sentence}");
     assert!(metrics.get("backupProblem").is_none());
-    assert!(sentence.starts_with(notice), "{sentence}");
+    assert_eq!(sentence, notice);
     assert_eq!(read_overview(&state)["credit"]["deletedForCreditAtMs"], at);
     credit.published(account);
     assert!(!state.health_report().1.contains(notice));

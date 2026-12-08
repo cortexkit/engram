@@ -235,7 +235,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             match crate::credit::read(&account_do.env, &account).await {
                 Ok(credit) if credit.exhausted() => return Some(credit.refusal()),
                 Ok(_) => {}
-                Err(_) => return Some(typed_error(503, "unavailable")),
+                Err(crate::credit::ReadError::AccountDeleted) => {
+                    return Some(typed_error(403, "account_deleted"));
+                }
+                Err(crate::credit::ReadError::Unavailable) => {
+                    return Some(typed_error(503, "unavailable"))
+                }
             }
         }
     }
