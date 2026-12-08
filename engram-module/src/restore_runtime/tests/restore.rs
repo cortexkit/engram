@@ -1,6 +1,249 @@
 use crate::test_support::*;
 use crate::*;
 
+#[cfg(unix)]
+mod private_target {
+    use super::*;
+    use crate::restore_runtime::private_target::BEFORE_PUBLISH;
+    use std::fs;
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+
+    fn setup() -> (PathBuf, EngramState, u64) {
+        let (home, state) = fleet_backup_test_fixture();
+        write_fleet_module_entries(
+            &home,
+            "claustrum",
+            &[
+                ("claustrum/store", "store", 0x11),
+                ("claustrum/trust", "trust", 0x22),
+            ],
+        );
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        (home, state, generation.device_seq)
+    }
+
+    fn target(home: &Path, name: &str, mode: u32) -> PathBuf {
+        let path = home.join(name);
+        fs::DirBuilder::new().mode(mode).create(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    fn request(generation: u64, root: impl serde::Serialize) -> serde_json::Value {
+        json!({"generation": generation, "targetRoot": root, "privateTarget": true, "paths": ["claustrum/store"]})
+    }
+
+    fn empty(path: &Path) -> bool {
+        fs::read_dir(path).unwrap().next().is_none()
+    }
+
+    fn scratch_empty(state: &EngramState) -> bool {
+        let restore = state.keystore.as_ref().unwrap().data_dir().join("restore");
+        !restore.exists() || empty(&restore)
+    }
+
+    #[test]
+    fn refuses_unsafe_roots_without_writing() {
+        let _kdf_slot = kdf();
+        let (home, state, generation) = setup();
+        let public = target(&home, "public", 0o755);
+        let special = target(&home, "special-bits", 0o2700);
+        let missing = home.join("missing");
+        let full = target(&home, "full", 0o700);
+        fs::write(full.join("unrelated"), b"already here").unwrap();
+        let intended = target(&home, "intended", 0o700);
+        let link = home.join("alias");
+        symlink(&intended, &link).unwrap();
+        let file = home.join("file");
+        fs::write(&file, b"not a directory").unwrap();
+        for root in [
+            &public,
+            &special,
+            &missing,
+            &full,
+            &file,
+            &link,
+            &link.join("."),
+            &link.join(""),
+        ] {
+            let refusal = state.restore_run(&request(generation, root)).unwrap_err();
+            assert_eq!(refusal.0, "restore_target_unsafe", "{root:?}: {refusal:?}");
+        }
+        let refusal = state
+            .restore_run(&request(generation, serde_json::Value::Null))
+            .unwrap_err();
+        assert_eq!(refusal.0, "restore_target_unsafe");
+        assert!(empty(&public));
+        assert!(empty(&special));
+        assert!(!missing.exists());
+        assert!(empty(&intended));
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&file).unwrap(), b"not a directory");
+        assert_eq!(fs::read(full.join("unrelated")).unwrap(), b"already here");
+        assert_eq!(fs::read_dir(&full).unwrap().count(), 1);
+        assert!(scratch_empty(&state));
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn returns_selected_vault_entries_with_private_modes_and_no_scratch() {
+        let _kdf_slot = kdf();
+        let (home, state, generation) = setup();
+        let root = target(&home, "only-store", 0o700);
+        let result = state.restore_run(&request(generation, &root)).unwrap();
+        assert_eq!(result["generation"], generation);
+        assert_eq!(result["restored"], json!(["claustrum/store"]));
+        assert_eq!(result["restored"], result["paths"]);
+        assert_eq!(result["plan"][0]["action"], "add");
+        assert!(result["preRestoreBackup"].is_null());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let entry = root.join("claustrum_store");
+        let file = entry.join("data.bin");
+        assert_eq!(fs::read(&file).unwrap(), vec![0x11; 96_000]);
+        assert_eq!(
+            fs::metadata(entry).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert!(scratch_empty(&state));
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn publishes_to_the_opened_directory_not_its_replacement_path() {
+        let _kdf_slot = kdf();
+        let (home, state, generation) = setup();
+        let root = target(&home, "target", 0o700);
+        let moved = home.join("moved-target");
+        let decoy = target(&home, "decoy", 0o700);
+        let (root_at_publish, moved_at_publish, decoy_at_publish) =
+            (root.clone(), moved.clone(), decoy.clone());
+        BEFORE_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&root_at_publish, &moved_at_publish).unwrap();
+                symlink(&decoy_at_publish, &root_at_publish).unwrap();
+            }))
+        });
+        let result = state.restore_run(&request(generation, &root)).unwrap();
+        assert_eq!(result["restored"], json!(["claustrum/store"]));
+        assert_eq!(
+            fs::read(moved.join("claustrum_store/data.bin")).unwrap(),
+            vec![0x11; 96_000]
+        );
+        assert!(root.is_symlink());
+        assert!(empty(&decoy));
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rechecks_opened_root_mode_and_contents_before_writing() {
+        let _kdf_slot = kdf();
+        let (home, state, generation) = setup();
+        let added = target(&home, "initially-empty", 0o700);
+        let widened = target(&home, "initially-private", 0o700);
+        for (root, add_file) in [(&added, true), (&widened, false)] {
+            let at_publish = root.to_path_buf();
+            BEFORE_PUBLISH.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if add_file {
+                        fs::write(at_publish.join("concurrent"), b"keep me").unwrap();
+                    } else {
+                        fs::set_permissions(at_publish, fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                }))
+            });
+            let refusal = state.restore_run(&request(generation, root)).unwrap_err();
+            assert_eq!(refusal.0, "restore_target_unsafe", "{refusal:?}");
+            assert!(scratch_empty(&state));
+        }
+        assert_eq!(fs::read(added.join("concurrent")).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&added).unwrap().count(), 1);
+        assert!(empty(&widened));
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn refuses_if_the_opened_directory_is_removed_before_publication() {
+        let _kdf_slot = kdf();
+        let (home, state, generation) = setup();
+        let root = target(&home, "removed-target", 0o700);
+        let at_publish = root.clone();
+        BEFORE_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::remove_dir(at_publish).unwrap()));
+        });
+        let refusal = state.restore_run(&request(generation, &root)).unwrap_err();
+        assert_eq!(refusal.0, "restore_target_unsafe", "{refusal:?}");
+        assert!(!root.exists());
+        assert!(scratch_empty(&state));
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn previews_and_restores_a_private_child_selector() {
+        let _kdf_slot = kdf();
+        let (home, state, generation) = setup();
+        let root = target(&home, "child", 0o700);
+        let mut params = request(generation, &root);
+        params["paths"] = json!(["claustrum/store/data.bin"]);
+        params["dryRun"] = json!(true);
+        let preview = state.restore_run(&params).unwrap();
+        assert_eq!(preview["dryRun"], true);
+        assert_eq!(preview["plan"][0]["path"], "data.bin");
+        assert!(empty(&root));
+        assert!(scratch_empty(&state));
+
+        params["dryRun"] = json!(false);
+        let result = state.restore_run(&params).unwrap();
+        assert_eq!(result["restored"], params["paths"]);
+        assert_eq!(
+            fs::read(root.join("claustrum_store/data.bin")).unwrap(),
+            vec![0x11; 96_000]
+        );
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn startup_reclaims_private_scratch_but_not_unindexed_ordinary_restore() {
+        let (home, state) = fleet_backup_test_fixture();
+        let restore = state.keystore.as_ref().unwrap().data_dir().join("restore");
+        let private = restore.join("private-target-00112233445566778899001122334455");
+        let ordinary = restore.join("00112233445566778899001122334455");
+        for dir in [&ordinary, &private] {
+            fs::create_dir_all(dir.join("tmp")).unwrap();
+            fs::write(dir.join("tmp/plaintext"), b"secret staging bytes").unwrap();
+        }
+        assert_eq!(
+            state.reclaim_preinstall_restore_work_dirs(),
+            std::slice::from_ref(&private)
+        );
+        assert!(!private.exists());
+        assert_eq!(
+            fs::read(ordinary.join("tmp/plaintext")).unwrap(),
+            b"secret staging bytes"
+        );
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
 #[test]
 fn restore_small_relative_target_root_is_refused_by_both_operations() {
     let _kdf_slot = crate::test_support::kdf();

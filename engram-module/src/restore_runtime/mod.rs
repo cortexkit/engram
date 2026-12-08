@@ -1,5 +1,7 @@
 pub(crate) mod job_plan;
 pub(crate) mod journal;
+#[cfg(unix)]
+mod private_target;
 pub(crate) mod recovery;
 mod selection;
 pub(crate) mod source;
@@ -227,6 +229,18 @@ pub(crate) fn restore_target_root(
             }
             Ok(Some(root))
         }
+    }
+}
+
+fn private_target_requested(params: &serde_json::Value) -> Result<bool, (String, String)> {
+    match params.get("privateTarget") {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            (
+                "invalid_request".into(),
+                "privateTarget must be a boolean".into(),
+            )
+        }),
     }
 }
 
@@ -467,6 +481,7 @@ impl EngramState {
     /// `generation` numbers — omitted means THIS device),
     /// "targetRoot": "..." (optional for repo-only selections, whose
     /// exact checkout paths must still be bound roots in Entorhinal),
+    /// "privateTarget": bool (optional; requires an existing empty, private targetRoot),
     /// "paths": ["..."] (optional entry IDs or entry ID/child paths),
     /// "entry": "..." (legacy optional filter) }.
     ///
@@ -529,6 +544,18 @@ impl EngramState {
             self.check_recovery_rekey_pending()?;
             self.enrollment_checked()?
         };
+        let private = private_target_requested(params)?;
+        #[cfg(not(unix))]
+        if private {
+            return Err((
+                "unsupported".into(),
+                "privateTarget is not supported on this platform".into(),
+            ));
+        }
+        #[cfg(unix)]
+        let private_target = private
+            .then(|| private_target::PrivateTarget::open(params["targetRoot"].as_str()))
+            .transpose()?;
         let target_root = restore_target_root(params)?;
         let Some(ks) = ks else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -891,6 +918,21 @@ impl EngramState {
             fill_random(&mut id)?;
             id
         };
+        #[cfg(unix)]
+        if let Some(private_target) = private_target {
+            let result = private_target.restore(private_target::Request {
+                restore_root: &kf.data_dir().join("restore"),
+                restore_id,
+                entries,
+                requested,
+                source: &source,
+                generation_label,
+                origin,
+                warnings: origin_warnings,
+                dry_run: params["dryRun"].as_bool().unwrap_or(false),
+            })?;
+            return Ok(echo_restore_paths(result, requested_paths.as_deref()));
+        }
         let mut targets = std::collections::BTreeMap::new();
         let bound_roots = if target_root.is_none() {
             let need_target = entries

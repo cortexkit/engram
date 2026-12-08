@@ -129,6 +129,15 @@ impl EngramState {
                 continue;
             }
             let path = entry.path();
+            #[cfg(unix)]
+            if super::private_target::abandoned_scratch_name(&entry.file_name()) {
+                // Private-target scratch holds only prepared output; it never
+                // receives a live file or the caller's destination pathname.
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    removed.push(path);
+                }
+                continue;
+            }
             let Some(restore_id) = path
                 .file_name()
                 .and_then(|name| name.to_str())

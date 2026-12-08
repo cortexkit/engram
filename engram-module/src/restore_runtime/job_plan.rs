@@ -18,6 +18,12 @@ thread_local! {
 }
 
 pub(crate) fn validate_job_params(params: &Value, device: [u8; 16]) -> Result<(), Refusal> {
+    if super::private_target_requested(params)? {
+        return Err((
+            "invalid_request".into(),
+            "privateTarget requires restore.run".into(),
+        ));
+    }
     let remote = requested_generation_device(params)?.is_some_and(|id| id != device);
     match params.get("generation") {
         None | Some(Value::Null) if remote => Err((
