@@ -93,13 +93,13 @@ pub(crate) fn join_test_thread<T>(thread: std::thread::JoinHandle<T>) -> std::th
     thread.join()
 }
 
-/// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.
+/// Object format constants pinned by `ENGRAM_FMT = 1` and shared framing constants.
 ///
 /// A change to any value here is a format break and requires fmt = 2
 /// (design §4: the format version pins the entire suite; nothing is
 /// negotiated).
 pub mod fmt {
-    /// The one and only format version this crate reads and writes.
+    /// The current object format version. Recovery wrappers are versioned separately.
     pub const ENGRAM_FMT: u8 = 1;
 
     /// Object header magic ("ENGR").

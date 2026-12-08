@@ -1,14 +1,16 @@
-//! Recovery wrapper (design §4.5): the code-derived frame that makes
-//! total-loss recovery possible. NOT a §4.2 object — no BMK-derived
-//! key appears anywhere in its path (V9's de-circularization).
+//! The recovery wrapper is the encrypted copy of the account's backup keys and
+//! recovery authority. It uses its own frame instead of the object envelope
+//! because recovery must work before the backup master keys are available.
 //!
 //! Frame (byte-exact):
 //!   magic "ENGW" | fmt u8=1 | wrapper_epoch u32 |
 //!   argon2id{version u8=0x13, m_kib u32, t u32, p u32} | salt[16] |
 //!   nonce[24]                                          = 62 bytes
-//! body: XChaCha20-Poly1305 under KEK, AAD = frame || account_id ||
-//!   keyset_id. Duplicating ids/params in the AAD means a server
-//!   cannot silently weaken params or splice wrappers across accounts.
+//!   magic "ENGW" | fmt u8=2 | wrapper_epoch u32 |
+//!   recovery_key_id[16] | nonce[24]                    = 49 bytes
+//! All integers are little-endian. Both formats encrypt the same payload
+//! with XChaCha20-Poly1305 and AAD = frame || account_id || keyset_id.
+//! Format 2 uses the vault's derived key directly, without Argon2.
 //!
 //! KEK = Argon2id(normalize(code), salt). Recovery code: generated
 //! 128-bit, Crockford base32 (26 symbols), 2-symbol checksum, grouped
@@ -25,6 +27,9 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 pub const WRAPPER_FRAME_LEN: usize = 62;
+pub const WRAPPER_FRAME_V2_LEN: usize = 49;
+pub const WRAPPER_FORMAT_V1: u8 = 1;
+pub const WRAPPER_FORMAT_V2: u8 = 2;
 
 // Write floors (refuse to create weaker) and open ceilings (refuse to
 // honor stronger-than-sane claims — KDF-DoS guard).
@@ -46,9 +51,38 @@ pub enum WrapperError {
     BadFrame,
     /// Params below write floor (create) or above ceiling (open).
     ParamsOutOfBounds,
-    /// AEAD failure — wrong code, tampered body, or spliced AAD.
+    /// AEAD failure — wrong key or code, tampered body, or spliced AAD.
     OpenFailed,
     Kdf,
+}
+
+/// Unauthenticated metadata from the wrapper's cleartext frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrapperFrame {
+    pub format: u8,
+    pub wrapper_epoch: u32,
+    pub recovery_key_id: Option<[u8; 16]>,
+}
+
+/// Read a complete frame prefix without a key or ciphertext. A successful parse
+/// does not authenticate the metadata or establish that the copy can be opened.
+pub fn parse_wrapper_frame(wire: &[u8]) -> Result<WrapperFrame, WrapperError> {
+    if !wire.starts_with(&crate::fmt::WRAPPER_MAGIC) {
+        return Err(WrapperError::BadFrame);
+    }
+    let format = *wire.get(4).ok_or(WrapperError::BadFrame)?;
+    let recovery_key_id = match format {
+        WRAPPER_FORMAT_V1 if wire.len() >= WRAPPER_FRAME_LEN => None,
+        WRAPPER_FORMAT_V2 if wire.len() >= WRAPPER_FRAME_V2_LEN => {
+            Some(wire[9..25].try_into().unwrap())
+        }
+        _ => return Err(WrapperError::BadFrame),
+    };
+    Ok(WrapperFrame {
+        format,
+        wrapper_epoch: u32::from_le_bytes(wire[5..9].try_into().unwrap()),
+        recovery_key_id,
+    })
 }
 
 /// Generate a recovery code from 128 bits of entropy: 26 Crockford
@@ -163,7 +197,7 @@ fn kek(
 fn encode_frame(wrapper_epoch: u32, p: ArgonParams, salt: &[u8; 16], nonce: &[u8; 24]) -> Vec<u8> {
     let mut f = Vec::with_capacity(WRAPPER_FRAME_LEN);
     f.extend_from_slice(&crate::fmt::WRAPPER_MAGIC);
-    f.push(crate::fmt::ENGRAM_FMT);
+    f.push(WRAPPER_FORMAT_V1);
     f.extend_from_slice(&wrapper_epoch.to_le_bytes());
     f.push(ARGON_VERSION); // Argon2id's pinned wire version
     f.extend_from_slice(&p.m_kib.to_le_bytes());
@@ -194,15 +228,49 @@ pub fn seal_wrapper(
     let canonical = normalize_code(code)?;
     let frame = encode_frame(wrapper_epoch, params, &salt, &nonce);
     let key = kek(&canonical, &salt, params)?;
+    seal_frame(&key, account_id, keyset_id, frame, &nonce, payload)
+}
 
-    let mut aad = frame.clone();
+/// Seal a format-2 wrapper using the vault's derived key, not a recovery code.
+pub fn seal_wrapper_v2(
+    derived_key: &Zeroizing<[u8; 32]>,
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    wrapper_epoch: u32,
+    recovery_key_id: [u8; 16],
+    nonce: [u8; 24],
+    payload: &[u8],
+) -> Result<Vec<u8>, WrapperError> {
+    let mut frame = Vec::with_capacity(WRAPPER_FRAME_V2_LEN);
+    frame.extend_from_slice(&crate::fmt::WRAPPER_MAGIC);
+    frame.push(WRAPPER_FORMAT_V2);
+    frame.extend_from_slice(&wrapper_epoch.to_le_bytes());
+    frame.extend_from_slice(&recovery_key_id);
+    frame.extend_from_slice(&nonce);
+    seal_frame(derived_key, account_id, keyset_id, frame, &nonce, payload)
+}
+
+fn wrapper_aad(frame: &[u8], account_id: &[u8; 16], keyset_id: &[u8; 16]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(frame.len() + account_id.len() + keyset_id.len());
+    aad.extend_from_slice(frame);
     aad.extend_from_slice(account_id);
     aad.extend_from_slice(keyset_id);
+    aad
+}
 
+fn seal_frame(
+    key: &Zeroizing<[u8; 32]>,
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    mut frame: Vec<u8>,
+    nonce: &[u8; 24],
+    payload: &[u8],
+) -> Result<Vec<u8>, WrapperError> {
+    let aad = wrapper_aad(&frame, account_id, keyset_id);
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let ct = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            XNonce::from_slice(nonce),
             Payload {
                 msg: payload,
                 aad: &aad,
@@ -210,9 +278,8 @@ pub fn seal_wrapper(
         )
         .map_err(|_| WrapperError::OpenFailed)?;
 
-    let mut wire = frame;
-    wire.extend_from_slice(&ct);
-    Ok(wire)
+    frame.extend_from_slice(&ct);
+    Ok(frame)
 }
 
 /// Open a wrapper: parse + bound-check the frame BEFORE the KDF runs
@@ -224,14 +291,14 @@ pub fn open_wrapper(
     keyset_id: &[u8; 16],
     wire: &[u8],
 ) -> Result<(u32, Zeroizing<Vec<u8>>), WrapperError> {
-    if wire.len() < WRAPPER_FRAME_LEN + 16 {
+    if wire.len() < WRAPPER_FRAME_LEN + crate::fmt::TAG_LEN {
         return Err(WrapperError::BadFrame);
     }
-    let frame = &wire[..WRAPPER_FRAME_LEN];
-    if frame[0..4] != crate::fmt::WRAPPER_MAGIC || frame[4] != crate::fmt::ENGRAM_FMT {
+    let metadata = parse_wrapper_frame(wire)?;
+    if metadata.format != WRAPPER_FORMAT_V1 {
         return Err(WrapperError::BadFrame);
     }
-    let wrapper_epoch = u32::from_le_bytes(frame[5..9].try_into().unwrap());
+    let (frame, ciphertext) = wire.split_at(WRAPPER_FRAME_LEN);
     if frame[9] != ARGON_VERSION {
         return Err(WrapperError::BadFrame);
     }
@@ -252,26 +319,177 @@ pub fn open_wrapper(
     let canonical = normalize_code(code)?;
     let key = kek(&canonical, &salt, params)?;
 
-    let mut aad = frame.to_vec();
-    aad.extend_from_slice(account_id);
-    aad.extend_from_slice(keyset_id);
+    let pt = open_frame(&key, account_id, keyset_id, frame, &nonce, ciphertext)?;
+    Ok((metadata.wrapper_epoch, pt))
+}
 
+/// Open a format-2 wrapper and authenticate its frame and account/keyset binding.
+pub fn open_wrapper_v2(
+    derived_key: &Zeroizing<[u8; 32]>,
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    wire: &[u8],
+) -> Result<(u32, Zeroizing<Vec<u8>>), WrapperError> {
+    if wire.len() < WRAPPER_FRAME_V2_LEN + crate::fmt::TAG_LEN {
+        return Err(WrapperError::BadFrame);
+    }
+    let metadata = parse_wrapper_frame(wire)?;
+    if metadata.format != WRAPPER_FORMAT_V2 {
+        return Err(WrapperError::BadFrame);
+    }
+    let (frame, ciphertext) = wire.split_at(WRAPPER_FRAME_V2_LEN);
+    let nonce = frame[25..49].try_into().unwrap();
+    let pt = open_frame(derived_key, account_id, keyset_id, frame, nonce, ciphertext)?;
+    Ok((metadata.wrapper_epoch, pt))
+}
+
+fn open_frame(
+    key: &Zeroizing<[u8; 32]>,
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    frame: &[u8],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, WrapperError> {
+    let aad = wrapper_aad(frame, account_id, keyset_id);
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let pt = cipher
         .decrypt(
-            XNonce::from_slice(&nonce),
+            XNonce::from_slice(nonce),
             Payload {
-                msg: &wire[WRAPPER_FRAME_LEN..],
+                msg: ciphertext,
                 aad: &aad,
             },
         )
         .map_err(|_| WrapperError::OpenFailed)?;
-    Ok((wrapper_epoch, Zeroizing::new(pt)))
+    Ok(Zeroizing::new(pt))
 }
 
 #[cfg(test)]
 #[path = "test_support.rs"]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+mod format2_tests {
+    use super::*;
+
+    const ACCOUNT: [u8; 16] = [0xa1; 16];
+    const KEYSET: [u8; 16] = [0xb2; 16];
+    const KEY_ID: [u8; 16] = [0xc3; 16];
+    const NONCE: [u8; 24] = [0xd4; 24];
+    const EPOCH: u32 = 0x1234_5678;
+    const PLAINTEXT: &[u8] = b"unchanged recovery payload";
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn format2_uses_exact_frame_and_direct_claustrum_key() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        #[derive(serde::Deserialize)]
+        struct Vector<'a> {
+            key_b64url: &'a str,
+            purpose: &'a str,
+            #[serde(with = "crate::wire_hex")]
+            recovery_key_id: [u8; 16],
+        }
+
+        // The vault's synthetic test vector, frozen from claustrum commit
+        // 1f69ee8ceb631a5f97590e169ff596fe0d74e41c:
+        // crates/credentials-module/tests/fixtures/recovery-derived-key-v1/derivation.json.
+        let vector: Vector<'_> = serde_json::from_str(include_str!(
+            "../tests/vectors/recovery-derived-key-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector.purpose, "engram/recovery-copy/v1");
+        let mut key = Zeroizing::new([0; 32]);
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode_slice(vector.key_b64url, key.as_mut())
+                .unwrap(),
+            32
+        );
+        let wire = seal_wrapper_v2(
+            &key,
+            &ACCOUNT,
+            &KEYSET,
+            EPOCH,
+            vector.recovery_key_id,
+            NONCE,
+            PLAINTEXT,
+        )
+        .unwrap();
+        let mut frame = b"ENGW\x02\x78\x56\x34\x12".to_vec();
+        frame.extend_from_slice(&vector.recovery_key_id);
+        frame.extend_from_slice(&NONCE);
+        assert_eq!(&wire[..49], frame);
+        assert_eq!(wire.len(), 49 + PLAINTEXT.len() + 16);
+
+        // Check the expected AAD independently: a round trip alone would miss
+        // an AAD field omitted by both the writer and the reader.
+        let aad = [frame.as_slice(), &ACCOUNT, &KEYSET].concat();
+        let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt(
+                XNonce::from_slice(&NONCE),
+                Payload {
+                    msg: PLAINTEXT,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(&wire[49..], ciphertext);
+
+        let (epoch, plaintext) = open_wrapper_v2(&key, &ACCOUNT, &KEYSET, &wire).unwrap();
+        assert_eq!(epoch, EPOCH);
+        assert_eq!(&*plaintext, PLAINTEXT);
+        fn assert_zeroizes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        assert_zeroizes_on_drop(&plaintext);
+    }
+
+    #[test]
+    fn format2_rejects_tampered_frame_and_account_binding() {
+        let key = Zeroizing::new([0x42; 32]);
+        let wire =
+            seal_wrapper_v2(&key, &ACCOUNT, &KEYSET, EPOCH, KEY_ID, NONCE, PLAINTEXT).unwrap();
+        for offset in [5, 9] {
+            let mut tampered = wire.clone();
+            tampered[offset] ^= 0x01;
+            assert_eq!(
+                open_wrapper_v2(&key, &ACCOUNT, &KEYSET, &tampered),
+                Err(WrapperError::OpenFailed),
+                "altered frame byte {offset}"
+            );
+        }
+        for (account, keyset) in [([0; 16], KEYSET), (ACCOUNT, [0; 16])] {
+            assert_eq!(
+                open_wrapper_v2(&key, &account, &keyset, &wire),
+                Err(WrapperError::OpenFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn parses_both_frame_formats_without_key_or_ciphertext() {
+        let frame1 = encode_frame(EPOCH, ArgonParams::default(), &[0; 16], &NONCE);
+        let frame2 = [b"ENGW\x02\x78\x56\x34\x12".as_slice(), &KEY_ID, &NONCE].concat();
+        for (frame, format, recovery_key_id) in [(frame1, 1, None), (frame2, 2, Some(KEY_ID))] {
+            assert_eq!(
+                parse_wrapper_frame(&frame),
+                Ok(WrapperFrame {
+                    format,
+                    wrapper_epoch: EPOCH,
+                    recovery_key_id,
+                })
+            );
+            assert_eq!(
+                parse_wrapper_frame(&frame[..frame.len() - 1]),
+                Err(WrapperError::BadFrame)
+            );
+            let mut unknown = frame;
+            unknown[4] = 3;
+            assert_eq!(parse_wrapper_frame(&unknown), Err(WrapperError::BadFrame));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

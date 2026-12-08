@@ -15,7 +15,10 @@ use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::control::{bmk_commitment, sign_record, ControlRecord, RecordBody, RosterState};
-use crate::wrapper::{generate_code, seal_wrapper, ArgonParams, WrapperError};
+use crate::wrapper::{
+    generate_code, open_wrapper, open_wrapper_v2, parse_wrapper_frame, seal_wrapper, ArgonParams,
+    WrapperError, WRAPPER_FORMAT_V1, WRAPPER_FORMAT_V2,
+};
 
 const ENTRY_PSEUDONYM_INFO: &[u8] = b"engram/entry-pseudonym/v1";
 
@@ -372,8 +375,8 @@ mod tests {
     }
 }
 
-/// Everything total-loss recovery reconstructs from {account login +
-/// recovery code} on a machine that holds NOTHING else (§2.6 / S0.3).
+/// Everything total-loss recovery reconstructs from the verified chain and
+/// a copy opened with a recovery code or a vault-derived key.
 pub struct RecoveredAccount {
     pub bmks: Zeroizing<Vec<(u32, [u8; 32])>>,
     pub device_key: SigningKey,
@@ -389,11 +392,43 @@ pub struct RecoveredAccount {
     pub roster_after: RosterState,
 }
 
+/// The credential used to open the recovery copy. The format decides which
+/// credential is valid; neither credential belongs in logs.
+pub enum RecoveryInput<'a> {
+    Code(&'a str),
+    DerivedKey(&'a Zeroizing<[u8; 32]>),
+}
+
+impl std::fmt::Debug for RecoveryInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(_) => f.write_str("Code(REDACTED)"),
+            Self::DerivedKey(_) => f.write_str("DerivedKey(REDACTED)"),
+        }
+    }
+}
+
+impl<'a> From<&'a str> for RecoveryInput<'a> {
+    fn from(code: &'a str) -> Self {
+        Self::Code(code)
+    }
+}
+
+impl<'a> From<&'a Zeroizing<String>> for RecoveryInput<'a> {
+    fn from(code: &'a Zeroizing<String>) -> Self {
+        Self::Code(code.as_str())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoverError {
     /// The fetched chain fails verification — do not proceed.
     ChainInvalid,
-    /// Wrong code, tampered wrapper, or a wrapper for another account.
+    /// The credential kind does not match the recovery copy's format.
+    InputMismatch,
+    /// The credential failed validation or the copy failed authentication.
+    WrongKey,
+    /// The frame or the decrypted payload is invalid.
     WrapperRejected,
     /// The wrapper's genesis hash does not match this chain — the
     /// server paired a valid wrapper with the wrong chain (§4.5's
@@ -403,8 +438,8 @@ pub enum RecoverError {
     BmkMismatch,
     /// The current recovery wrapper omits one or more committed BMK epochs.
     RecoveryWrapperIncomplete,
-    /// The recovery key derived from the wrapper does not match the
-    /// chain's current recovery authority (rotated-out code).
+    /// The signing key in the copy does not match the chain's current
+    /// recovery authority.
     StaleRecoveryCode,
     /// A witnessed reset's position was occupied by different bytes or its
     /// derived bootstrap identity is not the active roster member anymore.
@@ -505,19 +540,30 @@ fn matching_recovery_identity(
 /// it is the only record that may settle the attempt; a different record at its
 /// sequence is a conflict. With no local witness, a fresh machine may resume a
 /// derived reset found on the verified chain.
-pub fn recover_account(
+pub fn recover_account<'a>(
     chain: &[ControlRecord],
     wrapper_wire: &[u8],
-    code: &str,
+    input: impl Into<RecoveryInput<'a>>,
     account_id: [u8; 16],
     pending_reset: Option<&ControlRecord>,
     ts: u64,
 ) -> Result<RecoveredAccount, RecoverError> {
     let roster = crate::control::verify_chain(chain).map_err(|_| RecoverError::ChainInvalid)?;
 
-    let (_wrapper_epoch, payload) =
-        crate::wrapper::open_wrapper(code, &account_id, &roster.keyset_id, wrapper_wire)
-            .map_err(|_| RecoverError::WrapperRejected)?;
+    let frame = parse_wrapper_frame(wrapper_wire).map_err(|_| RecoverError::WrapperRejected)?;
+    let (_wrapper_epoch, payload) = match (frame.format, input.into()) {
+        (WRAPPER_FORMAT_V1, RecoveryInput::Code(code)) => {
+            open_wrapper(code, &account_id, &roster.keyset_id, wrapper_wire)
+        }
+        (WRAPPER_FORMAT_V2, RecoveryInput::DerivedKey(key)) => {
+            open_wrapper_v2(key, &account_id, &roster.keyset_id, wrapper_wire)
+        }
+        _ => return Err(RecoverError::InputMismatch),
+    }
+    .map_err(|err| match err {
+        WrapperError::BadCode | WrapperError::OpenFailed => RecoverError::WrongKey,
+        _ => RecoverError::WrapperRejected,
+    })?;
     let mut parsed = parse_wrapper_payload(&payload).ok_or(RecoverError::WrapperRejected)?;
 
     let genesis_hash = crate::control::record_hash(&chain[0]);
@@ -646,6 +692,84 @@ mod recover_tests {
         let out = create_account(account_id, e, ArgonParams::default(), 1).unwrap();
         let chain = vec![out.genesis.clone()];
         (out, account_id, chain)
+    }
+
+    #[test]
+    fn recovery_dispatches_by_format_and_distinguishes_credential_errors() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
+        let (out, account_id, chain) = fixture();
+        let roster = crate::control::verify_chain(&chain).unwrap();
+        let payload = build_wrapper_payload(
+            &roster.keyset_id,
+            &[(0, [0x42; 32])],
+            &out.recovery_key,
+            &crate::control::record_hash(&chain[0]),
+        );
+        let key = Zeroizing::new([0x55; 32]);
+        let wire = crate::wrapper::seal_wrapper_v2(
+            &key,
+            &account_id,
+            &roster.keyset_id,
+            0,
+            [0x66; 16],
+            [0x77; 24],
+            &payload,
+        )
+        .unwrap();
+
+        let rec = recover_account(
+            &chain,
+            &wire,
+            RecoveryInput::DerivedKey(&key),
+            account_id,
+            None,
+            2,
+        )
+        .unwrap();
+        assert_eq!(&rec.bmks[..], &[(0, [0x42; 32])]);
+        assert_eq!(
+            rec.roster_after
+                .devices
+                .get(&rec.device_key.verifying_key().to_bytes()),
+            Some(&rec.device_pseudonym)
+        );
+
+        let wrong_key = Zeroizing::new([0x56; 32]);
+        for (wire, input, expected) in [
+            (
+                wire.as_slice(),
+                RecoveryInput::Code(&out.recovery_code),
+                RecoverError::InputMismatch,
+            ),
+            (
+                out.wrapper_wire.as_slice(),
+                RecoveryInput::DerivedKey(&key),
+                RecoverError::InputMismatch,
+            ),
+            (
+                wire.as_slice(),
+                RecoveryInput::DerivedKey(&wrong_key),
+                RecoverError::WrongKey,
+            ),
+        ] {
+            assert_eq!(
+                recover_account(&chain, wire, input, account_id, None, 2).err(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_input_debug_redacts_both_credentials() {
+        let key = Zeroizing::new([0xed; 32]);
+        assert_eq!(
+            format!("{:?}", RecoveryInput::DerivedKey(&key)),
+            "DerivedKey(REDACTED)"
+        );
+        assert_eq!(
+            format!("{:?}", RecoveryInput::Code("not for logs")),
+            "Code(REDACTED)"
+        );
     }
 
     #[test]
@@ -859,7 +983,7 @@ mod recover_tests {
                 2
             )
             .err(),
-            Some(RecoverError::WrapperRejected)
+            Some(RecoverError::WrongKey)
         );
         // Wrapper from a DIFFERENT account paired with this chain.
         let e2 = GenesisEntropy {
@@ -884,7 +1008,7 @@ mod recover_tests {
                 2
             )
             .err(),
-            Some(RecoverError::WrapperRejected),
+            Some(RecoverError::WrongKey),
             "cross-account wrapper must fail the AAD, not decrypt"
         );
         // Tampered chain (genesis swapped) → wrapper/chain mismatch or
