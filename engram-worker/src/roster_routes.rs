@@ -147,7 +147,11 @@ fn roster_effects_cached(
                 RecordBody::Genesis { .. } => {}
                 // A valid recovery signature does not replace the account JWT
                 // required by /recovery.
-                RecordBody::RecoveryReset { .. } | RecordBody::GcPlan { .. } => {
+                // Renewal requires verifying the replacement recovery wrapper
+                // and ensuring all roster devices can read the control record.
+                RecordBody::RecoveryReset { .. }
+                | RecordBody::GcPlan { .. }
+                | RecordBody::RecoveryRenew { .. } => {
                     return Err(RowsError::Conflict(RECORD_KIND_NOT_ALLOWED.into()));
                 }
                 // The lifecycle route applies the signed effect atomically

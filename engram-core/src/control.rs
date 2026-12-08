@@ -88,6 +88,14 @@ pub enum RecordBody {
     /// transaction that appends the record, so what was signed is exactly
     /// what was done and every device replaying the chain can see it.
     Lifecycle(LifecycleAct),
+    /// Replace the recovery authority and wrapper without rotating the backup master key.
+    RecoveryRenew {
+        new_recovery_authority_pubkey: [u8; 32],
+        new_wrapper_locator: [u8; 32],
+        new_wrapper_ct_hash: [u8; 32],
+        wrapper_epoch: u32,
+        ts: u64,
+    },
 }
 
 /// Most entries one batched lifecycle act may carry. Every list in a
@@ -405,6 +413,7 @@ impl RecordBody {
             Self::GcPlan { .. } => 5,
             Self::RosterRekey { .. } => 6,
             Self::Lifecycle(_) => 7,
+            Self::RecoveryRenew { .. } => 8,
         }
     }
 }
@@ -510,6 +519,19 @@ pub fn encode_record(parent: &[u8; 32], seq: u64, signer: &[u8; 32], body: &Reco
             e.extend_from_slice(&ts.to_le_bytes());
         }
         RecordBody::Lifecycle(act) => act.encode(&mut e),
+        RecordBody::RecoveryRenew {
+            new_recovery_authority_pubkey,
+            new_wrapper_locator,
+            new_wrapper_ct_hash,
+            wrapper_epoch,
+            ts,
+        } => {
+            e.extend_from_slice(new_recovery_authority_pubkey);
+            e.extend_from_slice(new_wrapper_locator);
+            e.extend_from_slice(new_wrapper_ct_hash);
+            e.extend_from_slice(&wrapper_epoch.to_le_bytes());
+            e.extend_from_slice(&ts.to_le_bytes());
+        }
     }
     e
 }
@@ -626,6 +648,16 @@ pub fn record_from_bytes(wire: &[u8]) -> Option<ControlRecord> {
             88,
         ),
         7 => (RecordBody::Lifecycle(LifecycleAct::decode(b)?), b.len()),
+        8 => (
+            RecordBody::RecoveryRenew {
+                new_recovery_authority_pubkey: take32(b, 0)?,
+                new_wrapper_locator: take32(b, 32)?,
+                new_wrapper_ct_hash: take32(b, 64)?,
+                wrapper_epoch: take_u32(b, 96)?,
+                ts: take_u64(b, 100)?,
+            },
+            108,
+        ),
         _ => return None,
     };
     if b.len() != body_len {
@@ -759,6 +791,10 @@ impl RosterFold {
             RecordBody::KeyRotate {
                 new_recovery_authority_pubkey,
                 ..
+            }
+            | RecordBody::RecoveryRenew {
+                new_recovery_authority_pubkey,
+                ..
             } => check(new_recovery_authority_pubkey)?,
             _ => {}
         }
@@ -874,15 +910,40 @@ impl RosterFold {
                     .insert(*new_key_epoch, *bmk_commitment);
                 self.state.wrapper_locator = *new_wrapper_locator;
             }
+            RecordBody::RecoveryRenew {
+                new_recovery_authority_pubkey,
+                new_wrapper_locator,
+                wrapper_epoch,
+                ..
+            } => {
+                if !self.state.devices.contains_key(&r.signer_pubkey) {
+                    return Err(ChainError::UnauthorizedSigner { seq });
+                }
+                if *wrapper_epoch != self.state.key_epoch {
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "renewal wrapper epoch must match current key epoch",
+                    });
+                }
+                if *new_wrapper_locator == self.state.wrapper_locator {
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "renewal wrapper locator must change",
+                    });
+                }
+                // The fold has only control records; the server checks the signed hash
+                // against the wrapper bytes it stores.
+                self.state.recovery_authority = *new_recovery_authority_pubkey;
+                self.state.wrapper_locator = *new_wrapper_locator;
+            }
             RecordBody::RecoveryReset {
                 new_device_pubkey,
                 device_pseudonym,
                 recovery_authority_pubkey,
                 ..
             } => {
-                // Signed by the CURRENT recovery authority (latest
-                // KEY_ROTATE, else GENESIS) — a rotated-out code has no
-                // reset power (2A.5).
+                // A wrapper superseded by a rotation or renewal no longer
+                // grants reset power. Only the current authority can sign.
                 if r.signer_pubkey != self.state.recovery_authority {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
@@ -1210,6 +1271,164 @@ mod tests {
         let parent = record_hash(chain.last().unwrap());
         let seq = chain.len() as u64;
         chain.push(sign_record(parent, seq, key, body));
+    }
+
+    fn recovery_renew_prefix(device: &SigningKey, recovery: &SigningKey) -> Vec<ControlRecord> {
+        let mut chain = vec![genesis(device, recovery)];
+        extend(
+            &mut chain,
+            device,
+            RecordBody::RosterAdd {
+                new_pubkey: pk(&key(2)),
+                device_pseudonym: [2; 16],
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            device,
+            RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [0xDD; 32],
+                new_wrapper_ct_hash: [0xEE; 32],
+                new_recovery_authority_pubkey: pk(recovery),
+                bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
+                ts: 3,
+            },
+        );
+        chain
+    }
+
+    fn renewal(authority: [u8; 32], locator: [u8; 32], wrapper_epoch: u32) -> RecordBody {
+        RecordBody::RecoveryRenew {
+            new_recovery_authority_pubkey: authority,
+            new_wrapper_locator: locator,
+            new_wrapper_ct_hash: [0x66; 32],
+            wrapper_epoch,
+            ts: 4,
+        }
+    }
+
+    #[test]
+    fn recovery_renew_refuses_non_roster_signer() {
+        let device = key(1);
+        let authority = key(9);
+        let mut chain = recovery_renew_prefix(&device, &authority);
+        extend(&mut chain, &authority, renewal(pk(&key(10)), [0x55; 32], 1));
+        assert_eq!(
+            verify_chain(&chain),
+            Err(ChainError::UnauthorizedSigner { seq: 3 })
+        );
+    }
+
+    #[test]
+    fn recovery_renew_refuses_wrong_epoch() {
+        let device = key(1);
+        let prefix = recovery_renew_prefix(&device, &key(9));
+        for epoch in [0, 2] {
+            let mut chain = prefix.clone();
+            extend(
+                &mut chain,
+                &device,
+                renewal(pk(&key(10)), [0x55; 32], epoch),
+            );
+            assert!(matches!(
+                verify_chain(&chain),
+                Err(ChainError::Invalid { seq: 3, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn recovery_renew_refuses_current_locator() {
+        let device = key(1);
+        let mut chain = recovery_renew_prefix(&device, &key(9));
+        let current = verify_chain(&chain).unwrap();
+        extend(
+            &mut chain,
+            &device,
+            renewal(pk(&key(10)), current.wrapper_locator, 1),
+        );
+        assert!(matches!(
+            verify_chain(&chain),
+            Err(ChainError::Invalid { seq: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn recovery_renew_admission_rejects_weak_authority() {
+        let device = key(1);
+        let mut chain = recovery_renew_prefix(&device, &key(9));
+        let mut weak = [0; 32];
+        weak[0] = 1;
+        let current = verify_chain(&chain).unwrap();
+        let record = sign_record(current.head, 3, &device, renewal(weak, [0x55; 32], 1));
+        assert!(matches!(
+            verify_append(&chain, &record),
+            Err(ChainError::Invalid { seq: 3, .. })
+        ));
+        chain.push(record);
+        assert!(
+            verify_chain(&chain).is_ok(),
+            "replay omits the strength policy"
+        );
+    }
+
+    #[test]
+    fn recovery_renew_changes_only_recovery_authority_and_locator() {
+        let device = key(1);
+        let mut chain = recovery_renew_prefix(&device, &key(9));
+        let before = verify_chain(&chain).unwrap();
+        let renewed_authority = pk(&key(10));
+        let new_locator = [0x55; 32];
+        let record = sign_record(
+            before.head,
+            3,
+            &device,
+            renewal(renewed_authority, new_locator, 1),
+        );
+        let after = verify_append(&chain, &record).unwrap();
+        let expected = RosterState {
+            recovery_authority: renewed_authority,
+            wrapper_locator: new_locator,
+            head: record_hash(&record),
+            head_seq: record.seq,
+            ..before
+        };
+        assert_eq!(after, expected);
+        chain.push(record);
+        assert_eq!(verify_chain(&chain).unwrap(), expected);
+    }
+
+    #[test]
+    fn recovery_renew_switches_reset_and_reseed_override_authorization() {
+        let device = key(1);
+        let old = key(9);
+        let renewed = key(10);
+        let mut chain = recovery_renew_prefix(&device, &old);
+        extend(&mut chain, &device, renewal(pk(&renewed), [0x55; 32], 1));
+        let head = record_hash(chain.last().unwrap());
+        for body in [
+            RecordBody::RecoveryReset {
+                new_device_pubkey: pk(&key(3)),
+                device_pseudonym: [3; 16],
+                recovery_authority_pubkey: pk(&renewed),
+                wrapper_epoch: 1,
+                ts: 5,
+            },
+            RecordBody::Lifecycle(LifecycleAct::ReseedOverride {
+                account_generation: 2,
+                devices: vec![[2; 16]],
+            }),
+        ] {
+            let stale = sign_record(head, 4, &old, body.clone());
+            assert_eq!(
+                verify_append(&chain, &stale),
+                Err(ChainError::UnauthorizedSigner { seq: 4 })
+            );
+            let current = sign_record(head, 4, &renewed, body);
+            assert!(verify_append(&chain, &current).is_ok());
+        }
     }
 
     /// One valid chain exercising all seven record types (the §6.6
@@ -1908,6 +2127,13 @@ mod wire_tests {
                 device_pseudonym: [27; 16],
                 ts: 28,
             },
+            RecordBody::RecoveryRenew {
+                new_recovery_authority_pubkey: [29; 32],
+                new_wrapper_locator: [30; 32],
+                new_wrapper_ct_hash: [31; 32],
+                wrapper_epoch: 32,
+                ts: 33,
+            },
         ];
         let bodies = bodies
             .into_iter()
@@ -1918,6 +2144,39 @@ mod wire_tests {
             let back = record_from_bytes(&wire).expect("decodes");
             assert_eq!(back, r);
         }
+    }
+
+    #[test]
+    fn recovery_renew_has_strict_tag_8_wire_layout() {
+        let device = SigningKey::from_bytes(&[1; 32]);
+        let record = sign_record(
+            [0x42; 32],
+            9,
+            &device,
+            RecordBody::RecoveryRenew {
+                new_recovery_authority_pubkey: [0xAA; 32],
+                new_wrapper_locator: [0xBB; 32],
+                new_wrapper_ct_hash: [0xCC; 32],
+                wrapper_epoch: 0x1234_5678,
+                ts: 0x0123_4567_89AB_CDEF,
+            },
+        );
+        let wire = record_to_bytes(&record);
+        assert_eq!(wire[0], 8);
+        let expected_body = [
+            [0xAA; 32].as_slice(),
+            &[0xBB; 32],
+            &[0xCC; 32],
+            &[0x78, 0x56, 0x34, 0x12],
+            &[0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01],
+        ]
+        .concat();
+        assert_eq!(&wire[73..wire.len() - 64], expected_body);
+        assert_eq!(record_from_bytes(&wire), Some(record));
+        assert!(record_from_bytes(&wire[..wire.len() - 1]).is_none());
+        let mut trailing = wire;
+        trailing.push(0);
+        assert!(record_from_bytes(&trailing).is_none());
     }
 
     #[test]

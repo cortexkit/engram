@@ -47,6 +47,7 @@ pub mod path_identity;
 pub mod private_fs;
 #[cfg(feature = "client")]
 pub mod publish;
+pub mod recovery_derivation;
 pub mod reference_budget;
 pub mod repo_backup;
 #[cfg(feature = "client")]
