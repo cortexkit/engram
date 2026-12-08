@@ -1,0 +1,247 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub(crate) const REFUSAL: &str = "credit_exhausted";
+pub(crate) const CHECK_UNAVAILABLE: &str = "credit_state_unavailable";
+pub(crate) const PAUSED: &str = "out_of_credit";
+pub(crate) const ENABLE_SENTENCE: &str =
+    "Add credit to your CortexKit account to turn on cloud backup.";
+const RETRY: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    NotBilled,
+    Prepaid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Ok,
+    OutOfCredit,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Status {
+    mode: Mode,
+    state: State,
+    since_ms: Option<u64>,
+    delete_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) deleted_for_credit_at_ms: Option<u64>,
+}
+
+impl Status {
+    pub(crate) fn read(state: &Value) -> Option<Self> {
+        serde_json::from_value(state.get("credit")?.clone()).ok()
+    }
+
+    pub(crate) fn exhausted(self) -> bool {
+        self.mode == Mode::Prepaid && self.state == State::OutOfCredit
+    }
+}
+
+pub(crate) fn completed_deletion(state: &Value) -> Option<u64> {
+    Status::read(state)?.deleted_for_credit_at_ms.filter(|_| {
+        state["v3"].is_object() && state.get("calling_device_head").is_some_and(Value::is_null)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Exhausted {
+    since_ms: Option<u64>,
+    delete_after_ms: Option<u64>,
+}
+
+impl Exhausted {
+    pub(crate) fn parse(status: u16, body: &str) -> Option<Self> {
+        if status != 402 {
+            return None;
+        }
+        let value: Value = serde_json::from_str(body).ok()?;
+        if value["code"] != REFUSAL {
+            return None;
+        }
+        value["detail"].get("sinceMs")?;
+        value["detail"].get("deleteAfterMs")?;
+        serde_json::from_value(value["detail"].clone()).ok()
+    }
+
+    pub(crate) fn body(self) -> String {
+        json!({"code": REFUSAL, "detail": self}).to_string()
+    }
+
+    pub(crate) fn sentence(self) -> String {
+        pause_sentence(self.delete_after_ms)
+    }
+
+    pub(crate) fn grace_expired(self, now_ms: u64) -> bool {
+        self.delete_after_ms.is_some_and(|at| at <= now_ms)
+    }
+}
+
+fn local_date(ms: Option<u64>) -> String {
+    ms.and_then(|ms| i64::try_from(ms).ok())
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || "an unknown date".into(),
+            |utc| utc.with_timezone(&chrono::Local).date_naive().to_string(),
+        )
+}
+
+fn pause_sentence(at: Option<u64>) -> String {
+    format!("Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on {} unless credit is added.", local_date(at))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    pub(crate) status: Status,
+    pub(crate) deleted: Option<u64>,
+}
+
+impl Reading {
+    pub(crate) fn notice(self) -> Option<String> {
+        if let Some(at) = self.deleted {
+            Some(format!("Your cloud backups were deleted on {} because your account ran out of credit. Add credit to start backing up again.", local_date(Some(at))))
+        } else if self.status.exhausted() {
+            Some(pause_sentence(self.status.delete_after_ms))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Tracker(Arc<Mutex<Option<Entry>>>);
+
+struct Entry {
+    account: [u8; 16],
+    reading: Reading,
+    retry: Option<(Instant, Exhausted)>,
+    published_after_deletion: Option<u64>,
+}
+
+impl Tracker {
+    pub(crate) fn latest(&self, account: [u8; 16]) -> Option<Reading> {
+        self.0
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|entry| entry.account == account)
+            .map(|entry| entry.reading)
+    }
+
+    pub(crate) fn observe(&self, account: [u8; 16], state: &Value) {
+        let Ok(mut entry) = self.0.lock() else { return };
+        let Some(status) = Status::read(state) else {
+            if entry.as_ref().is_some_and(|prior| prior.account == account) {
+                *entry = None
+            }
+            return;
+        };
+        let prior = entry.as_ref().filter(|prior| prior.account == account);
+        let mut published_after_deletion = prior.and_then(|prior| prior.published_after_deletion);
+        if state["v3"].is_object() && state["calling_device_head"].is_object() {
+            // A head present after this wipe proves the device has published again.
+            published_after_deletion =
+                published_after_deletion.max(status.deleted_for_credit_at_ms);
+        }
+        let deleted = completed_deletion(state)
+            .filter(|at| published_after_deletion.is_none_or(|seen| seen < *at));
+        let retry = prior
+            .filter(|_| status.exhausted())
+            .and_then(|prior| prior.retry);
+        *entry = Some(Entry {
+            account,
+            reading: Reading { status, deleted },
+            retry,
+            published_after_deletion,
+        });
+    }
+
+    pub(crate) fn refused(&self, account: [u8; 16], now: Instant, detail: Exhausted) {
+        let Ok(mut entry) = self.0.lock() else { return };
+        let prior = entry.as_ref().filter(|prior| prior.account == account);
+        let reading = prior.map(|entry| entry.reading);
+        let published_after_deletion = prior.and_then(|prior| prior.published_after_deletion);
+        *entry = Some(Entry {
+            account,
+            reading: Reading {
+                status: Status {
+                    mode: Mode::Prepaid,
+                    state: State::OutOfCredit,
+                    since_ms: detail.since_ms,
+                    delete_after_ms: detail.delete_after_ms,
+                    deleted_for_credit_at_ms: reading
+                        .and_then(|prior| prior.status.deleted_for_credit_at_ms),
+                },
+                deleted: reading.and_then(|prior| prior.deleted),
+            },
+            retry: Some((now + RETRY, detail)),
+            published_after_deletion,
+        });
+    }
+
+    /// Once the account has refused an upload, reserve just one retry for all
+    /// local publishers and conversation writers at the end of the backoff.
+    pub(crate) fn admit(&self, account: [u8; 16], now: Instant) -> Result<(), Exhausted> {
+        let Ok(mut entry) = self.0.lock() else {
+            return Ok(());
+        };
+        if let Some((retry_at, reason)) = entry
+            .as_mut()
+            .filter(|entry| entry.account == account)
+            .and_then(|entry| entry.retry.as_mut())
+        {
+            if now < *retry_at {
+                return Err(*reason);
+            }
+            *retry_at = now + RETRY;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn waiting(&self, account: [u8; 16], now: Instant) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|entry| {
+                entry
+                    .as_ref()
+                    .filter(|entry| entry.account == account)
+                    .and_then(|entry| entry.retry)
+            })
+            .is_some_and(|(deadline, _)| now < deadline)
+    }
+
+    pub(crate) fn admitted(&self, account: [u8; 16]) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut entry| {
+                entry
+                    .as_mut()
+                    .filter(|entry| entry.account == account)
+                    .and_then(|entry| entry.retry.take())
+            })
+            .is_some()
+    }
+
+    pub(crate) fn published(&self, account: [u8; 16]) {
+        if let Ok(mut entry) = self.0.lock() {
+            if let Some(entry) = entry.as_mut().filter(|entry| entry.account == account) {
+                entry.published_after_deletion = entry
+                    .published_after_deletion
+                    .max(entry.reading.status.deleted_for_credit_at_ms);
+                entry.reading.deleted = None;
+            }
+        }
+    }
+}

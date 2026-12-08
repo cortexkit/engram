@@ -1406,7 +1406,10 @@ const MIGRATIONS: &[Migration] = &[
     hub_cuts::SEALED_KEY_SCHEME_MIGRATION,
     backup_app::MIGRATION,
     backup_app::DELETE_RESTORE_POINTS_MIGRATION,
+    backup_wipe::CREDIT_WIPE_MIGRATION,
 ];
+
+mod backup_wipe;
 
 /// Captured dead-slot observations to apply when the new head is published.
 #[derive(Debug, Default)]
@@ -6250,33 +6253,6 @@ impl EngramStore {
             let changed = conn.execute("UPDATE backup_wipe_journal SET phase='local_cleared' WHERE id=1 AND account_id=?1 AND record_wire=?2 AND phase='cloud_complete'", params![journal.account_id, journal.record_wire])?;
             if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
             Ok(())
-        })
-    }
-
-    /// Adopt a backup wipe another device of this account ran: record its act
-    /// as a completed wipe and clear the local backup and session plane
-    /// (`wipe_backup_plane_rows`) in one transaction, as the wiping device's
-    /// own clear does. Returns false, changing nothing, when this act is
-    /// already recorded or this device's own wipe is unfinished (its op owns
-    /// the local clear). Recording the act is what makes the clear happen once
-    /// per wipe: a later look at the same chain finds it recorded.
-    pub fn adopt_backup_wipe(
-        &self,
-        account_id: [u8; 16],
-        record_wire: &[u8],
-        result_json: &str,
-    ) -> Result<bool, EngramStoreError> {
-        if record_wire.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "an adopted backup wipe needs its signed act".into(),
-            ));
-        }
-        self.with_session_change(None, |conn| {
-            let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,result_json) VALUES(1,?1,?2,'complete',?3) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase='complete',result_json=excluded.result_json WHERE backup_wipe_journal.phase='complete' AND backup_wipe_journal.record_wire<>excluded.record_wire", params![account_id, record_wire, result_json])?;
-            if changed == 1 {
-                wipe_backup_plane_rows(conn)?;
-            }
-            Ok(changed == 1)
         })
     }
 

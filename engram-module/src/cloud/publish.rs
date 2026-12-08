@@ -175,13 +175,23 @@ impl CloudTarget {
             .map_err(|e| invalid(&e))
         };
         let post = |request: Request| {
+            let upload_permission = matches!(
+                &request,
+                Request::Reserve { .. } | Request::ClaimBatch { .. }
+            );
             let candidates = match &request {
                 Request::ClaimBatch { claims, .. } => claims.iter().map(|c| c.object_id).collect(),
                 _ => p.reused_object_ids.clone(),
             };
+            if upload_permission {
+                self.admit_credit_upload(p.account_id)?;
+            }
             let body = encode(request)?;
-            retrying("v3 publish", || once(body.clone(), false))
-                .map_err(|e| e.with_publish_candidates(candidates))
+            let result = retrying("v3 publish", || once(body.clone(), false));
+            if upload_permission {
+                self.observe_credit_upload(p.account_id, &result);
+            }
+            result.map_err(|e| e.with_publish_candidates(candidates))
         };
         let sources: Vec<Source> = match p
             .store

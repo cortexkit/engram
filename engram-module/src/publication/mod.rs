@@ -167,13 +167,14 @@ pub(crate) async fn drain_staged_backlog(
         })
         .await;
         match outcome {
-            Ok(Ok(response)) => {
+            Ok(Ok(response)) if response["published"] == true => {
                 eprintln!(
                     "engram scheduler: drained backlog generation {} (published)",
                     response["generation"]
                 );
                 return true;
             }
+            Ok(Ok(_)) => break,
             Ok(Err((code, _))) if code == STAGED_GENERATION_RETIRED => continue,
             Ok(Err((code, _))) if code == backup_app::pause::PAUSED || code == "busy" => break,
             Ok(Err((code, message))) => {
@@ -471,13 +472,22 @@ impl EngramState {
                 "no staged unpublished generation is available".into(),
             ))?;
         self.backup_activity.generation(generation.device_seq);
-        let cloud = self
-            .publish_generation(params, &generation)
-            .map_err(publish_phase_error)?
-            .ok_or((
+        let cloud = match self.publish_generation(params, &generation) {
+            Ok(cloud) => cloud.ok_or((
                 "publish_cloud_not_configured".into(),
                 "configure workerUrl before backup.publish".into(),
-            ))?;
+            ))?,
+            Err((code, detail)) if code == backup_app::credit::PAUSED => {
+                return Ok(json!({
+                    "generation": generation.device_seq,
+                    "commitHash": hex32(&generation.commit_hash),
+                    "published": false,
+                    "cloud": null,
+                    "detail": detail,
+                }))
+            }
+            Err(error) => return Err(publish_phase_error(error)),
+        };
         Ok(json!({
             "generation": generation.device_seq,
             "commitHash": hex32(&generation.commit_hash),
@@ -768,6 +778,10 @@ impl EngramState {
             .map_err(|error| {
                 if error.is_purge_followup_pending() {
                     cloud_route_error(error)
+                } else if cloud::credit_refusal(&error).is_some() {
+                    (backup_app::credit::REFUSAL.into(), backup_app::credit::ENABLE_SENTENCE.into())
+                } else if matches!(&error, cloud::CloudError::Rejected(503, body) if cloud::typed_refusal_code(body).as_deref() == Some("unavailable")) {
+                    (backup_app::credit::CHECK_UNAVAILABLE.into(), "Cloud backup credit could not be checked. Try again shortly.".into())
                 } else {
                     ("cloud_genesis_failed".into(), format!("{error:?}"))
                 }
@@ -988,6 +1002,9 @@ impl EngramState {
                     refresh_control_head: Some(&refresh_control_head),
                 },
             );
+            if let Some(detail) = result.as_ref().err().and_then(cloud::credit_refusal) {
+                return Err((backup_app::credit::PAUSED.into(), detail.sentence()));
+            }
             let recovery = result
                 .as_ref()
                 .err()
@@ -1154,6 +1171,7 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        self.backup_usage_cache.credit.published(ks.account_id);
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
         // stale plan starts its bound from zero.

@@ -162,6 +162,7 @@ pub enum UploadError {
     InvalidInput(String),
     CloudPlaneVersionMismatch,
     StorageCeiling,
+    CreditExhausted(crate::backup_app::credit::Exhausted),
     /// The account refuses session writes until a backup wipe finishes
     /// (`backup_wipe_required` or `backup_wipe_in_progress`). A waiting
     /// state: the session's local write-ahead log keeps the records, and
@@ -210,6 +211,11 @@ impl UploadError {
             }
             (409, Some("backup_wipe_required" | "backup_wipe_in_progress")) => {
                 Self::BackupWipePending
+            }
+            (402, Some(crate::backup_app::credit::REFUSAL)) => {
+                crate::backup_app::credit::Exhausted::parse(status, body)
+                    .map(Self::CreditExhausted)
+                    .unwrap_or_else(|| Self::Rejected(body.to_owned()))
             }
             _ => Self::Rejected(body.to_owned()),
         }

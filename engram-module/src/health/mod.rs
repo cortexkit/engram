@@ -948,6 +948,12 @@ impl EngramState {
             .backup_pause
             .map(|pause| backup_app::pause::health(pause, now_ms));
         let pause_overdue = pause_health.as_ref().is_some_and(|(ok, _)| !ok);
+        let credit_notice = overview
+            .as_ref()
+            .map(|overview| overview.account)
+            .or(snap.account_id)
+            .and_then(|account| self.backup_usage_cache.credit.latest(account))
+            .and_then(backup_app::credit::Reading::notice);
         let key_failure = if snap.keystore_error.is_none() {
             self.keystore
                 .as_ref()
@@ -1034,6 +1040,7 @@ impl EngramState {
         // Never published is informational during a fresh enrollment. A stale
         // publication is degraded even while an upload is working to catch up.
         let publish_loud = snap.backup_pause.is_none()
+            && credit_notice.is_none()
             && matches!(
                 publish_state,
                 engram_core::scheduler::PublishStaleness::Behind
@@ -1070,10 +1077,12 @@ impl EngramState {
             failure.code != engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
                 && failure.code != engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE
         });
+        // Filling the staging queue is expected while cloud uploads cannot run.
+        let capture_backpressured = snap.capture_halted && credit_notice.is_none();
         let otherwise_healthy = recovery_pending.is_none()
             && ambiguities.is_empty()
             && sweep_halted.is_none()
-            && !snap.capture_halted
+            && !capture_backpressured
             && capture_failure_halted == Some(false)
             && !publish_loud
             && !pause_overdue
@@ -1138,6 +1147,9 @@ impl EngramState {
             publish_reason.as_deref(),
             pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
         );
+        if let Some(credit_notice) = credit_notice {
+            detail = format!("{credit_notice} {detail}");
+        }
         if snap.keys_out_of_date {
             detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);
         }
@@ -1201,7 +1213,7 @@ impl EngramState {
                 failure.code.as_str(),
                 publish_reason.as_deref().unwrap_or(&detail),
             ))
-        } else if snap.capture_halted || capture_failure_halted == Some(true) {
+        } else if capture_backpressured || capture_failure_halted == Some(true) {
             Some((
                 snap.capture_outcome_code
                     .as_deref()
@@ -1467,6 +1479,8 @@ impl EngramState {
         quota: Option<(u64, u64)>,
     ) {
         match result {
+            Err((code, _))
+                if code == backup_app::credit::PAUSED || code == backup_app::credit::REFUSAL => {}
             Err((code, _)) if code == crate::publication::recovery::STAGED_GENERATION_RETIRED => {
                 let was_failing = self.health_cache.read().is_ok_and(|snap| {
                     snap.last_publish_failure

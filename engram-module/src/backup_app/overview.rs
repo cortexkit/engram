@@ -11,16 +11,20 @@ pub(super) struct OverviewInputs {
     pub(super) progress: Option<Value>,
     pub(super) health_problem: Option<Value>,
     pub(super) pause: Option<BackupPause>,
+    pub(super) credit: Option<super::credit::Reading>,
     pub(super) last_backup_at: Option<u64>,
     pub(super) next_backup_at: Option<u64>,
 }
 
 impl OverviewInputs {
     pub(super) fn render(self) -> Value {
+        let out_of_credit = self.credit.is_some_and(|credit| credit.status.exhausted());
         let state = if self.progress.is_some() {
             "backing_up"
         } else if self.health_problem.is_some() {
             "failing"
+        } else if out_of_credit {
+            super::credit::PAUSED
         } else if self.pause.is_some() {
             "paused"
         } else if self
@@ -37,9 +41,17 @@ impl OverviewInputs {
         } else if let Some(problem) = &self.health_problem {
             reply["code"] = problem["code"].clone();
             reply["sentence"] = problem["sentence"].clone();
+        } else if out_of_credit {
+            reply["code"] = json!(super::credit::PAUSED);
+            if let Some(sentence) = self.credit.and_then(super::credit::Reading::notice) {
+                reply["sentence"] = json!(sentence);
+            }
         } else if let Some(pause) = self.pause {
             reply["code"] = json!("paused");
             reply["sentence"] = json!(super::pause::health(pause, self.now_ms).1);
+        }
+        if let Some(credit) = self.credit {
+            reply["credit"] = json!(credit.status);
         }
         if let Some(pause) = self.pause {
             reply["paused"] = super::pause::paused_member(pause.until_at_ms);
@@ -47,7 +59,7 @@ impl OverviewInputs {
         if let Some(last) = self.last_backup_at {
             reply["lastBackupAt"] = json!(last);
         }
-        if self.pause.is_none() && self.health_problem.is_none() {
+        if self.pause.is_none() && self.health_problem.is_none() && !out_of_credit {
             if let Some(next) = self.next_backup_at {
                 reply["nextBackupAt"] = json!(next);
             }
@@ -91,6 +103,7 @@ impl EngramState {
             progress,
             health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms, pause),
             pause,
+            credit: self.backup_usage_cache.credit.latest(account),
             last_backup_at,
             next_backup_at,
         })

@@ -1,4 +1,6 @@
-use super::{exchange, hex, AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
+use super::{
+    exchange, hex, retrying, AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS,
+};
 use crate::session::device_lease;
 
 #[cfg(test)]
@@ -11,6 +13,30 @@ impl CloudTarget {
 }
 
 impl CloudTarget {
+    /// Retry the original request, including its expected head and lease term.
+    /// On a lost session compare-and-swap reply, the caller reads the head to
+    /// find out whether the change landed before attempting another write.
+    pub(crate) fn v3_session_request(
+        &self,
+        account: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, CloudError> {
+        if body["operation"] == "v3.session_cas" {
+            return self
+                .session_once(account, body)
+                .map_err(AttemptError::into_cloud_error);
+        }
+        let claims = body["operation"] == "v3.session_claim_batch";
+        if claims {
+            self.admit_credit_upload(account)?;
+        }
+        let result = retrying("v3 session request", || self.session_once(account, body));
+        if claims {
+            self.observe_credit_upload(account, &result);
+        }
+        result
+    }
+
     pub(crate) fn release_device_lease_once(
         &self,
         account: [u8; 16],

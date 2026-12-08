@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 mod browse;
 mod computers;
+pub(crate) mod credit;
 pub(crate) mod delete_restore_points;
 pub(crate) mod history;
 pub(crate) mod jobs;

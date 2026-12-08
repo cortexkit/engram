@@ -17,11 +17,13 @@ use std::{
 use subc_protocol::{session::OperatorConfirmReply, Flags, Frame, FrameType, FLAG_SUBSCRIPTION};
 use tokio::sync::mpsc;
 
-const CONTRACT: &str = "engram-backup-app-v3";
+const CONTRACT: &str = "engram-backup-app-v4";
 const V1: &str = "engram-backup-app-v1";
 const V2: &str = "engram-backup-app-v2";
+const V3: &str = "engram-backup-app-v3";
 const V1_REPLIES_SHA256: &str = "f80424b0b241240389563da66e3a1059597363f3d2f77a780ce7c0c59042fe29";
 const V2_REPLIES_SHA256: &str = "3207cfd6d2c74f54aa3a4b6eb1929a9a64bcfb23a75d0a38d33a4d5e97d7a0bc";
+const V3_REPLIES_SHA256: &str = "7b1d250bab8b1dd32b99068426a77813d3e4545ad578873f53323da38d25f644";
 const SAMPLE_AT: u64 = 1_800_000_000_000;
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -48,6 +50,13 @@ fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&
         Value::Null => panic!("unexpected null at {at}"),
         Value::Object(fields) => {
             for (field, child) in fields {
+                if at == "/result/credit"
+                    && value["state"] == "ok"
+                    && matches!(field.as_str(), "sinceMs" | "deleteAfterMs")
+                {
+                    assert!(child.is_null(), "accounts with credit have no deadline");
+                    continue;
+                }
                 if list
                     && at
                         .strip_prefix("/result/items/")
@@ -173,6 +182,8 @@ impl Samples<'_> {
                     "capturedAt" | "lastBackupAt" | "startedAt" => SAMPLE_AT,
                     "endedAt" => SAMPLE_AT + 1_000,
                     "nextBackupAt" => SAMPLE_AT + 86_400_000,
+                    "sinceMs" => credit_sample_at(chrono::Utc) - 30 * 86_400_000,
+                    "deleteAfterMs" | "deletedForCreditAtMs" => credit_sample_at(chrono::Utc),
                     _ => return,
                 };
                 assert!(
@@ -884,7 +895,8 @@ fn restore_start_refuses_a_standalone_symlink_child() {
 #[test]
 fn backup_app_contract_samples_match_production_replies() {
     verify_previous(V1, V1_REPLIES_SHA256);
-    let v2 = verify_previous(V2, V2_REPLIES_SHA256);
+    verify_previous(V2, V2_REPLIES_SHA256);
+    let v3 = verify_previous(V3, V3_REPLIES_SHA256);
     let _kdf = test_support::kdf();
     let runtime = match engram_worker_harness::runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -998,9 +1010,49 @@ fn backup_app_contract_samples_match_production_replies() {
         head,
     ));
     runtime.block_on(quota_replies(&mut route, &mut samples));
+    runtime.block_on(credit_replies(&mut route, &mut samples, account));
     drop(route);
     fs::remove_dir_all(&path).unwrap();
-    samples.check(&v2);
+    samples.check(&v3);
+}
+
+fn credit_sample_at(zone: impl chrono::TimeZone) -> u64 {
+    zone.with_ymd_and_hms(2030, 2, 20, 12, 0, 0)
+        .unwrap()
+        .timestamp_millis() as u64
+}
+
+async fn credit_replies(route: &mut Route, samples: &mut Samples<'_>, account: [u8; 16]) {
+    let at = credit_sample_at(chrono::Local);
+    let since = at - 30 * 86_400_000;
+    for (name, state, expected) in [
+        (
+            "overview-not-billed",
+            json!({"credit":{"mode":"not_billed","state":"ok","sinceMs":null,"deleteAfterMs":null}}),
+            "up_to_date",
+        ),
+        (
+            "overview-out-of-credit",
+            json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":since,"deleteAfterMs":at}}),
+            "out_of_credit",
+        ),
+        (
+            "overview-deleted-for-credit",
+            json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":since,"deleteAfterMs":at,"deletedForCreditAtMs":at},"v3":{},"calling_device_head":null}),
+            "out_of_credit",
+        ),
+    ] {
+        route
+            .state
+            .backup_usage_cache
+            .credit
+            .observe(account, &state);
+        let reply = route
+            .call(samples, name, "backup.overview", json!({}), None)
+            .await;
+        assert_eq!(reply["result"]["credit"], state["credit"]);
+        assert_eq!(reply["result"]["state"], expected, "{reply}");
+    }
 }
 
 async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {

@@ -189,6 +189,98 @@ fn read_overview(state: &EngramState) -> Value {
     .unwrap()
 }
 
+fn credit_date() -> u64 {
+    use chrono::TimeZone;
+    chrono::Local
+        .with_ymd_and_hms(2040, 1, 15, 12, 0, 0)
+        .unwrap()
+        .timestamp_millis() as u64
+}
+
+#[test]
+fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
+    use std::time::{Duration, Instant};
+    let _kdf = kdf();
+    let (path, state, account) = overview_fixture(Some(NOW - 60 * DAY));
+    state.settings.test_worker_url("http://unused");
+    let at = credit_date();
+    let wire = json!({"code":"credit_exhausted","detail":{"sinceMs":at-DAY,"deleteAfterMs":at}})
+        .to_string();
+    let detail = credit::Exhausted::parse(402, &wire).unwrap();
+    let retry = &state.backup_usage_cache.credit;
+    let start = Instant::now();
+    retry.refused(account, start, detail);
+    state.health_cache.write().unwrap().capture_halted = true;
+
+    let expected = "Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2040-01-15 unless credit is added.";
+    let (health, sentence, metrics) = state.health_report();
+    assert_eq!(health, crate::HealthStatus::Ok, "{sentence}");
+    assert!(metrics.get("backupProblem").is_none());
+    assert!(sentence.starts_with(expected), "{sentence}");
+    let overview = read_overview(&state);
+    assert_eq!(overview["state"], "out_of_credit");
+    assert_eq!(overview["sentence"], expected);
+    assert_eq!(overview["credit"]["deleteAfterMs"], at);
+    assert!(overview.get("nextBackupAt").is_none());
+
+    assert!(retry.waiting(account, start + Duration::from_secs(299)));
+    assert_eq!(
+        retry.admit(account, start + Duration::from_secs(299)),
+        Err(detail)
+    );
+    assert_eq!(
+        retry.admit(account, start + Duration::from_secs(300)),
+        Ok(())
+    );
+    assert_eq!(
+        retry.admit(account, start + Duration::from_secs(300)),
+        Err(detail)
+    );
+    assert_eq!(
+        retry.admit([0xff; 16], start + Duration::from_secs(300)),
+        Ok(())
+    );
+    retry.observe(
+        account,
+        &json!({"credit":{"mode":"prepaid","state":"ok","sinceMs":null,"deleteAfterMs":null}}),
+    );
+    assert!(!retry.waiting(account, start + Duration::from_secs(301)));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn credit_deletion_health_notice_survives_topup_until_publish() {
+    let _kdf = kdf();
+    let (path, state, account) = overview_fixture(None);
+    state.settings.test_worker_url("http://unused");
+    let at = credit_date();
+    let credit = &state.backup_usage_cache.credit;
+    let mut status = json!({"credit":{"mode":"prepaid","state":"ok","sinceMs":null,"deleteAfterMs":null,"deletedForCreditAtMs":at},"v3":null,"calling_device_head":null});
+    credit.observe(account, &status);
+    let notice = "Your cloud backups were deleted on 2040-01-15 because your account ran out of credit. Add credit to start backing up again.";
+    assert!(
+        !state.health_report().1.contains(notice),
+        "wipe not yet ready"
+    );
+    status["v3"] = json!({});
+    credit.observe(account, &status);
+    let (health, sentence, metrics) = state.health_report();
+    assert_eq!(health, crate::HealthStatus::Ok, "{sentence}");
+    assert!(metrics.get("backupProblem").is_none());
+    assert!(sentence.starts_with(notice), "{sentence}");
+    assert_eq!(read_overview(&state)["credit"]["deletedForCreditAtMs"], at);
+    credit.published(account);
+    assert!(!state.health_report().1.contains(notice));
+    credit.observe(account, &status);
+    assert!(
+        !state.health_report().1.contains(notice),
+        "a delayed status cannot resurrect a cleared deletion notice"
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn pause(state: &EngramState, account: [u8; 16]) {
     state
         .store

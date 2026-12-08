@@ -78,6 +78,9 @@ pub(crate) fn session_upload_error(
             BACKUP_WIPE_PENDING_CODE.into(),
             BACKUP_WIPE_PENDING_SESSION_DETAIL.into(),
         ),
+        session::writer::UploadError::CreditExhausted(detail) => {
+            (crate::backup_app::credit::PAUSED.into(), detail.sentence())
+        }
         other => (fallback.into(), format!("{other:?}")),
     }
 }
@@ -349,15 +352,18 @@ impl EngramState {
             self.finish_session_writer_pass(store, session_ref)?;
             Ok(outcome)
         });
+        let credit_paused = result
+            .as_ref()
+            .is_err_and(|(code, _)| code == crate::backup_app::credit::PAUSED);
         if let Ok(mut progress) = self.session_progress_health.lock() {
-            if result.is_err() {
+            if result.is_err() && !credit_paused {
                 progress.upload_errors.insert(session_ref);
             } else {
                 progress.upload_errors.remove(&session_ref);
             }
         }
         if let Err((code, reason)) = &result {
-            if !lease_handover {
+            if !lease_handover && !credit_paused {
                 let retry = WriterRetry::after_failure(
                     previous_retry,
                     force_fold,
@@ -832,6 +838,9 @@ impl EngramState {
     }
 
     fn log_session_writer_failure(&self, session_ref: [u8; 16], code: &str, reason: &str) {
+        if code == crate::backup_app::credit::PAUSED {
+            return;
+        }
         let Ok(mut progress) = self.session_progress_health.lock() else {
             return;
         };

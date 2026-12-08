@@ -951,6 +951,9 @@ impl EngramState {
                     if let Err((code, detail)) =
                         self.drive_session_writer_in_store(target, ks, session_ref, true, store)
                     {
+                        if code == crate::backup_app::credit::PAUSED {
+                            return Ok(IdleSessionRelease::Deferred);
+                        }
                         self.restart_session_idle_observation(session_ref)?;
                         return Err(format!("idle final fold: {code}: {detail}"));
                     }
@@ -1716,6 +1719,12 @@ impl EngramState {
         if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
             return;
         }
+        if !matches!(
+            crate::backup_wipe::adopt_credit_wipe_for_sessions(self, target, store, &ks),
+            Ok(false)
+        ) {
+            return;
+        }
         let handed_to_verification =
             match self.bind_locally_held_sessions(target, &ks, store, scheduler) {
                 Ok(handed) => handed,
@@ -1881,6 +1890,13 @@ impl EngramState {
                 }
             };
             let reason = scheduler.record_deferral(&row);
+            if self
+                .backup_usage_cache
+                .credit
+                .waiting(ks.account_id, std::time::Instant::now())
+            {
+                continue;
+            }
             if !idle && (reason.is_some() || writer_ready(store, row.session_ref, now).is_none()) {
                 continue;
             }
@@ -1951,7 +1967,12 @@ impl EngramState {
         if let Err((code, detail)) =
             self.drive_scheduled_session_writer(target, ks, session_ref, force_fold, store, &guard)
         {
-            self.log_session_recovery_failure(session_ref, &format!("writer: {code}: {detail}"));
+            if code != crate::backup_app::credit::PAUSED {
+                self.log_session_recovery_failure(
+                    session_ref,
+                    &format!("writer: {code}: {detail}"),
+                );
+            }
         } else if let Err(reason) =
             self.release_idle_session_in_store(target, ks, session_ref, store)
         {

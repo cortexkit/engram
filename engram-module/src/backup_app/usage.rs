@@ -53,7 +53,10 @@ struct CachedReading {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct UsageCache(Arc<Mutex<CacheState>>);
+pub(crate) struct UsageCache {
+    state: Arc<Mutex<CacheState>>,
+    pub(crate) credit: super::credit::Tracker,
+}
 
 #[derive(Default)]
 struct CacheState {
@@ -63,12 +66,12 @@ struct CacheState {
 
 impl UsageCache {
     pub(super) fn latest(&self, account: [u8; 16]) -> Option<UsageReading> {
-        let cached = self.0.lock().ok()?.reading?;
+        let cached = self.state.lock().ok()?.reading?;
         (cached.account == account).then_some(cached.reading)
     }
 
     pub(super) fn begin_watch_refresh(&self, account: [u8; 16], now: u64) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let recent = |at: u64| now.saturating_sub(at) < STATE_FRESH_MS;
         if state
             .reading
@@ -92,6 +95,10 @@ pub(crate) struct UsageObserver {
 }
 
 impl UsageObserver {
+    pub(crate) fn credit(&self) -> &super::credit::Tracker {
+        &self.cache.credit
+    }
+
     pub(crate) fn scoped(&self) -> Option<Self> {
         let store = self.store.enrollment_scope().ok()?;
         Some(Self {
@@ -120,7 +127,7 @@ impl UsageObserver {
             eprintln!("engram: cloud usage sample not recorded: {error}");
             return;
         }
-        if let Ok(mut entry) = self.cache.0.lock() {
+        if let Ok(mut entry) = self.cache.state.lock() {
             if entry.reading.is_none_or(|last| {
                 last.account != account || last.reading.read_at_ms <= reading.read_at_ms
             }) {

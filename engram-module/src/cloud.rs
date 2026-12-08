@@ -823,6 +823,7 @@ pub(crate) use publish::{publish_blocking, PublishArgs};
 mod quota;
 mod session_request;
 mod state;
+pub(crate) use state::credit_refusal;
 mod wrapper_put;
 
 impl CloudTarget {
@@ -1538,22 +1539,6 @@ impl CloudTarget {
             .upload_metadata
             .get(&id)
             .map(|(_, bytes)| bytes.clone())
-    }
-
-    /// Replay only operations whose bodies carry their complete identity and
-    /// fences. A lost bind response must repeat the original expected head and
-    /// generation, not read a newer generation and accidentally bind twice.
-    pub(crate) fn v3_session_request(
-        &self,
-        account: [u8; 16],
-        body: &serde_json::Value,
-    ) -> Result<serde_json::Value, CloudError> {
-        if body["operation"] == "v3.session_cas" {
-            return self
-                .session_once(account, body)
-                .map_err(AttemptError::into_cloud_error);
-        }
-        retrying("v3 session request", || self.session_once(account, body))
     }
 
     pub fn session_status(
@@ -3185,6 +3170,12 @@ impl CloudTarget {
                 Err(error) => Err(error),
             },
         );
+        if mutation
+            .as_ref()
+            .is_err_and(|error| credit_refusal(error).is_some())
+        {
+            return Err(mutation.unwrap_err());
+        }
         settle_by_readback(
             "genesis lifecycle mutation",
             "sealed sync",
