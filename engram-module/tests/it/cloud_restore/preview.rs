@@ -22,7 +22,7 @@ fn cold_page_db_preview_only_fetches_signed_manifest_metadata_and_writes_nothing
     runtime.block_on(async {
         let (daemon, _module, mut stream, route) = open_engram_route_with_storage().await;
         let enrolled = rpc(&mut stream, route, 1, "engram.enroll", json!({"accountJwt":client.account_jwt(),"quotaBytes":1_u64<<30})).await;
-        rpc(&mut stream, route, 2, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]})).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir(&source).unwrap();
         let db_path = source.join("pages.db");

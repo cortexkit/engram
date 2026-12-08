@@ -145,7 +145,15 @@ fn serve(
             None => {}
         }
     }
-    if method == "PUT" && path.starts_with("/wrapper/") {
+    if let Some(locator) = path.strip_prefix("/wrapper/").filter(|_| method == "PUT") {
+        if state
+            .wrappers
+            .get(locator)
+            .is_some_and(|existing| existing != &body)
+        {
+            return reject(stream, 409, "wrapper_conflict");
+        }
+        state.wrappers.insert(locator.to_owned(), body);
         mock_respond(stream, "application/json", br#"{"status":"created"}"#);
         return;
     }

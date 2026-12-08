@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use crate::{
+    enrollment::recovery_seal::SealPlan,
     operator_confirm::{quoted, summary},
     *,
 };
@@ -45,8 +46,10 @@ pub(crate) enum RevokePlan {
         target: String,
         decline_rotation: bool,
         journal: Option<[u8; 32]>,
+        seal: Option<SealPlan>,
+        moves_recovery: bool,
     },
-    FinishRotation([u8; 32]),
+    FinishRotation([u8; 32], SealPlan),
     ShowRecoveryCode([u8; 32]),
 }
 
@@ -57,6 +60,8 @@ impl RevokePlan {
                 target,
                 decline_rotation,
                 journal,
+                seal,
+                moves_recovery,
             } => {
                 let effect = if journal.is_some() {
                     "resume removal of"
@@ -65,13 +70,20 @@ impl RevokePlan {
                 };
                 if *decline_rotation {
                     format!("{effect} device {target}; account keys will not change")
+                } else if *moves_recovery {
+                    format!("This revokes device {target}, rotates account keys and moves backup recovery to your vault's recovery key; the old backup code stops working")
+                } else if matches!(seal, Some(SealPlan::Vault(_))) {
+                    format!("{effect} device {target} and rotate account keys; backup recovery uses your vault's recovery key")
                 } else {
                     format!("{effect} device {target}, rotate account keys and display the replacement recovery code")
                 }
             }
-            Self::FinishRotation(_) => {
+            Self::FinishRotation(_, SealPlan::Code) => {
                 "resume pending account key rotation and display the replacement recovery code"
                     .into()
+            }
+            Self::FinishRotation(_, SealPlan::Vault(_)) => {
+                "resume pending account key rotation using your vault's recovery key".into()
             }
             Self::ShowRecoveryCode(_) => {
                 "display the recovery code for the pending key confirmation".into()
@@ -99,12 +111,27 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
                 target,
                 decline_rotation: journal.decline_rotation,
                 journal: Some(journal.id),
+                seal: (!journal.decline_rotation)
+                    .then(|| SealPlan::from_journal(journal.seal_format, journal.recovery_key_id))
+                    .transpose()?,
+                moves_recovery: false,
             });
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
-            return Ok(RevokePlan::FinishRotation(wal.derivation_seed));
+            return Ok(RevokePlan::FinishRotation(
+                wal.derivation_seed,
+                SealPlan::from_journal(wal.seal_format, wal.recovery_key_id)?,
+            ));
         }
-        if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
+        if let Some(pending) = store
+            .pending_recovery_confirm()
+            .map_err(store_error)?
+            .filter(|pending| {
+                supplied.is_none()
+                    || pending.reset_record.is_some()
+                    || pending.rekey_record.is_some()
+            })
+        {
             return Ok(RevokePlan::ShowRecoveryCode(pending.code_hash));
         }
     }
@@ -112,7 +139,71 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
         target: supplied.ok_or_else(|| invalid("devicePseudonym must be 32 hex chars"))?,
         decline_rotation: optional_bool(params, "declineRotation")?,
         journal: None,
+        seal: None,
+        moves_recovery: false,
     })
+}
+
+impl RevokePlan {
+    pub(crate) fn resolve_seal(
+        &mut self,
+        state: &EngramState,
+        target: &cloud::CloudTarget,
+        (chain, roster): (
+            &[engram_core::control::ControlRecord],
+            &engram_core::control::RosterState,
+        ),
+    ) -> Result<Option<enrollment::recovery_seal::RecoverySealKey>, Refusal> {
+        if let Self::Remove {
+            journal: None,
+            decline_rotation: false,
+            seal,
+            moves_recovery,
+            ..
+        } = self
+        {
+            let frame = enrollment::recovery_seal::current_frame(target, chain, roster)?;
+            let moved = frame.recovery_key_id.is_some();
+            let (plan, key) = state.choose_recovery_seal(moved)?;
+            *moves_recovery = !moved && matches!(plan, SealPlan::Vault(_));
+            *seal = Some(plan);
+            if plan == SealPlan::Code {
+                if let Some(pending) = state
+                    .store
+                    .as_ref()
+                    .map(|store| store.pending_recovery_confirm())
+                    .transpose()
+                    .map_err(store_error)?
+                    .flatten()
+                {
+                    *self = Self::ShowRecoveryCode(pending.code_hash);
+                }
+            }
+            return Ok(key);
+        }
+        Ok(None)
+    }
+}
+
+fn prepare_revoke_prompt(state: &EngramState, params: &Value) -> Result<RevokePlan, Refusal> {
+    let mut plan = prepare_revoke(state, params)?;
+    validate_cloud_arguments(params)?;
+    preflight(state, REVOKE_OP, params)?;
+    if matches!(
+        plan,
+        RevokePlan::Remove {
+            journal: None,
+            decline_rotation: false,
+            ..
+        }
+    ) {
+        if let (Some(kf), Some(target)) = (&state.keystore, state.cloud_target(params)) {
+            let ks = sync_cloud(state, &target, kf)?;
+            let (chain, roster) = enrollment::revoke::read_revoke_chain(&target, &ks)?;
+            plan.resolve_seal(state, &target, (&chain, &roster))?;
+        }
+    }
+    Ok(plan)
 }
 
 pub(crate) fn prepare_call(
@@ -137,9 +228,7 @@ pub(crate) fn prepare_call(
         });
     }
     if method == REVOKE_OP {
-        let revoke = prepare_revoke(state, params)?;
-        validate_cloud_arguments(params)?;
-        preflight(state, method, params)?;
+        let revoke = prepare_revoke_prompt(state, params)?;
         return Ok(PreparedApproval {
             summary: Some(summary(revoke.description())?),
             quota_raise_only: false,
@@ -320,6 +409,9 @@ pub(crate) fn prepare(
     if method == UNENROLL_OP {
         return summary(prepare_unenroll(state, params)?.description()).map(Some);
     }
+    if method == REVOKE_OP {
+        return summary(prepare_revoke_prompt(state, params)?.description()).map(Some);
+    }
     let effect = describe(state, method, params)?;
     if effect.is_none() {
         return Ok(None);
@@ -452,7 +544,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 "create a local backup account and display its recovery code".into()
             } else {
                 format!(
-                    "create a backup account with quota {} bytes and display its recovery code",
+                    "enable cloud backup with a quota of {} bytes and protect recovery with your vault's recovery key",
                     number(params, "quotaBytes")?
                 )
             }
@@ -849,6 +941,8 @@ mod tests {
                 target: [5; 16],
                 attempts: vec![vec![7]],
                 derivation_seed: Some([8; 32]),
+                seal_format: None,
+                recovery_key_id: None,
                 decline_rotation: false,
                 capacity_blocked: false,
             })
@@ -884,6 +978,8 @@ mod tests {
                 target,
                 attempts: vec![vec![7]],
                 derivation_seed: None,
+                seal_format: None,
+                recovery_key_id: None,
                 decline_rotation: true,
                 capacity_blocked: false,
             })

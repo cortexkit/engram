@@ -117,9 +117,7 @@ fn fixed_hex<const N: usize>(value: &str) -> [u8; N] {
     std::array::from_fn(|index| u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).unwrap())
 }
 
-/// Enroll device A, confirm its recovery code, and publish one generation so
-/// the genesis record and the generation exist on the Worker. Returns A's
-/// recovery code and its keystore.
+/// Stage and publish a legacy account that can be recovered with its code.
 async fn enroll_and_publish_for_recovery(
     consumer: &mut tokio::net::TcpStream,
     route: (u16, u32),
@@ -127,29 +125,11 @@ async fn enroll_and_publish_for_recovery(
     worker_url: &str,
     account_jwt: &str,
 ) -> (String, Value) {
-    let enrolled = rpc(
-        consumer,
-        route,
-        10,
-        "engram.enroll",
-        serde_json::json!({
-            "accountJwt": account_jwt,
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
-        }),
-    )
-    .await;
-    let recovery_code = enrolled["result"]["recoveryCode"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    rpc(
-        consumer,
-        route,
-        11,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": recovery_code }),
-    )
-    .await;
+    let recovery_code = crate::support::stage_legacy_cloud_enrollment(
+        temp_dir,
+        account_jwt,
+        96_u64 * 1024 * 1024 * 1024,
+    );
     let source = temp_dir.join("recovery-src");
     std::fs::create_dir_all(source.join("tree")).unwrap();
     std::fs::write(source.join("tree/notes.txt"), RECOVERY_NOTES).unwrap();

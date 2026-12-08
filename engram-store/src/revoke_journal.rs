@@ -1,5 +1,6 @@
 use crate::{
     fixed_bytes, store_conflict, EngramStore, EngramStoreError, Migration, RotationWalRow,
+    RotationWalState,
 };
 use rusqlite::{params, OptionalExtension};
 
@@ -32,6 +33,20 @@ pub(crate) const SUPERSEDED_MIGRATION: Migration = Migration {
     "#,
 };
 
+pub(crate) const RECOVERY_SEAL_MIGRATION: Migration = Migration {
+    version: 79,
+    statements: r#"
+    ALTER TABLE revoke_journal ADD COLUMN seal_format INTEGER CHECK(seal_format IN (1, 2));
+    ALTER TABLE revoke_journal ADD COLUMN recovery_key_id BLOB
+        CHECK(CASE seal_format WHEN 2 THEN recovery_key_id IS NOT NULL AND length(recovery_key_id) = 16
+                              ELSE recovery_key_id IS NULL END);
+    ALTER TABLE rotation_wal ADD COLUMN seal_format INTEGER CHECK(seal_format IN (1, 2));
+    ALTER TABLE rotation_wal ADD COLUMN recovery_key_id BLOB
+        CHECK(CASE seal_format WHEN 2 THEN recovery_key_id IS NOT NULL AND length(recovery_key_id) = 16
+                              ELSE recovery_key_id IS NULL END);
+    "#,
+};
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RevokeJournal {
     /// Digest of the first signed revoke, unchanged when its parent moves.
@@ -44,6 +59,8 @@ pub struct RevokeJournal {
     /// recovery signing seed and code requires the device signing seed held
     /// in the vault; the data in this row alone cannot reproduce them.
     pub derivation_seed: Option<[u8; 32]>,
+    pub seal_format: Option<u8>,
+    pub recovery_key_id: Option<[u8; 16]>,
     pub decline_rotation: bool,
     pub capacity_blocked: bool,
 }
@@ -80,17 +97,158 @@ fn decode_attempts(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, EngramStoreError> {
 }
 
 impl EngramStore {
+    pub fn put_rotation_wal(&self, row: &RotationWalRow) -> Result<(), EngramStoreError> {
+        let new_epoch = i64::from(row.new_epoch);
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO rotation_wal
+                 (id,derivation_seed,new_epoch,control_record,state,updated_at,seal_format,recovery_key_id)
+                 VALUES(1,?1,?2,?3,?4,unixepoch(),?5,?6)",
+                params![
+                    row.derivation_seed,
+                    new_epoch,
+                    row.control_record,
+                    row.state.as_str(),
+                    row.seal_format,
+                    row.recovery_key_id,
+                ],
+            )?;
+            Ok(())
+        })?;
+        match self.rotation_wal()? {
+            Some(existing) if existing == *row => Ok(()),
+            Some(_) => Err(EngramStoreError::InvalidData(
+                "rotation WAL is already bound to different material or state".into(),
+            )),
+            None => Err(EngramStoreError::InvalidData(
+                "rotation WAL insert disappeared".into(),
+            )),
+        }
+    }
+
+    pub fn rotation_wal(&self) -> Result<Option<RotationWalRow>, EngramStoreError> {
+        let raw = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT derivation_seed,new_epoch,control_record,state,seal_format,recovery_key_id
+                 FROM rotation_wal WHERE id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get(4)?,
+                        row.get::<_, Option<Vec<u8>>>(5)?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        raw.map(
+            |(derivation_seed, new_epoch, control_record, state, seal_format, recovery_key_id)| {
+                let new_epoch = u32::try_from(new_epoch).map_err(|_| {
+                    EngramStoreError::InvalidData("invalid rotation WAL epoch".into())
+                })?;
+                let state = RotationWalState::parse(&state).ok_or_else(|| {
+                    EngramStoreError::InvalidData("invalid rotation WAL state".into())
+                })?;
+                Ok(RotationWalRow {
+                    derivation_seed: fixed_bytes(derivation_seed, "rotation derivation seed")?,
+                    new_epoch,
+                    control_record,
+                    state,
+                    seal_format,
+                    recovery_key_id: recovery_key_id
+                        .map(|id| fixed_bytes(id, "rotation recovery key id"))
+                        .transpose()?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub fn advance_rotation_wal(
+        &self,
+        derivation_seed: [u8; 32],
+        next: RotationWalState,
+    ) -> Result<(), EngramStoreError> {
+        // The update below compares both the seed and the observed state, so a
+        // stale snapshot refuses instead of overwriting a concurrent transition.
+        let current = self
+            .rotation_wal()?
+            .ok_or_else(|| EngramStoreError::InvalidData("rotation WAL row is absent".into()))?;
+        if current.derivation_seed != derivation_seed {
+            return Err(EngramStoreError::InvalidData(
+                "rotation WAL seed changed".into(),
+            ));
+        }
+        if current.state == next {
+            return Ok(());
+        }
+        if !current.state.can_advance(next) {
+            return Err(EngramStoreError::InvalidData(format!(
+                "invalid rotation WAL transition {} -> {}",
+                current.state.as_str(),
+                next.as_str()
+            )));
+        }
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE rotation_wal SET state=?1,updated_at=unixepoch()
+                 WHERE id=1 AND derivation_seed=?2 AND state=?3",
+                params![next.as_str(), derivation_seed, current.state.as_str()],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("rotation WAL changed during transition"));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Discard confirmations for the replaced code, but keep signed records
+    /// needed to finish a recovery already in progress.
+    pub fn clear_superseded_recovery_code(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM pending_recovery_confirm WHERE id=1 AND account_id=?1
+                    AND reset_record IS NULL AND rekey_record IS NULL",
+                [account_id],
+            )?;
+            conn.execute(
+                "DELETE FROM recovery_code_record WHERE account_id=?1",
+                [account_id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn revoke_journal(&self) -> Result<Option<RevokeJournal>, EngramStoreError> {
         let raw = self.inner.with_conn(|conn| {
             conn.query_row(
-                "SELECT id,account_id,target,attempts,derivation_seed,decline_rotation,capacity_blocked
+                "SELECT id,account_id,target,attempts,derivation_seed,decline_rotation,capacity_blocked,
+                        seal_format,recovery_key_id
                  FROM revoke_journal WHERE completed_decline IS NULL AND superseded=0",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, Vec<u8>>(3)?, row.get::<_, Option<Vec<u8>>>(4)?, row.get(5)?, row.get(6)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, Vec<u8>>(3)?, row.get::<_, Option<Vec<u8>>>(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get::<_, Option<Vec<u8>>>(8)?)),
             ).optional()
         })?;
         raw.map(
-            |(id, account, target, attempts, seed, decline_rotation, capacity_blocked)| {
+            |(
+                id,
+                account,
+                target,
+                attempts,
+                seed,
+                decline_rotation,
+                capacity_blocked,
+                seal_format,
+                recovery_key_id,
+            )| {
                 Ok(RevokeJournal {
                     id: fixed_bytes(id, "revoke journal id")?,
                     account_id: fixed_bytes(account, "revoke account")?,
@@ -101,6 +259,10 @@ impl EngramStore {
                         .transpose()?,
                     decline_rotation,
                     capacity_blocked,
+                    seal_format,
+                    recovery_key_id: recovery_key_id
+                        .map(|id| fixed_bytes(id, "revoke recovery key id"))
+                        .transpose()?,
                 })
             },
         )
@@ -116,9 +278,9 @@ impl EngramStore {
             .concat();
         self.with_conn_fenced(|conn| {
             conn.execute(
-                "INSERT INTO revoke_journal(id,account_id,target,attempts,derivation_seed,decline_rotation)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-                params![row.id, row.account_id, row.target, attempts, row.derivation_seed, row.decline_rotation],
+                "INSERT INTO revoke_journal(id,account_id,target,attempts,derivation_seed,decline_rotation,seal_format,recovery_key_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![row.id, row.account_id, row.target, attempts, row.derivation_seed, row.decline_rotation, row.seal_format, row.recovery_key_id],
             )?;
             Ok(())
         })
@@ -279,5 +441,74 @@ impl EngramStore {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{descriptor_at, store_dir};
+
+    #[test]
+    fn recovery_seal_migration_preserves_legacy_rows_and_old_open() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        let first_sealing = crate::MIGRATIONS
+            .iter()
+            .position(|migration| migration.version == RECOVERY_SEAL_MIGRATION.version)
+            .unwrap();
+        let previous = &crate::MIGRATIONS[..first_sealing];
+        assert_eq!(previous.last().unwrap().version, 78);
+        let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+        let seed = [6u8; 32];
+        old.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO revoke_journal(id,account_id,target,attempts,derivation_seed,decline_rotation)
+                 VALUES(zeroblob(32),zeroblob(16),zeroblob(16),x'0100000005',?1,0)",
+                [seed],
+            )?;
+            conn.execute(
+                "INSERT INTO rotation_wal(id,derivation_seed,new_epoch,control_record,state,updated_at)
+                 VALUES(1,?1,1,x'04','PREPARED',unixepoch())",
+                [seed],
+            )?;
+            Ok(())
+        }).unwrap();
+        drop(old);
+        let new = EngramStore::open(&descriptor).unwrap();
+        let mut revoke = new.revoke_journal().unwrap().unwrap();
+        let mut rotation = new.rotation_wal().unwrap().unwrap();
+        assert_eq!((revoke.seal_format, revoke.recovery_key_id), (None, None));
+        assert_eq!(
+            (rotation.seal_format, rotation.recovery_key_id),
+            (None, None)
+        );
+        new.abandon_revoke(revoke.id).unwrap();
+        new.clear_rotation_wal(seed).unwrap();
+        revoke.seal_format = Some(2);
+        revoke.recovery_key_id = Some([9; 16]);
+        rotation.seal_format = revoke.seal_format;
+        rotation.recovery_key_id = revoke.recovery_key_id;
+        new.put_revoke_journal(&revoke).unwrap();
+        new.put_rotation_wal(&rotation).unwrap();
+        assert_eq!(new.revoke_journal().unwrap(), Some(revoke));
+        assert_eq!(new.rotation_wal().unwrap(), Some(rotation));
+        drop(new);
+
+        let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+        old.inner.with_conn(|conn| {
+            let legacy_attempts: Vec<u8> = conn.query_row(
+                "SELECT attempts FROM revoke_journal WHERE completed_decline IS NULL AND superseded=0",
+                [], |row| row.get(0),
+            )?;
+            let legacy_record: Vec<u8> = conn.query_row(
+                "SELECT control_record FROM rotation_wal WHERE id=1", [], |row| row.get(0),
+            )?;
+            assert_eq!(legacy_attempts, [1, 0, 0, 0, 5]);
+            assert_eq!(legacy_record, [4]);
+            Ok(())
+        }).unwrap();
+        drop(old);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2746,7 +2746,7 @@ pub(crate) fn session_worker_fixture_with_quota(
     let jwt = client.account_jwt().to_owned();
     let (path, state) = ceremony_test_state();
     let enrolled = state
-        .enroll(&json!({"accountJwt": jwt, "quotaBytes": quota}))
+        .enroll_legacy(&json!({"accountJwt": jwt, "quotaBytes": quota}))
         .unwrap();
     state
         .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))

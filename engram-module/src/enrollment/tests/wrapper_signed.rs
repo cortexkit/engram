@@ -39,7 +39,7 @@ pub(super) fn enrolled_worker(
     let jwt = reader.account_jwt();
     let (path, state) = ceremony_test_state();
     let enrolled = state
-        .enroll(&json!({"accountJwt": jwt, "quotaBytes": 1_000_000}))
+        .enroll_legacy(&json!({"accountJwt": jwt, "quotaBytes": 1_000_000}))
         .unwrap();
     state
         .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
@@ -63,6 +63,63 @@ pub(super) fn enrolled_worker(
         state,
         enrolled["recoveryCode"].as_str().unwrap().to_owned(),
     ))
+}
+
+#[test]
+fn vault_recovery_seal_retires_the_old_copy_on_the_real_worker() {
+    use crate::enrollment::recovery_seal::with_test_reply;
+    use engram_core::wrapper::{open_wrapper_v2, parse_wrapper_frame, WRAPPER_FORMAT_V2};
+
+    let _kdf = kdf();
+    let account = [0x9c; 16];
+    let Some((worker, path, state, old_code)) = enrolled_worker(account) else {
+        return;
+    };
+    let reader = worker.client_for_account(account).unwrap();
+    let jwt = reader.account_jwt();
+    let old = state.enrollment().unwrap();
+    let other = fold_scale_worker::second_device(&worker, &state);
+    let cloud = cloud::CloudTarget::new(worker.base_url(), jwt.into(), None);
+    assert!(engram_core::wrapper::open_wrapper(
+        &old_code,
+        &old.account_id,
+        &old.keyset_id,
+        &cloud.get_wrapper(&old.wrapper_locator).unwrap().unwrap()
+    )
+    .is_ok());
+
+    let params = json!({"confirm": true, "devicePseudonym": hex16(&other.device_pseudonym), "workerUrl": worker.base_url(), "accountJwt": jwt});
+    with_test_reply(
+        include_bytes!("recovery-derived-key-v1/success.json"),
+        || {
+            let approval = crate::approval::prepare_call(&state, REVOKE_OP, &params).unwrap();
+            assert!(approval
+                .summary
+                .unwrap()
+                .contains("the old backup code stops working"));
+            let reply = state
+                .revoke_prepared(&params, approval.revoke.as_ref())
+                .unwrap();
+            assert_eq!(reply["complete"], true);
+            assert!(reply.get("recoveryCode").is_none());
+            assert!(cloud.get_wrapper(&old.wrapper_locator).unwrap().is_none());
+            let new = state.enrollment().unwrap();
+            let wire = cloud.get_wrapper(&new.wrapper_locator).unwrap().unwrap();
+            assert_eq!(
+                parse_wrapper_frame(&wire).unwrap().format,
+                WRAPPER_FORMAT_V2
+            );
+            let key = state.recovery_seal_key().unwrap();
+            assert_eq!(
+                open_wrapper_v2(&key.key, &new.account_id, &new.keyset_id, &wire)
+                    .unwrap()
+                    .0,
+                1
+            );
+        },
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 fn revoke_under_attestation(crash_after_append: bool) {

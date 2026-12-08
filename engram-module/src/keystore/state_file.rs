@@ -82,6 +82,21 @@ impl UnknownFields {
     pub(crate) fn into_inner(self) -> BTreeMap<String, serde_json::Value> {
         self.0
     }
+
+    pub(crate) fn missing_recovery_key(&self) -> bool {
+        self.0
+            .get("recovery_key_missing")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    }
+
+    pub(super) fn record_missing_recovery_key(&mut self, missing: bool) {
+        if missing {
+            self.0.insert("recovery_key_missing".into(), true.into());
+        } else {
+            self.0.remove("recovery_key_missing");
+        }
+    }
 }
 
 impl Serialize for UnknownFields {

@@ -8,7 +8,7 @@ const ORDINARY_CONTROL_LIMIT: usize = 4_088;
 
 type Refusal = (String, String);
 
-pub(super) fn read_revoke_chain(
+pub(crate) fn read_revoke_chain(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
 ) -> Result<(Vec<ControlRecord>, RosterState), Refusal> {
@@ -70,7 +70,7 @@ pub(super) fn prepare_revoke(
     store: &EngramStore,
     chain: &[ControlRecord],
     roster: &RosterState,
-    pseudonym: [u8; 16],
+    (pseudonym, seal): ([u8; 16], Option<super::recovery_seal::SealPlan>),
 ) -> Result<RevokeJournal, Refusal> {
     if chain.len() >= ORDINARY_CONTROL_LIMIT {
         return Err((
@@ -110,6 +110,8 @@ pub(super) fn prepare_revoke(
         derivation_seed,
         decline_rotation,
         capacity_blocked: false,
+        seal_format: seal.and_then(|plan| plan.journal_fields().0),
+        recovery_key_id: seal.and_then(|plan| plan.journal_fields().1),
     };
     let _ceremony = ceremony_lock();
     store.put_revoke_journal(&journal).map_err(store_error)?;
@@ -167,12 +169,16 @@ fn next_revoke_attempt(
 }
 
 pub(super) fn resume_revoke(
+    state: &EngramState,
     ks: &keystore::Keystore,
     kf: &keystore::KeystoreFile,
     store: &EngramStore,
     target: &cloud::CloudTarget,
     mut journal: RevokeJournal,
-    (mut chain, mut roster): (Vec<ControlRecord>, RosterState),
+    ((mut chain, mut roster), mut initial_key): (
+        (Vec<ControlRecord>, RosterState),
+        Option<super::recovery_seal::RecoverySealKey>,
+    ),
 ) -> Result<serde_json::Value, Refusal> {
     if journal.account_id != ks.account_id {
         return Err((
@@ -183,6 +189,7 @@ pub(super) fn resume_revoke(
     let signer = SigningKey::from_bytes(&ks.device_seed);
     let mut sent: Option<([u8; 32], Option<cloud::CloudError>)> = None;
     let mut retried_at_capacity = false;
+    let mut prepared = None;
     loop {
         if let Some((revoke_seq, wire)) = committed_revoke(&chain, &journal) {
             if journal.decline_rotation {
@@ -200,14 +207,14 @@ pub(super) fn resume_revoke(
                     "controlSeq": roster.head_seq,
                 }));
             }
-            return EngramState::rotate_after_revoke(
+            return state.rotate_after_revoke(
                 ks,
                 kf,
                 store,
                 target,
                 (&chain, &roster),
                 &journal,
-                revoke_seq,
+                (revoke_seq, prepared),
             );
         }
 
@@ -260,7 +267,27 @@ pub(super) fn resume_revoke(
                 .key_epoch
                 .checked_add(1)
                 .ok_or(("rotation_failed".into(), "key epoch is exhausted".into()))?;
-            let payload = super::rotation::derive_rotation_payload(ks, &chain, &seed, epoch)?;
+            if prepared
+                .as_ref()
+                .is_none_or(|(prepared_epoch, _)| *prepared_epoch != epoch)
+            {
+                let plan = super::recovery_seal::SealPlan::from_journal(
+                    journal.seal_format,
+                    journal.recovery_key_id,
+                )?;
+                if plan == super::recovery_seal::SealPlan::Code {
+                    super::recovery_seal::prevent_legacy_downgrade(target, &chain, &roster)?;
+                }
+                let key = match initial_key.take() {
+                    Some(key) => Some(key),
+                    None => plan.key(state)?,
+                };
+                prepared = Some((
+                    epoch,
+                    super::rotation::seal_rotation_payload(ks, &chain, &seed, epoch, key)?,
+                ));
+            }
+            let (_, payload) = prepared.as_ref().expect("rotation payload just sealed");
             match target.put_rotation_wrapper(
                 &ks.account_id,
                 &signer,

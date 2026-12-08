@@ -148,7 +148,7 @@ fn scenario(mode: &str) {
     rt.block_on(async {
         let (daemon, _module, mut stream, route) = support::open_engram_route_with_storage().await;
         let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
-        call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
         let payload = vec![0x56;180_000];

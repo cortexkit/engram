@@ -17,7 +17,7 @@ fn primary() -> (TestHome, EngramState, serde_json::Value) {
     let claims =
         engram_core::jwt::b64url_encode(json!({"sub": "ab".repeat(16)}).to_string().as_bytes());
     state
-        .enroll(&json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 10_000_000}))
+        .enroll_legacy(&json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 10_000_000}))
         .unwrap();
     let source = path.0.join("keys-source");
     std::fs::create_dir_all(source.join("tree")).unwrap();

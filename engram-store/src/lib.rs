@@ -1406,6 +1406,7 @@ const MIGRATIONS: &[Migration] = &[
     hub_cuts::SEALED_KEY_SCHEME_MIGRATION,
     backup_app::MIGRATION,
     backup_app::DELETE_RESTORE_POINTS_MIGRATION,
+    revoke_journal::RECOVERY_SEAL_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -2199,6 +2200,8 @@ pub struct RotationWalRow {
     pub new_epoch: u32,
     pub control_record: Vec<u8>,
     pub state: RotationWalState,
+    pub seal_format: Option<u8>,
+    pub recovery_key_id: Option<[u8; 16]>,
 }
 
 /// A capture completed locally, but immutable cloud uploads need another drain
@@ -6542,105 +6545,6 @@ impl EngramStore {
         Ok(())
     }
 
-    pub fn put_rotation_wal(&self, row: &RotationWalRow) -> Result<(), EngramStoreError> {
-        let new_epoch = i64::from(row.new_epoch);
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO rotation_wal
-                 (id,derivation_seed,new_epoch,control_record,state,updated_at)
-                 VALUES(1,?1,?2,?3,?4,unixepoch())",
-                params![
-                    row.derivation_seed,
-                    new_epoch,
-                    row.control_record,
-                    row.state.as_str(),
-                ],
-            )?;
-            Ok(())
-        })?;
-        match self.rotation_wal()? {
-            Some(existing) if existing == *row => Ok(()),
-            Some(_) => Err(EngramStoreError::InvalidData(
-                "rotation WAL is already bound to different material or state".into(),
-            )),
-            None => Err(EngramStoreError::InvalidData(
-                "rotation WAL insert disappeared".into(),
-            )),
-        }
-    }
-
-    pub fn rotation_wal(&self) -> Result<Option<RotationWalRow>, EngramStoreError> {
-        let raw = self.inner.with_conn(|conn| {
-            conn.query_row(
-                "SELECT derivation_seed,new_epoch,control_record,state
-                 FROM rotation_wal WHERE id=1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()
-        })?;
-        raw.map(|(derivation_seed, new_epoch, control_record, state)| {
-            let new_epoch = u32::try_from(new_epoch)
-                .map_err(|_| EngramStoreError::InvalidData("invalid rotation WAL epoch".into()))?;
-            let state = RotationWalState::parse(&state).ok_or_else(|| {
-                EngramStoreError::InvalidData("invalid rotation WAL state".into())
-            })?;
-            Ok(RotationWalRow {
-                derivation_seed: fixed_bytes(derivation_seed, "rotation derivation seed")?,
-                new_epoch,
-                control_record,
-                state,
-            })
-        })
-        .transpose()
-    }
-
-    pub fn advance_rotation_wal(
-        &self,
-        derivation_seed: [u8; 32],
-        next: RotationWalState,
-    ) -> Result<(), EngramStoreError> {
-        // The update below compares both the seed and the observed state, so a
-        // stale snapshot refuses instead of overwriting a concurrent transition.
-        let current = self
-            .rotation_wal()?
-            .ok_or_else(|| EngramStoreError::InvalidData("rotation WAL row is absent".into()))?;
-        if current.derivation_seed != derivation_seed {
-            return Err(EngramStoreError::InvalidData(
-                "rotation WAL seed changed".into(),
-            ));
-        }
-        if current.state == next {
-            return Ok(());
-        }
-        if !current.state.can_advance(next) {
-            return Err(EngramStoreError::InvalidData(format!(
-                "invalid rotation WAL transition {} -> {}",
-                current.state.as_str(),
-                next.as_str()
-            )));
-        }
-        self.with_conn_fenced(|conn| {
-            let changed = conn.execute(
-                "UPDATE rotation_wal SET state=?1,updated_at=unixepoch()
-                 WHERE id=1 AND derivation_seed=?2 AND state=?3",
-                params![next.as_str(), derivation_seed, current.state.as_str()],
-            )?;
-            if changed != 1 {
-                return Err(store_conflict("rotation WAL changed during transition"));
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     pub fn put_pending_recovery_confirm(
         &self,
         row: &PendingRecoveryConfirm,
@@ -10652,6 +10556,8 @@ mod tests {
             new_epoch: 7,
             control_record: vec![1, 2, 3, 4],
             state: RotationWalState::Prepared,
+            seal_format: Some(2),
+            recovery_key_id: Some([9; 16]),
         };
         s.put_rotation_wal(&row).unwrap();
         s.put_rotation_wal(&row).unwrap();

@@ -906,7 +906,7 @@ fn backup_app_contract_samples_match_production_replies() {
     state.settings.test_worker_url(&worker.base_url());
     let quota = 1_000_000_000;
     let enrolled = state
-        .enroll(&json!({"accountJwt":jwt,"quotaBytes":quota}))
+        .enroll_legacy(&json!({"accountJwt":jwt,"quotaBytes":quota}))
         .unwrap();
     state
         .recovery_confirm(&json!({"recoveryCode":enrolled["recoveryCode"]}))

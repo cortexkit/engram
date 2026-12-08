@@ -87,7 +87,7 @@ fn long_page_map_chain_to_first_cloud_slab() {
     runtime.block_on(async {
         let (daemon, _module, mut stream, route) = open_engram_route_with_storage().await;
         let enrolled = rpc(&mut stream, route, 1, "engram.enroll", json!({"accountJwt": client.account_jwt(), "quotaBytes": 8_u64 << 30})).await;
-        rpc(&mut stream, route, 2, "engram.recovery_confirm", json!({"recoveryCode": enrolled["result"]["recoveryCode"]})).await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir(&source).unwrap();

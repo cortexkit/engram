@@ -47,3 +47,63 @@ fn account_identity_is_adopted_from_jwt_sub() {
     assert!(account_id_from_jwt_sub(&payload("01SAMPLEACCOUNTID0000000000")).is_err());
     assert!(account_id_from_jwt_sub("not-a-jwt").is_err());
 }
+const VAULT_RECOVERY_KEY: &[u8] = include_bytes!("recovery-derived-key-v1/success.json");
+
+#[test]
+fn vault_recovery_seal_cloud_genesis_has_no_code() {
+    use crate::enrollment::recovery_seal::with_test_reply;
+    use crate::test_support::ceremony_test_state;
+    use engram_core::wrapper::{open_wrapper_v2, parse_wrapper_frame, WRAPPER_FORMAT_V2};
+    use zeroize::Zeroizing;
+
+    let (path, state) = ceremony_test_state();
+    let claims = engram_core::jwt::b64url_encode(br#"{"sub":"11111111111111111111111111111111"}"#);
+    let reply = with_test_reply(VAULT_RECOVERY_KEY, || {
+        state.enroll(&json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 1024}))
+    })
+    .unwrap();
+    assert_eq!(reply["complete"], true);
+    assert!(reply.get("recoveryCode").is_none());
+    assert!(reply.get("recoveryConfirmationRequired").is_none());
+    let ks = state.enrollment().unwrap();
+    let frame = parse_wrapper_frame(&ks.wrapper_wire).unwrap();
+    assert_eq!(frame.format, WRAPPER_FORMAT_V2);
+    let key = Zeroizing::new(
+        engram_core::jwt::b64url_decode("lu2Ps5UzJvPPp2UoAKu7dtzxdzSeG49qDcFr4DkIt7Y")
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let (epoch, plaintext) =
+        open_wrapper_v2(&key, &ks.account_id, &ks.keyset_id, &ks.wrapper_wire).unwrap();
+    assert_eq!(epoch, 0);
+    let payload = engram_core::account::parse_wrapper_payload(&plaintext).unwrap();
+    assert_eq!(payload.bmks, ks.bmks);
+    assert_eq!(payload.genesis_hash, ks.control_head);
+    assert!(ks.genesis_recovery_confirmed);
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .pending_recovery_confirm()
+        .unwrap()
+        .is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn vault_recovery_seal_missing_key_refuses_cloud_genesis_without_installing() {
+    use crate::test_support::ceremony_test_state;
+
+    let (path, state) = ceremony_test_state();
+    let claims = engram_core::jwt::b64url_encode(br#"{"sub":"11111111111111111111111111111111"}"#);
+    let params = json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 1024});
+    assert_eq!(state.enroll(&params).unwrap_err().0, "recovery_key_missing");
+    assert!(state.enrollment().is_none());
+    let store = state.store.as_ref().unwrap();
+    assert!(store.pending_recovery_confirm().unwrap().is_none());
+    assert!(store.recovery_code_set_at([0x11; 16]).unwrap().is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}

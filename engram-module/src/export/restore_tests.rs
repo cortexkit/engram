@@ -88,7 +88,7 @@ fn rotate(state: &crate::EngramState, chain: &mut Vec<ControlRecord>, epoch: u32
                 .collect(),
         )
         .unwrap();
-    derived.code.to_string()
+    derived.code.as_ref().unwrap().to_string()
 }
 
 /// The fixture's source files, read before the fresh context removes them.
@@ -280,8 +280,8 @@ fn export_of_an_old_generation_opens_with_the_current_recovery_code() {
     assert_eq!(reply["wrapperSource"], "cloud");
     drop(ks);
     fresh_context(&path, state);
-    let opened =
-        open_export(&output, &rotated.code).expect("the current recovery code opens the export");
+    let opened = open_export(&output, rotated.code.as_ref().unwrap())
+        .expect("the current recovery code opens the export");
     assert_restores(&opened, &output, &expected);
     fs::remove_dir_all(output).unwrap();
 }

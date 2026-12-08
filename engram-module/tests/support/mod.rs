@@ -36,6 +36,94 @@ pub(crate) const MODULE_ID: &str = "engram";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) fn assert_vault_enrolled(reply: &Value) {
+    let result = &reply["result"];
+    assert_eq!(result["complete"], true);
+    assert!(result.get("recoveryCode").is_none());
+    assert!(result.get("recoveryConfirmationRequired").is_none());
+}
+
+/// Stage a confirmed enrollment written by a build that still made recovery codes.
+pub(crate) fn stage_legacy_cloud_enrollment(temp_dir: &Path, jwt: &str, quota: u64) -> String {
+    use ed25519_dalek::SigningKey;
+    use engram_core::{
+        account::{create_account, GenesisEntropy},
+        control,
+        jwt::b64url_decode,
+        wrapper::ArgonParams,
+    };
+
+    fn random<const N: usize>() -> [u8; N] {
+        let mut bytes = [0; N];
+        getrandom::getrandom(&mut bytes).unwrap();
+        bytes
+    }
+
+    let claims: Value =
+        serde_json::from_slice(&b64url_decode(jwt.split('.').nth(1).unwrap()).unwrap()).unwrap();
+    let sub = claims["sub"].as_str().unwrap();
+    let account_id = engram_core::wire_hex::decode(sub)
+        .or_else(|| engram_core::ulid::decode(sub))
+        .unwrap();
+    let device_seed = random();
+    let public = SigningKey::from_bytes(&device_seed)
+        .verifying_key()
+        .to_bytes();
+    let device_pseudonym = engram_core::cloud::sync::device_pseudonym(&public);
+    let keyset_id = random();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64;
+    let out = create_account(
+        account_id,
+        GenesisEntropy {
+            bmk: random(),
+            device_seed,
+            recovery_seed: random(),
+            code: random(),
+            device_pseudonym,
+            keyset_id,
+            wrapper_salt: random(),
+            wrapper_nonce: random(),
+            locator_salt: random(),
+        },
+        ArgonParams::default(),
+        ts,
+    )
+    .unwrap();
+    let state = serde_json::json!({
+        "account_id": account_id,
+        "keyset_id": keyset_id,
+        "device_pseudonym": device_pseudonym,
+        "device_seed": device_seed,
+        "bmks": [(0, *out.bmk)],
+        "wrapper_locator": out.wrapper_locator,
+        "control_head": control::record_hash(&out.genesis),
+        "control_seq": 0,
+        "verified_key_epoch": 0,
+        "genesis_wire": control::record_to_bytes(&out.genesis),
+        "wrapper_wire": out.wrapper_wire,
+        "roster_devices": [(public, device_pseudonym)],
+        "genesis_recovery_confirmed": true,
+        "cloud_quota_bytes": quota,
+    });
+    let path = temp_dir.join("data/cortexkit/engram/keystore.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(!path.exists());
+    let staging = path.with_extension("legacy-fixture");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    serde_json::to_writer(options.open(&staging).unwrap(), &state).unwrap();
+    std::fs::rename(staging, path).unwrap();
+    out.recovery_code.to_string()
+}
+
 /// Re-run this libtest case from an immutable ckdev copy before any fixture is
 /// built. The daemon refuses its scripted presence provider in other binaries;
 /// running there could otherwise fall back to the real Touch ID on a

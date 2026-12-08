@@ -110,8 +110,15 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
     let ks = state.enrollment().unwrap();
     let store = state.store.as_ref().unwrap();
     let roster = control::verify_chain(&chain).unwrap();
-    let journal =
-        prepare_revoke(&params, &ks, store, &chain, &roster, lost.device_pseudonym).unwrap();
+    let journal = prepare_revoke(
+        &params,
+        &ks,
+        store,
+        &chain,
+        &roster,
+        (lost.device_pseudonym, None),
+    )
+    .unwrap();
     client
         .mint_worker_token(account, &signer, head, ks.account_generation)
         .unwrap();

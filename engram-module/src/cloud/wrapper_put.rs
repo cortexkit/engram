@@ -78,12 +78,27 @@ impl CloudTarget {
     /// Total-loss recovery needs the account JWT. An enrolled device can
     /// instead fetch a wrapper for export using its worker token.
     pub fn get_wrapper(&self, locator: &[u8; 32]) -> Result<Option<Vec<u8>>, CloudError> {
+        self.read_wrapper(locator, !self.jwt.is_empty())
+    }
+
+    pub(crate) fn get_wrapper_as_device(
+        &self,
+        locator: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, CloudError> {
+        self.read_wrapper(locator, false)
+    }
+
+    fn read_wrapper(
+        &self,
+        locator: &[u8; 32],
+        use_account_jwt: bool,
+    ) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
         retrying("wrapper read", || {
-            let bearer = if self.jwt.is_empty() {
-                self.bearer()?
-            } else {
+            let bearer = if use_account_jwt {
                 self.jwt.clone()
+            } else {
+                self.bearer()?
             };
             let reply = exchange(self.client().get(&url).bearer_auth(bearer))?;
             match reply.status {

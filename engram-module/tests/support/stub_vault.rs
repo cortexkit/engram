@@ -21,7 +21,7 @@ use subc_protocol::{
     },
     peer::{CallerClaim, RouteBindPeer, CALLER_ATTESTATION_CAPABILITY},
     session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
-    Flags, Frame, FrameType, ModuleHelloBody, Priority, PROTOCOL_VERSION,
+    Flags, Frame, FrameType, ModuleHelloBody, Principal, Priority, PROTOCOL_VERSION,
 };
 use subc_transport::{read_frame, write_frame};
 use tokio::{net::TcpStream, task::JoinHandle};
@@ -29,11 +29,13 @@ use tokio::{net::TcpStream, task::JoinHandle};
 /// The module id engram's vault client routes to.
 pub(crate) const VAULT_MODULE_ID: &str = "claustrum";
 
-const METHODS: [&str; 4] = [
+const RECOVERY_DERIVED_KEY: &str = "recovery.derived_key";
+const METHODS: [&str; 5] = [
     "module_secret.put",
     "module_secret.get",
     "module_secret.delete",
     "module_secret.list",
+    RECOVERY_DERIVED_KEY,
 ];
 
 /// The `updated_at_ms` every listed item reports, as in the pinned samples.
@@ -65,6 +67,7 @@ pub(crate) struct VaultCall {
     pub(crate) params: Value,
     /// Whether the daemon attested the caller's own claim on the route.
     pub(crate) own_claim: bool,
+    pub(crate) principal: Option<Principal>,
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +78,7 @@ pub(crate) struct VaultState {
     /// When set, creating an item beyond this many refuses `module_secret_limit`.
     pub(crate) item_limit: Option<usize>,
     pub(crate) calls: Vec<VaultCall>,
+    pub(crate) no_recovery_key: bool,
 }
 
 /// What the stub answers one request with.
@@ -122,6 +126,18 @@ pub(crate) fn handle(state: &mut VaultState, request: &Value) -> StubReply {
     let Some(params) = request["params"].as_object() else {
         return refusal("invalid_params");
     };
+    if method == RECOVERY_DERIVED_KEY {
+        return if params.len() != 1 || request["params"]["purpose"] != "engram/recovery-copy/v1" {
+            refusal("invalid_params")
+        } else if state.no_recovery_key {
+            refusal("no_recovery_key")
+        } else {
+            StubReply::Response(
+                include_bytes!("../../src/enrollment/tests/recovery-derived-key-v1/success.json")
+                    .to_vec(),
+            )
+        };
+    }
     // The params objects are closed.
     let allowed: &[&str] = match method {
         "module_secret.put" => &["name", "value", "expected_version", "protected"],
@@ -426,7 +442,7 @@ fn reply_frame(request: &Frame, ty: FrameType, channel: u16, epoch: u32, body: V
 async fn serve(mut stream: TcpStream, state: Arc<Mutex<VaultState>>) {
     // Whether each bound route's caller is attested as its own claim, by the
     // module-side channel the daemon assigned the route.
-    let mut own_claims = std::collections::HashMap::<u16, bool>::new();
+    let mut callers = std::collections::HashMap::<u16, (bool, Option<Principal>)>::new();
     while let Ok(Some(frame)) = read_frame(&mut stream).await {
         let response = match frame.header.ty {
             FrameType::Ping if frame.header.channel == 0 => {
@@ -434,12 +450,19 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<VaultState>>) {
             }
             FrameType::Request if frame.header.channel == 0 => {
                 let body = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
-                    Ok(ModuleControlRequest::RouteBind { route_channel, .. }) => {
+                    Ok(ModuleControlRequest::RouteBind {
+                        route_channel,
+                        principal,
+                        ..
+                    }) => {
                         let peer: RouteBindPeer = serde_json::from_slice(&frame.body).unwrap();
-                        own_claims.insert(
+                        callers.insert(
                             route_channel,
-                            peer.caller
-                                .is_some_and(|caller| caller.claim == CallerClaim::Own),
+                            (
+                                peer.caller
+                                    .is_some_and(|caller| caller.claim == CallerClaim::Own),
+                                principal,
+                            ),
                         );
                         serde_json::to_vec(&ModuleControlResponse::RouteBindAck {}).unwrap()
                     }
@@ -458,20 +481,29 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<VaultState>>) {
             }
             FrameType::Request => {
                 let request: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
-                let own_claim = own_claims
+                let (own_claim, principal) = callers
                     .get(&frame.header.channel)
-                    .copied()
-                    .unwrap_or(false);
+                    .cloned()
+                    .unwrap_or_default();
                 let reply = {
                     let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
                     state.calls.push(VaultCall {
                         method: request["method"].as_str().unwrap_or_default().to_owned(),
                         params: request["params"].clone(),
                         own_claim,
+                        principal: principal.clone(),
                     });
                     // Claustrum serves only the caller's own space; a caller
                     // it cannot place is told the item does not exist.
-                    if own_claim || state.script.is_some() {
+                    if request["method"] == RECOVERY_DERIVED_KEY
+                        && (!own_claim
+                            || principal
+                                != Some(Principal::Reserved {
+                                    module_id: "engram".into(),
+                                }))
+                    {
+                        refusal("not_found")
+                    } else if own_claim || state.script.is_some() {
                         handle(&mut state, &request)
                     } else {
                         refusal("not_found")

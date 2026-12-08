@@ -1,5 +1,5 @@
 use super::test_cloud::TestCloud;
-use crate::test_support::{ceremony_test_state_at, enrolled_local_state, kdf};
+use crate::test_support::{ceremony_test_state, ceremony_test_state_at, kdf};
 use crate::*;
 use ed25519_dalek::SigningKey;
 use engram_core::control::{self, ControlRecord, RecordBody};
@@ -14,6 +14,7 @@ struct Fixture {
     signer: SigningKey,
     other: SigningKey,
     victim: SigningKey,
+    code: zeroize::Zeroizing<String>,
     journaled_at_send: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -40,7 +41,12 @@ fn unrelated(chain: &[ControlRecord], signer: &SigningKey) -> ControlRecord {
 
 impl Fixture {
     fn new(length: usize) -> Self {
-        let (path, state, _) = enrolled_local_state();
+        let (path, state) = ceremony_test_state();
+        let reply = state.enroll(&json!({"localOnly": true})).unwrap();
+        let code = zeroize::Zeroizing::new(reply["recoveryCode"].as_str().unwrap().to_owned());
+        state
+            .recovery_confirm(&json!({"recoveryCode": code.as_str()}))
+            .unwrap();
         let ks = state.enrollment().unwrap();
         let signer = SigningKey::from_bytes(&ks.device_seed);
         let other = SigningKey::from_bytes(&[72; 32]);
@@ -62,6 +68,12 @@ impl Fixture {
             chain.push(unrelated(&chain, &other));
         }
         let cloud = TestCloud::start(chain, Some(signer.verifying_key().to_bytes()));
+        cloud
+            .state
+            .lock()
+            .unwrap()
+            .wrappers
+            .insert(hex32(&ks.wrapper_locator), ks.wrapper_wire.clone());
         let journaled_at_send = Arc::<Mutex<Vec<Vec<u8>>>>::default();
         let observed = Arc::clone(&journaled_at_send);
         let store_path = path.clone();
@@ -83,6 +95,7 @@ impl Fixture {
             signer,
             other,
             victim,
+            code,
             journaled_at_send,
         }
     }
@@ -144,6 +157,230 @@ fn store_contains(path: &Path, needle: &[u8]) -> bool {
             };
             bytes.windows(needle.len()).any(|window| window == needle)
         })
+}
+
+const VAULT_RECOVERY_KEY: &[u8] = include_bytes!("recovery-derived-key-v1/success.json");
+const UNFINISHED_RECOVERY_KEY: &[u8] =
+    include_bytes!("recovery-derived-key-v1/recovery_change_unfinished.json");
+
+#[test]
+fn vault_recovery_seal_revoke_moves_an_unmoved_account_with_its_approval() {
+    use engram_core::wrapper::{
+        open_wrapper, open_wrapper_v2, parse_wrapper_frame, WRAPPER_FORMAT_V2,
+    };
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let f = Fixture::new(3);
+    let old = f.state.enrollment().unwrap();
+    let store = f.state.store.as_ref().unwrap();
+    store
+        .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+            account_id: old.account_id,
+            code_hash: [2; 32],
+            key_epoch: 0,
+            derivation_seed: None,
+            reset_record: None,
+            rekey_record: None,
+        })
+        .unwrap();
+    assert!(store
+        .recovery_code_set_at(old.account_id)
+        .unwrap()
+        .is_some());
+    with_test_reply(VAULT_RECOVERY_KEY, || {
+        let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
+        assert!(approval.summary.unwrap().contains("and moves backup recovery to your vault's recovery key; the old backup code stops working"));
+        let reply = f
+            .state
+            .revoke_prepared(&f.params, approval.revoke.as_ref())
+            .unwrap();
+        assert_eq!(reply["complete"], true);
+        assert!(reply.get("recoveryCode").is_none());
+        assert!(reply.get("recoveryConfirmationRequired").is_none());
+        let ks = f.state.enrollment().unwrap();
+        let cloud = f.cloud.state.lock().unwrap();
+        let roster = control::verify_chain(&cloud.chain).unwrap();
+        assert!(!roster
+            .devices
+            .contains_key(&f.victim.verifying_key().to_bytes()));
+        assert_ne!(
+            roster.recovery_authority,
+            control::verify_chain(&cloud.chain[..3])
+                .unwrap()
+                .recovery_authority
+        );
+        assert_ne!(roster.wrapper_locator, old.wrapper_locator);
+        let wire = &cloud.wrappers[&hex32(&roster.wrapper_locator)];
+        let frame = parse_wrapper_frame(wire).unwrap();
+        assert_eq!(frame.format, WRAPPER_FORMAT_V2);
+        assert_eq!(
+            hex16(&frame.recovery_key_id.unwrap()),
+            "98eb754175c8f03265af4994858466a0"
+        );
+        let key = f.state.recovery_seal_key().unwrap();
+        let (epoch, payload) =
+            open_wrapper_v2(&key.key, &ks.account_id, &ks.keyset_id, wire).unwrap();
+        assert_eq!(epoch, 1);
+        assert_eq!(
+            engram_core::account::parse_wrapper_payload(&payload)
+                .unwrap()
+                .bmks,
+            ks.bmks
+        );
+        assert!(open_wrapper(&f.code, &old.account_id, &old.keyset_id, &old.wrapper_wire).is_ok());
+        assert!(open_wrapper(&f.code, &ks.account_id, &ks.keyset_id, wire).is_err());
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+        assert!(store
+            .recovery_code_set_at(old.account_id)
+            .unwrap()
+            .is_none());
+        assert!(!store_contains(&f.path, key.key.as_ref()));
+    });
+    f.finish();
+}
+
+#[test]
+fn vault_recovery_seal_revoke_uses_code_and_reports_missing_key_on_an_unmoved_account() {
+    use engram_core::wrapper::{open_wrapper, parse_wrapper_frame, WRAPPER_FORMAT_V1};
+
+    let _kdf = kdf();
+    let f = Fixture::new(3);
+    let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
+    assert!(approval
+        .summary
+        .unwrap()
+        .contains("display the replacement recovery code"));
+    let reply = f
+        .state
+        .revoke_prepared(&f.params, approval.revoke.as_ref())
+        .unwrap();
+    assert_eq!(reply["recoveryConfirmationRequired"], true);
+    let ks = f.state.enrollment().unwrap();
+    assert_eq!(
+        parse_wrapper_frame(&ks.wrapper_wire).unwrap().format,
+        WRAPPER_FORMAT_V1
+    );
+    assert!(open_wrapper(
+        reply["recoveryCode"].as_str().unwrap(),
+        &ks.account_id,
+        &ks.keyset_id,
+        &ks.wrapper_wire
+    )
+    .is_ok());
+    f.state.refresh_health_cache();
+    assert!(f
+        .state
+        .health_report()
+        .1
+        .contains("Create your recovery key"));
+    f.finish();
+}
+
+#[test]
+fn vault_recovery_seal_refusal_and_changed_resume_do_not_append() {
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    assert_eq!(
+        with_test_reply(UNFINISHED_RECOVERY_KEY, || f.revoke())
+            .unwrap_err()
+            .0,
+        "unavailable"
+    );
+    assert!(f.cloud.state.lock().unwrap().sent.is_empty());
+    assert!(f.journal().is_none());
+
+    f.cloud.state.lock().unwrap().refuse_rotation = true;
+    assert_eq!(
+        with_test_reply(VAULT_RECOVERY_KEY, || f.revoke())
+            .unwrap_err()
+            .0,
+        "rotation_not_committed"
+    );
+    let before = f.cloud.state.lock().unwrap().sent.len();
+    let journal = f.journal().unwrap();
+    assert_eq!(journal.seal_format, Some(2));
+    let wal = f
+        .state
+        .store
+        .as_ref()
+        .unwrap()
+        .rotation_wal()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (wal.seal_format, wal.recovery_key_id),
+        (journal.seal_format, journal.recovery_key_id)
+    );
+    f.restart();
+    let changed = br#"{"result":{"key_b64url":"lu2Ps5UzJvPPp2UoAKu7dtzxdzSeG49qDcFr4DkIt7Y","recovery_key_id":"01010101010101010101010101010101"}}"#;
+    f.cloud.state.lock().unwrap().refuse_rotation = false;
+    assert_eq!(
+        with_test_reply(changed, || f.revoke()).unwrap_err().0,
+        "recovery_key_changed"
+    );
+    assert_eq!(f.cloud.state.lock().unwrap().sent.len(), before);
+    assert_eq!(
+        with_test_reply(VAULT_RECOVERY_KEY, || f.revoke()).unwrap()["complete"],
+        true
+    );
+    assert!(f.journal().is_none());
+    f.finish();
+}
+
+#[test]
+fn vault_recovery_seal_does_not_move_under_a_legacy_approval() {
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let f = Fixture::new(3);
+    let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
+    assert_eq!(
+        with_test_reply(VAULT_RECOVERY_KEY, || {
+            f.state.revoke_prepared(&f.params, approval.revoke.as_ref())
+        })
+        .unwrap_err()
+        .0,
+        "revoke_changed"
+    );
+    assert!(f.journal().is_none());
+    assert!(f.cloud.state.lock().unwrap().sent.is_empty());
+    f.finish();
+}
+
+#[test]
+fn vault_recovery_seal_rotating_a_moved_account_never_returns_to_format_one() {
+    use engram_core::wrapper::{parse_wrapper_frame, WRAPPER_FORMAT_V2};
+    use enrollment::recovery_seal::with_test_reply;
+
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    assert_eq!(
+        with_test_reply(VAULT_RECOVERY_KEY, || f.revoke()).unwrap()["keyEpoch"],
+        1
+    );
+    let other = engram_core::cloud::sync::device_pseudonym(&f.other.verifying_key().to_bytes());
+    f.params["devicePseudonym"] = json!(hex16(&other));
+    let before = f.cloud.state.lock().unwrap().sent.len();
+    assert_eq!(f.revoke().unwrap_err().0, "recovery_key_missing");
+    assert_eq!(f.cloud.state.lock().unwrap().sent.len(), before);
+    with_test_reply(VAULT_RECOVERY_KEY, || {
+        let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
+        assert!(!approval.summary.unwrap().contains("old backup code"));
+        let reply = f
+            .state
+            .revoke_prepared(&f.params, approval.revoke.as_ref())
+            .unwrap();
+        assert_eq!(reply["keyEpoch"], 2);
+        assert!(reply.get("recoveryCode").is_none());
+    });
+    let ks = f.state.enrollment().unwrap();
+    let frame = parse_wrapper_frame(&ks.wrapper_wire).unwrap();
+    assert_eq!(frame.format, WRAPPER_FORMAT_V2);
+    assert_eq!(frame.wrapper_epoch, 2);
+    f.finish();
 }
 
 #[test]

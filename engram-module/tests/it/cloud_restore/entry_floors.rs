@@ -35,7 +35,7 @@ fn retained_entry_floors_list_release_and_refuse_through_the_real_worker() {
             Some("approve\napprove\napprove\napprove\ndecline\n"), None).await;
         let (daemon, _module, mut consumer, route) = support::open_route_on(daemon).await;
         let enrolled = rpc(&mut consumer, route, 1, "engram.enroll", json!({"accountJwt": client.account_jwt(), "workerUrl": worker_url, "quotaBytes": 8_u64 << 30})).await;
-        rpc(&mut consumer, route, 2, "engram.recovery_confirm", json!({"recoveryCode": enrolled["result"]["recoveryCode"]})).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let chain = || tokio::task::block_in_place(|| worker_chain(&client, account));
         let hook = |params: Value| {
             let reply = tokio::task::block_in_place(|| client.post_v2(account, "test-v3", &params, V2Credential::AccountJwt)).unwrap();

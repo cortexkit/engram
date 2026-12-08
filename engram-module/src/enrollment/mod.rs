@@ -4,6 +4,7 @@ pub(crate) mod chain;
 pub(crate) mod cloud_target;
 pub(crate) mod device_name;
 pub(crate) mod lifecycle;
+pub(crate) mod recovery_seal;
 pub(crate) mod rotation;
 pub(crate) mod unenroll;
 
@@ -11,7 +12,7 @@ pub(crate) use chain::*;
 pub(crate) use cloud_target::*;
 pub(crate) use lifecycle::*;
 pub(crate) use rotation::*;
-mod revoke;
+pub(crate) mod revoke;
 
 use crate::keystore::ceremony::{lock as ceremony_lock, RequesterSecrets};
 use crate::keystore::ceremony_failure;
@@ -23,7 +24,7 @@ pub(crate) const ROTATION_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-rot
 
 pub(crate) struct RotationMaterial {
     pub(crate) bmk: [u8; 32],
-    pub(crate) code: zeroize::Zeroizing<String>,
+    pub(crate) code: Option<zeroize::Zeroizing<String>>,
     pub(crate) wrapper_locator: [u8; 32],
     pub(crate) wrapper_wire: Vec<u8>,
     pub(crate) control_record: Vec<u8>,
@@ -35,7 +36,6 @@ impl Drop for RotationMaterial {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.bmk.zeroize();
-        self.code.zeroize();
     }
 }
 
@@ -126,9 +126,9 @@ fn genesis_confirmation(
         .then_some(GenesisConfirmation::Reproducible(code))
 }
 
-fn pending_genesis_response(ks: &keystore::Keystore, code: &str) -> serde_json::Value {
+fn genesis_response(ks: &keystore::Keystore, code: Option<&str>) -> serde_json::Value {
     let wrapper_ct_hash = blake3::hash(&ks.wrapper_wire);
-    json!({
+    let mut reply = json!({
         "account": hex16(&ks.account_id),
         "accountUlid": engram_core::ulid::encode(ks.account_id),
         "engramBinding": {
@@ -137,7 +137,6 @@ fn pending_genesis_response(ks: &keystore::Keystore, code: &str) -> serde_json::
             "genesis_hash": engram_core::jwt::b64url_encode(&ks.control_head),
         },
         "devicePseudonym": hex16(&ks.device_pseudonym),
-        "recoveryCode": code,
         "wrapperLocator": hex32(&ks.wrapper_locator),
         // The wrapper and genesis record land with this device's first
         // publish (the bootstrap branch of `publish_generation`).
@@ -146,10 +145,14 @@ fn pending_genesis_response(ks: &keystore::Keystore, code: &str) -> serde_json::
         } else {
             "local_only"
         },
-        "complete": false,
-        "recoveryConfirmationRequired": true,
-        "detail": "type the recovery code again with engram.recovery_confirm before treating enrollment as complete",
-    })
+        "complete": code.is_none(),
+    });
+    if let Some(code) = code {
+        reply["recoveryCode"] = json!(code);
+        reply["recoveryConfirmationRequired"] = json!(true);
+        reply["detail"] = json!("type the recovery code again with engram.recovery_confirm before treating enrollment as complete");
+    }
+    reply
 }
 
 pub(crate) fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
@@ -194,8 +197,9 @@ pub(crate) fn account_id_from_jwt_sub(jwt: &str) -> Result<[u8; 16], (String, St
 
 impl EngramState {
     /// `engram.enroll` — the §2.5 genesis ceremony, local half: mint
-    /// everything, persist the keystore, return the recovery code +
-    /// genesis artifacts. The account identity is ADOPTED from the
+    /// the device and backup keys, then return the new account's recovery
+    /// copy locator and the hash of its first control record.
+    /// The account identity is ADOPTED from the
     /// CKCRED account JWT's `sub` (the account ULID): the Worker edge
     /// binds every operation to `sub == account`, so a self-minted id
     /// could never write. `localOnly: true` (tests/dev, no cloud)
@@ -203,6 +207,22 @@ impl EngramState {
     pub(crate) fn enroll(
         &self,
         params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_inner(params, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enroll_legacy(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_inner(params, true)
+    }
+
+    fn enroll_inner(
+        &self,
+        params: &serde_json::Value,
+        legacy_fixture: bool,
     ) -> Result<serde_json::Value, (String, String)> {
         let Some(kf) = self.keystore.as_ref() else {
             return Err((
@@ -227,7 +247,7 @@ impl EngramState {
                     if store.recovery_code_set_at(ks.account_id).map_err(store_error)?.is_none() {
                         crate::backup_app::record_recovery_code(store, ks.account_id)?;
                     }
-                    Ok(pending_genesis_response(&ks, &code))
+                    Ok(genesis_response(&ks, Some(&code)))
                 }
                 None if pending.is_some() => Err((
                         "already_enrolled".into(),
@@ -277,6 +297,20 @@ impl EngramState {
             ))?;
             Some(account_id_from_jwt_sub(jwt)?)
         };
+        if let (false, Some(account_id), Some(quota)) =
+            (legacy_fixture, adopted_account, cloud_quota_bytes)
+        {
+            let key = self.recovery_seal_key()?;
+            let ks = recovery_seal::vault_genesis(account_id, quota, key)?;
+            kf.install(&ks).map_err(crate::keystore::ceremony_failure)?;
+            store
+                .prune_backup_app_accounts(account_id)
+                .map_err(store_error)?;
+            store
+                .clear_pending_recovery_confirm()
+                .map_err(store_error)?;
+            return Ok(genesis_response(&ks, None));
+        }
         let rand = |n: usize| -> Result<Vec<u8>, (String, String)> {
             let mut value = vec![0u8; n];
             fill_random(&mut value)?;
@@ -383,7 +417,7 @@ impl EngramState {
                 "keystore_failed".into(),
                 "persisted enrollment disappeared".into(),
             ))?;
-        Ok(pending_genesis_response(&ks, &out.recovery_code))
+        Ok(genesis_response(&ks, Some(&out.recovery_code)))
     }
 
     pub(crate) fn enroll_request(

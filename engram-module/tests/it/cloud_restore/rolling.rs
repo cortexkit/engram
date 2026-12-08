@@ -137,7 +137,7 @@ fn page_db_restore_starts_the_next_slab_while_a_slow_slab_is_in_flight() {
     runtime.block_on(async {
         let (daemon, _module, mut stream, route) = open_engram_route_with_storage().await;
         let enrolled = rpc(&mut stream, route, 1, "engram.enroll", json!({"accountJwt":client.account_jwt(),"quotaBytes":1_u64<<30})).await;
-        rpc(&mut stream, route, 2, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]})).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir(&source).unwrap();
         let db_path = source.join("pages.db");
@@ -195,7 +195,7 @@ fn chunked_filetree_restore_keeps_reading_while_one_get_is_slow() {
     runtime.block_on(async {
         let (daemon, _module, mut stream, route) = open_engram_route_with_storage().await;
         let enrolled = rpc(&mut stream, route, 1, "engram.enroll", json!({"accountJwt":client.account_jwt(),"quotaBytes":1_u64<<30})).await;
-        rpc(&mut stream, route, 2, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]})).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
         // Incompressible content, so content-defined chunking yields many

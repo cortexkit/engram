@@ -798,7 +798,7 @@ impl KeystoreFile {
     /// committed; it is deleted at the version `list` reports. The fresh
     /// `keys` is put only after a `list` on the same session shows none, and is read back and
     /// compared before the file makes the enrollment real.
-    fn install(&self, ks: &Keystore) -> Result<(), KeystoreError> {
+    pub(crate) fn install(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         self.require_no_erasure()?;
         if self.exists() {
@@ -1307,12 +1307,34 @@ impl KeystoreFile {
             };
             check_control_advance(state, control_head, control_seq)?;
             state.wrapper_locator = wrapper_locator;
+            if engram_core::wrapper::parse_wrapper_frame(&wrapper_wire)
+                .is_ok_and(|frame| frame.recovery_key_id.is_some())
+            {
+                state.genesis_recovery_confirmed = true;
+                state.unknown.record_missing_recovery_key(false);
+            }
             state.wrapper_wire = wrapper_wire;
             state.control_head = control_head;
             state.control_seq = control_seq;
             state.verified_key_epoch = Some(epoch);
             state.roster_devices = roster_devices;
             Ok((true, keys_changed))
+        })
+    }
+
+    pub(crate) fn record_missing_recovery_key(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if state.account_id != account_id {
+                return Err(KeystoreError::Conflict(
+                    "the keystore is enrolled in another account",
+                ));
+            }
+            let changed = !state.unknown.missing_recovery_key();
+            state.unknown.record_missing_recovery_key(true);
+            Ok(changed)
         })
     }
 

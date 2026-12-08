@@ -11,7 +11,7 @@ fn daemon_sync_folds_a_chain_with_delete_generations() {
     let claims =
         engram_core::jwt::b64url_encode(json!({"sub": "ab".repeat(16)}).to_string().as_bytes());
     state
-        .enroll(&json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 10_000_000}))
+        .enroll_legacy(&json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 10_000_000}))
         .unwrap();
     let kf = state.keystore.as_ref().unwrap();
     let ks = kf.load().unwrap().unwrap();

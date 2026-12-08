@@ -256,6 +256,56 @@ async fn enroll_locally(consumer: &mut TcpStream, route: (u16, u32)) {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_recovery_seal_is_called_with_engram_own_admission() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+    let claims = engram_core::jwt::b64url_encode(br#"{"sub":"11111111111111111111111111111111"}"#);
+    let request = json!({
+        "method": "engram.enroll",
+        "params": {"accountJwt": format!("h.{claims}.s"), "quotaBytes": 1024},
+    });
+    daemon.vault.state().no_recovery_key = true;
+    let refused = route_request(&mut consumer, route, 3, request.clone()).await;
+    assert_eq!(refused.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.body).unwrap()["code"],
+        "recovery_key_missing"
+    );
+    assert!(!keystore_path(&daemon).exists());
+
+    daemon.vault.state().no_recovery_key = false;
+    let frame = route_request(&mut consumer, route, 4, request).await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(reply["result"]["complete"], true);
+    assert!(reply["result"].get("recoveryCode").is_none());
+    let vault = daemon.vault.state();
+    let calls = vault
+        .calls
+        .iter()
+        .filter(|call| call.method == "recovery.derived_key")
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(call.params, json!({"purpose": "engram/recovery-copy/v1"}));
+        assert!(call.own_claim);
+        assert_eq!(
+            call.principal,
+            Some(subc_protocol::Principal::Reserved {
+                module_id: "engram".into()
+            })
+        );
+    }
+}
+
 async fn backup_status(consumer: &mut TcpStream, route: (u16, u32), corr: u64) -> Value {
     let frame = route_request(
         consumer,

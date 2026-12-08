@@ -90,7 +90,7 @@ fn backup_wipe_crash_after_cloud_completion_resumes_without_erasing_following_ba
     rt.block_on(async {
         let (daemon, module, mut stream, route) = support::open_engram_route_with_storage().await;
         let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
-        call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("following-source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
         std::fs::write(source.join("tree/keep.bin"), vec![0x6b;120_000]).unwrap();
@@ -202,7 +202,7 @@ fn ready_account_without_journal_refuses_new_wipe_and_joins_running_wipe() {
     rt.block_on(async {
         let (daemon, module, mut stream, route) = support::open_engram_route_with_storage().await;
         let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
-        call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let ks: Value = serde_json::from_slice(&crate::support::keystore_bytes(&daemon.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         let bytes = |name: &str| ks[name].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect::<Vec<_>>();
         tokio::task::block_in_place(|| {
@@ -292,7 +292,7 @@ fn backup_wipe_then_first_publish_starts_at_rank_one_with_no_source() {
     rt.block_on(async {
         let (daemon, _module, mut stream, route) = support::open_engram_route_with_storage().await;
         let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
-        call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
         std::fs::write(source.join("tree/stable.bin"), vec![0x5a; 120_000]).unwrap();
@@ -502,14 +502,7 @@ fn wipe_outliving_its_token_finishes_on_resume_without_any_login() {
             true,
         )
         .await;
-        call(
-            &mut stream,
-            route,
-            "engram.recovery_confirm",
-            json!({"recoveryCode":enrolled["result"]["recoveryCode"]}),
-            true,
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
         create_cloud_account(&worker, account, &daemon.temp_dir);
         let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
         // Hold the cloud wipe at its first page for as long as the test needs.
@@ -622,7 +615,7 @@ fn resume_keeps_local_state_when_this_device_already_published_to_the_wiped_acco
     rt.block_on(async {
         let (daemon, module, mut stream, route) = support::open_engram_route_with_storage().await;
         let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
-        call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         create_cloud_account(&worker, account, &daemon.temp_dir);
         let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
         wipe_fixture(&worker, account, json!({"action":"manual","on":true}));
@@ -748,12 +741,7 @@ async fn two_devices(proxy_url: &str, jwt: &str, account: [u8; 16]) -> (Device, 
             true,
         )
         .await;
-    a.run(
-        "engram.recovery_confirm",
-        json!({"recoveryCode":enrolled["result"]["recoveryCode"]}),
-        true,
-    )
-    .await;
+    crate::support::assert_vault_enrolled(&enrolled);
     a.backup().await;
 
     let (daemon, module, stream, route) = support::open_engram_route_with_settings(

@@ -1,3 +1,4 @@
+use super::recovery_seal::{RecoverySealKey, SealPlan};
 use super::{genesis_confirmation, has_recovery_witness};
 use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::*;
@@ -65,9 +66,25 @@ pub(crate) fn pending_rotation_response(
     Ok(response)
 }
 
+fn legacy_rotation_confirmation(
+    ks: &keystore::Keystore,
+    pending: &engram_store::PendingRecoveryConfirm,
+) -> Result<serde_json::Value, (String, String)> {
+    if has_recovery_witness(pending)
+        || !ks.genesis_recovery_confirmed
+        || genesis_confirmation(ks, pending).is_some()
+    {
+        return Err((
+            "recovery_confirmation_pending".into(),
+            "finish the pending recovery confirmation before rotating account keys".into(),
+        ));
+    }
+    pending_rotation_response(ks, pending)
+}
+
 pub(crate) struct DerivedRotationPayload {
     pub(crate) bmk: [u8; 32],
-    pub(crate) code: zeroize::Zeroizing<String>,
+    pub(crate) code: Option<zeroize::Zeroizing<String>>,
     pub(crate) recovery_authority: [u8; 32],
     pub(crate) wrapper_locator: [u8; 32],
     pub(crate) wrapper_wire: Vec<u8>,
@@ -79,15 +96,25 @@ impl Drop for DerivedRotationPayload {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.bmk.zeroize();
-        self.code.zeroize();
     }
 }
 
+#[cfg(test)]
 pub(crate) fn derive_rotation_payload(
     ks: &keystore::Keystore,
     chain: &[engram_core::control::ControlRecord],
     derivation_seed: &[u8; 32],
     new_epoch: u32,
+) -> Result<DerivedRotationPayload, (String, String)> {
+    seal_rotation_payload(ks, chain, derivation_seed, new_epoch, None)
+}
+
+pub(super) fn seal_rotation_payload(
+    ks: &keystore::Keystore,
+    chain: &[engram_core::control::ControlRecord],
+    derivation_seed: &[u8; 32],
+    new_epoch: u32,
+    vault_key: Option<RecoverySealKey>,
 ) -> Result<DerivedRotationPayload, (String, String)> {
     if let Some(previous_epoch) = new_epoch.checked_sub(1) {
         // The payload below keeps every earlier epoch and adds the derived
@@ -107,8 +134,6 @@ pub(crate) fn derive_rotation_payload(
     ));
     let mut recovery_seed =
         derive_rotation_bytes(ks, derivation_seed, new_epoch, b"recovery-signing-seed");
-    let code = derived_rotation_code(ks, derivation_seed, new_epoch);
-    let wrapper_salt = derive_rotation_bytes(ks, derivation_seed, new_epoch, b"wrapper-salt");
     let wrapper_nonce = derive_rotation_bytes(ks, derivation_seed, new_epoch, b"wrapper-nonce");
     let locator_salt: [u8; 32] =
         derive_rotation_bytes(ks, derivation_seed, new_epoch, b"wrapper-locator");
@@ -131,17 +156,38 @@ pub(crate) fn derive_rotation_payload(
         &recovery_key,
         &genesis_hash,
     );
-    let wrapper_wire = engram_core::wrapper::seal_wrapper(
-        &code,
-        &ks.account_id,
-        &ks.keyset_id,
-        new_epoch,
-        engram_core::wrapper::ArgonParams::default(),
-        wrapper_salt,
-        wrapper_nonce,
-        &payload,
-    )
-    .map_err(|error| ("rotation_failed".into(), format!("wrapper: {error:?}")))?;
+    let (wire, code) = if let Some(key) = vault_key {
+        (
+            engram_core::wrapper::seal_wrapper_v2(
+                &key.key,
+                &ks.account_id,
+                &ks.keyset_id,
+                new_epoch,
+                key.id,
+                wrapper_nonce,
+                &payload,
+            ),
+            None,
+        )
+    } else {
+        let code = derived_rotation_code(ks, derivation_seed, new_epoch);
+        let salt = derive_rotation_bytes(ks, derivation_seed, new_epoch, b"wrapper-salt");
+        (
+            engram_core::wrapper::seal_wrapper(
+                &code,
+                &ks.account_id,
+                &ks.keyset_id,
+                new_epoch,
+                engram_core::wrapper::ArgonParams::default(),
+                salt,
+                wrapper_nonce,
+                &payload,
+            ),
+            Some(code),
+        )
+    };
+    let wrapper_wire =
+        wire.map_err(|error| ("rotation_failed".into(), format!("wrapper: {error:?}")))?;
     let mut locator_material = Vec::with_capacity(48);
     locator_material.extend_from_slice(&locator_salt);
     locator_material.extend_from_slice(b"engram/v1/wrapper");
@@ -155,12 +201,20 @@ pub(crate) fn derive_rotation_payload(
     })
 }
 
-pub(crate) fn rotation_material_from_wal(
+fn rotation_material_from_wal(
+    state: &EngramState,
     ks: &keystore::Keystore,
     chain: &[engram_core::control::ControlRecord],
     row: &engram_store::RotationWalRow,
 ) -> Result<RotationMaterial, (String, String)> {
-    let derived = derive_rotation_payload(ks, chain, &row.derivation_seed, row.new_epoch)?;
+    let plan = SealPlan::from_journal(row.seal_format, row.recovery_key_id)?;
+    let derived = seal_rotation_payload(
+        ks,
+        chain,
+        &row.derivation_seed,
+        row.new_epoch,
+        plan.key(state)?,
+    )?;
     let stored = engram_core::control::record_from_bytes(&row.control_record).ok_or((
         "rotation_wal_invalid".into(),
         "stored KEY_ROTATE record is undecodable".into(),
@@ -296,10 +350,14 @@ impl EngramState {
         }
         // Capture and publish must not keep using an epoch while a revoke retires it.
         let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
-        let plan = crate::approval::prepare_revoke(self, params)?;
-        if approved.is_some_and(|approved| *approved != plan) {
-            return Err(("revoke_changed".into(), "The pending removal or key change changed while you were confirming. Review the current request and try again.".into()));
-        }
+        use crate::approval::RevokePlan;
+        let mut plan = crate::approval::prepare_revoke(self, params)?;
+        let check_plan = |plan: &RevokePlan| {
+            if approved.is_some_and(|approved| approved != plan) {
+                return Err(("revoke_changed".into(), "The pending removal or key change changed while you were confirming. Review the current request and try again.".into()));
+            }
+            Ok(())
+        };
         let store = self
             .store
             .as_ref()
@@ -312,6 +370,7 @@ impl EngramState {
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         if let Some(journal) = store.revoke_journal().map_err(store_error)? {
+            check_plan(&plan)?;
             let target = self.cloud_target(params).ok_or((
                 "cloud_required".into(),
                 "resuming revocation requires the cloud control plane".into(),
@@ -325,9 +384,10 @@ impl EngramState {
                 "the keystore disappeared during revoke sync".into(),
             ))?;
             let verified = read_revoke_chain(&target, &ks).map_err(reconcile_revoke_error)?;
-            return resume_revoke(&ks, kf, store, &target, journal, verified);
+            return resume_revoke(self, &ks, kf, store, &target, journal, (verified, None));
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
+            check_plan(&plan)?;
             // Legacy rotations started before the revoke journal was written.
             let target = self
                 .cloud_worker_target(params, &ks, None)
@@ -346,20 +406,16 @@ impl EngramState {
                     }
                 }
             }
-            return Self::resume_rotation(&ks, kf, store, &target, wal, None, None);
+            return self.resume_rotation(&ks, kf, store, &target, wal, None, None);
         }
         ks.require_current_bmks()?;
-        if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
-            if has_recovery_witness(&pending)
-                || !ks.genesis_recovery_confirmed
-                || genesis_confirmation(&ks, &pending).is_some()
-            {
-                return Err((
-                    "recovery_confirmation_pending".into(),
-                    "finish the pending recovery confirmation before rotating account keys".into(),
-                ));
-            }
-            return pending_rotation_response(&ks, &pending);
+        let pending = store.pending_recovery_confirm().map_err(store_error)?;
+        if matches!(plan, RevokePlan::ShowRecoveryCode(_)) {
+            check_plan(&plan)?;
+            return legacy_rotation_confirmation(
+                &ks,
+                pending.as_ref().expect("pending confirmation plan"),
+            );
         }
         if ks.cloud_purged && self.cloud_target(params).is_some() {
             return Err((
@@ -381,11 +437,39 @@ impl EngramState {
         let ks = sync_cloud(self, &target, kf)?;
         let verified = read_revoke_chain(&target, &ks)?;
         require_verified_roster_bmks(&ks, kf, &verified.1)?;
-        let journal = prepare_revoke(params, &ks, store, &verified.0, &verified.1, pseudonym)?;
-        resume_revoke(&ks, kf, store, &target, journal, verified)
+        let key = plan.resolve_seal(self, &target, (&verified.0, &verified.1))?;
+        check_plan(&plan)?;
+        if let Some(pending) = pending.as_ref() {
+            if !matches!(
+                plan,
+                RevokePlan::Remove {
+                    seal: Some(SealPlan::Vault(_)),
+                    ..
+                }
+            ) {
+                return legacy_rotation_confirmation(&ks, pending);
+            }
+        }
+        let RevokePlan::Remove { seal, .. } = plan else {
+            return Err((
+                "revoke_changed".into(),
+                "The pending removal changed; please retry".into(),
+            ));
+        };
+        let journal = prepare_revoke(
+            params,
+            &ks,
+            store,
+            &verified.0,
+            &verified.1,
+            (pseudonym, seal),
+        )?;
+        resume_revoke(self, &ks, kf, store, &target, journal, (verified, key))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn rotate_after_revoke(
+        &self,
         ks: &keystore::Keystore,
         kf: &keystore::KeystoreFile,
         store: &engram_store::EngramStore,
@@ -395,20 +479,26 @@ impl EngramState {
             &engram_core::control::RosterState,
         ),
         journal: &engram_store::RevokeJournal,
-        revoke_seq: u64,
+        (revoke_seq, prepared): (u64, Option<(u32, DerivedRotationPayload)>),
     ) -> Result<serde_json::Value, (String, String)> {
         let derivation_seed = journal.derivation_seed.ok_or((
             "revoke_journal_invalid".into(),
             "the revoke did not record a rotation derivation input".into(),
         ))?;
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
-            if wal.derivation_seed != derivation_seed {
+            if (wal.derivation_seed, wal.seal_format, wal.recovery_key_id)
+                != (
+                    derivation_seed,
+                    journal.seal_format,
+                    journal.recovery_key_id,
+                )
+            {
                 return Err((
                     "rotation_wal_invalid".into(),
                     "the rotation belongs to another revoke".into(),
                 ));
             }
-            return Self::resume_rotation(ks, kf, store, target, wal, None, Some(journal.id));
+            return self.resume_rotation(ks, kf, store, target, wal, None, Some(journal.id));
         }
         // The wrapper was prepared for the epoch after the revoke's parent.
         // The first rotation after the revoke can take that epoch before we
@@ -439,7 +529,13 @@ impl EngramState {
             .key_epoch
             .checked_add(1)
             .ok_or(("rotation_failed".into(), "key epoch is exhausted".into()))?;
-        let derived = derive_rotation_payload(ks, chain, &derivation_seed, new_epoch)?;
+        let derived = match prepared {
+            Some((epoch, material)) if epoch == new_epoch => material,
+            _ => {
+                let plan = SealPlan::from_journal(journal.seal_format, journal.recovery_key_id)?;
+                seal_rotation_payload(ks, chain, &derivation_seed, new_epoch, plan.key(self)?)?
+            }
+        };
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
         let rotate = engram_core::control::sign_record(
             roster.head,
@@ -469,6 +565,8 @@ impl EngramState {
             new_epoch,
             control_record: engram_core::control::record_to_bytes(&rotate),
             state: engram_store::RotationWalState::Prepared,
+            seal_format: journal.seal_format,
+            recovery_key_id: journal.recovery_key_id,
         };
         {
             let _ceremony = ceremony_lock();
@@ -485,10 +583,12 @@ impl EngramState {
             control_record: wal.control_record.clone(),
         };
         drop(derived);
-        Self::resume_rotation(ks, kf, store, target, wal, Some(prepared), Some(journal.id))
+        self.resume_rotation(ks, kf, store, target, wal, Some(prepared), Some(journal.id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resume_rotation(
+        &self,
         ks: &keystore::Keystore,
         kf: &keystore::KeystoreFile,
         store: &engram_store::EngramStore,
@@ -528,13 +628,16 @@ impl EngramState {
         }
         let mut material = match prepared {
             Some(material) => material,
-            None => rotation_material_from_wal(ks, &chain, &wal)?,
+            None => rotation_material_from_wal(self, ks, &chain, &wal)?,
         };
         let mut stored = record_from_bytes(&material.control_record).ok_or((
             "rotation_wal_invalid".into(),
             "stored KEY_ROTATE record is undecodable".into(),
         ))?;
         if !landed && wal.state == engram_store::RotationWalState::Prepared {
+            if material.code.is_some() {
+                super::recovery_seal::prevent_legacy_downgrade(target, &chain, &roster)?;
+            }
             let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
             if roster.head != stored.parent || roster.head_seq + 1 != stored.seq {
                 if revoke_id.is_none() {
@@ -667,20 +770,32 @@ impl EngramState {
                 .collect(),
         )
         .map_err(crate::keystore::ceremony_failure)?;
-        let normalized = engram_core::wrapper::normalize_code(&material.code)
-            .map_err(|error| ("rotation_failed".into(), format!("{error:?}")))?;
-        store
-            .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
-                account_id: ks.account_id,
-                code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
-                key_epoch: wal.new_epoch,
-                derivation_seed: Some(wal.derivation_seed),
-                reset_record: None,
-                rekey_record: None,
-            })
-            .map_err(store_error)?;
+        if let Some(code) = &material.code {
+            if wal.seal_format == Some(1) {
+                kf.record_missing_recovery_key(ks.account_id)
+                    .map_err(crate::keystore::ceremony_failure)?;
+            }
+            let normalized = engram_core::wrapper::normalize_code(code)
+                .map_err(|error| ("rotation_failed".into(), format!("{error:?}")))?;
+            store
+                .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                    account_id: ks.account_id,
+                    code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+                    key_epoch: wal.new_epoch,
+                    derivation_seed: Some(wal.derivation_seed),
+                    reset_record: None,
+                    rekey_record: None,
+                })
+                .map_err(store_error)?;
+        } else {
+            store
+                .clear_superseded_recovery_code(ks.account_id)
+                .map_err(store_error)?;
+        }
         if wal.state != engram_store::RotationWalState::Applied {
-            crate::backup_app::record_recovery_code(store, ks.account_id)?;
+            if material.code.is_some() {
+                crate::backup_app::record_recovery_code(store, ks.account_id)?;
+            }
             store
                 .advance_rotation_wal(wal.derivation_seed, engram_store::RotationWalState::Applied)
                 .map_err(store_error)?;
@@ -699,15 +814,18 @@ impl EngramState {
             device_name::publish(target, kf, &current);
         }
 
-        Ok(json!({
+        let mut reply = json!({
             "revoked": true,
             "rotation": "landed",
             "keyEpoch": wal.new_epoch,
-            "recoveryCode": material.code.as_str(),
-            "complete": false,
-            "recoveryConfirmationRequired": true,
-            "detail": "type the recovery code again with engram.recovery_confirm before treating rotation as complete",
-        }))
+            "complete": material.code.is_none(),
+        });
+        if let Some(code) = &material.code {
+            reply["recoveryCode"] = json!(code.as_str());
+            reply["recoveryConfirmationRequired"] = json!(true);
+            reply["detail"] = json!("type the recovery code again with engram.recovery_confirm before treating rotation as complete");
+        }
+        Ok(reply)
     }
 
     pub(crate) fn recovery_confirm(

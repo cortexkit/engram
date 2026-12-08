@@ -176,15 +176,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     )
     .await;
     assert_eq!(enrolled["result"]["account"], hex(&account_id));
-    let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-    rpc(
-        &mut consumer,
-        route,
-        11,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": recovery_code }),
-    )
-    .await;
+    crate::support::assert_vault_enrolled(&enrolled);
 
     let source = daemon.temp_dir.join("source");
     std::fs::create_dir_all(source.join("tree")).unwrap();
@@ -593,15 +585,7 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
             }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir_all(&source).unwrap();
@@ -801,15 +785,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
             }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir_all(&source).unwrap();
@@ -1206,15 +1182,7 @@ fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
             json!({"accountJwt": jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024}),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let data_home = daemon.temp_dir.join("data/cortexkit");
         let xmod = data_home.join("xmod");
@@ -1542,15 +1510,7 @@ async fn enroll_with_many_object_fixture(
         }),
     )
     .await;
-    let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-    rpc(
-        consumer,
-        route,
-        81,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": recovery_code }),
-    )
-    .await;
+    crate::support::assert_vault_enrolled(&enrolled);
     let source = temp_dir.join("resume-source");
     let mut entries = Vec::with_capacity(MANY_OBJECT_FILES);
     for index in 0..MANY_OBJECT_FILES {
@@ -2441,15 +2401,7 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
         }),
     )
     .await;
-    let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-    rpc(
-        &mut consumer,
-        route,
-        11,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": recovery_code }),
-    )
-    .await;
+    crate::support::assert_vault_enrolled(&enrolled);
 
     let source = daemon.temp_dir.join("publish-health-src");
     std::fs::create_dir_all(source.join("tree")).unwrap();
@@ -2642,15 +2594,7 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
             }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            serde_json::json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let source = daemon.temp_dir.join("oversized-declaration-src");
         std::fs::create_dir_all(source.join("tree")).unwrap();
@@ -2788,15 +2732,7 @@ fn the_v3_commit_log_line_carries_measured_requests_pages_and_uploaded_bytes() {
             }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            serde_json::json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let source = daemon.temp_dir.join("commit-timing-src");
         std::fs::create_dir_all(source.join("tree")).unwrap();
@@ -2903,15 +2839,7 @@ fn a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud() {
             }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            21,
-            "engram.recovery_confirm",
-            serde_json::json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         // Small cold files, small hot files, medium files, empty files and one
         // file too large to pack.
@@ -3106,15 +3034,7 @@ fn second_device_enrollment(complete: bool) {
             }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            serde_json::json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let (descriptor, source) = joined_export::catalog_fixture(&daemon.temp_dir);
         let published = rpc(
             &mut consumer,
@@ -3308,9 +3228,8 @@ fn second_device_enrollment(complete: bool) {
 /// for byte.
 const RECOVERY_NOTES: &[u8] = b"total-loss recovery fixture\n";
 
-/// Enroll device A, confirm its recovery code, and publish one generation so
-/// the genesis record and the generation exist on the Worker. Returns A's
-/// recovery code and its keystore.
+/// Stage a legacy enrollment and publish one generation. Returns the code and
+/// keystore for recovering with the old backup code.
 async fn enroll_and_publish_for_recovery(
     consumer: &mut tokio::net::TcpStream,
     route: (u16, u32),
@@ -3318,29 +3237,8 @@ async fn enroll_and_publish_for_recovery(
     worker_url: &str,
     account_jwt: &str,
 ) -> (String, Value) {
-    let enrolled = rpc(
-        consumer,
-        route,
-        10,
-        "engram.enroll",
-        serde_json::json!({
-            "accountJwt": account_jwt,
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
-        }),
-    )
-    .await;
-    let recovery_code = enrolled["result"]["recoveryCode"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    rpc(
-        consumer,
-        route,
-        11,
-        "engram.recovery_confirm",
-        serde_json::json!({ "recoveryCode": recovery_code }),
-    )
-    .await;
+    let recovery_code =
+        support::stage_legacy_cloud_enrollment(temp_dir, account_jwt, 96_u64 * 1024 * 1024 * 1024);
     let source = temp_dir.join("recovery-src");
     std::fs::create_dir_all(source.join("tree")).unwrap();
     std::fs::write(source.join("tree/notes.txt"), RECOVERY_NOTES).unwrap();
@@ -4396,6 +4294,7 @@ fn revoking_a_lost_device_after_recovery_rotates_the_account_on_the_real_worker(
             serde_json::json!({ "enrolledDevices": 2, "onlyDevice": false, "controlSeq": 2 }),
         );
 
+        b.vault.state().no_recovery_key = true;
         let revoked = rpc(
             &mut consumer,
             route,
@@ -4537,6 +4436,7 @@ fn a_revocation_interrupted_after_the_key_rotation_landed_resumes_on_the_real_wo
         let a_seed = bytes::<32>(&device_a, "device_seed");
 
         let (b, b_module, mut consumer, route) = open_engram_route_with_storage().await;
+        b.vault.state().no_recovery_key = true;
         recover_on_fresh_machine(
             &mut consumer,
             route,
@@ -5048,9 +4948,7 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
         let enrolled = rpc(&mut consumer, route, 26, "engram.enroll", json!({
             "accountJwt":account_jwt, "quotaBytes":quota,
         })).await;
-        rpc(&mut consumer, route, 27, "engram.recovery_confirm", json!({
-            "recoveryCode":enrolled["result"]["recoveryCode"],
-        })).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let refused = rpc_error(&mut consumer, route, 28, "backup.run", json!({
             "descriptorPath":daemon.temp_dir.join("recovery-catalog.json"),
             "sourceRoot":source, "workerUrl":worker_url, "accountJwt":account_jwt,
@@ -5136,15 +5034,7 @@ fn a_mostly_reused_generation_publishes_under_a_quota_its_whole_closure_exceeds(
             json!({ "accountJwt": account_jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024 }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let source = daemon.temp_dir.join("quota-src");
         std::fs::create_dir_all(source.join("tree")).unwrap();
@@ -6216,7 +6106,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
     runtime.block_on(async {
         let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
         let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":96_u64*1024*1024*1024})).await;
-        rpc(&mut consumer, route, 11, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]})).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("data/cortexkit/reuseproof");
         std::fs::create_dir_all(source.join("files")).unwrap();
         let original = vec![0x31; 90_000];
@@ -6406,9 +6296,7 @@ fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect()
         let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({
             "accountJwt": jwt, "quotaBytes": 1024_u64 * 1024 * 1024
         })).await;
-        rpc(&mut consumer, route, 11, "engram.recovery_confirm", json!({
-            "recoveryCode": enrolled["result"]["recoveryCode"]
-        })).await;
+        crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("offline-capture-source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
         std::fs::write(source.join("tree/data.bin"), vec![0x31; 96_000]).unwrap();
@@ -6664,15 +6552,7 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
             }),
         )
         .await;
-        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
-        rpc(
-            &mut consumer,
-            route,
-            11,
-            "engram.recovery_confirm",
-            json!({ "recoveryCode": recovery_code }),
-        )
-        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
 
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
