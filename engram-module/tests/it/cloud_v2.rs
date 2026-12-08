@@ -6377,7 +6377,8 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         let target = daemon.temp_dir.join("repaired-restore");
         rpc(&mut consumer, route,17,"restore.run",json!({"generation":c,"targetRoot":target,"workerUrl":proxy.url(),"accountJwt":jwt})).await;
         assert_eq!(std::fs::read(target.join("reuseproof_files/payload")).unwrap(),original);
-        assert_eq!(std::fs::read(target.join("reuseproof_pages/reuseproof/pages")).unwrap(),expected_db);
+        // A database entry restores under its catalog file name (`pages.db`).
+        assert_eq!(std::fs::read(target.join("reuseproof_pages/pages.db")).unwrap(),expected_db);
     });
 }
 
