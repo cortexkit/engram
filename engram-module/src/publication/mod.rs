@@ -778,8 +778,8 @@ impl EngramState {
             .map_err(|error| {
                 if error.is_purge_followup_pending() {
                     cloud_route_error(error)
-                } else if cloud::credit_refusal(&error).is_some() {
-                    (backup_app::credit::REFUSAL.into(), backup_app::credit::ENABLE_SENTENCE.into())
+                } else if let Some(credit) = cloud::credit_refusal(&error) {
+                    (backup_app::credit::REFUSAL.into(), credit.enable_sentence().into())
                 } else if matches!(&error, cloud::CloudError::Rejected(503, body) if cloud::typed_refusal_code(body).as_deref() == Some("unavailable")) {
                     (backup_app::credit::CHECK_UNAVAILABLE.into(), "Cloud backup credit could not be checked. Try again shortly.".into())
                 } else {

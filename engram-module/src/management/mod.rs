@@ -556,10 +556,14 @@ pub(crate) async fn handle_management_request(
         ))
     };
     if let Err((code, message)) = &result {
-        if backup_app_read {
+        if code == backup_app::credit::REFUSAL || backup_app_read {
             let mut error =
                 serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
-            error["detail"] = json!({});
+            error["detail"] = if code == backup_app::credit::REFUSAL {
+                backup_app::credit::enable_refusal_detail(message)
+            } else {
+                json!({})
+            };
             return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
         }
     }

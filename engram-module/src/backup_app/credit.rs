@@ -10,7 +10,21 @@ pub(crate) const CHECK_UNAVAILABLE: &str = "credit_state_unavailable";
 pub(crate) const PAUSED: &str = "out_of_credit";
 pub(crate) const ENABLE_SENTENCE: &str =
     "Add credit to your CortexKit account to turn on cloud backup.";
+const NEVER_FUNDED_ENABLE: &str =
+    "Your CortexKit account has no credit yet. Add credit to turn on cloud backup.";
+const NEVER_FUNDED_PAUSE: &str =
+    "Your CortexKit account has no credit yet. Add credit to start backing up.";
 const RETRY: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) fn enable_refusal_detail(message: &str) -> Value {
+    // The management dispatcher carries a code and message internally. Use
+    // the same sentence as the typed credit refusal to restore its detail.
+    if message == NEVER_FUNDED_ENABLE {
+        json!({"neverFunded": true})
+    } else {
+        json!({})
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +49,8 @@ pub(crate) struct Status {
     delete_after_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deleted_for_credit_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    never_funded: Option<bool>,
 }
 
 impl Status {
@@ -58,6 +74,8 @@ pub(crate) fn completed_deletion(state: &Value) -> Option<u64> {
 pub(crate) struct Exhausted {
     since_ms: Option<u64>,
     delete_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    never_funded: Option<bool>,
 }
 
 impl Exhausted {
@@ -79,7 +97,19 @@ impl Exhausted {
     }
 
     pub(crate) fn sentence(self) -> String {
-        pause_sentence(self.delete_after_ms)
+        if self.never_funded == Some(true) {
+            NEVER_FUNDED_PAUSE.into()
+        } else {
+            pause_sentence(self.delete_after_ms)
+        }
+    }
+
+    pub(crate) fn enable_sentence(self) -> &'static str {
+        if self.never_funded == Some(true) {
+            NEVER_FUNDED_ENABLE
+        } else {
+            ENABLE_SENTENCE
+        }
     }
 
     pub(crate) fn grace_expired(self, now_ms: u64) -> bool {
@@ -108,10 +138,19 @@ pub(crate) struct Reading {
 
 impl Reading {
     pub(crate) fn notice(self) -> Option<String> {
-        if let Some(at) = self.deleted {
+        if self.status.exhausted() && self.status.never_funded == Some(true) {
+            Some(NEVER_FUNDED_PAUSE.into())
+        } else if let Some(at) = self.deleted {
             Some(format!("Your cloud backups were deleted on {} because your account ran out of credit. Add credit to start backing up again.", local_date(Some(at))))
         } else if self.status.exhausted() {
-            Some(pause_sentence(self.status.delete_after_ms))
+            Some(
+                Exhausted {
+                    since_ms: self.status.since_ms,
+                    delete_after_ms: self.status.delete_after_ms,
+                    never_funded: self.status.never_funded,
+                }
+                .sentence(),
+            )
         } else {
             None
         }
@@ -179,6 +218,7 @@ impl Tracker {
                     state: State::OutOfCredit,
                     since_ms: detail.since_ms,
                     delete_after_ms: detail.delete_after_ms,
+                    never_funded: detail.never_funded,
                     deleted_for_credit_at_ms: reading
                         .and_then(|prior| prior.status.deleted_for_credit_at_ms),
                 },

@@ -330,6 +330,10 @@ The named `USAGE_INGEST.creditState(accountId)` RPC uses the same ULID as the
 usage batch. The Worker reads it directly at enrollment, when refusing new
 upload permission (at most once a minute per account), and before starting a
 credit wipe. No credit data is added to usage requests.
+The recorded [credit reply fixtures](tests/fixtures/usage-credit-vectors-v1/)
+exercise both surfaces. A version-zero exhausted prepaid account has never
+had a balance row; the Worker adds `neverFunded: true` to its status and
+credit-exhaustion refusal detail.
 
 ## Account storage snapshots
 

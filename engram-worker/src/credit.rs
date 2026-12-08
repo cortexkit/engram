@@ -54,12 +54,21 @@ impl Credit {
         self.mode == Mode::Prepaid && self.state == State::OutOfCredit
     }
 
+    fn never_funded(&self) -> bool {
+        // The account service uses zero for an exhausted prepaid account
+        // that has no balance row, before any grant or spend is recorded.
+        self.exhausted() && self.version == 0
+    }
+
     pub(crate) fn refusal(&self) -> Result<Response> {
-        Ok(Response::from_json(&serde_json::json!({
+        let mut body = serde_json::json!({
             "code": "credit_exhausted",
             "detail": {"sinceMs": self.since_ms, "deleteAfterMs": self.delete_after_ms},
-        }))?
-        .with_status(402))
+        });
+        if self.never_funded() {
+            body["detail"]["neverFunded"] = true.into();
+        }
+        Ok(Response::from_json(&body)?.with_status(402))
     }
 }
 
@@ -177,6 +186,9 @@ pub(crate) fn status<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<serde_json::V
     });
     if let Some(at) = stored.deleted_at_ms {
         value["deletedForCreditAtMs"] = at.into();
+    }
+    if credit.never_funded() {
+        value["neverFunded"] = true.into();
     }
     Ok(Some(value))
 }

@@ -1,6 +1,7 @@
 use super::*;
 use engram_core::cloud::v3::{publish_wire, session::Hex};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 const QUOTA: u64 = 1_000_000;
 const CLOCK: &str = "x-engram-test-now-ms";
@@ -13,7 +14,7 @@ pub(super) fn trials() -> Vec<Trial> {
             false,
         ),
         (
-            "credit_genesis_checks_the_three_states_and_failed_reads",
+            "credit_genesis_and_hourly_ingest_match_recorded_ledger_replies",
             genesis,
             true,
         ),
@@ -50,12 +51,28 @@ pub(super) fn trials() -> Vec<Trial> {
     .collect()
 }
 
-fn good(mode: &str, version: u64) -> Value {
-    json!({"mode":mode,"state":"ok","since_ms":null,"delete_after_ms":null,"version":version})
+fn vectors() -> &'static Value {
+    static VECTORS: OnceLock<Value> = OnceLock::new();
+    VECTORS.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../fixtures/usage-credit-vectors-v1/samples.json"
+        ))
+        .expect("parse the recorded credit replies")
+    })
+}
+
+fn good(version: u64) -> Value {
+    let mut credit = vectors()["prepaid_ok"]["creditState"]["credit"].clone();
+    credit["version"] = version.into();
+    credit
 }
 
 fn exhausted(since: u64, expiry: u64, version: u64) -> Value {
-    json!({"mode":"prepaid","state":"out_of_credit","since_ms":since,"delete_after_ms":expiry,"version":version})
+    let mut credit = vectors()["prepaid_out_of_credit"]["creditState"]["credit"].clone();
+    credit["since_ms"] = since.into();
+    credit["delete_after_ms"] = expiry.into();
+    credit["version"] = version.into();
+    credit
 }
 
 fn rules(h: &WorkerHarness, marker: u8, body: Value) -> Result<(), String> {
@@ -82,7 +99,7 @@ fn reads(a: &Account) -> Result<u64, String> {
 }
 
 fn setup(h: &WorkerHarness, marker: u8) -> Result<Account, String> {
-    rules(h, marker, json!({"credit":good("prepaid", 1)}))?;
+    rules(h, marker, json!({"credit":good(1)}))?;
     Account::create(h, marker, QUOTA)
 }
 
@@ -119,11 +136,7 @@ fn publish(
 
 fn switch_off(h: &WorkerHarness) -> Result<(), String> {
     let now = now_ms();
-    rules(
-        h,
-        0x64,
-        json!({"credit":exhausted(now, now + 3 * HOUR_MS, 1)}),
-    )?;
+    rules(h, 0x64, json!({"creditSample":vectors()["prepaid_no_row"]}))?;
     let a = Account::create(h, 0x64, QUOTA)?;
     drain_usage(&a, hour_of(now) + 2 * HOUR_MS + 60_000)?;
     assert_response(&reserve(&a, 1, now)?, 200, "ship with credit switched off")?;
@@ -136,25 +149,73 @@ fn switch_off(h: &WorkerHarness) -> Result<(), String> {
 }
 
 fn genesis(h: &WorkerHarness) -> Result<(), String> {
-    let now = now_ms();
-    for (marker, mode) in [(0x65, "not_billed"), (0x66, "prepaid")] {
-        rules(h, marker, json!({"credit":good(mode, 1)}))?;
-        let a = Account::create(h, marker, QUOTA)?;
-        assert_equal(reads(&a)?, 1, "genesis reads the ledger")?;
+    for (marker, name, can_enable) in [
+        (0x65, "billing_off_no_row", true),
+        (0x66, "prepaid_no_row", false),
+        (0x67, "prepaid_ok", true),
+        (0x68, "prepaid_out_of_credit", false),
+        (0x69, "not_billed_with_spending", true),
+    ] {
+        let sample = &vectors()[name];
+        let never_funded = name == "prepaid_no_row";
+        rules(h, marker, json!({"creditSample":sample}))?;
+        let creation = Account::create(h, marker, QUOTA);
+        let a = if can_enable {
+            creation?
+        } else {
+            let Err(error) = creation else {
+                return Err(format!("{name} incorrectly enabled backups"));
+            };
+            let refusal = &sample["creditState"]["credit"];
+            if !error.contains("got 402")
+                || !error.contains("credit_exhausted")
+                || !error.contains(&format!("\"sinceMs\":{}", refusal["since_ms"]))
+                || !error.contains(&format!("\"deleteAfterMs\":{}", refusal["delete_after_ms"]))
+                || error.contains("\"neverFunded\":true") != never_funded
+            {
+                return Err(format!(
+                    "{name} did not return the recorded grace dates: {error}"
+                ));
+            }
+            // An enrolled account can run out of credit later. Feed that case
+            // through the hourly ingest independently of the genesis refusal.
+            rules(h, marker, json!({"creditSample":vectors()["prepaid_ok"]}))?;
+            let a = Account::create(h, marker, QUOTA)?;
+            rules(h, marker, json!({"creditSample":sample}))?;
+            a
+        };
+        assert_equal(
+            reads(&a)?,
+            if can_enable { 1 } else { 2 },
+            "direct reads at genesis",
+        )?;
         assert_equal(
             a.client.state(a.id)?.json()?.get("credit"),
             None,
             "no stored state at genesis",
         )?;
+        let now = now_ms();
+        drain_usage(&a, hour_of(now) + 2 * HOUR_MS + 60_000)?;
+        let recorded = &sample["ingest"]["credit"];
+        let mut expected = json!({
+            "mode":recorded["mode"], "state":recorded["state"],
+            "sinceMs":recorded["since_ms"], "deleteAfterMs":recorded["delete_after_ms"],
+        });
+        if never_funded {
+            expected["neverFunded"] = true.into();
+        }
+        assert_equal(credit_status(&a)?, expected, name)?;
+        let reservation = reserve(&a, 1, now)?;
+        assert_response(&reservation, if can_enable { 200 } else { 402 }, name)?;
+        assert_equal(
+            reservation.json()?["detail"].get("neverFunded").cloned(),
+            never_funded.then_some(json!(true)),
+            name,
+        )?;
     }
     for (marker, body, expected) in [
         (
-            0x67,
-            json!({"credit":exhausted(now, now + HOUR_MS, 1)}),
-            "credit_exhausted",
-        ),
-        (
-            0x68,
+            0x70,
             json!({"creditReadError":{"status":409,"code":"account_not_active"}}),
             "unavailable",
         ),
@@ -192,7 +253,7 @@ fn pause(h: &WorkerHarness) -> Result<(), String> {
     assert_equal(credit_status(&a)?, expected.clone(), "stored credit status")?;
 
     // Both an older hourly observation and an older read must leave version 5 in place.
-    rules(h, 0x69, json!({"credit":good("prepaid", 4)}))?;
+    rules(h, 0x69, json!({"credit":good(4)}))?;
     drain_usage(&a, first_drain + HOUR_MS)?;
     assert_equal(credit_status(&a)?, expected, "ignore stale ingest credit")?;
     let now = since + 1_000;
@@ -248,7 +309,7 @@ fn pause(h: &WorkerHarness) -> Result<(), String> {
         "can restore while out of credit",
     )?;
 
-    rules(h, 0x69, json!({"credit":good("prepaid", 6)}))?;
+    rules(h, 0x69, json!({"credit":good(6)}))?;
     assert_response(
         &reserve(&a, 1, now + 59_999)?,
         402,
@@ -340,7 +401,7 @@ fn deletion(h: &WorkerHarness) -> Result<(), String> {
         wait_for(&a, "credit read waiting on the ledger", |a| {
             Ok(reads(a)? > before)
         })?;
-        rules(h, 0x70, json!({"credit":good("prepaid", 4)}))?;
+        rules(h, 0x70, json!({"credit":good(4)}))?;
         assert_equal(
             alarm.join().map_err(|_| "alarm test thread panicked")??,
             false,

@@ -910,7 +910,8 @@ fn backup_app_contract_samples_match_production_replies() {
             return;
         }
     };
-    let worker = WorkerHarness::start(runtime, &[]).unwrap();
+    let worker = WorkerHarness::start(runtime.clone(), &[]).unwrap();
+    let worker_runtime = runtime;
     let account = [0x19; 16];
     let client = worker.client_for_account(account).unwrap();
     let jwt = client.account_jwt();
@@ -1011,6 +1012,7 @@ fn backup_app_contract_samples_match_production_replies() {
     ));
     runtime.block_on(quota_replies(&mut route, &mut samples));
     runtime.block_on(credit_replies(&mut route, &mut samples, account));
+    credit_enable_replies(worker_runtime, &runtime, &mut samples, &params);
     drop(route);
     fs::remove_dir_all(&path).unwrap();
     samples.check(&v3);
@@ -1037,6 +1039,11 @@ async fn credit_replies(route: &mut Route, samples: &mut Samples<'_>, account: [
             "out_of_credit",
         ),
         (
+            "overview-never-funded",
+            json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":since,"deleteAfterMs":at,"neverFunded":true}}),
+            "out_of_credit",
+        ),
+        (
             "overview-deleted-for-credit",
             json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":since,"deleteAfterMs":at,"deletedForCreditAtMs":at},"v3":{},"calling_device_head":null}),
             "out_of_credit",
@@ -1052,6 +1059,77 @@ async fn credit_replies(route: &mut Route, samples: &mut Samples<'_>, account: [
             .await;
         assert_eq!(reply["result"]["credit"], state["credit"]);
         assert_eq!(reply["result"]["state"], expected, "{reply}");
+    }
+}
+
+fn credit_enable_replies(
+    worker_runtime: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+    samples: &mut Samples<'_>,
+    source: &Value,
+) {
+    let worker = WorkerHarness::start_with_credit(worker_runtime, &[]).unwrap();
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../engram-worker/tests/fixtures/usage-credit-vectors-v1/samples.json"
+    ))
+    .unwrap();
+    for (marker, case, name, message) in [
+        (
+            0x1a,
+            "prepaid_no_row",
+            "enable-never-funded",
+            "Your CortexKit account has no credit yet. Add credit to turn on cloud backup.",
+        ),
+        (
+            0x1b,
+            "prepaid_out_of_credit",
+            "enable-out-of-credit",
+            "Add credit to your CortexKit account to turn on cloud backup.",
+        ),
+    ] {
+        let account = [marker; 16];
+        let client = worker.client_for_account(account).unwrap();
+        let controls = client
+            .post_v2(
+                account,
+                "test-usage",
+                &json!({"op":"stub","path":"/__stub/rules","body":{
+                    "account": engram_core::ulid::encode(account), "creditSample": vectors[case]
+                }}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        engram_worker_harness::assert_response(&controls, 200, "set ledger credit recording")
+            .unwrap();
+
+        let (path, state) = test_support::ceremony_test_state();
+        state.settings.test_worker_url(&worker.base_url());
+        let jwt = client.account_jwt();
+        let enrolled = state
+            .enroll(&json!({"accountJwt":jwt,"quotaBytes":1_000_000_000}))
+            .unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode":enrolled["recoveryCode"]}))
+            .unwrap();
+        let mut params = source.clone();
+        params["workerUrl"] = worker.base_url().into();
+        params["accountJwt"] = jwt.into();
+        let mut route = Route::new(state);
+        let reply = runtime.block_on(route.call(
+            samples,
+            name,
+            "backup.run",
+            params,
+            Some("credit_exhausted"),
+        ));
+        assert_eq!(reply["message"], message);
+        if case == "prepaid_no_row" {
+            assert_eq!(reply["detail"], json!({"neverFunded":true}));
+        } else {
+            assert_eq!(reply["detail"], json!({}));
+        }
+        drop(route);
+        fs::remove_dir_all(path).unwrap();
     }
 }
 

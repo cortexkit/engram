@@ -281,6 +281,40 @@ fn credit_deletion_health_notice_survives_topup_until_publish() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn credit_never_funded_is_not_described_as_running_out() {
+    let _kdf = kdf();
+    let (path, state, account) = overview_fixture(None);
+    state.settings.test_worker_url("http://unused");
+    let at = credit_date();
+    let refusal = json!({"code":"credit_exhausted","detail":{"sinceMs":at-DAY,"deleteAfterMs":at,"neverFunded":true}});
+    let detail = credit::Exhausted::parse(402, &refusal.to_string()).unwrap();
+    assert_eq!(
+        detail.enable_sentence(),
+        "Your CortexKit account has no credit yet. Add credit to turn on cloud backup."
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&detail.body()).unwrap(),
+        refusal
+    );
+
+    let sentence = "Your CortexKit account has no credit yet. Add credit to start backing up.";
+    state
+        .backup_usage_cache
+        .credit
+        .refused(account, std::time::Instant::now(), detail);
+    assert_eq!(state.health_report().1, sentence);
+    assert_eq!(read_overview(&state)["sentence"], sentence);
+
+    // An overview refresh can learn the same distinction before an upload.
+    state.backup_usage_cache.credit.observe(account, &json!({"credit":{"mode":"prepaid","state":"out_of_credit","sinceMs":at-DAY,"deleteAfterMs":at,"neverFunded":true}}));
+    let overview = read_overview(&state);
+    assert_eq!(overview["credit"]["neverFunded"], true);
+    assert_eq!(overview["sentence"], sentence);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn pause(state: &EngramState, account: [u8; 16]) {
     state
         .store

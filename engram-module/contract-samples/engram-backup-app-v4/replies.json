@@ -313,6 +313,26 @@
         "message": "delete_not_supported_by_all_computers"
       }
     },
+    "enable-never-funded": {
+      "frame": "error",
+      "method": "backup.run",
+      "reply": {
+        "code": "credit_exhausted",
+        "detail": {
+          "neverFunded": true
+        },
+        "message": "Your CortexKit account has no credit yet. Add credit to turn on cloud backup."
+      }
+    },
+    "enable-out-of-credit": {
+      "frame": "error",
+      "method": "backup.run",
+      "reply": {
+        "code": "credit_exhausted",
+        "detail": {},
+        "message": "Add credit to your CortexKit account to turn on cloud backup."
+      }
+    },
     "export-cancel": {
       "frame": "response",
       "method": "export.cancel",
@@ -500,6 +520,31 @@
             "setAt": 1799999940000
           },
           "sentence": "Your cloud backups were deleted on 2030-02-20 because your account ran out of credit. Add credit to start backing up again.",
+          "state": "out_of_credit",
+          "usedBytes": 25032
+        }
+      }
+    },
+    "overview-never-funded": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "out_of_credit",
+          "credit": {
+            "deleteAfterMs": 1897819200000,
+            "mode": "prepaid",
+            "neverFunded": true,
+            "sinceMs": 1895227200000,
+            "state": "out_of_credit"
+          },
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryCode": {
+            "set": true,
+            "setAt": 1799999940000
+          },
+          "sentence": "Your CortexKit account has no credit yet. Add credit to start backing up.",
           "state": "out_of_credit",
           "usedBytes": 25032
         }

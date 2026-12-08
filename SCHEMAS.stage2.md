@@ -602,9 +602,14 @@ action result.
   ten minutes old can be reused. `progress` is present while backing up;
   `recoveryCode` has the same shape as in `backup.status`.
   `credit` mirrors account status when present: `{mode, state, sinceMs,
-  deleteAfterMs, deletedForCreditAtMs?}`. `mode` is `not_billed` or `prepaid`;
+  deleteAfterMs, deletedForCreditAtMs?, neverFunded?}`. `mode` is `not_billed` or `prepaid`;
   its `state` is `ok` or `out_of_credit`. The grace period dates are integer
   milliseconds or `null` (both `null` when state is `ok`).
+  `neverFunded: true` appears only for exhausted prepaid accounts that have
+  never had credit. Their overview and health say “Your CortexKit account has
+  no credit yet. Add credit to start backing up.” Enabling cloud backup then
+  refuses `credit_exhausted` with “Your CortexKit account has no credit yet.
+  Add credit to turn on cloud backup.” Other credit-exhaustion replies omit the marker.
 - **`backup.overview_watch {}`** uses a management subscription like
   `session.offsets_watch`. The first `StreamData` body is the current overview
   object without a `result` wrapper; further events send the changed object.

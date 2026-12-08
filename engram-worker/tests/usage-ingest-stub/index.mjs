@@ -36,6 +36,7 @@
 //            `batchStatus`/`batchCode` refuse the whole batch with that status.
 //            `credit` sets the credit returned by both ingest and creditState;
 //            `creditReadError` overrides just the direct read response.
+//            `creditSample` replays a recorded ingest body and creditState reply.
 //   received returns every batch this account's events arrived in
 //   reset    forgets this account's batches, rules and ledger
 
@@ -229,6 +230,7 @@ async function handle(request) {
   if (batch.watermarkThroughHour && !HOUR_RE.test(batch.watermarkThroughHour)) {
     return json({ error: "malformed watermark", code: "bad_request" }, 400);
   }
+  if (rules.creditSample) return json(rules.creditSample.ingest);
   const reply = { outcomes: batch.events.map(outcomeFor) };
   if (rules.credit !== undefined) reply.credit = rules.credit;
   if (batch.watermarkThroughHour) {
@@ -263,6 +265,7 @@ export class EngramUsageIngest extends WorkerEntrypoint {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     const rules = rulesFor(accountId);
     if (rules.creditReadError) return { ok: false, ...rules.creditReadError };
+    if (rules.creditSample) return rules.creditSample.creditState;
     if (rules.credit === undefined) return { ok: false, status: 409, code: "account_not_active" };
     return { ok: true, credit: rules.credit };
   }

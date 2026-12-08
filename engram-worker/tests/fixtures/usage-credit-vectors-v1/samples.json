@@ -1,0 +1,135 @@
+{
+  "billing_off_no_row": {
+    "ingest": {
+      "outcomes": [],
+      "watermark": {
+        "outcome": "applied",
+        "stored": "2026-07-20T10:00:00Z"
+      },
+      "credit": {
+        "mode": "not_billed",
+        "state": "ok",
+        "since_ms": null,
+        "delete_after_ms": null,
+        "version": 0
+      }
+    },
+    "creditState": {
+      "ok": true,
+      "credit": {
+        "mode": "not_billed",
+        "state": "ok",
+        "since_ms": null,
+        "delete_after_ms": null,
+        "version": 0
+      }
+    }
+  },
+  "prepaid_no_row": {
+    "ingest": {
+      "outcomes": [],
+      "watermark": {
+        "outcome": "applied",
+        "stored": "2026-07-20T10:00:00Z"
+      },
+      "credit": {
+        "mode": "prepaid",
+        "state": "out_of_credit",
+        "since_ms": 4102444800000,
+        "delete_after_ms": 4105036800000,
+        "version": 0
+      }
+    },
+    "creditState": {
+      "ok": true,
+      "credit": {
+        "mode": "prepaid",
+        "state": "out_of_credit",
+        "since_ms": 4102444800000,
+        "delete_after_ms": 4105036800000,
+        "version": 0
+      }
+    }
+  },
+  "prepaid_ok": {
+    "ingest": {
+      "outcomes": [
+        {
+          "factId": "engram:r2_class_a_ops:00000000000000000000000003:2026-07-20T10",
+          "outcome": "accepted"
+        }
+      ],
+      "credit": {
+        "mode": "prepaid",
+        "state": "ok",
+        "since_ms": null,
+        "delete_after_ms": null,
+        "version": 2
+      }
+    },
+    "creditState": {
+      "ok": true,
+      "credit": {
+        "mode": "prepaid",
+        "state": "ok",
+        "since_ms": null,
+        "delete_after_ms": null,
+        "version": 2
+      }
+    }
+  },
+  "prepaid_out_of_credit": {
+    "ingest": {
+      "outcomes": [
+        {
+          "factId": "engram:r2_class_a_ops:00000000000000000000000004:2026-07-20T10",
+          "outcome": "accepted"
+        }
+      ],
+      "credit": {
+        "mode": "prepaid",
+        "state": "out_of_credit",
+        "since_ms": 4102444800000,
+        "delete_after_ms": 4105036800000,
+        "version": 1
+      }
+    },
+    "creditState": {
+      "ok": true,
+      "credit": {
+        "mode": "prepaid",
+        "state": "out_of_credit",
+        "since_ms": 4102444800000,
+        "delete_after_ms": 4105036800000,
+        "version": 1
+      }
+    }
+  },
+  "not_billed_with_spending": {
+    "ingest": {
+      "outcomes": [
+        {
+          "factId": "engram:r2_class_a_ops:00000000000000000000000005:2026-07-20T10",
+          "outcome": "accepted"
+        }
+      ],
+      "credit": {
+        "mode": "not_billed",
+        "state": "ok",
+        "since_ms": null,
+        "delete_after_ms": null,
+        "version": 1
+      }
+    },
+    "creditState": {
+      "ok": true,
+      "credit": {
+        "mode": "not_billed",
+        "state": "ok",
+        "since_ms": null,
+        "delete_after_ms": null,
+        "version": 1
+      }
+    }
+  }
+}
