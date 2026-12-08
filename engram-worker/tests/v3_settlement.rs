@@ -253,6 +253,21 @@ impl Account {
     fn registers(&mut self) -> Vec<u64> {
         self.sql("SELECT used_bytes,unspent_allotment,claimed_bytes,pending_claim_bytes,abandoned_kept_bytes,deleting_bytes,uploaded_bytes,wrapper_bytes FROM v2_registers")[0].iter().map(|s|s.parse().unwrap()).collect()
     }
+    fn usage(&self) -> [u64; 4] {
+        let value = self.sweep_fixture(json!({"action":"usage"}));
+        [
+            "r2_class_a_ops",
+            "r2_class_b_ops",
+            "worker_requests",
+            "do_requests",
+        ]
+        .map(|key| value[key].as_u64().unwrap())
+    }
+    fn usage_since(&self, before: [u64; 4]) -> [u64; 4] {
+        let after = self.usage();
+        // The first usage probe itself is a forwarded request.
+        std::array::from_fn(|i| after[i] - before[i] - u64::from(i >= 2))
+    }
     fn sweep_fixture(&self, data: Value) -> Value {
         self.hook(json!({"operation":"sweep_fixture","data":data}))
     }
@@ -1046,6 +1061,79 @@ fn wrapper_bind_charges_family_registers_atomically() {
         .unwrap();
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(a.registers(), bound);
+}
+
+#[test]
+fn backup_upload_operations_are_charged_at_commit_not_preflight() {
+    let a = Account::new();
+    a.pause_alarms();
+    let manifest = object(&a, 0x57, ObjectType::Manifest);
+    let chunk = object(&a, 0x58, ObjectType::Chunk);
+    a.reserve(11, 10_000, a.at + 60_000);
+    let claims = vec![manifest.0.clone(), chunk.0.clone()];
+
+    let before = a.usage();
+    let first = a.claim(11, claims.clone());
+    assert_eq!(a.usage_since(before), [0, 0, 1, 1], "initial claim");
+    let before = a.usage();
+    assert_eq!(a.claim(11, claims), first);
+    assert_eq!(a.usage_since(before), [0, 0, 1, 1], "claim replay");
+
+    let uploads = a.upload(11, &[manifest.clone(), chunk.clone()]);
+    let (begin, _) = a.stage(
+        11,
+        1,
+        manifest.0.object_id,
+        None,
+        vec![entry(0x90, 0, vec![chunk.0.object_id])],
+        uploads,
+    );
+    a.hook(json!({"operation":"crash_after","point":"MirrorPut"}));
+    let before = a.usage();
+    assert!(a.commit(&begin).status().is_server_error());
+    let [class_a, class_b, _, _] = a.usage_since(before);
+    assert!(class_a <= 1, "preflight must not charge either object PUT");
+    assert_eq!(class_b, 0, "preflight must not charge upload HEADs");
+
+    let before = a.usage();
+    success(a.commit(&begin));
+    // Two named uploads, plus the generation mirror PUT and the commit request.
+    assert_eq!(a.usage_since(before), [3, 2, 3, 1], "backup commit");
+    let before = a.usage();
+    success(a.commit(&begin));
+    assert_eq!(a.usage_since(before), [0, 0, 1, 1], "commit replay");
+}
+
+#[test]
+fn expired_backup_claim_can_be_reclaimed_and_billed_once() {
+    let mut a = Account::new();
+    a.pause_alarms();
+    let manifest = object(&a, 0x59, ObjectType::Manifest);
+    let expiry = a.at + 60_000;
+    a.reserve(11, 10_000, expiry);
+    let before = a.usage();
+    a.claim(11, vec![manifest.0.clone()]);
+    assert_eq!(a.usage_since(before), [0, 0, 1, 1], "abandoned claim");
+
+    a.clock(expiry + MAX_EDGE_UPLOAD_MS);
+    a.run("PublishExpiry");
+    let before = a.usage();
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 1);
+    let [class_a, class_b, _, _] = a.usage_since(before);
+    assert_eq!([class_a, class_b], [0, 1], "expiry settlement HEAD");
+    // When settlement finds no object, it refunds the claim but blocks reuse
+    // of the ID for 30 days in case a delayed PUT lands after the refund.
+    a.clock(a.at + 30 * 24 * 60 * 60 * 1000);
+    a.run("ResolveAbandoned");
+
+    a.reserve(12, 10_000, a.at + 60_000);
+    let before = a.usage();
+    let uploads = a.upload(12, std::slice::from_ref(&manifest));
+    assert_eq!(a.usage_since(before), [0, 0, 1, 1], "replacement claim");
+    let (begin, _) = a.stage(12, 1, manifest.0.object_id, None, vec![], uploads);
+    let before = a.usage();
+    success(a.commit(&begin));
+    assert_eq!(a.usage_since(before), [2, 1, 2, 1], "replacement commit");
 }
 
 #[test]

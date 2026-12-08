@@ -1,6 +1,6 @@
-//! Host tests of the account object's usage buffer (`src/usage_rows.rs`) and
-//! of the class A count taken from claim batches, over a real SQLite
-//! database. The ingest is simulated by building its outcome vector.
+//! Host tests of the account object's usage buffer (`src/usage_rows.rs`)
+//! over a real SQLite database. The ingest is simulated by building its
+//! outcome vector.
 
 use super::rows_sql;
 use super::sqlite::Sqlite;

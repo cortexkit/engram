@@ -575,7 +575,6 @@ fn mutate<B: SqlBackend>(
             };
             let mut batch_id = [0; 16];
             getrandom::getrandom(&mut batch_id).map_err(storage_error)?;
-            let upload_count = claims.len() as u64;
             let effects = decide::claim_admission(
                 store,
                 decide::ClaimRequest {
@@ -588,16 +587,6 @@ fn mutate<B: SqlBackend>(
                 now,
             )?;
             store.apply(&effects)?;
-            // Exact claim replays return no effects; charge admitted uploads
-            // once, in the transaction that creates their claim batch.
-            if !effects.is_empty() {
-                crate::rows_sql::usage_rows::record_counts(
-                    rows,
-                    crate::metering::MeterDelta::for_uploads(upload_count),
-                    now,
-                )
-                .map_err(storage_error)?;
-            }
             let b = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
             if b.state != BatchState::Open || b.expires_at <= now {
                 return Err(Refusal::ClaimExpired);

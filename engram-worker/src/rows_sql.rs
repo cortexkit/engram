@@ -168,10 +168,10 @@ pub struct UsageTally {
     /// A successful standalone renewal extends a device deadline without
     /// scheduling an alarm or recording durable usage.
     pub lease_renewal_only: AtomicBool,
-    /// Upload costs attributed at admission, not operations performed by this
+    /// Upload costs attributed at commit, not operations performed by this
     /// invocation. Runtime cost tests separate them from physical calls.
     #[cfg(feature = "test-hooks")]
-    pub prepaid_uploads: Mutex<metering::MeterDelta>,
+    pub named_uploads: Mutex<metering::MeterDelta>,
     pub restore_reads: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Rows read by write statements (`INSERT ... SELECT`, `UPDATE ...
     /// WHERE`). SQLite bills them; the route counters count only rows

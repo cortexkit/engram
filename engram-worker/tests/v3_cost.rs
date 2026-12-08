@@ -673,10 +673,10 @@ fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
                 .expect("physical edge HEAD/GET count") as i64,
         )
     });
-    let prepaid = (
-        header_u64(&response, "x-engram-test-prepaid-worker-requests").unwrap_or(0) as i64,
-        header_u64(&response, "x-engram-test-prepaid-r2-class-a").unwrap_or(0) as i64,
-        header_u64(&response, "x-engram-test-prepaid-r2-class-b").unwrap_or(0) as i64,
+    let named_uploads = (
+        header_u64(&response, "x-engram-test-named-upload-worker-requests").unwrap_or(0) as i64,
+        header_u64(&response, "x-engram-test-named-upload-r2-class-a").unwrap_or(0) as i64,
+        header_u64(&response, "x-engram-test-named-upload-r2-class-b").unwrap_or(0) as i64,
     );
     let body = response.text().unwrap_or_default();
     if status != 200 {
@@ -726,16 +726,19 @@ fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
         read_present,
         write_present,
         // usage before, then trace-clear, the operation, trace-take, and usage
-        // after. The three probes are not part of the operation. A DO cell
-        // excludes upload costs prepaid by claim admission; the edge cell
+        // after. The three probes are not part of the operation. A Durable
+        // Object cell excludes upload costs recorded at commit; the edge cell
         // counts the PUT and every HEAD/GET at their actual call sites instead.
-        // The separate usage-ledger test proves the prepaid billing facts.
         do_requests: after.0 - before.0 - 3,
         worker_requests: edge
             .map(|e| e.0)
-            .unwrap_or(after.1 - before.1 - 3 - prepaid.0),
-        class_a: edge.map(|e| e.1).unwrap_or(after.2 - before.2 - prepaid.1),
-        class_b: edge.map(|e| e.2).unwrap_or(after.3 - before.3 - prepaid.2),
+            .unwrap_or(after.1 - before.1 - 3 - named_uploads.0),
+        class_a: edge
+            .map(|e| e.1)
+            .unwrap_or(after.2 - before.2 - named_uploads.1),
+        class_b: edge
+            .map(|e| e.2)
+            .unwrap_or(after.3 - before.3 - named_uploads.2),
         trace,
         body,
     };
@@ -2337,6 +2340,49 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
 /// A CAS that commits its session batch has settled it. The batch's expiry
 /// task must not survive to wake the alarm fifteen minutes later only to
 /// delete itself.
+#[test]
+fn session_upload_operations_are_charged_at_cas_not_claim() {
+    let h = WorkerHarness::start(
+        runtime_or_skip().expect("session costs require workerd"),
+        &[],
+    )
+    .unwrap();
+    let acct = open(&h, [0x55; 16], [0x65; 32]);
+    let (_, _, a, b) = usage(&acct);
+    let (_, request) = session_candidate(&acct, 100);
+    let (do_before, worker_before, a_before, b_before) = usage(&acct);
+    assert_eq!((a_before - a, b_before - b), (0, 0), "before CAS");
+
+    let cas = acct.post_json("session", &request);
+    assert_eq!(cas.status(), 200, "{}", cas.text().unwrap());
+    let (do_after, worker_after, a_after, b_after) = usage(&acct);
+    // Two uploads plus the forwarded session commit and usage probe.
+    assert_eq!(
+        (
+            a_after - a_before,
+            b_after - b_before,
+            worker_after - worker_before,
+            do_after - do_before
+        ),
+        (2, 2, 4, 2),
+        "session CAS"
+    );
+
+    let replay = acct.post_json("session", &request);
+    assert_eq!(replay.status(), 409, "{}", replay.text().unwrap());
+    let (do_replay, worker_replay, a_replay, b_replay) = usage(&acct);
+    assert_eq!(
+        (
+            a_replay - a_after,
+            b_replay - b_after,
+            worker_replay - worker_after,
+            do_replay - do_after
+        ),
+        (0, 0, 2, 2),
+        "CAS replay charges only the forwarded requests"
+    );
+}
+
 #[test]
 fn v3_cost_committed_session_batch_needs_no_expiry_wake() {
     let h = WorkerHarness::start(

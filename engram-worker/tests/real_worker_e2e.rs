@@ -3601,7 +3601,7 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
             "deterministic factId",
         )?;
     }
-    // Two admitted uploads account for two PUTs and two existence HEADs;
+    // Two committed uploads account for two PUTs and two existence HEADs;
     // v3 additionally writes one generation mirror and serves two pinned GETs.
     assert_equal(
         total(&events, "r2_class_a_ops")?,

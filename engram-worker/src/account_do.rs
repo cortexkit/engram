@@ -2248,22 +2248,22 @@ impl EngramAccountDo {
             let headers = response.headers_mut();
             #[cfg(feature = "test-hooks")]
             {
-                let prepaid = *counters
+                let named_uploads = *counters
                     .usage
-                    .prepaid_uploads
+                    .named_uploads
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 headers.set(
-                    "x-engram-test-prepaid-worker-requests",
-                    &prepaid.worker_requests.to_string(),
+                    "x-engram-test-named-upload-worker-requests",
+                    &named_uploads.worker_requests.to_string(),
                 )?;
                 headers.set(
-                    "x-engram-test-prepaid-r2-class-a",
-                    &prepaid.r2_class_a_ops.to_string(),
+                    "x-engram-test-named-upload-r2-class-a",
+                    &named_uploads.r2_class_a_ops.to_string(),
                 )?;
                 headers.set(
-                    "x-engram-test-prepaid-r2-class-b",
-                    &prepaid.r2_class_b_ops.to_string(),
+                    "x-engram-test-named-upload-r2-class-b",
+                    &named_uploads.r2_class_b_ops.to_string(),
                 )?;
             }
             headers.set(rows_sql::HEADER_ROWS_READ, &snapshot.rows_read.to_string())?;
