@@ -168,8 +168,9 @@ fn crash_checkpoint(after_cas: bool) {
             assert_eq!(rows.len(), 1);
             rows[0][0].as_ref().unwrap().parse().unwrap()
         });
-        // Expire only the session grant's clock. DeviceAuth envelopes and
-        // token mints still have to agree with the daemon's real clock.
+        // Move only the session route's clock past the grant. The device's
+        // signed sign-in request (DeviceAuth) and the token mint check their
+        // timestamps against the real clock, so they must keep the real time.
         proxy.set_fault(Some(Box::new(move |request| {
             request.path.ends_with("/session").then_some(ProxyFault::ForwardAt(expiry))
         })));
