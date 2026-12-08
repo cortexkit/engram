@@ -1296,7 +1296,7 @@ pub(crate) fn gated_method_cases() -> Vec<(&'static str, serde_json::Value, bool
         ),
         (
             "engram.recovery_confirm",
-            json!({"code": code.as_str()}),
+            json!({"recoveryCode": code.as_str()}),
             false,
         ),
         (
@@ -2751,6 +2751,11 @@ pub(crate) fn session_worker_fixture_with_quota(
         .unwrap();
     let ks = state.enrollment().unwrap();
     let target = cloud::CloudTarget::new(worker.base_url(), jwt.clone(), None);
+    // Backup uploads skip bootstrap once genesis is on the Worker, so seed the
+    // recovery copy before appending the record that names it.
+    target
+        .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
+        .unwrap();
     cloud::publish_genesis_blocking(
         &target,
         ks.account_id,

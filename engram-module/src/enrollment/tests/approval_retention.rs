@@ -3,7 +3,7 @@ use crate::enrollment::ceremony::{approval_now_ms, APPROVAL_CLOCK};
 use crate::keystore::ceremony::lock;
 use crate::keystore::vault::VaultError;
 use crate::test_support::{ceremony_test_state, ceremony_test_state_at, enrolled_local_state, kdf};
-use crate::{decode_fixed_blob, hex16, EngramState};
+use crate::{decode_fixed_blob, hex16, hex32, EngramState};
 use ed25519_dalek::SigningKey;
 use engram_core::control::{self, RecordBody};
 use engram_core::enrollment::EnrollmentRequest;
@@ -133,6 +133,12 @@ impl Fixture {
             vec![control::record_from_bytes(&ks.genesis_wire).unwrap()],
             Some(signer.verifying_key().to_bytes()),
         );
+        cloud
+            .state
+            .lock()
+            .unwrap()
+            .wrappers
+            .insert(hex32(&ks.wrapper_locator), ks.wrapper_wire.clone());
         let fixture = Self {
             approver: Device::new((path, state)),
             request,

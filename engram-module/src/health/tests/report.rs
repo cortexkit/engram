@@ -435,6 +435,9 @@ fn health_reports_degraded_only_when_the_backpressure_gate_halts_capture() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+const VAULT_RECOVERY_KEY: &[u8] =
+    include_bytes!("../../enrollment/tests/recovery-derived-key-v1/success.json");
+
 /// Captures can remain fresh while publication is stalled. Health names
 /// both the capture halt and the old cloud copy, with the halt first;
 /// metrics independently preserve publication state and exact ages.
@@ -442,7 +445,22 @@ fn health_reports_degraded_only_when_the_backpressure_gate_halts_capture() {
 fn health_line_names_capture_halt_and_publish_staleness() {
     let _kdf_slot = crate::test_support::kdf();
     let five_days = 5 * 24 * 60 * 60;
-    let (path, state) = publish_staleness_fixture(Some(five_days), BACKPRESSURE_CAPTURE_LIMIT);
+    let (fallback_path, fallback) =
+        publish_staleness_fixture(Some(five_days), BACKPRESSURE_CAPTURE_LIMIT);
+    fallback.refresh_health_cache();
+    let (_, detail, metrics) = fallback.health_report();
+    assert!(
+        detail.starts_with("Create your recovery key; Capture halted"),
+        "{detail}"
+    );
+    assert_eq!(metrics["publishStaleness"], json!("stale"));
+    drop(fallback);
+    std::fs::remove_dir_all(fallback_path).unwrap();
+
+    let (path, state) =
+        crate::enrollment::recovery_seal::with_test_reply(VAULT_RECOVERY_KEY, || {
+            publish_staleness_fixture(Some(five_days), BACKPRESSURE_CAPTURE_LIMIT)
+        });
     state.refresh_health_cache();
 
     let (status, detail, metrics) = state.health_report();
@@ -495,7 +513,18 @@ fn health_line_names_capture_halt_and_publish_staleness() {
 #[test]
 fn publish_staleness_never_published_reads_as_absence_not_age() {
     let _kdf_slot = crate::test_support::kdf();
-    let (path, state) = publish_staleness_fixture(None, 1);
+    let (fallback_path, fallback) = publish_staleness_fixture(None, 1);
+    fallback.refresh_health_cache();
+    let (_, detail, metrics) = fallback.health_report();
+    assert_eq!(detail, "Create your recovery key.");
+    assert_eq!(metrics["publishStaleness"], json!("never_published"));
+    drop(fallback);
+    std::fs::remove_dir_all(fallback_path).unwrap();
+
+    let (path, state) =
+        crate::enrollment::recovery_seal::with_test_reply(VAULT_RECOVERY_KEY, || {
+            publish_staleness_fixture(None, 1)
+        });
     state.refresh_health_cache();
 
     let (status, detail, metrics) = state.health_report();

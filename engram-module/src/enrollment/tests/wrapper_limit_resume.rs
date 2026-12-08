@@ -3,7 +3,9 @@ use crate::enrollment::revoke::prepare_revoke;
 use crate::test_support::kdf;
 use crate::*;
 use ed25519_dalek::SigningKey;
+use engram_core::account::build_wrapper_payload;
 use engram_core::control::{self, RecordBody};
+use engram_core::wrapper::{seal_wrapper, ArgonParams};
 use engram_worker_harness::{V2Credential, WorkerHarness};
 
 fn owned_wrappers(worker: &mut WorkerHarness, account: [u8; 16]) -> i64 {
@@ -20,7 +22,7 @@ fn owned_wrappers(worker: &mut WorkerHarness, account: [u8; 16]) -> i64 {
 fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
     let _kdf = kdf();
     let account = [0x9d; 16];
-    let Some((mut worker, path, state, _)) = enrolled_worker(account) else {
+    let Some((mut worker, path, state, code)) = enrolled_worker(account) else {
         return;
     };
     let lost = fold_scale_worker::second_device(&worker, &state);
@@ -35,9 +37,28 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
     let kf = state.keystore.as_ref().unwrap();
 
     // Seed the state a pre-retirement Worker would have kept: an owned copy for
-    // each epoch. The old ciphertexts need only be valid for the upload route;
-    // the commitments in the synthetic history match the local keys.
+    // each epoch. The historical copies only fill slots; the current copy
+    // must also seal the epoch and keys named by the synthetic history.
     let authority = SigningKey::from_bytes(&[0x25; 32]);
+    let mut bmks = zeroize::Zeroizing::new(ks.bmks.clone());
+    bmks.extend((1..=63u8).map(|epoch| (u32::from(epoch), [epoch; 32])));
+    let payload = build_wrapper_payload(
+        &ks.keyset_id,
+        &bmks,
+        &authority,
+        &control::record_hash(&chain[0]),
+    );
+    let current_copy = seal_wrapper(
+        &code,
+        &account,
+        &ks.keyset_id,
+        63,
+        ArgonParams::default(),
+        [0x63; 16],
+        [0x63; 24],
+        &payload,
+    )
+    .unwrap();
     let first_rotation = chain.len();
     let mut head = ks.control_head;
     // The seeded copies are this device's signed uploads for key epoch 1: the
@@ -48,8 +69,13 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
     for epoch in 1..=63u8 {
         let locator = [epoch; 32];
         assert_ne!(locator, ks.wrapper_locator);
+        let wrapper = if epoch == 63 {
+            &current_copy
+        } else {
+            &ks.wrapper_wire
+        };
         let reply = client
-            .put_device_wrapper(account, &signer, &locator, &ks.wrapper_wire, 1)
+            .put_device_wrapper(account, &signer, &locator, wrapper, 1)
             .unwrap();
         assert_eq!(reply.status, 200, "{}", reply.text());
         let bmk = [epoch; 32];
@@ -61,7 +87,7 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
             RecordBody::KeyRotate {
                 new_key_epoch: epoch,
                 new_wrapper_locator: locator,
-                new_wrapper_ct_hash: *blake3::hash(&ks.wrapper_wire).as_bytes(),
+                new_wrapper_ct_hash: *blake3::hash(wrapper).as_bytes(),
                 new_recovery_authority_pubkey: authority.verifying_key().to_bytes(),
                 bmk_commitment: control::bmk_commitment(&ks.keyset_id, epoch, &bmk),
                 ts: chain.len() as u64,
@@ -72,7 +98,7 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
             epoch,
             bmk,
             locator,
-            ks.wrapper_wire.clone(),
+            wrapper.clone(),
             head,
             record.seq,
             ks.roster_devices.clone(),
