@@ -16,16 +16,19 @@ remain enrolled; recovery does not revoke them.
 [`restore-run.json`](restore-run.json) was captured from the live `restore.run`
 handler after recovery against a local Worker. Pass `privateTarget: true`,
 choose the backup with `device` and `generation`, and name its vault entry
-IDs in `paths`. `targetRoot` must be an existing, empty, daemon-owned 0700
-directory outside the vault's data root. A preview with `dryRun: true` does
-not write to the target or show a confirmation. A private-target restore uses
+IDs in `paths`. `targetRoot` must be an existing, empty directory outside
+the vault's data root, owned by the daemon user. On Unix it must have mode
+0700 and not be a symlink. On Windows it must have a protected DACL that
+grants access only to that user, and must not be a reparse point (including
+a junction). A preview with `dryRun: true` does not write to the target or
+show a confirmation. A private-target restore uses
 the names recorded in the backup, not names from a local catalog, and the
 dry run lists those same names. Send the same request without
 `dryRun` to restore. The success reply lists the verified entries in `restored`.
 The recorded refusals cover an unsafe target and a pending recovery rekey.
-[`restore-run-windows.json`](restore-run-windows.json) is a hand-written
-Windows-only `unsupported` sample; private-target restore is not available
-on Windows.
+The examples use Unix paths, but show the same request, response, and refusal
+codes on Windows. The `restore_target_unsafe` message describes the platform's
+directory requirements.
 
 Both `engram.recover` and `restore.run` are operator management operations.
 Before acting, they ask for the computer's own confirmation (except restore

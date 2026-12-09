@@ -1,14 +1,20 @@
 use crate::test_support::*;
 use crate::*;
 
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "private_target_windows.rs"]
+mod private_target_windows;
+
+#[cfg(any(unix, windows))]
 mod private_target {
     use super::*;
-    use crate::restore_runtime::private_target::BEFORE_PUBLISH;
+    #[cfg(unix)]
+    use crate::restore_runtime::BEFORE_PRIVATE_TARGET_PUBLISH;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 
-    fn setup() -> (PathBuf, EngramState, u64) {
+    pub(super) fn setup() -> (PathBuf, EngramState, u64) {
         let (home, state) = fleet_backup_test_fixture();
         write_fleet_module_entries(
             &home,
@@ -31,6 +37,7 @@ mod private_target {
         (home, state, generation.device_seq)
     }
 
+    #[cfg(unix)]
     fn target(home: &Path, name: &str, mode: u32) -> PathBuf {
         let path = home.join(name);
         fs::DirBuilder::new().mode(mode).create(&path).unwrap();
@@ -38,19 +45,20 @@ mod private_target {
         path
     }
 
-    fn request(generation: u64, root: impl serde::Serialize) -> serde_json::Value {
+    pub(super) fn request(generation: u64, root: impl serde::Serialize) -> serde_json::Value {
         json!({"generation": generation, "targetRoot": root, "privateTarget": true, "paths": ["claustrum/store"]})
     }
 
-    fn empty(path: &Path) -> bool {
+    pub(super) fn empty(path: &Path) -> bool {
         fs::read_dir(path).unwrap().next().is_none()
     }
 
-    fn scratch_empty(state: &EngramState) -> bool {
+    pub(super) fn scratch_empty(state: &EngramState) -> bool {
         let restore = state.keystore.as_ref().unwrap().data_dir().join("restore");
         !restore.exists() || empty(&restore)
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_unsafe_roots_without_writing() {
         let _kdf_slot = kdf();
@@ -95,6 +103,7 @@ mod private_target {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn returns_selected_vault_entries_with_private_modes_and_no_scratch() {
         let _kdf_slot = kdf();
@@ -123,6 +132,7 @@ mod private_target {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn publishes_to_the_opened_directory_not_its_replacement_path() {
         let _kdf_slot = kdf();
@@ -132,7 +142,7 @@ mod private_target {
         let decoy = target(&home, "decoy", 0o700);
         let (root_at_publish, moved_at_publish, decoy_at_publish) =
             (root.clone(), moved.clone(), decoy.clone());
-        BEFORE_PUBLISH.with(|hook| {
+        BEFORE_PRIVATE_TARGET_PUBLISH.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 fs::rename(&root_at_publish, &moved_at_publish).unwrap();
                 symlink(&decoy_at_publish, &root_at_publish).unwrap();
@@ -150,6 +160,7 @@ mod private_target {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn rechecks_opened_root_mode_and_contents_before_writing() {
         let _kdf_slot = kdf();
@@ -158,7 +169,7 @@ mod private_target {
         let widened = target(&home, "initially-private", 0o700);
         for (root, add_file) in [(&added, true), (&widened, false)] {
             let at_publish = root.to_path_buf();
-            BEFORE_PUBLISH.with(|hook| {
+            BEFORE_PRIVATE_TARGET_PUBLISH.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
                     if add_file {
                         fs::write(at_publish.join("concurrent"), b"keep me").unwrap();
@@ -178,13 +189,14 @@ mod private_target {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_if_the_opened_directory_is_removed_before_publication() {
         let _kdf_slot = kdf();
         let (home, state, generation) = setup();
         let root = target(&home, "removed-target", 0o700);
         let at_publish = root.clone();
-        BEFORE_PUBLISH.with(|hook| {
+        BEFORE_PRIVATE_TARGET_PUBLISH.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || fs::remove_dir(at_publish).unwrap()));
         });
         let refusal = state.restore_run(&request(generation, &root)).unwrap_err();
@@ -195,6 +207,7 @@ mod private_target {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn previews_and_restores_a_private_child_selector() {
         let _kdf_slot = kdf();
@@ -220,6 +233,7 @@ mod private_target {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_reclaims_private_scratch_but_not_unindexed_ordinary_restore() {
         let (home, state) = fleet_backup_test_fixture();

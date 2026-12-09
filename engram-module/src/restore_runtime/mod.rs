@@ -1,7 +1,7 @@
 pub(crate) mod database_names;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod private_target;
 pub(crate) mod recovery;
 mod selection;
@@ -37,6 +37,12 @@ std::thread_local! {
     // just before Installing is recorded, so a test can change the live target
     // after the final revalidation scan.
     pub(crate) static RESTORE_AT_CLEANUP_HANDOFF: std::cell::RefCell<Option<RestoreEntryHook>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(any(unix, windows))]
+    static BEFORE_PRIVATE_TARGET_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(windows)]
+    static AFTER_PRIVATE_TARGET_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -549,14 +555,14 @@ impl EngramState {
             self.enrollment_checked()?
         };
         let private = private_target_requested(params)?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if private {
             return Err((
                 "unsupported".into(),
                 "privateTarget is not supported on this platform".into(),
             ));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let private_target = private
             .then(|| private_target::PrivateTarget::open(params["targetRoot"].as_str()))
             .transpose()?;
@@ -922,7 +928,7 @@ impl EngramState {
             fill_random(&mut id)?;
             id
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(private_target) = private_target {
             let result = private_target.restore(private_target::Request {
                 restore_root: &kf.data_dir().join("restore"),

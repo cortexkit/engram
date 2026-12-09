@@ -129,7 +129,7 @@ impl EngramState {
                 continue;
             }
             let path = entry.path();
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if super::private_target::abandoned_scratch_name(&entry.file_name()) {
                 // Private-target scratch holds only prepared output; it never
                 // receives a live file or the caller's destination pathname.

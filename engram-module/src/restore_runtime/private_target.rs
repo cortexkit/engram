@@ -8,25 +8,44 @@ use engram_core::restore::{
     self, ChunkSource, PlannedAction, PlannedChange, PreparedEntry, RestoreError, RestoreJournal,
     RestoreRun, RestoreState,
 };
-use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD};
-use rustix::io::Errno;
-use rustix::process::geteuid;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Seek};
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+
+#[cfg(unix)]
+use {
+    rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD},
+    rustix::io::Errno,
+    rustix::process::geteuid,
+    std::os::fd::OwnedFd,
+    std::os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, PermissionsExt},
+    },
+};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{Created, Pinned};
+#[cfg(unix)]
+type Created = Stat;
+#[cfg(unix)]
+type Pinned = OwnedFd;
 
 type Refusal = (String, String);
 const SCRATCH_PREFIX: &str = "private-target-";
+#[cfg(unix)]
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+#[cfg(unix)]
 const PRIVATE_DIR: Mode = Mode::from_bits_truncate(0o700);
+#[cfg(unix)]
 const PRIVATE_FILE: Mode = Mode::from_bits_truncate(0o600);
 
 pub(super) fn abandoned_scratch_name(name: &OsStr) -> bool {
@@ -37,16 +56,18 @@ pub(super) fn abandoned_scratch_name(name: &OsStr) -> bool {
 }
 
 fn unsafe_target() -> Refusal {
-    (
-        "restore_target_unsafe".into(),
-        "privateTarget needs an existing, empty, daemon-owned directory with mode 0700 and no symlink at targetRoot".into(),
-    )
+    #[cfg(unix)]
+    let message = "privateTarget needs an existing, empty, daemon-owned directory with mode 0700 and no symlink at targetRoot";
+    #[cfg(windows)]
+    let message = "privateTarget needs an existing, empty directory at targetRoot owned by the daemon user, with an owner-only protected DACL and no reparse point";
+    ("restore_target_unsafe".into(), message.into())
 }
 
 fn failed(error: impl std::fmt::Display) -> Refusal {
     ("restore_failed".into(), format!("private restore: {error}"))
 }
 
+#[cfg(unix)]
 fn creating(error: Errno) -> Refusal {
     match error {
         Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR | Errno::NOENT | Errno::LOOP => {
@@ -56,7 +77,7 @@ fn creating(error: Errno) -> Refusal {
     }
 }
 
-pub(super) struct PrivateTarget(OwnedFd);
+pub(super) struct PrivateTarget(Pinned);
 
 pub(super) struct Request<'a> {
     pub restore_root: &'a Path,
@@ -72,17 +93,16 @@ pub(super) struct Request<'a> {
 
 impl PrivateTarget {
     pub(super) fn open(root: Option<&str>) -> Result<Self, Refusal> {
-        Self::open_for_owner(root, geteuid().as_raw())
+        Self::open_pinned(target_path(root)?)
     }
 
-    fn open_for_owner(root: Option<&str>, owner: u32) -> Result<Self, Refusal> {
-        let root = root
-            .map(Path::new)
-            .filter(|path| path.is_absolute())
-            .ok_or_else(unsafe_target)?;
-        // Strip a trailing slash or `/.` so neither can defeat final-component NOFOLLOW.
-        let name = root.file_name().ok_or_else(unsafe_target)?;
-        let path = root.parent().ok_or_else(unsafe_target)?.join(name);
+    #[cfg(unix)]
+    fn open_pinned(path: PathBuf) -> Result<Self, Refusal> {
+        Self::open_for_owner(&path, geteuid().as_raw())
+    }
+
+    #[cfg(unix)]
+    fn open_for_owner(path: &Path, owner: u32) -> Result<Self, Refusal> {
         let fd = fs::openat(CWD, path, DIRECTORY, Mode::empty()).map_err(|_| unsafe_target())?;
         check_root(&fd, owner)?;
         Directory::default().check_contents(&fd)?;
@@ -142,12 +162,7 @@ impl PrivateTarget {
             }));
         }
 
-        std::fs::create_dir_all(restore_root).map_err(failed)?;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&work)
-            .map_err(failed)?;
-        let _scratch = ProvisionalDirectory::new(work.clone());
+        let _scratch = create_scratch(restore_root, &work).map_err(failed)?;
         let run = RestoreRun {
             scratch_dirs: BTreeMap::new(),
             targets: BTreeMap::new(),
@@ -199,7 +214,7 @@ impl PrivateTarget {
         }
 
         #[cfg(test)]
-        BEFORE_PUBLISH.with(|hook| {
+        super::BEFORE_PRIVATE_TARGET_PUBLISH.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
                 hook();
             }
@@ -219,6 +234,7 @@ impl PrivateTarget {
         }))
     }
 
+    #[cfg(unix)]
     fn publish(&self, output: &mut Directory) -> Result<(), Refusal> {
         let owner = geteuid().as_raw();
         check_root(&self.0, owner)?;
@@ -234,6 +250,34 @@ impl PrivateTarget {
     }
 }
 
+fn target_path(root: Option<&str>) -> Result<PathBuf, Refusal> {
+    let root = root
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(unsafe_target)?;
+    // Keep the final name as the final component of the no-follow open.
+    let name = root.file_name().ok_or_else(unsafe_target)?;
+    Ok(root.parent().ok_or_else(unsafe_target)?.join(name))
+}
+
+fn create_scratch(restore_root: &Path, work: &Path) -> io::Result<ProvisionalDirectory> {
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(restore_root)?;
+        std::fs::DirBuilder::new().mode(0o700).create(work)?;
+    }
+    #[cfg(windows)]
+    {
+        engram_core::private_fs::create_dir_all(restore_root)?;
+        let parent = engram_core::windows_file::open_directory_no_follow(restore_root)?;
+        cortexkit_lease::verify_private_handle(&parent).map_err(io::Error::other)?;
+        let name = work.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        drop(cortexkit_lease::create_private_dir_at(&parent, name)?);
+    }
+    Ok(ProvisionalDirectory::new(work.to_path_buf()))
+}
+
+#[cfg(unix)]
 fn check_root(fd: &OwnedFd, owner: u32) -> Result<(), Refusal> {
     let stat = fs::fstat(fd).map_err(|_| unsafe_target())?;
     if stat.st_uid == owner && stat.st_nlink > 0 && Mode::from_raw_mode(stat.st_mode) == PRIVATE_DIR
@@ -286,7 +330,7 @@ struct Directory(BTreeMap<OsString, Node>);
 
 struct Node {
     payload: Payload,
-    created: Option<Stat>,
+    created: Option<Created>,
 }
 
 enum Payload {
@@ -339,6 +383,7 @@ impl Directory {
         }
     }
 
+    #[cfg(unix)]
     fn check_contents(&self, parent: &OwnedFd) -> Result<(), Refusal> {
         let mut count = 0;
         for entry in Dir::read_from(parent).map_err(|_| unsafe_target())? {
@@ -379,6 +424,7 @@ impl Directory {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn publish(&mut self, parent: &OwnedFd) -> Result<(), Refusal> {
         for (name, node) in &mut self.0 {
             match &mut node.payload {
@@ -421,7 +467,7 @@ impl Directory {
                     // the private scratch copy readable, even for mode 000 files.
                     std::fs::set_permissions(&*src, std::fs::Permissions::from_mode(0o600))
                         .map_err(failed)?;
-                    let mut source = std::fs::File::open(src).map_err(failed)?;
+                    let source = File::open(src).map_err(failed)?;
                     let fd = fs::openat(
                         parent,
                         name,
@@ -435,24 +481,14 @@ impl Directory {
                     .map_err(creating)?;
                     node.created = Some(fs::fstat(&fd).map_err(failed)?);
                     fs::fchmod(&fd, PRIVATE_FILE).map_err(failed)?;
-                    let mut dest = std::fs::File::from(fd);
-                    let copied = io::copy(&mut source, &mut dest).map_err(failed)?;
-                    dest.rewind().map_err(failed)?;
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update_reader(&mut dest).map_err(failed)?;
-                    if copied != prepared.bytes
-                        || dest.metadata().map_err(failed)?.len() != prepared.bytes
-                        || hasher.finalize().as_bytes() != &prepared.digest
-                    {
-                        return Err(failed("restored file did not match its verified digest"));
-                    }
-                    dest.sync_all().map_err(failed)?;
+                    copy_verified(source, &File::from(fd), prepared)?;
                 }
             }
         }
         fs::fsync(parent).map_err(failed)
     }
 
+    #[cfg(unix)]
     fn rollback(&self, parent: &OwnedFd) {
         // Never follow a substituted link or remove a name we did not create.
         for (name, node) in &self.0 {
@@ -478,23 +514,38 @@ impl Directory {
     }
 }
 
+fn copy_verified(
+    mut source: File,
+    mut dest: &File,
+    prepared: &restore::PreparedNode,
+) -> Result<(), Refusal> {
+    let copied = io::copy(&mut source, &mut dest).map_err(failed)?;
+    dest.rewind().map_err(failed)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut dest).map_err(failed)?;
+    if copied != prepared.bytes
+        || dest.metadata().map_err(failed)?.len() != prepared.bytes
+        || hasher.finalize().as_bytes() != &prepared.digest
+    {
+        return Err(failed("restored file did not match its verified digest"));
+    }
+    dest.sync_all().map_err(failed)
+}
+
+#[cfg(unix)]
 fn stat_child(parent: &OwnedFd, name: &OsStr) -> Result<Stat, Errno> {
     fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
 }
 
+#[cfg(unix)]
 fn same_inode(expected: &Stat, actual: &Stat) -> bool {
     expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino
 }
 
+#[cfg(unix)]
 fn open_child(parent: &OwnedFd, name: &OsStr, expected: &Stat) -> Option<OwnedFd> {
     let fd = fs::openat(parent, name, DIRECTORY, Mode::empty()).ok()?;
     same_inode(expected, &fs::fstat(&fd).ok()?).then_some(fd)
-}
-
-#[cfg(test)]
-std::thread_local! {
-    pub(super) static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -506,19 +557,26 @@ mod tests {
     fn fixture() -> (PathBuf, PathBuf) {
         let home = crate::test_support::ceremony_test_dir();
         let root = home.join("target");
+        #[cfg(unix)]
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&root)
             .unwrap();
+        #[cfg(windows)]
+        {
+            std::fs::create_dir(&root).unwrap();
+            cortexkit_lease::protect_dir_only(&root).unwrap();
+        }
         (home, root)
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_a_private_empty_directory_with_a_different_owner() {
         let (home, root) = fixture();
         // Check real inode metadata without needing permission to chown the fixture.
         let other_user = geteuid().as_raw() ^ 1;
-        let refusal = PrivateTarget::open_for_owner(root.to_str(), other_user)
+        let refusal = PrivateTarget::open_for_owner(&root, other_user)
             .err()
             .unwrap();
         assert_eq!(refusal.0, "restore_target_unsafe");
