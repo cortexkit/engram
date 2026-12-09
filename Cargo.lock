@@ -686,9 +686,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-lease"
-version = "0.1.10"
+version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "084964b697d999a77237bca132153a68e7e48a02a0612a23335f302c98863338"
+checksum = "ed857f9c88cf9089aff3e1da5b7a264c6aaf8df10df7f66eac357d0b6d3b8b99"
 dependencies = [
  "fs2",
  "libc",

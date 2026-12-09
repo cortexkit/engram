@@ -59,10 +59,10 @@ rustix = { version = "1", features = ["fs", "process"] }
 # Startup repair reapplies owner-only DACLs to existing engram-private files
 # with the shared primitive engram-core already uses for creation.
 [target.'cfg(windows)'.dependencies]
-cortexkit-lease = { version = "=0.1.10" }
+cortexkit-lease = { version = "=0.1.11" }
 
 [target.'cfg(windows)'.dev-dependencies]
-cortexkit-lease = { version = "=0.1.10", features = ["test-support"] }
+cortexkit-lease = { version = "=0.1.11", features = ["test-support"] }
 
 [dev-dependencies]
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
