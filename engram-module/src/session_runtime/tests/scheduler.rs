@@ -11,6 +11,15 @@ impl Drop for RecoveryClock {
     }
 }
 
+struct TakeoverTestHooks;
+
+impl Drop for TakeoverTestHooks {
+    fn drop(&mut self) {
+        TAKEOVER_VERIFY_BEFORE_HISTORY_CHECK.with(|hook| hook.borrow_mut().take());
+        session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+    }
+}
+
 fn observe_lease_updates(path: &std::path::Path) -> rusqlite::Connection {
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
     db.execute_batch(
@@ -830,6 +839,211 @@ fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
     drop(restarted);
     std::fs::remove_dir_all(path).unwrap();
     assert_exact_writer_history(id, slab_gets, &lines);
+}
+
+#[test]
+fn recovery_retries_exact_head_after_own_cas_race_real_worker() {
+    use engram_store::LeaseState;
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _hooks = TakeoverTestHooks;
+    let id = [0xd4; 16];
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let state = Arc::new(state);
+    let ks = state.enrollment().unwrap();
+    let offset = publish_and_prune_writer_history(&worker, &state, &target, id);
+    let store = state.store.as_ref().unwrap();
+    let before = store.session_history_receipt(id).unwrap().unwrap();
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+
+    // Prepare a real own-device CAS, including its uploaded token and durable
+    // intent, but stop before the CAS request. The race hook below resumes this
+    // exact write after takeover verification has made its final cloud checks.
+    door_admit(&state, id, offset, b"raced").unwrap();
+    store.put_writer_schedule(id, 0, 250).unwrap();
+    session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+        hook.replace(Some(Box::new(|| {
+            panic!("interrupt after token upload before CAS")
+        })));
+    });
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.drive_session_writer_once(&target, &ks, id, false)
+    }))
+    .is_err());
+    assert!(store.session_cas_intent_v3(id).unwrap().is_some());
+    assert_eq!(
+        target.session_status(ks.account_id, id).unwrap()["tokenSeq"].as_u64(),
+        Some(before.token_seq)
+    );
+    assert_eq!(
+        store.session_history_receipt(id).unwrap().as_ref(),
+        Some(&before)
+    );
+
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    row.state = LeaseState::TakeoverVerify;
+    store.put_lease_state(&row).unwrap();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    proxy.take_requests();
+
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observed_calls = calls.clone();
+    let race_state = Arc::clone(&state);
+    let race_ks = state.enrollment().unwrap();
+    let race_target = target.clone();
+    TAKEOVER_VERIFY_BEFORE_HISTORY_CHECK.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            observed_calls.set(observed_calls.get() + 1);
+            if observed_calls.get() != 1 {
+                return;
+            }
+            // A writer already in flight can confirm its CAS in the small
+            // window between the verifier's last cloud fence and the store's
+            // atomic receipt comparison. Keep the local row writable only for
+            // the resumed writer, then restore the state being verified.
+            let store = race_state.store.as_ref().unwrap();
+            let mut row = store.get_lease_state(id).unwrap().unwrap();
+            row.state = LeaseState::Active;
+            store.put_lease_state(&row).unwrap();
+            let uploaded = race_state.drive_session_writer_once(&race_target, &race_ks, id, false);
+            row.state = LeaseState::TakeoverVerify;
+            store.put_lease_state(&row).unwrap();
+            uploaded.unwrap();
+            assert_eq!(
+                store
+                    .session_history_receipt(id)
+                    .unwrap()
+                    .unwrap()
+                    .token_seq,
+                before.token_seq + 1
+            );
+        })));
+    });
+    let (verified, lines) =
+        capture_history_log(|| state.complete_recovery_verify(&observed, &ks, id, store));
+    TAKEOVER_VERIFY_BEFORE_HISTORY_CHECK.with(|hook| hook.borrow_mut().take());
+    verified.unwrap();
+
+    let requests = proxy.take_requests();
+    let object_gets = requests
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with("/o/"))
+        .count();
+    let slab_gets = requests
+        .iter()
+        .filter(|request| request.method == "GET" && slabs.contains(&request.path))
+        .count();
+    assert_eq!(calls.get(), 2, "verification was not bounded to one retry");
+    assert!(
+        object_gets <= 6,
+        "receipt retry downloaded history instead of a constant number of heads: {object_gets} GETs; {lines:?}"
+    );
+    assert_exact_writer_history(id, slab_gets, &lines);
+    assert_eq!(
+        store
+            .session_history_receipt(id)
+            .unwrap()
+            .unwrap()
+            .token_seq,
+        before.token_seq + 1
+    );
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn recovery_full_walks_when_receipt_disappears_during_activation_real_worker() {
+    use engram_store::LeaseState;
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _hooks = TakeoverTestHooks;
+    let id = [0xd5; 16];
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    publish_and_prune_writer_history(&worker, &state, &target, id);
+    let store = state.store.as_ref().unwrap();
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    row.state = LeaseState::TakeoverVerify;
+    store.put_lease_state(&row).unwrap();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    proxy.take_requests();
+
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observed_calls = calls.clone();
+    let invalidating = store.clone();
+    TAKEOVER_VERIFY_BEFORE_HISTORY_CHECK.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            observed_calls.set(observed_calls.get() + 1);
+            if observed_calls.get() == 1 {
+                // Handoff, import, trim and the other destructive transitions
+                // invalidate the same receipt. Leave the test lease intact so
+                // the retry can prove that a missing proof still replays history.
+                invalidating.invalidate_session_history(id).unwrap();
+            }
+        })));
+    });
+    let (verified, lines) =
+        capture_history_log(|| state.complete_recovery_verify(&observed, &ks, id, store));
+    TAKEOVER_VERIFY_BEFORE_HISTORY_CHECK.with(|hook| hook.borrow_mut().take());
+    verified.unwrap();
+
+    let requests = proxy.take_requests();
+    let slab_gets = requests
+        .iter()
+        .filter(|request| request.method == "GET" && slabs.contains(&request.path))
+        .count();
+    assert!(
+        slab_gets > 0,
+        "a deleted receipt must not activate from the stale exact proof: {lines:?}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("history verification full walk:")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]

@@ -665,7 +665,22 @@ impl EngramState {
     ) -> Result<(), (String, String)> {
         match self.verify_takeover(target, ks, session_ref, store, true) {
             Err((code, _)) if code == "takeover_history_receipt_changed" => {
-                self.verify_takeover(target, ks, session_ref, store, false)
+                // This computer's confirmed CAS can install a newer, equally
+                // trustworthy receipt while activation is in flight. Read that
+                // proof once more; a missing proof replays inside this attempt,
+                // and a second change gets one bounded full-walk fallback.
+                match self.verify_takeover(target, ks, session_ref, store, true) {
+                    Err((code, _)) if code == "takeover_history_receipt_changed" => self
+                        .verify_takeover_with_full_walk_reason(
+                            target,
+                            ks,
+                            session_ref,
+                            store,
+                            false,
+                            "local history proof changed again before activation",
+                        ),
+                    result => result,
+                }
             }
             result => result,
         }
@@ -678,6 +693,25 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
         allow_exact: bool,
+    ) -> Result<(), (String, String)> {
+        self.verify_takeover_with_full_walk_reason(
+            target,
+            ks,
+            session_ref,
+            store,
+            allow_exact,
+            "full verification required for this acquisition",
+        )
+    }
+
+    fn verify_takeover_with_full_walk_reason(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+        allow_exact: bool,
+        full_walk_reason: &'static str,
     ) -> Result<(), (String, String)> {
         // A completed acquisition can expire while verification is pending.
         // Check authority before importing anything, even for an empty session
@@ -768,7 +802,7 @@ impl EngramState {
                             exact_history_extension(store, target, ks, &token, &cache, head)
                         })
                     } else {
-                        Err("full verification required for this acquisition")
+                        Err(full_walk_reason)
                     };
                     extension = match exact {
                         Ok(extension) => {
@@ -942,6 +976,12 @@ impl EngramState {
                     .as_ref()
                     .map(engram_store::TakeoverHistory::Replayed)
             });
+        #[cfg(test)]
+        TAKEOVER_VERIFY_BEFORE_HISTORY_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
         let activated = store
             .finish_verified_takeover_with_history(
                 session_ref,

@@ -20,6 +20,9 @@ thread_local! {
     pub(crate) static TAKEOVER_VERIFY_BEFORE_RECORD: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static TAKEOVER_VERIFY_BEFORE_ACTIVATE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static TAKEOVER_VERIFY_WRITE_AUTHORITY: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs after the final cloud authority checks and before the store's
+    /// atomic comparison of the exact history receipt used for activation.
+    pub(crate) static TAKEOVER_VERIFY_BEFORE_HISTORY_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Cloud objects are immutable, so history reads need no live lease. Fence
