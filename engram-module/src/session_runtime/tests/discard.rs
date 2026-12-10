@@ -38,12 +38,12 @@ impl Drop for WriterLimits {
 }
 
 fn head(target: &cloud::CloudTarget, ks: &keystore::Keystore, id: [u8; 16]) -> SessionCommitV2 {
-    let (_, signed) = read_current_session_token(target, ks, id).unwrap().unwrap();
+    let (_, signed) = read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other).unwrap().unwrap();
     let DecodedSessionCommit::V2(commit) = session::state::read_authenticated_commit(
         target,
         ks,
         signed.body.folded_commit.as_ref().unwrap(),
-        None,
+        None, crate::ObjectReadCaller::Other,
     )
     .unwrap() else {
         panic!("discard requires format 3")
@@ -133,7 +133,7 @@ fn discard_releases_open_history_from_real_worker_closure_and_replays_with_archi
     let old = head(&target, &ks, id).history;
     let mixed = old.open_slab.unwrap().object_id;
     let leaf = old.open_leaf.unwrap();
-    let entries = session::state::read_index(&target, &ks, &leaf, Level::Leaf)
+    let entries = session::state::read_index(&target, &ks, &leaf, Level::Leaf, crate::ObjectReadCaller::Other)
         .unwrap()
         .entries;
     let closed = entries
@@ -167,10 +167,10 @@ fn discard_releases_open_history_from_real_worker_closure_and_replays_with_archi
     // rewritten open leaf and the remaining mixed slab from cloud alone.
     let fresh = cloud::CloudTarget::new(worker.base_url(), target.jwt.clone(), None);
     fresh.ensure_worker_token(&ks).unwrap();
-    let (_, token) = read_current_session_token(&fresh, &ks, id)
+    let (_, token) = read_current_session_token(&fresh, &ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
-    let (records, offsets) = session::state::read_records(&fresh, &ks, &token.body).unwrap();
+    let (records, offsets) = session::state::read_records(&fresh, &ks, &token.body, crate::ObjectReadCaller::Other).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(
         (records[0].stream.as_str(), records[0].bytes.as_slice()),
@@ -200,10 +200,10 @@ fn discard_releases_open_history_from_real_worker_closure_and_replays_with_archi
     while store.prune_session_discard_batch(id, CALLER).unwrap() {}
     while store.prune_session_discard_batch(id, PEER).unwrap() {}
     assert!(store.session_wal_page(id, 1, 10).unwrap().is_empty());
-    let (_, token) = read_current_session_token(&fresh, &ks, id)
+    let (_, token) = read_current_session_token(&fresh, &ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
-    assert!(session::state::read_records(&fresh, &ks, &token.body)
+    assert!(session::state::read_records(&fresh, &ks, &token.body, crate::ObjectReadCaller::Other)
         .unwrap()
         .0
         .is_empty());

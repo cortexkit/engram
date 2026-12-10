@@ -218,6 +218,8 @@ pub struct CloudTarget {
     stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
     usage_observer: Option<crate::backup_app::UsageObserver>,
     sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
+    #[cfg(test)]
+    object_read_metrics: Option<std::sync::Arc<object_read_metrics::ObjectReadMetrics>>,
 }
 
 impl CloudTarget {
@@ -234,6 +236,8 @@ impl CloudTarget {
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: None,
             sync_cleanup: None,
+            #[cfg(test)]
+            object_read_metrics: None,
         }
     }
 
@@ -1503,6 +1507,8 @@ impl CloudTarget {
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: self.usage_observer.clone(),
             sync_cleanup: self.sync_cleanup.clone(),
+            #[cfg(test)]
+            object_read_metrics: self.object_read_metrics.clone(),
         };
         if !cached {
             target.mint_worker_token_attempts(&creds, false)?;
@@ -1548,34 +1554,10 @@ impl CloudTarget {
     ) -> Result<serde_json::Value, CloudError> {
         crate::session::device_lease::status(self, account_id, session_ref)
     }
-
-    pub fn session_token(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        let mut status = self.session_status(account_id, session_ref)?;
-        let Some(object_id) = status
-            .get("currentObjectId")
-            .and_then(serde_json::Value::as_str)
-            .and_then(hex_to_array)
-        else {
-            status["current"] = serde_json::Value::Null;
-            return Ok(status);
-        };
-        let wire = self
-            .get_object(&object_id)?
-            .ok_or_else(|| CloudError::Http("session token head object is absent".into()))?;
-        let blob =
-            engram_core::cloud::token::TokenBlob::from_wire(object_id, wire).map_err(|error| {
-                CloudError::Http(format!("session token blob is malformed: {error:?}"))
-            })?;
-        status["current"] = hex(&blob.encoded()).into();
-        Ok(status)
-    }
 }
 
 mod object_read;
+pub(crate) mod object_read_metrics;
 
 pub fn publish_genesis_blocking(
     target: &CloudTarget,
@@ -4437,14 +4419,14 @@ mod tests {
     }
 
     /// One scripted answer of `scripted_server`.
-    enum Step {
+    pub(super) enum Step {
         Reply(u16, Vec<u8>),
         /// Read the whole request, then close without replying: the client
         /// cannot tell whether the request applied.
         Drop,
     }
 
-    fn json_step(status: u16, body: serde_json::Value) -> Step {
+    pub(super) fn json_step(status: u16, body: serde_json::Value) -> Step {
         Step::Reply(status, body.to_string().into_bytes())
     }
 
@@ -4538,14 +4520,14 @@ mod tests {
         );
     }
 
-    type SeenRequest = (String, String, Vec<u8>);
+    pub(super) type SeenRequest = (String, String, Vec<u8>);
 
     /// A server double that answers each connection with the next step and
     /// records every request it read as (method, path, body). It stops when the
     /// script is spent or no request arrives for two seconds, so a test can
     /// script one step more than it expects and still see a request the
     /// client should never have sent.
-    fn scripted_server(
+    pub(super) fn scripted_server(
         script: Vec<Step>,
     ) -> (CloudTarget, std::thread::JoinHandle<Vec<SeenRequest>>) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -4589,7 +4571,7 @@ mod tests {
 
     /// Give the target a cached worker token, so device-token routes send it
     /// instead of trying to mint one from the double.
-    fn with_cached_worker_token(target: &CloudTarget) {
+    pub(super) fn with_cached_worker_token(target: &CloudTarget) {
         let credentials = MintCreds {
             device_seed: [1; 32].into(),
             account_id: [2; 16],
@@ -4818,7 +4800,10 @@ mod tests {
         with_cached_worker_token(&target);
 
         assert_eq!(
-            target.get_object(&[0x0B; 16]).unwrap().as_deref(),
+            target
+                .get_object(&[0x0B; 16], crate::ObjectReadCaller::Other)
+                .unwrap()
+                .as_deref(),
             Some(&b"object wire"[..])
         );
         assert_eq!(
@@ -5062,7 +5047,9 @@ mod tests {
             json_step(401, serde_json::json!({"code": "unauthorized"})),
         ]);
         *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
-        let error = target.get_object(&[0x0B; 16]).unwrap_err();
+        let error = target
+            .get_object(&[0x0B; 16], crate::ObjectReadCaller::Other)
+            .unwrap_err();
         assert!(
             matches!(error, CloudError::Rejected(403, ref body) if body.contains("device_not_enrolled")),
             "{error:?}"
@@ -5186,79 +5173,6 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(attempts.get(), 1);
     }
-
-    #[test]
-    fn object_read_retries_internal_error_then_returns_bytes() {
-        let (target, server) = scripted_server(vec![
-            json_step(500, serde_json::json!({"code": "internal_error"})),
-            Step::Reply(200, b"object wire".to_vec()),
-        ]);
-        with_cached_worker_token(&target);
-        let result = target.get_object(&[0x0B; 16]);
-        let requests = server.join().unwrap();
-        assert_eq!(result.unwrap().as_deref(), Some(&b"object wire"[..]));
-        assert_eq!(requests.len(), 2);
-    }
-
-    #[test]
-    fn object_read_preserves_the_last_server_error_after_all_attempts() {
-        let bodies = (1..=TRANSPORT_ATTEMPTS)
-            .map(|attempt| serde_json::json!({"code": "internal_error", "attempt": attempt}))
-            .collect::<Vec<_>>();
-        let (target, server) = scripted_server(
-            bodies
-                .iter()
-                .map(|body| json_step(500, body.clone()))
-                .collect(),
-        );
-        with_cached_worker_token(&target);
-        let error = target.get_object(&[0x0B; 16]).unwrap_err();
-        assert!(
-            matches!(&error, CloudError::Rejected(500, body) if body == &bodies.last().unwrap().to_string()),
-            "{error:?}"
-        );
-        assert_eq!(server.join().unwrap().len(), TRANSPORT_ATTEMPTS as usize);
-    }
-
-    #[test]
-    fn object_read_missing_is_not_retried() {
-        let (target, server) = scripted_server(vec![
-            json_step(404, serde_json::json!({"code": "not_found"})),
-            Step::Reply(200, b"object wire".to_vec()),
-        ]);
-        with_cached_worker_token(&target);
-        assert!(target.get_object(&[0x0B; 16]).unwrap().is_none());
-        assert_eq!(server.join().unwrap().len(), 1);
-    }
-
-    /// A gateway error on a read says the Worker's answer never arrived, not
-    /// that the read was refused, so the read is asked again. The Worker's own
-    /// 503 is an answer and is not.
-    #[test]
-    fn a_read_answered_by_a_gateway_error_is_asked_again() {
-        for status in [502, 504] {
-            let (target, server) = scripted_server(vec![
-                Step::Reply(status, b"<html>bad gateway</html>".to_vec()),
-                Step::Reply(200, b"object wire".to_vec()),
-            ]);
-            with_cached_worker_token(&target);
-            assert_eq!(
-                target.get_object(&[0x0B; 16]).unwrap().as_deref(),
-                Some(&b"object wire"[..])
-            );
-            assert_eq!(server.join().unwrap().len(), 2, "{status}");
-        }
-        let (target, server) = scripted_server(vec![
-            json_step(503, serde_json::json!({"error": "unavailable"})),
-            Step::Reply(200, b"object wire".to_vec()),
-        ]);
-        with_cached_worker_token(&target);
-        assert!(matches!(
-            target.get_object(&[0x0B; 16]),
-            Err(CloudError::Rejected(503, _))
-        ));
-        assert_eq!(server.join().unwrap().len(), 1);
-    }
 }
 
 #[cfg(test)]
@@ -5367,10 +5281,15 @@ mod paging_and_pin_tests {
                 finished: false.into(),
             }),
         };
-        assert_eq!(target.get_object(&[4; 16]).unwrap(), Some(b"x".to_vec()));
         assert_eq!(
             target
-                .get_object_with_restore_pin(&[4; 16], Some(&pin))
+                .get_object(&[4; 16], crate::ObjectReadCaller::Other)
+                .unwrap(),
+            Some(b"x".to_vec())
+        );
+        assert_eq!(
+            target
+                .get_object_with_restore_pin(&[4; 16], Some(&pin), crate::ObjectReadCaller::Other)
                 .unwrap(),
             Some(b"x".to_vec())
         );

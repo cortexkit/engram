@@ -275,8 +275,14 @@ fn verified_retention_state(
     let Some(reference) = &token.body.folded_commit else {
         return Ok(None);
     };
-    match session::state::read_authenticated_commit(target, ks, reference, Some(cache))
-        .map_err(takeover_mismatch)?
+    match session::state::read_authenticated_commit(
+        target,
+        ks,
+        reference,
+        Some(cache),
+        ObjectReadCaller::LeaseVerify,
+    )
+    .map_err(takeover_mismatch)?
     {
         engram_core::commit::DecodedSessionCommit::V2(commit) => Ok(Some(commit.body)),
         engram_core::commit::DecodedSessionCommit::V1(_) => Ok(None),
@@ -366,8 +372,13 @@ pub(crate) fn verify_local_session_extension(
             matched_floors.insert((*label).to_owned());
         }
     }
-    let heads =
-        session::state::visit_records(target, ks, &token.body, Some(cache), |seq, record| {
+    let heads = session::state::visit_records(
+        target,
+        ks,
+        &token.body,
+        Some(cache),
+        ObjectReadCaller::LeaseVerify,
+        |seq, record| {
             // A walk can run for many minutes; stop at the next record once
             // the module is shutting down rather than keep the store open.
             if crate::session_runtime::background::verification_stopping() {
@@ -413,8 +424,9 @@ pub(crate) fn verify_local_session_extension(
                 return Err("local session records diverge from cloud".into());
             }
             Ok(())
-        })
-        .map_err(takeover_mismatch)?;
+        },
+    )
+    .map_err(takeover_mismatch)?;
     for (label, (floor, _)) in local_floors {
         if floor > heads.get(label).copied().unwrap_or(0) {
             return Err(takeover_mismatch("local floor is above the cloud head"));
@@ -528,8 +540,13 @@ pub(crate) fn import_verified_session_head(
             )
             .map_err(store_error)?;
     }
-    let offsets =
-        session::state::visit_records(target, ks, &token.body, Some(cache), |seq, record| {
+    let offsets = session::state::visit_records(
+        target,
+        ks,
+        &token.body,
+        Some(cache),
+        ObjectReadCaller::LeaseVerify,
+        |seq, record| {
             #[cfg(test)]
             before_takeover_record();
             before_write(false).map_err(|(_, detail)| detail)?;
@@ -567,8 +584,9 @@ pub(crate) fn import_verified_session_head(
                     .map_err(|error| error.to_string())?;
             }
             Ok(())
-        })
-        .map_err(|error| ("takeover_verification_failed".into(), error))?;
+        },
+    )
+    .map_err(|error| ("takeover_verification_failed".into(), error))?;
     before_write(true)?;
     store
         .import_session_stream_offsets(session_ref, &offsets)
@@ -600,10 +618,16 @@ pub(crate) fn save_takeover_binding(
     union.push(blob.object_id);
     if let Some(reference) = &token.body.folded_commit {
         union.extend(
-            session::state::fold_refs_cached(target, ks, reference, cache)
-                .map_err(|error| ("takeover_verification_failed".into(), error))?
-                .iter()
-                .map(|reference| reference.object_id),
+            session::state::fold_refs_cached(
+                target,
+                ks,
+                reference,
+                cache,
+                ObjectReadCaller::LeaseVerify,
+            )
+            .map_err(|error| ("takeover_verification_failed".into(), error))?
+            .iter()
+            .map(|reference| reference.object_id),
         );
     }
     // Resolve every cloud reference before fencing the final binding. If a
@@ -856,6 +880,7 @@ pub(crate) fn reconstruct_archive_index_cached(
     ks: &keystore::Keystore,
     archive_ids: &[[u8; 16]],
     cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<engram_core::cloud::token::ObjRef>, String> {
     let mut references = Vec::with_capacity(archive_ids.len());
     for object_id in archive_ids {
@@ -865,9 +890,12 @@ pub(crate) fn reconstruct_archive_index_cached(
             .flatten();
         let was_cached = cached.is_some();
         let wire = match cached {
-            Some(wire) => wire,
+            Some(wire) => {
+                target.object_read_metrics().cache_hit(caller);
+                wire
+            }
             None => target
-                .get_object(object_id)
+                .get_object(object_id, caller)
                 .map_err(|error| format!("header archive fetch failed: {error:?}"))?
                 .ok_or_else(|| "header archive is absent from object storage".to_string())?,
         };

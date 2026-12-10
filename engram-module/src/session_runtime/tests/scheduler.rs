@@ -528,9 +528,10 @@ fn restart_read_inventory(
     mut add: impl FnMut([u8; 16], usize),
 ) {
     use engram_core::commit::{SessionIndexChildKind as ChildKind, SessionIndexLevel as Level};
-    let (blob, token) = read_current_session_token(target, ks, session)
-        .unwrap()
-        .unwrap();
+    let (blob, token) =
+        read_current_session_token(target, ks, session, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     add(blob.object_id, 0);
     let status = target.session_status(ks.account_id, session).unwrap();
     for archive in session_archive_ids(&status).unwrap() {
@@ -543,7 +544,14 @@ fn restart_read_inventory(
         return;
     };
     add(reference.object_id, 0);
-    let commit = session::state::read_authenticated_commit(target, ks, &reference, None).unwrap();
+    let commit = session::state::read_authenticated_commit(
+        target,
+        ks,
+        &reference,
+        None,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap();
     let history = commit.history();
     if let Some(slab) = &history.open_slab {
         add(slab.object_id, 2);
@@ -556,18 +564,30 @@ fn restart_read_inventory(
     {
         add(super_index.object_id, 1);
         leaves.extend(
-            session::state::read_index(target, ks, super_index, Level::Super)
-                .unwrap()
-                .entries
-                .into_iter()
-                .map(|entry| entry.obj),
+            session::state::read_index(
+                target,
+                ks,
+                super_index,
+                Level::Super,
+                crate::ObjectReadCaller::Other,
+            )
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.obj),
         );
     }
     for leaf in leaves {
         add(leaf.object_id, 1);
-        for entry in session::state::read_index(target, ks, &leaf, Level::Leaf)
-            .unwrap()
-            .entries
+        for entry in session::state::read_index(
+            target,
+            ks,
+            &leaf,
+            Level::Leaf,
+            crate::ObjectReadCaller::Other,
+        )
+        .unwrap()
+        .entries
         {
             add(
                 entry.obj.object_id,
@@ -2096,9 +2116,10 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
     door_admit(&foreign, id, offset, b"bb").unwrap();
     session_idle_settle(&foreign, &foreign_target, id);
     release_for_idle_wake(&foreign, &foreign_target, id);
-    let (_, cloud_head) = read_current_session_token(&target, &ks, id)
-        .unwrap()
-        .unwrap();
+    let (_, cloud_head) =
+        read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     assert_eq!(cloud_head.body.holder, foreign_ks.device_pseudonym);
     assert!(cloud_head.body.token_seq > receipt.token_seq);
 

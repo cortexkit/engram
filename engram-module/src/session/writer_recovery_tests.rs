@@ -394,7 +394,7 @@ mod session_v3_writer_recovery {
         let mut last_seq = 0;
         let mut previous_open = None;
         for pass in 1..=4 {
-            let (_, token) = read_current_session_token(&target, &ks, id).unwrap().unwrap();
+            let (_, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().unwrap();
             assert_eq!(token.body.token_seq, pass);
             assert!(token.body.tails.is_empty());
             assert!(token.body.last_seq > last_seq);
@@ -404,7 +404,7 @@ mod session_v3_writer_recovery {
                 &target,
                 &ks,
                 token.body.folded_commit.as_ref().unwrap(),
-                None,
+                None, crate::ObjectReadCaller::Other,
             )
             .unwrap();
             let history = commit.history();
@@ -415,7 +415,7 @@ mod session_v3_writer_recovery {
                     &target,
                     &ks,
                     history.open_leaf.as_ref().unwrap(),
-                    engram_core::commit::SessionIndexLevel::Leaf,
+                    engram_core::commit::SessionIndexLevel::Leaf, crate::ObjectReadCaller::Other,
                 )
                 .unwrap();
                 assert!(leaf.entries.iter().any(|entry| entry.obj.digest == previous));
@@ -433,7 +433,7 @@ mod session_v3_writer_recovery {
                 assert_eq!(last_seq, RECORDS);
                 let mut actual_digest = blake3::Hasher::new();
                 let mut visited = 0;
-                session::state::visit_records(&target, &ks, &token.body, None, |seq, record| {
+                session::state::visit_records(&target, &ks, &token.body, None, crate::ObjectReadCaller::Other, |seq, record| {
                     visited += 1;
                     assert_eq!(seq, visited);
                     assert_eq!(record.offset, (seq - 1) * RECORD_BYTES as u64);
@@ -472,7 +472,7 @@ mod session_v3_writer_recovery {
         drop(db);
         let mut current = container.head.token_object_id.unwrap().0;
         let mut previous = container.head.header_hash.unwrap().0;
-        let mut body = read_current_session_token(target, ks, id)
+        let mut body = read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap()
             .1
@@ -612,7 +612,7 @@ mod session_v3_writer_recovery {
         );
         assert!(result.is_ok(), "{:?}", result.err());
         assert_eq!(read_fold_journal(store, id).unwrap().history_unrepairable, None);
-        let (_, token) = read_current_session_token(&target, &ks, id)
+        let (_, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap();
         assert_eq!(token.body.last_seq, 1);
@@ -707,7 +707,7 @@ mod session_v3_writer_recovery {
             // counters would leave behind: a checkpoint naming a 65th header,
             // which the cloud refuses on every resend.
             let status = target.session_status(ks.account_id, id).unwrap();
-            let (blob, token) = read_current_session_token(&target, &ks, id)
+            let (blob, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
                 .unwrap()
                 .unwrap();
             let mut body = token.body;
@@ -733,7 +733,7 @@ mod session_v3_writer_recovery {
                 .body
                 .folded_commit
                 .as_ref()
-                .map(|reference| session::state::fold_refs(&target, &ks, reference))
+                .map(|reference| session::state::fold_refs(&target, &ks, reference, crate::ObjectReadCaller::Other))
                 .transpose()
                 .unwrap()
                 .unwrap_or_default();
@@ -772,7 +772,7 @@ mod session_v3_writer_recovery {
         );
         let (_, container) = session::device_lease::read(&target, ks.account_id, id).unwrap();
         assert!(container.unwrap().header_interval.len() < limit);
-        let (_, token) = read_current_session_token(&target, &ks, id)
+        let (_, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap();
         assert_eq!(token.body.last_seq, 2);

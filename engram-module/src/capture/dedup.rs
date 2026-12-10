@@ -362,9 +362,12 @@ impl EngramState {
                     Err(problem) => format!("staged copy unreadable: {problem}"),
                     Ok(Ok(_)) => unreachable!("matched above"),
                 };
-                let cloud_wire = match target
-                    .map(|cloud| cloud.get_object(&generation.manifest_object_id))
-                {
+                let cloud_wire = match target.map(|cloud| {
+                    cloud.get_object(
+                        &generation.manifest_object_id,
+                        cloud::object_read_metrics::ObjectReadCaller::Capture,
+                    )
+                }) {
                     Some(Ok(Some(wire))) => Ok(wire),
                     Some(Ok(None)) => Err("the cloud has no such object".to_string()),
                     Some(Err(error)) if read_unavailable(&error) => {
@@ -424,10 +427,15 @@ impl EngramState {
                 return Ok(Some(wire));
             }
             match target {
-                Some(cloud) => cloud.get_object(&object_id).map_err(|error| {
-                    cloud_unavailable = read_unavailable(&error);
-                    format!("cloud read failed: {error:?}")
-                }),
+                Some(cloud) => cloud
+                    .get_object(
+                        &object_id,
+                        cloud::object_read_metrics::ObjectReadCaller::Capture,
+                    )
+                    .map_err(|error| {
+                        cloud_unavailable = read_unavailable(&error);
+                        format!("cloud read failed: {error:?}")
+                    }),
                 None if ks.is_cloud_enrollment() => {
                     cloud_unavailable = true;
                     Err("no cloud target while the piece is absent from staging".into())

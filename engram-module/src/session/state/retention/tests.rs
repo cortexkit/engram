@@ -156,10 +156,17 @@ impl Fixture {
     }
     fn replay(&self) -> Result<Vec<(u64, Record)>, String> {
         let mut got = vec![];
-        visit_records(&self.server.target, &self.ks, &self.body, None, |seq, r| {
-            got.push((seq, r));
-            Ok(())
-        })?;
+        visit_records(
+            &self.server.target,
+            &self.ks,
+            &self.body,
+            None,
+            crate::ObjectReadCaller::Other,
+            |seq, r| {
+                got.push((seq, r));
+                Ok(())
+            },
+        )?;
         Ok(got)
     }
 }
@@ -451,9 +458,14 @@ fn signed_fold_excludes_pending_hub_cut_but_keeps_cloud_reservation() {
             .unwrap()
             .insert(path(&upload.object_id), upload.bytes.clone());
     }
-    let DecodedSessionCommit::V2(signed) =
-        read_authenticated_commit(&f.server.target, &f.ks, &plan.commit_ref, None).unwrap()
-    else {
+    let DecodedSessionCommit::V2(signed) = read_authenticated_commit(
+        &f.server.target,
+        &f.ks,
+        &plan.commit_ref,
+        None,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap() else {
         panic!("expected a signed retention commit");
     };
     assert_eq!(
@@ -491,8 +503,15 @@ fn first_esc2_fold_requires_every_index_and_signs_only_the_folded_end() {
         .lock()
         .unwrap()
         .insert(path(&upload.object_id), upload.bytes.clone());
-    let index =
-        read_index_with_summaries(&f.server.target, &f.ks, &leaf.0, Level::Leaf, None).unwrap();
+    let index = read_index_with_summaries(
+        &f.server.target,
+        &f.ks,
+        &leaf.0,
+        Level::Leaf,
+        None,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap();
     assert_eq!(
         index.entries[0].summary.as_ref().unwrap().first_seq,
         1,
@@ -696,6 +715,7 @@ fn fold_appends_stream_slots_without_resorting_esi2_ranges() {
         plan.state.open_leaf.as_ref().unwrap(),
         Level::Leaf,
         None,
+        crate::ObjectReadCaller::Other,
     )
     .unwrap();
     assert_eq!(
@@ -805,7 +825,8 @@ fn compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids() 
         archive_refs(
             &f.server.target,
             &f.ks,
-            f.body.folded_commit.as_ref().unwrap()
+            f.body.folded_commit.as_ref().unwrap(),
+            crate::ObjectReadCaller::Other
         )
         .unwrap(),
         [archive.obj, archive2.obj, open_archive.obj]
@@ -824,6 +845,7 @@ fn compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids() 
         &step.state.history.closed_super_indexes[0],
         Level::Super,
         None,
+        crate::ObjectReadCaller::Other,
     )
     .unwrap();
     let leaf = read_index_with_summaries(
@@ -832,6 +854,7 @@ fn compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids() 
         &sup.entries[0].obj,
         Level::Leaf,
         None,
+        crate::ObjectReadCaller::Other,
     )
     .unwrap();
     assert_eq!(

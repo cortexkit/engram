@@ -187,8 +187,9 @@ impl EngramState {
             let local_end = store
                 .session_wal_watermark(session_ref)
                 .map_err(store_error)?;
-            let mut covered = read_session_token_fields(&target, &ks, session_ref)
-                .is_ok_and(|(_, last_seq)| last_seq >= local_end);
+            let mut covered =
+                read_session_token_fields(&target, &ks, session_ref, ObjectReadCaller::LeaseVerify)
+                    .is_ok_and(|(_, last_seq)| last_seq >= local_end);
             let mut is_fold = status["lastCasWasFold"] == serde_json::Value::Bool(true);
             let mut previous_seq = status["tokenSeq"].as_u64().unwrap_or(0);
             let mut settlement_waits = 0;
@@ -203,8 +204,13 @@ impl EngramState {
                     .session_status(ks.account_id, session_ref)
                     .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
                 is_fold = refreshed["lastCasWasFold"] == serde_json::Value::Bool(true);
-                covered = read_session_token_fields(&target, &ks, session_ref)
-                    .is_ok_and(|(_, last_seq)| last_seq >= local_end);
+                covered = read_session_token_fields(
+                    &target,
+                    &ks,
+                    session_ref,
+                    ObjectReadCaller::LeaseVerify,
+                )
+                .is_ok_and(|(_, last_seq)| last_seq >= local_end);
                 let next_seq = refreshed["tokenSeq"].as_u64().unwrap_or(0);
                 if next_seq <= previous_seq {
                     settlement_waits += 1;
@@ -249,9 +255,10 @@ impl EngramState {
         // requests carries the cloud client's request timeout, so the wait is
         // bounded by that one release step.
         // No upload or coverage pass runs while the fence is held.
-        let covered_seq = read_session_token_fields(&target, &ks, session_ref)
-            .ok()
-            .map(|(_, last_seq)| last_seq);
+        let covered_seq =
+            read_session_token_fields(&target, &ks, session_ref, ObjectReadCaller::LeaseVerify)
+                .ok()
+                .map(|(_, last_seq)| last_seq);
         let fence = self.session_handoff_fence_for(session_ref);
         let _fence = fence.lock().unwrap_or_else(|error| {
             eprintln!("engram: recovering poisoned session handoff fence");
@@ -581,15 +588,29 @@ impl EngramState {
         session_ref: [u8; 16],
     ) -> Result<(), (String, String)> {
         let cache = session_door::read_cache(self, ks, session_ref)?;
-        if read_current_session_token_cached(target, ks, session_ref, Some(&cache))
-            .map_err(|e| ("unavailable".into(), e))?
-            .is_some()
+        if read_current_session_token_cached(
+            target,
+            ks,
+            session_ref,
+            Some(&cache),
+            ObjectReadCaller::LeaseVerify,
+        )
+        .map_err(|e| ("unavailable".into(), e))?
+        .is_some()
         {
             let status = target
                 .session_status(ks.account_id, session_ref)
                 .map_err(cloud_route_error)?;
-            verified_session_headers_cached(target, ks, session_ref, &status, None, Some(&cache))
-                .map_err(|e| ("unavailable".into(), e))?;
+            verified_session_headers_cached(
+                target,
+                ks,
+                session_ref,
+                &status,
+                None,
+                Some(&cache),
+                ObjectReadCaller::LeaseVerify,
+            )
+            .map_err(|e| ("unavailable".into(), e))?;
         }
         Ok(())
     }
@@ -702,148 +723,147 @@ impl EngramState {
         let mut extension = None;
         let mut history_receipt = None;
         let mut exact_receipt = None;
-        let verified =
-            match read_current_session_token_classified(target, ks, session_ref, Some(&cache)) {
-                // An empty session has no existing cloud token or records to verify.
-                Ok(None) => true,
-                Ok(Some((blob, token))) => {
-                    let roster_ok = ks.roster_devices.iter().any(|(pubkey, _)| {
-                        ed25519_dalek::VerifyingKey::from_bytes(pubkey)
-                            .map(|key| token.verify(&key))
-                            .unwrap_or(false)
-                    });
-                    if roster_ok && token.body.session_ref == session_ref {
-                        let ancestry_status = target
-                            .session_status(ks.account_id, session_ref)
-                            .map_err(cloud_route_error)?;
-                        let ancestry = verified_session_headers_cached(
-                            target,
-                            ks,
-                            session_ref,
-                            &ancestry_status,
-                            None,
-                            Some(&cache),
-                        )
-                        .map_err(|error| ("takeover_verification_failed".into(), error))?;
-                        let head = ancestry.first().ok_or((
+        let verified = match read_current_session_token_classified(
+            target,
+            ks,
+            session_ref,
+            Some(&cache),
+            ObjectReadCaller::LeaseVerify,
+        ) {
+            // An empty session has no existing cloud token or records to verify.
+            Ok(None) => true,
+            Ok(Some((blob, token))) => {
+                let roster_ok = ks.roster_devices.iter().any(|(pubkey, _)| {
+                    ed25519_dalek::VerifyingKey::from_bytes(pubkey)
+                        .map(|key| token.verify(&key))
+                        .unwrap_or(false)
+                });
+                if roster_ok && token.body.session_ref == session_ref {
+                    let ancestry_status = target
+                        .session_status(ks.account_id, session_ref)
+                        .map_err(cloud_route_error)?;
+                    let ancestry = verified_session_headers_cached(
+                        target,
+                        ks,
+                        session_ref,
+                        &ancestry_status,
+                        None,
+                        Some(&cache),
+                        ObjectReadCaller::LeaseVerify,
+                    )
+                    .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                    let head = ancestry.first().ok_or((
+                        "takeover_verification_failed".into(),
+                        "signed head header missing".into(),
+                    ))?;
+                    if head.token_blob_b3 != blob.object_b3()
+                        || head.body
+                            != token
+                                .body
+                                .header_body_with_predecessor_hash(
+                                    head.body.predecessor_header_hash,
+                                )
+                                .map_err(|e| {
+                                    ("takeover_verification_failed".into(), format!("{e:?}"))
+                                })?
+                    {
+                        return Err((
                             "takeover_verification_failed".into(),
-                            "signed head header missing".into(),
-                        ))?;
-                        if head.token_blob_b3 != blob.object_b3()
-                            || head.body
-                                != token
-                                    .body
-                                    .header_body_with_predecessor_hash(
-                                        head.body.predecessor_header_hash,
-                                    )
-                                    .map_err(|e| {
-                                        ("takeover_verification_failed".into(), format!("{e:?}"))
-                                    })?
-                        {
-                            return Err((
-                                "takeover_verification_failed".into(),
-                                "signed head header disagrees with token body".into(),
-                            ));
+                            "signed head header disagrees with token body".into(),
+                        ));
+                    }
+                    #[cfg(test)]
+                    TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().as_mut() {
+                            hook();
                         }
+                    });
+                    let identity = (token.body.token_seq, blob.object_id, blob.object_b3());
+                    let mut fence =
+                        TakeoverImportFence::new(store, target, ks, session_ref, Some(identity));
+                    let own_head = own_history_head(ks, &blob, &token, &ancestry_status);
+                    let exact = if allow_exact {
+                        own_head.clone().and_then(|head| {
+                            exact_history_extension(store, target, ks, &token, &cache, head)
+                        })
+                    } else {
+                        Err("full verification required for this acquisition")
+                    };
+                    extension = match exact {
+                        Ok(extension) => {
+                            if let Ok(mut head) = own_head {
+                                head.streams.clone_from(&extension.streams);
+                                exact_receipt = Some(head);
+                            }
+                            Some(extension)
+                        }
+                        Err(reason) => {
+                            _walk_phase = self.track_session_phase(
+                                session_ref,
+                                crate::state::SessionPhase::Verifying,
+                            );
+                            log_history_verification(session_ref, "full walk", reason);
+                            let verified = verify_local_session_extension(
+                                store,
+                                target,
+                                ks,
+                                session_ref,
+                                &token,
+                                &cache,
+                            )?;
+                            if let (Ok(mut head), Some(verified)) = (own_head, verified.as_ref()) {
+                                head.streams.clone_from(&verified.streams);
+                                history_receipt = Some(head);
+                            }
+                            verified
+                        }
+                    };
+                    let mut before_write = |force| {
+                        fence.check(force)?;
                         #[cfg(test)]
-                        TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+                        TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
                             if let Some(hook) = hook.borrow_mut().as_mut() {
                                 hook();
                             }
                         });
-                        let identity = (token.body.token_seq, blob.object_id, blob.object_b3());
-                        let mut fence = TakeoverImportFence::new(
+                        Ok(force.then(|| fence.status.clone().unwrap()))
+                    };
+                    if extension.is_some() {
+                        save_takeover_binding(
                             store,
                             target,
                             ks,
                             session_ref,
-                            Some(identity),
-                        );
-                        let own_head = own_history_head(ks, &blob, &token, &ancestry_status);
-                        let exact = if allow_exact {
-                            own_head.clone().and_then(|head| {
-                                exact_history_extension(store, target, ks, &token, &cache, head)
-                            })
-                        } else {
-                            Err("full verification required for this acquisition")
-                        };
-                        extension = match exact {
-                            Ok(extension) => {
-                                if let Ok(mut head) = own_head {
-                                    head.streams.clone_from(&extension.streams);
-                                    exact_receipt = Some(head);
-                                }
-                                Some(extension)
-                            }
-                            Err(reason) => {
-                                _walk_phase = self.track_session_phase(
-                                    session_ref,
-                                    crate::state::SessionPhase::Verifying,
-                                );
-                                log_history_verification(session_ref, "full walk", reason);
-                                let verified = verify_local_session_extension(
-                                    store,
-                                    target,
-                                    ks,
-                                    session_ref,
-                                    &token,
-                                    &cache,
-                                )?;
-                                if let (Ok(mut head), Some(verified)) =
-                                    (own_head, verified.as_ref())
-                                {
-                                    head.streams.clone_from(&verified.streams);
-                                    history_receipt = Some(head);
-                                }
-                                verified
-                            }
-                        };
-                        let mut before_write = |force| {
-                            fence.check(force)?;
-                            #[cfg(test)]
-                            TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
-                                if let Some(hook) = hook.borrow_mut().as_mut() {
-                                    hook();
-                                }
-                            });
-                            Ok(force.then(|| fence.status.clone().unwrap()))
-                        };
-                        if extension.is_some() {
-                            save_takeover_binding(
-                                store,
-                                target,
-                                ks,
-                                session_ref,
-                                (&blob, &token),
-                                &cache,
-                                &mut before_write,
-                            )?;
-                        } else {
-                            import_verified_session_head(
-                                store,
-                                target,
-                                ks,
-                                session_ref,
-                                (&blob, &token),
-                                &cache,
-                                &mut before_write,
-                            )?;
-                        }
-                        expected_head = Some(identity);
-                        true
+                            (&blob, &token),
+                            &cache,
+                            &mut before_write,
+                        )?;
                     } else {
-                        false
+                        import_verified_session_head(
+                            store,
+                            target,
+                            ks,
+                            session_ref,
+                            (&blob, &token),
+                            &cache,
+                            &mut before_write,
+                        )?;
                     }
+                    expected_head = Some(identity);
+                    true
+                } else {
+                    false
                 }
-                // A head that is missing, malformed or fails authentication is
-                // a verification FAILURE (fail closed). A failed cloud read is
-                // not evidence about the head: the lease stays in
-                // TakeoverVerify and the next attempt verifies again.
-                Err(TokenReadError::Unavailable(reason)) => {
-                    return Err(("cloud_unreachable".into(), reason));
-                }
-                Err(TokenReadError::Untrusted(_) | TokenReadError::Gone(_)) => false,
-            };
+            }
+            // A head that is missing, malformed or fails authentication is
+            // a verification FAILURE (fail closed). A failed cloud read is
+            // not evidence about the head: the lease stays in
+            // TakeoverVerify and the next attempt verifies again.
+            Err(TokenReadError::Unavailable(reason)) => {
+                return Err(("cloud_unreachable".into(), reason));
+            }
+            Err(TokenReadError::Untrusted(_) | TokenReadError::Gone(_)) => false,
+        };
         if !verified {
             let _lease = session_door::VERIFY_LEASE_LANE
                 .lock()

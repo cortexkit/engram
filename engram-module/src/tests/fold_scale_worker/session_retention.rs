@@ -64,12 +64,12 @@ fn head(
     ks: &keystore::Keystore,
     id: [u8; 16],
 ) -> engram_core::commit::SessionCommitV2 {
-    let (_, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
+    let (_, token) = read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other).unwrap().unwrap();
     let decoded = session::state::read_authenticated_commit(
         target,
         ks,
         token.body.folded_commit.as_ref().unwrap(),
-        None,
+        None, crate::ObjectReadCaller::Other,
     )
     .unwrap();
     let DecodedSessionCommit::V2(signed) = decoded else {
@@ -92,9 +92,9 @@ fn closed_slabs(
         .iter()
         .chain(commit.history.open_super_index.iter())
     {
-        let index = session::state::read_index(target, ks, reference, Level::Super).unwrap();
+        let index = session::state::read_index(target, ks, reference, Level::Super, crate::ObjectReadCaller::Other).unwrap();
         for entry in index.entries {
-            let leaf = session::state::read_index(target, ks, &entry.obj, Level::Leaf).unwrap();
+            let leaf = session::state::read_index(target, ks, &entry.obj, Level::Leaf, crate::ObjectReadCaller::Other).unwrap();
             if leaf.entries.iter().any(|entry| entry.kind == Kind::Slab) {
                 leaves += 1;
             }
@@ -107,7 +107,7 @@ fn closed_slabs(
         }
     }
     if let Some(reference) = &commit.history.open_leaf {
-        let leaf = session::state::read_index(target, ks, reference, Level::Leaf).unwrap();
+        let leaf = session::state::read_index(target, ks, reference, Level::Leaf, crate::ObjectReadCaller::Other).unwrap();
         slabs.extend(
             leaf.entries
                 .into_iter()
@@ -169,7 +169,7 @@ fn cloud_rows(
             |r| r.get(0),
         )
         .unwrap();
-    json!({"closure":closure, "openClaims":open, "objects": objects.iter().map(|object| json!({"object_id":object,"protected":closure.contains(object),"present":target.get_object(object).unwrap().is_some()})).collect::<Vec<_>>()})
+    json!({"closure":closure, "openClaims":open, "objects": objects.iter().map(|object| json!({"object_id":object,"protected":closure.contains(object),"present":target.get_object(object, crate::ObjectReadCaller::Other).unwrap().is_some()})).collect::<Vec<_>>()})
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn session_trim_sweep_releases_only_superseded_cloud_roots_real_worker() {
     );
     finish(&state, &target, id);
     assert_eq!(head(&target, &ks, id).streams[0].floor, floor);
-    let (_, token) = read_current_session_token(&target, &ks, id)
+    let (_, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
     settle_now(&state, &target, &ks, id, token.body.token_seq);
@@ -371,7 +371,7 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
     // before admission; clear only its ephemeral binding to model that restart
     // and make the normal door perform the authoritative container read/bind.
     let old_ks = state.enrollment().unwrap();
-    let before = read_current_session_token(&other_target, &other_ks, id)
+    let before = read_current_session_token(&other_target, &other_ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap()
         .1
@@ -422,7 +422,7 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
         ),
         "former holder refuses publication after the fenced bind"
     );
-    let after = read_current_session_token(&other_target, &other_ks, id)
+    let after = read_current_session_token(&other_target, &other_ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap()
         .1

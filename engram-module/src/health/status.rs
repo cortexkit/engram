@@ -1472,6 +1472,7 @@ impl EngramState {
         status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
         status["pageDbVersionAges"] = page_db_version_ages;
         status["configError"] = json!(config_error);
+        status["objectReads"] = cloud::object_read_metrics::cumulative_json();
         // The scheduler's last power and network-cost sample, with the
         // provider that produced each value. Reported from memory: a probe
         // here can block for its whole timeout, so status never samples. Null

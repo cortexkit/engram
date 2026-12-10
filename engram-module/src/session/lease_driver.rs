@@ -1241,6 +1241,7 @@ fn parse_lease_status(status: &serde_json::Value) -> Result<LeaseRead, Transport
 /// ancestry header with the object protection request, then read the exact
 /// cloud token head to classify success even after a lost HTTP response.
 pub struct CloudTokenCasPublisher<'a> {
+    pub(crate) object_read_caller: crate::ObjectReadCaller,
     pub keystore: &'a crate::keystore::Keystore,
     pub token_claim_seq: u64,
     pub store: &'a EngramStore,
@@ -1478,6 +1479,7 @@ impl CloudTokenCasPublisher<'_> {
             self.keystore,
             request.ancestry_header.body.folded_commit.as_ref(),
             self.session_ref,
+            self.object_read_caller,
         )
         .map_err(UploadError::Rejected)?;
         let closure =

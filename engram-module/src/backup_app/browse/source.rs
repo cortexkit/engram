@@ -138,7 +138,10 @@ fn read_root(
     key: GenerationKey,
 ) -> Result<AuthenticatedManifest, Refusal> {
     let wire = target
-        .get_object(&key.object_id)
+        .get_object(
+            &key.object_id,
+            crate::cloud::object_read_metrics::ObjectReadCaller::Browse,
+        )
         .map_err(|_| {
             (
                 "cloud_read_error".into(),
@@ -248,11 +251,16 @@ pub(super) fn read_entries(
         &crate::pieced_keys_from_keystore(ks),
         |ids| {
             ordered_cloud_reads(ids.iter().copied().map(ObjectRead::Cloud).collect(), |id| {
-                target.get_object(&id).map_err(|_| {
-                    ManifestResolveError::PieceFetchFailed(
-                        "The cloud index piece could not be read.".into(),
+                target
+                    .get_object(
+                        &id,
+                        crate::cloud::object_read_metrics::ObjectReadCaller::Browse,
                     )
-                })
+                    .map_err(|_| {
+                        ManifestResolveError::PieceFetchFailed(
+                            "The cloud index piece could not be read.".into(),
+                        )
+                    })
             })
         },
         selection,

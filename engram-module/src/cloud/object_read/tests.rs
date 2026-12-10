@@ -1,0 +1,93 @@
+use super::*;
+use crate::cloud::tests::{json_step, scripted_server, with_cached_worker_token, Step};
+
+#[test]
+fn object_read_retries_internal_error_then_returns_bytes() {
+    let (mut target, server) = scripted_server(vec![
+        json_step(500, serde_json::json!({"code": "internal_error"})),
+        Step::Reply(200, b"object wire".to_vec()),
+    ]);
+    target.isolate_object_read_metrics();
+    with_cached_worker_token(&target);
+    let result = target.get_object(&[0x0B; 16], ObjectReadCaller::ManualVerify);
+    let requests = server.join().unwrap();
+    assert_eq!(result.unwrap().as_deref(), Some(&b"object wire"[..]));
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        target.object_read_metrics().json()["manual_verify"],
+        serde_json::json!({"getAttempts": 2, "cacheHits": 0, "bytes": 11})
+    );
+}
+
+#[test]
+fn object_read_preserves_the_last_server_error_after_all_attempts() {
+    let bodies = (1..=TRANSPORT_ATTEMPTS)
+        .map(|attempt| serde_json::json!({"code": "internal_error", "attempt": attempt}))
+        .collect::<Vec<_>>();
+    let (target, server) = scripted_server(
+        bodies
+            .iter()
+            .map(|body| json_step(500, body.clone()))
+            .collect(),
+    );
+    with_cached_worker_token(&target);
+    let error = target
+        .get_object(&[0x0B; 16], ObjectReadCaller::Other)
+        .unwrap_err();
+    assert!(
+        matches!(&error, CloudError::Rejected(500, body) if body == &bodies.last().unwrap().to_string()),
+        "{error:?}"
+    );
+    assert_eq!(server.join().unwrap().len(), TRANSPORT_ATTEMPTS as usize);
+}
+
+#[test]
+fn object_read_missing_is_not_retried() {
+    let (mut target, server) = scripted_server(vec![
+        json_step(404, serde_json::json!({"code": "not_found"})),
+        Step::Reply(200, b"object wire".to_vec()),
+    ]);
+    target.isolate_object_read_metrics();
+    with_cached_worker_token(&target);
+    assert!(target
+        .get_object(&[0x0B; 16], ObjectReadCaller::Browse)
+        .unwrap()
+        .is_none());
+    assert_eq!(server.join().unwrap().len(), 1);
+    assert_eq!(
+        target.object_read_metrics().json()["browse"],
+        serde_json::json!({"getAttempts": 1, "cacheHits": 0, "bytes": 0})
+    );
+}
+
+/// A gateway error on a read says the Worker's answer never arrived, not
+/// that the read was refused, so the read is asked again. The Worker's own
+/// 503 is an answer and is not.
+#[test]
+fn a_read_answered_by_a_gateway_error_is_asked_again() {
+    for status in [502, 504] {
+        let (target, server) = scripted_server(vec![
+            Step::Reply(status, b"<html>bad gateway</html>".to_vec()),
+            Step::Reply(200, b"object wire".to_vec()),
+        ]);
+        with_cached_worker_token(&target);
+        assert_eq!(
+            target
+                .get_object(&[0x0B; 16], ObjectReadCaller::Other)
+                .unwrap()
+                .as_deref(),
+            Some(&b"object wire"[..])
+        );
+        assert_eq!(server.join().unwrap().len(), 2, "{status}");
+    }
+    let (target, server) = scripted_server(vec![
+        json_step(503, serde_json::json!({"error": "unavailable"})),
+        Step::Reply(200, b"object wire".to_vec()),
+    ]);
+    with_cached_worker_token(&target);
+    assert!(matches!(
+        target.get_object(&[0x0B; 16], ObjectReadCaller::Other),
+        Err(CloudError::Rejected(503, _))
+    ));
+    assert_eq!(server.join().unwrap().len(), 1);
+}

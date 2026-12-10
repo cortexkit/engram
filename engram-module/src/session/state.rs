@@ -5,7 +5,10 @@
 //! the planner. Publication and WAL pruning belong to the lease driver.
 
 use super::writer::{TailUpload, TailUploader, WalSource, WriterLoop, TAIL_BYTE_BUDGET};
-use crate::{cloud::CloudTarget, keystore::Keystore};
+use crate::{
+    cloud::{object_read_metrics::ObjectReadCaller, CloudTarget},
+    keystore::Keystore,
+};
 use engram_core::commit::{
     CommitRef, DecodedSessionCommit, ObjRef, SessionCommit, SessionIndex,
     SessionIndexChildKind as ChildKind, SessionIndexEntry, SessionIndexLevel as Level,
@@ -41,10 +44,10 @@ fn open_object(
     target: &CloudTarget,
     ks: &Keystore,
     id: [u8; 16],
-    epoch: u32,
-    encoding: u8,
+    (epoch, encoding): (u32, u8),
     kind: ObjectType,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<(Vec<u8>, Vec<u8>), FoldReadError> {
     let writer_cache = super::read_cache::writer_cache();
     let cache = cache.or(writer_cache.as_ref());
@@ -54,10 +57,13 @@ fn open_object(
         .map_err(FoldReadError::Unavailable)?
         .flatten();
     let was_cached = cached.is_some();
+    if was_cached {
+        target.object_read_metrics().cache_hit(caller);
+    }
     let wire = match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, id)) {
         Some(wire) => wire,
         None => target
-            .get_object(&id)
+            .get_object(&id, caller)
             .map_err(|error| {
                 FoldReadError::Unavailable(format!(
                     "{}: {error:?}",
@@ -94,8 +100,9 @@ pub fn read_reference(
     ks: &Keystore,
     reference: &ObjRef,
     kind: ObjectType,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<u8>, String> {
-    read_reference_cached(target, ks, reference, kind, None)
+    read_reference_cached(target, ks, reference, kind, None, caller)
 }
 
 pub(crate) fn read_reference_cached(
@@ -104,8 +111,10 @@ pub(crate) fn read_reference_cached(
     reference: &ObjRef,
     kind: ObjectType,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<u8>, String> {
-    read_reference_classified(target, ks, reference, kind, cache).map_err(|error| error.to_string())
+    read_reference_classified(target, ks, reference, kind, cache, caller)
+        .map_err(|error| error.to_string())
 }
 
 fn read_reference_classified(
@@ -114,15 +123,16 @@ fn read_reference_classified(
     reference: &ObjRef,
     kind: ObjectType,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<u8>, FoldReadError> {
     let (raw, wire) = open_object(
         target,
         ks,
         reference.object_id,
-        reference.key_epoch,
-        reference.encoding_id,
+        (reference.key_epoch, reference.encoding_id),
         kind,
         cache,
+        caller,
     )?;
     if raw.len() as u64 != reference.raw_len
         || *blake3::hash(&raw).as_bytes() != reference.digest
@@ -141,8 +151,9 @@ pub fn read_commit(
     target: &CloudTarget,
     ks: &Keystore,
     reference: &CommitRef,
+    caller: ObjectReadCaller,
 ) -> Result<SessionCommit, String> {
-    read_commit_cached(target, ks, reference, None)
+    read_commit_cached(target, ks, reference, None, caller)
 }
 
 fn read_commit_cached(
@@ -150,10 +161,13 @@ fn read_commit_cached(
     ks: &Keystore,
     reference: &CommitRef,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<SessionCommit, String> {
-    Ok(read_authenticated_commit(target, ks, reference, cache)?
-        .history()
-        .clone())
+    Ok(
+        read_authenticated_commit(target, ks, reference, cache, caller)?
+            .history()
+            .clone(),
+    )
 }
 
 /// Authenticate either commit generation without discarding signed stream state.
@@ -162,8 +176,9 @@ pub fn read_authenticated_commit(
     ks: &Keystore,
     reference: &CommitRef,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<DecodedSessionCommit, String> {
-    read_commit_classified(target, ks, reference, cache).map_err(|error| error.to_string())
+    read_commit_classified(target, ks, reference, cache, caller).map_err(|error| error.to_string())
 }
 
 fn read_commit_classified(
@@ -171,15 +186,16 @@ fn read_commit_classified(
     ks: &Keystore,
     reference: &CommitRef,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<DecodedSessionCommit, FoldReadError> {
     let (raw, _) = open_object(
         target,
         ks,
         reference.object_id,
-        reference.key_epoch,
-        reference.encoding_id,
+        (reference.key_epoch, reference.encoding_id),
         ObjectType::Slab,
         cache,
+        caller,
     )?;
     let commit = DecodedSessionCommit::decode_plaintext(&raw).map_err(|_| {
         FoldReadError::Mismatch(object_error(
@@ -210,8 +226,9 @@ pub fn read_index(
     ks: &Keystore,
     reference: &ObjRef,
     level: Level,
+    caller: ObjectReadCaller,
 ) -> Result<SessionIndex, String> {
-    read_index_cached(target, ks, reference, level, None)
+    read_index_cached(target, ks, reference, level, None, caller)
 }
 
 /// Reconstruct the finalized index graph from authenticated encrypted objects.
@@ -221,11 +238,12 @@ pub fn v3_indexes(
     ks: &Keystore,
     commit: Option<&engram_core::commit::CommitRef>,
     session_ref: [u8; 16],
+    caller: ObjectReadCaller,
 ) -> Result<std::collections::BTreeMap<[u8; 16], engram_core::cloud::v3::closure::Index>, String> {
     use engram_core::cloud::v3::closure::{Index, IndexKind};
     let mut out = std::collections::BTreeMap::new();
     let Some(commit) = commit else { return Ok(out) };
-    let state = read_authenticated_commit(target, ks, commit, None)?;
+    let state = read_authenticated_commit(target, ks, commit, None, caller)?;
     let history = state.history();
     let mut pending: Vec<_> = history
         .closed_super_indexes
@@ -239,7 +257,7 @@ pub fn v3_indexes(
         if out.contains_key(&reference.object_id) {
             continue;
         }
-        let index = read_index(target, ks, &reference, level)?;
+        let index = read_index(target, ks, &reference, level, caller)?;
         if level == Level::Super {
             pending.extend(index.entries.iter().map(|e| (e.obj.clone(), Level::Leaf)));
         }
@@ -269,9 +287,10 @@ fn read_index_cached(
     reference: &ObjRef,
     level: Level,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<SessionIndex, String> {
     Ok(retention::membership(&read_index_with_summaries(
-        target, ks, reference, level, cache,
+        target, ks, reference, level, cache, caller,
     )?))
 }
 
@@ -281,8 +300,10 @@ fn read_index_with_summaries(
     reference: &ObjRef,
     level: Level,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<engram_core::commit::SessionIndexV2, String> {
-    read_index_classified(target, ks, reference, level, cache).map_err(|error| error.to_string())
+    read_index_classified(target, ks, reference, level, cache, caller)
+        .map_err(|error| error.to_string())
 }
 
 fn read_index_classified(
@@ -291,8 +312,9 @@ fn read_index_classified(
     reference: &ObjRef,
     level: Level,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<engram_core::commit::SessionIndexV2, FoldReadError> {
-    let raw = read_reference_classified(target, ks, reference, ObjectType::Slab, cache)?;
+    let raw = read_reference_classified(target, ks, reference, ObjectType::Slab, cache, caller)?;
     let index = engram_core::commit::SessionIndexV2::decode(&raw).map_err(|_| {
         FoldReadError::Mismatch(object_error(
             "session_index_malformed",
@@ -313,6 +335,7 @@ fn visit_fold_index<E: From<FoldReadError>>(
     ks: &Keystore,
     commit: &SessionCommit,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
     mut visit: impl FnMut(engram_core::commit::SessionIndexEntryV2) -> Result<(), E>,
 ) -> Result<(), E> {
     for reference in commit
@@ -320,14 +343,20 @@ fn visit_fold_index<E: From<FoldReadError>>(
         .iter()
         .chain(&commit.open_super_index)
     {
-        for leaf in read_index_classified(target, ks, reference, Level::Super, cache)?.entries {
-            for entry in read_index_classified(target, ks, &leaf.obj, Level::Leaf, cache)?.entries {
+        for leaf in
+            read_index_classified(target, ks, reference, Level::Super, cache, caller)?.entries
+        {
+            for entry in
+                read_index_classified(target, ks, &leaf.obj, Level::Leaf, cache, caller)?.entries
+            {
                 visit(entry)?;
             }
         }
     }
     if let Some(reference) = &commit.open_leaf {
-        for entry in read_index_classified(target, ks, reference, Level::Leaf, cache)?.entries {
+        for entry in
+            read_index_classified(target, ks, reference, Level::Leaf, cache, caller)?.entries
+        {
             visit(entry)?;
         }
     }
@@ -358,8 +387,9 @@ pub fn fold_refs(
     target: &CloudTarget,
     ks: &Keystore,
     reference: &CommitRef,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<ObjRef>, String> {
-    Ok(commit_roots(&read_commit(target, ks, reference)?))
+    Ok(commit_roots(&read_commit(target, ks, reference, caller)?))
 }
 
 pub fn fold_refs_cached(
@@ -367,12 +397,14 @@ pub fn fold_refs_cached(
     ks: &Keystore,
     reference: &CommitRef,
     cache: &super::read_cache::ReadCache,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<ObjRef>, String> {
     Ok(commit_roots(&read_commit_cached(
         target,
         ks,
         reference,
         Some(cache),
+        caller,
     )?))
 }
 
@@ -383,7 +415,7 @@ fn history_entries(
     commit: &SessionCommit,
     visit: impl FnMut(SessionIndexEntry) -> Result<(), String>,
 ) -> Result<(), String> {
-    history_entries_cached(target, ks, commit, None, visit)
+    history_entries_cached(target, ks, commit, None, ObjectReadCaller::Other, visit)
 }
 
 fn history_entries_cached(
@@ -391,6 +423,7 @@ fn history_entries_cached(
     ks: &Keystore,
     commit: &SessionCommit,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
     mut visit: impl FnMut(SessionIndexEntry) -> Result<(), String>,
 ) -> Result<(), String> {
     for reference in commit
@@ -398,14 +431,16 @@ fn history_entries_cached(
         .iter()
         .chain(commit.open_super_index.iter())
     {
-        for leaf in read_index_cached(target, ks, reference, Level::Super, cache)?.entries {
-            for entry in read_index_cached(target, ks, &leaf.obj, Level::Leaf, cache)?.entries {
+        for leaf in read_index_cached(target, ks, reference, Level::Super, cache, caller)?.entries {
+            for entry in
+                read_index_cached(target, ks, &leaf.obj, Level::Leaf, cache, caller)?.entries
+            {
                 visit(entry)?;
             }
         }
     }
     if let Some(reference) = &commit.open_leaf {
-        for entry in read_index_cached(target, ks, reference, Level::Leaf, cache)?.entries {
+        for entry in read_index_cached(target, ks, reference, Level::Leaf, cache, caller)?.entries {
             visit(entry)?;
         }
     }
@@ -418,8 +453,9 @@ pub fn archive_refs(
     target: &CloudTarget,
     ks: &Keystore,
     reference: &CommitRef,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<ObjRef>, String> {
-    archive_refs_cached(target, ks, reference, None)
+    archive_refs_cached(target, ks, reference, None, caller)
 }
 
 pub fn archive_refs_cached(
@@ -427,13 +463,15 @@ pub fn archive_refs_cached(
     ks: &Keystore,
     reference: &CommitRef,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<ObjRef>, String> {
     let mut archives = Vec::new();
     history_entries_cached(
         target,
         ks,
-        &read_commit_cached(target, ks, reference, cache)?,
+        &read_commit_cached(target, ks, reference, cache, caller)?,
         cache,
+        caller,
         |entry| {
             if entry.kind == ChildKind::HeaderArchive {
                 archives.push(entry.obj);
@@ -448,6 +486,7 @@ pub fn read_records(
     target: &CloudTarget,
     ks: &Keystore,
     body: &engram_core::cloud::token::TokenBody,
+    caller: ObjectReadCaller,
 ) -> Result<
     (
         Vec<super::records::Record>,
@@ -456,7 +495,7 @@ pub fn read_records(
     String,
 > {
     let mut records = Vec::new();
-    let offsets = visit_records(target, ks, body, None, |_, record| {
+    let offsets = visit_records(target, ks, body, None, caller, |_, record| {
         records.push(record);
         Ok(())
     })?;
@@ -470,9 +509,10 @@ pub fn visit_records(
     ks: &Keystore,
     body: &engram_core::cloud::token::TokenBody,
     cache: Option<&super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
     visit: impl FnMut(u64, super::records::Record) -> Result<(), String>,
 ) -> Result<std::collections::BTreeMap<String, u64>, String> {
-    replay::visit_records(target, ks, body, cache, visit)
+    replay::visit_records(target, ks, body, cache, caller, visit)
 }
 
 #[derive(Debug)]
@@ -710,7 +750,15 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
     let previous = body
         .folded_commit
         .as_ref()
-        .map(|reference| read_authenticated_commit(target, ks, reference, None))
+        .map(|reference| {
+            read_authenticated_commit(
+                target,
+                ks,
+                reference,
+                None,
+                ObjectReadCaller::WriterCommitIndex,
+            )
+        })
         .transpose()?;
     let mut state = previous
         .as_ref()
@@ -760,7 +808,16 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
     let leaf_v2 = state
         .open_leaf
         .as_ref()
-        .map(|reference| read_index_with_summaries(target, ks, reference, Level::Leaf, None))
+        .map(|reference| {
+            read_index_with_summaries(
+                target,
+                ks,
+                reference,
+                Level::Leaf,
+                None,
+                ObjectReadCaller::WriterCommitIndex,
+            )
+        })
         .transpose()?
         .unwrap_or(engram_core::commit::SessionIndexV2 {
             level: Level::Leaf,
@@ -775,7 +832,15 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
     let mut super_index = state
         .open_super_index
         .as_ref()
-        .map(|reference| read_index(target, ks, reference, Level::Super))
+        .map(|reference| {
+            read_index(
+                target,
+                ks,
+                reference,
+                Level::Super,
+                ObjectReadCaller::WriterCommitIndex,
+            )
+        })
         .transpose()?
         .unwrap_or(SessionIndex {
             level: Level::Super,
@@ -800,7 +865,13 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
             });
         input.extend(match raw {
             Some(raw) => raw,
-            None => read_reference(target, ks, reference, ObjectType::Slab)?,
+            None => read_reference(
+                target,
+                ks,
+                reference,
+                ObjectType::Slab,
+                ObjectReadCaller::Writer,
+            )?,
         });
     }
     if state.folded_seq < body.last_seq {
@@ -825,7 +896,13 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
             Some(raw) => input.extend(raw),
             None => {
                 for reference in &body.tails {
-                    input.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
+                    input.extend(read_reference(
+                        target,
+                        ks,
+                        reference,
+                        ObjectType::Slab,
+                        ObjectReadCaller::Writer,
+                    )?);
                 }
             }
         }
@@ -1306,7 +1383,13 @@ pub(crate) mod tests {
             append(&store, &mut body, &mut records, 900_000);
         }
         compact(&server.target, &ks, &mut body, &mut writer, &store).unwrap();
-        let old = read_commit(&server.target, &ks, body.folded_commit.as_ref().unwrap()).unwrap();
+        let old = read_commit(
+            &server.target,
+            &ks,
+            body.folded_commit.as_ref().unwrap(),
+            crate::ObjectReadCaller::Other,
+        )
+        .unwrap();
         let mut carried = Vec::new();
         history_entries(&server.target, &ks, &old, |entry| {
             carried.push(entry);
@@ -1397,7 +1480,12 @@ pub(crate) mod tests {
         }
         body.folded_commit = Some(plan.commit_ref);
         body.tails.clear();
-        assert_eq!(read_records(&server.target, &ks, &body).unwrap().0, records);
+        assert_eq!(
+            read_records(&server.target, &ks, &body, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .0,
+            records
+        );
         drop(writer);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1421,7 +1509,13 @@ pub(crate) mod tests {
             append(&store, &mut body, &mut records, 900_000);
         }
         compact(&server.target, &ks, &mut body, &mut writer, &store).unwrap();
-        let old = read_commit(&server.target, &ks, body.folded_commit.as_ref().unwrap()).unwrap();
+        let old = read_commit(
+            &server.target,
+            &ks,
+            body.folded_commit.as_ref().unwrap(),
+            crate::ObjectReadCaller::Other,
+        )
+        .unwrap();
         let record = super::super::records::Record {
             stream: "host".into(),
             offset: 7_200_000,
@@ -1487,7 +1581,12 @@ pub(crate) mod tests {
         upload_fold_plan(&server.target, &ks, body.session_ref, 1, &plan).unwrap();
         body.folded_commit = Some(plan.commit_ref);
         body.tails.clear();
-        assert_eq!(read_records(&server.target, &ks, &body).unwrap().0, records);
+        assert_eq!(
+            read_records(&server.target, &ks, &body, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .0,
+            records
+        );
         let mut carried = Vec::new();
         history_entries(&server.target, &ks, &old, |entry| {
             carried.push(entry);
@@ -1502,21 +1601,28 @@ pub(crate) mod tests {
         let path = object_path(&slab.object_id);
         let original = server.objects.lock().unwrap().remove(&path).unwrap();
         assert_eq!(
-            read_records(&server.target, &ks, &body).unwrap_err(),
+            read_records(&server.target, &ks, &body, crate::ObjectReadCaller::Other).unwrap_err(),
             object_error("session_object_missing", &slab.object_id)
         );
         let mut corrupt = original.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         server.objects.lock().unwrap().insert(path.clone(), corrupt);
         assert_eq!(
-            read_records(&server.target, &ks, &body).unwrap_err(),
+            read_records(&server.target, &ks, &body, crate::ObjectReadCaller::Other).unwrap_err(),
             object_error("session_object_corrupt", &slab.object_id)
         );
         server.objects.lock().unwrap().insert(path, original);
         let mut wrong = slab.clone();
         wrong.wire_len += 1;
         assert_eq!(
-            read_reference(&server.target, &ks, &wrong, ObjectType::Slab).unwrap_err(),
+            read_reference(
+                &server.target,
+                &ks,
+                &wrong,
+                ObjectType::Slab,
+                crate::ObjectReadCaller::Other
+            )
+            .unwrap_err(),
             object_error("session_object_corrupt", &slab.object_id)
         );
         drop(writer);

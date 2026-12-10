@@ -111,7 +111,11 @@ impl CloudObjectReader for cloud::CloudTarget {
     }
 
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
-        cloud::CloudTarget::get_object(self, object_id)
+        cloud::CloudTarget::get_object(
+            self,
+            object_id,
+            cloud::object_read_metrics::ObjectReadCaller::Export,
+        )
     }
 
     fn control_chain(

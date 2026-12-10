@@ -26,6 +26,7 @@ mod capture_hold;
 mod capture_manifest;
 mod cli;
 mod cloud;
+use cloud::object_read_metrics::ObjectReadCaller;
 mod config;
 mod cut_ops;
 mod entry_floors;
@@ -444,6 +445,7 @@ where
         tokio::spawn(Arc::clone(&state).retry_vault()),
         tokio::spawn(hub_cut_jobs::run(Arc::clone(&state), data_dir)),
         tokio::spawn(archive::import::expiry_loop(Arc::clone(&state))),
+        tokio::spawn(cloud::object_read_metrics::log_hourly()),
     ];
     background_tasks.extend(settings_task);
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {

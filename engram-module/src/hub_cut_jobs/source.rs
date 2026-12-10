@@ -94,19 +94,31 @@ impl Cloud {
             .ok_or_else(|| Error::Unavailable("cloud target is unavailable".into()))?;
         let cache = session_door::read_cache(state, ks, session)
             .map_err(|(_, message)| Error::Unavailable(message))?;
-        let (_, token) =
-            crate::read_current_session_token_classified(&target, ks, session, Some(&cache))
-                .map_err(|error| match error {
-                    TokenReadError::Gone(_) => Error::Gone,
-                    TokenReadError::Untrusted(_) => Error::Mismatch,
-                    TokenReadError::Unavailable(message) => Error::Unavailable(message),
-                })?
-                .ok_or(Error::Gone)?;
+        let (_, token) = crate::read_current_session_token_classified(
+            &target,
+            ks,
+            session,
+            Some(&cache),
+            crate::ObjectReadCaller::CutMove,
+        )
+        .map_err(|error| match error {
+            TokenReadError::Gone(_) => Error::Gone,
+            TokenReadError::Untrusted(_) => Error::Mismatch,
+            TokenReadError::Unavailable(message) => Error::Unavailable(message),
+        })?
+        .ok_or(Error::Gone)?;
         if token.body.holder != ks.device_pseudonym {
             return Err(Error::Gone);
         }
-        let records = FoldedRange::open(&target, ks, &token.body, stream, Some(&cache))
-            .map_err(fold_error)?;
+        let records = FoldedRange::open(
+            &target,
+            ks,
+            &token.body,
+            stream,
+            Some(&cache),
+            crate::ObjectReadCaller::CutMove,
+        )
+        .map_err(fold_error)?;
         Ok(Self {
             target,
             cache,

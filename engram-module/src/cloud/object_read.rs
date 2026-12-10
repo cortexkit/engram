@@ -1,5 +1,9 @@
 use super::*;
 use crate::entry_floors::{FloorPage, FloorView};
+use object_read_metrics::{ObjectReadCaller, ObjectReadMetrics, OBJECT_READS};
+
+#[cfg(test)]
+mod tests;
 
 impl CloudTarget {
     pub(crate) fn restore_generation_page(
@@ -135,10 +139,48 @@ impl CloudTarget {
         self.post_signed_lifecycle_act(&ks.account_id, &wire)
     }
 
-    /// GET one object's wire bytes (restore path). 404 → None so the
+    pub fn session_token(
+        &self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+        caller: ObjectReadCaller,
+    ) -> Result<serde_json::Value, CloudError> {
+        let mut status = self.session_status(account_id, session_ref)?;
+        let Some(object_id) = status
+            .get("currentObjectId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_array)
+        else {
+            status["current"] = serde_json::Value::Null;
+            return Ok(status);
+        };
+        let wire = self
+            .get_object(&object_id, caller)?
+            .ok_or_else(|| CloudError::Http("session token head object is absent".into()))?;
+        let blob =
+            engram_core::cloud::token::TokenBlob::from_wire(object_id, wire).map_err(|error| {
+                CloudError::Http(format!("session token blob is malformed: {error:?}"))
+            })?;
+        status["current"] = hex(&blob.encoded()).into();
+        Ok(status)
+    }
+
+    pub(crate) fn object_read_metrics(&self) -> &ObjectReadMetrics {
+        #[cfg(test)]
+        if let Some(metrics) = &self.object_read_metrics {
+            return metrics;
+        }
+        &OBJECT_READS
+    }
+
+    /// GET one object's wire bytes. 404 → None so the
     /// caller distinguishes absent from transport failure.
-    pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
-        self.get_object_with_restore_pin(object_id, None)
+    pub fn get_object(
+        &self,
+        object_id: &[u8; 16],
+        caller: ObjectReadCaller,
+    ) -> Result<Option<Vec<u8>>, CloudError> {
+        self.get_object_with_restore_pin(object_id, None, caller)
     }
 
     /// GET one object, optionally on behalf of a restore run. Only the restore
@@ -152,6 +194,7 @@ impl CloudTarget {
         &self,
         object_id: &[u8; 16],
         pin: Option<&CloudRestorePin>,
+        caller: ObjectReadCaller,
     ) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
         // Immutable reads can safely resend server failures, but a typed 503
@@ -164,9 +207,14 @@ impl CloudTarget {
                     pin.ensure_valid()?;
                     request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
                 }
+                let metrics = self.object_read_metrics();
+                metrics.get_attempt(caller);
                 let reply = exchange(request)?;
                 match reply.status {
-                    200 => Ok(Some(reply.body)),
+                    200 => {
+                        metrics.downloaded(caller, reply.body.len());
+                        Ok(Some(reply.body))
+                    }
                     404 => Ok(None),
                     status => Err(CloudError::Rejected(status, reply.error_text()).into()),
                 }

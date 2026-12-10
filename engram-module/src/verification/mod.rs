@@ -1,3 +1,4 @@
+use crate::cloud::object_read_metrics::ObjectReadCaller;
 use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS};
 use crate::*;
 use engram_core::{
@@ -6,9 +7,8 @@ use engram_core::{
     restore::{ChunkSource, ObjectReadError, ObjectReadSource, RestoreError, VerifyFailure},
 };
 
-/// Reads one object's sealed bytes from the cloud. `CloudTarget` is the
-/// production reader; tests substitute an in-memory copy of the cloud so a
-/// cloud-only verification can run, and be corrupted, without a Worker.
+/// Reads one object's sealed bytes from the cloud. The production reader uses
+/// `CloudTarget`; tests can verify healthy and corrupted objects without a Worker.
 pub(crate) trait CloudObjectReader: Send + Sync {
     /// `Ok(None)` when the cloud answered that the object does not exist.
     fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError>;
@@ -23,9 +23,13 @@ impl std::fmt::Display for CloudReadError {
     }
 }
 
-impl CloudObjectReader for cloud::CloudTarget {
+struct VerifyCloudTarget(cloud::CloudTarget, ObjectReadCaller);
+
+impl CloudObjectReader for VerifyCloudTarget {
     fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
-        self.get_object(object_id).map_err(CloudReadError::from)
+        self.0
+            .get_object(object_id, self.1)
+            .map_err(CloudReadError::from)
     }
 }
 
@@ -298,13 +302,14 @@ impl EngramState {
         // generation sweep delete, so it holds the run guard like they do: a
         // directory removed mid-read reports objects as failed that are not.
         let _guard = RunGuard::acquire(self, RunKind::Verify)?;
-        self.verify_generation(params)
+        self.verify_generation(params, ObjectReadCaller::ManualVerify)
     }
 
     /// The body of `backup.verify`; the caller holds the run guard.
     pub(crate) fn verify_generation(
         &self,
         params: &serde_json::Value,
+        caller: ObjectReadCaller,
     ) -> Result<serde_json::Value, (String, String)> {
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -330,17 +335,17 @@ impl EngramState {
         let local = store.generation(seq).map_err(store_error)?;
         let staging_root = kf.data_dir().join("staging");
         let not_found = || ("not_found".into(), "no such generation".into());
-        let (cloud, cloud_reader) =
-            self.verify_cloud(params, &ks, read_source)
-                .map_err(|error| {
-                    if local.is_none()
-                        && matches!(error.0.as_str(), "cloud_unavailable" | "cloud_unreachable")
-                    {
-                        not_found()
-                    } else {
-                        error
-                    }
-                })?;
+        let (cloud, cloud_reader) = self
+            .verify_cloud(params, &ks, read_source, caller)
+            .map_err(|error| {
+                if local.is_none()
+                    && matches!(error.0.as_str(), "cloud_unavailable" | "cloud_unreachable")
+                {
+                    not_found()
+                } else {
+                    error
+                }
+            })?;
         let allow_offline = || {
             // Both verify sources require a local ledger row. Still check a
             // reachable chain before reporting a missing rank as not found.
@@ -619,6 +624,7 @@ impl EngramState {
         params: &serde_json::Value,
         ks: &keystore::Keystore,
         read_source: VerifyReadSource,
+        caller: ObjectReadCaller,
     ) -> Result<
         (
             Option<cloud::CloudTarget>,
@@ -653,9 +659,9 @@ impl EngramState {
                 Some(target)
             }
         };
-        let reader = target
-            .clone()
-            .map(|target| Arc::new(target) as Arc<dyn CloudObjectReader>);
+        let reader = target.clone().map(|target| {
+            Arc::new(VerifyCloudTarget(target, caller)) as Arc<dyn CloudObjectReader>
+        });
         Ok((target, reader))
     }
 
@@ -772,7 +778,7 @@ impl EngramState {
         params["generation"] = json!(generation);
         params["sample"] = json!(SCHEDULED_VERIFY_SAMPLE_PER_ENTRY);
         params["source"] = json!(VerifyReadSource::Cloud.as_str());
-        let result = self.verify_generation(&params);
+        let result = self.verify_generation(&params, ObjectReadCaller::ScheduledVerify);
         drop(guard);
         match result {
             // No cloud to read from, or it could not be reached: the check

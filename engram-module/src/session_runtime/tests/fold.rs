@@ -439,7 +439,10 @@ pub(crate) mod fold_scale_worker {
         let store = state.store.as_ref().unwrap();
         renew(state, target, ks, id);
         let status = target.session_status(ks.account_id, id).unwrap();
-        let (old_blob, old) = read_current_session_token(target, ks, id).unwrap().unwrap();
+        let (old_blob, old) =
+            read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         let mut body = old.body;
         protected_slabs.extend(body.tails.iter().map(|r| hex16(&r.object_id)));
         body.predecessor_token_hash = body.plaintext_hash().unwrap();
@@ -586,7 +589,14 @@ pub(crate) mod fold_scale_worker {
         });
         write_fold_journal(store, id, &journal).unwrap();
         store.put_writer_fold_plan(id, &saved, &fallback).unwrap();
-        let result = resume_writer_fold(store, target, ks, id, &saved);
+        let result = resume_writer_fold(
+            store,
+            target,
+            ks,
+            id,
+            &saved,
+            crate::ObjectReadCaller::Other,
+        );
         if result
             .as_ref()
             .is_err_and(|(code, _)| code == "batch_floor")
@@ -595,7 +605,15 @@ pub(crate) mod fold_scale_worker {
             std::thread::sleep(std::time::Duration::from_millis(
                 retry_at.saturating_sub(session_wall_now_ms()) + 1,
             ));
-            resume_writer_fold(store, target, ks, id, &saved).unwrap();
+            resume_writer_fold(
+                store,
+                target,
+                ks,
+                id,
+                &saved,
+                crate::ObjectReadCaller::Other,
+            )
+            .unwrap();
         } else {
             result.unwrap();
         }
@@ -622,13 +640,18 @@ pub(crate) mod fold_scale_worker {
             .put_session_root(&engram_store::SessionRootRow {
                 session_ref: id,
                 token_seq: saved.token_seq,
-                last_verified_token_hash: read_current_session_token(target, ks, id)
-                    .unwrap()
-                    .unwrap()
-                    .1
-                    .body
-                    .plaintext_hash()
-                    .unwrap(),
+                last_verified_token_hash: read_current_session_token(
+                    target,
+                    ks,
+                    id,
+                    crate::ObjectReadCaller::Other,
+                )
+                .unwrap()
+                .unwrap()
+                .1
+                .body
+                .plaintext_hash()
+                .unwrap(),
             })
             .unwrap();
         let status = target.session_status(ks.account_id, id).unwrap();
@@ -643,6 +666,7 @@ pub(crate) mod fold_scale_worker {
             ks,
             &archive_ref,
             engram_core::envelope::ObjectType::TokenHeaderArchive,
+            crate::ObjectReadCaller::Other,
         )
         .unwrap();
         let archived = engram_core::cloud::token::decode_header_archive(&archive_bytes).unwrap();
@@ -659,9 +683,16 @@ pub(crate) mod fold_scale_worker {
                     .is_ok_and(|key| header.verify(&key))));
         }
         assert_eq!(
-            verified_session_headers(target, ks, id, &status, Some(saved.token_header_hash))
-                .unwrap()
-                .len(),
+            verified_session_headers(
+                target,
+                ks,
+                id,
+                &status,
+                Some(saved.token_header_hash),
+                crate::ObjectReadCaller::Other
+            )
+            .unwrap()
+            .len(),
             1
         );
         plan
@@ -831,8 +862,10 @@ pub(crate) mod fold_scale_worker {
         ks: &keystore::Keystore,
         id: [u8; 16],
     ) -> Vec<session::records::Record> {
-        let (_, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
-        session::state::read_records(target, ks, &token.body)
+        let (_, token) = read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
+        session::state::read_records(target, ks, &token.body, crate::ObjectReadCaller::Other)
             .unwrap()
             .0
     }
@@ -898,7 +931,10 @@ pub(crate) mod fold_scale_worker {
     ) {
         renew(state, target, ks, id);
         let status = target.session_status(ks.account_id, id).unwrap();
-        let (blob, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
+        let (blob, token) =
+            read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         let mut body = token.body;
         body.predecessor_token_hash = body.plaintext_hash().unwrap();
         body.token_seq += 1;
@@ -920,7 +956,9 @@ pub(crate) mod fold_scale_worker {
             None,
         )
         .unwrap();
-        let commit_state = session::state::read_commit(target, ks, &commit).unwrap();
+        let commit_state =
+            session::state::read_commit(target, ks, &commit, crate::ObjectReadCaller::Other)
+                .unwrap();
         let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
             &built.body,
             None,
@@ -946,6 +984,7 @@ pub(crate) mod fold_scale_worker {
         store.put_writer_claim_seq(id, seq).unwrap();
         use session::writer::TokenCasPublisher;
         let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+            object_read_caller: crate::ObjectReadCaller::Other,
             keystore: ks,
             token_claim_seq: seq,
             store,
@@ -1117,9 +1156,10 @@ pub(crate) mod fold_scale_worker {
         let mut children = BTreeSet::new();
         for expected_count in [256, 1] {
             renew(&state, &target, &ks, id);
-            let (_, token) = read_current_session_token(&target, &ks, id)
-                .unwrap()
-                .unwrap();
+            let (_, token) =
+                read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+                    .unwrap()
+                    .unwrap();
             let mut writer = WriterLoop::new_with_fold_state(
                 id,
                 StoreWalSource::new(store, id),
@@ -1270,9 +1310,10 @@ pub(crate) mod fold_scale_worker {
             expected.push(append(&state, id, "host", vec![0xB7; 20]));
             state.drive_session_writer(&target, &ks, id, false).unwrap();
         }
-        let (_, token) = read_current_session_token(&target, &ks, id)
-            .unwrap()
-            .unwrap();
+        let (_, token) =
+            read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         assert_eq!(token.body.tails.len(), 2);
         let allowed: BTreeSet<_> = token
             .body
@@ -1539,7 +1580,9 @@ pub(crate) mod fold_scale_worker {
         let durable = store.session_wal_watermark(id).unwrap();
         for _ in 0..3 {
             state.drive_session_writer(target, ks, id, false).unwrap();
-            if let Some((_, token)) = read_current_session_token(target, ks, id).unwrap() {
+            if let Some((_, token)) =
+                read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other).unwrap()
+            {
                 assert_session_settled(target, ks, id, token.body.token_seq);
                 if token.body.last_seq == durable {
                     break;
@@ -1547,7 +1590,7 @@ pub(crate) mod fold_scale_worker {
             }
         }
         assert_eq!(
-            read_current_session_token(target, ks, id)
+            read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other)
                 .unwrap()
                 .unwrap()
                 .1
@@ -1555,10 +1598,12 @@ pub(crate) mod fold_scale_worker {
                 .last_seq,
             durable
         );
-        let old = read_current_session_token(target, ks, id)
+        let old = read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .and_then(|(_, t)| t.body.folded_commit)
-            .map(|r| session::state::read_commit(target, ks, &r).unwrap());
+            .map(|r| {
+                session::state::read_commit(target, ks, &r, crate::ObjectReadCaller::Other).unwrap()
+            });
         proxy.take_requests();
         WRITER_FOLD_CRASH.with(|point| point.set(Some("after_plan")));
         let error = state
@@ -1573,11 +1618,19 @@ pub(crate) mod fold_scale_worker {
         let saved = store.pending_writer_fold_plan(id).unwrap().unwrap();
         state.drive_session_writer(target, ks, id, true).unwrap();
         let requests = proxy.take_requests();
-        let (_, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
+        let (_, token) = read_current_session_token(target, ks, id, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
         let commit_ref = token.body.folded_commit.unwrap();
         let plan = IncrementalFoldPlan {
             previous_folded_seq: saved.covered_through,
-            state: session::state::read_commit(target, ks, &commit_ref).unwrap(),
+            state: session::state::read_commit(
+                target,
+                ks,
+                &commit_ref,
+                crate::ObjectReadCaller::Other,
+            )
+            .unwrap(),
             commit_ref,
             uploads: saved
                 .objects
@@ -1777,9 +1830,10 @@ pub(crate) mod fold_scale_worker {
             expected.push(append(&state, id, "host", vec![at; 100]));
             state.drive_session_writer(&target, &ks, id, false).unwrap();
         }
-        let (_, token) = read_current_session_token(&target, &ks, id)
-            .unwrap()
-            .unwrap();
+        let (_, token) =
+            read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         assert_eq!(token.body.tails.len(), 2);
         assert!(token.body.folded_commit.is_none());
         assert!(state
@@ -1829,9 +1883,10 @@ pub(crate) mod fold_scale_worker {
                 .len(),
             1
         );
-        let (_, committed) = read_current_session_token(&target, &ks, id)
-            .unwrap()
-            .unwrap();
+        let (_, committed) =
+            read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         assert_eq!(committed.body.last_seq, 3);
         let added = committed
             .body
@@ -1850,6 +1905,7 @@ pub(crate) mod fold_scale_worker {
             &ks,
             added,
             engram_core::envelope::ObjectType::Slab,
+            crate::ObjectReadCaller::Other,
         )
         .unwrap();
         assert_eq!(
@@ -1938,21 +1994,28 @@ pub(crate) mod fold_scale_worker {
             assert!(plan.state.open_slab.is_none());
             assert_memberships(&worker, &ks, &plan, &mut children);
         }
-        let archive_only_state = read_current_session_token(&target, &ks, id)
-            .unwrap()
-            .unwrap()
-            .1
-            .body
-            .folded_commit
-            .unwrap();
-        let archive_only_commit =
-            session::state::read_commit(&target, &ks, &archive_only_state).unwrap();
+        let archive_only_state =
+            read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap()
+                .1
+                .body
+                .folded_commit
+                .unwrap();
+        let archive_only_commit = session::state::read_commit(
+            &target,
+            &ks,
+            &archive_only_state,
+            crate::ObjectReadCaller::Other,
+        )
+        .unwrap();
         assert_eq!(
             session::state::read_index(
                 &target,
                 &ks,
                 archive_only_commit.open_super_index.as_ref().unwrap(),
-                Level::Super
+                Level::Super,
+                crate::ObjectReadCaller::Other
             )
             .unwrap()
             .entries
@@ -1999,9 +2062,16 @@ pub(crate) mod fold_scale_worker {
         );
         let status = target.session_status(ks.account_id, id).unwrap();
         assert!(
-            verified_session_headers(&target, &ks, id, &status, None)
-                .unwrap()
-                .len()
+            verified_session_headers(
+                &target,
+                &ks,
+                id,
+                &status,
+                None,
+                crate::ObjectReadCaller::Other
+            )
+            .unwrap()
+            .len()
                 > mixed_folds as usize
         );
         // A fresh WAL exercises takeover decoding and imports every exact
@@ -2122,9 +2192,16 @@ pub(crate) mod fold_scale_worker {
         );
         let status = target.session_status(ks.account_id, id).unwrap();
         assert!(
-            verified_session_headers(&target, &ks, id, &status, None)
-                .unwrap()
-                .len()
+            verified_session_headers(
+                &target,
+                &ks,
+                id,
+                &status,
+                None,
+                crate::ObjectReadCaller::Other
+            )
+            .unwrap()
+            .len()
                 > archive_folds + mixed_folds
         );
         drop(state);

@@ -967,17 +967,23 @@ pub(super) fn folded_source() -> Option<FoldedSource> {
         .drive_session_writer(&target, &ks, SESSION, true)
         .unwrap();
     assert_eq!(store.session_wal_held_range(SESSION).unwrap(), Some((4, 4)));
-    let (_, token) = crate::read_current_session_token(&target, &ks, SESSION)
-        .unwrap()
-        .unwrap();
-    let commit =
-        session::state::read_commit(&target, &ks, token.body.folded_commit.as_ref().unwrap())
+    let (_, token) =
+        crate::read_current_session_token(&target, &ks, SESSION, crate::ObjectReadCaller::Other)
+            .unwrap()
             .unwrap();
+    let commit = session::state::read_commit(
+        &target,
+        &ks,
+        token.body.folded_commit.as_ref().unwrap(),
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap();
     let index = session::state::read_index(
         &target,
         &ks,
         &commit.open_leaf.unwrap(),
         SessionIndexLevel::Leaf,
+        crate::ObjectReadCaller::Other,
     )
     .unwrap();
     let closed_slab = index

@@ -821,7 +821,7 @@ fn pieced_retention_piece_survives_while_reused_and_unreferenced_after_last_ref(
         .or_else(|| state.cloud_target(&params))
         .expect("real-Worker target for retention check");
     let cloud_piece = target
-        .get_object(&shared_piece)
+        .get_object(&shared_piece, crate::ObjectReadCaller::Other)
         .expect("cloud read must not fail")
         .expect("shared piece must survive while B still reuses it");
     assert!(!cloud_piece.is_empty());

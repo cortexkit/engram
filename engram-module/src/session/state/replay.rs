@@ -77,12 +77,13 @@ pub(super) fn visit_records(
     ks: &Keystore,
     body: &engram_core::cloud::token::TokenBody,
     cache: Option<&super::super::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
     visit: impl FnMut(u64, super::super::records::Record) -> Result<(), String>,
 ) -> Result<BTreeMap<String, u64>, String> {
     let decoded = body
         .folded_commit
         .as_ref()
-        .map(|r| read_authenticated_commit(target, ks, r, cache))
+        .map(|r| read_authenticated_commit(target, ks, r, cache, caller))
         .transpose()?;
     let streams = match &decoded {
         Some(DecodedSessionCommit::V2(c)) => Some(c.body.streams.as_slice()),
@@ -107,8 +108,14 @@ pub(super) fn visit_records(
         let mut entry = |entry: SessionIndexEntryV2| -> Result<(), String> {
             match entry.kind {
                 ChildKind::Slab => {
-                    let raw =
-                        read_reference_cached(target, ks, &entry.obj, ObjectType::Slab, cache)?;
+                    let raw = read_reference_cached(
+                        target,
+                        ks,
+                        &entry.obj,
+                        ObjectType::Slab,
+                        cache,
+                        caller,
+                    )?;
                     replay.slab(
                         &raw,
                         entry.summary.as_ref().map(|s| s.first_seq),
@@ -122,14 +129,16 @@ pub(super) fn visit_records(
                     &entry.obj,
                     SESSION_ARCHIVE_OBJECT_TYPE,
                     cache,
+                    caller,
                 )
                 .map(|_| ()),
                 ChildKind::LeafIndex => Err("session_index_child_kind_invalid".into()),
             }
         };
-        visit_fold_index(target, ks, commit, cache, &mut entry)?;
+        visit_fold_index(target, ks, commit, cache, caller, &mut entry)?;
         if let Some(reference) = &commit.open_slab {
-            let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
+            let raw =
+                read_reference_cached(target, ks, reference, ObjectType::Slab, cache, caller)?;
             replay.slab(&raw, streams.map(|_| commit.retention_floor), None, true)?;
         }
         if (streams.is_none() || commit.open_slab.is_some()) && replay.seq != commit.folded_seq {
@@ -148,7 +157,7 @@ pub(super) fn visit_records(
         }
     }
     for reference in &body.tails {
-        let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
+        let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache, caller)?;
         replay.slab(&raw, None, None, false)?;
     }
     if replay.seq != body.last_seq {

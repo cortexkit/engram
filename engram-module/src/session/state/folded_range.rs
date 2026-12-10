@@ -11,6 +11,7 @@ struct Slab {
 /// ordinary replay. Requests advance through a single stream's frozen range;
 /// keep only one decoded slab for record boundaries shared by adjacent pages.
 pub(crate) struct FoldedRange {
+    caller: ObjectReadCaller,
     pending: VecDeque<Slab>,
     last_seq: u64,
     first_decoded: u64,
@@ -26,12 +27,13 @@ impl FoldedRange {
         token: &engram_core::cloud::token::TokenBody,
         stream: &str,
         cache: Option<&super::super::read_cache::ReadCache>,
+        caller: ObjectReadCaller,
     ) -> Result<Self, FoldReadError> {
         let reference = token
             .folded_commit
             .as_ref()
             .ok_or_else(|| FoldReadError::Gone("session has no folded commit".into()))?;
-        let decoded = read_commit_classified(target, ks, reference, cache)?;
+        let decoded = read_commit_classified(target, ks, reference, cache, caller)?;
         let commit = decoded.history();
         if commit.folded_seq > token.last_seq {
             return Err(FoldReadError::Mismatch(
@@ -53,20 +55,22 @@ impl FoldedRange {
             }
         };
         let mut pending = VecDeque::new();
-        visit_fold_index(target, ks, commit, cache, |entry| match entry.kind {
-            ChildKind::Slab => {
-                pending.push_back(Slab {
-                    reference: entry.obj,
-                    bounds: entry
-                        .summary
-                        .map(|summary| (summary.first_seq, summary.last_seq)),
-                });
-                Ok(())
+        visit_fold_index(target, ks, commit, cache, caller, |entry| {
+            match entry.kind {
+                ChildKind::Slab => {
+                    pending.push_back(Slab {
+                        reference: entry.obj,
+                        bounds: entry
+                            .summary
+                            .map(|summary| (summary.first_seq, summary.last_seq)),
+                    });
+                    Ok(())
+                }
+                ChildKind::HeaderArchive => Ok(()),
+                ChildKind::LeafIndex => Err(FoldReadError::Mismatch(
+                    "leaf contains another leaf index".into(),
+                )),
             }
-            ChildKind::HeaderArchive => Ok(()),
-            ChildKind::LeafIndex => Err(FoldReadError::Mismatch(
-                "leaf contains another leaf index".into(),
-            )),
         })?;
         if let Some(reference) = &commit.open_slab {
             pending.push_back(Slab {
@@ -76,6 +80,7 @@ impl FoldedRange {
             });
         }
         Ok(Self {
+            caller,
             pending,
             last_seq: 0,
             first_decoded: 1,
@@ -118,6 +123,7 @@ impl FoldedRange {
                     &slab.reference,
                     ObjectType::Slab,
                     cache,
+                    self.caller,
                 )?;
                 let decoded = records::decode(&raw).map_err(FoldReadError::Mismatch)?;
                 let first = slab.bounds.map_or(self.last_seq + 1, |(first, _)| first);

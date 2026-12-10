@@ -437,8 +437,13 @@ fn plan_step<W: WalSource, U: TailUploader>(
         .folded_commit
         .as_ref()
         .ok_or("trim_unavailable_legacy")?;
-    let DecodedSessionCommit::V2(previous) =
-        read_authenticated_commit(target, ks, reference, None)?
+    let DecodedSessionCommit::V2(previous) = read_authenticated_commit(
+        target,
+        ks,
+        reference,
+        None,
+        ObjectReadCaller::WriterCommitIndex,
+    )?
     else {
         return Err("trim_unavailable_legacy".into());
     };
@@ -495,12 +500,26 @@ fn plan_step<W: WalSource, U: TailUploader>(
     let mut supers = Vec::new();
     let mut leaves = Vec::new();
     for (super_at, reference) in super_refs.iter().enumerate() {
-        let index = read_index_with_summaries(target, ks, reference, Level::Super, None)?;
+        let index = read_index_with_summaries(
+            target,
+            ks,
+            reference,
+            Level::Super,
+            None,
+            ObjectReadCaller::WriterCommitIndex,
+        )?;
         for (leaf_at, leaf) in index.entries.iter().enumerate() {
             leaves.push(ClosedLeaf {
                 super_at,
                 leaf_at,
-                index: read_index_with_summaries(target, ks, &leaf.obj, Level::Leaf, None)?,
+                index: read_index_with_summaries(
+                    target,
+                    ks,
+                    &leaf.obj,
+                    Level::Leaf,
+                    None,
+                    ObjectReadCaller::WriterCommitIndex,
+                )?,
             });
         }
         supers.push(index);
@@ -515,7 +534,14 @@ fn plan_step<W: WalSource, U: TailUploader>(
         leaves.push(ClosedLeaf {
             super_at: open_leaf_at,
             leaf_at: 0,
-            index: read_index_with_summaries(target, ks, reference, Level::Leaf, None)?,
+            index: read_index_with_summaries(
+                target,
+                ks,
+                reference,
+                Level::Leaf,
+                None,
+                ObjectReadCaller::WriterCommitIndex,
+            )?,
         });
     }
     let positions = leaves
@@ -572,7 +598,13 @@ fn plan_step<W: WalSource, U: TailUploader>(
                 next = Some(first);
                 break;
             }
-            let raw = read_reference(target, ks, &entry.obj, ObjectType::Slab)?;
+            let raw = read_reference(
+                target,
+                ks,
+                &entry.obj,
+                ObjectType::Slab,
+                ObjectReadCaller::Writer,
+            )?;
             let records = super::super::records::decode(&raw)?;
             let summary = summarize(&records, first, &state.streams)?;
             verified_bytes += cost;
@@ -597,7 +629,13 @@ fn plan_step<W: WalSource, U: TailUploader>(
             if verified_bytes.saturating_add(cost) > verify_budget {
                 next = Some(state.history.retention_floor);
             } else {
-                let raw = read_reference(target, ks, reference, ObjectType::Slab)?;
+                let raw = read_reference(
+                    target,
+                    ks,
+                    reference,
+                    ObjectType::Slab,
+                    ObjectReadCaller::Writer,
+                )?;
                 let records = super::super::records::decode(&raw)?;
                 let summary = summarize(&records, state.history.retention_floor, &state.streams)?;
                 if summary.last_seq != state.history.folded_seq || seq >= summary.first_seq {
@@ -631,11 +669,18 @@ fn plan_step<W: WalSource, U: TailUploader>(
         // further down still need a following summarized slab.
         true
     } else if let Some(reference) = &state.history.open_leaf {
-        read_index_with_summaries(target, ks, reference, Level::Leaf, None)?
-            .entries
-            .iter()
-            .find(|e| e.kind == ChildKind::Slab)
-            .map_or(state.history.open_slab.is_some(), |e| e.summary.is_some())
+        read_index_with_summaries(
+            target,
+            ks,
+            reference,
+            Level::Leaf,
+            None,
+            ObjectReadCaller::WriterCommitIndex,
+        )?
+        .entries
+        .iter()
+        .find(|e| e.kind == ChildKind::Slab)
+        .map_or(state.history.open_slab.is_some(), |e| e.summary.is_some())
     } else {
         state.history.open_slab.is_some()
     };

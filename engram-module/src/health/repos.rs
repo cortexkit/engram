@@ -497,7 +497,10 @@ pub(crate) fn published_manifest_coverage(
         target
             .map(|cloud| {
                 cloud
-                    .get_object(&object_id)
+                    .get_object(
+                        &object_id,
+                        cloud::object_read_metrics::ObjectReadCaller::Browse,
+                    )
                     .map_err(|error| format!("cloud read failed: {error:?}"))
             })
             .unwrap_or(Ok(None))
@@ -517,7 +520,10 @@ pub(crate) fn published_manifest_coverage(
                 format!("{local_error}; cloud manifest read is unavailable without a worker target")
             })?;
             let wire = cloud
-                .get_object(&row.manifest_object_id)
+                .get_object(
+                    &row.manifest_object_id,
+                    cloud::object_read_metrics::ObjectReadCaller::Browse,
+                )
                 .map_err(|error| format!("{local_error}; reading cloud manifest: {error:?}"))?
                 .ok_or_else(|| format!("{local_error}; cloud manifest object was not found"))?;
             decode_generation_manifest_at(row, ks, &wire, Some(cloud), &mut fetch_piece)

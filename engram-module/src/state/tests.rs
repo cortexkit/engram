@@ -290,7 +290,7 @@ fn active_tail_replaces_orphaned_union_and_commits_set_real_worker() {
         .unwrap();
     door_admit(&state, id, 0, b"aa").unwrap();
     state.drive_session_writer(&target, &ks, id, false).unwrap();
-    let (_, before) = read_current_session_token(&target, &ks, id)
+    let (_, before) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
     assert!(before.body.folded_commit.is_none());
@@ -306,9 +306,10 @@ fn active_tail_replaces_orphaned_union_and_commits_set_real_worker() {
         .unwrap();
     door_admit(&state, id, 2, b"bb").unwrap();
     let outcome = state.drive_session_writer(&target, &ks, id, false);
-    let (blob, confirmed) = read_current_session_token(&target, &ks, id)
-        .unwrap()
-        .unwrap();
+    let (blob, confirmed) =
+        read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     assert_eq!(confirmed.body.token_seq, before.body.token_seq + 1);
     assert!(confirmed.body.folded_commit.is_none());
     assert_eq!(confirmed.body.tails.len(), 2);
@@ -360,7 +361,7 @@ fn active_fold_replaces_orphaned_union_and_commits_set_real_worker() {
     let store = state.store.as_ref().unwrap();
     door_admit(&state, id, 0, b"aa").unwrap();
     state.drive_session_writer(&target, &ks, id, true).unwrap();
-    let (_, before) = read_current_session_token(&target, &ks, id)
+    let (_, before) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
     assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
@@ -372,9 +373,10 @@ fn active_fold_replaces_orphaned_union_and_commits_set_real_worker() {
     assert!(!store.writer_fold_cas_sent(id).unwrap());
     door_admit(&state, id, 2, b"bb").unwrap();
     let outcome = state.drive_session_writer(&target, &ks, id, true);
-    let (blob, confirmed) = read_current_session_token(&target, &ks, id)
-        .unwrap()
-        .unwrap();
+    let (blob, confirmed) =
+        read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     assert_eq!(confirmed.body.token_seq, before.body.token_seq + 1);
     assert!(
         outcome.is_ok(),

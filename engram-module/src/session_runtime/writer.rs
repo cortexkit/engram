@@ -571,6 +571,7 @@ impl EngramState {
         let (_, current) = session::device_lease::read(target, ks.account_id, session_ref)
             .map_err(cloud_route_error)?;
         let publisher = session::lease_driver::CloudTokenCasPublisher {
+            object_read_caller: ObjectReadCaller::WriterCommitIndex,
             keystore: ks,
             token_claim_seq: 0,
             store,
@@ -636,14 +637,28 @@ impl EngramState {
             .as_ref()
             .is_some_and(|plan| plan.token_header_hash == hash)
         {
-            reconcile_pending_fold_with_fence(store, target, &synced, session_ref, Some(hash))
-                .map_err(failed)?;
+            reconcile_pending_fold_with_fence(
+                store,
+                target,
+                &synced,
+                session_ref,
+                Some(hash),
+                ObjectReadCaller::FrozenFoldRetry,
+            )
+            .map_err(failed)?;
         } else {
             let landed = advanced
-                && verified_session_headers(target, &synced, session_ref, &status, Some(hash))
-                    .map_err(failed)?
-                    .iter()
-                    .any(|h| h.hash().ok() == Some(hash));
+                && verified_session_headers(
+                    target,
+                    &synced,
+                    session_ref,
+                    &status,
+                    Some(hash),
+                    ObjectReadCaller::WriterAncestry,
+                )
+                .map_err(failed)?
+                .iter()
+                .any(|h| h.hash().ok() == Some(hash));
             if landed {
                 confirm_session_coverage(store, session_ref, header.body.last_seq)
                     .map_err(failed)?;
@@ -1034,6 +1049,13 @@ impl EngramState {
                     if landed || (same_term && predecessor_matches) {
                         use session::writer::TokenCasPublisher;
                         let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+                            object_read_caller: if pending.fold_marker.is_some()
+                                || pending_compaction.is_some()
+                            {
+                                ObjectReadCaller::FrozenFoldRetry
+                            } else {
+                                ObjectReadCaller::WriterCommitIndex
+                            },
                             keystore: ks,
                             token_claim_seq: store
                                 .writer_claim_seq(session_ref)
@@ -1092,15 +1114,23 @@ impl EngramState {
             .map_err(store_error)?
         {
             if compaction_sendable {
-                resume_writer_fold(store, target, ks, session_ref, &pending)?;
+                resume_writer_fold(
+                    store,
+                    target,
+                    ks,
+                    session_ref,
+                    &pending,
+                    ObjectReadCaller::FrozenFoldRetry,
+                )?;
             }
             return Ok(session::WriterOutcome::Uploaded(0));
         }
         // A lost CAS response does not mean the cloud head stayed unchanged.
         // Read the confirmed token's last_seq before uploading local WAL records
         // again, or a landed replacement could make those records appear twice.
-        let base = read_verified_session_head(target, ks, session_ref, None)
-            .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        let base =
+            read_verified_session_head(target, ks, session_ref, None, ObjectReadCaller::WriterHead)
+                .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
         if let Some((blob, token)) = &base.token {
             let root_seq = store
                 .session_root(session_ref)
@@ -1295,8 +1325,14 @@ impl EngramState {
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
 
-        let current = read_verified_session_head(target, ks, session_ref, None)
-            .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        let current = read_verified_session_head(
+            target,
+            ks,
+            session_ref,
+            None,
+            ObjectReadCaller::WriterPublishRecheck,
+        )
+        .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
         if !current.matches_publication_base(&base) || current.status["unexpired"] != true {
             // Prepared tails extend the original base, not a head that moved
             // while they were prepared. Reverify before uploading any of them.
@@ -1536,7 +1572,14 @@ impl EngramState {
             // Both the exact publication and fallback WAL input are durable
             // before the first declaration, claim or PUT of a fold object.
             writer_fold_crash_point("after_plan")?;
-            resume_writer_fold(store, target, ks, session_ref, &plan)?;
+            resume_writer_fold(
+                store,
+                target,
+                ks,
+                session_ref,
+                &plan,
+                ObjectReadCaller::WriterCommitIndex,
+            )?;
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
         upload_prepared_tails_v3(store, target, ks, session_ref, head_last_seq)?;
@@ -1546,7 +1589,9 @@ impl EngramState {
         let folded_ids = body
             .folded_commit
             .as_ref()
-            .map(|reference| session::state::fold_refs(target, ks, reference))
+            .map(|reference| {
+                session::state::fold_refs(target, ks, reference, ObjectReadCaller::WriterTailRoots)
+            })
             .transpose()
             .map_err(|error| ("writer_fold_failed".into(), error))?
             .unwrap_or_default();
@@ -1578,6 +1623,7 @@ impl EngramState {
         let token_claim_seq = writer.consume_claim_seq();
         writer.persist_claim_seq(store).map_err(store_error)?;
         let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+            object_read_caller: ObjectReadCaller::WriterCommitIndex,
             keystore: ks,
             token_claim_seq,
             store,
@@ -1691,8 +1737,9 @@ impl EngramState {
                 ))
             }
         };
-        let token_fence_epoch = read_session_fence_epoch(&target, &ks, session_ref)
-            .map_err(|error| ("token_read_failed".into(), error))?;
+        let token_fence_epoch =
+            read_session_fence_epoch(&target, &ks, session_ref, ObjectReadCaller::SessionAdmin)
+                .map_err(|error| ("token_read_failed".into(), error))?;
         let fence_epoch = token_fence_epoch.saturating_add(1);
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "fenceEpoch": fence_epoch, "cloudTerm": row.classification_term.unwrap_or(0) }),
@@ -1725,7 +1772,7 @@ mod tests {
         let ks = state.enrollment().unwrap();
         crate::test_support::door_admit(&state, id, 0, b"base").unwrap();
         state.drive_session_writer(&target, &ks, id, false).unwrap();
-        let base = read_current_session_token(&target, &ks, id)
+        let base = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap()
             .1;
@@ -1736,7 +1783,7 @@ mod tests {
         session::device_lease::SESSION_STATUS_READS.set(0);
         state.drive_session_writer(&target, &ks, id, false).unwrap();
         let reads = session::device_lease::SESSION_STATUS_READS.get();
-        let head = read_current_session_token(&target, &ks, id)
+        let head = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap()
             .1;
@@ -1772,9 +1819,10 @@ mod tests {
         params["walBytes"] = "aa".into();
         let admitted = session_mutation(&state, SESSION_ADMIT_OP, &params).unwrap();
         assert_eq!(admitted["admittedWalSeq"], 1);
-        let (old_blob, old_token) = read_current_session_token(&target, &ks, id)
-            .unwrap()
-            .unwrap();
+        let (old_blob, old_token) =
+            read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         assert_eq!(old_token.body.last_seq, 1);
         assert_eq!(old_token.body.tails.len(), 1);
         proxy.take_requests();
@@ -1834,9 +1882,10 @@ mod tests {
             1,
             "only the original, stale CAS may be sent"
         );
-        let (blob, token) = read_current_session_token(&target, &synced, id)
-            .unwrap()
-            .unwrap();
+        let (blob, token) =
+            read_current_session_token(&target, &synced, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         assert_eq!(blob.object_id, old_blob.object_id);
         assert_eq!(token.body.last_seq, 1);
 

@@ -1413,7 +1413,11 @@ pub(crate) fn pieced_root_rows(
                 .or_else(|| state.cloud_target(&serde_json::json!({})));
             target
                 .as_ref()
-                .and_then(|target| target.get_object(&row.manifest_object_id).ok())
+                .and_then(|target| {
+                    target
+                        .get_object(&row.manifest_object_id, crate::ObjectReadCaller::Other)
+                        .ok()
+                })
                 .flatten()
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no manifest"))
         })
@@ -3130,9 +3134,10 @@ pub(crate) fn run_takeover_with_speculative_union(with_active_speculative: bool)
     state
         .drive_session_writer(&target, &ks, marker, false)
         .unwrap();
-    let (confirmed_blob, confirmed) = read_current_session_token(&target, &ks, marker)
-        .unwrap()
-        .unwrap();
+    let (confirmed_blob, confirmed) =
+        read_current_session_token(&target, &ks, marker, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     assert!(confirmed.body.folded_commit.is_none());
     assert_eq!(confirmed.body.tails.len(), 1);
     // This head names just its token object and one data tail. Keep an
@@ -3153,7 +3158,10 @@ pub(crate) fn run_takeover_with_speculative_union(with_active_speculative: bool)
                 "committed head/set lost object {}",
                 hex16(&id)
             );
-            assert!(target.get_object(&id).unwrap().is_some());
+            assert!(target
+                .get_object(&id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .is_some());
         }
     };
     assert_cloud_protection();
@@ -3598,10 +3606,14 @@ pub(crate) fn admit_during_scheduler_upload() {
         let during = answered.recv_timeout(std::time::Duration::from_secs(20));
         let _ = release.send(());
         writer.join().unwrap();
-        let token_last_seq =
-            read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
-                .unwrap()
-                .1;
+        let token_last_seq = read_session_token_fields(
+            &target,
+            &state.enrollment().unwrap(),
+            marker,
+            crate::ObjectReadCaller::Other,
+        )
+        .unwrap()
+        .1;
         (during, token_last_seq)
     });
     let (first, second, offsets, digest) =
@@ -3638,9 +3650,14 @@ pub(crate) fn admit_during_scheduler_upload() {
     let store = state.store.as_ref().unwrap();
     assert_eq!(store.session_wal_watermark(marker).unwrap(), 3);
     assert_eq!(
-        read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
-            .unwrap()
-            .1,
+        read_session_token_fields(
+            &target,
+            &state.enrollment().unwrap(),
+            marker,
+            crate::ObjectReadCaller::Other
+        )
+        .unwrap()
+        .1,
         3
     );
     let mut read_params = params.clone();
@@ -3712,9 +3729,14 @@ pub(crate) fn handoff_admit_race() {
         };
         (handed, early, admitted)
     });
-    let token_last_seq = read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
-        .unwrap()
-        .1;
+    let token_last_seq = read_session_token_fields(
+        &target,
+        &state.enrollment().unwrap(),
+        marker,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap()
+    .1;
     let wal_end = state
         .store
         .as_ref()

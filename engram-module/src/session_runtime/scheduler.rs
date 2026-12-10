@@ -922,7 +922,13 @@ impl EngramState {
                 let status = target
                     .session_status(ks.account_id, session_ref)
                     .map_err(|e| format!("{e:?}"))?;
-                let covered = read_session_token_fields(target, ks, session_ref)?.1 == end;
+                let covered = read_session_token_fields(
+                    target,
+                    ks,
+                    session_ref,
+                    ObjectReadCaller::LeaseVerify,
+                )?
+                .1 == end;
                 let held = status["term"].as_u64() == Some(term)
                     && status["holder"].as_str().and_then(hex_to_16) == Some(ks.device_pseudonym)
                     && status["unexpired"] == true;

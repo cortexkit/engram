@@ -852,6 +852,7 @@ pub(crate) fn resume_writer_fold(
     ks: &keystore::Keystore,
     session: [u8; 16],
     plan: &engram_store::WriterFoldPlan,
+    caller: ObjectReadCaller,
 ) -> Result<(), (String, String)> {
     let payload = read_fold_journal(store, session)
         .map_err(|e| ("writer_fold_failed".into(), e))?
@@ -953,6 +954,7 @@ pub(crate) fn resume_writer_fold(
         .map_err(store_error)?;
     writer_fold_crash_point("after_cas_sent")?;
     let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+        object_read_caller: caller,
         keystore: ks,
         store,
         target: target.clone(),
@@ -967,7 +969,12 @@ pub(crate) fn resume_writer_fold(
     session::writer::TokenCasPublisher::cas(&mut publisher, request)
         .map_err(|e| session_upload_error(e, "writer_fold_failed"))?;
     writer_fold_crash_point("after_v3_cas")?;
-    reconcile_pending_fold(store, target, ks, session).map_err(|e| ("writer_fold_failed".into(), e))
+    let ancestry_caller = match caller {
+        ObjectReadCaller::WriterCommitIndex => ObjectReadCaller::WriterAncestry,
+        _ => caller,
+    };
+    reconcile_pending_fold_with_fence(store, target, ks, session, None, ancestry_caller)
+        .map_err(|e| ("writer_fold_failed".into(), e))
 }
 
 pub(crate) fn verified_session_headers(
@@ -976,8 +983,9 @@ pub(crate) fn verified_session_headers(
     session_ref: [u8; 16],
     status: &serde_json::Value,
     through: Option<[u8; 32]>,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, String> {
-    verified_session_headers_cached(target, ks, session_ref, status, through, None)
+    verified_session_headers_cached(target, ks, session_ref, status, through, None, caller)
 }
 
 pub(crate) fn verified_session_headers_cached(
@@ -987,6 +995,7 @@ pub(crate) fn verified_session_headers_cached(
     status: &serde_json::Value,
     through: Option<[u8; 32]>,
     cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, String> {
     use engram_core::cloud::token::{decode_header_archive, AncestryHeader};
     let token_seq = status["tokenSeq"]
@@ -1032,14 +1041,27 @@ pub(crate) fn verified_session_headers_cached(
     let mut chain: Vec<AncestryHeader> = Vec::new();
     while seq > 0 {
         if !headers.contains_key(&hash) && !archives_loaded {
-            let mut archives =
-                reconstruct_archive_index_cached(target, ks, &session_archive_ids(status)?, cache)?;
+            let mut archives = reconstruct_archive_index_cached(
+                target,
+                ks,
+                &session_archive_ids(status)?,
+                cache,
+                caller,
+            )?;
             if let Some(reference) = chain
                 .first()
                 .and_then(|head| head.body.folded_commit.as_ref())
             {
+                let index_caller = match caller {
+                    ObjectReadCaller::WriterAncestry => ObjectReadCaller::WriterCommitIndex,
+                    _ => caller,
+                };
                 archives.extend(session::state::archive_refs_cached(
-                    target, ks, reference, cache,
+                    target,
+                    ks,
+                    reference,
+                    cache,
+                    index_caller,
                 )?);
             }
             archives.sort_by_key(|r| r.object_id);
@@ -1052,6 +1074,7 @@ pub(crate) fn verified_session_headers_cached(
                     &reference,
                     session::state::SESSION_ARCHIVE_OBJECT_TYPE,
                     cache,
+                    caller,
                 )?;
                 encoded.extend(
                     decode_header_archive(&raw).map_err(|e| format!("archive headers: {e:?}"))?,
@@ -1237,8 +1260,13 @@ pub(crate) fn writer_compaction_step<
     if header_interval >= engram_core::cloud::token::HEADER_INTERVAL_LIMIT {
         return Ok(());
     }
-    let Some((blob, token)) =
-        read_current_session_token(target, ks, session_ref).map_err(failed)?
+    let Some((blob, token)) = read_current_session_token(
+        target,
+        ks,
+        session_ref,
+        ObjectReadCaller::WriterCompactionHead,
+    )
+    .map_err(failed)?
     else {
         return Ok(());
     };
@@ -1376,7 +1404,14 @@ pub(crate) fn writer_compaction_step<
         }
     }
     writer_fold_crash_point("after_compaction_plan")?;
-    resume_writer_fold(store, target, ks, session_ref, &plan)
+    resume_writer_fold(
+        store,
+        target,
+        ks,
+        session_ref,
+        &plan,
+        ObjectReadCaller::WriterCommitIndex,
+    )
 }
 
 /// Drop a compaction plan and its journal publication in one store
@@ -1441,7 +1476,14 @@ pub(crate) fn reconcile_pending_fold(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
 ) -> Result<(), String> {
-    reconcile_pending_fold_with_fence(store, target, ks, session_ref, None)
+    reconcile_pending_fold_with_fence(
+        store,
+        target,
+        ks,
+        session_ref,
+        None,
+        ObjectReadCaller::FrozenFoldRetry,
+    )
 }
 
 pub(crate) fn reconcile_pending_fold_with_fence(
@@ -1450,6 +1492,7 @@ pub(crate) fn reconcile_pending_fold_with_fence(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
     fenced_header: Option<[u8; 32]>,
+    caller: ObjectReadCaller,
 ) -> Result<(), String> {
     let Some(pending) = store
         .pending_writer_fold_plan(session_ref)
@@ -1468,6 +1511,7 @@ pub(crate) fn reconcile_pending_fold_with_fence(
         session_ref,
         &status,
         Some(pending.token_header_hash),
+        caller,
     )?;
     let found = chain.iter().any(|header| {
         header.hash().ok() == Some(pending.token_header_hash)

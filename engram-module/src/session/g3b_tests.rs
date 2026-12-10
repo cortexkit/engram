@@ -103,7 +103,7 @@ mod session_v3_g3b {
                 proxy.take_requests();
                 reconcile_pending_fold(store, &target, &ks, id).unwrap();
                 if store.pending_writer_fold_plan(id).unwrap().is_some() {
-                    resume_writer_fold(store, &target, &ks, id, &plan).unwrap();
+                    resume_writer_fold(store, &target, &ks, id, &plan, crate::ObjectReadCaller::Other).unwrap();
                 } else {
                     assert!(
                         proxy.take_requests().iter().all(|r| r.method != "PUT"),
@@ -111,10 +111,10 @@ mod session_v3_g3b {
                     );
                 }
                 assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
-                let (_, token) = read_current_session_token(&target, &ks, id)
+                let (_, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
                     .unwrap()
                     .unwrap();
-                let published = session::state::read_records(&target, &ks, &token.body)
+                let published = session::state::read_records(&target, &ks, &token.body, crate::ObjectReadCaller::Other)
                     .unwrap()
                     .0;
                 assert_eq!(
@@ -131,11 +131,11 @@ mod session_v3_g3b {
             // A final handoff drains every remaining bounded suffix, including
             // records beyond the first frozen fold's upload budget.
             state.session_handoff(&params).unwrap();
-            let (_, token) = read_current_session_token(&target, &ks, id)
+            let (_, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                session::state::read_records(&target, &ks, &token.body)
+                session::state::read_records(&target, &ks, &token.body, crate::ObjectReadCaller::Other)
                     .unwrap()
                     .0,
                 expected
@@ -182,7 +182,7 @@ mod session_v3_g3b {
             1
         );
         proxy.take_requests();
-        let error = resume_writer_fold(store, &target, &ks, id, &plan).unwrap_err();
+        let error = resume_writer_fold(store, &target, &ks, id, &plan, crate::ObjectReadCaller::Other).unwrap_err();
         assert!(error.1.contains("fold WAL binding changed"), "{error:?}");
         let requests = proxy.take_requests();
         assert!(
@@ -272,7 +272,7 @@ mod session_v3_g3b_import {
         state
             .drive_session_writer_once(&target, &ks, id, false)
             .unwrap();
-        let (blob, token) = read_current_session_token(&target, &ks, id)
+        let (blob, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap();
         assert_eq!(token.body.last_seq, 7);
@@ -281,7 +281,7 @@ mod session_v3_g3b_import {
             &target,
             &ks,
             token.body.folded_commit.as_ref().unwrap(),
-            None,
+            None, crate::ObjectReadCaller::Other,
         )
         .unwrap();
         assert!(
@@ -524,11 +524,11 @@ mod session_v3_g3b_compaction {
             2,
             "the pass barrier and completed compaction count toward the next fold"
         );
-        let (_, committed) = read_current_session_token(&target, &ks, id)
+        let (_, committed) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap();
         let mut retained = Vec::new();
-        session::state::visit_records(&target, &ks, &committed.body, None, |seq, record| {
+        session::state::visit_records(&target, &ks, &committed.body, None, crate::ObjectReadCaller::Other, |seq, record| {
             retained.push((seq, record.offset));
             Ok(())
         })
@@ -693,7 +693,7 @@ mod session_v3_g3b_header_limit {
         drop(db);
         let mut current = container.head.token_object_id.unwrap().0;
         let mut previous = container.head.header_hash.unwrap().0;
-        let mut body = read_current_session_token(&target, &ks, id)
+        let mut body = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap()
             .1
@@ -923,11 +923,11 @@ mod session_v3_g3b_rejected_fold {
         );
         proxy.set_fault(None);
         state.session_handoff(&params).unwrap();
-        let (_, token) = read_current_session_token(&target, &ks, id)
+        let (_, token) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap();
         assert_eq!(
-            session::state::read_records(&target, &ks, &token.body)
+            session::state::read_records(&target, &ks, &token.body, crate::ObjectReadCaller::Other)
                 .unwrap()
                 .0,
             expected

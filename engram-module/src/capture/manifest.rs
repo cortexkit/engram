@@ -478,7 +478,10 @@ pub(crate) fn base_piece_reuse_map(
         Ok(wire) => Some(wire),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match cloud {
-                Some(target) => match target.get_object(&base.manifest_object_id) {
+                Some(target) => match target.get_object(
+                    &base.manifest_object_id,
+                    cloud::object_read_metrics::ObjectReadCaller::Capture,
+                ) {
                     Ok(wire) => wire,
                     Err(error) => {
                         eprintln!("engram: base manifest cloud read failed, sealing pieces fresh: {error:?}");

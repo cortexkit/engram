@@ -56,6 +56,20 @@ async fn backup_status_wire_pins_health_fields_and_descriptor_rejection() {
 
     let state = Arc::new(state);
     let healthy = backup_status_wire_reply(&state, 1).await;
+    let object_reads = &healthy["result"]["objectReads"];
+    for caller in [
+        "writer_head",
+        "writer_publish_recheck",
+        "scheduled_verify",
+        "session_admin",
+    ] {
+        for counter in ["getAttempts", "cacheHits", "bytes"] {
+            assert!(
+                object_reads[caller][counter].is_u64(),
+                "{caller}.{counter} is missing: {object_reads}"
+            );
+        }
+    }
     let mut errors = Vec::new();
     if !healthy
         .pointer("/result/lastGeneration")

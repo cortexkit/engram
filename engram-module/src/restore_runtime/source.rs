@@ -173,13 +173,18 @@ pub(crate) fn read_manifest_wire_pinned(
         Ok(wire) => return Ok(wire),
         Err(error) => format!("staged copy {}: {error}", staged.display()),
     };
-    let cloud_problem =
-        match cloud.map(|cloud| cloud.get_object_with_restore_pin(manifest_object_id, pin)) {
-            Some(Ok(Some(wire))) => return Ok(wire),
-            Some(Ok(None)) => "the cloud has no such object".to_string(),
-            Some(Err(error)) => format!("cloud read failed: {error:?}"),
-            None => "no cloud target is configured".to_string(),
-        };
+    let cloud_problem = match cloud.map(|cloud| {
+        cloud.get_object_with_restore_pin(
+            manifest_object_id,
+            pin,
+            cloud::object_read_metrics::ObjectReadCaller::Restore,
+        )
+    }) {
+        Some(Ok(Some(wire))) => return Ok(wire),
+        Some(Ok(None)) => "the cloud has no such object".to_string(),
+        Some(Err(error)) => format!("cloud read failed: {error:?}"),
+        None => "no cloud target is configured".to_string(),
+    };
     Err((
         "objects_unavailable".to_string(),
         format!(
@@ -285,7 +290,11 @@ impl StagingSource {
         // Cloud fallback — the AEAD open below authenticates; a
         // malicious/corrupt response cannot slip past it (the object
         // key binds account/keyset/object_id/type, design §4.2).
-        match cloud.get_object_with_restore_pin(object_id, self.restore_pin.as_ref()) {
+        match cloud.get_object_with_restore_pin(
+            object_id,
+            self.restore_pin.as_ref(),
+            cloud::object_read_metrics::ObjectReadCaller::Restore,
+        ) {
             Ok(Some(wire)) => Ok(Some(wire)),
             Ok(None) => {
                 if let Ok(mut missing) = self.missing_cloud_objects.lock() {

@@ -81,7 +81,10 @@ impl MapObjectReader<'_> {
                 "{what} {name} is not in local staging and no cloud target is configured"
             ));
         };
-        match cloud.get_object(object_id) {
+        match cloud.get_object(
+            object_id,
+            cloud::object_read_metrics::ObjectReadCaller::Capture,
+        ) {
             Ok(Some(wire)) => {
                 self.used_cloud.set(true);
                 Ok(wire)

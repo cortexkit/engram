@@ -201,7 +201,10 @@ fn describe_floors(
         let commit_hash =
             hex_to_32(commit_hash).ok_or_else(|| bad_metadata("invalid manifest commit hash"))?;
         let wire = target
-            .get_object(&object_id)
+            .get_object(
+                &object_id,
+                cloud::object_read_metrics::ObjectReadCaller::Browse,
+            )
             .map_err(cloud_route_error)?
             .ok_or_else(|| {
                 bad_metadata(format!(
@@ -263,7 +266,11 @@ fn describe_floors(
         let loaded = load_entries(
             &root,
             &pieced_keys_from_keystore(ks),
-            &mut |id| target.get_object(&id).map_err(|e| format!("{e:?}")),
+            &mut |id| {
+                target
+                    .get_object(&id, cloud::object_read_metrics::ObjectReadCaller::Browse)
+                    .map_err(|e| format!("{e:?}"))
+            },
             Selection::Subset(wanted),
         )
         .map_err(|e| bad_metadata(format!("could not load floor entries: {e}")))?;

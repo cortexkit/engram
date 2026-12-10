@@ -285,7 +285,10 @@ fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() 
     let (account_db, _) =
         engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id).unwrap();
     assert!(crate::fold_scale_worker::stored_closure(&account_db, SESSION).contains(&closed_slab));
-    assert!(target.get_object(&closed_slab).unwrap().is_some());
+    assert!(target
+        .get_object(&closed_slab, crate::ObjectReadCaller::Other)
+        .unwrap()
+        .is_some());
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -540,9 +543,14 @@ fn received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_
         receiver_store.accepted_hub_import_cut(SESSION).unwrap(),
         None
     );
-    let (_, signed) = crate::read_current_session_token(&receiver_target, &receiver_keys, SESSION)
-        .unwrap()
-        .unwrap();
+    let (_, signed) = crate::read_current_session_token(
+        &receiver_target,
+        &receiver_keys,
+        SESSION,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(signed.body.holder, receiver_keys.device_pseudonym);
     let returned = CutItem {
         session_ref: SESSION,

@@ -482,9 +482,10 @@ fn session_v3_f1_first_admit_binds_before_write_and_lands_first_cas_real_worker(
     );
     let (_, container) = session::device_lease::read(&target, ks.account_id, session).unwrap();
     assert_eq!(container.unwrap().head.seq, 1, "{admitted}");
-    let (blob, token) = read_current_session_token(&target, &ks, session)
-        .unwrap()
-        .unwrap();
+    let (blob, token) =
+        read_current_session_token(&target, &ks, session, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     assert_eq!(token.body.last_seq, 1);
     assert!(!store
         .session_upload_receipts_v3(session)
@@ -528,6 +529,7 @@ fn session_v3_f1_first_admit_binds_before_write_and_lands_first_cas_real_worker(
     let request =
         session::writer::token_cas_request(token.body.term, blob.object_b3(), built, None, union);
     let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+        object_read_caller: crate::ObjectReadCaller::Other,
         token_claim_seq: store.writer_claim_seq(session).unwrap().unwrap_or(0) + 1,
         keystore: &ks,
         store,
@@ -688,7 +690,7 @@ fn session_writer_waits_for_unfinished_backup_wipe_real_worker() {
     let store = state.store.as_ref().unwrap();
     door_admit(&state, id, 0, b"aa").unwrap();
     state.drive_session_writer(&target, &ks, id, true).unwrap();
-    let (_, before) = read_current_session_token(&target, &ks, id)
+    let (_, before) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
     store
@@ -700,7 +702,7 @@ fn session_writer_waits_for_unfinished_backup_wipe_real_worker() {
         Ok(_) => panic!("the session writer uploaded during an unfinished backup wipe"),
     };
     assert_eq!(refused.0, BACKUP_WIPE_PENDING_CODE, "{refused:?}");
-    let (_, after) = read_current_session_token(&target, &ks, id)
+    let (_, after) = read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
     assert_eq!(after.body.token_seq, before.body.token_seq);
@@ -1312,18 +1314,28 @@ fn session_handoff_covers_records_after_previous_fold_real_worker() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let marker = *b"session-fix-0003";
-    let Some((_worker, path, state, target, mut params)) = session_fix_worker(marker) else {
+    let Some((_worker, path, state, mut target, mut params)) = session_fix_worker(marker) else {
         return;
     };
     session_fix_acquire(&state, &target, marker);
     session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
     params["walBytes"] = "aa".into();
     state.session_admit(&params).unwrap();
+    let ks = state.enrollment().unwrap();
+    session_door::read_cache(&state, &ks, marker)
+        .unwrap()
+        .clear()
+        .unwrap();
+    target.isolate_object_read_metrics();
     state
-        .drive_session_writer(&target, &state.enrollment().unwrap(), marker, true)
+        .drive_session_writer(&target, &ks, marker, true)
         .unwrap()
         .require_upload()
         .unwrap();
+    let reads = target.object_read_metrics().json();
+    assert_eq!(reads["writer_head"]["getAttempts"], 1, "{reads}");
+    assert_eq!(reads["writer_publish_recheck"]["getAttempts"], 0, "{reads}");
+    assert_eq!(reads["writer_publish_recheck"]["cacheHits"], 1, "{reads}");
     // Admission clears a transient entitlement block before projecting the
     // writer status, including when cadence prevents an upload attempt.
     session_fix_pub(&state, marker, engram_store::LeasePubOk::EntitlementBlocked);
@@ -1368,9 +1380,14 @@ fn session_handoff_covers_records_after_previous_fold_real_worker() {
     assert_eq!(read["records"].as_array().unwrap().len(), 2);
     assert_eq!(read["records"][1]["walBytes"], "bbcc");
     assert_eq!(
-        read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
-            .unwrap()
-            .1,
+        read_session_token_fields(
+            &target,
+            &state.enrollment().unwrap(),
+            marker,
+            crate::ObjectReadCaller::Other
+        )
+        .unwrap()
+        .1,
         2
     );
     drop(state);

@@ -5,14 +5,16 @@ pub(crate) fn read_session_fence_epoch(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
+    caller: ObjectReadCaller,
 ) -> Result<u64, String> {
-    Ok(read_session_token_fields(target, ks, session_ref)?.0)
+    Ok(read_session_token_fields(target, ks, session_ref, caller)?.0)
 }
 
 pub(crate) fn read_current_session_token(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
+    caller: ObjectReadCaller,
 ) -> Result<
     Option<(
         engram_core::cloud::token::TokenBlob,
@@ -20,7 +22,7 @@ pub(crate) fn read_current_session_token(
     )>,
     String,
 > {
-    read_current_session_token_cached(target, ks, session_ref, None)
+    read_current_session_token_cached(target, ks, session_ref, None, caller)
 }
 
 pub(crate) fn read_current_session_token_cached(
@@ -28,6 +30,7 @@ pub(crate) fn read_current_session_token_cached(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
     cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<
     Option<(
         engram_core::cloud::token::TokenBlob,
@@ -35,7 +38,7 @@ pub(crate) fn read_current_session_token_cached(
     )>,
     String,
 > {
-    read_current_session_token_classified(target, ks, session_ref, cache)
+    read_current_session_token_classified(target, ks, session_ref, cache, caller)
         .map_err(TokenReadError::into_message)
 }
 
@@ -65,6 +68,7 @@ pub(crate) fn read_current_session_token_classified(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
     cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<
     Option<(
         engram_core::cloud::token::TokenBlob,
@@ -72,7 +76,7 @@ pub(crate) fn read_current_session_token_classified(
     )>,
     TokenReadError,
 > {
-    Ok(read_verified_session_head(target, ks, session_ref, cache)?.token)
+    Ok(read_verified_session_head(target, ks, session_ref, cache, caller)?.token)
 }
 
 type SessionToken = (
@@ -105,6 +109,7 @@ pub(crate) fn read_verified_session_head(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
     cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
 ) -> Result<VerifiedSessionHead, TokenReadError> {
     use TokenReadError::{Gone, Unavailable, Untrusted};
     let writer_cache = session::read_cache::writer_cache();
@@ -121,11 +126,14 @@ pub(crate) fn read_verified_session_head(
         };
         let cached = cache.get(object_id).map_err(Unavailable)?;
         let was_cached = cached.is_some();
+        if was_cached {
+            target.object_read_metrics().cache_hit(caller);
+        }
         let wire =
             match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, object_id)) {
                 Some(wire) => wire,
                 None => target
-                    .get_object(&object_id)
+                    .get_object(&object_id, caller)
                     .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?
                     .ok_or_else(|| Gone("session token head object is absent".into()))?,
             };
@@ -137,7 +145,7 @@ pub(crate) fn read_verified_session_head(
         )
     } else {
         let value = target
-            .session_token(ks.account_id, session_ref)
+            .session_token(ks.account_id, session_ref, caller)
             .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
         let Some(encoded) = value["current"].as_str() else {
             return Ok(VerifiedSessionHead {
@@ -197,9 +205,22 @@ pub(crate) fn read_verified_session_head(
         // verification already retries this same check on failure, so it is
         // retryable here too; the token bytes are still checked against the
         // signed head below.
-        let headers =
-            verified_session_headers_cached(target, ks, session_ref, &status, None, cache)
-                .map_err(Unavailable)?;
+        let ancestry_caller = match caller {
+            ObjectReadCaller::WriterHead
+            | ObjectReadCaller::WriterCompactionHead
+            | ObjectReadCaller::WriterPublishRecheck => ObjectReadCaller::WriterAncestry,
+            _ => caller,
+        };
+        let headers = verified_session_headers_cached(
+            target,
+            ks,
+            session_ref,
+            &status,
+            None,
+            cache,
+            ancestry_caller,
+        )
+        .map_err(Unavailable)?;
         let head = headers
             .first()
             .ok_or_else(|| Untrusted("signed token header missing".into()))?;
@@ -271,8 +292,9 @@ pub(crate) fn read_session_token_fields(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
+    caller: ObjectReadCaller,
 ) -> Result<(u64, u64), String> {
-    let (_, token) = read_current_session_token(target, ks, session_ref)?
+    let (_, token) = read_current_session_token(target, ks, session_ref, caller)?
         .ok_or_else(|| "session has no current token".to_string())?;
     Ok((token.body.fence_epoch, token.body.last_seq))
 }

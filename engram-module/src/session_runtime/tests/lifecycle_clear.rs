@@ -110,9 +110,10 @@ fn lifecycle_clear_waits_for_first_bind_before_any_lease_row_real_worker() {
             .drive_session_writer(&target, &ks, session, true)
             .unwrap();
         assert_eq!(store.writer_uploaded_through(session).unwrap(), Some(1));
-        let (_, token) = read_current_session_token(&target, &ks, session)
-            .unwrap()
-            .unwrap();
+        let (_, token) =
+            read_current_session_token(&target, &ks, session, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
         assert_eq!(token.body.last_seq, 1);
         drop(guard);
         assert_eq!(clear.join().unwrap().unwrap()["unenrolled"], true);
@@ -181,9 +182,10 @@ fn lifecycle_clears_wait_for_cloud_cas_and_preserve_local_tables_real_worker() {
                     .unwrap();
                 assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(1));
                 assert_eq!(read_fold_journal(store, id).unwrap().confirmed_last_seq, 1);
-                let (_, token) = read_current_session_token(&target, &ks, id)
-                    .unwrap()
-                    .unwrap();
+                let (_, token) =
+                    read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
+                        .unwrap()
+                        .unwrap();
                 assert_eq!(token.body.last_seq, 1);
             });
             blocked.recv_timeout(WAIT).unwrap();
@@ -380,9 +382,10 @@ fn lifecycle_backup_wipe_reuploads_held_history_with_its_signed_floor_real_worke
         .1
         .is_none());
     state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
-    let (_, token) = read_current_session_token(&target, &ks, session)
-        .unwrap()
-        .unwrap();
+    let (_, token) =
+        read_current_session_token(&target, &ks, session, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     assert_eq!(token.body.last_seq, 2);
     assert_eq!(store.writer_uploaded_through(session).unwrap(), Some(2));
     assert_eq!(
@@ -391,15 +394,17 @@ fn lifecycle_backup_wipe_reuploads_held_history_with_its_signed_floor_real_worke
     );
     assert_eq!(store.session_wal_watermark(session).unwrap(), 3);
 
-    let (_, token) = read_current_session_token(&target, &ks, trimmed)
-        .unwrap()
-        .unwrap();
+    let (_, token) =
+        read_current_session_token(&target, &ks, trimmed, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
     assert_eq!(token.body.last_seq, 2);
     let signed = session::state::read_authenticated_commit(
         &target,
         &ks,
         token.body.folded_commit.as_ref().unwrap(),
         None,
+        crate::ObjectReadCaller::Other,
     )
     .unwrap();
     let engram_core::commit::DecodedSessionCommit::V2(signed) = signed else {

@@ -228,7 +228,10 @@ impl EngramState {
             .map(|(ks, target)| ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()));
         let token_last_seq = cloud
             .as_ref()
-            .and_then(|(ks, target)| read_session_token_fields(target, ks, session_ref).ok())
+            .and_then(|(ks, target)| {
+                read_session_token_fields(target, ks, session_ref, ObjectReadCaller::SessionAdmin)
+                    .ok()
+            })
             .map(|(_, last_seq)| last_seq);
         // token_seq is a chain counter and is not comparable to the local
         // write-ahead log's sequence. Only the decrypted token's last_seq is
@@ -325,8 +328,13 @@ impl EngramState {
                 "cloud_target_required".into(),
                 "session read requires cloud credentials".into(),
             ))?;
-        let (records, offsets) = match read_current_session_token(&target, &ks, session_ref)
-            .map_err(|error| ("session_read_failed".into(), error))?
+        let (records, offsets) = match read_current_session_token(
+            &target,
+            &ks,
+            session_ref,
+            ObjectReadCaller::SessionRead,
+        )
+        .map_err(|error| ("session_read_failed".into(), error))?
         {
             None => (Vec::new(), Default::default()),
             Some((_, token)) => {
@@ -338,8 +346,13 @@ impl EngramState {
                         "session token signature is invalid".into(),
                     ));
                 }
-                session::state::read_records(&target, &ks, &token.body)
-                    .map_err(|error| ("session_read_failed".into(), error))?
+                session::state::read_records(
+                    &target,
+                    &ks,
+                    &token.body,
+                    ObjectReadCaller::SessionRead,
+                )
+                .map_err(|error| ("session_read_failed".into(), error))?
             }
         };
         let filter = params.get("stream").and_then(serde_json::Value::as_str);
@@ -405,11 +418,23 @@ impl EngramState {
                     .map_err(cloud_route_error)?;
                 let direct = session_archive_ids(&status)
                     .map_err(|e| ("session_archive_failed".into(), e))?;
-                let current = read_current_session_token(&target, &ks, row.session_ref)
-                    .map_err(|e| ("session_archive_failed".into(), e))?;
+                let current = read_current_session_token(
+                    &target,
+                    &ks,
+                    row.session_ref,
+                    ObjectReadCaller::SessionAdmin,
+                )
+                .map_err(|e| ("session_archive_failed".into(), e))?;
                 let indexed = current
                     .and_then(|(_, token)| token.body.folded_commit)
-                    .map(|reference| session::state::archive_refs(&target, &ks, &reference))
+                    .map(|reference| {
+                        session::state::archive_refs(
+                            &target,
+                            &ks,
+                            &reference,
+                            ObjectReadCaller::SessionAdmin,
+                        )
+                    })
                     .transpose()
                     .map_err(|e| ("session_archive_failed".into(), e))?
                     .unwrap_or_default();

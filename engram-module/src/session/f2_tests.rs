@@ -254,7 +254,7 @@ mod session_v3_f2 {
                     .all(|claim| !old_ids.iter().any(|id| claim["object_id"] == hex16(id))));
             }
         }
-        assert_eq!(read_session_token_fields(&target, &ks, id).unwrap().1, 1);
+        assert_eq!(read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1, 1);
         assert!(
             session::device_lease::read(&target, ks.account_id, id)
                 .unwrap()
@@ -554,7 +554,7 @@ mod session_v3_f2 {
         proxy.take_requests();
         session_door::execute(&state, "reserved:mc", method, &base).unwrap();
         if method == "session.cover" {
-            assert_eq!(read_session_token_fields(&target, &ks, id).unwrap().1, 2);
+            assert_eq!(read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1, 2);
         } else {
             assert!(
                 take_wake(),
@@ -610,7 +610,7 @@ mod session_v3_f2 {
         });
         let mut scheduler = SessionWriterScheduler::default();
         state.session_writer_scheduler_tick(&target, &mut scheduler);
-        let first = read_session_token_fields(&target, &ks, id).unwrap().1;
+        let first = read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1;
         assert!(
             first > 0 && first < 280,
             "one bounded cycle must leave a backlog: {first}"
@@ -623,7 +623,7 @@ mod session_v3_f2 {
         proxy.take_requests();
         state.session_writer_scheduler_tick(&target, &mut scheduler);
         WRITER_FOLD_LIMITS.with(|v| v.set(None));
-        assert_eq!(read_session_token_fields(&target, &ks, id).unwrap().1, 280);
+        assert_eq!(read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1, 280);
         assert_eq!(
             proxy
                 .take_requests()
@@ -746,7 +746,7 @@ mod session_v3_f2 {
         door_admit(&state, id, 0, b"aa").unwrap();
         let mut scheduler = SessionWriterScheduler::default();
         state.session_writer_scheduler_tick(&target, &mut scheduler);
-        assert_eq!(read_session_token_fields(&target, &ks, id).unwrap().1, 1);
+        assert_eq!(read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1, 1);
         door_admit(&state, id, 2, b"bb").unwrap();
         proxy.take_requests();
         for _ in 0..10 {
@@ -761,7 +761,7 @@ mod session_v3_f2 {
         journal.cycle_started_unix_ms = Some(session_wall_now_ms() - 300_001);
         write_fold_journal(store, id, &journal).unwrap();
         state.session_writer_scheduler_tick(&target, &mut scheduler);
-        assert_eq!(read_session_token_fields(&target, &ks, id).unwrap().1, 2);
+        assert_eq!(read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1, 2);
     }
 
     #[test]

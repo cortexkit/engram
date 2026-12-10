@@ -1768,8 +1768,14 @@ fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<Cloud
         .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
         .ok_or_else(|| refusal("lease_unavailable"))?;
     let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
-    let token = crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
-        .map_err(storage)?;
+    let token = crate::read_current_session_token_cached(
+        &target,
+        &ks,
+        session_ref,
+        Some(&cache),
+        crate::ObjectReadCaller::SessionRead,
+    )
+    .map_err(storage)?;
     Ok(token.map(|(_, token)| CloudHead {
         target,
         ks,
@@ -1826,6 +1832,7 @@ fn read_range(
                         &head.ks,
                         reference,
                         head.cache.as_ref(),
+                        crate::ObjectReadCaller::SessionRead,
                     )
                 })
                 .transpose()
@@ -1843,6 +1850,7 @@ fn read_range(
                 &head.ks,
                 &head.body,
                 head.cache.as_ref(),
+                crate::ObjectReadCaller::SessionRead,
                 |_, record| {
                     copy_range(&record, stream, from, limit, &mut cloud_bytes);
                     Ok(())

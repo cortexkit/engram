@@ -154,15 +154,21 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
         json!([{"stream": A, "offset": 0, "walBytes": "6c6f63616c"}])
     );
 
-    let (_, token) = read_current_session_token(&target, &receiver_keys, floor_only)
-        .unwrap()
-        .unwrap();
+    let (_, token) = read_current_session_token(
+        &target,
+        &receiver_keys,
+        floor_only,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(token.body.last_seq, 70);
     let commit = session::state::read_authenticated_commit(
         &target,
         &receiver_keys,
         token.body.folded_commit.as_ref().unwrap(),
         None,
+        crate::ObjectReadCaller::Other,
     )
     .unwrap();
     let engram_core::commit::DecodedSessionCommit::V2(commit) = commit else {
@@ -175,9 +181,14 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
     assert_eq!(commit.body.streams[0].sha_tail, b"gone");
     assert!(!store.session_floor_is_local_only(floor_only, A).unwrap());
     assert_eq!(store.session_wal_held_range(floor_only).unwrap(), None);
-    let (_, sparse_head) = read_current_session_token(&target, &receiver_keys, sparse)
-        .unwrap()
-        .unwrap();
+    let (_, sparse_head) = read_current_session_token(
+        &target,
+        &receiver_keys,
+        sparse,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(sparse_head.body.last_seq, 5);
     let mut retained = Vec::new();
     session::state::visit_records(
@@ -185,6 +196,7 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
         &receiver_keys,
         &sparse_head.body,
         None,
+        crate::ObjectReadCaller::Other,
         |seq, record| {
             retained.push((seq, record.stream, record.offset, record.bytes));
             Ok(())
@@ -301,7 +313,7 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
     let partial = store.pending_writer_fold_plan(session).unwrap().unwrap();
     assert_eq!(partial.last_seq, 515);
     assert_eq!(
-        read_current_session_token(&observed, &keys, session)
+        read_current_session_token(&observed, &keys, session, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap()
             .1
@@ -321,7 +333,9 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
         local.session_writer_scheduler_tick(&observed, &mut scheduler);
         let journal = read_fold_journal(store, session).unwrap();
         assert_eq!(journal.history_unrepairable, None);
-        head = read_current_session_token(&observed, &keys, session).unwrap();
+        head =
+            read_current_session_token(&observed, &keys, session, crate::ObjectReadCaller::Other)
+                .unwrap();
         if head
             .as_ref()
             .is_some_and(|(_, token)| token.body.last_seq == 516)
@@ -343,14 +357,21 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
     assert_eq!(floor.sha_chaining, sha.chaining_value());
     assert_eq!(floor.sha_tail, sha.tail());
     let mut offset = 0;
-    session::state::visit_records(&observed, &keys, &head.body, None, |seq, record| {
-        assert_eq!(record.stream, B);
-        assert_eq!(seq, 2 * offset + 2);
-        assert_eq!(record.offset, offset);
-        assert_eq!(record.bytes, [offset as u8]);
-        offset += 1;
-        Ok(())
-    })
+    session::state::visit_records(
+        &observed,
+        &keys,
+        &head.body,
+        None,
+        crate::ObjectReadCaller::Other,
+        |seq, record| {
+            assert_eq!(record.stream, B);
+            assert_eq!(seq, 2 * offset + 2);
+            assert_eq!(record.offset, offset);
+            assert_eq!(record.bytes, [offset as u8]);
+            offset += 1;
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(offset, 258);
     drop(local);
@@ -381,9 +402,11 @@ fn later_enrollment_first_copy_stops_on_a_missing_stream_prefix() {
         Some("first_copy_floor_history_incomplete")
     );
     let keys = state.enrollment().unwrap();
-    assert!(read_current_session_token(&target, &keys, session)
-        .unwrap()
-        .is_none());
+    assert!(
+        read_current_session_token(&target, &keys, session, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .is_none()
+    );
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -403,9 +426,11 @@ fn later_enrollment_stops_nonzero_first_copy_below_retention() {
     import_record(store, session, 71, A, 4, b"kept");
     state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
     let ks = state.enrollment().unwrap();
-    assert!(read_current_session_token(&target, &ks, session)
-        .unwrap()
-        .is_none());
+    assert!(
+        read_current_session_token(&target, &ks, session, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         read_fold_journal(store, session)
             .unwrap()
@@ -449,7 +474,7 @@ fn continuation(case: Overlap) {
         .drive_session_writer(&target, &source_keys, id, true)
         .unwrap();
     assert_eq!(
-        read_current_session_token(&target, &source_keys, id)
+        read_current_session_token(&target, &source_keys, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap()
             .1
@@ -525,7 +550,7 @@ fn continuation(case: Overlap) {
     let keys = fold_scale_worker::second_device(&worker, &source);
     install_enrollment(&receiver, &keys);
     receiver.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
-    let (_, token) = read_current_session_token(&target, &keys, id)
+    let (_, token) = read_current_session_token(&target, &keys, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
     let lease = store.get_lease_state(id).unwrap().unwrap();
@@ -553,10 +578,17 @@ fn continuation(case: Overlap) {
             .session_record_index_matches(id, 5, A, 2, &sha)
             .unwrap());
         let mut records = Vec::new();
-        session::state::visit_records(&target, &keys, &token.body, None, |seq, record| {
-            records.push((seq, record.stream, record.offset, record.bytes));
-            Ok(())
-        })
+        session::state::visit_records(
+            &target,
+            &keys,
+            &token.body,
+            None,
+            crate::ObjectReadCaller::Other,
+            |seq, record| {
+                records.push((seq, record.stream, record.offset, record.bytes));
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(
             &records[6..],
@@ -696,9 +728,11 @@ fn hub_accept_runs_writer(enroll_after_accept: bool) {
         assert!(receiver.enrollment().is_none());
         target.ensure_worker_token(&keys).unwrap();
         take_verified_hub_stream(&receiver, cut, id, &[b"local"], ([1; 16], [4; 16]));
-        assert!(read_current_session_token(&target, &keys, id)
-            .unwrap()
-            .is_none());
+        assert!(
+            read_current_session_token(&target, &keys, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .is_none()
+        );
     }
     assert!(store.locally_held_containers().unwrap().is_empty());
     let cut_params = json!({"cutId":hex16(&cut)});
@@ -710,9 +744,10 @@ fn hub_accept_runs_writer(enroll_after_accept: bool) {
         install_enrollment(&receiver, &keys);
     }
     target.ensure_worker_token(&keys).unwrap();
-    let cloud_before = read_current_session_token(&target, &keys, id)
-        .unwrap()
-        .map(|(_, token)| token.body);
+    let cloud_before =
+        read_current_session_token(&target, &keys, id, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .map(|(_, token)| token.body);
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
     db.execute_batch(
         "CREATE TABLE upload_progress(seq INTEGER);
@@ -724,7 +759,7 @@ fn hub_accept_runs_writer(enroll_after_accept: bool) {
     )
     .unwrap();
     receiver.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
-    let (_, head) = read_current_session_token(&target, &keys, id)
+    let (_, head) = read_current_session_token(&target, &keys, id, crate::ObjectReadCaller::Other)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -1162,9 +1197,15 @@ fn token_read_uses_one_snapshot_for_the_signed_head_and_header_interval() {
             }
             None
         })));
-        let (_, token) = read_current_session_token_classified(&observed, &keys, id, cache)
-            .unwrap()
-            .unwrap();
+        let (_, token) = read_current_session_token_classified(
+            &observed,
+            &keys,
+            id,
+            cache,
+            crate::ObjectReadCaller::Other,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(token.body.last_seq, 1);
         assert_eq!(
             proxy
