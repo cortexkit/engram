@@ -46,6 +46,10 @@ struct Test {
     seq: u64,
 }
 fn setup() -> (MutexGuard<'static, WorkerHarness>, Test) {
+    setup_with_alarm_control(false)
+}
+
+fn setup_with_alarm_control(manual_alarms: bool) -> (MutexGuard<'static, WorkerHarness>, Test) {
     static NEXT: AtomicU8 = AtomicU8::new(130);
     let harness = harness();
     let account = [NEXT.fetch_add(1, Ordering::Relaxed); 16];
@@ -66,16 +70,33 @@ fn setup() -> (MutexGuard<'static, WorkerHarness>, Test) {
         },
     );
     let head = control::record_hash(&record);
-    let mut client = harness.client_for_account(account).unwrap();
-    expect(&client.post_v2(account,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&record),"device":device}),V2Credential::AccountJwt).unwrap(),200);
-    client.mint_worker_token(account, &key, head, 1).unwrap();
-    let test = Test {
-        client,
+    let mut test = Test {
+        client: harness.client_for_account(account).unwrap(),
         account,
         key,
         head,
         seq: 0,
     };
+    if manual_alarms {
+        // Genesis can wake the scheduler before the fixture sets its clock,
+        // leaving a sweep due on the wall-clock day instead of the test day.
+        expect(
+            &test
+                .client
+                .post_v2(
+                    account,
+                    "test-v3?quiet_wipe=1",
+                    &json!({"operation":"manual_alarms","paused":true}),
+                    V2Credential::AccountJwt,
+                )
+                .unwrap(),
+            200,
+        );
+    }
+    expect(&test.client.post_v2(account,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&record),"device":device}),V2Credential::AccountJwt).unwrap(),200);
+    test.client
+        .mint_worker_token(account, &test.key, head, 1)
+        .unwrap();
     test.offset(0);
     (harness, test)
 }
@@ -467,9 +488,9 @@ fn c1_no_policy_hourly_and_commit_cadence() {
 
 #[test]
 fn daily_backups_reclaim_replaced_objects_after_both_graces() {
-    let (_h, t) = setup();
+    let (_h, t) = setup_with_alarm_control(true);
     let midnight = t.now().div_ceil(DAY) * DAY;
-    t.pause_at(midnight);
+    t.freeze_at(midnight);
     t.sweep_fixture(json!({"action":"init"}));
     t.policy(7, Some(7));
 

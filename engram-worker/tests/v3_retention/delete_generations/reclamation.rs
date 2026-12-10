@@ -1,7 +1,7 @@
 use super::{report, send, wire};
-use crate::{expect, id16, setup, Test, DAY, DEVICE, ENTRY, HOUR};
+use crate::{expect, id16, setup_with_alarm_control, Test, CLOCK_BASE, DAY, DEVICE, ENTRY, HOUR};
 use engram_core::cloud::v3::decide::SIGHTING_GRACE_MS;
-use engram_worker_harness::hex;
+use engram_worker_harness::{hex, V2Credential};
 use serde_json::{json, Value};
 
 const EXCLUSIVE: [u8; 4] = [1, 2, 10, 11];
@@ -86,6 +86,35 @@ enum ActTiming {
 }
 
 #[test]
+fn manual_alarm_setup_keeps_the_first_sweep_on_the_fixture_clock() {
+    let (_h, t) = setup_with_alarm_control(true);
+    let midnight = t.now().div_ceil(DAY) * DAY;
+    t.freeze_at(midnight - CLOCK_BASE);
+    // Deliver the genesis cleanup wake and its follow-up before advancing to
+    // the fixture's day. These deliveries must honor the runtime alarm pause.
+    for _ in 0..2 {
+        expect(
+            &t.client
+                .post_v2(
+                    t.account,
+                    "test-usage",
+                    &json!({"op":"account_alarm"}),
+                    V2Credential::AccountJwt,
+                )
+                .unwrap(),
+            200,
+        );
+    }
+    t.pause_at(midnight);
+    t.sweep_fixture(json!({"action":"init"}));
+    assert_eq!(
+        t.query("SELECT deadline FROM v2_tasks WHERE kind=110"),
+        json!([{"deadline": midnight + 11 * HOUR}]),
+        "genesis must not seed a sweep ten days before the fixture's first mark"
+    );
+}
+
+#[test]
 fn removing_rows_do_not_contribute_to_the_same_days_mark() {
     reclamation(ActTiming::BeforeMark);
 }
@@ -132,10 +161,10 @@ fn finish_sweep(t: &Test, mark: u64, first_seen: Option<u64>) {
 }
 
 fn reclamation(timing: ActTiming) {
-    let (_h, t) = setup();
+    let (_h, t) = setup_with_alarm_control(true);
     let midnight = t.now().div_ceil(DAY) * DAY;
     let mark = midnight + 11 * HOUR;
-    t.pause_at(midnight);
+    t.freeze_at(midnight);
     t.sweep_fixture(json!({"action":"init"}));
     report(&t, &t.key, 1);
     seed_generations(&t, midnight);
