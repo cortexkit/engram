@@ -19,6 +19,105 @@ fn session_status_keeps_local_rows_during_vault_outage_but_cloud_archives_need_k
 }
 
 #[test]
+fn receipt_ancestry_stops_only_at_authenticated_predecessor() {
+    use engram_core::cloud::token::{AncestryHeader, TokenBody, TokenHints, TOKEN_FMT};
+
+    let ks = session::state::tests::keystore();
+    let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let id = [1; 16];
+    let anchor = [2; 32];
+    let target = cloud::CloudTarget::new("http://127.0.0.1:1".into(), String::new(), None);
+    let sign = |token_seq, session_ref, predecessor, token_digest| {
+        AncestryHeader::sign(
+            TokenBody {
+                fmt: TOKEN_FMT,
+                account_id: ks.account_id,
+                session_ref,
+                term: 1,
+                account_generation: 1,
+                holder: ks.device_pseudonym,
+                token_seq,
+                predecessor_token_hash: [0; 32],
+                control_head: ks.control_head,
+                lineage_id: session_ref,
+                last_seq: 0,
+                fence_epoch: 1,
+                folded_commit: None,
+                tails: Vec::new(),
+                hints: TokenHints {
+                    segment_id: id,
+                    end_offset: 0,
+                    end_hash: [0; 32],
+                },
+            }
+            .header_body_with_predecessor_hash(predecessor)
+            .unwrap(),
+            token_digest,
+            None,
+            &key,
+        )
+        .unwrap()
+    };
+    for (case, expected) in [
+        ("valid", None),
+        (
+            "tampered",
+            Some("invalid ancestry signature or session binding"),
+        ),
+        (
+            "foreign",
+            Some("invalid ancestry signature or session binding"),
+        ),
+        ("sequence", Some("signed header sequence is discontinuous")),
+        ("token", Some("signed header disagrees with current token")),
+        (
+            "unrelated anchor",
+            Some("session status has no cumulative archive index"),
+        ),
+    ] {
+        let mut middle = sign(
+            if case == "sequence" { 1 } else { 2 },
+            if case == "foreign" { [3; 16] } else { id },
+            anchor,
+            [4; 32],
+        );
+        if case == "tampered" {
+            middle.sig[0] ^= 1;
+        }
+        let head = sign(3, id, middle.hash().unwrap(), [5; 32]);
+        let status = json!({
+            "tokenSeq": 3,
+            "currentHeaderHash": hex32(&head.hash().unwrap()),
+            "currentBlobB3": hex32(&if case == "token" { [6; 32] } else { head.token_blob_b3 }),
+            "headerInterval": [
+                hex_bytes(&middle.canonical_bytes().unwrap()),
+                hex_bytes(&head.canonical_bytes().unwrap()),
+            ],
+        });
+        let result = verified_session_head_header(
+            &target,
+            &ks,
+            id,
+            &status,
+            Some((
+                1,
+                if case == "unrelated anchor" {
+                    [7; 32]
+                } else {
+                    anchor
+                },
+            )),
+            None,
+            ObjectReadCaller::WriterAncestry,
+        );
+        match expected {
+            None => assert_eq!(result.unwrap(), Some(head), "{case}"),
+            Some(error) => assert_eq!(result.unwrap_err(), error, "{case}"),
+        }
+    }
+}
+
+#[test]
 fn fold_staging_archives_prior_interval() {
     let _kdf_slot = crate::test_support::kdf();
     use engram_core::cloud::token::{AncestryHeader, FoldMarker, TokenBody, TokenHints, TOKEN_FMT};

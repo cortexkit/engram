@@ -76,7 +76,7 @@ pub(crate) fn read_current_session_token_classified(
     )>,
     TokenReadError,
 > {
-    Ok(read_verified_session_head(target, ks, session_ref, cache, caller)?.token)
+    Ok(read_verified_session_head(target, ks, session_ref, None, cache, caller)?.token)
 }
 
 type SessionToken = (
@@ -108,6 +108,7 @@ pub(crate) fn read_verified_session_head(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
+    store: Option<&engram_store::EngramStore>,
     cache: Option<&session::read_cache::ReadCache>,
     caller: ObjectReadCaller,
 ) -> Result<VerifiedSessionHead, TokenReadError> {
@@ -199,6 +200,13 @@ pub(crate) fn read_verified_session_head(
             "current token holder signature is invalid".into(),
         ));
     }
+    let receipt = store
+        .and_then(|store| store.session_history_receipt(session_ref).ok().flatten())
+        .filter(|receipt| receipt.device == ks.device_pseudonym);
+    let head_seq = status["tokenSeq"].as_u64();
+    if !receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt_matches_token(receipt, &status, &blob, &token))
     {
         // Reading the ancestry fetches archive objects as well as checking
         // signatures, and its errors do not say which failed. Takeover
@@ -211,20 +219,21 @@ pub(crate) fn read_verified_session_head(
             | ObjectReadCaller::WriterPublishRecheck => ObjectReadCaller::WriterAncestry,
             _ => caller,
         };
-        let headers = verified_session_headers_cached(
+        let anchor = receipt
+            .filter(|receipt| head_seq.is_some_and(|seq| receipt.token_seq < seq))
+            .map(|receipt| (receipt.token_seq, receipt.header_hash));
+        let head = verified_session_head_header(
             target,
             ks,
             session_ref,
             &status,
-            None,
+            anchor,
             cache,
             ancestry_caller,
         )
-        .map_err(Unavailable)?;
-        let head = headers
-            .first()
-            .ok_or_else(|| Untrusted("signed token header missing".into()))?;
-        verify_v3_token_bytes(&blob, &token, head).map_err(Untrusted)?;
+        .map_err(Unavailable)?
+        .ok_or_else(|| Untrusted("signed token header missing".into()))?;
+        verify_v3_token_bytes(&blob, &token, &head).map_err(Untrusted)?;
     }
     if !was_cached {
         if let Some(cache) = cache {
@@ -235,6 +244,25 @@ pub(crate) fn read_verified_session_head(
         status,
         token: Some((blob, token)),
     })
+}
+
+fn receipt_matches_token(
+    receipt: &engram_store::SessionHistoryReceipt,
+    status: &serde_json::Value,
+    blob: &engram_core::cloud::token::TokenBlob,
+    token: &engram_core::cloud::token::SignedToken,
+) -> bool {
+    // The header hash alone does not bind this read to the token bytes.
+    status["tokenSeq"].as_u64() == Some(receipt.token_seq)
+        && token.body.token_seq == receipt.token_seq
+        && token.body.holder == receipt.device
+        && token.body.last_seq == receipt.covered_seq
+        && blob.object_id == receipt.token_id
+        && blob.object_b3() == receipt.token_hash
+        && status["currentObjectId"].as_str().and_then(hex_to_16) == Some(receipt.token_id)
+        && status["currentBlobB3"].as_str().and_then(hex_to_32) == Some(receipt.token_hash)
+        && status["currentHeaderHash"].as_str().and_then(hex_to_32) == Some(receipt.header_hash)
+        && status["closureDigest"].as_str().and_then(hex_to_16) == Some(receipt.closure_digest)
 }
 
 pub(crate) fn verified_planned_token_hash(
@@ -297,4 +325,24 @@ pub(crate) fn read_session_token_fields(
     let (_, token) = read_current_session_token(target, ks, session_ref, caller)?
         .ok_or_else(|| "session has no current token".to_string())?;
     Ok((token.body.fence_epoch, token.body.last_seq))
+}
+
+pub(crate) fn read_session_coverage(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<u64, String> {
+    let (_, token) = read_verified_session_head(
+        target,
+        ks,
+        session_ref,
+        Some(store),
+        None,
+        ObjectReadCaller::LeaseVerify,
+    )
+    .map_err(TokenReadError::into_message)?
+    .token
+    .ok_or_else(|| "session has no current token".to_string())?;
+    Ok(token.body.last_seq)
 }

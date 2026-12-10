@@ -1128,9 +1128,15 @@ impl EngramState {
         // A lost CAS response does not mean the cloud head stayed unchanged.
         // Read the confirmed token's last_seq before uploading local WAL records
         // again, or a landed replacement could make those records appear twice.
-        let base =
-            read_verified_session_head(target, ks, session_ref, None, ObjectReadCaller::WriterHead)
-                .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        let base = read_verified_session_head(
+            target,
+            ks,
+            session_ref,
+            Some(store),
+            None,
+            ObjectReadCaller::WriterHead,
+        )
+        .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
         if let Some((blob, token)) = &base.token {
             let root_seq = store
                 .session_root(session_ref)
@@ -1329,6 +1335,7 @@ impl EngramState {
             target,
             ks,
             session_ref,
+            Some(store),
             None,
             ObjectReadCaller::WriterPublishRecheck,
         )
@@ -1432,7 +1439,9 @@ impl EngramState {
                     .as_ref()
                     .map_or_else(|| writer.fold_last_seq(), |input| input.last_seq)
             };
-            let header_interval = session_header_interval(&status)
+            // A receipt can prove the head without reading this interval.
+            // Authenticate the bytes separately before publishing them.
+            let header_interval = verified_live_header_interval(&status, ks, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let archive = if header_interval.is_empty() {
                 None

@@ -187,9 +187,8 @@ impl EngramState {
             let local_end = store
                 .session_wal_watermark(session_ref)
                 .map_err(store_error)?;
-            let mut covered =
-                read_session_token_fields(&target, &ks, session_ref, ObjectReadCaller::LeaseVerify)
-                    .is_ok_and(|(_, last_seq)| last_seq >= local_end);
+            let mut covered = read_session_coverage(store, &target, &ks, session_ref)
+                .is_ok_and(|last_seq| last_seq >= local_end);
             let mut is_fold = status["lastCasWasFold"] == serde_json::Value::Bool(true);
             let mut previous_seq = status["tokenSeq"].as_u64().unwrap_or(0);
             let mut settlement_waits = 0;
@@ -204,13 +203,8 @@ impl EngramState {
                     .session_status(ks.account_id, session_ref)
                     .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
                 is_fold = refreshed["lastCasWasFold"] == serde_json::Value::Bool(true);
-                covered = read_session_token_fields(
-                    &target,
-                    &ks,
-                    session_ref,
-                    ObjectReadCaller::LeaseVerify,
-                )
-                .is_ok_and(|(_, last_seq)| last_seq >= local_end);
+                covered = read_session_coverage(store, &target, &ks, session_ref)
+                    .is_ok_and(|last_seq| last_seq >= local_end);
                 let next_seq = refreshed["tokenSeq"].as_u64().unwrap_or(0);
                 if next_seq <= previous_seq {
                     settlement_waits += 1;
@@ -255,10 +249,7 @@ impl EngramState {
         // requests carries the cloud client's request timeout, so the wait is
         // bounded by that one release step.
         // No upload or coverage pass runs while the fence is held.
-        let covered_seq =
-            read_session_token_fields(&target, &ks, session_ref, ObjectReadCaller::LeaseVerify)
-                .ok()
-                .map(|(_, last_seq)| last_seq);
+        let covered_seq = read_session_coverage(store, &target, &ks, session_ref).ok();
         let fence = self.session_handoff_fence_for(session_ref);
         let _fence = fence.lock().unwrap_or_else(|error| {
             eprintln!("engram: recovering poisoned session handoff fence");
@@ -723,16 +714,20 @@ impl EngramState {
         let mut extension = None;
         let mut history_receipt = None;
         let mut exact_receipt = None;
-        let verified = match read_current_session_token_classified(
+        let verified = match read_verified_session_head(
             target,
             ks,
             session_ref,
+            allow_exact.then_some(store),
             Some(&cache),
             ObjectReadCaller::LeaseVerify,
         ) {
             // An empty session has no existing cloud token or records to verify.
-            Ok(None) => true,
-            Ok(Some((blob, token))) => {
+            Ok(VerifiedSessionHead { token: None, .. }) => true,
+            Ok(VerifiedSessionHead {
+                status,
+                token: Some((blob, token)),
+            }) => {
                 let roster_ok = ks.roster_devices.iter().any(|(pubkey, _)| {
                     ed25519_dalek::VerifyingKey::from_bytes(pubkey)
                         .map(|key| token.verify(&key))
@@ -742,34 +737,20 @@ impl EngramState {
                     let ancestry_status = target
                         .session_status(ks.account_id, session_ref)
                         .map_err(cloud_route_error)?;
-                    let ancestry = verified_session_headers_cached(
-                        target,
-                        ks,
-                        session_ref,
-                        &ancestry_status,
-                        None,
-                        Some(&cache),
-                        ObjectReadCaller::LeaseVerify,
-                    )
-                    .map_err(|error| ("takeover_verification_failed".into(), error))?;
-                    let head = ancestry.first().ok_or((
-                        "takeover_verification_failed".into(),
-                        "signed head header missing".into(),
-                    ))?;
-                    if head.token_blob_b3 != blob.object_b3()
-                        || head.body
-                            != token
-                                .body
-                                .header_body_with_predecessor_hash(
-                                    head.body.predecessor_header_hash,
-                                )
-                                .map_err(|e| {
-                                    ("takeover_verification_failed".into(), format!("{e:?}"))
-                                })?
+                    // Keep the fresh lease snapshot, but do not walk the
+                    // same authenticated head again when the lease changes.
+                    if [
+                        "tokenSeq",
+                        "currentObjectId",
+                        "currentBlobB3",
+                        "currentHeaderHash",
+                    ]
+                    .into_iter()
+                    .any(|field| status[field] != ancestry_status[field])
                     {
                         return Err((
                             "takeover_verification_failed".into(),
-                            "signed head header disagrees with token body".into(),
+                            "cloud head changed during takeover verification".into(),
                         ));
                     }
                     #[cfg(test)]

@@ -1936,6 +1936,210 @@ fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
 }
 
 #[test]
+fn receipt_ancestry_bounds_writer_and_wake_gets_after_200_folds_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"ancestry-reads!!";
+    let Some((_worker, path, state, mut target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let _dir = session::TestDirectory(path);
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    state.settings.test_worker_url(&target.base_url);
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    const FOLDS: u64 = 200;
+    for offset in 0..FOLDS {
+        door_admit(&state, id, offset, b"a").unwrap();
+        session_idle_settle(&state, &target, id);
+    }
+    let status = target.session_status(ks.account_id, id).unwrap();
+    assert_eq!(status["lastCasWasFold"], true);
+    let receipt = store.session_history_receipt(id).unwrap().unwrap();
+    assert_eq!(receipt.covered_seq, FOLDS);
+    assert_eq!(status["tokenSeq"], receipt.token_seq);
+    assert!(receipt.token_seq >= FOLDS);
+
+    let cache = session_door::read_cache(&state, &ks, id).unwrap();
+    cache.clear().unwrap();
+    target.isolate_object_read_metrics();
+    state
+        .drive_session_writer(&target, &ks, id, false)
+        .unwrap()
+        .require_upload()
+        .unwrap();
+    let writer = target.object_read_metrics().json();
+
+    cache.clear().unwrap();
+    target.isolate_object_read_metrics();
+    release_for_idle_wake(&state, &target, id);
+    let release = target.object_read_metrics().json();
+
+    cache.clear().unwrap();
+    target.isolate_object_read_metrics();
+    let waiting = door_admit(&state, id, FOLDS, b"wake").unwrap_err();
+    assert_eq!(waiting["error"], "lease_acquiring", "{waiting}");
+    let (_, lines) = capture_history_log(|| {
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("verification exact-head:")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        door_admit(&state, id, FOLDS, b"wake").unwrap()["durableOffset"],
+        FOLDS + 4
+    );
+    let wake = target.object_read_metrics().json();
+
+    let writer_ancestry = &writer["writer_ancestry"]["getAttempts"];
+    let release_verify = release["lease_verify"]["getAttempts"].as_u64().unwrap();
+    let wake_verify = wake["lease_verify"]["getAttempts"].as_u64().unwrap();
+    let counts = format!(
+        "cold GETs after {FOLDS} folds: writer_ancestry={writer_ancestry}, idle_release={release_verify}, wake={wake_verify}"
+    );
+    eprintln!("{counts}");
+    assert!(
+        *writer_ancestry == 0 && release_verify <= 1 && wake_verify <= 4,
+        "{counts}"
+    );
+    assert!(
+        writer["writer_head"]["getAttempts"].as_u64().unwrap() <= 1,
+        "{writer}"
+    );
+}
+
+#[test]
+fn receipt_ancestry_falls_back_after_mismatch_and_invalidation_real_worker() {
+    use engram_store::LeasePubOk;
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (i, event) in ["mismatch", "missing", "handoff", "forced take", "wipe"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = [0x61 + i as u8; 16];
+        let Some((_worker, path, state, mut target, params)) = session_fix_worker(id) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path.clone());
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, LeasePubOk::Ok);
+        for offset in 0..4 {
+            door_admit(&state, id, offset, b"a").unwrap();
+            session_idle_settle(&state, &target, id);
+        }
+        let mut receipt = store.session_history_receipt(id).unwrap().unwrap();
+        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        match event {
+            "mismatch" => {
+                receipt.header_hash[0] ^= 1;
+                db.execute(
+                    "UPDATE session_verified_heads SET receipt=?1 WHERE session_ref=?2",
+                    rusqlite::params![serde_json::to_vec(&receipt).unwrap(), id],
+                )
+                .unwrap();
+                assert_eq!(store.session_history_receipt(id).unwrap(), Some(receipt));
+            }
+            "missing" => store.invalidate_session_history(id).unwrap(),
+            "handoff" => {
+                assert_eq!(
+                    state.session_handoff(&params).unwrap()["leaseState"],
+                    "inactive"
+                );
+            }
+            "forced take" => {
+                let transport = session::lease_driver::CloudLeaseTransport {
+                    target: target.clone(),
+                    account_id: ks.account_id,
+                    session_ref: id,
+                    holder: ks.device_pseudonym,
+                };
+                session::lease_driver::LeaseDriver::load(store, id, transport)
+                    .unwrap()
+                    .acquire_takeover(true)
+                    .unwrap();
+            }
+            // Exercise the same local transaction as the wipe without also
+            // destroying the cloud head needed to observe the next walk.
+            "wipe" => store.wipe_backup_plane().unwrap(),
+            _ => unreachable!(),
+        }
+        if event != "mismatch" {
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM session_verified_heads WHERE session_ref=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{event} did not delete the receipt");
+        }
+        let cache = session_door::read_cache(&state, &ks, id).unwrap();
+        cache.clear().unwrap();
+        target.isolate_object_read_metrics();
+        let head = read_verified_session_head(
+            &target,
+            &ks,
+            id,
+            Some(store),
+            Some(&cache),
+            ObjectReadCaller::WriterHead,
+        )
+        .unwrap()
+        .token
+        .unwrap();
+        assert_eq!(head.1.body.last_seq, 4, "{event}");
+        let reads = target.object_read_metrics().json();
+        assert!(
+            reads["writer_ancestry"]["getAttempts"].as_u64().unwrap() >= 3,
+            "{event} did not read every archived predecessor: {reads}"
+        );
+    }
+}
+
+#[test]
+fn receipt_ancestry_refuses_tampered_live_interval_for_fold_real_worker() {
+    use engram_core::cloud::token::AncestryHeader;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"ancestry-archive";
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let _dir = session::TestDirectory(path);
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"a").unwrap();
+    session_idle_settle(&state, &target, id);
+    let receipt = store.session_history_receipt(id).unwrap().unwrap();
+    let mut status = target.session_status(ks.account_id, id).unwrap();
+    assert_eq!(status["currentHeaderHash"], hex32(&receipt.header_hash));
+    let headers = verified_live_header_interval(&status, &ks, id).unwrap();
+    let mut header = AncestryHeader::decode(&headers[0]).unwrap();
+    header.sig[0] ^= 1;
+    status["headerInterval"][0] = json!(hex_bytes(&header.canonical_bytes().unwrap()));
+    assert_eq!(
+        verified_live_header_interval(&status, &ks, id).unwrap_err(),
+        "invalid ancestry signature or session binding"
+    );
+}
+
+#[test]
 fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS

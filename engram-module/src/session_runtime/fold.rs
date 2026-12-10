@@ -997,6 +997,85 @@ pub(crate) fn verified_session_headers_cached(
     cache: Option<&session::read_cache::ReadCache>,
     caller: ObjectReadCaller,
 ) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, String> {
+    walk_session_headers(
+        target,
+        ks,
+        session_ref,
+        status,
+        through.map(AncestryStop::Through),
+        cache,
+        caller,
+    )
+}
+
+pub(crate) fn verified_session_head_header(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    status: &serde_json::Value,
+    anchor: Option<(u64, [u8; 32])>,
+    cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
+) -> Result<Option<engram_core::cloud::token::AncestryHeader>, String> {
+    walk_session_headers(
+        target,
+        ks,
+        session_ref,
+        status,
+        anchor.map(AncestryStop::Before),
+        cache,
+        caller,
+    )
+    .map(|headers| headers.into_iter().next())
+}
+
+enum AncestryStop {
+    Through([u8; 32]),
+    // A verified-head receipt already proves the anchor and its predecessors.
+    // If the walk never reaches the anchor, verify all the way to genesis.
+    Before((u64, [u8; 32])),
+}
+
+fn decode_session_header(
+    bytes: &[u8],
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<engram_core::cloud::token::AncestryHeader, String> {
+    let header = engram_core::cloud::token::AncestryHeader::decode(bytes)
+        .map_err(|e| format!("ancestry header: {e:?}"))?;
+    if header.body.account_id != ks.account_id
+        || header.body.session_ref != session_ref
+        || !ks.roster_devices.iter().any(|(key, holder)| {
+            *holder == header.body.holder
+                && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| header.verify(&key))
+        })
+    {
+        return Err("invalid ancestry signature or session binding".into());
+    }
+    Ok(header)
+}
+
+pub(crate) fn verified_live_header_interval(
+    status: &serde_json::Value,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<Vec<Vec<u8>>, String> {
+    let interval = session_header_interval(status)?;
+    for bytes in &interval {
+        decode_session_header(bytes, ks, session_ref)?;
+    }
+    Ok(interval)
+}
+
+fn walk_session_headers(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    status: &serde_json::Value,
+    stop: Option<AncestryStop>,
+    cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
+) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, String> {
     use engram_core::cloud::token::{decode_header_archive, AncestryHeader};
     let token_seq = status["tokenSeq"]
         .as_u64()
@@ -1005,30 +1084,15 @@ pub(crate) fn verified_session_headers_cached(
         return Ok(Vec::new());
     }
     let mut headers = std::collections::BTreeMap::new();
-    let mut add_headers = |encoded: Vec<Vec<u8>>| -> Result<(), String> {
-        for bytes in encoded {
-            let header =
-                AncestryHeader::decode(&bytes).map_err(|e| format!("ancestry header: {e:?}"))?;
-            if header.body.account_id != ks.account_id
-                || header.body.session_ref != session_ref
-                || !ks.roster_devices.iter().any(|(key, holder)| {
-                    *holder == header.body.holder
-                        && ed25519_dalek::VerifyingKey::from_bytes(key)
-                            .is_ok_and(|key| header.verify(&key))
-                })
-            {
-                return Err("invalid ancestry signature or session binding".into());
-            }
-            headers.insert(
-                header.hash().map_err(|e| format!("header hash: {e:?}"))?,
-                header,
-            );
-        }
-        Ok(())
-    };
     // A concurrent fold can replace the live interval. Read it from the same
     // snapshot as the head and archive index we are about to authenticate.
-    add_headers(session_header_interval(status)?)?;
+    for bytes in session_header_interval(status)? {
+        let header = decode_session_header(&bytes, ks, session_ref)?;
+        headers.insert(
+            header.hash().map_err(|e| format!("header hash: {e:?}"))?,
+            header,
+        );
+    }
     // The live interval normally proves an immediate publication. Resolve
     // indexes only when the walk reaches an archived predecessor, avoiding
     // readback of a fold's freshly written commit, indexes and archive.
@@ -1040,6 +1104,9 @@ pub(crate) fn verified_session_headers_cached(
     let mut seq = token_seq;
     let mut chain: Vec<AncestryHeader> = Vec::new();
     while seq > 0 {
+        if matches!(stop, Some(AncestryStop::Before(anchor)) if anchor == (seq, hash)) {
+            return Ok(chain);
+        }
         if !headers.contains_key(&hash) && !archives_loaded {
             let mut archives = reconstruct_archive_index_cached(
                 target,
@@ -1081,18 +1148,7 @@ pub(crate) fn verified_session_headers_cached(
                 );
             }
             for bytes in encoded {
-                let header = AncestryHeader::decode(&bytes)
-                    .map_err(|e| format!("ancestry header: {e:?}"))?;
-                if header.body.account_id != ks.account_id
-                    || header.body.session_ref != session_ref
-                    || !ks.roster_devices.iter().any(|(key, holder)| {
-                        *holder == header.body.holder
-                            && ed25519_dalek::VerifyingKey::from_bytes(key)
-                                .is_ok_and(|key| header.verify(&key))
-                    })
-                {
-                    return Err("invalid ancestry signature or session binding".into());
-                }
+                let header = decode_session_header(&bytes, ks, session_ref)?;
                 headers.insert(
                     header.hash().map_err(|e| format!("header hash: {e:?}"))?,
                     header,
@@ -1111,7 +1167,7 @@ pub(crate) fn verified_session_headers_cached(
         {
             return Err("signed header disagrees with current token".into());
         }
-        let reached = through == Some(hash);
+        let reached = matches!(stop, Some(AncestryStop::Through(end)) if end == hash);
         hash = header.body.predecessor_header_hash;
         chain.push(header);
         if reached {
@@ -1260,13 +1316,16 @@ pub(crate) fn writer_compaction_step<
     if header_interval >= engram_core::cloud::token::HEADER_INTERVAL_LIMIT {
         return Ok(());
     }
-    let Some((blob, token)) = read_current_session_token(
+    let Some((blob, token)) = read_verified_session_head(
         target,
         ks,
         session_ref,
+        Some(store),
+        None,
         ObjectReadCaller::WriterCompactionHead,
     )
-    .map_err(failed)?
+    .map_err(|error| failed(error.into_message()))?
+    .token
     else {
         return Ok(());
     };
