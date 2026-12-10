@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use worker::{Env, Response, Result};
 
 const REFRESH_MS: u64 = 60_000;
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v3_credit (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, last_read_ms INTEGER, deleted_since_ms INTEGER, deleted_at_ms INTEGER)";
 const TASK_KEY: &str = "";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,7 +161,7 @@ pub(crate) fn observe<B: SqlBackend>(rows: &SqlRows<B>, credit: &Credit, earlies
             return Ok(());
         }
     } else {
-        write(rows, "CREATE TABLE IF NOT EXISTS v3_credit (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, last_read_ms INTEGER, deleted_since_ms INTEGER, deleted_at_ms INTEGER)", &[])?;
+        write(rows, SCHEMA, &[])?;
     }
     let body =
         serde_json::to_string(credit).map_err(|error| RowsError::Storage(error.to_string()))?;

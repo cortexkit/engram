@@ -225,7 +225,6 @@ impl EngramAccountDo {
             return Ok(true);
         }
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
-        rows.prepare_purge_schema().map_err(failed)?;
         // Session data now lives in the account's v3 tables. The deployment
         // migration deletes the old session stores; purge never contacts them.
         // Keep the durable ownership fence through usage sealing and every page.
@@ -293,11 +292,14 @@ impl EngramAccountDo {
         account: &str,
     ) -> Result<bool> {
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
-        rows.prepare_purge_schema().map_err(failed)?;
-        let deadline = rows
+        let deadline = match rows
             .counting()
             .query_typed::<Deadline>("SELECT expires_at FROM v2_receipt_deadline WHERE id=1", &[])
-            .map_err(Error::RustError)?;
+        {
+            Ok(deadline) => deadline,
+            Err(error) if error.contains("no such table: v2_receipt_deadline") => Vec::new(),
+            Err(error) => return Err(Error::RustError(error)),
+        };
         let prior = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?;
@@ -522,8 +524,6 @@ impl EngramAccountDo {
             rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
         ))
         .with_request_time(now);
-        rows.prepare_unenrolled_schema()
-            .map_err(|e| Error::RustError(e.to_string()))?;
         // The wrapper verification pass starts only after admitted writers
         // have drained. Keep them excluded while listing and deleting so a
         // failed rollback cannot leave bytes behind after the checkpoint clears.
@@ -570,8 +570,8 @@ impl EngramAccountDo {
         let mut owned = BTreeSet::new();
         // Check ownership even when the account doesn't exist yet: a same-id
         // re-enrollment records its recovery wrapper's ownership row before
-        // genesis creates the account. The wipe deleted rows, not tables, so
-        // these queries still work after a purge.
+        // genesis creates the account. An absent table cannot own objects, and
+        // creating it here would initialize schema after the wipe.
         for id in v3_owned_objects(&rows, &object_ids)? {
             owned.insert(format!("{prefix}{}", hex(&id)));
         }
@@ -581,14 +581,15 @@ impl EngramAccountDo {
                 .iter()
                 .map(|id| rows_sql::SqlParam::Blob(id.to_vec()))
                 .collect::<Vec<_>>();
-            for row in rows
-                .counting()
-                .query_typed::<OwnedWrapper>(
-                    &format!("SELECT locator FROM v2_wrappers WHERE locator IN ({marks})"),
-                    &params,
-                )
-                .map_err(Error::RustError)?
-            {
+            let wrappers = match rows.counting().query_typed::<OwnedWrapper>(
+                &format!("SELECT locator FROM v2_wrappers WHERE locator IN ({marks})"),
+                &params,
+            ) {
+                Ok(wrappers) => wrappers,
+                Err(error) if error.contains("no such table: v2_wrappers") => continue,
+                Err(error) => return Err(Error::RustError(error)),
+            };
+            for row in wrappers {
                 owned.insert(format!("{prefix}wrapper/{}", hex(&row.locator)));
             }
         }

@@ -14,6 +14,7 @@ use engram_worker_harness::{
     self as runtime, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CLOCK: &str = "x-engram-test-now-ms";
@@ -501,6 +502,106 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
     assert!(complete_erase_call(&harness, other_id) >= erased_on_retry);
     assert!(complete_erase_call(&harness, unknown_order) > unknown_erased);
     account.assert_deleted_routes();
+}
+
+fn account_tables(db: &rusqlite::Connection) -> BTreeSet<String> {
+    db.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND (substr(name,1,3) IN ('v2_','v3_') OR name='account_erase')",
+    )
+    .unwrap()
+    .query_map([], |row| row.get::<_, String>(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+fn erase_without_credit(has_device_names: bool) {
+    let Some(mut harness) = start() else { return };
+    mark(&harness, "account-erase-test");
+    mark(&harness, "account-erase-enabled");
+    harness.restart().unwrap();
+    let account = Account::enroll(&harness);
+    let mut before = harness
+        .with_worker_stopped(|dir| {
+            let (db, _) = runtime::open_account_do(dir, ACCOUNT)?;
+            if has_device_names {
+                assert_eq!(
+                    db.execute(
+                        "INSERT INTO v3_device_names SELECT device,1,x'01',1 FROM v2_roster",
+                        []
+                    )
+                    .unwrap(),
+                    1
+                );
+            } else {
+                // Genesis now includes names; reproduce a database from before that schema.
+                db.execute("DROP TABLE v3_device_names", []).unwrap();
+            }
+            Ok(account_tables(&db))
+        })
+        .unwrap();
+    assert_eq!(before.contains("v3_device_names"), has_device_names);
+    assert!(!before.contains("v3_credit"));
+    assert!(!before.contains("v2_receipt_deadline"));
+    assert!(before.insert("account_erase".into()));
+
+    let erase = order(ACCOUNT, DELETE);
+    assert_eq!(
+        fixture(&harness, "erase", erase.clone(), 200)["state"],
+        "erasing"
+    );
+    let at = now() + HOUR;
+    for _ in 0..10 {
+        account.alarm(at);
+        if fixture(&harness, "erase", erase.clone(), 200)["state"] == "erased" {
+            break;
+        }
+    }
+    complete_erase_call(&harness, erase);
+    account.assert_deleted_routes();
+
+    harness
+        .with_worker_stopped(|dir| {
+            let (db, _) = runtime::open_account_do(dir, ACCOUNT)?;
+            let after = account_tables(&db);
+            assert_eq!(
+                after, before,
+                "erase must not create data tables or drop schema"
+            );
+            for table in after {
+                if table == "account_erase" {
+                    let mut record = db
+                        .prepare("SELECT id, finished FROM account_erase ORDER BY id")
+                        .unwrap();
+                    let rows = record
+                        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect::<Vec<_>>();
+                    assert_eq!(rows, [(1, 1)]);
+                } else {
+                    let name = table.replace('"', "\"\"");
+                    let count: i64 = db
+                        .query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap();
+                    assert_eq!(count, 0, "{table} survived the erase");
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn account_erase_leaves_both_absent_metadata_tables_absent() {
+    erase_without_credit(false);
+}
+
+#[test]
+fn account_erase_empties_device_names_without_creating_credit() {
+    erase_without_credit(true);
 }
 
 #[test]

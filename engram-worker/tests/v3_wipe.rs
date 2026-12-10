@@ -233,7 +233,7 @@ fn success(r: reqwest::blocking::Response) -> Value {
 #[test]
 fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     let h = harness();
-    // The warm 18-read path covers the checks that the calling device is
+    // The warm 20-read path covers the checks that the calling device is
     // enrolled and that the account is not purging and is still the same
     // incarnation (a random id per account life, so a request that started
     // before a purge and re-creation cannot write into the new account). The
@@ -241,13 +241,16 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     // removed device's unexpired token is refused before it can read account
     // data; the check itself reads the roster, one row per enrolled device,
     // and those rows are part of the count. Then come the
-    // state registers, roster, control head and pending reseed acknowledgments;
-    // and bookkeeping plus alarm rearming. Bookkeeping reads one account
-    // snapshot; alarm rearm rechecks the incarnation after reading runtime
-    // alarm and purge state. Object counts reuse the state-register snapshot.
+    // state registers, roster, control head and pending reseed acknowledgments.
+    // The RecoveryRenew compatibility check adds two reads: the device's
+    // v2_roster row and its v2_roster_keys binding. It has not reported a
+    // control reader, so v2_control_readers contributes no row. Bookkeeping
+    // reads one account snapshot; alarm rearm rechecks the incarnation after
+    // reading runtime alarm and purge state. Object counts reuse the
+    // state-register snapshot.
     // An armed sweep adds one progress row, and unrelated tables must add none.
     for (old_plan, sweep_armed, expected) in
-        [(true, false, 18), (false, false, 18), (false, true, 19)]
+        [(true, false, 20), (false, false, 20), (false, true, 21)]
     {
         let a = Account::with_alarm_control(&h, old_plan, true);
         assert_eq!(
@@ -924,6 +927,27 @@ fn overdue_legacy_tasks_do_not_spin_the_real_alarm() {
 }
 
 #[test]
+fn backup_wipe_leaves_absent_account_metadata_tables_absent() {
+    let h = harness();
+    let mut a = Account::with_alarm_control(&h, false, true);
+    // Genesis now installs the device-name schema even with no named devices.
+    // Model an older account without it; credit has never been initialized.
+    a.sql("DROP TABLE v3_device_names");
+    let metadata = "SELECT name FROM sqlite_master WHERE name IN ('v3_credit','v3_device_names')";
+    let metadata = json!({"action":"query_existing","sql":metadata});
+    assert_eq!(a.fixture(metadata.clone()), json!([]));
+    let key = a.key("no-metadata-backup");
+    a.fixture(json!({"action":"objects","keys":[key]}));
+
+    a.start();
+    a.finish();
+
+    assert_eq!(a.fixture(metadata), json!([]));
+    assert_eq!(a.fixture(json!({"action":"keys"})), json!([]));
+    assert_eq!(a.reg()["v3_ready"], 1);
+}
+
+#[test]
 fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     const RETIRED_CUT_RECEIPTS: &str = "v2_cut_receipts";
     let h = harness();
@@ -944,6 +968,7 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         .chain(emptied)
         .chain(inventory["v3"].as_array().unwrap())
         .map(|v| v.as_str().unwrap().to_string())
+        .filter(|table| !matches!(table.as_str(), "v3_credit" | "v3_device_names"))
         .collect::<Vec<_>>();
     let tables = a.query(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'v%_%' ORDER BY name",
@@ -969,6 +994,8 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         "v2_wrappers",
         "v2_usage_origin",
         "v2_usage_product_origin",
+        "v3_credit",
+        "v3_device_names",
     ] {
         assert!(kept.iter().any(|n| n == name), "missing kept {name}");
     }

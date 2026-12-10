@@ -411,7 +411,12 @@ fn sql_page<B: SqlBackend>(
 /// read after the account turns ready, so create them in the same
 /// transaction that sets `v3_ready`.
 fn create_v3_schema<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
-    for ddl in super::store::SCHEMA.iter().chain(super::sessions::SCHEMA) {
+    for ddl in super::store::SCHEMA
+        .iter()
+        .chain(super::sessions::SCHEMA)
+        .filter(|&&ddl| ddl != crate::rows_sql::DEVICE_NAMES_SCHEMA)
+    {
+        // Device names are account metadata, not part of the backup schema.
         exec(rows, ddl, &[])?;
     }
     Ok(())
@@ -673,6 +678,13 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             }
             Response::ok("seeded")
         }
+        Some("query_existing") => {
+            // Unlike the sweep fixture, do not install schema before inspecting it.
+            let sql = data["sql"]
+                .as_str()
+                .ok_or_else(|| Error::RustError("missing SQL".into()))?;
+            Response::from_json(&query::<_, serde_json::Value>(rows, sql, &[]).map_err(failed)?)
+        }
         Some("keys") => {
             let prefix = format!("{}/", rows.account_identity().map_err(failed)?.unwrap());
             let bucket = account.env.bucket("ENGRAM_OBJECTS")?;
@@ -706,17 +718,20 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             }
             let mut counts = serde_json::Map::new();
             for table in v3_tables() {
-                counts.insert(
-                    table.into(),
-                    serde_json::to_value(
-                        query::<_, serde_json::Value>(
-                            rows,
-                            &format!("SELECT COUNT(*) AS n FROM {table}"),
-                            &[],
-                        )
-                        .map_err(failed)?,
-                    )?,
-                );
+                let count = match query::<_, serde_json::Value>(
+                    rows,
+                    &format!("SELECT COUNT(*) AS n FROM {table}"),
+                    &[],
+                ) {
+                    Ok(count) => serde_json::to_value(count)?,
+                    Err(RowsError::Storage(error))
+                        if error.contains(&format!("no such table: {table}")) =>
+                    {
+                        serde_json::json!([{"n": 0}])
+                    }
+                    Err(error) => return Err(failed(error)),
+                };
+                counts.insert(table.into(), count);
             }
             Response::from_json(
                 &serde_json::json!({"pages":pages,"done":progress.sql_done,"v3":counts,"registers":query::<_,serde_json::Value>(rows,"SELECT * FROM v2_registers",&[]).map_err(failed)?}),
@@ -750,6 +765,8 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             for ddl in super::store::SCHEMA.iter().chain(super::sessions::SCHEMA) {
                 exec(rows, ddl, &[]).map_err(failed)?;
             }
+            // Full-inventory tests seed every table, including normally lazy credit.
+            exec(rows, crate::credit::SCHEMA, &[]).map_err(failed)?;
             Response::from_json(
                 &serde_json::json!({"backup":BACKUP_TABLES,"emptied":EMPTIED,"v3":v3_tables()}),
             )
