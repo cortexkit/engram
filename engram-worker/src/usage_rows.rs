@@ -742,7 +742,8 @@ pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u
     Ok(())
 }
 
-/// Called within the account's intake transaction, after checking deletion fences.
+/// Called within the intake transaction after checking that the account is
+/// still enrolled and is neither erased nor being purged.
 pub(crate) fn record_analytics_reads<B: SqlBackend>(
     rows: &SqlRows<B>,
     source_hour: i64,
