@@ -703,6 +703,9 @@ impl EngramAccountDo {
         if self.is_account_deleted()? {
             return crate::typed_error(403, "account_deleted");
         }
+        if req.method() == Method::Post && req.path() == crate::read_analytics::PATH {
+            return self.receive_read_count(&mut req).await;
+        }
         self.ensure_claim_schema()?;
         let request_now = crate::request_now(&req, &self.env)?;
         #[cfg(feature = "test-hooks")]
@@ -1040,6 +1043,47 @@ impl EngramAccountDo {
         }
         let response = self.attach_purge_cleanup_deadline(response?).await?;
         self.attach_test_counters(response, &counters)
+    }
+
+    async fn receive_read_count(&self, req: &mut Request) -> Result<Response> {
+        let Ok(count) = req.json::<crate::read_analytics::ReadCount>().await else {
+            return Response::error("malformed object read count", 400);
+        };
+        let now = crate::request_now(req, &self.env)?;
+        let (followup, frozen) = self.purge_runtime_state().await?;
+        if followup.is_some() || frozen {
+            return Response::ok("ignored");
+        }
+        #[cfg(target_arch = "wasm32")]
+        let backend = Arc::new(self.worker_sql.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let backend = Arc::new(rows_sql::MockSqlBackend::new());
+        let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+        let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters));
+        // Check for erasure and active enrollment and record the count without
+        // yielding after the purge-state read. An absent account needs no schema.
+        let admitted = rows
+            .atomic(|| {
+                if account_erase::record(&rows)?.is_some() {
+                    return Ok(None);
+                }
+                let Some(incarnation) = rows.active_request_incarnation()? else {
+                    return Ok(None);
+                };
+                rows_sql::usage_rows::record_analytics_reads(
+                    &rows,
+                    count.source_hour,
+                    count.reads,
+                    now,
+                )?;
+                Ok(Some(incarnation))
+            })
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        if let Some(incarnation) = admitted {
+            // Retry alarm arming even if the count committed on a prior attempt.
+            self.rearm_request_alarm(&rows, incarnation).await?;
+        }
+        Response::ok("ok")
     }
 
     /// Test-only controls for the usage drain, reachable only when the

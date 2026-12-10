@@ -742,6 +742,60 @@ pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u
     Ok(())
 }
 
+/// Called within the account's intake transaction, after checking deletion fences.
+pub(crate) fn record_analytics_reads<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    source_hour: i64,
+    reads: u64,
+    now: u64,
+) -> R<()> {
+    let hour = metering::hour_start(now as i64);
+    let oldest = now as i64 - 48 * HOUR_MS;
+    if source_hour < oldest || source_hour >= hour || source_hour % HOUR_MS != 0 || reads == 0 {
+        return Ok(());
+    }
+    sql_i64(reads)?;
+    let Some(meta) = rows.load_usage_meta()? else {
+        return Ok(());
+    };
+    // Analytics aggregates by account, not by enrollment. The source hour
+    // must not include any time before this enrollment began metering.
+    if !meta
+        .origin
+        .as_ref()
+        .is_some_and(|origin| source_hour >= origin.metered_since)
+    {
+        return Ok(());
+    }
+    rows.usage_exec(
+        "CREATE TABLE IF NOT EXISTS v2_usage_read_receipts (source_hour INTEGER PRIMARY KEY)",
+        &[],
+    )?;
+    if rows.usage_exec(
+        "INSERT OR IGNORE INTO v2_usage_read_receipts (source_hour) VALUES (?)",
+        &[SqlParam::Integer(source_hour)],
+    )? == 0
+    {
+        return Ok(());
+    }
+    rows.usage_exec(
+        "DELETE FROM v2_usage_read_receipts WHERE source_hour < ?",
+        &[SqlParam::Integer(oldest)],
+    )?;
+    let open = hour.max(meta.open_floor);
+    arm_drain(rows, (open + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
+    upsert_open_hour(
+        rows,
+        &meta,
+        MeterDelta {
+            r2_class_b_ops: reads,
+            worker_requests: reads,
+            ..Default::default()
+        },
+        now,
+    )
+}
+
 fn upsert_open_hour<B: SqlBackend>(
     rows: &SqlRows<B>,
     meta: &UsageMeta,

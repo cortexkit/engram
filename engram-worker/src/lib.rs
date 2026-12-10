@@ -37,6 +37,7 @@ mod auth;
 mod credit;
 mod do_rows;
 mod objects;
+mod read_analytics;
 pub mod v3;
 mod wrapper_routes;
 

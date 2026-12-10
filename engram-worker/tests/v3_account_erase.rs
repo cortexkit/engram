@@ -90,6 +90,28 @@ fn mark(harness: &WorkerHarness, marker: &str) {
     std::fs::write(harness.persist_dir().join(marker), "").unwrap();
 }
 
+fn post_read_count(
+    harness: &WorkerHarness,
+    account: [u8; 16],
+    source: u64,
+    reads: u64,
+    at: u64,
+) -> reqwest::blocking::Response {
+    runtime::local_http_client()
+        .build()
+        .unwrap()
+        .post(format!(
+            "{}/__read-analytics-test/count?account={}",
+            harness.base_url(),
+            runtime::hex(&account)
+        ))
+        .header(CLOCK, at.to_string())
+        .header("content-type", "application/json")
+        .body(json!({"sourceHour": source, "reads": reads}).to_string())
+        .send()
+        .unwrap()
+}
+
 struct Account {
     client: WorkerClient,
     genesis: Value,
@@ -261,6 +283,7 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
     let Some(mut harness) = start() else { return };
     use publish_wire::{Reply, Request};
     mark(&harness, "account-erase-test");
+    mark(&harness, "read-analytics-test");
     mark(&harness, "account-state-enabled");
     harness.restart().unwrap();
     let account = Account::enroll(&harness);
@@ -450,6 +473,12 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
     );
     assert_eq!(fixture(&harness, "received", received, 200), sent);
 
+    let source = (now() / HOUR + 1) * HOUR;
+    let late_count = post_read_count(&harness, ACCOUNT, source, 17, source + HOUR + 1);
+    assert_eq!(late_count.status(), 403);
+    let reply: Value = serde_json::from_str(&late_count.text().unwrap()).unwrap();
+    assert_eq!(reply["code"], "account_deleted");
+
     harness.with_worker_stopped(|dir| {
         let (db, _) = runtime::open_account_do(dir, ACCOUNT)?;
         let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3) IN ('v2_','v3_')").unwrap();
@@ -472,6 +501,99 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
     assert!(complete_erase_call(&harness, other_id) >= erased_on_retry);
     assert!(complete_erase_call(&harness, unknown_order) > unknown_erased);
     account.assert_deleted_routes();
+}
+
+#[test]
+fn unpinned_object_reads_and_hourly_counts() {
+    let Some(mut harness) = start() else { return };
+    mark(&harness, "read-analytics-test");
+    harness.restart().unwrap();
+    let before_enrollment = now() / HOUR * HOUR - HOUR;
+    let account = Account::enroll(&harness);
+    let http = runtime::local_http_client().build().unwrap();
+    let account_id = runtime::hex(&ACCOUNT);
+    let object = runtime::hex(&[5; 16]);
+    let path = |id: &str| format!("{}/o/{id}", harness.base_url());
+    let get = |id| {
+        http.get(path(id))
+            .bearer_auth(account.client.worker_token().unwrap())
+    };
+    let fixture = |name| format!("{}/__read-analytics-test/{name}", harness.base_url());
+    let read_points = || -> Value {
+        let body = http.get(fixture("points")).send().unwrap().text().unwrap();
+        serde_json::from_str(&body).unwrap()
+    };
+    let body = "some object bytes";
+    let seed = http
+        .put(fixture("seed-object"))
+        .query(&[("key", format!("{account_id}/{object}"))])
+        .body(body)
+        .send()
+        .unwrap();
+    assert_eq!(seed.status(), 200);
+
+    let hit = get(&object).send().unwrap();
+    assert_eq!(hit.status(), 200);
+    assert!(hit.headers().get("x-engram-test-meter-scheduled").is_none());
+    assert_eq!(hit.text().unwrap(), body);
+    let hit_point = json!({"indexes":[account_id], "doubles":[1,body.len()], "blobs":[]});
+    assert_eq!(read_points(), json!([hit_point]));
+
+    let missing = runtime::hex(&[6; 16]);
+    assert_eq!(get(&missing).send().unwrap().status(), 404);
+    let points = json!([hit_point, {"indexes":[account_id], "doubles":[1,0], "blobs":[]}]);
+    assert_eq!(read_points(), points);
+
+    assert_eq!(http.get(path(&object)).send().unwrap().status(), 401);
+    assert_eq!(get("invalid-object").send().unwrap().status(), 400);
+    let pinned = get(&object)
+        .header("x-engram-restore-pin", runtime::hex(&[8; 16]))
+        .send()
+        .unwrap();
+    assert_eq!(pinned.status(), 200);
+    assert_eq!(pinned.headers()["x-engram-test-meter-scheduled"], "1");
+    let failed = get(&object)
+        .header("x-test-fail-analytics", "1")
+        .send()
+        .unwrap();
+    assert_eq!(failed.status(), 200);
+    assert_eq!(failed.text().unwrap(), body);
+    assert_eq!(read_points(), points);
+
+    let source = (now() / HOUR + 1) * HOUR;
+    let open = source + HOUR;
+    let report = |hour, reads, at| {
+        let response = post_read_count(&harness, ACCOUNT, hour, reads, at);
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    };
+    let public = http
+        .post(format!("{}/a/{account_id}/meter-reads", harness.base_url()))
+        .bearer_auth(account.client.worker_token().unwrap())
+        .header(CLOCK, (open + 1).to_string())
+        .header("content-type", "application/json")
+        .body(json!({"sourceHour": source, "reads": 101}).to_string())
+        .send()
+        .unwrap();
+    assert_eq!(public.status(), 404);
+    report(before_enrollment, 101, open + 1);
+    report(source, 7, open + 1);
+    report(source, 101, open + 2);
+    report(open, 11, open + HOUR + 1);
+    let later = open + 48 * HOUR;
+    report(later - HOUR, 13, later + 1);
+
+    harness.with_worker_stopped(|dir| {
+        let (db, _) = runtime::open_account_do(dir, ACCOUNT)?;
+        let counts: Vec<(i64, i64, i64, i64)> = db
+            .prepare("SELECT hour,r2_class_b_ops,worker_requests,egress_bytes FROM v2_usage_open WHERE hour>=? ORDER BY hour").unwrap()
+            .query_map([source as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(counts, [(open as i64, 7, 7, 0), ((open + HOUR) as i64, 11, 11, 0), (later as i64, 13, 13, 0)]);
+        let receipts = db.prepare("SELECT source_hour FROM v2_usage_read_receipts ORDER BY source_hour").unwrap()
+            .query_map([], |row| row.get::<_, i64>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(receipts, [(later - HOUR) as i64]);
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

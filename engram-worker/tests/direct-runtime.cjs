@@ -36,6 +36,15 @@ async function main() {
   const worker = resolveWorker(config, rollbackBuild);
   worker.name = "engram-worker";
   worker.bindings = { ...worker.bindings, ...JSON.parse(bindings) };
+  if (!rollbackBuild && fs.existsSync(path.join(persistence, "read-analytics-test"))) {
+    // Workerd does not provide a locally queryable Analytics Engine dataset.
+    // Use an in-isolate sink to observe the real edge's binding calls.
+    worker.modules = [{
+      type: "ESModule",
+      path: path.join(worker.modulesRoot, "read-analytics-fixture.mjs"),
+      contents: fs.readFileSync(path.join(__dirname, "read-analytics-fixture.mjs"), "utf8"),
+    }, ...worker.modules];
+  }
   // ENGRAM_PRODUCT_METERS is the deploy-ordering switch for the product
   // meters. A scenario stops the runtime, writes `product-meters-enabled`
   // into the persistence directory and restarts it, so the same persisted
