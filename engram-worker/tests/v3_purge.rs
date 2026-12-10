@@ -57,6 +57,11 @@ struct PendingUpload {
 }
 impl Account {
     fn new(h: &WorkerHarness, marker: u8) -> Self {
+        let a = Self::enroll(h, marker);
+        a.fixture(json!({"action":"init"}));
+        a
+    }
+    fn enroll(h: &WorkerHarness, marker: u8) -> Self {
         let id = [marker; 16];
         let key = SigningKey::from_bytes(&[42; 32]);
         let device = device_pseudonym(&key.verifying_key().to_bytes());
@@ -71,7 +76,6 @@ impl Account {
         expect(&a.genesis(), 200);
         a.client.mint_worker_token(id, &a.key, a.head, 1).unwrap();
         a.hook(json!({"operation":"manual_alarms","paused":true}));
-        a.fixture(json!({"action":"init"}));
         a
     }
     fn genesis(&mut self) -> HttpResponse {
@@ -649,6 +653,32 @@ fn g1b_purge_has_no_session_do_dependency() {
         !source.contains("ENGRAM_SESSION"),
         "purge must not contact a session DO"
     );
+}
+
+#[test]
+fn signed_purge_leaves_absent_account_metadata_tables_absent() {
+    let h = harness();
+    let mut a = Account::enroll(&h, 0xda);
+    // Model an account from before names were installed at genesis.
+    a.sql("DROP TABLE v3_device_names");
+    let metadata = "SELECT name FROM sqlite_master WHERE name IN ('v3_credit','v3_device_names','v2_receipt_deadline')";
+    let metadata = json!({"action":"query_existing","sql":metadata});
+    assert_eq!(a.fixture(metadata.clone()), json!([]));
+    let key = a.key("no-metadata-backup");
+    a.fixture(json!({"action":"objects","keys":[key]}));
+
+    a.sign_purge();
+    a.wipe();
+    a.finish();
+
+    assert_eq!(a.fixture(metadata.clone()), json!([]));
+    let inventory = a.fixture(json!({"action":"purge"}));
+    assert_eq!(inventory["done"], true);
+    for table in ["v3_credit", "v3_device_names"] {
+        assert_eq!(inventory["v3"][table], json!([{"n": 0}]), "{table}");
+    }
+    assert_eq!(a.fixture(metadata), json!([]));
+    assert!(!a.exists(&key));
 }
 
 #[test]

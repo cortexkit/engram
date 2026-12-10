@@ -924,6 +924,27 @@ fn overdue_legacy_tasks_do_not_spin_the_real_alarm() {
 }
 
 #[test]
+fn backup_wipe_leaves_absent_account_metadata_tables_absent() {
+    let h = harness();
+    let mut a = Account::with_alarm_control(&h, false, true);
+    // Genesis now installs the device-name schema even with no named devices.
+    // Model an older account without it; credit has never been initialized.
+    a.sql("DROP TABLE v3_device_names");
+    let metadata = "SELECT name FROM sqlite_master WHERE name IN ('v3_credit','v3_device_names')";
+    let metadata = json!({"action":"query_existing","sql":metadata});
+    assert_eq!(a.fixture(metadata.clone()), json!([]));
+    let key = a.key("no-metadata-backup");
+    a.fixture(json!({"action":"objects","keys":[key]}));
+
+    a.start();
+    a.finish();
+
+    assert_eq!(a.fixture(metadata), json!([]));
+    assert_eq!(a.fixture(json!({"action":"keys"})), json!([]));
+    assert_eq!(a.reg()["v3_ready"], 1);
+}
+
+#[test]
 fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     const RETIRED_CUT_RECEIPTS: &str = "v2_cut_receipts";
     let h = harness();
@@ -944,6 +965,7 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         .chain(emptied)
         .chain(inventory["v3"].as_array().unwrap())
         .map(|v| v.as_str().unwrap().to_string())
+        .filter(|table| !matches!(table.as_str(), "v3_credit" | "v3_device_names"))
         .collect::<Vec<_>>();
     let tables = a.query(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'v%_%' ORDER BY name",
@@ -969,6 +991,8 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         "v2_wrappers",
         "v2_usage_origin",
         "v2_usage_product_origin",
+        "v3_credit",
+        "v3_device_names",
     ] {
         assert!(kept.iter().any(|n| n == name), "missing kept {name}");
     }

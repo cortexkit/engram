@@ -15,13 +15,14 @@ struct NameRow {
 
 impl<B: SqlBackend> SqlRows<B> {
     pub(crate) fn device_names(&self) -> R<Vec<DeviceNameRecord>> {
-        let rows = self
-            .counting()
-            .query_typed::<NameRow>(
-                "SELECT device,epoch,sealed FROM v3_device_names ORDER BY device",
-                &[],
-            )
-            .map_err(RowsError::Storage)?;
+        let rows = match self.counting().query_typed::<NameRow>(
+            "SELECT device,epoch,sealed FROM v3_device_names ORDER BY device",
+            &[],
+        ) {
+            Ok(rows) => rows,
+            Err(error) if error.contains("no such table: v3_device_names") => return Ok(Vec::new()),
+            Err(error) => return Err(RowsError::Storage(error)),
+        };
         Ok(rows
             .into_iter()
             .filter_map(|row| {
@@ -55,12 +56,13 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub(super) fn remove_unrostered_device_names(&self) -> R<()> {
-        self.counting()
-            .exec_direct(
-                "DELETE FROM v3_device_names WHERE device NOT IN (SELECT device FROM v2_roster)",
-                &[],
-            )
-            .map_err(RowsError::Storage)?;
-        Ok(())
+        match self.counting().exec_direct(
+            "DELETE FROM v3_device_names WHERE device NOT IN (SELECT device FROM v2_roster)",
+            &[],
+        ) {
+            Ok(_) => Ok(()),
+            Err(error) if error.contains("no such table: v3_device_names") => Ok(()),
+            Err(error) => Err(RowsError::Storage(error)),
+        }
     }
 }

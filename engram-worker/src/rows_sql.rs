@@ -1535,11 +1535,6 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
-    /// Purge also checks receipt deadlines on accounts that never issued one.
-    pub fn prepare_purge_schema(&self) -> R<()> {
-        self.atomic(|| self.ensure_receipt_schema())
-    }
-
     /// Check for an applied control-chain genesis without creating tables or data rows.
     pub fn account_exists(&self) -> R<bool> {
         match self.control_head() {
