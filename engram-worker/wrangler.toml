@@ -47,6 +47,13 @@ deleted_classes = ["EngramSessionDo"]
 binding = "ENGRAM_OBJECTS"
 bucket_name = "engram-objects"
 
+[[analytics_engine_datasets]]
+binding = "ENGRAM_READS"
+dataset = "engram_reads"
+
+[triggers]
+crons = ["10 * * * *"]
+
 # The account service's usage ledger (METERING.md). The entrypoint stamps
 # every batch arriving through this binding as the `engram` service, so this
 # binding is the only way engram facts reach the ledger. The real-Worker
@@ -58,6 +65,8 @@ service = "cortexkit-account"
 entrypoint = "EngramUsageIngest"
 
 [vars]
+# Supply CF_ACCOUNT_ID as a deployment var and ENGRAM_ANALYTICS_TOKEN as a
+# secret with Account Analytics read permission for the read-meter cron.
 # Keep account erasure off until deletion of a test account has been verified
 # across all hosted services.
 ENGRAM_ACCOUNT_ERASE = "0"

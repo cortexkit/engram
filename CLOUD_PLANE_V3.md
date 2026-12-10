@@ -661,7 +661,10 @@ in the same call. Once complete, every retry answers `erased` with that call's
 stays off until the account service verifies the end-to-end deletion flow on
 a throwaway account. Pre-erase Worker builds can still open the
 database while the switch is off, but cannot enforce the refusal record;
-do not roll back to those builds after accepting erase orders.
+do not roll back to those builds after accepting erase orders. Workers
+Analytics Engine retains `engram_reads` points (account ID, read count and body
+bytes) for up to three months. Engram cannot delete these points; the account
+object refuses their delayed counts after erasure.
 
 ## Metering and operational state
 

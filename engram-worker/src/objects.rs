@@ -311,6 +311,9 @@ pub async fn get_object(
         }
     }
     attach_edge_operations(&mut response, env, operations)?;
+    if restore_pin.is_none() {
+        crate::read_analytics::write_point(env, &account_hex, egress_bytes);
+    }
     Ok(response)
 }
 
