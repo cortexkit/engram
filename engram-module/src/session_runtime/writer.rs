@@ -589,9 +589,12 @@ impl EngramState {
                 && c.head.token_digest.map(|d| d.0) == Some(pending.new_blob.object_b3())
                 && c.head.header_hash.map(|h| h.0) == Some(hash)
         }) {
+            let cache = session_door::read_cache(self, ks, session_ref)?;
+            let _cache = session::read_cache::writer_scope(cache);
             publisher
                 .record_v3_cas(&pending, None)
                 .map_err(|e| session_upload_error(e, "unavailable"))?;
+            drop(_cache);
             reconcile_pending_fold(store, target, ks, session_ref).map_err(failed)?;
             return Ok(None);
         }

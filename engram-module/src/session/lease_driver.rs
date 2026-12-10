@@ -1699,7 +1699,7 @@ impl CloudTokenCasPublisher<'_> {
         request: &engram_core::cloud::session_gateway::TokenCasRequest,
         history: Option<&engram_store::SessionHistoryReceipt>,
     ) -> Result<(), UploadError> {
-        let _lane = crate::FOLD_RECOVERY_LANE
+        let lane = crate::FOLD_RECOVERY_LANE
             .lock()
             .map_err(|e| UploadError::Rejected(e.to_string()))?;
         let mut journal = crate::read_fold_journal(self.store, self.session_ref)
@@ -1792,6 +1792,15 @@ impl CloudTokenCasPublisher<'_> {
                 .lock()
                 .expect("device lease")
                 .clear_upload_metadata(self.session_ref);
+        }
+        drop(lane);
+        if request.ancestry_header.body.holder == self.keystore.device_pseudonym {
+            if let Some(cache) = super::read_cache::writer_cache() {
+                // Keep the exact committed wire for the next fresh head check.
+                // A cache write failure must not undo a confirmed publication.
+                let blob = &request.new_blob;
+                let _ = cache.put(blob.object_id, &blob.wire);
+            }
         }
         Ok(())
     }

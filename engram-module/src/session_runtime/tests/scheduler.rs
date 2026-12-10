@@ -2320,19 +2320,26 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
     door_admit(&foreign, id, offset, b"bb").unwrap();
     session_idle_settle(&foreign, &foreign_target, id);
     release_for_idle_wake(&foreign, &foreign_target, id);
-    let (_, cloud_head) =
+    let (cloud_blob, cloud_head) =
         read_current_session_token(&target, &ks, id, crate::ObjectReadCaller::Other)
             .unwrap()
             .unwrap();
     assert_eq!(cloud_head.body.holder, foreign_ks.device_pseudonym);
     assert!(cloud_head.body.token_seq > receipt.token_seq);
 
+    let foreign_head_path = format!("/o/{}", hex16(&cloud_blob.object_id));
     let slabs = idle_wake_slab_paths(&target, &ks, id);
     let proxy = observe_idle_wake(&worker, &state, &target);
     let wake = door_admit(&state, id, offset, b"cc");
     assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
     let lines = finish_door_wake(&state);
-    assert!(count_idle_wake_slab_gets(&proxy, &slabs) > 0);
+    let reads = proxy.take_requests();
+    assert!(reads
+        .iter()
+        .any(|request| request.method == "GET" && request.path == foreign_head_path));
+    assert!(reads
+        .iter()
+        .any(|request| request.method == "GET" && slabs.contains(&request.path)));
     assert_eq!(
         lines,
         [format!(

@@ -590,6 +590,58 @@ fn session_v3_f1_token_object_being_deleted_remints_before_retry_real_worker() {
 }
 
 #[test]
+fn uploaded_token_enters_the_read_cache_only_after_cas_confirmation_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"pending-head-cas";
+    let Some(f) = f1_pending_cas(id) else {
+        return;
+    };
+    let (_worker, path, state, target, _) = f.fixture;
+    let _dir = session::TestDirectory(path);
+    let ks = state.enrollment().unwrap();
+    let cache = session_door::read_cache(&state, &ks, id).unwrap();
+    let blob = f.request.new_blob;
+    assert!(cache.get(blob.object_id).unwrap().is_none());
+
+    f.proxy.set_refusal(Some(Box::new(|request| {
+        request
+            .json_body
+            .as_ref()
+            .is_some_and(|body| body["operation"] == "v3.session_cas")
+    })));
+    assert!(state
+        .drive_session_writer_once(&target, &ks, id, false)
+        .is_err());
+    assert!(f
+        .proxy
+        .take_requests()
+        .iter()
+        .any(|request| request.refused));
+    assert_eq!(
+        target.session_status(ks.account_id, id).unwrap()["tokenSeq"],
+        0
+    );
+    assert!(cache.get(blob.object_id).unwrap().is_none());
+
+    f.proxy.set_refusal(None);
+    state
+        .drive_session_writer_once(&target, &ks, id, false)
+        .unwrap()
+        .require_upload()
+        .unwrap();
+    let status = target.session_status(ks.account_id, id).unwrap();
+    assert_eq!(
+        status["currentObjectId"],
+        hex16(&blob.object_id),
+        "{status}"
+    );
+    assert_eq!(cache.get(blob.object_id).unwrap(), Some(blob.wire));
+}
+
+#[test]
 fn session_v3_f1_cas_expired_claims_are_reclaimed_and_reuploaded_real_worker() {
     use engram_core::cloud::v3::session::Hex;
     let _serial = SESSION_FIX_TESTS
@@ -1305,6 +1357,39 @@ fn session_expired_backlog_recovers_on_writer_tick_real_worker() {
     );
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn consecutive_writer_passes_reuse_their_confirmed_heads_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let marker = *b"own-writer-head!";
+    let Some((_worker, path, state, mut target, _params)) = session_fix_worker(marker) else {
+        return;
+    };
+    let _dir = session::TestDirectory(path);
+    session_fix_acquire(&state, &target, marker);
+    session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+    let ks = state.enrollment().unwrap();
+    for (index, record) in [b"first", b"again", b"third"].into_iter().enumerate() {
+        door_admit(&state, marker, (index * record.len()) as u64, record).unwrap();
+        target.isolate_object_read_metrics();
+        state
+            .drive_session_writer(&target, &ks, marker, index == 1)
+            .unwrap()
+            .require_upload()
+            .unwrap();
+        let status = target.session_status(ks.account_id, marker).unwrap();
+        assert_eq!(status["tokenSeq"], index + 1, "{status}");
+        assert_eq!(status["lastCasWasFold"], index == 1, "{status}");
+        let reads = target.object_read_metrics().json();
+        if index != 0 {
+            assert_eq!(reads["writer_head"]["getAttempts"], 0, "{reads}");
+            assert_eq!(reads["writer_head"]["cacheHits"], 1, "{reads}");
+        }
+    }
 }
 
 #[test]
