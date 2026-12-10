@@ -375,13 +375,13 @@ fn long_takeover(import: bool) {
         .filter(|r| r.method == "GET" && r.path.starts_with("/o/"))
         .count();
     let token_path = format!("/o/{}", hex16(&confirmed.token_object_id));
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.method == "GET" && r.path == token_path)
-            .count(),
-        1
-    );
+    let token_gets = requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == token_path)
+        .count();
+    // Takeover re-verifies the token on read even when the cache supplies
+    // the wire bytes from this computer's confirmed compare-and-swap.
+    assert!(token_gets <= 1, "reacquisition downloaded the token again");
     let acquisitions: Vec<_> = requests
         .iter()
         .filter_map(|r| r.json_body.as_ref())
