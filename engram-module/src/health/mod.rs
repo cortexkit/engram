@@ -1424,7 +1424,8 @@ impl EngramState {
             detail = format!("{} {detail}", retired_cache_warnings.join(" "));
             summary_reasons.insert(
                 0,
-                "An old backup cache must be moved aside before restarting Engram.".into(),
+                "An old backup cache must be moved aside before restarting Backup and Restore."
+                    .into(),
             );
         }
         if store_unreadable {
@@ -1456,7 +1457,7 @@ impl EngramState {
             );
             summary_reasons.insert(
                 0,
-                "The cloud's daily cleanup check is getting large; tell the engram maintainers."
+                "The cloud's daily cleanup check is getting large; tell the Backup and Restore maintainers."
                     .into(),
             );
         }
