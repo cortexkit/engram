@@ -459,6 +459,173 @@ pub(crate) struct HealthDetailSnapshot<'a> {
     pub(crate) capture_failure_halted: Option<bool>,
 }
 
+/// A health condition keeps its detailed operator wording beside the wording
+/// that is safe to show without exposing paths, module ids, or internal codes.
+struct HealthReason {
+    detail: String,
+    summary: Option<String>,
+}
+
+impl HealthReason {
+    fn plain(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            detail: text.clone(),
+            summary: Some(text),
+        }
+    }
+
+    fn operator(detail: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            summary: Some(summary.into()),
+        }
+    }
+
+    fn informational(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            summary: None,
+        }
+    }
+}
+
+struct HealthText {
+    detail: String,
+    summary_reasons: Vec<String>,
+}
+
+pub(crate) const REPO_LIMIT_HEALTH_SUMMARY: &str =
+    "A repository folder wasn't backed up because it has too many files; the rest of the backup is fine.";
+pub(crate) const SESSION_UPLOAD_HEALTH_SUMMARY: &str = "A session upload failed.";
+const SESSION_RENEWAL_HEALTH_SUMMARY: &str = "A session lease renewal failed.";
+const SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY: &str = "A session lease renewal is overdue.";
+
+/// Remove wire-forbidden punctuation and controls before bounding the summary.
+/// Internal sentence boundaries become clauses so the result is one sentence.
+fn clean_health_summary_text(text: &str) -> String {
+    let mut filtered = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '{' | '}' | '[' | ']' | '`' => {}
+            character if character.is_control() => filtered.push(' '),
+            character => filtered.push(character),
+        }
+    }
+    filtered
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(". ", "; ")
+        .trim_end_matches('.')
+        .trim_end()
+        .to_owned()
+}
+
+/// Fit one plain sentence into subc's Unicode-scalar limit without cutting a
+/// word. The fixed fallback also covers a single overlong unbroken token.
+pub(crate) fn health_summary_sentence(text: &str) -> String {
+    const FALLBACK: &str = "Backup needs attention.";
+
+    let text = clean_health_summary_text(text);
+    if text.is_empty() {
+        return FALLBACK.into();
+    }
+    if text.chars().count() < subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS {
+        return format!("{text}.");
+    }
+    let shortened: String = text
+        .chars()
+        .take(subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS - 1)
+        .collect();
+    let Some(end) = shortened.rfind(' ') else {
+        return FALLBACK.into();
+    };
+    let shortened = shortened[..end]
+        .trim_end_matches([' ', ';', ',', ':'])
+        .trim_end_matches('.');
+    if shortened.is_empty() {
+        FALLBACK.into()
+    } else {
+        format!("{shortened}.")
+    }
+}
+
+pub(crate) fn render_health_summary(reasons: Vec<String>) -> String {
+    let mut unique = Vec::new();
+    for reason in reasons {
+        if !unique.contains(&reason) {
+            unique.push(reason);
+        }
+    }
+    let Some(first) = unique.first() else {
+        return health_summary_sentence("Backup needs attention");
+    };
+    let first = clean_health_summary_text(first);
+    let hidden = unique.len() - 1;
+    let suffix = if hidden == 1 {
+        "; and 1 other problem".to_string()
+    } else {
+        format!("; and {hidden} other problems")
+    };
+    let candidate = if hidden > 0
+        && first.chars().count() + suffix.chars().count()
+            < subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS
+    {
+        first + &suffix
+    } else {
+        first
+    };
+    health_summary_sentence(&candidate)
+}
+
+/// Session errors outrank routine recovery, but serious backup conditions
+/// outrank recovery waits. Raw progress adds errors hidden by phase precedence.
+fn session_summary_reasons(snap: &HealthSnapshot) -> (Vec<String>, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut recovery = Vec::new();
+    if snap.session_backup.lease_read_failed {
+        problems.push("Session lease status could not be read.".into());
+    }
+    for (phase, reason) in [
+        (
+            SessionBackupPhase::UploadError,
+            SESSION_UPLOAD_HEALTH_SUMMARY,
+        ),
+        (
+            SessionBackupPhase::RenewalError,
+            SESSION_RENEWAL_HEALTH_SUMMARY,
+        ),
+        (
+            SessionBackupPhase::RenewalOverdue,
+            SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY,
+        ),
+    ] {
+        if snap.session_phases.contains_key(&phase) {
+            problems.push(reason.into());
+        }
+    }
+    for (phase, reason) in [
+        (
+            SessionBackupPhase::WaitingForPreviousLease,
+            "Session backup is waiting for the previous lease to expire.",
+        ),
+        (
+            SessionBackupPhase::VerifyingHistory,
+            "Session backup is still verifying history.",
+        ),
+        (
+            SessionBackupPhase::FinishingRecovery,
+            "Session backup is still finishing recovery.",
+        ),
+    ] {
+        if snap.session_phases.contains_key(&phase) {
+            recovery.push(reason.into());
+        }
+    }
+    (problems, recovery)
+}
+
 struct OverviewHealth {
     account: [u8; 16],
     cloud_configured: bool,
@@ -551,33 +718,38 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
         .last_publish_failure
         .as_ref()
         .map(|failure| publish_failure_sentence(failure, snapshot.now_unix));
-    health_detail_with_publish_reason(snapshot, publish_reason.as_deref(), None)
+    health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None).detail
 }
 
-/// Keep the most consequential conditions on the terminal's single summary
-/// line. Full diagnoses and progress remain available in health metrics.
-fn health_detail_with_publish_reason(
+fn health_text_with_publish_reason(
     snapshot: &HealthDetailSnapshot<'_>,
     publish_reason: Option<&str>,
     pause_sentence: Option<&str>,
-) -> String {
+) -> HealthText {
     use engram_core::scheduler::PublishStaleness;
     let snap = snapshot.backup;
     let mut conditions = Vec::new();
     if snapshot.readiness_refused {
-        conditions.push("Readiness was refused".to_string());
+        conditions.push(HealthReason::plain("Readiness was refused"));
     }
     if snap.keystore_error.is_some() {
-        conditions.push("The backup keystore could not be read".into());
+        conditions.push(HealthReason::plain("The backup keystore could not be read"));
     }
     if snap.missing_recovery_key {
-        conditions.push("Create your recovery key".into());
+        conditions.push(HealthReason::plain("Create your recovery key"));
     }
     if let Some(recovery) = snap.recovery_health {
-        conditions.push(recovery.detail().into());
+        conditions.push(HealthReason::plain(recovery.detail()));
     }
     if let Some(line) = &snap.recovery_move_health {
-        conditions.push(line.clone());
+        let summary = if line == crate::enrollment::recovery_move::READY_LINE
+            || line == crate::enrollment::recovery_move::DECLINED_LINE
+        {
+            line.clone()
+        } else {
+            "Backup recovery is waiting for another computer to update.".into()
+        };
+        conditions.push(HealthReason::operator(line.clone(), summary));
     }
     if snap.capture_halted || snapshot.capture_failure_halted == Some(true) {
         let reason = match (snap.capture_halted, snapshot.capture_failure_halted) {
@@ -590,35 +762,38 @@ fn health_detail_with_publish_reason(
                 snap.capture_failure_count
             ),
         };
-        conditions.push(format!("Capture halted {reason}"));
+        conditions.push(HealthReason::plain(format!("Capture halted {reason}")));
     }
     let age = snap
         .last_publish_unix
         .map(|unix| health_age_short(snapshot.now_unix.saturating_sub(unix)));
     if let Some(reason) = publish_reason {
-        conditions.push(reason.to_owned());
+        conditions.push(HealthReason::plain(reason));
     }
     let staleness = engram_core::scheduler::publish_staleness(
         snapshot.now_unix * 1000,
         snap.last_publish_unix.map(|unix| unix * 1000),
     );
     if let Some(sentence) = pause_sentence {
-        conditions.push(sentence.trim_end_matches('.').into());
+        conditions.push(HealthReason::plain(sentence.trim_end_matches('.')));
     } else if snap.enrolled {
         match staleness {
             PublishStaleness::Behind | PublishStaleness::StaleLoud
                 if snap.last_publish_failure.is_some() =>
             {
-                conditions.push(format!("{} behind", age.as_deref().unwrap_or("falling")));
+                conditions.push(HealthReason::informational(format!(
+                    "{} behind",
+                    age.as_deref().unwrap_or("falling")
+                )));
             }
-            PublishStaleness::Behind => conditions.push(format!(
+            PublishStaleness::Behind => conditions.push(HealthReason::plain(format!(
                 "Cloud backup {} behind",
                 age.as_deref().unwrap_or("is falling")
-            )),
-            PublishStaleness::StaleLoud => conditions.push(format!(
+            ))),
+            PublishStaleness::StaleLoud => conditions.push(HealthReason::plain(format!(
                 "Cloud backup is stale (last backed up {} ago)",
                 age.as_deref().unwrap_or("an unknown time")
-            )),
+            ))),
             _ => {}
         }
     }
@@ -641,12 +816,12 @@ fn health_detail_with_publish_reason(
         PublishStaleness::Behind | PublishStaleness::StaleLoud
     ) {
         if let Some(progress) = uploading.take() {
-            conditions.push(progress);
+            conditions.push(HealthReason::informational(progress));
         }
     }
     if scheduled_verify_degraded(snap.last_verify_run.as_ref()) {
         let row = snap.last_verify_run.as_ref().unwrap();
-        conditions.push(match row.outcome {
+        conditions.push(HealthReason::plain(match row.outcome {
             engram_store::ScheduledVerifyOutcome::Failed => "Backup verification failed".into(),
             engram_store::ScheduledVerifyOutcome::Inconclusive
                 if row.scope.as_deref().is_some_and(|scope| {
@@ -660,19 +835,25 @@ fn health_detail_with_publish_reason(
                 )
             }
             _ => "Backup verification was inconclusive".into(),
-        });
+        }));
     }
     for (module, _) in &snap.descriptor_rejections {
-        conditions.push(format!("{module}'s backup list was rejected"));
+        conditions.push(HealthReason::operator(
+            format!("{module}'s backup list was rejected"),
+            "A module's backup list was rejected.",
+        ));
     }
     if absent_sources_degrade_health(&snap.absent_sources) {
-        conditions.push("Portable backup sources are missing".into());
+        conditions.push(HealthReason::plain("Portable backup sources are missing"));
     }
     if !snap.refused_exclusions.is_empty() {
-        conditions.push("Table exclusions were refused".into());
+        conditions.push(HealthReason::plain("Table exclusions were refused"));
     }
     for skip in &snap.repo_limit_skips {
-        conditions.push(skip.reason.clone());
+        conditions.push(HealthReason::operator(
+            skip.reason.clone(),
+            REPO_LIMIT_HEALTH_SUMMARY,
+        ));
     }
     if let Some((entry, reason)) = snap.plain_file_skips.first() {
         let label = decode_repo_entry_id(entry).map_or_else(
@@ -690,40 +871,57 @@ fn health_detail_with_publish_reason(
             },
         );
         let count = snap.plain_file_skips.len();
-        conditions.push(if count == 1 {
+        let detail = if count == 1 {
             format!("1 file over 2 GB was not backed up: {label} / {reason}")
         } else {
             format!(
                 "{count} files over 2 GB were not backed up: {label} / {reason}, and {} more",
                 count - 1
             )
-        });
+        };
+        conditions.push(HealthReason::operator(
+            detail,
+            "A file over 2 GB wasn't backed up; the rest of the backup is fine.",
+        ));
     }
     if snapshot.catalog_write_failed {
-        conditions.push("The backup catalog could not be written".into());
+        conditions.push(HealthReason::plain(
+            "The backup catalog could not be written",
+        ));
     }
     let phases = if snap.local_sessions_only {
-        conditions.push("Sessions are saved locally only".into());
+        conditions.push(HealthReason::plain("Sessions are saved locally only"));
         String::new()
     } else {
         if !snap.session_history_errors.is_empty() {
-            conditions.push("Session backup is blocked".into());
+            conditions.push(HealthReason::plain("Session backup is blocked"));
         }
         session_phase_detail(snap)
     };
     if journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes)) {
-        conditions.push("The backup journal is nearing its size limit".into());
+        conditions.push(HealthReason::plain(
+            "The backup journal is nearing its size limit",
+        ));
     }
     if snap.enrolled && snapshot.capture_failure_halted.is_none() {
-        conditions.push("Capture safety checks have not run yet".into());
+        conditions.push(HealthReason::plain(
+            "Capture safety checks have not run yet",
+        ));
     }
     // A live upload is useful alongside a recency warning, but must not hide
     // a higher-priority fault such as an unreadable keystore.
     if let Some(progress) = uploading {
-        conditions.push(progress);
+        conditions.push(HealthReason::informational(progress));
     }
+    let summary_reasons = conditions
+        .iter()
+        .filter_map(|condition| condition.summary.clone())
+        .collect();
     if conditions.is_empty() && !phases.is_empty() {
-        return phases;
+        return HealthText {
+            detail: phases,
+            summary_reasons,
+        };
     }
     if conditions.is_empty()
         || (conditions.len() == 1 && snap.publish.in_flight && snap.last_publish_failure.is_none())
@@ -735,7 +933,7 @@ fn health_detail_with_publish_reason(
         } else {
             "No cloud backup has completed yet".into()
         };
-        conditions.insert(0, baseline);
+        conditions.insert(0, HealthReason::informational(baseline));
     }
 
     // Preserve each session phase even when unrelated conditions make the
@@ -754,19 +952,32 @@ fn health_detail_with_publish_reason(
         } else {
             ".".into()
         };
-        let summary = conditions[..shown].join("; ");
+        let summary = conditions[..shown]
+            .iter()
+            .map(|condition| condition.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         if summary.chars().count() + suffix.len() <= limit {
-            return prefix + &summary + &suffix;
+            return HealthText {
+                detail: prefix + &summary + &suffix,
+                summary_reasons,
+            };
         }
         if shown > 1 {
             shown -= 1;
         } else {
             if limit <= suffix.len() {
-                return phases;
+                return HealthText {
+                    detail: phases,
+                    summary_reasons,
+                };
             }
             let shortened: String = summary.chars().take(limit - suffix.len()).collect();
             let end = shortened.rfind(' ').unwrap_or(shortened.len());
-            return prefix + &shortened[..end] + &suffix;
+            return HealthText {
+                detail: prefix + &shortened[..end] + &suffix,
+                summary_reasons,
+            };
         }
     }
 }
@@ -984,6 +1195,7 @@ impl EngramState {
             journal.error = Some(error.clone());
         }
         let mut session_non_recovery_problem = false;
+        let mut raw_session_problems = Vec::new();
         if snap.local_sessions_only {
             snap.session_backup = SessionBackupStatus::default();
             snap.session_phases.clear();
@@ -1013,6 +1225,25 @@ impl EngramState {
                     matches!(blocker, SessionBackupBlocker::RenewalOverdue)
                         && !is_held_elsewhere(id)
                 });
+            if progress
+                .upload_errors
+                .iter()
+                .any(|id| !is_held_elsewhere(id))
+            {
+                raw_session_problems.push(SESSION_UPLOAD_HEALTH_SUMMARY.into());
+            }
+            if progress
+                .renewal_errors
+                .iter()
+                .any(|id| !is_held_elsewhere(id))
+            {
+                raw_session_problems.push(SESSION_RENEWAL_HEALTH_SUMMARY.into());
+            }
+            if snap.session_backup.blocked.iter().any(|(id, blocker)| {
+                matches!(blocker, SessionBackupBlocker::RenewalOverdue) && !is_held_elsewhere(id)
+            }) {
+                raw_session_problems.push(SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY.into());
+            }
         }
         let session_backup_blocked = snap.session_backup.lease_read_failed
             || snap
@@ -1150,7 +1381,7 @@ impl EngramState {
             .last_publish_failure
             .as_ref()
             .map(|failure| publish_failure_sentence(failure, now_unix));
-        let mut detail = health_detail_with_publish_reason(
+        let health_text = health_text_with_publish_reason(
             &HealthDetailSnapshot {
                 backup: &snap,
                 now_unix,
@@ -1161,39 +1392,72 @@ impl EngramState {
             publish_reason.as_deref(),
             pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
         );
+        let mut detail = health_text.detail;
+        let (session_problems, session_recovery) = session_summary_reasons(&snap);
+        let mut summary_reasons = raw_session_problems;
+        summary_reasons.extend(session_problems);
+        summary_reasons.extend(health_text.summary_reasons);
+        if summary_reasons.is_empty() {
+            summary_reasons.extend(session_recovery);
+        }
         if let Some(credit_notice) = credit_notice {
             detail = if status == HealthStatus::Ok {
                 credit_notice
             } else {
+                summary_reasons.insert(0, credit_notice.clone());
                 format!("{credit_notice} {detail}")
             };
         }
         if snap.keys_out_of_date {
             detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);
+            summary_reasons.insert(0, keystore::KEYS_OUT_OF_DATE_MESSAGE.into());
         }
         if let Some(failure) = &key_failure {
             detail = format!("{} {detail}", failure.sentence());
+            summary_reasons.insert(0, failure.sentence().into());
         }
         if let Some(reason) = &config_error {
             detail = format!("Settings are invalid: {reason}. {detail}");
+            summary_reasons.insert(0, "The backup settings are invalid.".into());
         }
         if !retired_cache_warnings.is_empty() {
             detail = format!("{} {detail}", retired_cache_warnings.join(" "));
+            summary_reasons.insert(
+                0,
+                "An old backup cache must be moved aside before restarting Engram.".into(),
+            );
         }
         if store_unreadable {
             detail = format!(
                 "The backup store could not be read for at least 10 minutes. Backup status may be out of date. {detail}"
             );
+            summary_reasons.insert(
+                0,
+                "The backup store has been unreadable for at least 10 minutes.".into(),
+            );
         }
         if let Some((_, reason)) = &recovery_pending {
             detail = format!("{reason}. {detail}");
+            summary_reasons.insert(
+                0,
+                "Restore recovery must finish before backups can run.".into(),
+            );
         }
         if !ambiguities.is_empty() {
             detail = format!("{ambiguities} {detail}");
+            summary_reasons.insert(
+                0,
+                "A restore needs inspection before backups can run.".into(),
+            );
         }
         if sweep_health.orphan_set_warning {
             detail = format!(
                 "The cloud's daily cleanup check is getting large; tell the engram maintainers. {detail}"
+            );
+            summary_reasons.insert(
+                0,
+                "The cloud's daily cleanup check is getting large; tell the engram maintainers."
+                    .into(),
             );
         }
         if let Some(halt) = &sweep_halted {
@@ -1201,6 +1465,7 @@ impl EngramState {
                 "Cloud cleanup stopped: {}; it needs an operator. {detail}",
                 halt.reason
             );
+            summary_reasons.insert(0, "Cloud cleanup stopped and needs an operator.".into());
         }
         let check_cloud_configured = overview
             .as_ref()
@@ -1361,12 +1626,14 @@ impl EngramState {
             json!(snap.store_refresh_failure.as_ref().map(|f| &f.detail));
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         metrics["restoreCleanupPending"] = self.restore_cleanup_pending_json();
-        (
-            status,
-            detail,
-            metrics,
-            starting_up.then(|| STARTING_UP_HEALTH_SUMMARY.to_owned()),
-        )
+        let summary = if starting_up {
+            STARTING_UP_HEALTH_SUMMARY.to_owned()
+        } else if status == HealthStatus::Ok {
+            health_summary_sentence(&detail)
+        } else {
+            render_health_summary(summary_reasons)
+        };
+        (status, detail, metrics, Some(summary))
     }
 
     /// Fold one durable publish transition into the health snapshot. The publish

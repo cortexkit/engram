@@ -98,6 +98,32 @@ fn backed_up(age: u64) -> HealthSnapshot {
     }
 }
 
+fn assert_plain_health_summary(summary: &Option<String>) -> &str {
+    let text = summary
+        .as_deref()
+        .expect("every health report has a summary");
+    assert!(
+        text.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS,
+        "summary exceeds subc's limit: {text}"
+    );
+    assert!(
+        !text.chars().any(char::is_control),
+        "summary contains a control or line break: {text:?}"
+    );
+    assert!(
+        !text
+            .chars()
+            .any(|character| matches!(character, '{' | '}' | '[' | ']' | '`')),
+        "summary contains wire-forbidden punctuation: {text}"
+    );
+    assert!(text.ends_with('.'), "summary is not a sentence: {text}");
+    assert!(
+        !text[..text.len() - 1].contains(". "),
+        "summary contains more than one sentence: {text}"
+    );
+    text
+}
+
 fn recovering_after_restart() -> EngramState {
     let state = EngramState::default();
     let mut backup = backed_up(0);
@@ -122,12 +148,21 @@ fn repo_over_backup_limit_health_sentence_and_metrics() {
     let mut snap = backed_up(60);
     snap.repo_limit_skips = budget.skips(&Default::default(), 65_484);
     assert_eq!(summary(&snap), "Repo folder broca/.cortexkit/internal-docs wasn't backed up: it needs 73,253 objects, over the backup limit of 65,484.");
+    // The live report uses the real clock; keep publication fresh so this
+    // fixture isolates the repository omission rather than publish staleness.
+    snap.last_publish_unix = Some(session_wall_now_ms() / 1000);
+    snap.computed_at = Some(std::time::Instant::now());
     let state = EngramState::default();
     state.record_capture_failure_gate_evaluation(false);
     *state.health_cache.write().unwrap() = snap;
-    let (health, detail, metrics) = state.health_report();
+    let (health, detail, metrics, summary) = state.health_report_with_summary();
     assert_eq!(health, HealthStatus::Degraded);
     assert!(!detail.contains("repo_over_backup_limit"));
+    assert_eq!(
+        assert_plain_health_summary(&summary),
+        REPO_LIMIT_HEALTH_SUMMARY
+    );
+    assert!(!summary.as_deref().unwrap().contains("broca"));
     assert_eq!(metrics["repoBackupSkips"][0]["projectedObjects"], 73_253);
     assert_eq!(metrics["repoBackupSkips"][0]["limit"], 65_484);
     assert_eq!(metrics["repoBackupSkips"][0]["carried"], false);
@@ -298,6 +333,59 @@ fn capture_halt_reasons_are_plain_words() {
     );
 }
 
+#[test]
+fn degraded_capture_failure_has_a_plain_health_summary() {
+    let state = EngramState::default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut backup = backed_up(0);
+    backup.last_publish_unix = Some(now - 60);
+    backup.computed_at = Some(std::time::Instant::now());
+    backup.capture_failure_count = 3;
+    backup.capture_outcome_code = Some("capture_failed".into());
+    *state.health_cache.write().unwrap() = backup;
+    state.record_capture_failure_gate_evaluation(true);
+
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(
+        assert_plain_health_summary(&summary),
+        "Capture halted after 3 consecutive capture failures."
+    );
+}
+
+#[test]
+fn health_summary_formatting_is_bounded_and_never_cuts_a_word() {
+    let shortened = health_summary_sentence(&"ordinary words ".repeat(30));
+    assert!(shortened.ends_with(" words."), "{shortened}");
+    assert_eq!(
+        health_summary_sentence("First line.\nSecond {line} [id] `code`."),
+        "First line; Second line id code."
+    );
+    assert_eq!(
+        health_summary_sentence(&"x".repeat(250)),
+        "Backup needs attention."
+    );
+    let multiple = render_health_summary(vec![
+        "Capture halted after 3 consecutive capture failures.".into(),
+        "Cloud backup is stale.".into(),
+    ]);
+    assert!(multiple.contains("and 1 other problem"), "{multiple}");
+    let long_with_another = render_health_summary(vec![
+        "ordinary words ".repeat(30),
+        "Cloud backup is stale.".into(),
+    ]);
+    assert!(
+        !long_with_another.contains("other problem"),
+        "the count is included only when the whole sentence fits: {long_with_another}"
+    );
+    for summary in [shortened, multiple, long_with_another] {
+        assert_plain_health_summary(&Some(summary));
+    }
+}
+
 /// The scheduler caches its gate verdict and re-evaluates it only when a
 /// capture is due. A manual backup that succeeds resets the streak in the
 /// refreshed snapshot, and health must follow the snapshot rather than the
@@ -363,7 +451,10 @@ async fn normal_recovery_starting_up_expires_after_ten_minutes() {
 
     let (status, later_detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{later_detail}");
-    assert_eq!(summary, None);
+    assert_eq!(
+        assert_plain_health_summary(&summary),
+        "Session backup is waiting for the previous lease to expire."
+    );
     assert_eq!(later_detail, detail);
 }
 
@@ -381,7 +472,10 @@ fn normal_recovery_starting_up_with_upload_error_stays_degraded() {
 
     let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
-    assert_eq!(summary, None);
+    assert_eq!(
+        assert_plain_health_summary(&summary),
+        SESSION_UPLOAD_HEALTH_SUMMARY
+    );
 }
 
 #[test]
@@ -391,7 +485,10 @@ fn normal_recovery_starting_up_with_publish_failure_stays_degraded() {
 
     let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
-    assert_eq!(summary, None);
+    assert!(
+        assert_plain_health_summary(&summary).contains("account storage limit reached"),
+        "{summary:?}"
+    );
     assert!(
         detail.contains("waiting for the previous lease to expire"),
         "{detail}"
@@ -411,7 +508,8 @@ fn steady_state_has_no_starting_up_summary() {
 
     let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Ok, "{detail}");
-    assert_eq!(summary, None);
+    assert_eq!(summary.as_deref(), Some(detail.as_str()));
+    assert_plain_health_summary(&summary);
     assert_eq!(detail, "Backed up less than a minute ago.");
 }
 
@@ -457,7 +555,8 @@ fn session_upload_detail_names_untracked_takeover_recovery() {
     state.refresh_health_cache();
     let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Ok, "{detail}");
-    assert_eq!(summary, None);
+    assert_eq!(summary.as_deref(), Some(detail.as_str()));
+    assert_plain_health_summary(&summary);
     assert_eq!(detail, "1 session uploading.");
 
     for session in [[2; 16], [3; 16]] {
@@ -512,9 +611,13 @@ fn session_upload_detail_names_untracked_progress_errors() {
         .upload_errors
         .insert([3; 16]);
 
-    let (status, detail, metrics) = state.health_report();
+    let (status, detail, metrics, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
     assert_eq!(metrics["sessionBackupBlocked"], true);
+    assert!(
+        assert_plain_health_summary(&summary).contains("upload failed"),
+        "{summary:?}"
+    );
     assert_eq!(
         detail,
         "1 session uploading. 1 session with a lease renewal error. 1 session with an upload error."
@@ -723,8 +826,12 @@ fn storage_ceiling_pauses_a_held_reservation_instead_of_claiming_upload_progress
     let state = EngramState::default();
     *state.health_cache.write().unwrap() = backup;
     state.record_capture_failure_gate_evaluation(false);
-    let (status, detail, metrics) = state.health_report();
+    let (status, detail, metrics, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(
+        assert_plain_health_summary(&summary),
+        "Cloud backup paused: account storage limit reached (102.7 of 103.1 GB)."
+    );
     assert!(!detail.contains("uploading"), "{detail}");
     assert_eq!(metrics["publishing"]["state"], "in_flight");
     assert_eq!(
