@@ -82,7 +82,8 @@ no per-read account-object call. Failures to log a point undercount usage.
 At ten minutes past each UTC hour, the cron queries each of the last 24 complete
 hours using the `CF_ACCOUNT_ID` var and `ENGRAM_ANALYTICS_TOKEN` secret. The
 query weights each sampled point by `_sample_interval`, the number of original
-points it represents. The account object adds the estimated reads to
+points it represents, so an hour in which Analytics Engine sampled is billed
+an unbiased estimate rather than an exact count. The account object adds the estimated reads to
 `r2_class_b_ops` and `worker_requests` and keeps a receipt for each counted
 source hour, pruning receipts older than 48 hours as it records new counts.
 Bytes are not added to `egress_bytes` or `restored_bytes`. A missing
