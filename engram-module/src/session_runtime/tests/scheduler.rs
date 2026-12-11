@@ -1047,6 +1047,103 @@ fn recovery_full_walks_when_receipt_disappears_during_activation_real_worker() {
 }
 
 #[test]
+fn fresh_takeover_after_failed_restart_reuses_own_receipt_real_worker() {
+    use engram_store::{LeaseLossCause, LeaseState};
+    use engram_worker_harness::proxy::RecordingProxy;
+    use session::lease_driver::{CloudLeaseTransport, LeaseDriver};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = RecoveryClock;
+    let id = [0xd6; 16];
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x21; 16]));
+    let ks = state.enrollment().unwrap();
+    publish_and_prune_writer_history(&worker, &state, &target, id);
+    let store = state.store.as_ref().unwrap();
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    let transport = |target: &cloud::CloudTarget| CloudLeaseTransport {
+        target: target.clone(),
+        account_id: ks.account_id,
+        session_ref: id,
+        holder: ks.device_pseudonym,
+    };
+
+    // Load the lease driver from the active row, then change that row before
+    // the driver persists its takeover intent. Its compare fails before any
+    // cloud bind, leaving LocalOnly for the fresh acquisition below.
+    let mut stale = LeaseDriver::load(store, id, transport(&target)).unwrap();
+    let mut local_only = store.get_lease_state(id).unwrap().unwrap();
+    local_only.state = LeaseState::LocalOnly;
+    local_only.acquire_id = None;
+    store.put_lease_state(&local_only).unwrap();
+    store
+        .put_lease_loss_cause(id, Some(LeaseLossCause::Expired))
+        .unwrap();
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x22; 16]));
+    let failure = stale.recover_binding().unwrap_err().to_string();
+    assert!(
+        failure.contains("lease row changed before persist"),
+        "{failure}"
+    );
+    let row = store.get_lease_state(id).unwrap().unwrap();
+    assert_eq!(row.state, LeaseState::LocalOnly);
+    assert!(matches!(
+        session::WriterDeferral::for_row(&row),
+        Some(session::WriterDeferral::LeaseNotActive(
+            LeaseState::LocalOnly
+        ))
+    ));
+
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    proxy.take_requests();
+    let mut fresh = LeaseDriver::load(store, id, transport(&observed)).unwrap();
+    let (verified, lines) = capture_history_log(|| {
+        fresh.acquire(false).unwrap();
+        assert!(store.session_history_receipt(id).unwrap().is_some());
+        state.complete_takeover_verify(&observed, &ks, id)
+    });
+    verified.unwrap();
+
+    let requests = proxy.take_requests();
+    let object_gets = requests
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with("/o/"))
+        .count();
+    let slab_gets = requests
+        .iter()
+        .filter(|request| request.method == "GET" && slabs.contains(&request.path))
+        .count();
+    assert!(
+        object_gets <= 6,
+        "fresh same-device acquisition downloaded history: {object_gets} GETs; {lines:?}"
+    );
+    assert_exact_writer_history(id, slab_gets, &lines);
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn stale_control_head_after_exact_head_restart_real_worker() {
     use engram_core::cloud::session_gateway::TokenCasRequest;
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};

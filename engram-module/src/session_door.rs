@@ -945,6 +945,12 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
                 .lock_for_door()
                 .map_err(storage)?
                 .ok_or_else(|| refusal("lease_acquiring"))?;
+            // The trim request exists only after reacquisition. Invalidate the
+            // verified-head receipt now so verification replays the history
+            // affected by this request.
+            store
+                .invalidate_session_history(session_ref)
+                .map_err(storage)?;
             require_writable_using(state, session_ref, LeaseAccess::Acquire(None), Some(&guard))
                 .map_err(|_| refusal("lease_not_active"))?;
         }
@@ -1183,8 +1189,9 @@ fn writable_using(
     // wake may reuse the receipt of the history this computer last verified.
     let idle_wake =
         from_admit && lease == LeaseState::Inactive && driver.idle_released().map_err(storage)?;
-    // Only a restart of this process resumes with the receipt; any other
-    // ambiguous acquisition (a lost bind reply, say) still replays history.
+    // Restart resumption has its own marker. Other fresh acquisitions may
+    // reuse only an eligible receipt naming this device; a missing or foreign
+    // proof still replays history.
     let restart_resume = matches!(lease, LeaseState::LocalOnly | LeaseState::AcquireAmbiguous)
         && lane.restart_resume();
     let mut acquired = if recover_grant {

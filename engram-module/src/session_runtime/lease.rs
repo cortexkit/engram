@@ -340,7 +340,7 @@ impl EngramState {
                 .map_err(|error| ("force_take_failed".into(), format!("{error:?}")))?;
             // The acquire lands in TAKEOVER_VERIFY; §16.4 verification is
             // what makes the lease ACTIVE and opens the publication axis.
-            self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
+            self.complete_forced_takeover_verify(&target_for_verify, &ks, session_ref)?;
             let lease_state = store
                 .get_lease_state(session_ref)
                 .map_err(store_error)?
@@ -507,7 +507,7 @@ impl EngramState {
             driver
                 .acquire_takeover(true)
                 .map_err(|error| ("park_retry_failed".into(), format!("{error:?}")))?;
-            self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
+            self.complete_forced_takeover_verify(&target_for_verify, &ks, session_ref)?;
         } else {
             driver
                 .operator_abandon()
@@ -631,7 +631,33 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
-        self.verify_takeover(target, ks, session_ref, store, false)
+        // A fresh acquisition may reuse only an eligible receipt naming this
+        // device. Foreign loss and destructive history transitions invalidate
+        // that proof; a signed head belonging to another device also prevents
+        // the receipt from being reused.
+        let own_receipt = store
+            .session_history_receipt(session_ref)
+            .map_err(store_error)?
+            .is_some_and(|receipt| receipt.device == ks.device_pseudonym);
+        if own_receipt {
+            self.verify_takeover_with_receipt(target, ks, session_ref, store)
+        } else {
+            self.verify_takeover(target, ks, session_ref, store, false)
+        }
+    }
+
+    fn complete_forced_takeover_verify(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "takeover verification requires the module store".into(),
+        ))?;
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.verify_takeover(target, ks, session_ref, &store, false)
     }
 
     pub(crate) fn complete_recovery_verify(

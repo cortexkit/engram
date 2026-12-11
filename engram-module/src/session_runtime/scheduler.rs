@@ -1370,8 +1370,9 @@ impl EngramState {
             Some(DoorVerification::ForeignHolder) => {
                 self.verify_foreign_session(target, &ks, session)
             }
-            // Only a door acquisition that is not this computer resuming its
-            // own lease after a restart or an idle release replays history.
+            // A fresh door acquisition may reuse this device's intact
+            // receipt. Forced takes and verification of a parked lease use a
+            // separate full-walk path.
             Some(DoorVerification::Takeover) => self.complete_takeover_verify(target, &ks, session),
             _ => self.complete_recovery_verify(target, &ks, session, store),
         };
