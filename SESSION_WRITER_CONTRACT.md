@@ -771,6 +771,17 @@ delete passes back off from one second to five minutes, resetting on success.
 
 ### Archive cuts and restores
 
+Before freezing an agent for an archive requested from another computer,
+Entorhinal calls `archive.protection {}` on the source's session door. Only
+the daemon-attested `reserved:entorhinal` caller is admitted. No parameters
+are accepted. The reply is `{protection: "account_keys"}` when the source has
+cloud backup and its current backup keys, or
+`{protection: "password_required"}` when it has no cloud backup. A remote
+archive requires `account_keys`. This check only reads local enrollment and
+key state; it makes no cloud calls and does not change the store. The answer
+is point-in-time: `cut.seal` checks again, and its own
+`archive_protection_unavailable` refusal remains authoritative.
+
 Entorhinal uses `cut.seal {cutId, items, archive: {ticket?, label}}` to seal
 to a local `.ckagent` file instead of a receiver. Do not send `receiver` with
 `archive`. The item and freeze rules are the same as for a hub seal. The
@@ -875,6 +886,14 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `archive_ticket_unknown` | `cut.seal`, `cut.takeover`, `cut.accept`, `cut.read` | The password ticket is missing, expired, dropped or does not match the operation or archive. A restart loses all tickets. | Stop |
 | `archive_not_written` | `cut.release` | The archive has not been written. Wait for `written`; if writing failed, abort the cut instead. | Retry |
 | `receiver_disk_full` | `cut.takeover` | The receiver has insufficient disk space. Free space and retry the same request. | Retry |
+
+### Archive protection refusals
+
+| Code | Methods | Meaning | Caller action |
+| --- | --- | --- | --- |
+| `invalid_request` | `archive.protection` | The parameters must be an empty object (`detail.field: "params"`). | Stop |
+| `caller_forbidden` | `archive.protection` | Only Entorhinal may call this method, using the route binding described in [Participant door](#participant-door). | Stop |
+| `unavailable` | `archive.protection` | Enrollment or current backup keys cannot be read or verified locally. This does not mean a password is required. | Retry |
 
 ### Archive management refusals
 

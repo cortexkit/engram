@@ -43,6 +43,7 @@ pub const METHODS: &[&str] = &[
     CUT_STATUS,
     CUT_READ,
     RELEASE,
+    ARCHIVE_PROTECTION,
 ];
 type Result<T> = std::result::Result<T, Value>;
 
@@ -357,6 +358,7 @@ const CUT_ABORT: &str = "cut.abort";
 const CUT_ACCEPT: &str = "cut.accept";
 const CUT_READ: &str = "cut.read";
 const CUT_STATUS: &str = "cut.status";
+const ARCHIVE_PROTECTION: &str = "archive.protection";
 const CUT_METHODS: &[&str] = &[
     CUT_SEAL,
     CUT_HANDOFF,
@@ -648,6 +650,14 @@ fn retention_error(method: &str, error: engram_store::EngramStoreError) -> Value
 fn refusal(code: &str) -> Value {
     json!({"error":code})
 }
+
+pub(crate) fn require_entorhinal(stream: &str) -> Result<()> {
+    if stream != "reserved:entorhinal" {
+        return Err(refusal("caller_forbidden"));
+    }
+    Ok(())
+}
+
 /// This device's enrollment, keeping "not enrolled" apart from a keystore or
 /// vault failure. A failure answers `unavailable` (retry later); reading it as
 /// "not enrolled" would admit records without checking the device lease.
@@ -1493,6 +1503,20 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
     }
     if method.starts_with("cut.") {
         return crate::cut_ops::execute(state, stream, method, params);
+    }
+    if method == ARCHIVE_PROTECTION {
+        require_entorhinal(stream)?;
+        if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+            return Err(invalid_field("params"));
+        }
+        let account =
+            crate::archive::archive_seal_account(state).map_err(|_| refusal("unavailable"))?;
+        let protection = if account.is_some() {
+            "account_keys"
+        } else {
+            "password_required"
+        };
+        return Ok(json!({"protection":protection}));
     }
     let session_ref = EngramState::session_ref(params).map_err(|_| invalid_field("sessionRef"))?;
     if matches!(method, COVER | CHECKPOINT | TRIM)

@@ -434,6 +434,91 @@ async fn archive_and_restore_handoff_refuse_without_changing_the_cut() {
 }
 
 #[tokio::test]
+async fn unavailable_vault_refuses_new_seal_but_preserves_list_protection() {
+    let _kdf_slot = test_support::kdf();
+    let (_dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    accounts.simulate_vault_outage();
+
+    assert_eq!(
+        crate::session_door::execute(
+            &state,
+            "reserved:entorhinal",
+            "archive.protection",
+            &json!({})
+        ),
+        Err(json!({"error":"unavailable"}))
+    );
+    assert_eq!(
+        call(&state, "cut.seal", &request(ID, &[], None)),
+        Err(json!({"error":"unavailable"}))
+    );
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .session_cut(ID)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        crate::archive::ops::list(&state).unwrap()["protection"],
+        "account_keys"
+    );
+}
+
+#[tokio::test]
+async fn archive_protection_refuses_legacy_keys_without_migrating_them() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    accounts.write_legacy_for_test(&accounts.load().unwrap().unwrap());
+    let path = dir.0.join("keystore.json");
+    let original = fs::read(&path).unwrap();
+
+    assert_eq!(
+        crate::session_door::execute(
+            &state,
+            "reserved:entorhinal",
+            "archive.protection",
+            &json!({})
+        ),
+        Err(json!({"error":"unavailable"}))
+    );
+    assert!(
+        fs::read(&path).unwrap() == original,
+        "the check rewrote the keystore"
+    );
+    assert!(accounts.test_vault().item("keys").is_none());
+}
+
+#[tokio::test]
+async fn archive_protection_refuses_keys_behind_the_verified_epoch() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    let path = dir.0.join("keystore.json");
+    let mut enrollment: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    enrollment["verified_key_epoch"] = json!(1);
+    fs::write(&path, serde_json::to_vec(&enrollment).unwrap()).unwrap();
+
+    assert_eq!(
+        crate::session_door::execute(
+            &state,
+            "reserved:entorhinal",
+            "archive.protection",
+            &json!({})
+        ),
+        Err(json!({"error":"unavailable"}))
+    );
+}
+
+#[tokio::test]
 async fn cloud_backup_requires_account_keys_and_the_worker_writes_with_the_admitting_account() {
     let _kdf_slot = test_support::kdf();
     let (dir, state) = setup();

@@ -202,7 +202,7 @@ impl Route {
 struct SampleDaemon {
     temp_dir: PathBuf,
     connection_file: PathBuf,
-    _vault: support::stub_vault::StubVault,
+    vault: support::stub_vault::StubVault,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>,
 }
 
@@ -232,13 +232,21 @@ impl SampleDaemon {
             env,
             false,
         );
+        let (args, env) = participant_command(&temp_dir, "callosum");
+        let other_participant = configured_module(
+            "callosum",
+            std::env::current_exe().unwrap(),
+            args,
+            env,
+            false,
+        );
         let mut config = BootstrapConfig::new(connection_file.clone(), 0)
             .with_test_operator_app_harness_from_env()
             .with_storage_config(Some(subc_daemon::daemon_config::StorageConfig::Sqlite {
                 data_home: temp_dir.join("data"),
             }))
             .with_capture_logs_dir(temp_dir.join(MODULE_LOGS_DIR))
-            .with_configured_modules([engram, participant]);
+            .with_configured_modules([engram, participant, other_participant]);
         #[cfg(target_os = "macos")]
         {
             config = config.with_privacy_trampoline(cortexkit_test_support::ckdev_binary(env!(
@@ -262,7 +270,7 @@ impl SampleDaemon {
         Self {
             temp_dir,
             connection_file,
-            _vault: vault,
+            vault,
             task,
         }
     }
@@ -304,7 +312,7 @@ impl SampleDaemon {
     }
 
     async fn stop(&self) {
-        for module in ["engram", "entorhinal"] {
+        for module in ["engram", "entorhinal", "callosum"] {
             self.control(
                 json!({"op":"supervisor.set_enabled", "module_id":module, "enabled":false}),
             )
@@ -672,6 +680,23 @@ async fn source_samples(
     samples: &mut Samples,
     cloud: &AtomicUsize,
 ) -> (Vec<u8>, [usize; 2]) {
+    device
+        .door
+        .sample(
+            samples,
+            "protection-password-required",
+            "archive.protection",
+            json!({}),
+            None,
+        )
+        .await;
+    for params in [json!({"ticket":"unexpected"}), json!([])] {
+        let reply = device
+            .door
+            .call("archive.protection", params, Some("invalid_request"))
+            .await;
+        assert_eq!(reply["detail"]["field"], "params");
+    }
     let cut = json!({"cutId":id(0x10)});
     let archive_ticket = json!({"purpose":"archive", "password":PASSWORD});
     let ticket_reply = device
@@ -1616,12 +1641,27 @@ async fn account_samples(mut device: Device, samples: &mut Samples) {
         .call("engram.enroll", json!({"localOnly":true}), None)
         .await;
     assert_eq!(enrolled["result"]["complete"], true);
+    let local = device
+        .door
+        .call("archive.protection", json!({}), None)
+        .await;
+    assert_eq!(local, json!({"result":{"protection":"password_required"}}));
     let keystore = device.home().join("keystore.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&keystore).unwrap()).unwrap();
     state["cloud_account"] = json!(true);
     fs::write(&keystore, serde_json::to_vec(&state).unwrap()).unwrap();
     device = device.restart().await;
 
+    device
+        .door
+        .sample(
+            samples,
+            "protection-account-keys",
+            "archive.protection",
+            json!({}),
+            None,
+        )
+        .await;
     device
         .mgmt
         .sample(
@@ -1731,6 +1771,24 @@ async fn account_samples(mut device: Device, samples: &mut Samples) {
             Some("archive_not_found"),
         )
         .await;
+    let support::stub_vault::StubReply::Response(locked) =
+        support::stub_vault::refusal("vault_locked")
+    else {
+        unreachable!("vault lock is a method refusal")
+    };
+    device.daemon.vault.state.lock().unwrap().script =
+        Some(support::stub_vault::Scripted::Response(locked));
+    device = device.restart().await;
+    device
+        .door
+        .sample(
+            samples,
+            "protection-unavailable",
+            "archive.protection",
+            json!({}),
+            Some("unavailable"),
+        )
+        .await;
     device.stop().await;
 }
 
@@ -1832,6 +1890,24 @@ async fn archive_contract_samples_match_production_replies() {
         }
     });
     let mut source = Device::start(Some(&cloud_url)).await;
+    let other_identity = await_participant(&source.daemon.temp_dir, "callosum").await;
+    let mut other_door = open_route(
+        &source.daemon.connection_file,
+        Some(&other_identity),
+        "session-door",
+        UNSTAMPED_HARNESS,
+    )
+    .await;
+    other_door
+        .sample(
+            &mut samples,
+            "protection-caller-forbidden",
+            "archive.protection",
+            json!({}),
+            Some("caller_forbidden"),
+        )
+        .await;
+    drop(other_door);
     let handle = subc_daemon::SupervisorHandle::new();
     let relay = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
     let (_relay, identity) = participant(&relay, &handle, "callosum").await;

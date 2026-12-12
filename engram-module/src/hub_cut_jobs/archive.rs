@@ -30,8 +30,8 @@ use zeroize::Zeroizing;
 use super::{door_store, handoff, manifest_items, source_row, DoorResult, STEP_UNAVAILABLE};
 use crate::{
     archive::{
+        archive_seal_account,
         cleanup::{self, CleanupError, Paths},
-        cloud_backup_account,
         tickets::{self, Purpose, Refusal, TicketKey},
     },
     cut_ops,
@@ -136,7 +136,7 @@ pub(crate) fn seal(
         if store.archive_id_owner(id).map_err(door_store)?.is_some() {
             return Err(json!({"error":"id_reused"}));
         }
-        let account = cloud_backup_account(state).map_err(|_| json!({"error":"unavailable"}))?;
+        let account = archive_seal_account(state).map_err(|_| json!({"error":"unavailable"}))?;
         if account.is_some() == ticket.is_some() {
             return Err(json!({"error":"archive_protection_unavailable"}));
         }

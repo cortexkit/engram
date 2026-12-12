@@ -1,6 +1,6 @@
 //! Seal and move agent cuts through the shared hub.
 
-use crate::session_door::{invalid_field, unknown_method};
+use crate::session_door::{invalid_field, require_entorhinal, unknown_method};
 use crate::{hub_cut_jobs, EngramState};
 use engram_core::{
     cut::{self, CutItem},
@@ -137,9 +137,7 @@ pub(crate) fn execute_with_identity(
     params: &Value,
     own_box_id: impl FnOnce() -> Result<[u8; 16]>,
 ) -> Result<Value> {
-    if stream != "reserved:entorhinal" {
-        return Err(refusal("caller_forbidden"));
-    }
+    require_entorhinal(stream)?;
     let id = id(params)?;
     if method == "cut.takeover" && params.get("archive").is_some() {
         return hub_cut_jobs::takeover::start_restore(state, store(state)?, id, params);

@@ -1,0 +1,7 @@
+{
+  "method": "archive.protection",
+  "reply": {
+    "code": "caller_forbidden",
+    "message": "caller_forbidden"
+  }
+}

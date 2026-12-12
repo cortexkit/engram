@@ -1,0 +1,8 @@
+{
+  "method": "archive.protection",
+  "reply": {
+    "result": {
+      "protection": "account_keys"
+    }
+  }
+}

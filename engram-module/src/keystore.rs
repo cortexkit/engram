@@ -1019,7 +1019,7 @@ impl KeystoreFile {
             crate::private_data::verify_private_file(&self.path)
                 .map_err(KeystoreError::NotPrivate)?;
         }
-        if !self.exists() {
+        if !self.path.try_exists()? {
             return Ok(None);
         }
         #[cfg(unix)]
@@ -1069,6 +1069,24 @@ impl KeystoreFile {
                 self.assemble(state).map(Some)
             }
         }
+    }
+
+    /// Load keys for a matching enrollment without starting a vault migration.
+    pub(crate) fn load_read_only(
+        &self,
+        matches: impl FnOnce(&PersistedState) -> bool,
+    ) -> Result<Option<Keystore>, KeystoreError> {
+        let _guard = mutation_guard();
+        self.require_no_erasure()?;
+        let Some(FileContents { state, legacy_keys }) = self.read_file()? else {
+            return Ok(None);
+        };
+        if legacy_keys.is_some() {
+            return Err(KeystoreError::KeysUnavailable(
+                "the keystore's keys have not been moved to the vault".into(),
+            ));
+        }
+        matches(&state).then(|| self.assemble(state)).transpose()
     }
 
     pub(crate) fn key_failure(&self) -> Option<KeyFailure> {
