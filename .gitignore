@@ -8,7 +8,6 @@
 # CortexKit layout: see WORKSPACE.md "Where files go"
 /.cortexkit/*
 !/.cortexkit/release-notes/
-!/.cortexkit/skills/
 !/.cortexkit/rules/
 !/.cortexkit/WORKER.md
 !/.cortexkit/*.jsonc
