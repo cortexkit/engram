@@ -106,7 +106,7 @@ pub use read_ahead::{ChunkSource, ObjectConsumer, OrderedReads};
 mod install_handoff;
 #[path = "restore/planning.rs"]
 mod planning;
-pub(crate) use planning::validate_restore_item_paths;
+pub use planning::validate_restore_item_paths;
 pub use planning::{plan_restore_preview, validate_entries_for_restore, RestorePreview};
 #[path = "restore/rollback.rs"]
 mod rollback;
@@ -668,8 +668,11 @@ fn page_map_row(
     Ok((row, slab))
 }
 
+#[path = "restore/file_item.rs"]
+mod file_item;
 #[path = "restore/verification.rs"]
 mod verification;
+pub use file_item::FileItemReader;
 pub use verification::{
     describe_verify_error, plan_entry_verification, verify_multi_reference_items, verify_object,
     verify_objects, EntryVerifyPlan, ObjectReadError, ObjectReadSource, VerifyFailure,
@@ -816,29 +819,13 @@ pub fn materialize_selected(
                 continue;
             }
 
-            use std::io::Write as _;
             let mut incomplete = IncompleteFile {
                 path: &dest,
                 complete: false,
             };
             let mut file = crate::private_fs::create_file(&dest)?;
             set_private_file(&dest)?;
-            let mut hasher = blake3::Hasher::new();
-            let mut raw_len = 0u64;
-            for data in &item.data {
-                let piece = slabs.piece(source, &mut ahead, data, &item.path)?;
-                hasher.update(&piece);
-                raw_len = raw_len.checked_add(piece.len() as u64).ok_or_else(|| {
-                    RestoreError::ValidationFailed("restore length overflow".into())
-                })?;
-                file.write_all(&piece)?;
-            }
-            if raw_len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
-                return Err(RestoreError::ValidationFailed(format!(
-                    "{}: materialized item does not match its manifest digest",
-                    item.path
-                )));
-            }
+            file_item::copy_verified(source, &mut slabs, &mut ahead, item, &mut file)?;
             crate::durability::flush_writer(&file)?;
             if item.kind == crate::commit::ItemKind::Db {
                 verify_page_db(&dest)?;

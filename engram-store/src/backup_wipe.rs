@@ -3,6 +3,34 @@ use super::{
 };
 use rusqlite::params;
 
+/// Backup wipe leaves enrollment, restore recovery, and verification state
+/// intact. The generation allocator is reset, not removed; the transaction
+/// separately removes the pending-wipe marker once the wipe lands.
+pub(super) const KEPT_TABLES: [&str; 22] = [
+    "backup_jobs",
+    "backup_pause",
+    "backup_plane_wipe_pending",
+    "backup_wipe_journal",
+    "capture_attempt_latch",
+    "ceremony_scrub_pending",
+    "cloud_state",
+    "enrollment_challenges",
+    "enrollment_intents",
+    "generation_seq_watermark",
+    "pending_enrollment",
+    "pending_purge",
+    "pending_recovery_confirm",
+    "recovery_code_record",
+    "request_keys",
+    "restore_journal",
+    "restore_run_details",
+    "restore_unit_runs",
+    "revoke_journal",
+    "rotation_wal",
+    "scheduled_verify_runs",
+    "session_hub_outstanding_deletes",
+];
+
 pub(super) const CREDIT_WIPE_MIGRATION: Migration = Migration {
     version: 79,
     statements: "

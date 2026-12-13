@@ -260,7 +260,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     assert_page_sql_rows(&fixture, 4);
     assert_eq!(
         computers["items"][0],
-        json!({"computer":other,"thisComputer":false,
+        json!({"computer":other,"thisComputer":false,"machine":null,
         "addedAt":CAPTURED-60_000,"restorePoints":1,"lastBackupAt":CAPTURED,
         "lastGeneration":3,"state":"up_to_date"})
     );
@@ -268,6 +268,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     assert_eq!(computer["computer"], own);
     assert_eq!(computer["thisComputer"], true);
     assert_eq!(computer["name"], OWN_NAME);
+    assert_eq!(computer.get("machine"), Some(&Value::Null));
     assert!(computer["addedAt"].is_u64());
     assert_eq!(computer["lastGeneration"], rank);
     assert_eq!(computer["lastBackupAt"], CAPTURED);
@@ -283,7 +284,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     assert_page_sql_rows(&fixture, 256);
     assert_eq!(
         computers["items"][0],
-        json!({"computer":other,"thisComputer":false,"addedAt":CAPTURED-60_000})
+        json!({"computer":other,"thisComputer":false,"machine":null,"addedAt":CAPTURED-60_000})
     );
     assert_eq!(computers["items"][1], *computer);
 

@@ -772,6 +772,25 @@ fn validate_cloud_arguments(params: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
+pub(crate) fn project_files_summary(
+    request: &crate::project_files::Request,
+    params: &Value,
+    peer: Option<&str>,
+) -> Result<String, Refusal> {
+    validate_cloud_arguments(params)?;
+    let computer = hex16(&request.computer()?);
+    let generation = request
+        .generation
+        .map_or_else(|| "latest".into(), |rank| rank.to_string());
+    let source = quoted(request.source_path());
+    let target = quoted(&request.target_root.to_string_lossy());
+    let asked = peer.map_or_else(String::new, |name| format!("; asked from {}", quoted(name)));
+    summary(format!(
+        "Bring files from {} {source} ({generation}) into {target}; keep local edits{asked}",
+        &computer[..8]
+    ))
+}
+
 fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Refusal> {
     let _lifecycle = enrollment_guard(state, method)?;
     let needs_enrollment = !matches!(

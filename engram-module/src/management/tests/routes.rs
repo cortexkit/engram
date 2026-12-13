@@ -1,5 +1,6 @@
 use crate::test_support::*;
 use crate::*;
+use serde_json::Value;
 
 /// Drive the real channel-0 handler and assert its store-backed health
 /// metrics rather than a hardcoded startup string.
@@ -65,7 +66,7 @@ async fn management_scoped_bind_is_refused() {
 }
 
 #[tokio::test]
-async fn management_reserved_bind_only_allows_offsets_watch() {
+async fn management_reserved_bind_denies_operator_methods() {
     let _kdf_slot = crate::test_support::kdf();
     for module_id in ["alfonso", "quota", "engram"] {
         let (tx, mut rx) = mpsc::channel::<Frame>(4);
@@ -76,10 +77,12 @@ async fn management_reserved_bind_only_allows_offsets_watch() {
         );
         handle_frame(frame, &tx, &state).await.unwrap();
         assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
-        for method in MANAGEMENT_OPS
-            .iter()
-            .filter(|&&method| method != session_door::OFFSETS_WATCH)
-        {
+        for method in MANAGEMENT_OPS.iter().filter(|&&method| {
+            !matches!(
+                method,
+                session_door::OFFSETS_WATCH | project_files::SOURCES | project_files::WATCH
+            )
+        }) {
             let frame = Frame::build(
                 FrameType::Request,
                 control_flags(),
@@ -93,6 +96,107 @@ async fn management_reserved_bind_only_allows_offsets_watch() {
             let error: ErrorBody = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
             assert_eq!(error.code, "caller_forbidden", "{method}");
         }
+    }
+}
+
+#[tokio::test]
+async fn project_files_admits_local_and_paired_desktops_but_not_other_federated_peers() {
+    let (tx, mut rx) = mpsc::channel::<Frame>(4);
+    let state = Arc::new(EngramState::default());
+    let principal = json!({"kind":"reserved","module_id":"callosum"});
+    let federated = |class: &str, remote_claim: Value| {
+        json!({
+            "owner":principal,"ref":"paired-desktop","scope_epoch":1,"kind":"federated",
+            "owner_authorized":false,"attributes":{"federated":{
+                "peer_class":class,"peer_fingerprint":"my-fingerprint","pairing_id":"test-pairing",
+                "peer_name":"Paired Desktop","remote_claim":remote_claim,
+            }}
+        })
+    };
+    for (bind, local_module) in [
+        (desktop_management_bind_frame(), false),
+        (
+            management_bind_frame(principal.clone(), federated("app", Value::Null)),
+            false,
+        ),
+        (
+            management_bind_frame(
+                json!({"kind":"reserved","module_id":"prefrontal"}),
+                Value::Null,
+            ),
+            true,
+        ),
+    ] {
+        handle_frame(bind, &tx, &state).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+        let params = json!({"projectId":"p", "requestKey":"request", "targetRoot":std::env::current_dir().unwrap(),
+            "from":{"computer":"01010101010101010101010101010101", "path":"/source"}});
+        for (method, wanted) in [
+            (project_files::SOURCES, "no_storage"),
+            (
+                BACKUP_COMPUTERS_OP,
+                if local_module {
+                    "caller_forbidden"
+                } else {
+                    "not_enrolled"
+                },
+            ),
+            (
+                project_files::PREVIEW,
+                if local_module {
+                    "caller_forbidden"
+                } else {
+                    "not_enrolled"
+                },
+            ),
+            (
+                project_files::BRING,
+                if local_module {
+                    "caller_forbidden"
+                } else {
+                    "no_storage"
+                },
+            ),
+            (
+                project_files::WATCH,
+                if local_module {
+                    "invalid_request"
+                } else {
+                    "caller_forbidden"
+                },
+            ),
+        ] {
+            let frame = Frame::build(
+                FrameType::Request,
+                control_flags(),
+                9,
+                3,
+                43,
+                serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+            )
+            .unwrap();
+            handle_frame(frame, &tx, &state).await.unwrap();
+            let answer: ErrorBody = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
+            assert_eq!(answer.code, wanted, "{method}: {answer:?}");
+        }
+    }
+    for (principal, class, claim) in [
+        (principal.clone(), "computer", Value::Null),
+        (
+            principal.clone(),
+            "app",
+            json!(subc_protocol::scope::RemoteClaim::agent("worker")),
+        ),
+        (
+            json!({"kind":"reserved","module_id":"other"}),
+            "app",
+            Value::Null,
+        ),
+    ] {
+        let bind = management_bind_frame(principal, federated(class, claim));
+        handle_frame(bind, &tx, &state).await.unwrap();
+        let answer: ErrorBody = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
+        assert_eq!(answer.code, "management_bind_forbidden");
     }
 }
 

@@ -9,7 +9,7 @@ struct PathSpelling<'a> {
     child: Option<&'a str>,
 }
 
-pub(crate) fn validate_restore_item_paths<'a>(
+pub fn validate_restore_item_paths<'a>(
     entry_id: &str,
     item_paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), RestoreError> {

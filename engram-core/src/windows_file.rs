@@ -100,12 +100,33 @@ fn require_plain_directory(file: &File) -> io::Result<()> {
 /// Pin a plain directory for handle-relative operations. The returned handle
 /// allows enumeration and security inspection without reopening the path.
 pub fn open_directory_no_follow(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
+    open_directory(path, false)
+}
+
+/// Keep each directory name stable while a pathname-based rename uses it.
+pub fn open_locked_directory_no_follow(path: &Path) -> io::Result<File> {
+    open_directory(path, true)
+}
+
+fn open_directory(path: &Path, lock_name: bool) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let mut options = OpenOptions::new();
+    if lock_name {
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = options
         .access_mode(FILE_GENERIC_READ | FILE_TRAVERSE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     require_plain_directory(&file)?;
     Ok(file)
+}
+
+pub fn open_file_no_follow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 /// Check whether a pathname still names the pinned directory. The probe only

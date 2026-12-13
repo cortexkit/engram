@@ -71,7 +71,7 @@ fn manifest_declares_module_and_display_names() {
 }
 
 #[test]
-fn manifest_declares_only_project_run_to_paired_apps() {
+fn manifest_declares_only_project_capture_and_transfer_to_paired_apps() {
     let wire = serde_json::to_value(manifest("engram")).unwrap();
     assert_eq!(wire["hosts_third_party_code"], false);
     assert_eq!(
@@ -84,7 +84,12 @@ fn manifest_declares_only_project_run_to_paired_apps() {
                 "audience": ["app"],
                 "title": "Back up project folder",
                 "description": "Back up this project's folders on this computer now.",
-            }],
+            },
+                {"surface":"management", "name":"project_files.preview", "audience":["app"]},
+                {"surface":"management", "name":"project_files.bring", "audience":["app"], "title":"Bring project files"},
+                {"surface":"management", "name":"project_files.sources", "audience":["app"]},
+                {"surface":"management", "name":"backup.computers", "audience":["app"]}
+            ],
         })
     );
 }

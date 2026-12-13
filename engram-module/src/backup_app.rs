@@ -11,6 +11,7 @@ mod list;
 mod overview;
 pub(crate) mod pause;
 pub(crate) mod progress;
+pub(crate) mod project_files;
 pub(crate) mod request_keys;
 pub(crate) mod schedule;
 mod usage;

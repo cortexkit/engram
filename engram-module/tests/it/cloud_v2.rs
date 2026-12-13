@@ -40,7 +40,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// An async lock rather than std's, because the async tests below must hold
 /// it across awaits. It also does not poison, so a test that panicked while
 /// holding it cannot fail the rest.
-fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+pub(super) fn serial() -> tokio::sync::MutexGuard<'static, ()> {
     SERIAL.blocking_lock()
 }
 
@@ -54,7 +54,7 @@ use support::{
     route_request_with, CLOUD_WORK_TIMEOUT, MODULE_ID,
 };
 
-fn required_runtime() -> Option<std::path::PathBuf> {
+pub(super) fn required_runtime() -> Option<std::path::PathBuf> {
     match runtime_availability() {
         RuntimeAvailability::Available(path) => Some(path),
         RuntimeAvailability::Missing(reason) => {
@@ -70,7 +70,7 @@ fn required_runtime() -> Option<std::path::PathBuf> {
     }
 }
 
-async fn rpc(
+pub(super) async fn rpc(
     stream: &mut tokio::net::TcpStream,
     route: (u16, u32),
     corr: u64,
@@ -105,7 +105,7 @@ async fn rpc_with_wait(
     serde_json::from_slice(&frame.body).unwrap()
 }
 
-async fn rpc_error(
+pub(super) async fn rpc_error(
     stream: &mut tokio::net::TcpStream,
     route: (u16, u32),
     corr: u64,

@@ -39,7 +39,7 @@ type Pinned = OwnedFd;
 type Refusal = (String, String);
 const SCRATCH_PREFIX: &str = "private-target-";
 #[cfg(unix)]
-const DIRECTORY: OFlags = OFlags::RDONLY
+pub(crate) const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);

@@ -47,7 +47,7 @@ mod tests {
 }
 
 #[cfg(feature = "client")]
-pub use client::{open, seal};
+pub use client::{open, open_metadata, seal, seal_with_machine, ComputerMetadata};
 
 #[cfg(feature = "client")]
 mod client {
@@ -61,6 +61,13 @@ mod client {
     struct Plaintext<'a> {
         v: u8,
         name: &'a str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<&'a str>,
+    }
+
+    pub struct ComputerMetadata {
+        pub name: String,
+        pub machine: Option<String>,
     }
 
     fn cipher(
@@ -88,6 +95,18 @@ mod client {
         epoch: u32,
         name: &str,
     ) -> Option<DeviceNameRecord> {
+        seal_with_machine(bmk, keyset_id, account, device, epoch, name, None)
+    }
+
+    pub fn seal_with_machine(
+        bmk: &[u8; 32],
+        keyset_id: &[u8; 16],
+        account: &[u8; 16],
+        device: [u8; 16],
+        epoch: u32,
+        name: &str,
+        machine: Option<&str>,
+    ) -> Option<DeviceNameRecord> {
         if name.is_empty() || name.chars().count() > MAX_NAME_SCALARS {
             return None;
         }
@@ -96,7 +115,14 @@ mod client {
             epoch,
             sealed: Vec::new(),
         };
-        let bytes = Zeroizing::new(rmp_serde::to_vec_named(&Plaintext { v: 1, name }).ok()?);
+        let bytes = Zeroizing::new(
+            rmp_serde::to_vec_named(&Plaintext {
+                v: 1,
+                name,
+                machine,
+            })
+            .ok()?,
+        );
         let mut nonce = [0; NONCE_LEN];
         getrandom::getrandom(&mut nonce).ok()?;
         let ciphertext = cipher(bmk, keyset_id, account, &record)
@@ -113,17 +139,65 @@ mod client {
         account: &[u8; 16],
         record: &DeviceNameRecord,
     ) -> Option<String> {
+        open_metadata(bmk, keyset_id, account, record).map(|metadata| metadata.name)
+    }
+
+    pub fn open_metadata(
+        bmk: &[u8; 32],
+        keyset_id: &[u8; 16],
+        account: &[u8; 16],
+        record: &DeviceNameRecord,
+    ) -> Option<ComputerMetadata> {
+        let bytes = decrypt(bmk, keyset_id, account, record)?;
+        let Plaintext { v, name, machine } = rmp_serde::from_slice(bytes.as_slice()).ok()?;
+        (v == 1 && !name.is_empty() && name.chars().count() <= MAX_NAME_SCALARS).then(|| {
+            ComputerMetadata {
+                name: name.to_owned(),
+                machine: machine.map(str::to_owned),
+            }
+        })
+    }
+
+    fn decrypt(
+        bmk: &[u8; 32],
+        keyset_id: &[u8; 16],
+        account: &[u8; 16],
+        record: &DeviceNameRecord,
+    ) -> Option<Zeroizing<Vec<u8>>> {
         if !(MIN_SEALED_LEN..=MAX_SEALED_LEN).contains(&record.sealed.len()) {
             return None;
         }
         let (nonce, ciphertext) = record.sealed.split_at(NONCE_LEN);
-        let bytes = Zeroizing::new(
+        Some(Zeroizing::new(
             cipher(bmk, keyset_id, account, record)
                 .decrypt(XNonce::from_slice(nonce), ciphertext)
                 .ok()?,
-        );
-        let Plaintext { v, name } = rmp_serde::from_slice(bytes.as_slice()).ok()?;
-        (v == 1 && !name.is_empty() && name.chars().count() <= MAX_NAME_SCALARS)
-            .then(|| name.to_owned())
+        ))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn device_name_optional_machine_is_compatible_in_both_directions() {
+        #[derive(Deserialize)]
+        struct LegacyPlaintext<'a> {
+            v: u8,
+            name: &'a str,
+        }
+
+        let (bmk, keyset, account, device) = ([1; 32], [2; 16], [3; 16], [4; 16]);
+        let machine = "0123456789abcdef0123456789abcdef";
+        let name = "🌳".repeat(MAX_NAME_SCALARS);
+        let record =
+            seal_with_machine(&bmk, &keyset, &account, device, 0, &name, Some(machine)).unwrap();
+        let bytes = decrypt(&bmk, &keyset, &account, &record).unwrap();
+        let legacy: LegacyPlaintext<'_> = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!((legacy.v, legacy.name), (1, name.as_str()));
+        let current = open_metadata(&bmk, &keyset, &account, &record).unwrap();
+        assert_eq!(current.machine.as_deref(), Some(machine));
+
+        let record = seal(&bmk, &keyset, &account, device, 0, &name).unwrap();
+        let current = open_metadata(&bmk, &keyset, &account, &record).unwrap();
+        assert_eq!(current.name, name);
+        assert_eq!(current.machine, None);
     }
 }

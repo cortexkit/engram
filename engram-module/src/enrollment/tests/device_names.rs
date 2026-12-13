@@ -82,7 +82,9 @@ fn two_devices_open_both_computer_names_and_only_ciphertext_is_stored() {
     let Some((mut worker, path_a, a, _)) = enrolled_worker(account) else {
         return;
     };
-    let (path_b, b) = ceremony_test_state();
+    let (path_b, mut b) = ceremony_test_state();
+    let machine = "0123456789abcdef0123456789abcdef";
+    b.keystore.as_mut().unwrap().machine = Some(machine.parse().unwrap());
     name_primary(&a, &worker);
     let a_id = hex16(&a.enrollment().unwrap().device_pseudonym);
     let b_id = join(&a, &b, &worker, account, SECONDARY);
@@ -91,6 +93,8 @@ fn two_devices_open_both_computer_names_and_only_ciphertext_is_stored() {
         assert_eq!(rows.len(), 2);
         assert_eq!(name_on(&rows, &a_id), Some(PRIMARY));
         assert_eq!(name_on(&rows, &b_id), Some(SECONDARY));
+        let row = rows.iter().find(|row| row["computer"] == b_id).unwrap();
+        assert_eq!(row["machine"], machine);
     }
 
     // Read the BLOB directly from SQLite, not a reconstruction of the roster response.

@@ -98,15 +98,10 @@ impl EngramState {
                     && current.device_pseudonym == own
             })
             .unwrap_or(ks);
-        let mut names = names_reply
+        let mut metadata = names_reply
             .as_ref()
-            .map(|reply| device_name::roster_names(&ks, reply))
+            .map(|reply| device_name::roster_metadata(&ks, reply))
             .unwrap_or_default();
-        if !ks.is_cloud_enrollment() {
-            if let Some(name) = device_name::system_name() {
-                names.insert(own, name);
-            }
-        }
         let roster: BTreeSet<_> = ks
             .roster_devices
             .iter()
@@ -138,11 +133,19 @@ impl EngramState {
         let mut items = Vec::with_capacity(roster.len());
         for computer in roster {
             let this = computer == own;
-            let mut item = json!({"computer": hex16(&computer), "thisComputer": this});
+            let record = metadata.remove(&computer);
+            let machine = record.as_ref().and_then(|record| record.machine.as_deref());
+            let mut item =
+                json!({"computer": hex16(&computer), "thisComputer": this, "machine": machine});
             if let Some(at) = added_at.get(&computer) {
                 item["addedAt"] = json!(at);
             }
-            if let Some(name) = names.remove(&computer) {
+            let name = record.map(|record| record.name).or_else(|| {
+                (this && !ks.is_cloud_enrollment())
+                    .then(device_name::system_name)
+                    .flatten()
+            });
+            if let Some(name) = name {
                 item["name"] = json!(name);
             }
             if let Some(summary) = if this {

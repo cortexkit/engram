@@ -74,8 +74,8 @@ fn older_worker_name_put_404_logs_once_without_failing_start() {
                     );
                     sleep(Duration::from_millis(20)).await;
                 }
-                let computers = rpc(&mut consumer, route, 60, "backup.computers", json!({})).await;
-                assert_eq!(computers["result"]["items"].as_array().unwrap().len(), 1);
+                let status = rpc(&mut consumer, route, 60, "backup.status", json!({})).await;
+                assert_eq!(status["result"]["enrolled"], true);
                 assert_eq!(matching_logs(), 1);
                 assert_eq!(
                     proxy

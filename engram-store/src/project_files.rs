@@ -1,0 +1,313 @@
+use super::{
+    get_optional_unsigned, get_unsigned, sql_u64, EngramStore, EngramStoreError, Migration,
+};
+use rusqlite::{params, types::Type, Connection};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// These rows describe files in the local folders, which neither unenroll nor
+/// a backup wipe removes. Dropping the baseline would reinterpret a local
+/// edit or deletion on the next bring as if the folder had never been merged.
+pub(super) const LOCAL_TABLES: [&str; 3] = [
+    "project_file_baselines",
+    "project_file_sources",
+    "project_file_log",
+];
+const LOG_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+const LOG_LIMIT: i64 = 1000;
+
+pub(super) const MIGRATION: Migration = Migration {
+    version: 81,
+    statements: "
+        CREATE TABLE project_file_baselines (
+            target_root TEXT NOT NULL,
+            relative_path TEXT NOT NULL,
+            digest BLOB CHECK(length(digest) = 32),
+            copies TEXT NOT NULL,
+            computer BLOB NOT NULL CHECK(length(computer) = 16),
+            source_path TEXT NOT NULL,
+            generation INTEGER NOT NULL CHECK(generation > 0),
+            brought_at_ms INTEGER NOT NULL CHECK(brought_at_ms >= 0),
+            PRIMARY KEY(target_root, relative_path)
+        ) WITHOUT ROWID;
+        CREATE TABLE project_file_sources (
+            target_root TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL,
+            computer BLOB NOT NULL CHECK(length(computer) = 16),
+            machine TEXT,
+            name TEXT,
+            source_path TEXT NOT NULL,
+            generation INTEGER NOT NULL CHECK(generation > 0),
+            brought_at_ms INTEGER NOT NULL CHECK(brought_at_ms >= 0),
+            outcome TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX project_file_sources_by_project ON project_file_sources(project_id, target_root);
+        CREATE TABLE project_file_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            at_ms INTEGER NOT NULL CHECK(at_ms >= 0),
+            event TEXT NOT NULL
+        );
+    ",
+};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FileBaseline {
+    pub digest: Option<[u8; 32]>,
+    pub copies: BTreeMap<String, [u8; 32]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectFileSource {
+    pub target_root: String,
+    pub project_id: String,
+    pub computer: [u8; 16],
+    pub machine: Option<String>,
+    pub name: Option<String>,
+    pub path: String,
+    pub generation: u64,
+    pub brought_at_ms: u64,
+    pub outcome: Value,
+}
+
+impl EngramStore {
+    pub fn project_file_baselines(
+        &self,
+        root: &str,
+    ) -> Result<BTreeMap<String, FileBaseline>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let mut query = conn.prepare(
+                "SELECT relative_path,digest,copies FROM project_file_baselines WHERE target_root=?",
+            )?;
+            let rows = query.query_map([root], |row| {
+                let copies: String = row.get(2)?;
+                let copies = serde_json::from_str(&copies).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error))
+                })?;
+                Ok((row.get(0)?, FileBaseline { digest: row.get(1)?, copies }))
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub fn record_project_file(
+        &self,
+        source: &ProjectFileSource,
+        path: &str,
+        file: &FileBaseline,
+    ) -> Result<(), EngramStoreError> {
+        let generation = sql_u64(source.generation)?;
+        let at = sql_u64(source.brought_at_ms)?;
+        let copies = serde_json::to_string(&file.copies)
+            .map_err(|err| EngramStoreError::InvalidData(err.to_string()))?;
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO project_file_baselines VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(target_root,relative_path) DO UPDATE SET
+                    digest=excluded.digest,copies=excluded.copies,computer=excluded.computer,
+                    source_path=excluded.source_path,generation=excluded.generation,
+                    brought_at_ms=excluded.brought_at_ms",
+                params![
+                    source.target_root,
+                    path,
+                    file.digest,
+                    copies,
+                    source.computer,
+                    source.path,
+                    generation,
+                    at
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn project_file_sources(
+        &self,
+        project: &str,
+    ) -> Result<Vec<ProjectFileSource>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let mut query = conn.prepare(
+                "SELECT target_root,computer,machine,name,source_path,generation,brought_at_ms,outcome
+                 FROM project_file_sources WHERE project_id=? ORDER BY target_root",
+            )?;
+            let rows = query.query_map([project], |row| {
+                Ok(ProjectFileSource {
+                    target_root: row.get(0)?,
+                    project_id: project.into(),
+                    computer: row.get(1)?,
+                    machine: row.get(2)?,
+                    name: row.get(3)?,
+                    path: row.get(4)?,
+                    generation: get_unsigned(row, 5)?,
+                    brought_at_ms: get_unsigned(row, 6)?,
+                    outcome: json_column(row, 7)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Omitted cursor opens at the current head; an explicit cursor can replay.
+    pub fn project_file_events(
+        &self,
+        after: Option<u64>,
+        now: u64,
+    ) -> Result<ProjectFileEvents, EngramStoreError> {
+        let floor = sql_u64(now.saturating_sub(LOG_AGE_MS))?;
+        self.with_conn_fenced(|conn| {
+            let head = conn.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='project_file_log'), 0)",
+                [], |row| get_unsigned(row, 0),
+            )?;
+            let after = after.unwrap_or(head).min(head);
+            let oldest = conn.query_row(
+                "SELECT MIN(seq) FROM project_file_log WHERE at_ms >= ?1",
+                params![floor], |row| get_optional_unsigned::<u64>(row, 0),
+            )?.unwrap_or_else(|| head.saturating_add(1));
+            let mut query = conn.prepare(
+                "SELECT seq,event FROM project_file_log WHERE seq > ?1 AND at_ms >= ?2 ORDER BY seq",
+            )?;
+            let rows = query.query_map(params![sql_u64(after)?, floor], |row| {
+                let mut event = json_column(row, 1)?;
+                event["seq"] = json!(get_unsigned::<u64>(row, 0)?);
+                Ok(event)
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ProjectFileEvents { head, gap: after.saturating_add(1) < oldest, rows })
+        })
+    }
+}
+
+fn json_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Value> {
+    let text: String = row.get(index)?;
+    serde_json::from_str(&text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+    })
+}
+
+pub struct ProjectFileEvents {
+    pub head: u64,
+    pub gap: bool,
+    pub rows: Vec<Value>,
+}
+
+pub(super) fn record_source(
+    conn: &Connection,
+    source: &ProjectFileSource,
+) -> Result<(), EngramStoreError> {
+    let generation = sql_u64(source.generation)?;
+    let at = sql_u64(source.brought_at_ms)?;
+    let outcome = source.outcome.to_string();
+    conn.execute(
+        "INSERT INTO project_file_sources VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT(target_root) DO UPDATE SET project_id=excluded.project_id,
+            computer=excluded.computer,machine=excluded.machine,name=excluded.name,
+            source_path=excluded.source_path,generation=excluded.generation,
+            brought_at_ms=excluded.brought_at_ms,outcome=excluded.outcome",
+        params![
+            source.target_root,
+            source.project_id,
+            source.computer,
+            source.machine,
+            source.name,
+            source.path,
+            generation,
+            at,
+            outcome
+        ],
+    )?;
+    let computer = source
+        .computer
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let event = json!({"projectId":source.project_id,"targetRoot":source.target_root,"generation":source.generation,
+        "from":{"computer":computer,"machine":source.machine,"name":source.name},
+        "conflicts":source.outcome["conflicts"]["count"], "newFiles":source.outcome["newFiles"],
+        "updated":source.outcome["updated"],"at":source.brought_at_ms});
+    conn.execute(
+        "INSERT INTO project_file_log(at_ms,event) VALUES(?1,?2)",
+        params![at, event.to_string()],
+    )?;
+    conn.execute(
+        "DELETE FROM project_file_log WHERE at_ms < ?1 OR seq < (
+            SELECT seq FROM project_file_log ORDER BY seq DESC LIMIT 1 OFFSET ?2
+        )",
+        params![
+            sql_u64(source.brought_at_ms.saturating_sub(LOG_AGE_MS))?,
+            LOG_LIMIT - 1
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_files_log_is_bounded_and_local_provenance_survives_wipe_and_unenroll() {
+        let dir = crate::tests::store_dir();
+        let descriptor = crate::tests::descriptor_at(&dir);
+        let store = EngramStore::open(&descriptor).unwrap();
+        let account = [5; 16];
+        let mut source = ProjectFileSource {
+            target_root: "/project".into(),
+            project_id: "project".into(),
+            computer: [3; 16],
+            machine: Some("0123456789abcdef0123456789abcdef".into()),
+            name: Some("Desktop".into()),
+            path: "/other".into(),
+            generation: 1,
+            brought_at_ms: LOG_AGE_MS,
+            outcome: json!({"at":LOG_AGE_MS,"conflicts":{"count":1,"items":[{"path":"x","copy":"x.from-Desktop"}]},"newFiles":2,"updated":3}),
+        };
+        let baseline = FileBaseline {
+            digest: Some([9; 32]),
+            copies: [("x.from-Desktop".into(), [7; 32])].into(),
+        };
+        store.record_project_file(&source, "x", &baseline).unwrap();
+        store
+            .with_backup_app_write(account, |write| {
+                for rank in 1..=1002 {
+                    source.generation = rank;
+                    write.record_project_file_source(&source)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let replay = store.project_file_events(Some(0), LOG_AGE_MS).unwrap();
+        assert!(replay.gap);
+        assert_eq!(replay.head, 1002);
+        assert_eq!(replay.rows.len(), 1000);
+        assert_eq!(replay.rows[0]["seq"], 3);
+        assert_eq!(replay.rows[0]["generation"], 3);
+        assert_eq!(replay.rows[0]["conflicts"], 1);
+        assert!(replay.rows[0]["from"].get("path").is_none());
+        let expired = store
+            .project_file_events(Some(1001), 2 * LOG_AGE_MS + 1)
+            .unwrap();
+        assert!(expired.gap && expired.rows.is_empty());
+
+        store
+            .adopt_backup_wipe(account, b"signed-wipe", "{}")
+            .unwrap();
+        store.clear_for_unenroll().unwrap();
+        assert_eq!(store.project_file_sources("project").unwrap(), &[source]);
+        assert_eq!(
+            store
+                .project_file_baselines("/project")
+                .unwrap()
+                .remove("x"),
+            Some(baseline)
+        );
+        assert_eq!(
+            store
+                .project_file_events(Some(1001), LOG_AGE_MS)
+                .unwrap()
+                .rows[0]["seq"],
+            1002
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

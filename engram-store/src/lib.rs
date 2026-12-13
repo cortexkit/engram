@@ -196,37 +196,6 @@ const STORE_OWNED_TABLE_PREFIX: &str = "cortexkit_";
 /// not have.
 const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 
-/// The daemon half of the backup wipe keeps these tables untouched: the
-/// enrollment and key-rotation intents, the restore journal, the verify
-/// history, the capture-attempt gauge and the account's purge markers. Agent
-/// sync has no tables in this store. The generation
-/// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
-/// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 22] = [
-    "backup_jobs",
-    "backup_pause",
-    "backup_plane_wipe_pending",
-    "backup_wipe_journal",
-    "capture_attempt_latch",
-    "ceremony_scrub_pending",
-    "cloud_state",
-    "enrollment_challenges",
-    "enrollment_intents",
-    "generation_seq_watermark",
-    "pending_enrollment",
-    "pending_purge",
-    "pending_recovery_confirm",
-    "recovery_code_record",
-    "request_keys",
-    "restore_journal",
-    "restore_run_details",
-    "restore_unit_runs",
-    "revoke_journal",
-    "rotation_wal",
-    "scheduled_verify_runs",
-    "session_hub_outstanding_deletes",
-];
-
 /// Backup-plane tables the backup wipe empties by name: published and staged
 /// generations with their publication state, the dedup map, the PageDb
 /// slab-death map that head maps are built from, the journal cursor, and
@@ -1408,9 +1377,12 @@ const MIGRATIONS: &[Migration] = &[
     backup_app::DELETE_RESTORE_POINTS_MIGRATION,
     backup_wipe::CREDIT_WIPE_MIGRATION,
     revoke_journal::RECOVERY_SEAL_MIGRATION,
+    project_files::MIGRATION,
 ];
 
 mod backup_wipe;
+use backup_wipe::KEPT_TABLES as BACKUP_WIPE_KEPT_TABLES;
+pub mod project_files;
 
 /// Captured dead-slot observations to apply when the new head is published.
 #[derive(Debug, Default)]
@@ -2706,6 +2678,7 @@ fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqli
         let listed = (local_schema && (hub_cuts::is_kept_local_session_table(&table) || route_cut))
             || (!local_schema && route_cut)
             || BACKUP_WIPE_KEPT_TABLES.contains(&table.as_str())
+            || project_files::LOCAL_TABLES.contains(&table.as_str())
             || BACKUP_WIPE_PLANE_TABLES.contains(&table.as_str())
             || BACKUP_WIPE_SESSION_TABLES.contains(&table.as_str());
         if listed {
@@ -6434,6 +6407,7 @@ impl EngramStore {
                 if table.starts_with(STORE_OWNED_TABLE_PREFIX)
                     || hub_cuts::is_kept_local_session_table(&table)
                     || hub_cuts::is_route_cleared_cut_table(&table)
+                    || project_files::LOCAL_TABLES.contains(&table.as_str())
                 {
                     continue;
                 }
@@ -12959,6 +12933,7 @@ mod tests {
                 for table in module_tables(conn)? {
                     if hub_cuts::is_kept_local_session_table(&table)
                         || table == UNENROLL_FLOORED_TABLE
+                        || project_files::LOCAL_TABLES.contains(&table.as_str())
                     {
                         continue;
                     }

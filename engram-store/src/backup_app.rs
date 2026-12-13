@@ -374,6 +374,13 @@ fn request_answer(
 }
 
 impl BackupAppWrite<'_> {
+    pub fn record_project_file_source(
+        &self,
+        source: &crate::project_files::ProjectFileSource,
+    ) -> Result<(), EngramStoreError> {
+        crate::project_files::record_source(self.conn, source)
+    }
+
     /// Keep just the last reading per UTC day. An older response arriving
     /// after a later one must not rewind the day's sample.
     pub fn record_usage_sample(&self, sample: BackupUsageSample) -> Result<(), EngramStoreError> {

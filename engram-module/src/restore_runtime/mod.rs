@@ -2,7 +2,7 @@ pub(crate) mod database_names;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
 #[cfg(any(unix, windows))]
-mod private_target;
+pub(crate) mod private_target;
 pub(crate) mod recovery;
 mod selection;
 pub(crate) mod source;
@@ -102,7 +102,9 @@ pub(crate) fn object_read_refusal(
 
 /// Map an index-piece loading failure: a read failure is retryable, anything
 /// else means the authenticated manifest cannot be rebuilt.
-fn manifest_entries_refusal(error: engram_core::commit::ManifestResolveError) -> (String, String) {
+pub(crate) fn manifest_entries_refusal(
+    error: engram_core::commit::ManifestResolveError,
+) -> (String, String) {
     match error {
         engram_core::commit::ManifestResolveError::PieceReadUnavailable(error) => {
             object_read_refusal(&error, "manifest entries")
@@ -789,71 +791,22 @@ impl EngramState {
         if let Some(job) = job {
             job.restore_boundary()?;
         }
-        let manifest_wire = read_manifest_wire_pinned(
-            &staging_dir.join(hex16(&manifest_object_id)),
-            cloud.as_ref(),
-            &manifest_object_id,
-            restore_pin.as_ref(),
-        )?;
-        let manifest_header =
-            engram_core::envelope::parse_header(&manifest_wire).map_err(|_| {
-                (
-                    "object_corrupt".to_string(),
-                    "manifest envelope header is invalid".to_string(),
-                )
-            })?;
-        if manifest_header.object_type != engram_core::envelope::ObjectType::Manifest
-            || manifest_header.encoding != engram_core::envelope::Encoding::Zstd
-        {
-            return Err((
-                "object_corrupt".to_string(),
-                "manifest envelope has the wrong object type or encoding".to_string(),
-            ));
-        }
-        let key_epoch = local
-            .as_ref()
-            .map(|generation| generation.key_epoch)
-            .unwrap_or(manifest_header.key_epoch);
-        if manifest_header.key_epoch != key_epoch {
-            return Err((
-                "object_corrupt".to_string(),
-                "manifest epoch does not match its generation record".to_string(),
-            ));
-        }
-        let bmk0 = ks.bmk_for_epoch(key_epoch).ok_or((
-            "keystore_corrupt".to_string(),
-            "generation BMK is unavailable".to_string(),
-        ))?;
-        let manifest_ctx = engram_core::envelope::ObjectContext {
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            object_id: manifest_object_id,
-            object_type: engram_core::envelope::ObjectType::Manifest,
-            key_epoch,
-            encoding: engram_core::envelope::Encoding::Zstd,
+        let source = StagingSource {
+            staging_dir,
+            staging_root: kf.data_dir().join("staging").into(),
+            cloud: cloud.clone(),
+            restore_pin,
+            keystore: Arc::clone(&ks),
+            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
+            job_reads: job.map(|job| Arc::new(job_plan::JobReads::new(Arc::clone(job)))),
         };
-        let manifest_plaintext = engram_core::envelope::open(&bmk0, &manifest_ctx, &manifest_wire)
-            .map_err(|_| {
-                (
-                    "object_corrupt".to_string(),
-                    "manifest failed to open".to_string(),
-                )
-            })?;
-        // Restore and GC share the same authenticated, exhaustive resolver:
-        // the pin must cover every reference the format can carry, not only
-        // today's file-data fields.
-        let expected = engram_core::commit::CommitRef {
-            object_id: manifest_object_id,
-            commit_hash: expected_commit_hash,
-            key_epoch,
-            encoding_id: manifest_ctx.encoding as u8,
-        };
-        let authenticated = verify_root_with_available_chain(
+        let (authenticated, manifest_wire_len) = source.read_manifest_root(
             manifest_object_id,
-            &manifest_plaintext,
-            &expected,
+            expected_commit_hash,
+            local.as_ref().map(|generation| generation.key_epoch),
             control_chain.as_ref(),
-            &ks,
         )?;
         if let Some(job) = job {
             job.satisfied(manifest_object_id);
@@ -875,17 +828,6 @@ impl EngramState {
             .map_or(engram_core::commit::Selection::All, |requested| {
                 engram_core::commit::Selection::Subset(requested.entry_ids())
             });
-        let source = StagingSource {
-            staging_dir,
-            staging_root: kf.data_dir().join("staging").into(),
-            cloud: cloud.clone(),
-            restore_pin,
-            keystore: Arc::clone(&ks),
-            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
-                std::collections::BTreeSet::new(),
-            )),
-            job_reads: job.map(|job| Arc::new(job_plan::JobReads::new(Arc::clone(job)))),
-        };
         let piece_keys = pieced_keys_from_keystore(&ks);
         let loaded = engram_core::commit::load_entries_batched(
             authenticated,
@@ -995,12 +937,7 @@ impl EngramState {
             None => (entries, ScopedPaths::default()),
         };
         if let Some(reads) = &source.job_reads {
-            reads.plan(
-                &source,
-                &entries,
-                manifest_object_id,
-                manifest_wire.len() as u64,
-            )?;
+            reads.plan(&source, &entries, manifest_object_id, manifest_wire_len)?;
         }
         self.check_restore_recovery_paths(targets.values())?;
         if params["dryRun"].as_bool().unwrap_or(false) {

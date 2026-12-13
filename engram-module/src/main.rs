@@ -21,6 +21,7 @@
 mod approval;
 mod archive;
 mod backup_app;
+use backup_app::project_files;
 mod backup_wipe;
 mod capture_hold;
 mod capture_manifest;
@@ -346,6 +347,7 @@ where
         .and_then(|keystore| initialize_catalog(&keystore.data_dir()));
     let mut keystore = keystore;
     if let Some(keystore) = keystore.as_mut() {
+        keystore.machine = ack.machine_id.as_deref().and_then(|id| id.parse().ok());
         repair_private_data(store.as_ref(), keystore);
     }
     let state = Arc::new(EngramState {
@@ -856,7 +858,9 @@ pub(crate) async fn handle_frame(
                         binding.principal,
                         Some(subc_protocol::Principal::Reserved { .. })
                     );
-                restricted && !management::paired_project_request(&binding, &frame)
+                restricted
+                    && !management::paired_project_request(&binding, &frame)
+                    && !management::local_project_request(&binding, &frame)
             });
             if module_management {
                 send_route_error(
@@ -1082,8 +1086,13 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
             "audience": ["app"],
             "title": "Back up project folder",
             "description": "Back up this project's folders on this computer now.",
-        }]}).as_object().expect("static Callosum declaration is an object").clone(),
-    )])))
+         },
+         {"surface":"management", "name":project_files::PREVIEW, "audience":["app"]},
+         {"surface":"management", "name":project_files::BRING, "audience":["app"], "title":"Bring project files"},
+         {"surface":"management", "name":project_files::SOURCES, "audience":["app"]},
+         {"surface":"management", "name":BACKUP_COMPUTERS_OP, "audience":["app"]}
+         ]}).as_object().expect("static Callosum declaration is an object").clone(),
+     )])))
     .provides(vec![ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
         transport: subc_protocol::manifest::InternalTransport::Bulk,
@@ -1198,6 +1207,26 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: BACKUP_COMPUTERS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("List the computers in this account's verified roster.".to_string()),
+                },
+                ManagementOperation {
+                    name: project_files::PREVIEW.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Preview merging another computer's backed-up files into a local project folder.".into()),
+                },
+                ManagementOperation {
+                    name: project_files::BRING.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Bring backed-up files into a local project folder without overwriting local edits.".into()),
+                },
+                ManagementOperation {
+                    name: project_files::SOURCES.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("List the last file source for each folder brought into a local project.".into()),
+                },
+                ManagementOperation {
+                    name: project_files::WATCH.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Watch completed file brings on this computer.".into()),
                 },
                 ManagementOperation {
                     name: BACKUP_WIPE_OP.to_string(),
@@ -1437,6 +1466,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         (session_door::OFFSETS_WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
          (backup_app::jobs::WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
          (backup_app::watch::WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
+         (project_files::WATCH.into(), subc_protocol::manifest::OperationDelivery::WATCH),
     ]))
     .build()
 }

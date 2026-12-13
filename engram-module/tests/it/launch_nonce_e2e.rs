@@ -255,7 +255,7 @@ struct OwnerCall {
 /// A module registered with the daemon over the real wire (not supervised,
 /// not reserved) that serves the two capture-hold management operations,
 /// grants every hold, and records each call.
-struct StubOwner {
+pub(super) struct StubOwner {
     calls: Arc<Mutex<Vec<OwnerCall>>>,
     task: JoinHandle<()>,
 }
@@ -351,6 +351,18 @@ async fn start_stub_module(
     let calls = Arc::new(Mutex::new(Vec::new()));
     let task = tokio::spawn(serve_stub_owner(stream, Arc::clone(&calls), enumeration));
     StubOwner { calls, task }
+}
+
+pub(super) async fn start_stub_entorhinal(
+    connection: &std::path::Path,
+    enumeration: Value,
+) -> StubOwner {
+    start_stub_module(
+        connection,
+        stub_manifest_for("entorhinal", &["enumerate"]),
+        Some(enumeration),
+    )
+    .await
 }
 
 async fn serve_stub_owner(

@@ -742,10 +742,12 @@ action result.
   files added within it since capture, subject to overwrite consent. Siblings
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
-- **`backup.computers {}`** returns `{items}` from the locally verified roster.
+- **`backup.computers {}`** returns `{items}` from the locally verified roster
+  to the trusted local desktop or a paired desktop app routed by Connected Devices.
   Each row has `computer` and `thisComputer`, plus `addedAt` when the signed
   addition time is known. Any row can have an optional `name` (up to 64 Unicode
-  scalar values). Each enrolled computer seals its own OS name with a key
+  scalar values) and has `machine`, the daemon's 32-character lowercase hex
+  machine ID or `null` when unknown. Each enrolled computer seals its own OS name and machine ID with a key
   derived from the account backup key. Other computers open it locally when
   they hold that key epoch. When no name is available, `name` is omitted and
   the app can fall back to `addedAt`. `lastBackupAt`, `lastGeneration`,
@@ -780,6 +782,53 @@ original generation. Different parameters refuse `request_key_reused`.
 | `busy` | Another run holds the capture/publish slot. Retry with the same key. |
 | `unavailable` | Discovery, capture, or publication could not complete. |
 | `operator_carrier_required` | The route is not an admitted desktop app. |
+
+### Bringing a project's backed-up files into a local folder
+
+**`project_files.preview {projectId, from: {computer, path}, targetRoot, generation?}`**
+and **`project_files.bring {projectId, from: {computer, path}, targetRoot, generation?, requestKey}`**
+admit the trusted local desktop or a paired desktop app. `from.computer` is the
+backup computer id and `from.path` is the absolute folder path reported by that
+computer. Omit `generation` to use the newest published backup containing that
+folder. `targetRoot` must be a folder bound to `projectId` here. Bring requires
+operator confirmation and pins the generation while running. A completed key
+replays its original answer; using it with different parameters refuses
+`request_key_reused`.
+
+Both return `generation` plus `newFiles`, `updated`, `unchanged`, `keptLocal`,
+`conflicts`, `removedOnSource`, and `skipped`, with a `Count` field for each
+list (for example `conflictsCount`). Items are relative paths, except conflicts
+which are `{path, copy}`. A conflict leaves the destination alone and puts the
+incoming content beside it. An existing copy is eligible for replacement only
+if an earlier bring recorded it and its bytes are unchanged. If a crash
+completed a copy's rename but not its record, the next bring leaves that copy
+alone and may add another at the next suffix. Source removals never delete
+local files. Preview does not modify files or take a restore pin. Preview also
+accepts `list` (any category except `unchanged`), `after` (a relative path), and
+`limit` (1–100). This returns `generation`, just the named list in path order
+after `after`, and `next` (the last returned path if more remain, otherwise
+`null`).
+
+Bring and preview refuse `not_enrolled`, `source_not_backed_up`, or
+`target_not_project_folder` when their prerequisites are missing. Bring
+refuses `generation_unavailable` when a selected generation is gone, `busy`
+with `detail.retryable: true` when another run holds the restore slot,
+`operator_declined` for a decline, and `operator_presence_unavailable` with
+`detail.reason` when confirmation is unavailable.
+
+**`project_files.sources {projectId}`** returns an array with the last completed
+bring per target folder: `{targetRoot, from: {computer, machine, name, path},
+generation, broughtAtMs, lastBring: {at, conflicts: {count, items: [{path, copy}]},
+newFiles, updated}}`. The conflict items are capped; `newFiles` and `updated`
+are counts. Local daemon-attested modules can also call this query.
+
+**`project_files.watch {afterSeq?}`** is a watch query for local daemon-attested
+modules only. The first message is `{gap}`. An explicit cursor replays kept
+events after it; omitting it starts at the current head. Each completed bring
+emits `{seq, projectId, targetRoot, generation, from: {computer, machine, name},
+conflicts, newFiles, updated, at}` with counts but no per-file paths. `seq`
+increases on this computer; keep up to 1,000 events no older than 30 days.
+`gap: true` means some events after the supplied cursor are no longer retained.
 
 ### Changing the quota
 

@@ -143,7 +143,13 @@ impl Connection {
                     | "operator_request_not_permitted"
                     | "not_registered"
                     | "unsupported_control_frame" => failed(&error.code),
-                    _ => unavailable(&error.code),
+                    _ => unavailable(
+                        error
+                            .detail
+                            .as_ref()
+                            .and_then(|detail| detail["reason"].as_str())
+                            .unwrap_or(&error.code),
+                    ),
                 }),
                 Err(_) => Err(unavailable("invalid_confirmation_error")),
             },

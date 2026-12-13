@@ -595,6 +595,7 @@ fn crash_point(point: CrashPoint) -> Result<(), KeystoreError> {
 #[derive(Clone)]
 pub struct KeystoreFile {
     path: PathBuf,
+    pub(crate) machine: Option<subc_protocol::machine_id::MachineId>,
     /// Engram-private locations that startup repair could not make owner-only.
     /// While any remain, loading refuses so no secret is served from a data
     /// directory another account may read.
@@ -617,6 +618,7 @@ impl KeystoreFile {
     pub(crate) fn with_vault(data_dir: &Path, vault: Arc<dyn KeysVault>) -> Self {
         Self {
             path: data_dir.join("keystore.json"),
+            machine: None,
             unrepaired_private_data: Vec::new(),
             custody: Arc::new(Custody::new(vault)),
             enrollment_fence: Arc::default(),
@@ -650,6 +652,7 @@ impl KeystoreFile {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join("keystore.json"),
+            machine: None,
             unrepaired_private_data: Vec::new(),
             custody: memory_vault::custody_for(data_dir).0,
             enrollment_fence: Arc::default(),

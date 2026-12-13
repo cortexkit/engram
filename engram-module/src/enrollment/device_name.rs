@@ -2,10 +2,11 @@ use super::cloud_target::ensure_worker_token_resyncing;
 use crate::cloud::{CloudError, CloudTarget};
 use crate::keystore::{Keystore, KeystoreFile};
 use crate::EngramState;
-use engram_core::device_name::{self, DeviceNameRecord, MAX_NAME_SCALARS};
+use engram_core::device_name::{self, ComputerMetadata, DeviceNameRecord, MAX_NAME_SCALARS};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use subc_protocol::machine_id::MachineId;
 
 const MARKER: &str = "device-name.json";
 
@@ -59,24 +60,43 @@ fn marker_matches(kf: &KeystoreFile, ks: &Keystore, epoch: u32, name: &str) -> b
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DeviceNameRecord>(&bytes).ok())
         .filter(|record| record.epoch == epoch && record.device == ks.device_pseudonym)
-        .and_then(|record| open_name(ks, &record))
-        .as_deref()
-        == Some(name)
+        .and_then(|record| open_metadata(ks, &record))
+        .is_some_and(|metadata| {
+            metadata.name == name
+                && kf
+                    .machine
+                    .as_ref()
+                    .is_none_or(|machine| metadata.machine.as_deref() == Some(machine.as_str()))
+        })
 }
 
-fn open_name(ks: &Keystore, record: &DeviceNameRecord) -> Option<String> {
+fn open_metadata(ks: &Keystore, record: &DeviceNameRecord) -> Option<ComputerMetadata> {
     let key = ks.bmk_ref_for_epoch(record.epoch)?;
-    device_name::open(key, &ks.keyset_id, &ks.account_id, record)
+    let mut metadata = device_name::open_metadata(key, &ks.keyset_id, &ks.account_id, record)?;
+    metadata.machine = metadata
+        .machine
+        .filter(|machine| MachineId::parse(machine).is_ok());
+    Some(metadata)
 }
 
 pub(crate) fn roster_names(ks: &Keystore, reply: &Value) -> BTreeMap<[u8; 16], String> {
+    roster_metadata(ks, reply)
+        .into_iter()
+        .map(|(device, metadata)| (device, metadata.name))
+        .collect()
+}
+
+pub(crate) fn roster_metadata(
+    ks: &Keystore,
+    reply: &Value,
+) -> BTreeMap<[u8; 16], ComputerMetadata> {
     reply["names"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
             let record = DeviceNameRecord::deserialize(row).ok()?;
-            Some((record.device, open_name(ks, &record)?))
+            Some((record.device, open_metadata(ks, &record)?))
         })
         .collect()
 }
@@ -95,13 +115,14 @@ fn publish_name(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore, name: &s
     if marker_matches(kf, ks, epoch, name) {
         return;
     }
-    let Some(record) = device_name::seal(
+    let Some(record) = device_name::seal_with_machine(
         key,
         &ks.keyset_id,
         &ks.account_id,
         ks.device_pseudonym,
         epoch,
         name,
+        kf.machine.as_ref().map(MachineId::as_str),
     ) else {
         eprintln!("engram: could not seal the computer name");
         return;

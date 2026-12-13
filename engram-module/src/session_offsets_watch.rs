@@ -15,6 +15,8 @@ pub(crate) struct Binding {
     pub scoped: bool,
     pub operator_app: Option<subc_protocol::peer::OperatorApp>,
     pub paired_desktop: bool,
+    pub paired_peer_name: Option<String>,
+    pub local_module: bool,
 }
 
 type Key = (u16, u32, u64);
@@ -109,6 +111,7 @@ pub(crate) fn is_request(frame: &Frame) -> bool {
             session_door::OFFSETS_WATCH
                 | crate::backup_app::jobs::WATCH
                 | crate::backup_app::watch::WATCH
+                | crate::project_files::WATCH
         )
     })
 }

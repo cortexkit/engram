@@ -1,6 +1,6 @@
 use crate::*;
 use engram_core::{
-    commit::{ManifestResolveError, ObjRef, PieceReadResult},
+    commit::{AuthenticatedManifest, CommitRef, ManifestResolveError, ObjRef, PieceReadResult},
     envelope::ObjectType,
     restore::{ObjectReadError, ObjectReadSource, RestoreError},
 };
@@ -222,6 +222,60 @@ pub(crate) fn open_object_wire(
 }
 
 impl StagingSource {
+    pub(crate) fn read_manifest_root(
+        &self,
+        object_id: [u8; 16],
+        commit_hash: [u8; 32],
+        expected_key_epoch: Option<u32>,
+        verifier: Option<&ManifestVerifier>,
+    ) -> Result<(AuthenticatedManifest, u64), (String, String)> {
+        use engram_core::envelope::{self, Encoding, ObjectContext};
+        let wire = read_manifest_wire_pinned(
+            &self.staging_dir.join(hex16(&object_id)),
+            self.cloud.as_ref(),
+            &object_id,
+            self.restore_pin.as_ref(),
+        )?;
+        let corrupt = |message: &str| ("object_corrupt".into(), message.into());
+        let header = envelope::parse_header(&wire)
+            .map_err(|_| corrupt("manifest envelope header is invalid"))?;
+        if header.object_type != ObjectType::Manifest || header.encoding != Encoding::Zstd {
+            return Err(corrupt(
+                "manifest envelope has the wrong object type or encoding",
+            ));
+        }
+        let key_epoch = header.key_epoch;
+        if expected_key_epoch.is_some_and(|epoch| epoch != key_epoch) {
+            return Err(corrupt(
+                "manifest epoch does not match its generation record",
+            ));
+        }
+        let ks = &self.keystore;
+        let bmk = ks.bmk_ref_for_epoch(key_epoch).ok_or((
+            "keystore_corrupt".into(),
+            "generation BMK is unavailable".into(),
+        ))?;
+        let ctx = ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id,
+            object_type: ObjectType::Manifest,
+            key_epoch,
+            encoding: Encoding::Zstd,
+        };
+        let plaintext =
+            envelope::open(bmk, &ctx, &wire).map_err(|_| corrupt("manifest failed to open"))?;
+        let expected = CommitRef {
+            object_id,
+            commit_hash,
+            key_epoch,
+            encoding_id: ctx.encoding as u8,
+        };
+        let root =
+            verify_root_with_available_chain(object_id, &plaintext, &expected, verifier, ks)?;
+        Ok((root, wire.len() as u64))
+    }
+
     pub(crate) fn find_manifest_pieces(&self, ids: &[[u8; 16]]) -> Vec<PieceReadResult> {
         use ManifestResolveError::PieceReadUnavailable;
         let plan = ids

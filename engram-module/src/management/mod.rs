@@ -1,7 +1,7 @@
 use crate::capture::project;
 use crate::*;
 use subc_protocol::peer::RouteBindPeer;
-use subc_protocol::scope::{FederatedPeerClass, ScopeStamp};
+use subc_protocol::scope::{FederatedPeerClass, ScopeKind, ScopeStamp};
 
 pub(crate) const DEFAULT_MODULE_ID: &str = "engram";
 
@@ -86,6 +86,7 @@ fn paired_desktop(
 ) -> bool {
     matches!(principal, Some(subc_protocol::Principal::Reserved { module_id, .. }) if module_id == "callosum")
         && scope
+            .filter(|scope| scope.kind == ScopeKind::Federated)
             .and_then(|scope| scope.attributes.federated.as_ref())
             .is_some_and(|peer| {
                 peer.peer_class == FederatedPeerClass::App && peer.remote_claim.is_none()
@@ -106,18 +107,47 @@ pub(crate) fn desktop_project_route(binding: &session_offsets_watch::Binding, ep
                     .is_some_and(|app| app.app == "alfonso-desktop")))
 }
 
+fn desktop_project_method(method: &str) -> bool {
+    matches!(
+        method,
+        project::OPERATION
+            | project_files::PREVIEW
+            | project_files::BRING
+            | project_files::SOURCES
+            | BACKUP_COMPUTERS_OP
+    )
+}
+
+fn local_project_method(method: &str) -> bool {
+    matches!(method, project_files::SOURCES | project_files::WATCH)
+}
+
+fn request_matches(frame: &Frame, allowed: impl FnOnce(&str) -> bool) -> bool {
+    #[derive(Deserialize)]
+    struct MethodOnly<'a> {
+        #[serde(borrow)]
+        method: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_slice::<MethodOnly<'_>>(&frame.body)
+        .is_ok_and(|request| allowed(&request.method))
+}
+
 pub(crate) fn paired_project_request(
     binding: &session_offsets_watch::Binding,
     frame: &Frame,
 ) -> bool {
-    #[derive(Deserialize)]
-    struct MethodOnly {
-        method: String,
-    }
     binding.paired_desktop
         && desktop_project_route(binding, frame.header.epoch)
-        && serde_json::from_slice::<MethodOnly>(&frame.body)
-            .is_ok_and(|request| request.method == project::OPERATION)
+        && request_matches(frame, desktop_project_method)
+}
+
+pub(crate) fn local_project_request(
+    binding: &session_offsets_watch::Binding,
+    frame: &Frame,
+) -> bool {
+    binding.local_module
+        && binding.epoch == frame.header.epoch
+        && request_matches(frame, local_project_method)
 }
 
 pub(crate) async fn handle_control_request(
@@ -209,10 +239,19 @@ pub(crate) async fn handle_control_request(
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
                 return send(writer, reply).await;
             }
-            // A paired desktop may bind the management surface, but only
-            // operations that explicitly admit it may execute on that route.
             let paired_desktop = paired_desktop(principal.as_ref(), scope.as_ref());
-            let reason = if scope.is_some() && !paired_desktop {
+            let paired_peer_name = scope
+                .as_ref()
+                .filter(|_| paired_desktop)
+                .and_then(|scope| scope.attributes.federated.as_ref())
+                .map(|peer| peer.peer_name.clone());
+            let local_module = matches!(principal, Some(subc_protocol::Principal::Reserved { .. }))
+                && scope.as_ref().is_none_or(|scope| {
+                    scope.kind != ScopeKind::Federated && scope.attributes.federated.is_none()
+                });
+            // Scoped module and paired app routes may bind, but only the
+            // operations that explicitly admit those callers can run on them.
+            let reason = if scope.is_some() && !paired_desktop && !local_module {
                 Some("engram management refuses scoped binds".to_string())
             } else {
                 None
@@ -242,6 +281,8 @@ pub(crate) async fn handle_control_request(
                     scoped: scope.is_some(),
                     operator_app: peer.operator_app,
                     paired_desktop,
+                    paired_peer_name,
+                    local_module,
                 },
             );
             ModuleControlResponse::RouteBindAck {}
@@ -416,7 +457,8 @@ pub(crate) async fn handle_management_request(
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
-    let (forbidden, trusted_desktop, project_desktop) = {
+    let protected = desktop_project_method(&request.method);
+    let (forbidden, trusted_desktop, project_desktop, peer, local_module) = {
         let routes = state.management_routes.lock().unwrap();
         let binding = routes.get(&channel);
         let forbidden = binding.is_some_and(|binding| {
@@ -431,10 +473,23 @@ pub(crate) async fn handle_management_request(
             .and_then(|binding| binding.operator_app.as_ref())
             .is_some_and(|app| app.app == "alfonso-desktop");
         let project_desktop = binding.is_some_and(|binding| desktop_project_route(binding, epoch));
-        (forbidden, trusted_desktop, project_desktop)
+        let peer = binding
+            .filter(|_| project_desktop)
+            .and_then(|binding| binding.paired_peer_name.clone());
+        let local_module = local_project_method(&request.method)
+            && binding.is_some_and(|binding| binding.local_module && binding.epoch == epoch);
+        (
+            forbidden,
+            trusted_desktop,
+            project_desktop,
+            peer,
+            local_module,
+        )
     };
     let project_run = request.method == project::OPERATION;
-    if forbidden && !(project_run && project_desktop) {
+    if (forbidden && !(protected && project_desktop || local_module))
+        || (request.method == project_files::WATCH && !local_module)
+    {
         return send_route_error(
             writer,
             ver,
@@ -446,7 +501,7 @@ pub(crate) async fn handle_management_request(
         )
         .await;
     }
-    if project_run && !project_desktop {
+    if protected && !project_desktop && !local_module {
         return send_route_error(
             writer,
             ver,
@@ -472,6 +527,22 @@ pub(crate) async fn handle_management_request(
             corr,
             "operator_carrier_required",
             "This app build is not trusted on this computer; trust it with `ck app trust`.",
+        )
+        .await;
+    }
+    if protected
+        && !project_run
+        && peer.is_some()
+        && project_files::has_cloud_overrides(&request.params)
+    {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "invalid_request",
+            "a paired desktop must use this computer's backup settings",
         )
         .await;
     }
@@ -526,6 +597,18 @@ pub(crate) async fn handle_management_request(
     }
     if request.method == backup_app::watch::WATCH {
         return backup_app::watch::start(frame, writer, state).await;
+    }
+    if method == project_files::WATCH {
+        return project_files::start_watch(frame, writer, state, request.params).await;
+    }
+    if method == project_files::BRING {
+        let _in_flight = InFlightOp::track(state, corr, method);
+        return match project_files::bring(state, writer, &frame, request.params, peer.as_deref())
+            .await
+        {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(error) => jobs::refuse(writer, &frame, error).await,
+        };
     }
     if request.method == delete_restore_points::OPERATION {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
@@ -687,6 +770,10 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     BACKUP_LIST_OP,
     BACKUP_BROWSE_OP,
     BACKUP_COMPUTERS_OP,
+    project_files::PREVIEW,
+    project_files::BRING,
+    project_files::SOURCES,
+    project_files::WATCH,
     BACKUP_RUN_OP,
     project::OPERATION,
     BACKUP_PUBLISH_OP,
@@ -799,6 +886,8 @@ pub(crate) fn dispatch_management_op(
         BACKUP_LIST_OP => state.backup_list(params),
         BACKUP_BROWSE_OP => state.backup_browse(params),
         BACKUP_COMPUTERS_OP => state.backup_computers(params),
+        project_files::PREVIEW => project_files::preview(state, params),
+        project_files::SOURCES => project_files::sources(state, params),
         // A request arriving on the management surface: a human or a tool
         // asked for this capture, and such a run is exempt from the capture
         // ceiling. Recording that is what lets a streak past the ceiling be

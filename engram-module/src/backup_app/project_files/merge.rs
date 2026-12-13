@@ -1,0 +1,886 @@
+use super::{
+    target::{self, Local, Root, Temp},
+    Error,
+};
+use engram_core::{
+    commit::{Entry, Item, ItemKind},
+    native_paths::windows_component_ok,
+    path_identity::filesystem_path_comparison_key as path_key,
+    restore::{self, ChunkSource, FileItemReader, RestoreError},
+};
+use engram_store::{
+    project_files::{FileBaseline, ProjectFileSource},
+    EngramStore,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io,
+    path::Path,
+};
+
+const CAP: usize = 100;
+const LIST_BYTES: usize = 256 * 1024;
+const LISTS: [&str; 7] = [
+    "newFiles",
+    "updated",
+    "unchanged",
+    "keptLocal",
+    "conflicts",
+    "removedOnSource",
+    "skipped",
+];
+
+pub(super) trait MergeSource: ChunkSource {
+    fn check_pin(&self, rank: u64) -> Result<(), Error>;
+}
+
+#[derive(Default)]
+pub(super) struct Report {
+    buckets: BTreeMap<&'static str, Bucket>,
+    page: Option<Page>,
+}
+
+#[derive(Default)]
+struct Bucket {
+    items: Vec<Value>,
+    count: usize,
+    more: bool,
+    bytes: usize,
+}
+
+pub(super) struct Page {
+    list: &'static str,
+    after: Option<String>,
+    limit: usize,
+}
+
+impl Page {
+    pub(super) fn parse(params: &Value) -> Result<Option<Self>, Error> {
+        let invalid = |message: &str| ("invalid_request".into(), message.into());
+        let Some(list) = params.get("list") else {
+            if params.get("after").is_some() || params.get("limit").is_some() {
+                return Err(invalid("after and limit require list"));
+            }
+            return Ok(None);
+        };
+        let list = LISTS
+            .into_iter()
+            .find(|&name| name != "unchanged" && list == name)
+            .ok_or_else(|| invalid("unknown project files list"))?;
+        let after = params
+            .get("after")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("after must be a path"))
+            })
+            .transpose()?;
+        let limit = params.get("limit").map_or(Ok(CAP), |value| {
+            value
+                .as_u64()
+                .filter(|&value| (1..=CAP as u64).contains(&value))
+                .map(|value| value as usize)
+                .ok_or_else(|| invalid("limit is outside the allowed range"))
+        })?;
+        Ok(Some(Self { list, after, limit }))
+    }
+}
+
+impl Report {
+    pub(super) fn with_page(page: Option<Page>) -> Self {
+        Self {
+            page,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, list: &'static str, path: &str, copy: Option<&str>) {
+        let bucket = self.buckets.entry(list).or_default();
+        bucket.count += 1;
+        let limit = match &self.page {
+            Some(page)
+                if page.list != list
+                    || page.after.as_deref().is_some_and(|after| path <= after) =>
+            {
+                return
+            }
+            Some(page) => page.limit,
+            None => CAP,
+        };
+        let item = copy.map_or_else(|| json!(path), |copy| json!({"path":path,"copy":copy}));
+        let bytes = item.to_string().len() + 1;
+        if bucket.more || bucket.items.len() == limit || bucket.bytes + bytes > LIST_BYTES {
+            bucket.more = true;
+        } else {
+            bucket.items.push(item);
+            bucket.bytes += bytes;
+        }
+    }
+
+    pub(super) fn outcome(&self, at: u64) -> Value {
+        let count = |list| self.buckets.get(list).map_or(0, |bucket| bucket.count);
+        let items = self
+            .buckets
+            .get("conflicts")
+            .map(|bucket| bucket.items.as_slice())
+            .unwrap_or_default();
+        json!({"at":at,"conflicts":{"count":count("conflicts"),"items":items},
+            "newFiles":count("newFiles"),"updated":count("updated")})
+    }
+
+    pub(super) fn reply(mut self, generation: u64) -> Value {
+        let mut reply = json!({"generation":generation});
+        if let Some(page) = self.page {
+            let bucket = self.buckets.remove(page.list).unwrap_or_default();
+            let next = bucket.items.last().filter(|_| bucket.more).map(|item| {
+                item.as_str()
+                    .unwrap_or_else(|| item["path"].as_str().expect("conflict path"))
+            });
+            reply["next"] = json!(next);
+            reply[page.list] = Value::Array(bucket.items);
+        } else {
+            for list in LISTS {
+                let bucket = self.buckets.remove(list).unwrap_or_default();
+                reply[format!("{list}Count")] = json!(bucket.count);
+                reply[list] = Value::Array(bucket.items);
+            }
+        }
+        reply
+    }
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Decision {
+    Unchanged,
+    New,
+    Keep,
+    Update,
+    Conflict,
+}
+
+fn decide(incoming: [u8; 32], current: Local, last: Option<[u8; 32]>) -> Decision {
+    if current == Local::File(incoming) {
+        return Decision::Unchanged;
+    }
+    match last {
+        None if current == Local::Missing => Decision::New,
+        Some(last) if incoming == last => Decision::Keep,
+        Some(last) if current == Local::File(last) => Decision::Update,
+        _ => Decision::Conflict,
+    }
+}
+
+fn invalid_entry(message: impl std::fmt::Display) -> Error {
+    (
+        "object_corrupt".into(),
+        format!("invalid repo entries: {message}"),
+    )
+}
+
+fn safe(path: &str) -> bool {
+    restore::validate_restore_path(path)
+        && !path.contains('\0')
+        && (!cfg!(windows) || path.split('/').all(windows_component_ok))
+}
+
+fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let (_, encoded) = entry
+            .entry_id
+            .strip_prefix("repo/")
+            .and_then(|id| id.split_once('/'))
+            .ok_or_else(|| invalid_entry(&entry.entry_id))?;
+        let (kind, relative) = encoded
+            .split_once('/')
+            .ok_or_else(|| invalid_entry(&entry.entry_id))?;
+        let prefix = crate::cloud::hex_decode_public(relative)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| invalid_entry(&entry.entry_id))?;
+        // A whole-folder capture encodes its relative root as `.`. It is an
+        // entry-id marker, never a component of a restore destination.
+        let whole_tree = kind == "tree" && matches!(prefix.as_str(), "" | ".");
+        if (!whole_tree && !safe(&prefix)) || !matches!(kind, "tree" | "file") {
+            return Err(invalid_entry(entry.entry_id));
+        }
+        for item in entry.items {
+            if !safe(&item.path) {
+                return Err(invalid_entry(item.path));
+            }
+            if item.kind == ItemKind::Tombstone {
+                continue;
+            }
+            let path = if kind == "file" {
+                if prefix.is_empty() || prefix.rsplit('/').next() != Some(item.path.as_str()) {
+                    return Err(invalid_entry(&entry.entry_id));
+                }
+                prefix.clone()
+            } else if whole_tree {
+                item.path.clone()
+            } else {
+                format!("{prefix}/{}", item.path)
+            };
+            match files.entry(path) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(item);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    let first: &Item = slot.get();
+                    if (first.digest, first.kind, first.mode) != (item.digest, item.kind, item.mode)
+                    {
+                        return Err(invalid_entry(format!(
+                            "overlapping backups disagree for {}",
+                            slot.key()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    restore::validate_restore_item_paths("repo", files.keys().map(String::as_str))
+        .map_err(|error| invalid_entry(format!("{error:?}")))?;
+    Ok(files)
+}
+
+fn source_label(record: &ProjectFileSource) -> String {
+    let mut label = String::new();
+    for ch in record.name.as_deref().unwrap_or_default().trim().chars() {
+        if label.len() + ch.len_utf8() > 48 {
+            break;
+        }
+        label.push(if ch.is_control() || "<>:\"|?*/\\".contains(ch) {
+            '_'
+        } else {
+            ch
+        });
+    }
+    let label = label.trim_end_matches(['.', ' ']);
+    if label.is_empty() {
+        crate::hex16(&record.computer)[..8].to_owned()
+    } else {
+        label.to_owned()
+    }
+}
+
+fn conflict_name(name: &str, label: &str, index: usize) -> String {
+    let mut suffix = format!(".from-{label}");
+    if index > 1 {
+        suffix.push_str(&format!("-{index}"));
+    }
+    let mut end = name.len().min(254 - suffix.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let candidate = format!("{}{suffix}", &name[..end]);
+    if windows_component_ok(&candidate) {
+        candidate
+    } else {
+        // A Unix file can have a spelling that Windows reserves, even after a
+        // suffix is added (for example CON.txt). Make the copy name portable.
+        format!(
+            "_{}",
+            candidate
+                .chars()
+                .map(|ch| if ch <= '\u{1f}' || "<>:\"|?*/\\".contains(ch) {
+                    '_'
+                } else {
+                    ch
+                })
+                .collect::<String>()
+        )
+    }
+}
+
+fn unsafe_path(error: io::Error) -> Error {
+    (
+        "restore_target_unsafe".into(),
+        format!("project path is not a plain, accessible directory: {error}"),
+    )
+}
+
+fn io_error(error: io::Error) -> Error {
+    ("restore_failed".into(), error.to_string())
+}
+
+fn verified_copy(
+    reader: &mut FileItemReader,
+    source: &dyn ChunkSource,
+    item: &Item,
+    mut file: File,
+) -> Result<(), Error> {
+    reader
+        .copy(source, item, &mut file)
+        .map_err(|error| match error {
+            RestoreError::ObjectReadUnavailable(error) => {
+                crate::restore_runtime::object_read_refusal(&error, "bring file")
+            }
+            error => (
+                "restore_failed".into(),
+                format!("restore {}: {error:?}", item.path),
+            ),
+        })?;
+    target::set_mode(&file, item.mode).map_err(io_error)?;
+    file.sync_all().map_err(io_error)
+}
+
+struct Conflict<'a> {
+    reserved: &'a BTreeSet<String>,
+    baseline: &'a FileBaseline,
+    label: &'a str,
+    parent: &'a Path,
+    name: &'a str,
+}
+
+impl Conflict<'_> {
+    fn candidates(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        (1..)
+            .map(|index| {
+                let name = conflict_name(self.name, self.label, index);
+                let path = if self.parent.as_os_str().is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}/{name}", self.parent.to_str().expect("protocol path"))
+                };
+                (name, path)
+            })
+            .filter(|(_, path)| !self.reserved.contains(&path_key(path)))
+    }
+
+    fn acceptable(&self, path: &str, current: Local) -> bool {
+        // An identical but unrecorded file may belong to the user. If a
+        // crash finished the rename but not the record, leave that copy
+        // alone too; a retry will create another copy with the next suffix.
+        current == Local::Missing
+            || self
+                .baseline
+                .copies
+                .get(path)
+                .is_some_and(|digest| current == Local::File(*digest))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn after_rename() -> Result<(), Error> {
+    #[cfg(test)]
+    if AFTER_RENAME.replace(false) {
+        return Err(("interrupted".into(), "test interrupted after rename".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    root: &Root,
+    store: &EngramStore,
+    record: &ProjectFileSource,
+    entries: Vec<Entry>,
+    source: &impl MergeSource,
+    bring: bool,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let files = project_items(entries)?;
+    let mut reserved = BTreeSet::new();
+    for path in files.keys() {
+        reserved.insert(path_key(path));
+        reserved.extend(path.match_indices('/').map(|(i, _)| path_key(&path[..i])));
+    }
+    let mut baselines = store
+        .project_file_baselines(&record.target_root)
+        .map_err(crate::store_error)?;
+    let label = source_label(record);
+    let mut reader = FileItemReader::default();
+    for (path, item) in &files {
+        if bring {
+            source.check_pin(record.generation)?;
+        }
+        if item.kind != ItemKind::File {
+            report.push("skipped", path, None);
+            continue;
+        }
+        let (parent, name) = target::split(path);
+        let dir = root.parent(parent, false).map_err(unsafe_path)?;
+        let current = target::read(dir.as_ref(), name).map_err(io_error)?;
+        let baseline = baselines.entry(path.clone()).or_default();
+        let decision = decide(item.digest, current, baseline.digest);
+        let conflict = Conflict {
+            reserved: &reserved,
+            baseline,
+            label: &label,
+            parent,
+            name,
+        };
+
+        let (list, copy) = match decision {
+            Decision::Unchanged => ("unchanged", None),
+            Decision::Keep => ("keptLocal", None),
+            Decision::New if !bring => ("newFiles", None),
+            Decision::Update if !bring => ("updated", None),
+            Decision::Conflict if !bring => {
+                let copy = conflict
+                    .candidates()
+                    .find_map(|(name, copy)| match target::read(dir.as_ref(), &name) {
+                        Ok(current) if conflict.acceptable(&copy, current) => Some(Ok(copy)),
+                        Ok(_) => None,
+                        Err(error) => Some(Err(io_error(error))),
+                    })
+                    .expect("there are always more suffixes")?;
+                ("conflicts", Some(copy))
+            }
+            Decision::New | Decision::Update | Decision::Conflict => {
+                let dir = match dir {
+                    Some(dir) => dir,
+                    None => root
+                        .parent(parent, true)
+                        .map_err(unsafe_path)?
+                        .expect("created parent"),
+                };
+                install(
+                    root,
+                    &dir,
+                    conflict,
+                    decision,
+                    current,
+                    item,
+                    &mut reader,
+                    source,
+                )?
+            }
+        };
+        if let Some(copy) = &copy {
+            reserved.insert(path_key(copy));
+        }
+        if bring && list != "keptLocal" {
+            if let Some(copy) = &copy {
+                baseline.copies.insert(copy.clone(), item.digest);
+            } else {
+                baseline.digest = Some(item.digest);
+            }
+            store
+                .record_project_file(record, path, baseline)
+                .map_err(crate::store_error)?;
+        }
+        report.push(list, path, copy.as_deref());
+    }
+    for (path, baseline) in baselines {
+        if baseline.digest.is_some() && !files.contains_key(&path) {
+            report.push("removedOnSource", &path, None);
+        }
+    }
+    if bring {
+        source.check_pin(record.generation)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install(
+    root: &Root,
+    dir: &target::Directory,
+    conflict: Conflict<'_>,
+    decision: Decision,
+    current: Local,
+    item: &Item,
+    reader: &mut FileItemReader,
+    source: &dyn ChunkSource,
+) -> Result<(&'static str, Option<String>), Error> {
+    let mut temp = if decision != Decision::Conflict {
+        let (temp, file) = Temp::create(dir).map_err(io_error)?;
+        verified_copy(reader, source, item, file)?;
+        #[cfg(test)]
+        BEFORE_INSTALL.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook();
+            }
+        });
+        if !root
+            .still_named(conflict.parent, dir)
+            .map_err(unsafe_path)?
+        {
+            return Err(unsafe_path(io::Error::other("parent was replaced")));
+        }
+        if dir.read(conflict.name).map_err(io_error)? == current {
+            temp.install(conflict.name).map_err(io_error)?;
+            after_rename()?;
+            return Ok((
+                if decision == Decision::New {
+                    "newFiles"
+                } else {
+                    "updated"
+                },
+                None,
+            ));
+        }
+        Some(temp)
+    } else {
+        None
+    };
+    for (name, copy) in conflict.candidates() {
+        let preimage = dir.read(&name).map_err(io_error)?;
+        if !conflict.acceptable(&copy, preimage) {
+            continue;
+        }
+        if preimage == Local::File(item.digest) {
+            // The owned copy already contains these bytes.
+            return Ok(("conflicts", Some(copy)));
+        }
+        if temp.is_none() {
+            let (new, file) = Temp::create(dir).map_err(io_error)?;
+            verified_copy(reader, source, item, file)?;
+            temp = Some(new);
+        }
+        if !root
+            .still_named(conflict.parent, dir)
+            .map_err(unsafe_path)?
+        {
+            return Err(unsafe_path(io::Error::other("parent was replaced")));
+        }
+        if dir.read(&name).map_err(io_error)? != preimage {
+            continue;
+        }
+        temp.expect("prepared conflict file")
+            .install(&name)
+            .map_err(io_error)?;
+        after_rename()?;
+        return Ok(("conflicts", Some(copy)));
+    }
+    unreachable!("suffixes are unbounded")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::{
+        commit::{DataRef, ObjRef},
+        envelope::ObjectType,
+    };
+    use std::{fs, path::PathBuf};
+
+    struct Fixture {
+        home: PathBuf,
+        target: PathBuf,
+        store: EngramStore,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (home, state) = crate::test_support::ceremony_test_state();
+            let target = home.join("project");
+            fs::create_dir(&target).unwrap();
+            Self {
+                home,
+                target,
+                store: state.store.unwrap(),
+            }
+        }
+
+        fn merge(
+            &self,
+            files: &[(&str, &str)],
+            bring: bool,
+            fail: Option<&str>,
+            params: Value,
+        ) -> Result<Value, Error> {
+            let mut chunks = Chunks {
+                objects: BTreeMap::new(),
+                fail: fail.map(|bytes| *blake3::hash(bytes.as_bytes()).as_bytes()),
+            };
+            let items = files
+                .iter()
+                .map(|(path, bytes)| {
+                    let digest = *blake3::hash(bytes.as_bytes()).as_bytes();
+                    let object_id = digest[..16].try_into().unwrap();
+                    let raw_len = bytes.len() as u64;
+                    chunks.objects.insert(object_id, bytes.as_bytes().to_vec());
+                    Item {
+                        path: (*path).into(),
+                        kind: ItemKind::File,
+                        mode: 0o755,
+                        digest,
+                        raw_len,
+                        data: vec![DataRef::Whole {
+                            obj: ObjRef {
+                                object_id,
+                                digest,
+                                raw_len,
+                                key_epoch: 0,
+                                encoding_id: 0,
+                                wire_len: 1,
+                                wire_b3: [0; 32],
+                            },
+                        }],
+                        symlink_target: String::new(),
+                    }
+                })
+                .collect();
+            let entry = Entry {
+                items,
+                ..crate::test_support::restore_test_entry("repo/2f6f74686572/tree/2e", [0; 16])
+            };
+            let record = ProjectFileSource {
+                target_root: self.target.to_string_lossy().into(),
+                project_id: "project".into(),
+                computer: [3; 16],
+                machine: None,
+                name: Some("Other PC".into()),
+                path: "/other".into(),
+                generation: 1,
+                brought_at_ms: 100,
+                outcome: Value::Null,
+            };
+            let root = Root::open(&self.target).unwrap();
+            let mut report = Report::with_page(Page::parse(&params).unwrap());
+            run(
+                &root,
+                &self.store,
+                &record,
+                vec![entry],
+                &chunks,
+                bring,
+                &mut report,
+            )?;
+            Ok(report.reply(1))
+        }
+
+        fn bring(&self, files: &[(&str, &str)]) -> Value {
+            self.merge(files, true, None, json!({})).unwrap()
+        }
+
+        fn put(&self, name: &str, data: &str) {
+            fs::write(self.target.join(name), data).unwrap();
+        }
+        fn get(&self, name: &str) -> String {
+            fs::read_to_string(self.target.join(name)).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.home);
+        }
+    }
+
+    struct Chunks {
+        objects: BTreeMap<[u8; 16], Vec<u8>>,
+        fail: Option<[u8; 32]>,
+    }
+
+    impl ChunkSource for Chunks {
+        fn fetch(&self, object: &ObjRef, _: ObjectType) -> Result<Vec<u8>, RestoreError> {
+            if self.fail == Some(object.digest) {
+                return Err(RestoreError::ValidationFailed(
+                    "interrupted between files".into(),
+                ));
+            }
+            Ok(self.objects[&object.object_id].clone())
+        }
+    }
+
+    impl MergeSource for Chunks {
+        fn check_pin(&self, _rank: u64) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn project_files_merge_obeys_rules_in_order_and_replaces_its_own_copies() {
+        let f = Fixture::new();
+        f.put("already", "same");
+        f.put("never", "mine");
+        f.put("never.from-Other PC", "not our copy");
+        let first = f.bring(&[
+            ("already", "same"),
+            ("never", "theirs"),
+            ("deleted", "old"),
+            ("edited", "old"),
+            ("replaced", "old"),
+            ("gone", "old"),
+            ("edited-same", "old"),
+            ("missing", "old"),
+        ]);
+        assert_eq!(first["unchanged"], json!(["already"]));
+        assert_eq!(first["newFilesCount"], 6);
+        assert_eq!(
+            first["conflicts"],
+            json!([{"path":"never","copy":"never.from-Other PC-2"}])
+        );
+        assert_eq!(f.get("never.from-Other PC"), "not our copy");
+        fs::remove_file(f.target.join("deleted")).unwrap();
+        fs::remove_file(f.target.join("missing")).unwrap();
+        f.put("edited", "my edit");
+        f.put("edited-same", "my other edit");
+        let second = f.bring(&[
+            ("already", "same"),
+            ("never", "new source"),
+            ("deleted", "old"),
+            ("edited", "new source"),
+            ("replaced", "new source"),
+            ("edited-same", "old"),
+            ("missing", "new source"),
+        ]);
+        assert_eq!(second["keptLocal"], json!(["deleted", "edited-same"]));
+        assert_eq!(second["updated"], json!(["replaced"]));
+        assert_eq!(second["removedOnSource"], json!(["gone"]));
+        assert_eq!(
+            second["conflicts"],
+            json!([
+                {"path":"edited","copy":"edited.from-Other PC"},
+                {"path":"missing","copy":"missing.from-Other PC"},
+                {"path":"never","copy":"never.from-Other PC-2"}
+            ])
+        );
+        assert_eq!(f.get("edited"), "my edit");
+        assert_eq!(f.get("edited.from-Other PC"), "new source");
+        assert_eq!(f.get("never.from-Other PC-2"), "new source");
+        assert_eq!(f.get("gone"), "old");
+        assert_eq!(f.get("replaced"), "new source");
+        assert!(!f.target.join("deleted").exists());
+        assert!(!f.target.join("missing").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                fs::metadata(f.target.join("replaced"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o100,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn project_files_can_retry_after_rename_or_between_files() {
+        for conflict in [false, true] {
+            let f = Fixture::new();
+            if conflict {
+                f.put("a", "mine");
+            }
+            AFTER_RENAME.set(true);
+            let inputs = [("a", "incoming"), ("b", "later")];
+            let error = f.merge(&inputs, true, None, json!({})).unwrap_err();
+            assert_eq!(error.0, "interrupted");
+            assert!(!f.target.join("b").exists());
+            assert!(f
+                .store
+                .project_file_baselines(f.target.to_str().unwrap())
+                .unwrap()
+                .is_empty());
+            let report = f.bring(&inputs);
+            if conflict {
+                assert_eq!(f.get("a"), "mine");
+                assert_eq!(f.get("a.from-Other PC"), "incoming");
+                assert_eq!(f.get("a.from-Other PC-2"), "incoming");
+                assert_eq!(report["conflicts"][0]["copy"], "a.from-Other PC-2");
+                assert_eq!(report["conflictsCount"], 1);
+            } else {
+                assert_eq!(f.get("a"), "incoming");
+                assert_eq!(report["unchanged"], json!(["a"]));
+            }
+            assert_eq!(f.get("b"), "later");
+        }
+
+        let f = Fixture::new();
+        let inputs = [("a", "complete"), ("b", "later")];
+        assert!(f.merge(&inputs, true, Some("later"), json!({})).is_err());
+        assert_eq!(f.get("a"), "complete");
+        assert!(!f.target.join("b").exists());
+        assert_eq!(
+            fs::read_dir(&f.target).unwrap().count(),
+            1,
+            "no partial or temporary file survives a failed read"
+        );
+        assert_eq!(f.bring(&inputs)["newFiles"], json!(["b"]));
+    }
+
+    #[test]
+    fn project_files_never_adopts_an_identical_unowned_conflict_copy() {
+        let f = Fixture::new();
+        f.put("a", "mine");
+        f.put("a.from-Other PC", "incoming");
+        assert_eq!(
+            f.bring(&[("a", "incoming")])["conflicts"][0]["copy"],
+            "a.from-Other PC-2"
+        );
+        f.bring(&[("a", "next")]);
+        assert_eq!(f.get("a.from-Other PC"), "incoming");
+        assert_eq!(f.get("a.from-Other PC-2"), "next");
+    }
+
+    #[test]
+    fn project_files_checks_the_live_file_after_streaming_before_install() {
+        let f = Fixture::new();
+        f.bring(&[("a", "baseline")]);
+        let live = f.target.join("a");
+        BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || fs::write(live, "late edit").unwrap()))
+        });
+        let report = f.bring(&[("a", "incoming")]);
+        assert_eq!(report["updatedCount"], 0);
+        assert_eq!(report["conflictsCount"], 1);
+        assert_eq!(f.get("a"), "late edit");
+        assert_eq!(f.get("a.from-Other PC"), "incoming");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_files_refuses_a_directory_symlink_without_writing_through_it() {
+        let f = Fixture::new();
+        let outside = f.home.join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, f.target.join("linked")).unwrap();
+        let error = f
+            .merge(&[("linked/nested/file", "private")], true, None, json!({}))
+            .unwrap_err();
+        assert_eq!(error.0, "restore_target_unsafe");
+        assert!(fs::read_dir(outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn project_files_paged_preview_sorts_and_reports_next_without_writing() {
+        let f = Fixture::new();
+        let inputs = [
+            ("third", "incoming"),
+            ("first", "incoming"),
+            ("second", "incoming"),
+        ];
+        let first = f
+            .merge(
+                &inputs,
+                false,
+                Some("incoming"),
+                json!({"list":"newFiles","limit":2}),
+            )
+            .unwrap();
+        assert_eq!(
+            first,
+            json!({"generation":1,"newFiles":["first","second"],"next":"second"})
+        );
+        let last = f
+            .merge(
+                &inputs,
+                false,
+                Some("incoming"),
+                json!({"list":"newFiles","limit":2,"after":first["next"]}),
+            )
+            .unwrap();
+        assert_eq!(
+            last,
+            json!({"generation":1,"newFiles":["third"],"next":null})
+        );
+        assert!(fs::read_dir(&f.target).unwrap().next().is_none());
+        assert!(f
+            .store
+            .project_file_baselines(f.target.to_str().unwrap())
+            .unwrap()
+            .is_empty());
+    }
+}

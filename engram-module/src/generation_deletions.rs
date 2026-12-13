@@ -24,6 +24,21 @@ fn deleted_ranks(chain: &[ControlRecord], device: Id) -> impl Iterator<Item = (u
 pub(crate) struct ReadChain(Vec<ControlRecord>);
 
 impl ReadChain {
+    fn from_wires(ks: &Keystore, wires: &[Vec<u8>]) -> Result<Self, ReadError> {
+        let chain = crate::decode_verified_chain(wires)?;
+        let hashes: Vec<_> = chain.iter().map(record_hash).collect();
+        crate::check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
+        Ok(Self(chain))
+    }
+
+    /// Fetch history without applying its deletion records to local generations.
+    pub(crate) fn read(ks: &Keystore, target: &CloudTarget) -> Result<Self, ReadError> {
+        let wires = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(cloud_read_error)?;
+        Self::from_wires(ks, &wires)
+    }
+
     pub(crate) fn manifest_verifier(&self) -> Result<crate::ManifestVerifier, ReadError> {
         crate::manifest_verifier(&self.0)
     }
@@ -175,17 +190,15 @@ impl EngramState {
                 return Ok(None);
             }
         };
-        let chain = crate::decode_verified_chain(&wires)?;
-        let hashes: Vec<_> = chain.iter().map(record_hash).collect();
-        crate::check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
-        let own: Vec<_> = deleted_ranks(&chain, ks.device_pseudonym).collect();
+        let chain = ReadChain::from_wires(ks, &wires)?;
+        let own: Vec<_> = deleted_ranks(&chain.0, ks.device_pseudonym).collect();
         if !own.is_empty() {
             if let Err(error) = self.forget_deleted_ranks(ks.account_id, ks.device_pseudonym, &own)
             {
                 eprintln!("engram: could not clean up deleted restore points: {error:?}");
             }
         }
-        Ok(Some(ReadChain(chain)))
+        Ok(Some(chain))
     }
 
     pub(crate) fn sync_cleanup(&self) -> Option<SyncCleanup> {
