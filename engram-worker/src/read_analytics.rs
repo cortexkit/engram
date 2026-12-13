@@ -78,11 +78,12 @@ fn query_sql(start: i64) -> String {
     let start_seconds = start / 1000;
     let end_seconds = (start + HOUR_MS) / 1000;
     // Every point, including a legacy read, represents one request and one
-    // Class B operation. Only PUT points carry additions in double3/double4.
+    // Class B operation. Only PUT points carry additions in double3/double4;
+    // a read point never writes them, so they read as zero without a branch.
     format!(
         "SELECT index1 AS account, SUM(_sample_interval) AS requests, \
-         SUM(_sample_interval * if(blob1 = 'put', double3, 0)) AS class_a, \
-         SUM(_sample_interval * (1 + if(blob1 = 'put', double4, 0))) AS class_b FROM engram_reads \
+         SUM(_sample_interval * double3) AS class_a, \
+         SUM(_sample_interval * (1 + double4)) AS class_b FROM engram_reads \
          WHERE timestamp >= toDateTime({start_seconds}, 'UTC') \
          AND timestamp < toDateTime({end_seconds}, 'UTC') GROUP BY account FORMAT JSON"
     )
@@ -206,10 +207,14 @@ impl SqlCount {
 async fn query_api(endpoint: String, token: String, sql: String) -> Result<SqlReply> {
     let request = sql_request(&endpoint, &token, sql)?;
     let mut response = Fetch::Request(request).send().await?;
-    if response.status_code() != 200 {
+    let status = response.status_code();
+    if status != 200 {
+        // The refusal body names the failing clause; keep a bounded copy so a
+        // rejected query can be diagnosed from the Worker log alone.
+        let body = response.text().await.unwrap_or_default();
+        let body: String = body.chars().take(500).collect();
         return Err(Error::RustError(format!(
-            "Analytics Engine SQL returned {}",
-            response.status_code()
+            "Analytics Engine SQL returned {status}: {body}"
         )));
     }
     response.json().await
@@ -280,8 +285,8 @@ mod tests {
                 sql,
                 format!(
                     "SELECT index1 AS account, SUM(_sample_interval) AS requests, \
-                SUM(_sample_interval * if(blob1 = 'put', double3, 0)) AS class_a, \
-                SUM(_sample_interval * (1 + if(blob1 = 'put', double4, 0))) AS class_b FROM engram_reads \
+                SUM(_sample_interval * double3) AS class_a, \
+                SUM(_sample_interval * (1 + double4)) AS class_b FROM engram_reads \
                 WHERE timestamp >= toDateTime({}, 'UTC') AND timestamp < toDateTime({end}, 'UTC') \
                 GROUP BY account FORMAT JSON",
                     end - 3600
