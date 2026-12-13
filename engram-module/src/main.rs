@@ -839,20 +839,25 @@ pub(crate) async fn handle_frame(
             // Classify module callers before spawning: a following route close
             // removes the binding, but must not turn queued module work into
             // an unbound operator request in the management handler.
-            let module_management = !session_route
-                && state
+            let management_binding = if session_route {
+                None
+            } else {
+                state
                     .management_routes
                     .lock()
                     .unwrap()
                     .get(&frame.header.channel)
-                    .is_some_and(|binding| {
-                        binding.epoch != frame.header.epoch
-                            || binding.scoped
-                            || matches!(
-                                binding.principal,
-                                Some(subc_protocol::Principal::Reserved { .. })
-                            )
-                    });
+                    .cloned()
+            };
+            let module_management = management_binding.is_some_and(|binding| {
+                let restricted = binding.epoch != frame.header.epoch
+                    || binding.scoped
+                    || matches!(
+                        binding.principal,
+                        Some(subc_protocol::Principal::Reserved { .. })
+                    );
+                restricted && !management::paired_project_request(&binding, &frame)
+            });
             if module_management {
                 send_route_error(
                     &writer,
@@ -1068,6 +1073,17 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     .expect("the static display name is valid")
     .module_name(Some("Engram".into()))
     .expect("the static module name is valid")
+    .hosts_third_party_code(false)
+    .provider_declarations(Some(std::collections::BTreeMap::from([(
+        "callosum".into(),
+        json!({"version": 1, "phone_operations": [{
+            "surface": "management",
+            "name": capture::project::OPERATION,
+            "audience": ["app"],
+            "title": "Back up project folder",
+            "description": "Back up this project's folders on this computer now.",
+        }]}).as_object().expect("static Callosum declaration is an object").clone(),
+    )])))
     .provides(vec![ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
         transport: subc_protocol::manifest::InternalTransport::Bulk,
@@ -1192,6 +1208,11 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: BACKUP_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Capture a new generation from the fleet catalog and publish it.".to_string()),
+                },
+                ManagementOperation {
+                    name: capture::project::OPERATION.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Back up this project's folders on this computer now.".into()),
                 },
                 ManagementOperation {
                     name: BACKUP_PUBLISH_OP.to_string(),
@@ -1402,6 +1423,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
             BIND_NO_PROJECT_CAPABILITY.to_string(),
             "engram-hub-cuts/v1".to_string(),
             subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
+            subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
         ],
         requires: Vec::new(),
         must_never_reach: Vec::new(),

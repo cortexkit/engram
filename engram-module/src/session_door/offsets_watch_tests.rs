@@ -14,7 +14,7 @@ fn request(id: [u8; 16], corr: u64) -> Frame {
 }
 
 fn bind(state: &EngramState, principal: Option<Principal>, scoped: bool) {
-    state.management_routes.lock().unwrap().insert(10, Binding { epoch: 2, principal, scoped, operator_app: None });
+    state.management_routes.lock().unwrap().insert(10, Binding { epoch: 2, principal, scoped, operator_app: None, paired_desktop: false });
 }
 
 async fn next(rx: &mut mpsc::Receiver<Frame>) -> Frame {

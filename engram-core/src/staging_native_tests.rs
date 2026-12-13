@@ -95,6 +95,18 @@ fn filetree_open_skips_swapped_fifo_without_a_writer() {
 }
 
 #[test]
+fn empty_filetree_path_is_refused_for_a_module_entry() {
+    let base = tempdir();
+    let mut plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+    plan.include[0].rel_path.clear();
+    assert!(matches!(
+        CaptureRoots::data(&base).filetree_pack_reserves(&plan),
+        Err(StageError::InvalidItemPath(path)) if path.as_os_str().is_empty()
+    ));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn three_level_capture_reservation_and_manifest_use_protocol_components() {
     let base = tempdir();
     let source = base.join("source");

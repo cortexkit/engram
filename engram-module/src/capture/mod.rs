@@ -1,6 +1,7 @@
 pub(crate) mod dedup;
 pub(crate) mod manifest;
 pub(crate) mod page_maps;
+pub(crate) mod project;
 pub(crate) mod run;
 pub(crate) mod scheduler;
 

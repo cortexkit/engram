@@ -1,0 +1,204 @@
+use crate::backup_app::{
+    jobs,
+    request_keys::{Answer, Refusal, RequestKey, Scope},
+};
+use crate::{capture_environment_token, hex_bytes, hex_decode, repos, EngramState};
+use engram_core::staging::{FiletreeStatus, StagedItem};
+use engram_store::{CaptureCaller, GenerationCaptureSkip};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+pub(crate) const OPERATION: &str = "backup.project_run";
+
+#[derive(Clone, Copy)]
+pub(super) struct ProjectCapture<'a> {
+    pub id: &'a str,
+    pub account: [u8; 16],
+}
+
+pub(crate) async fn handle(state: &Arc<EngramState>, mut params: Value) -> Answer {
+    let request = RequestKey::parse(OPERATION, &mut params)?;
+    let scope = jobs::blocking(state, |state| {
+        state
+            .enrollment_checked()?
+            .filter(|ks| ks.is_cloud_enrollment() && !ks.cloud_purged)
+            .ok_or_else(|| {
+                Refusal::new(
+                    "not_enrolled",
+                    "This computer is not enrolled in cloud backup.",
+                )
+            })?;
+        Scope::read(state)
+    })
+    .await??;
+    let locked = state
+        .backup_request_keys
+        .gate(scope.account, &request)
+        .lock_owned()
+        .await;
+    jobs::blocking(state, move |state| {
+        // Keep the key serialized even if the client drops the request while
+        // the blocking capture is still running.
+        let _locked = locked;
+        if let Some(answer) = request.replay(&scope)? {
+            return answer;
+        }
+        let result = run(state, &params, scope.account);
+        if result.as_ref().is_err_and(|error| error.code == "busy") {
+            return result;
+        }
+        // An external publication cannot join this SQLite write. If the
+        // daemon dies after publish but before recording the reply, retry
+        // may make another complete restore point.
+        request.commit(&scope, |_, _| Ok(result))
+    })
+    .await?
+}
+
+fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
+    let id = params["projectId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| Refusal::new("invalid_request", "projectId must be a nonempty string"))?;
+    // The request selects a project, not the capture mode, source, or cloud
+    // destination. The pipeline reads the computer's own settings.
+    let capture_params = json!({});
+    let environment = capture_environment_token(state, &capture_params);
+    state
+        .backup_run_selected(
+            &capture_params,
+            CaptureCaller::Management,
+            environment,
+            Some(ProjectCapture { id, account }),
+        )
+        .map(|mut reply| {
+            reply
+                .as_object_mut()
+                .expect("project reply is an object")
+                .remove("published");
+            reply
+        })
+        .map_err(|(code, message)| match code.as_str() {
+            "busy" => Refusal {
+                code,
+                detail: json!({"message": message, "retryable": true}),
+            },
+            "not_enrolled" | "project_not_here" | "nothing_listed" | "unavailable" => {
+                Refusal::new(code, message)
+            }
+            _ => Refusal::new("unavailable", format!("{code}: {message}")),
+        })
+}
+
+impl EngramState {
+    pub(super) fn discover_project(&self, id: &str) -> Result<repos::Discovery, (String, String)> {
+        let roots = repos::enumerate_project(&self.connection_file_path, id).map_err(
+            |(cause, reason)| {
+                (
+                    "unavailable".into(),
+                    format!("{}: {reason}", cause.as_str()),
+                )
+            },
+        )?;
+        if roots.is_empty() {
+            return Err((
+                "project_not_here".into(),
+                "No folder for this project is bound on this computer.".into(),
+            ));
+        }
+        let discovery = repos::discover(Ok(roots));
+        if discovery.plan.include.is_empty() {
+            if discovery.roots.len() == discovery.unlisted_git_roots.len() {
+                return Err((
+                    "nothing_listed".into(),
+                    "No project folder has a tracked .engram list.".into(),
+                ));
+            }
+            return Err((
+                "unavailable".into(),
+                format!(
+                    "No listed project paths can be captured: {:?}",
+                    discovery.skips
+                ),
+            ));
+        }
+        Ok(discovery)
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Folder {
+    path: PathBuf,
+    files: usize,
+    bytes: u64,
+    skipped: Vec<Skipped>,
+}
+
+#[derive(Serialize)]
+struct Skipped {
+    path: PathBuf,
+    reason: String,
+}
+
+pub(super) fn folder_report(
+    roots: &[PathBuf],
+    unlisted_git: &[PathBuf],
+    entries: &BTreeMap<String, Vec<StagedItem>>,
+    filetrees: &BTreeMap<String, FiletreeStatus>,
+    skips: &[GenerationCaptureSkip],
+) -> Vec<Folder> {
+    let mut folders = roots
+        .iter()
+        .map(|root| Folder {
+            path: root.to_string_lossy().as_ref().into(),
+            files: 0,
+            bytes: 0,
+            skipped: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let indices = roots
+        .iter()
+        .enumerate()
+        .map(|(i, root)| (hex_bytes(root.to_string_lossy().as_bytes()), i))
+        .collect::<BTreeMap<_, _>>();
+    let index = |id: &str| {
+        let (root, path) = id.strip_prefix("repo/")?.split_once('/')?;
+        let relative =
+            hex_decode(path.split_once('/')?.1).and_then(|bytes| String::from_utf8(bytes).ok());
+        Some((*indices.get(root)?, relative))
+    };
+    // A carried object is not newly captured even though it remains in the
+    // generation. Only a filetree that survived budgeting has a run status.
+    for id in filetrees.keys() {
+        if let Some((i, _)) = index(id) {
+            let items = &entries[id];
+            folders[i].files += items.len();
+            folders[i].bytes += items.iter().map(|item| item.raw_len).sum::<u64>();
+        }
+    }
+    for skip in skips {
+        if let Some((i, relative)) = index(&skip.entry_id) {
+            let mut path = folders[i].path.clone();
+            if let Some(relative) =
+                relative.filter(|relative| !relative.is_empty() && relative != ".")
+            {
+                path.push(relative);
+            }
+            folders[i].skipped.push(Skipped {
+                path,
+                reason: skip.reason.clone(),
+            });
+        }
+    }
+    for root in unlisted_git {
+        let i = indices[&hex_bytes(root.to_string_lossy().as_bytes())];
+        if folders[i].skipped.is_empty() {
+            folders[i].skipped.push(Skipped {
+                path: root.join(".engram"),
+                reason: "No tracked .engram list.".into(),
+            });
+        }
+    }
+    folders
+}

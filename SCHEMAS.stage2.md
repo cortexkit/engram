@@ -754,6 +754,33 @@ action result.
   omitted. For a known summary, `state` is `up_to_date` if the last backup
   is under 36 hours old, otherwise `behind` (including no backup).
 
+### Backing up a project's folders now
+
+**`backup.project_run {projectId, requestKey}`** is a mutation for the trusted
+local desktop app or a paired desktop app routed by Connected Devices. It does
+not prompt for operator confirmation. It reads only this computer's bound
+folders for the project, publishes one restore point, and carries every entry
+outside those folders forward from this computer's newest published generation.
+Git checkouts still require a tracked `.engram` list. A folder outside Git uses
+its `.engram` list if present and otherwise backs up the whole folder.
+
+The reply is `{computer: {id, name}, generation, folders: [{path, files, bytes,
+skipped: [{path, reason}]}]}`. The computer id matches `backup.computers`;
+its name is `null` if unknown. Counts describe the files captured now and
+their original byte lengths. Skip paths name the declared capture path; the
+reason identifies skipped descendants when applicable. Repeating a recorded
+`requestKey` with the same parameters returns the same outcome, including the
+original generation. Different parameters refuse `request_key_reused`.
+
+| Refusal | Meaning |
+| --- | --- |
+| `not_enrolled` | This computer has no cloud backup account. |
+| `project_not_here` | This computer has no bound folder for the project. |
+| `nothing_listed` | All bound folders are Git checkouts without tracked `.engram` lists. |
+| `busy` | Another run holds the capture/publish slot. Retry with the same key. |
+| `unavailable` | Discovery, capture, or publication could not complete. |
+| `operator_carrier_required` | The route is not an admitted desktop app. |
+
 ### Changing the quota
 
 **`engram.quota_set {quotaBytes}`** sets the account's data quota. A raise or

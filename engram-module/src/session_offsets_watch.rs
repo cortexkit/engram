@@ -14,6 +14,7 @@ pub(crate) struct Binding {
     pub principal: Option<Principal>,
     pub scoped: bool,
     pub operator_app: Option<subc_protocol::peer::OperatorApp>,
+    pub paired_desktop: bool,
 }
 
 type Key = (u16, u32, u64);

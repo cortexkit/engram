@@ -124,6 +124,9 @@ fn choose_exact_omission(
             groups.entry(group).or_default().push(entry);
         }
     }
+    // Keep each checkout's group intact for the piece calculation. A partial
+    // group would miscount pieces shared with a protected entry.
+    groups.retain(|_, entries| entries.iter().all(|entry| budget.may_omit(&entry.entry_id)));
     if groups.is_empty() {
         return Ok(None);
     }

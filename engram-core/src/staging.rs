@@ -27,8 +27,9 @@ mod journal_codec;
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
 use filetree_walk::{
-    bounded_path_report, check_workspace_root_kind, filetree_source_root, is_engram_settings,
-    non_regular_skip_reason, read_open_file, walk_files_pruning, FiletreeSource, SealRead,
+    bounded_path_report, check_workspace_root_kind, declared_filetree_basename, filetree_item_path,
+    filetree_source_root, is_engram_settings, non_regular_skip_reason, read_open_file,
+    walk_files_pruning, FiletreeSource, SealRead,
 };
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
@@ -1485,7 +1486,7 @@ impl Staging<'_> {
         {
             match entry.mechanism {
                 CaptureMechanism::Filetree => {
-                    let declared_basename = declared_filetree_basename(&entry.rel_path)?;
+                    let declared_basename = declared_filetree_basename(entry)?;
                     let base = roots.resolve(entry.root)?;
                     let root = filetree_source_root(base, &entry.rel_path)?;
                     let is_settings = is_engram_settings(plan, entry);
@@ -1511,14 +1512,18 @@ impl Staging<'_> {
                         journal.record_skip(
                             entry.entry_id.clone(),
                             CaptureSkipCause::NonRegularFilesystemEntry,
-                            non_regular_skip_reason(&root, &declared_basename, &walked.non_regular),
+                            non_regular_skip_reason(
+                                &root,
+                                declared_basename.as_deref(),
+                                &walked.non_regular,
+                            ),
                         );
                     }
                     let mut candidates = Vec::new();
                     let mut omitted = 0usize;
                     let mut evidence = String::new();
                     for file in walked.regular.into_iter().chain(walked.unrepresentable) {
-                        let path = filetree_item_path(&root, &file, &declared_basename);
+                        let path = filetree_item_path(&root, &file, declared_basename.as_deref());
                         match path.filter(|path| crate::restore::validate_restore_path(path)) {
                             Some(path) => candidates.push((file, path)),
                             None => {
@@ -1562,7 +1567,7 @@ impl Staging<'_> {
                             CaptureSkipCause::FiletreeOpenRefused,
                             bounded_path_report(
                                 "could not open these paths without following links or reading special files: ",
-                                &root, &declared_basename, &walked.refused,
+                                &root, declared_basename.as_deref(), &walked.refused,
                             ),
                         );
                     }
@@ -2787,25 +2792,6 @@ fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf,
         }
     }
     Ok(root)
-}
-
-fn declared_filetree_basename(declared_rel_path: &Path) -> Result<String, StageError> {
-    let basename = declared_rel_path
-        .file_name()
-        .and_then(|name| crate::native_paths::protocol_path(Path::new(name)))
-        .ok_or_else(|| StageError::InvalidItemPath(declared_rel_path.to_path_buf()))?;
-    if !crate::restore::validate_restore_path(&basename) {
-        return Err(StageError::InvalidItemPath(declared_rel_path.to_path_buf()));
-    }
-    Ok(basename)
-}
-
-fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Option<String> {
-    if file == root {
-        Some(declared_basename.to_owned())
-    } else {
-        crate::native_paths::protocol_path(file.strip_prefix(root).ok()?)
-    }
 }
 
 /// Lets a test change the tree between the hash pass and the sealing pass,
@@ -5489,7 +5475,7 @@ mod regression_tests {
             Ok(()) => true,
             Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
                 eprintln!("non-UTF-8 filesystem fixture skipped: filesystem rejects illegal byte sequences; checking native path conversion directly");
-                assert!(filetree_item_path(&root.join("tree"), &invalid, "tree").is_none());
+                assert!(filetree_item_path(&root.join("tree"), &invalid, Some("tree")).is_none());
                 false
             }
             Err(error) => panic!("creating invalid-name fixture: {error}"),

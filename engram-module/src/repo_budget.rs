@@ -74,6 +74,9 @@ pub(crate) struct RepoBudget {
     /// no figure has no copy to carry. Read once per run and kept across
     /// attempts.
     pub carry_objects: Option<BTreeMap<String, u64>>,
+    /// Entries outside a targeted capture are mandatory, not candidates for
+    /// repo eviction. The new restore point must still contain them unchanged.
+    pub(crate) protected_entries: BTreeSet<String>,
     pub changed: bool,
     replan: Option<String>,
     /// Diagnostics of omissions made in place, without a restart, written by
@@ -119,6 +122,10 @@ struct Omissions {
 }
 
 impl RepoBudget {
+    pub(crate) fn may_omit(&self, id: &str) -> bool {
+        id.starts_with("repo/") && !self.protected_entries.contains(id)
+    }
+
     pub(crate) fn record_exact_omission(&mut self, entries: &[(String, u64)], saving: u64) {
         for (id, support) in entries {
             self.skipped
@@ -193,7 +200,7 @@ impl RepoBudget {
         error: &GenerationClosureOverCap,
     ) -> Omissions {
         let repos = projection.iter().filter(|(id, objects)| {
-            id.starts_with("repo/")
+            self.may_omit(id)
                 && **objects > 0
                 && self.skipped.get(*id).is_none_or(|(_, carry)| *carry)
         });

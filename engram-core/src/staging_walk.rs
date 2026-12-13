@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    declared_filetree_basename, filetree_item_path, refuse_symlink_root, CaptureMechanism,
-    CapturePlan, CaptureRoots, EntryRoot, PageDbClosureNeed, StageError,
+    refuse_symlink_root, CaptureMechanism, CapturePlan, CaptureRoots, EntryRoot, PageDbClosureNeed,
+    StageError,
 };
 
 #[path = "staging_source.rs"]
@@ -78,12 +78,12 @@ impl CaptureRoots<'_> {
             refuse_symlink_root(base, &entry.rel_path)?
         };
         let mut bytes = [0u64; 2];
-        let basename = declared_filetree_basename(&entry.rel_path)?;
+        let basename = declared_filetree_basename(entry)?;
         let prunes = self.filetree_prunes(plan, &root);
         let expected = crate::repo_backup::root_is_file(&entry.entry_id);
         let source = FiletreeSource::open(base)?;
         for file in walk_files_pruning(&source, &root, false, &prunes, expected)?.regular {
-            if !filetree_item_path(&root, &file, &basename)
+            if !filetree_item_path(&root, &file, basename.as_deref())
                 .is_some_and(|path| crate::restore::validate_restore_path(&path))
             {
                 continue;
@@ -139,6 +139,40 @@ pub(super) fn filetree_source_root(base: &Path, rel_path: &Path) -> Result<PathB
     refuse_symlink_root(base, rel_path).map_err(|error| error.at_source(&base.join(rel_path)))
 }
 
+pub(super) fn declared_filetree_basename(
+    entry: &crate::catalog::PlannedEntry,
+) -> Result<Option<String>, StageError> {
+    let declared_rel_path = &entry.rel_path;
+    // A whole-folder repo entry starts at its bound workspace. It cannot be a
+    // single file, so it has no declared basename to use as an item path.
+    if declared_rel_path.as_os_str().is_empty()
+        && matches!(entry.root, EntryRoot::Workspace(_))
+        && crate::repo_backup::root_is_file(&entry.entry_id) == Some(false)
+    {
+        return Ok(None);
+    }
+    let basename = declared_rel_path
+        .file_name()
+        .and_then(|name| crate::native_paths::protocol_path(Path::new(name)))
+        .ok_or_else(|| StageError::InvalidItemPath(declared_rel_path.to_path_buf()))?;
+    if !crate::restore::validate_restore_path(&basename) {
+        return Err(StageError::InvalidItemPath(declared_rel_path.to_path_buf()));
+    }
+    Ok(Some(basename))
+}
+
+pub(super) fn filetree_item_path(
+    root: &Path,
+    file: &Path,
+    declared_basename: Option<&str>,
+) -> Option<String> {
+    if file == root {
+        declared_basename.map(str::to_owned)
+    } else {
+        crate::native_paths::protocol_path(file.strip_prefix(root).ok()?)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct WalkedFiles {
     pub(super) regular: Vec<PathBuf>,
@@ -148,7 +182,11 @@ pub(super) struct WalkedFiles {
     pub(super) refused: Vec<PathBuf>,
 }
 
-pub(super) fn non_regular_skip_reason(root: &Path, basename: &str, paths: &[PathBuf]) -> String {
+pub(super) fn non_regular_skip_reason(
+    root: &Path,
+    basename: Option<&str>,
+    paths: &[PathBuf],
+) -> String {
     bounded_path_report(
         "non-regular filesystem entries have no restorable file content and were skipped: ",
         root,
@@ -160,7 +198,7 @@ pub(super) fn non_regular_skip_reason(root: &Path, basename: &str, paths: &[Path
 pub(super) fn bounded_path_report(
     prefix: &str,
     root: &Path,
-    basename: &str,
+    basename: Option<&str>,
     paths: &[PathBuf],
 ) -> String {
     const LIMIT: usize = 16 * 1024;

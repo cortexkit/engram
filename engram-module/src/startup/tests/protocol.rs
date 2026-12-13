@@ -57,7 +57,8 @@ fn manifest_declares_exact_capabilities() {
             "backup/v1",
             BIND_NO_PROJECT_CAPABILITY,
             "engram-hub-cuts/v1",
-            "operator-app/v1"
+            "operator-app/v1",
+            subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY,
         ])
     );
 }
@@ -67,6 +68,25 @@ fn manifest_declares_module_and_display_names() {
     let wire = serde_json::to_value(manifest("engram")).unwrap();
     assert_eq!(wire["module_name"], json!("Engram"));
     assert_eq!(wire["display_name"], json!("Backup and Restore"));
+}
+
+#[test]
+fn manifest_declares_only_project_run_to_paired_apps() {
+    let wire = serde_json::to_value(manifest("engram")).unwrap();
+    assert_eq!(wire["hosts_third_party_code"], false);
+    assert_eq!(
+        wire["provider_declarations"]["callosum"],
+        json!({
+            "version": 1,
+            "phone_operations": [{
+                "surface": "management",
+                "name": "backup.project_run",
+                "audience": ["app"],
+                "title": "Back up project folder",
+                "description": "Back up this project's folders on this computer now.",
+            }],
+        })
+    );
 }
 
 /// The manifest's provenance must carry only facts this binary can vouch

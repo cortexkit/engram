@@ -1,5 +1,7 @@
+use crate::capture::project;
 use crate::*;
 use subc_protocol::peer::RouteBindPeer;
+use subc_protocol::scope::{FederatedPeerClass, ScopeStamp};
 
 pub(crate) const DEFAULT_MODULE_ID: &str = "engram";
 
@@ -77,6 +79,46 @@ pub(crate) const SESSION_PARK_REPAIR_OP: &str = "session.park_repair";
 pub(crate) const SESSION_FORK_PUBLISH_OP: &str = "session.fork_publish";
 
 pub(crate) const ROOTS_OP: &str = "engram.roots";
+
+fn paired_desktop(
+    principal: Option<&subc_protocol::Principal>,
+    scope: Option<&ScopeStamp>,
+) -> bool {
+    matches!(principal, Some(subc_protocol::Principal::Reserved { module_id, .. }) if module_id == "callosum")
+        && scope
+            .and_then(|scope| scope.attributes.federated.as_ref())
+            .is_some_and(|peer| {
+                peer.peer_class == FederatedPeerClass::App && peer.remote_claim.is_none()
+            })
+}
+
+pub(crate) fn desktop_project_route(binding: &session_offsets_watch::Binding, epoch: u32) -> bool {
+    binding.epoch == epoch
+        && (binding.paired_desktop
+            || (!binding.scoped
+                && !matches!(
+                    binding.principal,
+                    Some(subc_protocol::Principal::Reserved { .. })
+                )
+                && binding
+                    .operator_app
+                    .as_ref()
+                    .is_some_and(|app| app.app == "alfonso-desktop")))
+}
+
+pub(crate) fn paired_project_request(
+    binding: &session_offsets_watch::Binding,
+    frame: &Frame,
+) -> bool {
+    #[derive(Deserialize)]
+    struct MethodOnly {
+        method: String,
+    }
+    binding.paired_desktop
+        && desktop_project_route(binding, frame.header.epoch)
+        && serde_json::from_slice::<MethodOnly>(&frame.body)
+            .is_ok_and(|request| request.method == project::OPERATION)
+}
 
 pub(crate) async fn handle_control_request(
     frame: Frame,
@@ -167,9 +209,10 @@ pub(crate) async fn handle_control_request(
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
                 return send(writer, reply).await;
             }
-            // Operator operations still accept unscoped direct binds. Desktop
-            // archive operations also require the daemon's operator app stamp.
-            let reason = if scope.is_some() {
+            // A paired desktop may bind the management surface, but only
+            // operations that explicitly admit it may execute on that route.
+            let paired_desktop = paired_desktop(principal.as_ref(), scope.as_ref());
+            let reason = if scope.is_some() && !paired_desktop {
                 Some("engram management refuses scoped binds".to_string())
             } else {
                 None
@@ -191,8 +234,6 @@ pub(crate) async fn handle_control_request(
                 return send(writer, refusal).await;
             }
             let peer: RouteBindPeer = serde_json::from_slice(&frame.body).unwrap_or_default();
-            // Reserved callers may bind for offsets watches only. Other
-            // management methods retain their operator-only admission below.
             state.management_routes.lock().unwrap().insert(
                 route_channel,
                 session_offsets_watch::Binding {
@@ -200,6 +241,7 @@ pub(crate) async fn handle_control_request(
                     principal,
                     scoped: scope.is_some(),
                     operator_app: peer.operator_app,
+                    paired_desktop,
                 },
             );
             ModuleControlResponse::RouteBindAck {}
@@ -374,7 +416,7 @@ pub(crate) async fn handle_management_request(
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
-    let (forbidden, trusted_desktop) = {
+    let (forbidden, trusted_desktop, project_desktop) = {
         let routes = state.management_routes.lock().unwrap();
         let binding = routes.get(&channel);
         let forbidden = binding.is_some_and(|binding| {
@@ -388,9 +430,11 @@ pub(crate) async fn handle_management_request(
         let trusted_desktop = binding
             .and_then(|binding| binding.operator_app.as_ref())
             .is_some_and(|app| app.app == "alfonso-desktop");
-        (forbidden, trusted_desktop)
+        let project_desktop = binding.is_some_and(|binding| desktop_project_route(binding, epoch));
+        (forbidden, trusted_desktop, project_desktop)
     };
-    if forbidden {
+    let project_run = request.method == project::OPERATION;
+    if forbidden && !(project_run && project_desktop) {
         return send_route_error(
             writer,
             ver,
@@ -399,6 +443,18 @@ pub(crate) async fn handle_management_request(
             corr,
             "caller_forbidden",
             "management operation requires an operator connection",
+        )
+        .await;
+    }
+    if project_run && !project_desktop {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "operator_carrier_required",
+            "This operation requires a trusted local or paired desktop app.",
         )
         .await;
     }
@@ -446,6 +502,14 @@ pub(crate) async fn handle_management_request(
             | jobs::WATCH
     ) {
         if let Some((code, reason)) = state.recovery_request_refusal() {
+            if project_run {
+                return jobs::refuse(
+                    writer,
+                    &frame,
+                    backup_app::request_keys::Refusal::new("unavailable", reason),
+                )
+                .await;
+            }
             if backup_app_read || job || pause || method == backup_app::watch::WATCH {
                 return jobs::refuse(writer, &frame, (code, reason).into()).await;
             }
@@ -453,6 +517,13 @@ pub(crate) async fn handle_management_request(
         }
     }
 
+    if project_run {
+        let _in_flight = InFlightOp::track(state, corr, &request.method);
+        return match project::handle(state, request.params).await {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(error) => jobs::refuse(writer, &frame, error).await,
+        };
+    }
     if request.method == backup_app::watch::WATCH {
         return backup_app::watch::start(frame, writer, state).await;
     }
@@ -617,6 +688,7 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     BACKUP_BROWSE_OP,
     BACKUP_COMPUTERS_OP,
     BACKUP_RUN_OP,
+    project::OPERATION,
     BACKUP_PUBLISH_OP,
     EXPORT_GENERATION_OP,
     GENERATION_RETIREMENT_BACKFILL_OP,
@@ -772,6 +844,103 @@ pub(crate) fn dispatch_management_op(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod project_desktop_tests {
+    use super::*;
+    use crate::test_support::{
+        desktop_management_bind_frame, management_bind_frame, management_bind_refusal,
+    };
+    use serde_json::Value;
+    use subc_protocol::scope::{FederatedAttributes, RemoteClaim, ScopeAttributes, ScopeKind};
+    use subc_protocol::Principal;
+
+    fn paired_bind(class: FederatedPeerClass, claim: Option<RemoteClaim>) -> Frame {
+        let principal = Principal::Reserved {
+            module_id: "callosum".into(),
+        };
+        let peer =
+            FederatedAttributes::new(class, "fingerprint".into(), "pair".into(), "Desktop".into())
+                .with_remote_claim(claim);
+        let scope = ScopeStamp::new(principal.clone(), "peer-test", 1, ScopeKind::Federated)
+            .with_attributes(ScopeAttributes::default().with_federated(Some(peer)));
+        management_bind_frame(json!(principal), json!(scope))
+    }
+
+    async fn call(
+        tx: &mpsc::Sender<Frame>,
+        rx: &mut mpsc::Receiver<Frame>,
+        state: &Arc<EngramState>,
+        method: &str,
+    ) -> Value {
+        let request = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            9,
+            3,
+            43,
+            serde_json::to_vec(
+                &json!({"method": method, "params": {"projectId": "one", "requestKey": "key"}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        handle_frame(request, tx, state).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply.header.ty, FrameType::Error);
+        serde_json::from_slice(&reply.body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn project_run_admits_only_attested_desktops() {
+        for (binding, expected) in [
+            (desktop_management_bind_frame(), "not_enrolled"),
+            (paired_bind(FederatedPeerClass::App, None), "not_enrolled"),
+            (
+                management_bind_frame(json!({"kind":"direct"}), Value::Null),
+                "operator_carrier_required",
+            ),
+            (
+                management_bind_frame(
+                    json!({"kind":"reserved", "module_id":"callosum"}),
+                    Value::Null,
+                ),
+                "caller_forbidden",
+            ),
+        ] {
+            let state = Arc::new(EngramState::default());
+            let (tx, mut rx) = mpsc::channel(2);
+            handle_frame(binding, &tx, &state).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+            let outcome = call(&tx, &mut rx, &state, project::OPERATION).await;
+            assert_eq!(outcome["code"], expected, "{outcome}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_desktop_does_not_open_other_management_ops() {
+        let state = Arc::new(EngramState::default());
+        let (tx, mut rx) = mpsc::channel(2);
+        handle_frame(paired_bind(FederatedPeerClass::App, None), &tx, &state)
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+        assert_eq!(
+            call(&tx, &mut rx, &state, BACKUP_RUN_OP).await["code"],
+            "caller_forbidden"
+        );
+    }
+
+    #[tokio::test]
+    async fn computer_peers_and_claimed_scopes_cannot_bind_project_management() {
+        management_bind_refusal(paired_bind(FederatedPeerClass::Computer, None)).await;
+        management_bind_refusal(paired_bind(
+            FederatedPeerClass::App,
+            Some(RemoteClaim::agent("remote-agent")),
+        ))
+        .await;
+    }
+}
 
 #[cfg(test)]
 mod operator_admit_tests {

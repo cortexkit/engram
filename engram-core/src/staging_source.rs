@@ -104,6 +104,11 @@ impl<'a> FiletreeSource<'a> {
     }
 
     pub(in super::super) fn kind(&self, path: &Path) -> io::Result<Kind> {
+        if path == self.base {
+            // Recheck the named root, not just the pinned handle: capture
+            // calls this again to detect when the folder has been replaced.
+            return std::fs::symlink_metadata(path).map(|meta| Kind::from_metadata(&meta));
+        }
         self.with_parent(path, platform::Directory::child_kind)
     }
 
@@ -112,6 +117,13 @@ impl<'a> FiletreeSource<'a> {
         path: &Path,
         visit: impl FnMut(&OsStr, &platform::Directory) -> io::Result<()>,
     ) -> io::Result<()> {
+        if path == self.base {
+            #[cfg(unix)]
+            let anchor = &self.anchor;
+            #[cfg(windows)]
+            let anchor = &platform::Directory::open_base(self.base)?;
+            return anchor.visit(visit);
+        }
         self.with_parent(path, |parent, name| {
             parent.open_child_dir(name)?.visit(visit)
         })

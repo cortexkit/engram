@@ -38,6 +38,9 @@ use tokio::{net::TcpStream, process::Command, task::JoinHandle, time::sleep};
 
 use support::*;
 
+#[path = "project_run.rs"]
+mod project_run;
+
 const REGISTRATION_WAIT: Duration = Duration::from_secs(20);
 
 fn engram() -> String {
@@ -310,15 +313,15 @@ fn reply(frame: &Frame, channel: u16, epoch: u32, body: &impl serde::Serialize) 
 }
 
 async fn start_stub_owner(daemon: &TestDaemon) -> StubOwner {
-    start_stub_module(daemon, stub_manifest(), None).await
+    start_stub_module(&daemon.connection_file_path, stub_manifest(), None).await
 }
 
 async fn start_stub_module(
-    daemon: &TestDaemon,
+    connection_file: &std::path::Path,
     manifest: ModuleManifest,
     enumeration: Option<Value>,
 ) -> StubOwner {
-    let mut stream = connect_consumer(&daemon.connection_file_path).await;
+    let mut stream = connect_consumer(connection_file).await;
     let hello = ModuleHelloBody {
         manifest,
         protocol_ver: PROTOCOL_VERSION,
@@ -668,7 +671,7 @@ async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
         {"projectId":"repo", "name":"Repo", "workspaceId":null, "implicit":false, "roots":[root], "rootRecords":[{"root":root, "identity":"bound"}]}
     ], "workspaces":[]});
     let entorhinal = start_stub_module(
-        &daemon,
+        &daemon.connection_file_path,
         stub_manifest_for("entorhinal", &["enumerate"]),
         Some(enumeration),
     )
@@ -728,4 +731,94 @@ async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
     }
     assert_eq!(owner.calls().len(), 4);
     module.stop().await.expect("stop the module");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whole_project_folder_round_trips_to_original_and_target_root() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let handle = SupervisorHandle::new();
+    let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    let root = std::fs::canonicalize(&daemon.temp_dir)
+        .unwrap()
+        .join("plain-project");
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    std::fs::write(root.join("nested/note"), b"whole folder backup").unwrap();
+    let _entorhinal = start_stub_module(
+        &daemon.connection_file_path,
+        stub_manifest_for("entorhinal", &["enumerate"]),
+        Some(json!({"projects": [{"projectId": "plain", "rootRecords": [{"root": root, "identity": "bound"}]}]})),
+    ).await;
+    let module = spawn_supervised(&daemon, &handle, &[]);
+    wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
+    let (mut consumer, route) = enrolled_engram_route(&daemon).await;
+    let capture = project_test_rpc(
+        &mut consumer,
+        route,
+        5,
+        "backup.run",
+        json!({"captureOnly": true}),
+    )
+    .await;
+    assert_eq!(capture["entries"], 1, "{capture}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+    project_test_rpc(
+        &mut consumer,
+        route,
+        6,
+        "restore.run",
+        json!({"generation": capture["generation"], "captureOnly": true}),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(root.join("nested/note")).unwrap(),
+        b"whole folder backup"
+    );
+    let target = daemon.temp_dir.join("alternate");
+    project_test_rpc(
+        &mut consumer,
+        route,
+        7,
+        "restore.run",
+        json!({"generation": capture["generation"], "captureOnly": true, "targetRoot": target}),
+    )
+    .await;
+    let entry = format!("repo/{}/tree/2e", path_hex(&root));
+    let key = engram_core::restore::restore_entry_key(&entry).unwrap();
+    assert_eq!(
+        std::fs::read(target.join(key).join("nested/note")).unwrap(),
+        b"whole folder backup"
+    );
+    module.stop().await.expect("stop the module");
+}
+
+fn path_hex(path: &std::path::Path) -> String {
+    path.to_str()
+        .unwrap()
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+async fn project_test_rpc(
+    stream: &mut TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let frame = route_request_with(
+        stream,
+        route,
+        corr,
+        json!({"method": method, "params": params}),
+        Duration::from_secs(60),
+    )
+    .await;
+    let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.header.ty, FrameType::Response, "{method}: {reply}");
+    reply["result"].clone()
 }

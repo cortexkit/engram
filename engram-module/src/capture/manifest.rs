@@ -143,9 +143,8 @@ pub(crate) fn manifest_object_count(
     Some(manifest_object_count_from_entries(&entries))
 }
 
-/// The last good entries of modules whose descriptor was rejected, and of
-/// portable entries whose source is absent, taken from the generation the new
-/// one builds on.
+/// Entries reused from the generation the new capture builds on, without
+/// opening their source paths.
 #[derive(Default)]
 pub(crate) struct CarriedModules {
     /// The generation the entries were read from; `None` when there was none.
@@ -645,6 +644,45 @@ impl EngramState {
         Ok(carried)
     }
 
+    pub(super) fn carry_forward_other_projects(
+        &self,
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+        published: Option<&engram_store::GenerationRow>,
+        roots: &[PathBuf],
+    ) -> Result<CarriedModules, (String, String)> {
+        let Some(base) =
+            self.carry_base_journal(store, ks, published, &["entries outside the project"])?
+        else {
+            return Ok(CarriedModules::default());
+        };
+        let selected = roots
+            .iter()
+            .map(|root| hex_bytes(root.to_string_lossy().as_bytes()))
+            .collect::<std::collections::BTreeSet<_>>();
+        let entries = base
+            .journal
+            .entries
+            .into_iter()
+            .filter_map(|(id, items)| {
+                let (module, path) = id.split_once('/').unwrap_or((&id, ""));
+                if module == "repo"
+                    && path
+                        .split_once('/')
+                        .is_some_and(|(key, _)| selected.contains(key))
+                {
+                    return None;
+                }
+                let owner = if module == "repo" { "engram" } else { module }.to_owned();
+                Some((id, (owner, carried_items(&items, base.key_epoch))))
+            })
+            .collect();
+        Ok(CarriedModules {
+            from_generation: Some(base.generation),
+            entries,
+        })
+    }
+
     /// The generation a capture carries entries forward from; `None` when
     /// there is none. `published` is the capture's one selected newest
     /// published head, the same one every other reuse source uses, so carried
@@ -662,7 +700,7 @@ impl EngramState {
         let unreadable = |what: &str, error: String| {
             (
                 "store_unreadable".to_string(),
-                format!("cannot read {what} to carry rejected modules forward: {error}"),
+                format!("cannot read {what} to carry entries forward: {error}"),
             )
         };
         let base = match published {

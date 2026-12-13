@@ -1,3 +1,4 @@
+use super::project::ProjectCapture;
 use crate::*;
 use engram_store::{BackupRunTrigger, CaptureCaller, GenerationTrigger};
 
@@ -59,6 +60,16 @@ impl EngramState {
         caller: CaptureCaller,
         environment: [u8; 32],
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_selected(params, caller, environment, None)
+    }
+
+    pub(super) fn backup_run_selected(
+        &self,
+        params: &serde_json::Value,
+        caller: CaptureCaller,
+        environment: [u8; 32],
+        project: Option<ProjectCapture<'_>>,
+    ) -> Result<serde_json::Value, (String, String)> {
         // Keep acquisition and execution converged on the terminal funnel below.
         // Only the guard holder has a capture outcome to report: a `busy` caller
         // did no pipeline work, so recording its refusal would overwrite the live
@@ -84,7 +95,13 @@ impl EngramState {
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
         let mut capture_cost = None;
-        let result = self.backup_run_inner(params, &mut capture_cost, caller);
+        let result = self.backup_run_selected_inner(
+            params,
+            &mut capture_cost,
+            capture_manifest::UPLOAD_LIMIT,
+            caller,
+            project,
+        );
         if let (Some((store, account)), Some(activity)) = (scope, &activity) {
             backup_app::history::completed(
                 activity,
@@ -174,14 +191,16 @@ impl EngramState {
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_inner_with_manifest_limit(
+        self.backup_run_selected_inner(
             params,
             capture_cost,
             capture_manifest::UPLOAD_LIMIT,
             caller,
+            None,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn backup_run_inner_with_manifest_limit(
         &self,
         params: &serde_json::Value,
@@ -189,18 +208,31 @@ impl EngramState {
         manifest_upload_limit: u64,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_selected_inner(params, capture_cost, manifest_upload_limit, caller, None)
+    }
+
+    fn backup_run_selected_inner(
+        &self,
+        params: &serde_json::Value,
+        capture_cost: &mut Option<engram_core::staging::CaptureCost>,
+        manifest_upload_limit: u64,
+        caller: CaptureCaller,
+        project: Option<ProjectCapture<'_>>,
+    ) -> Result<serde_json::Value, (String, String)> {
         self.backup_activity.reading();
         repo_budget::run(&mut std::io::stderr(), |repo_budget| {
-            self.backup_run_attempt(
+            self.backup_run_attempt_selected(
                 params,
                 capture_cost,
                 manifest_upload_limit,
                 repo_budget,
                 caller,
+                project,
             )
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn backup_run_attempt(
         &self,
         params: &serde_json::Value,
@@ -209,9 +241,35 @@ impl EngramState {
         repo_budget: &mut repo_budget::RepoBudget,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_attempt_selected(
+            params,
+            capture_cost,
+            manifest_upload_limit,
+            repo_budget,
+            caller,
+            None,
+        )
+    }
+
+    fn backup_run_attempt_selected(
+        &self,
+        params: &serde_json::Value,
+        capture_cost: &mut Option<engram_core::staging::CaptureCost>,
+        manifest_upload_limit: u64,
+        repo_budget: &mut repo_budget::RepoBudget,
+        caller: CaptureCaller,
+        project: Option<ProjectCapture<'_>>,
+    ) -> Result<serde_json::Value, (String, String)> {
         self.check_global_restore_recovery()?;
-        if self.enrollment_checked()?.is_none() {
-            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        let ks = self
+            .enrollment_checked()?
+            .filter(|ks| project.is_none() || (ks.is_cloud_enrollment() && !ks.cloud_purged))
+            .ok_or_else(|| ("not_enrolled".into(), "run engram.enroll first".into()))?;
+        if project.is_some_and(|project| project.account != ks.account_id) {
+            return Err((
+                "unavailable".into(),
+                "backup account changed before capture".into(),
+            ));
         }
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
@@ -219,11 +277,10 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
-        let ks = self.enrollment_checked()?.ok_or((
-            "keystore_failed".into(),
-            "keystore disappeared during backup preflight".into(),
-        ))?;
         ks.require_current_bmks()?;
+        let project_discovery = project
+            .map(|project| self.discover_project(project.id))
+            .transpose()?;
         let capture_target = std::cell::OnceCell::new();
         let capture_cloud = |ks: &keystore::Keystore| {
             capture_target
@@ -257,10 +314,12 @@ impl EngramState {
         // rejection is recorded durably so status and health stay loud.
         let mut invalid_descriptors: Vec<(String, String)> = Vec::new();
         match (
+            project,
             params["descriptorPath"].as_str(),
             params["sourceRoot"].as_str(),
         ) {
-            (Some(descriptor_path), Some(source_root)) => {
+            (Some(_), _, _) => {}
+            (None, Some(descriptor_path), Some(source_root)) => {
                 let descriptor = std::fs::read_to_string(descriptor_path).map_err(|e| {
                     (
                         "capture_failed".to_string(),
@@ -279,7 +338,7 @@ impl EngramState {
                     std::path::PathBuf::from(source_root),
                 ));
             }
-            (None, None) => {
+            (None, None, None) => {
                 // The data home is the keystore dir's parent (the
                 // layout is contract: <data_home>/cortexkit/<module>/).
                 let data_home = kf.data_dir().parent().map(|p| p.to_path_buf()).ok_or((
@@ -383,7 +442,8 @@ impl EngramState {
         self.settings
             .get()
             .map_err(|error| ("config_invalid".into(), error))?;
-        let repo_discovery = repos::discover(self.repo_roots());
+        let repo_discovery =
+            project_discovery.unwrap_or_else(|| repos::discover(self.repo_roots()));
         if !repo_discovery.plan.include.is_empty() {
             capture_set.push((
                 "engram".into(),
@@ -444,7 +504,21 @@ impl EngramState {
                 });
             }
         }
-        let mut carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {
+        let mut carried = if project.is_some() {
+            let carried = self.carry_forward_other_projects(
+                store,
+                &ks,
+                published_head.as_ref(),
+                &repo_discovery.roots,
+            )?;
+            repo_budget.protected_entries = carried
+                .entries
+                .keys()
+                .filter(|id| id.starts_with("repo/"))
+                .cloned()
+                .collect();
+            carried
+        } else if invalid_descriptors.is_empty() && absent_sources.is_empty() {
             CarriedModules::default()
         } else {
             self.carry_forward_rejected_modules(
@@ -1255,7 +1329,7 @@ impl EngramState {
         let mut omitted_in_place = std::collections::BTreeSet::new();
         let repo_payload = projection
             .iter()
-            .filter(|(id, _)| id.starts_with("repo/"))
+            .filter(|(id, _)| repo_budget.may_omit(id))
             .map(|(_, count)| count)
             .sum::<u64>();
         // If this cannot fit by dropping repo payload alone, wait for the
@@ -1897,6 +1971,15 @@ impl EngramState {
         let page_db_status = std::mem::take(&mut journal.page_db);
         let page_db_exclusions = std::mem::take(&mut journal.page_db_exclusions);
         let filetree_status = std::mem::take(&mut journal.filetree);
+        let project_folders = project.map(|_| {
+            super::project::folder_report(
+                &repo_discovery.roots,
+                &repo_discovery.unlisted_git_roots,
+                &journal.entries,
+                &filetree_status,
+                &capture_skips,
+            )
+        });
         drop(journal);
 
         // Publication starts only after the generation and its complete resume
@@ -1940,11 +2023,12 @@ impl EngramState {
             {
                 let mut retry = params.clone();
                 retry["stalePublicationBaseRetry"] = json!(true);
-                return self.backup_run_inner_with_manifest_limit(
+                return self.backup_run_selected_inner(
                     &retry,
                     capture_cost,
                     manifest_upload_limit,
                     caller,
+                    project,
                 );
             }
             Err((code, message))
@@ -1995,17 +2079,39 @@ impl EngramState {
                     "engram: stale dedup plan; recapturing (attempt {attempt}/{}): {message}",
                     MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS
                 );
-                return self.backup_run_inner_with_manifest_limit(
+                return self.backup_run_selected_inner(
                     &retry_params,
                     capture_cost,
                     manifest_upload_limit,
                     caller,
+                    project,
                 );
             }
             Err(error) => return Err(publish_phase_error(error)),
         };
         self.backup_activity.finishing();
         let published = cloud_result.is_some();
+        if let Some(folders) = project_folders {
+            if !published {
+                return Err((
+                    "unavailable".into(),
+                    credit_pause.unwrap_or_else(|| "the project capture was not published".into()),
+                ));
+            }
+            let name = capture_cloud(&ks)
+                .and_then(|target| target.get_roster(&ks.account_id).ok())
+                .and_then(|reply| {
+                    enrollment::device_name::roster_names(&ks, &reply).remove(&ks.device_pseudonym)
+                });
+            return Ok(json!({
+                "computer": {"id": hex16(&ks.device_pseudonym), "name": name},
+                "generation": seq,
+                "folders": folders,
+                // The shared history recorder checks this flag before the
+                // management entry point removes it from the public reply.
+                "published": true,
+            }));
+        }
         let cloud_detail = cloud_result.unwrap_or(serde_json::Value::Null);
 
         // Surface every runtime omission, whether it drops an entire entry or
