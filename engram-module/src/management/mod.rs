@@ -500,11 +500,10 @@ pub(crate) async fn handle_management_request_from(
         )
     };
     let project_run = request.method == project::OPERATION;
+    let project_watch = request.method == project_files::WATCH;
     let paired = paired && paired_desktop_method(&request.method);
-    if (forbidden && !paired && !local_module)
-        || (request.method == project_files::WATCH && !local_module)
-    {
-        return send_route_error(
+    let caller_forbidden = || {
+        send_route_error(
             writer,
             ver,
             channel,
@@ -513,7 +512,11 @@ pub(crate) async fn handle_management_request_from(
             "caller_forbidden",
             "management operation requires an operator connection",
         )
-        .await;
+    };
+    // The project-files watch checks its local-module stamp after the
+    // recovery gate, so an unrecovered restore takes precedence.
+    if !project_watch && forbidden && !paired && !local_module {
+        return caller_forbidden().await;
     }
     if protected && !project_desktop && !local_module {
         return send_route_error(
@@ -584,12 +587,12 @@ pub(crate) async fn handle_management_request_from(
     ) {
         if let Some((code, reason)) = state.recovery_request_refusal() {
             if project_run {
-                return jobs::refuse(
-                    writer,
-                    &frame,
-                    backup_app::request_keys::Refusal::new("unavailable", reason),
-                )
-                .await;
+                let code = if code == "busy" {
+                    "unavailable".into()
+                } else {
+                    code
+                };
+                return jobs::refuse(writer, &frame, (code, reason).into()).await;
             }
             if backup_app_read || job || pause || method == backup_app::watch::WATCH {
                 return jobs::refuse(writer, &frame, (code, reason).into()).await;
@@ -608,7 +611,10 @@ pub(crate) async fn handle_management_request_from(
     if request.method == backup_app::watch::WATCH {
         return backup_app::watch::start(frame, writer, state).await;
     }
-    if method == project_files::WATCH {
+    if project_watch {
+        if !local_module {
+            return caller_forbidden().await;
+        }
         return project_files::start_watch(frame, writer, state, request.params).await;
     }
     if method == project_files::BRING {
