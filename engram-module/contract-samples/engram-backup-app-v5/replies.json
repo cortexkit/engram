@@ -115,6 +115,7 @@
               "computer": "00000000000000000000000000000001",
               "lastBackupAt": 1800000000000,
               "lastGeneration": 1,
+              "machine": null,
               "name": "Example computer",
               "restorePoints": 1,
               "state": "up_to_date",
@@ -135,6 +136,7 @@
               "computer": "00000000000000000000000000000001",
               "lastBackupAt": 1800000000000,
               "lastGeneration": 2,
+              "machine": null,
               "name": "Example computer",
               "restorePoints": 2,
               "state": "up_to_date",
@@ -143,6 +145,7 @@
             {
               "addedAt": 1799999940000,
               "computer": "22222222222222222222222222222222",
+              "machine": "0123456789abcdef0123456789abcdef",
               "name": "Example peer",
               "restorePoints": 0,
               "state": "behind",

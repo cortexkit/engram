@@ -54,7 +54,12 @@ fn verify_previous(contract: &str, digest: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&str>, list: bool) {
+fn assert_no_unexpected_nulls(
+    value: &Value,
+    at: &str,
+    embedded_result: Option<&str>,
+    method: &str,
+) {
     if Some(at) == embedded_result {
         assert!(value.is_object(), "{at} must embed a legacy reply object");
         return;
@@ -62,6 +67,9 @@ fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&
     match value {
         Value::Null => panic!("unexpected null at {at}"),
         Value::Object(fields) => {
+            let item_row = at
+                .strip_prefix("/result/items/")
+                .is_some_and(|row| !row.contains('/'));
             for (field, child) in fields {
                 if at == "/result/credit"
                     && value["state"] == "ok"
@@ -70,14 +78,16 @@ fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&
                     assert!(child.is_null(), "accounts with credit have no deadline");
                     continue;
                 }
-                if list
-                    && at
-                        .strip_prefix("/result/items/")
-                        .is_some_and(|row| !row.contains('/'))
+                if method == "backup.list"
+                    && item_row
                     && field == "deletableReason"
                     && value["deletable"] == true
                 {
                     assert!(child.is_null(), "deletable rows have no blocker");
+                    continue;
+                }
+                if method == "backup.computers" && item_row && field == "machine" && child.is_null()
+                {
                     continue;
                 }
                 if matches!(at, "/result/recoveryKey" | "/recoveryKey")
@@ -87,12 +97,22 @@ fn assert_no_unexpected_nulls(value: &Value, at: &str, embedded_result: Option<&
                     assert!(child.is_null(), "an unset recovery key has no id");
                     continue;
                 }
-                assert_no_unexpected_nulls(child, &format!("{at}/{field}"), embedded_result, list);
+                assert_no_unexpected_nulls(
+                    child,
+                    &format!("{at}/{field}"),
+                    embedded_result,
+                    method,
+                );
             }
         }
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
-                assert_no_unexpected_nulls(child, &format!("{at}/{index}"), embedded_result, list);
+                assert_no_unexpected_nulls(
+                    child,
+                    &format!("{at}/{index}"),
+                    embedded_result,
+                    method,
+                );
             }
         }
         _ => {}
@@ -122,7 +142,7 @@ impl Samples<'_> {
             ("job.watch", FrameType::StreamData) if observed["phase"] == "done" => Some("/result"),
             _ => None,
         };
-        assert_no_unexpected_nulls(observed, "", embedded_result, method == "backup.list");
+        assert_no_unexpected_nulls(observed, "", embedded_result, method);
         if ty == FrameType::Error {
             assert!(observed["code"].is_string() && observed["detail"].is_object());
         }
@@ -745,6 +765,7 @@ async fn delete_replies(
         json!([crate::hex16(&peer_id)])
     );
 
+    const PEER_MACHINE: &str = "0123456789abcdef0123456789abcdef";
     tokio::task::block_in_place(|| {
         let target = crate::cloud::CloudTarget::new(worker.base_url(), String::new(), None);
         let mut peer_ks = ks;
@@ -754,13 +775,14 @@ async fn delete_replies(
         peer_ks.control_seq = roster_add.seq;
         target.ensure_worker_token(&peer_ks).unwrap();
         let epoch = peer_ks.verified_key_epoch.unwrap();
-        let record = engram_core::device_name::seal(
+        let record = engram_core::device_name::seal_with_machine(
             peer_ks.bmk_ref_for_epoch(epoch).unwrap(),
             &peer_ks.keyset_id,
             &peer_ks.account_id,
             peer_id,
             epoch,
             "Example peer",
+            Some(PEER_MACHINE),
         )
         .unwrap();
         target
@@ -781,9 +803,9 @@ async fn delete_replies(
     assert!(rows
         .iter()
         .any(|row| row["thisComputer"] == true && row["name"].is_string()));
-    assert!(rows
-        .iter()
-        .any(|row| row["thisComputer"] == false && row["name"] == "Example peer"));
+    assert!(rows.iter().any(|row| row["thisComputer"] == false
+        && row["name"] == "Example peer"
+        && row["machine"] == PEER_MACHINE));
     let deleted = route
         .call(samples, "delete-committed", DELETE, act("delete"), None)
         .await;

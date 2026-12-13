@@ -86,7 +86,6 @@ fn paired_desktop(
 ) -> bool {
     matches!(principal, Some(subc_protocol::Principal::Reserved { module_id, .. }) if module_id == "callosum")
         && scope
-            .filter(|scope| scope.kind == ScopeKind::Federated)
             .and_then(|scope| scope.attributes.federated.as_ref())
             .is_some_and(|peer| {
                 peer.peer_class == FederatedPeerClass::App && peer.remote_claim.is_none()
@@ -110,12 +109,13 @@ pub(crate) fn desktop_project_route(binding: &session_offsets_watch::Binding, ep
 fn desktop_project_method(method: &str) -> bool {
     matches!(
         method,
-        project::OPERATION
-            | project_files::PREVIEW
-            | project_files::BRING
-            | project_files::SOURCES
-            | BACKUP_COMPUTERS_OP
+        project::OPERATION | project_files::PREVIEW | project_files::BRING | project_files::SOURCES
     )
+}
+
+fn paired_desktop_method(method: &str) -> bool {
+    // The roster query also remains available on the ordinary local route.
+    method == BACKUP_COMPUTERS_OP || desktop_project_method(method)
 }
 
 fn local_project_method(method: &str) -> bool {
@@ -138,7 +138,7 @@ pub(crate) fn paired_project_request(
 ) -> bool {
     binding.paired_desktop
         && desktop_project_route(binding, frame.header.epoch)
-        && request_matches(frame, desktop_project_method)
+        && request_matches(frame, paired_desktop_method)
 }
 
 pub(crate) fn local_project_request(
@@ -426,9 +426,18 @@ impl Drop for InFlightOp<'_> {
 }
 
 pub(crate) async fn handle_management_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    state: &Arc<EngramState>,
+) -> Result<(), ModuleError> {
+    handle_management_request_from(frame, writer, state, None).await
+}
+
+pub(crate) async fn handle_management_request_from(
     mut frame: Frame,
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
+    admitted_pair: Option<session_offsets_watch::Binding>,
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
     let corr = frame.header.corr;
@@ -458,9 +467,11 @@ pub(crate) async fn handle_management_request(
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
     let protected = desktop_project_method(&request.method);
-    let (forbidden, trusted_desktop, project_desktop, peer, local_module) = {
+    let (forbidden, trusted_desktop, project_desktop, paired, peer, local_module) = {
         let routes = state.management_routes.lock().unwrap();
-        let binding = routes.get(&channel);
+        // A paired request keeps its original restrictions if a route close
+        // removes the binding before the spawned handler starts.
+        let binding = admitted_pair.as_ref().or_else(|| routes.get(&channel));
         let forbidden = binding.is_some_and(|binding| {
             binding.epoch != epoch
                 || binding.scoped
@@ -473,8 +484,9 @@ pub(crate) async fn handle_management_request(
             .and_then(|binding| binding.operator_app.as_ref())
             .is_some_and(|app| app.app == "alfonso-desktop");
         let project_desktop = binding.is_some_and(|binding| desktop_project_route(binding, epoch));
+        let paired = project_desktop && binding.is_some_and(|binding| binding.paired_desktop);
         let peer = binding
-            .filter(|_| project_desktop)
+            .filter(|_| paired)
             .and_then(|binding| binding.paired_peer_name.clone());
         let local_module = local_project_method(&request.method)
             && binding.is_some_and(|binding| binding.local_module && binding.epoch == epoch);
@@ -482,12 +494,14 @@ pub(crate) async fn handle_management_request(
             forbidden,
             trusted_desktop,
             project_desktop,
+            paired,
             peer,
             local_module,
         )
     };
     let project_run = request.method == project::OPERATION;
-    if (forbidden && !(protected && project_desktop || local_module))
+    let paired = paired && paired_desktop_method(&request.method);
+    if (forbidden && !paired && !local_module)
         || (request.method == project_files::WATCH && !local_module)
     {
         return send_route_error(
@@ -530,11 +544,7 @@ pub(crate) async fn handle_management_request(
         )
         .await;
     }
-    if protected
-        && !project_run
-        && peer.is_some()
-        && project_files::has_cloud_overrides(&request.params)
-    {
+    if paired && !project_run && project_files::has_cloud_overrides(&request.params) {
         return send_route_error(
             writer,
             ver,

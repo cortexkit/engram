@@ -589,11 +589,12 @@ inputs to replay against a live account. Quota scenarios also record the
 request parameters in `request`.
 
 After installing the local Worker runtime, run the sample test to compare
-fresh replies byte-for-byte with the checked-in v4 JSON and verify the sample
+fresh replies byte-for-byte with the checked-in `engram-backup-app-v5/replies.json` and verify the sample
 checksums. To regenerate the current set, set `ENGRAM_BACKUP_APP_SAMPLE_OUTPUT`
 to an absolute path to a new file and run the same test. Review the output
 before replacing the current `replies.json` and updating its `SHA256SUMS` with
-`shasum -a 256 replies.json > SHA256SUMS` in its directory. Do not regenerate v1–v3.
+`shasum -a 256 replies.json > SHA256SUMS` in its directory. Leave the historical
+`engram-backup-app-v1` through `engram-backup-app-v4` samples unchanged.
 
 ```sh
 cargo test --locked -p engram-module --bin ck-engram -- backup_app_contract_samples_match_production_replies
@@ -743,7 +744,8 @@ action result.
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
 - **`backup.computers {}`** returns `{items}` from the locally verified roster
-  to the trusted local desktop or a paired desktop app routed by Connected Devices.
+  on the ordinary local operator route or to a desktop app using a paired
+  connection from another computer.
   Each row has `computer` and `thisComputer`, plus `addedAt` when the signed
   addition time is known. Any row can have an optional `name` (up to 64 Unicode
   scalar values) and has `machine`, the daemon's 32-character lowercase hex

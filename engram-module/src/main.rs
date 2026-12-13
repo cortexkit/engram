@@ -851,16 +851,17 @@ pub(crate) async fn handle_frame(
                     .get(&frame.header.channel)
                     .cloned()
             };
-            let module_management = management_binding.is_some_and(|binding| {
+            let admitted_pair = management_binding
+                .as_ref()
+                .is_some_and(|binding| management::paired_project_request(binding, &frame));
+            let module_management = management_binding.as_ref().is_some_and(|binding| {
                 let restricted = binding.epoch != frame.header.epoch
                     || binding.scoped
                     || matches!(
                         binding.principal,
                         Some(subc_protocol::Principal::Reserved { .. })
                     );
-                restricted
-                    && !management::paired_project_request(&binding, &frame)
-                    && !management::local_project_request(&binding, &frame)
+                restricted && !admitted_pair && !management::local_project_request(binding, &frame)
             });
             if module_management {
                 send_route_error(
@@ -879,7 +880,13 @@ pub(crate) async fn handle_frame(
                 let result = if session_route {
                     session_door::serve(frame, &writer, &state).await
                 } else {
-                    handle_management_request(frame, &writer, &state).await
+                    management::handle_management_request_from(
+                        frame,
+                        &writer,
+                        &state,
+                        management_binding.filter(|_| admitted_pair),
+                    )
+                    .await
                 };
                 if let Err(error) = result {
                     eprintln!("engram: management request handling failed: {error}");

@@ -99,24 +99,28 @@ async fn management_reserved_bind_denies_operator_methods() {
     }
 }
 
+fn federated_scope(owner: &Value, class: &str, remote_claim: Value) -> Value {
+    json!({
+        "owner":owner,"ref":"paired-desktop","scope_epoch":1,"kind":"federated",
+        "owner_authorized":false,"attributes":{"federated":{
+            "peer_class":class,"peer_fingerprint":"my-fingerprint","pairing_id":"test-pairing",
+            "peer_name":"Paired Desktop","remote_claim":remote_claim,
+        }}
+    })
+}
+
 #[tokio::test]
 async fn project_files_admits_local_and_paired_desktops_but_not_other_federated_peers() {
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     let state = Arc::new(EngramState::default());
     let principal = json!({"kind":"reserved","module_id":"callosum"});
-    let federated = |class: &str, remote_claim: Value| {
-        json!({
-            "owner":principal,"ref":"paired-desktop","scope_epoch":1,"kind":"federated",
-            "owner_authorized":false,"attributes":{"federated":{
-                "peer_class":class,"peer_fingerprint":"my-fingerprint","pairing_id":"test-pairing",
-                "peer_name":"Paired Desktop","remote_claim":remote_claim,
-            }}
-        })
-    };
     for (bind, local_module) in [
         (desktop_management_bind_frame(), false),
         (
-            management_bind_frame(principal.clone(), federated("app", Value::Null)),
+            management_bind_frame(
+                principal.clone(),
+                federated_scope(&principal, "app", Value::Null),
+            ),
             false,
         ),
         (
@@ -180,7 +184,7 @@ async fn project_files_admits_local_and_paired_desktops_but_not_other_federated_
             assert_eq!(answer.code, wanted, "{method}: {answer:?}");
         }
     }
-    for (principal, class, claim) in [
+    for (caller, class, claim) in [
         (principal.clone(), "computer", Value::Null),
         (
             principal.clone(),
@@ -193,7 +197,7 @@ async fn project_files_admits_local_and_paired_desktops_but_not_other_federated_
             Value::Null,
         ),
     ] {
-        let bind = management_bind_frame(principal, federated(class, claim));
+        let bind = management_bind_frame(caller, federated_scope(&principal, class, claim));
         handle_frame(bind, &tx, &state).await.unwrap();
         let answer: ErrorBody = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
         assert_eq!(answer.code, "management_bind_forbidden");
@@ -237,6 +241,77 @@ async fn management_direct_unscoped_bind_is_acked_and_serves_status() {
     assert_eq!(response.header.corr, 43);
     let status: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(status["result"]["enrolled"], json!(false));
+}
+
+#[tokio::test]
+async fn backup_computers_remains_readable_on_a_plain_local_route() {
+    let _kdf_slot = kdf();
+    let (path, state) = ceremony_test_state();
+    state.enroll(&json!({"localOnly": true})).unwrap();
+    let own = hex16(&state.enrollment().unwrap().device_pseudonym);
+    let state = Arc::new(state);
+    let (tx, mut rx) = mpsc::channel::<Frame>(4);
+    let bind = management_bind_frame(json!({"kind": "direct"}), Value::Null);
+    handle_frame(bind, &tx, &state).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+
+    let request = Frame::build(
+        FrameType::Request,
+        control_flags(),
+        9,
+        3,
+        43,
+        serde_json::to_vec(&json!({"method": BACKUP_COMPUTERS_OP, "params": {}})).unwrap(),
+    )
+    .unwrap();
+    handle_frame(request, &tx, &state).await.unwrap();
+    let response = rx.recv().await.unwrap();
+    let reply: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response.header.ty, FrameType::Response, "{reply}");
+    let items = reply["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["computer"], own);
+    assert_eq!(items[0]["thisComputer"], true);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn backup_computers_keeps_paired_restrictions_after_route_close() {
+    let (tx, mut rx) = mpsc::channel::<Frame>(4);
+    let state = Arc::new(EngramState::default());
+    let principal = json!({"kind":"reserved","module_id":"callosum"});
+    let scope = federated_scope(&principal, "app", Value::Null);
+    handle_frame(management_bind_frame(principal, scope), &tx, &state)
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+
+    let request = Frame::build(
+        FrameType::Request,
+        control_flags(),
+        9,
+        3,
+        43,
+        serde_json::to_vec(&json!({"method": BACKUP_COMPUTERS_OP,
+            "params": {"workerUrl": "https://different.example"}}))
+        .unwrap(),
+    )
+    .unwrap();
+    handle_frame(request, &tx, &state).await.unwrap();
+    // On the current-thread runtime the queued request cannot run until this
+    // test yields. Close the route first so the binding is gone when it runs.
+    let close = Frame::build(FrameType::Goodbye, control_flags(), 9, 3, 0, Vec::new()).unwrap();
+    handle_frame(close, &tx, &state).await.unwrap();
+    assert!(!state.management_routes.lock().unwrap().contains_key(&9));
+    let response = rx.recv().await.unwrap();
+    assert_eq!(response.header.ty, FrameType::Error);
+    let error: ErrorBody = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(
+        error.message,
+        "a paired desktop must use this computer's backup settings"
+    );
 }
 
 #[tokio::test]
