@@ -1,0 +1,513 @@
+{
+  "contract": "engram-project-files-v1",
+  "samples": {
+    "bring": {
+      "frame": "response",
+      "method": "project_files.bring",
+      "reply": {
+        "result": {
+          "conflicts": [
+            {
+              "copy": "docs/conflict.from-Example computer",
+              "path": "docs/conflict"
+            }
+          ],
+          "conflictsCount": 1,
+          "generation": 2,
+          "keptLocal": [
+            "docs/kept"
+          ],
+          "keptLocalCount": 1,
+          "newFiles": [
+            "docs/new-a",
+            "docs/new-b"
+          ],
+          "newFilesCount": 2,
+          "removedOnSource": [
+            "docs/removed"
+          ],
+          "removedOnSourceCount": 1,
+          "skipped": [],
+          "skippedCount": 0,
+          "unchanged": [
+            "docs/deleted-locally",
+            "docs/unchanged"
+          ],
+          "unchangedCount": 2,
+          "updated": [
+            "docs/updated"
+          ],
+          "updatedCount": 1
+        }
+      }
+    },
+    "bring-busy": {
+      "frame": "error",
+      "method": "project_files.bring",
+      "reply": {
+        "code": "busy",
+        "detail": {
+          "message": "another engram run is already active: restore",
+          "retryable": true
+        },
+        "message": "another engram run is already active: restore"
+      }
+    },
+    "bring-generation-unavailable": {
+      "frame": "error",
+      "method": "project_files.bring",
+      "reply": {
+        "code": "generation_unavailable",
+        "detail": {
+          "message": "generation 99 is no longer available"
+        },
+        "message": "generation 99 is no longer available"
+      }
+    },
+    "bring-keeps-local-deletion": {
+      "frame": "response",
+      "method": "project_files.bring",
+      "reply": {
+        "result": {
+          "conflicts": [
+            {
+              "copy": "docs/conflict.from-Example computer",
+              "path": "docs/conflict"
+            }
+          ],
+          "conflictsCount": 1,
+          "generation": 2,
+          "keptLocal": [
+            "docs/deleted-locally",
+            "docs/kept"
+          ],
+          "keptLocalCount": 2,
+          "newFiles": [],
+          "newFilesCount": 0,
+          "removedOnSource": [
+            "docs/removed"
+          ],
+          "removedOnSourceCount": 1,
+          "skipped": [],
+          "skippedCount": 0,
+          "unchanged": [
+            "docs/new-a",
+            "docs/new-b",
+            "docs/unchanged",
+            "docs/updated"
+          ],
+          "unchangedCount": 4,
+          "updated": [],
+          "updatedCount": 0
+        }
+      }
+    },
+    "bring-no-operator-key": {
+      "frame": "error",
+      "method": "project_files.bring",
+      "reply": {
+        "code": "operator_presence_unavailable",
+        "detail": {
+          "message": "operator confirmation refused this bring",
+          "reason": "no_key"
+        },
+        "message": "operator confirmation refused this bring"
+      }
+    },
+    "bring-operator-declined": {
+      "frame": "error",
+      "method": "project_files.bring",
+      "reply": {
+        "code": "operator_declined",
+        "detail": {
+          "message": "operator confirmation refused this bring",
+          "reason": "operator_declined"
+        },
+        "message": "operator confirmation refused this bring"
+      }
+    },
+    "bring-replay": {
+      "frame": "response",
+      "method": "project_files.bring",
+      "reply": {
+        "result": {
+          "conflicts": [
+            {
+              "copy": "docs/conflict.from-Example computer",
+              "path": "docs/conflict"
+            }
+          ],
+          "conflictsCount": 1,
+          "generation": 2,
+          "keptLocal": [
+            "docs/kept"
+          ],
+          "keptLocalCount": 1,
+          "newFiles": [
+            "docs/new-a",
+            "docs/new-b"
+          ],
+          "newFilesCount": 2,
+          "removedOnSource": [
+            "docs/removed"
+          ],
+          "removedOnSourceCount": 1,
+          "skipped": [],
+          "skippedCount": 0,
+          "unchanged": [
+            "docs/deleted-locally",
+            "docs/unchanged"
+          ],
+          "unchangedCount": 2,
+          "updated": [
+            "docs/updated"
+          ],
+          "updatedCount": 1
+        }
+      }
+    },
+    "computers": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 2,
+              "machine": "0123456789abcdef0123456789abcdef",
+              "name": "Example computer",
+              "restorePoints": 2,
+              "state": "up_to_date",
+              "thisComputer": true
+            },
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000002",
+              "machine": null,
+              "name": "Example peer",
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
+    "preview": {
+      "frame": "response",
+      "method": "project_files.preview",
+      "reply": {
+        "result": {
+          "conflicts": [
+            {
+              "copy": "docs/conflict.from-Example computer",
+              "path": "docs/conflict"
+            }
+          ],
+          "conflictsCount": 1,
+          "generation": 2,
+          "keptLocal": [
+            "docs/kept"
+          ],
+          "keptLocalCount": 1,
+          "newFiles": [
+            "docs/new-a",
+            "docs/new-b"
+          ],
+          "newFilesCount": 2,
+          "removedOnSource": [
+            "docs/removed"
+          ],
+          "removedOnSourceCount": 1,
+          "skipped": [],
+          "skippedCount": 0,
+          "unchanged": [
+            "docs/deleted-locally",
+            "docs/unchanged"
+          ],
+          "unchangedCount": 2,
+          "updated": [
+            "docs/updated"
+          ],
+          "updatedCount": 1
+        }
+      }
+    },
+    "preview-list": {
+      "frame": "response",
+      "method": "project_files.preview",
+      "reply": {
+        "result": {
+          "generation": 2,
+          "newFiles": [
+            "docs/new-a"
+          ],
+          "next": "docs/new-a"
+        }
+      }
+    },
+    "preview-list-next": {
+      "frame": "response",
+      "method": "project_files.preview",
+      "reply": {
+        "result": {
+          "generation": 2,
+          "newFiles": [
+            "docs/new-b"
+          ],
+          "next": null
+        }
+      }
+    },
+    "preview-source-not-backed-up": {
+      "frame": "error",
+      "method": "project_files.preview",
+      "reply": {
+        "code": "source_not_backed_up",
+        "message": "no published backup matches the source folder"
+      }
+    },
+    "preview-target-not-project-folder": {
+      "frame": "error",
+      "method": "project_files.preview",
+      "reply": {
+        "code": "target_not_project_folder",
+        "message": "targetRoot is not a bound folder of this project on this computer"
+      }
+    },
+    "project-run": {
+      "frame": "response",
+      "method": "backup.project_run",
+      "reply": {
+        "result": {
+          "computer": {
+            "id": "00000000000000000000000000000001",
+            "name": "Example computer"
+          },
+          "folders": [
+            {
+              "bytes": 48,
+              "files": 6,
+              "path": "/example/source",
+              "skipped": [
+                {
+                  "path": "/example/source/docs",
+                  "reason": "non-regular filesystem entries have no restorable file content and were skipped: 'skip-link'"
+                }
+              ]
+            }
+          ],
+          "generation": 1
+        }
+      }
+    },
+    "project-run-busy": {
+      "frame": "error",
+      "method": "backup.project_run",
+      "reply": {
+        "code": "busy",
+        "detail": {
+          "message": "another engram run is already active: backup",
+          "retryable": true
+        },
+        "message": "another engram run is already active: backup"
+      }
+    },
+    "project-run-claimed-route-bind-refused": {
+      "frame": "error",
+      "method": "route.bind",
+      "reply": {
+        "code": "management_bind_forbidden",
+        "message": "engram management refuses scoped binds"
+      }
+    },
+    "project-run-computer-peer-bind-refused": {
+      "frame": "error",
+      "method": "route.bind",
+      "reply": {
+        "code": "management_bind_forbidden",
+        "message": "engram management refuses scoped binds"
+      }
+    },
+    "project-run-not-enrolled": {
+      "frame": "error",
+      "method": "backup.project_run",
+      "reply": {
+        "code": "not_enrolled",
+        "detail": {
+          "message": "This computer is not enrolled in cloud backup."
+        },
+        "message": "This computer is not enrolled in cloud backup."
+      }
+    },
+    "project-run-nothing-listed": {
+      "frame": "error",
+      "method": "backup.project_run",
+      "reply": {
+        "code": "nothing_listed",
+        "detail": {
+          "message": "No project folder has a tracked .engram list."
+        },
+        "message": "No project folder has a tracked .engram list."
+      }
+    },
+    "project-run-paired-desktop": {
+      "frame": "response",
+      "method": "backup.project_run",
+      "reply": {
+        "result": {
+          "computer": {
+            "id": "00000000000000000000000000000001",
+            "name": "Example computer"
+          },
+          "folders": [
+            {
+              "bytes": 56,
+              "files": 7,
+              "path": "/example/source",
+              "skipped": [
+                {
+                  "path": "/example/source/docs",
+                  "reason": "non-regular filesystem entries have no restorable file content and were skipped: 'skip-link'"
+                }
+              ]
+            }
+          ],
+          "generation": 2
+        }
+      }
+    },
+    "project-run-project-not-here": {
+      "frame": "error",
+      "method": "backup.project_run",
+      "reply": {
+        "code": "project_not_here",
+        "detail": {
+          "message": "No folder for this project is bound on this computer."
+        },
+        "message": "No folder for this project is bound on this computer."
+      }
+    },
+    "project-run-replay": {
+      "frame": "response",
+      "method": "backup.project_run",
+      "reply": {
+        "result": {
+          "computer": {
+            "id": "00000000000000000000000000000001",
+            "name": "Example computer"
+          },
+          "folders": [
+            {
+              "bytes": 48,
+              "files": 6,
+              "path": "/example/source",
+              "skipped": [
+                {
+                  "path": "/example/source/docs",
+                  "reason": "non-regular filesystem entries have no restorable file content and were skipped: 'skip-link'"
+                }
+              ]
+            }
+          ],
+          "generation": 1
+        }
+      }
+    },
+    "sources": {
+      "frame": "response",
+      "method": "project_files.sources",
+      "reply": {
+        "result": [
+          {
+            "broughtAtMs": 1800000001000,
+            "from": {
+              "computer": "00000000000000000000000000000001",
+              "machine": "0123456789abcdef0123456789abcdef",
+              "name": "Example computer",
+              "path": "/example/source"
+            },
+            "generation": 2,
+            "lastBring": {
+              "at": 1800000001000,
+              "conflicts": {
+                "count": 1,
+                "items": [
+                  {
+                    "copy": "docs/conflict.from-Example computer",
+                    "path": "docs/conflict"
+                  }
+                ]
+              },
+              "newFiles": 2,
+              "updated": 1
+            },
+            "targetRoot": "/example/target"
+          }
+        ]
+      }
+    },
+    "watch-gap": {
+      "frame": "stream_data",
+      "method": "project_files.watch",
+      "reply": {
+        "gap": true
+      }
+    },
+    "watch-open": {
+      "frame": "stream_data",
+      "method": "project_files.watch",
+      "reply": {
+        "gap": false
+      }
+    },
+    "watch-pushed-row": {
+      "frame": "stream_data",
+      "method": "project_files.watch",
+      "reply": {
+        "at": 1800000001000,
+        "conflicts": 1,
+        "from": {
+          "computer": "00000000000000000000000000000001",
+          "machine": "0123456789abcdef0123456789abcdef",
+          "name": "Example computer"
+        },
+        "generation": 2,
+        "newFiles": 2,
+        "projectId": "example-project",
+        "seq": 2,
+        "targetRoot": "/example/target",
+        "updated": 1
+      }
+    },
+    "watch-reopen": {
+      "frame": "stream_data",
+      "method": "project_files.watch",
+      "reply": {
+        "gap": false
+      }
+    },
+    "watch-replayed-row": {
+      "frame": "stream_data",
+      "method": "project_files.watch",
+      "reply": {
+        "at": 1800000001000,
+        "conflicts": 1,
+        "from": {
+          "computer": "00000000000000000000000000000001",
+          "machine": "0123456789abcdef0123456789abcdef",
+          "name": "Example computer"
+        },
+        "generation": 2,
+        "newFiles": 2,
+        "projectId": "example-project",
+        "seq": 2,
+        "targetRoot": "/example/target",
+        "updated": 1
+      }
+    }
+  }
+}

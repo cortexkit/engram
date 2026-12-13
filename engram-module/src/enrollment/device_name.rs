@@ -12,7 +12,7 @@ const MARKER: &str = "device-name.json";
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static TEST_NAME: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_NAME: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn system_name() -> Option<String> {

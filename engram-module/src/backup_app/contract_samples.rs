@@ -18,6 +18,8 @@ use subc_protocol::{session::OperatorConfirmReply, Flags, Frame, FrameType, FLAG
 use tokio::sync::mpsc;
 
 #[cfg(unix)]
+mod project_files;
+#[cfg(unix)]
 mod vault_restore;
 
 const CONTRACT: &str = "engram-backup-app-v5";
