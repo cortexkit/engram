@@ -297,6 +297,7 @@ pub(crate) fn gc_status_unknown(
         "objectStates": null,
         "refundedPendingDeletion": null,
         "reclamationTasks": null,
+        "signinCodes": null,
         "metering": null,
     })
 }
@@ -304,7 +305,7 @@ pub(crate) fn gc_status_unknown(
 /// `backup.status.gc` from the account's `/state` reply: the reclamation
 /// backlog per object state, uploads refunded and awaiting deletion, each
 /// reclamation task's next deadline and cursor, the retention policy and the
-/// usage metering summary. Any field missing or of the wrong type turns the
+/// usage metering summary. A required field missing or of the wrong type turns the
 /// whole section into [`gc_status_unknown`] with the reason, so a partial
 /// reply never shows as a mix of real numbers and made-up zeros.
 ///
@@ -423,6 +424,12 @@ pub(crate) fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::V
         "ledgerMeteredSince": ledger_ack(usage, "ledger_metered_since")?,
         "ledgerWatermark": ledger_ack(usage, "ledger_watermark")?,
     });
+    let signin_codes = state.get("signin_codes").and_then(|codes| {
+        Some(json!({
+            "oldestSeenAt": codes.get("oldest_seen_at")?.as_u64()?,
+            "expiryCutoff": codes.get("expiry_cutoff")?.as_u64()?,
+        }))
+    });
 
     Ok(json!({
         "retentionKeepGenerations": keep_generations,
@@ -431,6 +438,7 @@ pub(crate) fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::V
         "objectStates": object_states,
         "refundedPendingDeletion": {"objects": r.abandoned_kept_objects, "bytes": r.abandoned_kept_bytes},
         "reclamationTasks": tasks,
+        "signinCodes": signin_codes,
         "metering": metering,
     }))
 }

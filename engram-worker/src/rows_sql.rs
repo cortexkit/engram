@@ -33,6 +33,13 @@ struct RosterBackfillSqlRow {
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const MAX_SQL_INTEGER: i64 = (1_i64 << 53) - 1;
 
+pub(super) fn nonce_expiry_cutoff(now: u64) -> u64 {
+    // Keep a nonce through both replay windows, including the boundary millisecond.
+    let window = engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS
+        .max(engram_core::cloud::sync::CHALLENGE_TTL_MS);
+    now.saturating_sub(window)
+}
+
 pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload,CASE WHEN backup_wiping=0 AND v3_ready=0 THEN backup_wipe_progress END AS drain FROM v2_registers WHERE id=1";
 
 pub const HEADER_ROWS_READ: &str = "x-engram-rows-read";
@@ -1336,15 +1343,29 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub(super) fn prune_nonces(&self, now: u64) -> R<()> {
-        // Token envelopes can outlive a sync challenge. Keep a nonce through
-        // both replay windows, including the boundary millisecond.
-        let window = engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS
-            .max(engram_core::cloud::sync::CHALLENGE_TTL_MS);
         self.counting.exec_direct(
             &format!("DELETE FROM v2_nonces WHERE rowid IN (SELECT rowid FROM v2_nonces INDEXED BY v2_nonces_expiry WHERE seen_at<? ORDER BY seen_at LIMIT {PAGE_CAP})"),
-            &[SqlParam::Integer(sql_i64(now.saturating_sub(window))?)],
+            &[SqlParam::Integer(sql_i64(nonce_expiry_cutoff(now))?)],
         ).map_err(RowsError::Storage)?;
         Ok(())
+    }
+
+    pub(super) fn oldest_nonce_seen_at(&self) -> R<Option<u64>> {
+        #[derive(Deserialize)]
+        struct NonceTime {
+            seen_at: u64,
+        }
+        let sql =
+            "SELECT seen_at FROM v2_nonces INDEXED BY v2_nonces_expiry ORDER BY seen_at LIMIT 1";
+        #[cfg(all(feature = "test-hooks", target_arch = "wasm32"))]
+        let before = crate::v3::store::read_count(self);
+        let result = self.counting.query_typed::<NonceTime>(sql, &[]);
+        #[cfg(all(feature = "test-hooks", target_arch = "wasm32"))]
+        crate::v3::store::note_reads(self, sql, before);
+        Ok(result
+            .map_err(RowsError::Storage)?
+            .first()
+            .map(|row| row.seen_at))
     }
 
     fn register_row(&self) -> R<Option<V2RegistersSqlRow>> {

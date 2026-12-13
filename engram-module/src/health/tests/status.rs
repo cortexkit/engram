@@ -678,6 +678,25 @@ fn gc_status_exposes_held_ledger_refusal() {
 }
 
 #[test]
+fn gc_status_reports_optional_signin_codes() {
+    let mut state = captured_state("populated");
+    let legacy = gc_status_from_state("acct".into(), &state);
+    assert_eq!(legacy.get("signinCodes"), Some(&serde_json::Value::Null));
+    assert_eq!(legacy["pendingDeletion"], 4);
+    assert_eq!(legacy["error"], serde_json::Value::Null);
+
+    state["signin_codes"] = json!({"oldest_seen_at": 150000, "expiry_cutoff": 200000});
+    let mut populated = legacy.clone();
+    populated["signinCodes"] = json!({"oldestSeenAt": 150000, "expiryCutoff": 200000});
+    assert_eq!(gc_status_from_state("acct".into(), &state), populated);
+
+    for unavailable in [serde_json::Value::Null, json!({"oldest_seen_at": 150000})] {
+        state["signin_codes"] = unavailable;
+        assert_eq!(gc_status_from_state("acct".into(), &state), legacy);
+    }
+}
+
+#[test]
 fn gc_status_shows_an_unset_retention_policy_as_absent_not_zero() {
     let _kdf_slot = crate::test_support::kdf();
     let state = captured_state("unset_policy");

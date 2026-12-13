@@ -6,6 +6,63 @@ use engram_core::cloud::{
 };
 
 #[test]
+fn state_reports_oldest_signin_code_with_one_index_row_read() {
+    let harness =
+        WorkerHarness::start(runtime_or_skip().expect("nonce SQL requires workerd"), &[]).unwrap();
+    let acct = open(&harness, [0x7c; 16], [0x7d; 32]);
+    acct.fixture(json!({"action": "sql", "sql": "DELETE FROM v2_nonces"}));
+    let state = acct.client.state(acct.id).unwrap();
+    assert_eq!(state.status, 200, "{}", state.text());
+    assert_eq!(
+        state.json().unwrap().get("signin_codes"),
+        Some(&Value::Null)
+    );
+
+    let oldest = now_ms() - MAX_ENVELOPE_WINDOW_MS - 60_000;
+    let recent = now_ms();
+    let max = PAGE_CAP + 1;
+    acct.fixture(json!({"action":"sql", "sql":format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{max}) \
+         INSERT INTO v2_nonces(nonce,seen_at) \
+         SELECT CAST(printf('code-%019d',i) AS BLOB), {recent} FROM n \
+         UNION ALL SELECT zeroblob(24), {oldest}"
+    )}));
+
+    acct.fixture(json!({"action": "trace_clear"}));
+    let earliest = now_ms() - MAX_ENVELOPE_WINDOW_MS;
+    let state = acct.client.state(acct.id).unwrap();
+    let latest = now_ms() - MAX_ENVELOPE_WINDOW_MS;
+    assert_eq!(state.status, 200, "{}", state.text());
+    let body = state.json().unwrap();
+    assert_eq!(body["signin_codes"]["oldest_seen_at"], oldest);
+    let cutoff = body["signin_codes"]["expiry_cutoff"].as_u64().unwrap();
+    assert!((earliest..=latest).contains(&cutoff), "{body}");
+
+    let trace_id = state.header("x-engram-v3-trace-id").unwrap();
+    let trace = acct.fixture(json!({"action": "trace"}));
+    let reads = trace["reads_by_statement_calls_rows"][trace_id]
+        .as_object()
+        .unwrap();
+    let nonce_reads: Vec<_> = reads
+        .iter()
+        .filter(|(sql, _)| sql.contains("v2_nonces"))
+        .collect();
+    assert_eq!(nonce_reads.len(), 1, "{reads:?}");
+    let (sql, calls_and_rows) = nonce_reads[0];
+    assert!(sql.contains("INDEXED BY v2_nonces_expiry"), "{sql}");
+    assert_eq!(*calls_and_rows, json!([1, 1]), "{sql}");
+
+    acct.fixture(
+        json!({"action": "sql", "sql": format!("DELETE FROM v2_nonces WHERE seen_at={oldest}")}),
+    );
+    let state = acct.client.state(acct.id).unwrap();
+    assert_eq!(state.status, 200, "{}", state.text());
+    let body = state.json().unwrap();
+    assert_eq!(body["signin_codes"]["oldest_seen_at"], recent);
+    assert!(body["signin_codes"]["expiry_cutoff"].as_u64().unwrap() <= recent);
+}
+
+#[test]
 fn token_mint_and_sync_prune_bounded_nonce_pages_without_allowing_replay() {
     let harness =
         WorkerHarness::start(runtime_or_skip().expect("nonce SQL requires workerd"), &[]).unwrap();

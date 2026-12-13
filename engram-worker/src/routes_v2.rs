@@ -393,6 +393,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Ok(fields) => fields,
             Err(error) => return Some(crate::internal_error(&path, &error)),
         };
+    let signin_codes = match rows.oldest_nonce_seen_at() {
+        Ok(oldest) => oldest.map(|seen_at| {
+            serde_json::json!({
+                "oldest_seen_at": seen_at,
+                "expiry_cutoff": rows_sql::nonce_expiry_cutoff(rows_sql::wall_clock_ms()),
+            })
+        }),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
+    };
     let mut payload = serde_json::json!({
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
@@ -421,6 +430,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "object_states": state_counts["object_states"],
         "refunded_uploads": state_counts["refunded_uploads"],
         "reclamation_tasks": {},
+        "signin_codes": signin_codes,
         // The usage buffer: facts waiting for the ledger, facts it refused
         // (flagged, kept for inspection), and the hour before which the
         // ledger holds every fact.

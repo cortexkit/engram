@@ -12,6 +12,28 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[test]
+fn oldest_nonce_read_preserves_the_expiry_boundary() {
+    let rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("nonce-expiry".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    assert_eq!(rows.oldest_nonce_seen_at().unwrap(), None);
+
+    rows.counting()
+        .exec_direct(
+            "INSERT INTO v2_nonces(nonce,seen_at) VALUES (x'01',700001),(x'02',699999),(x'03',700000)",
+            &[],
+        )
+        .unwrap();
+    let now = 1_000_000;
+    assert_eq!(nonce_expiry_cutoff(now), 700_000);
+    assert_eq!(rows.oldest_nonce_seen_at().unwrap(), Some(699_999));
+    rows.prune_nonces(now).unwrap();
+    assert_eq!(rows.oldest_nonce_seen_at().unwrap(), Some(700_000));
+}
+
+#[test]
 fn device_names_survive_roster_updates_and_are_removed_by_revocation_and_purge() {
     use engram_core::device_name::DeviceNameRecord;
 

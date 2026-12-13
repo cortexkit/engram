@@ -350,6 +350,12 @@ floor, the drain deadline, `usage.metered_since` (ms, ISO, and source),
 `usage.ledger_watermark`: `{outcome, stored, at, incident}`, where a null
 outcome means no batch carried the field yet.
 
+For `backup.status.gc.signinCodes`, the same `/state` reply includes
+`signin_codes` (`oldest_seen_at` and `expiry_cutoff` in Unix milliseconds, or
+`null` when the table is empty). The read takes at most one row from the
+nonce expiry index. Only rows strictly below the cutoff are eligible for
+pruning. This diagnostic is not sent to the ledger.
+
 ## Account credit
 
 A successful usage reply can include `credit: {mode, state, since_ms,

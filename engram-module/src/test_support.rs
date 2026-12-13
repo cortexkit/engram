@@ -683,7 +683,7 @@ pub(crate) fn captured_state(name: &str) -> serde_json::Value {
     state
 }
 
-pub(crate) const GC_KEYS: [&str; 10] = [
+pub(crate) const GC_KEYS: [&str; 11] = [
     "configured",
     "error",
     "account",
@@ -693,6 +693,7 @@ pub(crate) const GC_KEYS: [&str; 10] = [
     "objectStates",
     "refundedPendingDeletion",
     "reclamationTasks",
+    "signinCodes",
     "metering",
 ];
 
