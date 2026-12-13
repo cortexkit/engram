@@ -3604,24 +3604,24 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
             "deterministic factId",
         )?;
     }
-    // Two committed uploads account for two PUTs and two existence HEADs;
-    // v3 additionally writes one generation mirror and serves two pinned GETs.
+    // Object PUTs and their HEADs are collected by the hourly Analytics Engine
+    // job, not by this drain. The mirror PUT and pinned GETs are recorded directly.
     assert_equal(
         total(&events, "r2_class_a_ops")?,
-        3,
-        "class A = uploads plus mirror",
+        1,
+        "class A = mirror only",
     )?;
     assert_equal(
         total(&events, "r2_class_b_ops")?,
-        4,
-        "class B = upload HEADs plus pinned GETs",
+        2,
+        "class B = pinned GETs only",
     )?;
     assert_equal(
         total(&events, "egress_bytes")?,
         restored_bytes,
         "egress = restored bytes",
     )?;
-    if total(&events, "do_requests")? < 10 || total(&events, "worker_requests")? < 9 {
+    if total(&events, "do_requests")? < 10 || total(&events, "worker_requests")? < 7 {
         return Err(format!(
             "request counts are implausibly low: {:?}",
             events
@@ -6648,8 +6648,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             )?;
         }
 
-        // A new account has no counts from its open reservation; only committed
-        // uploads count. The second generation reuses the chunk, adding one manifest.
+        // The second generation reuses the chunk, adding one manifest.
         let mut uploads = Account::create(&harness, 0x05, 1_000_000)?;
         let chunk = gen_object(uploads.id, 0x05, 1);
         let first = uploads.publish_roster_generation(
@@ -6667,8 +6666,8 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
         let uploaded = first.wire.len() as u64 + second.wire.len() as u64 + chunk.wire.len() as u64;
         assert_equal(
             test_usage(&uploads, serde_json::json!({"op":"counts"}))?["r2_class_a_ops"].as_u64(),
-            Some(5),
-            "three new uploads and two mirrors, not reused objects or repeated claims",
+            Some(2),
+            "the two mirror PUTs are counted directly; object PUTs are collected separately",
         )?;
         wait_for(&uploads, "uploaded-byte materialization", |account| {
             Ok(
@@ -6676,7 +6675,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
                     == Some(uploaded.to_string().as_str()),
             )
         })?;
-        // A committed publication replays without charging its uploads twice.
+        // A committed publication replays without increasing uploaded_bytes.
         let mut pub_id = [0x06; 16];
         pub_id[1] = 0xbb;
         let retry = uploads.publish_v3(engram_core::cloud::v3::publish_wire::Request::Commit {

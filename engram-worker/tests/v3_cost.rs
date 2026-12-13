@@ -429,6 +429,16 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
         let response = wrapper_put(&acct, locator, &wire);
         assert_eq!(response.status(), 200, "{}", response.text().unwrap());
     }
+    let class_a = |acct: &Acct| {
+        let response = acct.post_json("test-usage", &json!({"op":"counts"}));
+        let status = response.status();
+        let body = response.text().unwrap();
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["r2_class_a_ops"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = class_a(&acct);
     let rotate = wrapper_rotate(&acct, acct.head, 1, 1, first);
     append_wrapper_rotation(&mut acct, &rotate);
     assert_eq!(
@@ -436,6 +446,7 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
         404,
         "the completed rotation must delete genesis from R2"
     );
+    assert_eq!(class_a(&acct), before, "recovery-copy deletion is free");
     assert_eq!(wrapper_get(&acct, first).status(), 200);
     assert_eq!(wrapper_sql(&mut harness, &acct), (309, 309, 3, 0));
 
@@ -450,8 +461,10 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
     );
     // Inspect the committed rows and restart the instance before the retry.
     assert_eq!(wrapper_sql(&mut harness, &acct), (206, 206, 2, 1));
+    let before = class_a(&acct);
     wrapper_alarm(&acct);
     assert_eq!(wrapper_get(&acct, first).status(), 404);
+    assert_eq!(class_a(&acct), before, "a retried deletion is free too");
     assert_eq!(
         wrapper_get(&acct, current).bytes().unwrap().as_ref(),
         current_wire
@@ -675,11 +688,6 @@ fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
                 .expect("physical edge HEAD/GET count") as i64,
         )
     });
-    let named_uploads = (
-        header_u64(&response, "x-engram-test-named-upload-worker-requests").unwrap_or(0) as i64,
-        header_u64(&response, "x-engram-test-named-upload-r2-class-a").unwrap_or(0) as i64,
-        header_u64(&response, "x-engram-test-named-upload-r2-class-b").unwrap_or(0) as i64,
-    );
     let body = response.text().unwrap_or_default();
     if status != 200 {
         panic!("{name}: HTTP {status}: {body}");
@@ -728,19 +736,12 @@ fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
         read_present,
         write_present,
         // usage before, then trace-clear, the operation, trace-take, and usage
-        // after. The three probes are not part of the operation. A Durable
-        // Object cell excludes upload costs recorded at commit; the edge cell
-        // counts the PUT and every HEAD/GET at their actual call sites instead.
+        // after. The three probes are not part of the operation. Edge cells
+        // count PUT and HEAD/GET at their call sites, before hourly collection.
         do_requests: after.0 - before.0 - 3,
-        worker_requests: edge
-            .map(|e| e.0)
-            .unwrap_or(after.1 - before.1 - 3 - named_uploads.0),
-        class_a: edge
-            .map(|e| e.1)
-            .unwrap_or(after.2 - before.2 - named_uploads.1),
-        class_b: edge
-            .map(|e| e.2)
-            .unwrap_or(after.3 - before.3 - named_uploads.2),
+        worker_requests: edge.map(|e| e.0).unwrap_or(after.1 - before.1 - 3),
+        class_a: edge.map(|e| e.1).unwrap_or(after.2 - before.2),
+        class_b: edge.map(|e| e.2).unwrap_or(after.3 - before.3),
         trace,
         body,
     };
@@ -1790,9 +1791,9 @@ fn cleanup_cells(acct: &Acct, live: u32) -> Vec<Cell> {
     // page replace 2, and mark pages. The budget includes room for schema setup.
     scan.gate("scan1000", 23 + pages, None, None, Some(1), None);
     // Claim/intent/confirm: registers 2, deletion batch 3, abandoned page
-    // delete 1 and task writes 3. The intent PUT and the R2 batch delete are
-    // two R2 Class A operations (A=2).
-    deletion.gate("delete1000", 9, Some(3), None, Some(2), None);
+    // delete 1 and task writes 3. The intent PUT is the only Class A call;
+    // R2 does not charge for the batch delete.
+    deletion.gate("delete1000", 9, Some(3), None, Some(1), None);
     assert!(
         mark.rows_read <= 34 + 3 * pages,
         "mark reads grow only with BLOB pages"
@@ -2339,11 +2340,8 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
     cycle
 }
 
-/// A CAS that commits its session batch has settled it. The batch's expiry
-/// task must not survive to wake the alarm fifteen minutes later only to
-/// delete itself.
 #[test]
-fn session_upload_operations_are_charged_at_cas_not_claim() {
+fn session_cas_adds_no_upload_operation_counts() {
     let h = WorkerHarness::start(
         runtime_or_skip().expect("session costs require workerd"),
         &[],
@@ -2358,7 +2356,7 @@ fn session_upload_operations_are_charged_at_cas_not_claim() {
     let cas = acct.post_json("session", &request);
     assert_eq!(cas.status(), 200, "{}", cas.text().unwrap());
     let (do_after, worker_after, a_after, b_after) = usage(&acct);
-    // Two uploads plus the forwarded session commit and usage probe.
+    // Only the forwarded session commit and usage probe count here.
     assert_eq!(
         (
             a_after - a_before,
@@ -2366,7 +2364,7 @@ fn session_upload_operations_are_charged_at_cas_not_claim() {
             worker_after - worker_before,
             do_after - do_before
         ),
-        (2, 2, 4, 2),
+        (0, 0, 2, 2),
         "session CAS"
     );
 
@@ -2385,6 +2383,8 @@ fn session_upload_operations_are_charged_at_cas_not_claim() {
     );
 }
 
+/// A CAS that settles a session batch must not leave the batch's expiry task
+/// to wake the alarm later only to delete itself.
 #[test]
 fn v3_cost_committed_session_batch_needs_no_expiry_wake() {
     let h = WorkerHarness::start(

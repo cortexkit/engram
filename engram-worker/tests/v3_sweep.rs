@@ -207,8 +207,15 @@ fn hex(id: &[u8]) -> String {
 fn v3_sweep_deletes_once_and_verifies_next_scan() {
     let (_h, t) = setup();
     t.prepare_delete();
+    let class_a = || {
+        t.query("SELECT COALESCE(SUM(r2_class_a_ops),0) AS n FROM v2_usage_open")[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = class_a();
     t.run("Delete");
     assert!(!t.exists(t.key(ID)));
+    assert_eq!(class_a() - before, 1, "only the intent PUT is Class A");
     assert_eq!(t.reg("used_bytes"), 0);
     assert_eq!(t.reg("deleting_bytes"), 0);
     assert_eq!(

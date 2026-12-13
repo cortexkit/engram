@@ -180,41 +180,46 @@ pub(crate) async fn put_object_v3(
         let stored = object.custom_metadata()?;
         Ok(object.size() == length && metadata.iter().all(|(k, v)| stored.get(k) == Some(v)))
     };
-    operations.r2_class_b_ops += 1;
-    let attempted = match objects.head(&path.r2_key).await? {
-        Some(object) if matching(&object)? => false,
-        Some(_) => return typed_upload_error(409, "object_exists"),
-        None => {
-            if expired() {
-                return typed_upload_error(409, "claim_expired");
-            }
-            operations.r2_class_a_ops += 1;
-            let written = objects
-                .put(&path.r2_key, body)
-                .only_if(Conditional {
-                    etag_does_not_match: Some("*".into()),
-                    ..Default::default()
-                })
-                .custom_metadata(metadata.clone())
-                .execute()
-                .await?;
-            if written.is_none() {
-                operations.r2_class_b_ops += 1;
-                match objects.head(&path.r2_key).await? {
-                    Some(object) if matching(&object)? => {}
-                    _ => return typed_upload_error(409, "object_exists"),
+    let response = async {
+        operations.r2_class_b_ops += 1;
+        match objects.head(&path.r2_key).await? {
+            Some(object) if matching(&object)? => {}
+            Some(_) => return typed_upload_error(409, "object_exists"),
+            None => {
+                if expired() {
+                    return typed_upload_error(409, "claim_expired");
+                }
+                operations.r2_class_a_ops += 1;
+                let written = objects
+                    .put(&path.r2_key, body)
+                    .only_if(Conditional {
+                        etag_does_not_match: Some("*".into()),
+                        ..Default::default()
+                    })
+                    .custom_metadata(metadata.clone())
+                    .execute()
+                    .await?;
+                if written.is_none() {
+                    operations.r2_class_b_ops += 1;
+                    match objects.head(&path.r2_key).await? {
+                        Some(object) if matching(&object)? => {}
+                        _ => return typed_upload_error(409, "object_exists"),
+                    }
                 }
             }
-            true
         }
-    };
-    let mut response = Response::from_json(&Stored {
-        stored: true,
-        receipt: Hex(mac(
-            &keys.upload,
-            &upload_mac_input(account_id, header.batch_id, &header.claim(path.object_id)),
-        )),
-    })?;
+        Response::from_json(&Stored {
+            stored: true,
+            receipt: Hex(mac(
+                &keys.upload,
+                &upload_mac_input(account_id, header.batch_id, &header.claim(path.object_id)),
+            )),
+        })
+    }
+    .await;
+    // R2 calls already made still count if the request fails or loses a race.
+    crate::read_analytics::write_put_point(env, &account, operations);
+    let mut response = response?;
     if crate::test_hooks_enabled(env) {
         for (name, value) in [
             (crate::rows_sql::HEADER_ROWS_READ, "0"),
@@ -227,7 +232,11 @@ pub(crate) async fn put_object_v3(
         }
         response.headers_mut().set(
             HEADER_TEST_R2_PUT,
-            if attempted { "attempted" } else { "skipped" },
+            if operations.r2_class_a_ops > 0 {
+                "attempted"
+            } else {
+                "skipped"
+            },
         )?;
     }
     attach_edge_operations(&mut response, env, operations)?;

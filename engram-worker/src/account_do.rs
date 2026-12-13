@@ -704,7 +704,7 @@ impl EngramAccountDo {
             return crate::typed_error(403, "account_deleted");
         }
         if req.method() == Method::Post && req.path() == crate::read_analytics::PATH {
-            return self.receive_read_count(&mut req).await;
+            return self.receive_object_count(&mut req).await;
         }
         self.ensure_claim_schema()?;
         let request_now = crate::request_now(&req, &self.env)?;
@@ -1045,9 +1045,9 @@ impl EngramAccountDo {
         self.attach_test_counters(response, &counters)
     }
 
-    async fn receive_read_count(&self, req: &mut Request) -> Result<Response> {
-        let Ok(count) = req.json::<crate::read_analytics::ReadCount>().await else {
-            return Response::error("malformed object read count", 400);
+    async fn receive_object_count(&self, req: &mut Request) -> Result<Response> {
+        let Ok(count) = req.json::<crate::read_analytics::ObjectCount>().await else {
+            return Response::error("malformed object request count", 400);
         };
         let now = crate::request_now(req, &self.env)?;
         let (followup, frozen) = self.purge_runtime_state().await?;
@@ -1070,10 +1070,16 @@ impl EngramAccountDo {
                 let Some(incarnation) = rows.active_request_incarnation()? else {
                     return Ok(None);
                 };
-                rows_sql::usage_rows::record_analytics_reads(
+                rows_sql::usage_rows::record_analytics_counts(
                     &rows,
                     count.source_hour,
-                    count.reads,
+                    rows_sql::metering::MeterDelta {
+                        worker_requests: count.worker_requests,
+                        r2_class_a_ops: count.r2_class_a_ops,
+                        // Older cron invocations report one Class B GET per request.
+                        r2_class_b_ops: count.r2_class_b_ops.unwrap_or(count.worker_requests),
+                        ..Default::default()
+                    },
                     now,
                 )?;
                 Ok(Some(incarnation))
@@ -1443,12 +1449,6 @@ impl EngramAccountDo {
             .bucket("ENGRAM_OBJECTS")?
             .delete_multiple(keys)
             .await?;
-        rows.counting()
-            .counters()
-            .add_usage(rows_sql::metering::MeterDelta {
-                r2_class_a_ops: 1,
-                ..Default::default()
-            });
         // A failed delete or an interrupted acknowledgement leaves the exact
         // same keys for retry. No quota change is made by this executor.
         self.in_ownership_transaction(rows, move |page| page.ack_wrapper_deletes(&locators))
@@ -2307,26 +2307,6 @@ impl EngramAccountDo {
         if crate::test_hooks_enabled(&self.env) {
             let snapshot = counters.snapshot();
             let headers = response.headers_mut();
-            #[cfg(feature = "test-hooks")]
-            {
-                let named_uploads = *counters
-                    .usage
-                    .named_uploads
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                headers.set(
-                    "x-engram-test-named-upload-worker-requests",
-                    &named_uploads.worker_requests.to_string(),
-                )?;
-                headers.set(
-                    "x-engram-test-named-upload-r2-class-a",
-                    &named_uploads.r2_class_a_ops.to_string(),
-                )?;
-                headers.set(
-                    "x-engram-test-named-upload-r2-class-b",
-                    &named_uploads.r2_class_b_ops.to_string(),
-                )?;
-            }
             headers.set(rows_sql::HEADER_ROWS_READ, &snapshot.rows_read.to_string())?;
             headers.set(
                 rows_sql::HEADER_ROWS_WRITTEN,

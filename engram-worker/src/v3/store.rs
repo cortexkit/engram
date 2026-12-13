@@ -1308,13 +1308,8 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             let mut uncharged = BTreeMap::new();
             for effect in effects {
                 match effect {
-                    Effect::NamedUploads { count, at } => {
-                        crate::rows_sql::usage_rows::record_counts(
-                            self.rows,
-                            crate::metering::MeterDelta::for_uploads(*count),
-                            *at,
-                        ).map_err(storage_error)?;
-                    }
+                    // The edge meters the actual R2 operations, not claims named at commit.
+                    Effect::NamedUploads { .. } => {}
                     Effect::Candidate(_)|Effect::RemoveCandidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates=>{}
                     Effect::RemoveGenerationFloors { .. } => {} // Already applied to entry floors.
                     Effect::Uncharged(id, at) => { uncharged.insert(*id, Some(*at)); }
@@ -1674,25 +1669,27 @@ mod snapshot_tests {
     use std::sync::Arc;
 
     #[test]
-    fn named_upload_costs_roll_back_and_use_the_commit_hour() {
-        use crate::metering::HOUR_MS;
-
+    fn named_upload_effect_does_not_record_operation_costs() {
+        use crate::metering::{MeterDelta, HOUR_MS};
+        let now = HOUR_MS as u64 + 10;
         let rows = SqlRows::new(CountingSql::new(
             Arc::new(crate::test_sqlite::Sqlite::new()),
             RequestCounters::new(Arc::new(InstanceGauge::new("upload-costs".into()))),
         ))
-        .with_request_time(HOUR_MS as u64 - 10);
+        .with_request_time(now);
         let store = SqlStore::new(&rows).unwrap();
-        let named = [Effect::NamedUploads {
-            count: 2,
-            at: HOUR_MS as u64 + 10,
-        }];
-        let result = store.transaction(|| {
-            store.apply(&named)?;
-            Err::<(), _>(Refusal::InvalidInput)
-        });
-        assert_eq!(result, Err(Refusal::InvalidInput));
-        store.apply(&named).unwrap();
+        crate::rows_sql::usage_rows::record_counts(
+            &rows,
+            MeterDelta {
+                worker_requests: 1,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        store
+            .apply(&[Effect::NamedUploads { count: 2, at: now }])
+            .unwrap();
 
         let counts = store
             .query::<serde_json::Value>(
@@ -1703,7 +1700,7 @@ mod snapshot_tests {
         assert_eq!(
             counts,
             [
-                serde_json::json!({"hour":HOUR_MS,"r2_class_a_ops":2,"r2_class_b_ops":2,"worker_requests":2})
+                serde_json::json!({"hour":HOUR_MS,"r2_class_a_ops":0,"r2_class_b_ops":0,"worker_requests":1})
             ]
         );
     }

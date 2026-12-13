@@ -1064,7 +1064,7 @@ fn wrapper_bind_charges_family_registers_atomically() {
 }
 
 #[test]
-fn backup_upload_operations_are_charged_at_commit_not_preflight() {
+fn backup_commit_adds_no_upload_operation_counts() {
     let a = Account::new();
     a.pause_alarms();
     let manifest = object(&a, 0x57, ObjectType::Manifest);
@@ -1097,15 +1097,15 @@ fn backup_upload_operations_are_charged_at_commit_not_preflight() {
 
     let before = a.usage();
     success(a.commit(&begin));
-    // Two named uploads, plus the generation mirror PUT and the commit request.
-    assert_eq!(a.usage_since(before), [3, 2, 3, 1], "backup commit");
+    // Only the generation mirror PUT and the commit request count here.
+    assert_eq!(a.usage_since(before), [1, 0, 1, 1], "backup commit");
     let before = a.usage();
     success(a.commit(&begin));
     assert_eq!(a.usage_since(before), [0, 0, 1, 1], "commit replay");
 }
 
 #[test]
-fn expired_backup_claim_can_be_reclaimed_and_billed_once() {
+fn expired_backup_claim_can_be_reclaimed_without_charging_uploads_at_commit() {
     let mut a = Account::new();
     a.pause_alarms();
     let manifest = object(&a, 0x59, ObjectType::Manifest);
@@ -1133,7 +1133,7 @@ fn expired_backup_claim_can_be_reclaimed_and_billed_once() {
     let (begin, _) = a.stage(12, 1, manifest.0.object_id, None, vec![], uploads);
     let before = a.usage();
     success(a.commit(&begin));
-    assert_eq!(a.usage_since(before), [2, 1, 2, 1], "replacement commit");
+    assert_eq!(a.usage_since(before), [1, 0, 1, 1], "replacement commit");
 }
 
 #[test]

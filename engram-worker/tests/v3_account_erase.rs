@@ -91,11 +91,10 @@ fn mark(harness: &WorkerHarness, marker: &str) {
     std::fs::write(harness.persist_dir().join(marker), "").unwrap();
 }
 
-fn post_read_count(
+fn post_object_count(
     harness: &WorkerHarness,
     account: [u8; 16],
-    source: u64,
-    reads: u64,
+    body: Value,
     at: u64,
 ) -> reqwest::blocking::Response {
     runtime::local_http_client()
@@ -108,7 +107,7 @@ fn post_read_count(
         ))
         .header(CLOCK, at.to_string())
         .header("content-type", "application/json")
-        .body(json!({"sourceHour": source, "reads": reads}).to_string())
+        .body(body.to_string())
         .send()
         .unwrap()
 }
@@ -475,7 +474,12 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
     assert_eq!(fixture(&harness, "received", received, 200), sent);
 
     let source = (now() / HOUR + 1) * HOUR;
-    let late_count = post_read_count(&harness, ACCOUNT, source, 17, source + HOUR + 1);
+    let late_count = post_object_count(
+        &harness,
+        ACCOUNT,
+        json!({"sourceHour": source, "workerRequests": 17, "r2ClassAOps": 3, "r2ClassBOps": 19}),
+        source + HOUR + 1,
+    );
     assert_eq!(late_count.status(), 403);
     let reply: Value = serde_json::from_str(&late_count.text().unwrap()).unwrap();
     assert_eq!(reply["code"], "account_deleted");
@@ -663,8 +667,8 @@ fn unpinned_object_reads_and_hourly_counts() {
 
     let source = (now() / HOUR + 1) * HOUR;
     let open = source + HOUR;
-    let report = |hour, reads, at| {
-        let response = post_read_count(&harness, ACCOUNT, hour, reads, at);
+    let report = |body, at| {
+        let response = post_object_count(&harness, ACCOUNT, body, at);
         assert_eq!(response.status(), 200, "{}", response.text().unwrap());
     };
     let public = http
@@ -676,20 +680,23 @@ fn unpinned_object_reads_and_hourly_counts() {
         .send()
         .unwrap();
     assert_eq!(public.status(), 404);
-    report(before_enrollment, 101, open + 1);
-    report(source, 7, open + 1);
-    report(source, 101, open + 2);
-    report(open, 11, open + HOUR + 1);
+    let mixed = |hour| json!({"sourceHour": hour, "workerRequests": 11, "r2ClassAOps": 3, "r2ClassBOps": 13});
+    report(mixed(before_enrollment), open + 1);
+    report(json!({"sourceHour": source, "reads": 7}), open + 1);
+    // A receipt for a reads-only report also deduplicates a combined report.
+    report(mixed(source), open + 2);
+    report(mixed(open), open + HOUR + 1);
+    report(mixed(open), open + HOUR + 2);
     let later = open + 48 * HOUR;
-    report(later - HOUR, 13, later + 1);
+    report(json!({"sourceHour": later - HOUR, "reads": 13}), later + 1);
 
     harness.with_worker_stopped(|dir| {
         let (db, _) = runtime::open_account_do(dir, ACCOUNT)?;
-        let counts: Vec<(i64, i64, i64, i64)> = db
-            .prepare("SELECT hour,r2_class_b_ops,worker_requests,egress_bytes FROM v2_usage_open WHERE hour>=? ORDER BY hour").unwrap()
-            .query_map([source as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        let counts: Vec<(i64, i64, i64, i64, i64)> = db
+            .prepare("SELECT hour,r2_class_a_ops,r2_class_b_ops,worker_requests,egress_bytes FROM v2_usage_open WHERE hour>=? ORDER BY hour").unwrap()
+            .query_map([source as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
             .unwrap().collect::<Result<_, _>>().unwrap();
-        assert_eq!(counts, [(open as i64, 7, 7, 0), ((open + HOUR) as i64, 11, 11, 0), (later as i64, 13, 13, 0)]);
+        assert_eq!(counts, [(open as i64, 0, 7, 7, 0), ((open + HOUR) as i64, 3, 13, 11, 0), (later as i64, 0, 13, 13, 0)]);
         let receipts = db.prepare("SELECT source_hour FROM v2_usage_read_receipts ORDER BY source_hour").unwrap()
             .query_map([], |row| row.get::<_, i64>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(receipts, [(later - HOUR) as i64]);

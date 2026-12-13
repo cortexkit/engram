@@ -721,8 +721,9 @@ fn reseat_fold<B: SqlBackend>(
 /// Add counted quantities to the open hour. `now` is the request clock; a
 /// clock earlier than the open floor counts into the floor hour instead, so
 /// an hour is never reopened after it was sealed.
+#[cfg(test)]
 pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u64) -> R<()> {
-    if delta.is_zero() {
+    if delta == MeterDelta::default() {
         return Ok(());
     }
     rows.atomic(|| {
@@ -730,32 +731,29 @@ pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u
         let hour = metering::hour_start(now as i64).max(meta.open_floor);
         arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
         upsert_open_hour(rows, &meta, delta, now)
-    })?;
-    #[cfg(feature = "test-hooks")]
-    rows.counting()
-        .counters()
-        .usage
-        .named_uploads
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .add_assign(delta);
-    Ok(())
+    })
 }
 
 /// Called within the intake transaction after checking that the account is
 /// still enrolled and is neither erased nor being purged.
-pub(crate) fn record_analytics_reads<B: SqlBackend>(
+pub(crate) fn record_analytics_counts<B: SqlBackend>(
     rows: &SqlRows<B>,
     source_hour: i64,
-    reads: u64,
+    counts: MeterDelta,
     now: u64,
 ) -> R<()> {
     let hour = metering::hour_start(now as i64);
     let oldest = now as i64 - 48 * HOUR_MS;
-    if source_hour < oldest || source_hour >= hour || source_hour % HOUR_MS != 0 || reads == 0 {
+    if source_hour < oldest
+        || source_hour >= hour
+        || source_hour % HOUR_MS != 0
+        || counts.worker_requests == 0
+    {
         return Ok(());
     }
-    sql_i64(reads)?;
+    sql_i64(counts.worker_requests)?;
+    sql_i64(counts.r2_class_a_ops)?;
+    sql_i64(counts.r2_class_b_ops)?;
     let Some(meta) = rows.load_usage_meta()? else {
         return Ok(());
     };
@@ -785,16 +783,7 @@ pub(crate) fn record_analytics_reads<B: SqlBackend>(
     )?;
     let open = hour.max(meta.open_floor);
     arm_drain(rows, (open + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
-    upsert_open_hour(
-        rows,
-        &meta,
-        MeterDelta {
-            r2_class_b_ops: reads,
-            worker_requests: reads,
-            ..Default::default()
-        },
-        now,
-    )
+    upsert_open_hour(rows, &meta, counts, now)
 }
 
 fn upsert_open_hour<B: SqlBackend>(

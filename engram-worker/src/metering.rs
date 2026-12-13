@@ -154,10 +154,6 @@ impl MeterDelta {
         self.egress_bytes = self.egress_bytes.saturating_add(other.egress_bytes);
     }
 
-    pub fn is_zero(&self) -> bool {
-        *self == Self::default()
-    }
-
     pub fn values(self) -> [(UsageResource, u64); 7] {
         [
             (UsageResource::R2ClassAOps, self.r2_class_a_ops),
@@ -168,21 +164,6 @@ impl MeterDelta {
             (UsageResource::WorkerRequests, self.worker_requests),
             (UsageResource::EgressBytes, self.egress_bytes),
         ]
-    }
-
-    /// Each newly named upload counts one edge Worker request, one existence
-    /// HEAD (class B), and one object PUT (class A). The edge does not call
-    /// the account object on the PUT path, so charge at commit instead.
-    pub const fn for_uploads(uploads: u64) -> Self {
-        Self {
-            r2_class_a_ops: uploads,
-            r2_class_b_ops: uploads,
-            do_sql_rows_written: 0,
-            do_sql_rows_read: 0,
-            do_requests: 0,
-            worker_requests: uploads,
-            egress_bytes: 0,
-        }
     }
 }
 

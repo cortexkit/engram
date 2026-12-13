@@ -1350,12 +1350,6 @@ async fn delete_step<B: SqlBackend + 'static>(
         )
         .await
         .map_err(error)?;
-    rows.counting()
-        .counters()
-        .add_usage(crate::metering::MeterDelta {
-            r2_class_a_ops: 1,
-            ..Default::default()
-        });
     #[cfg(feature = "test-hooks")]
     account.v3_hooks.borrow_mut().sweep_delete_ack();
     #[cfg(feature = "test-hooks")]

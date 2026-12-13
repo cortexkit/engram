@@ -425,6 +425,55 @@ fn claim_replay_is_exact_sorted_bounded_and_debits_allotment() {
 }
 
 #[test]
+fn edge_put_meters_an_uncommitted_upload_and_its_retry() {
+    let mut a = Account::new();
+    std::fs::write(a.harness.persist_dir().join("read-analytics-test"), "").unwrap();
+    a.harness.restart().unwrap();
+    let (claim, wire) = object(&a, 5, ObjectType::Manifest);
+    a.reserve(1, claim.wire_len, vec![]);
+    let (batch, expires_at, macs) = a.claim(1, 0, vec![claim.clone()]);
+    let header = ClaimHeader {
+        batch_id: batch.0,
+        object_type: claim.object_type,
+        wire_len: claim.wire_len,
+        wire_b3: claim.wire_b3,
+        expires_at,
+        mac: macs[0].0,
+    };
+    let points = || -> serde_json::Value {
+        let body = a
+            .http()
+            .get(format!(
+                "{}/__read-analytics-test/points",
+                a.harness.base_url()
+            ))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        serde_json::from_str(&body).unwrap()
+    };
+    let mut bad = header.clone();
+    bad.mac[0] ^= 1;
+    refusal(a.put(&claim, &wire, &bad), "receipt_invalid");
+    assert_eq!(points(), serde_json::json!([]));
+
+    // Neither request is followed by a publication commit.
+    assert_eq!(a.put(&claim, &wire, &header).status(), 200);
+    let account = hex(&a.id);
+    let first = serde_json::json!({"indexes":[account], "doubles":[1,0,1,0], "blobs":["put"]});
+    assert_eq!(points(), serde_json::json!([first]));
+    assert_eq!(a.put(&claim, &wire, &header).status(), 200);
+    assert_eq!(
+        points(),
+        serde_json::json!([
+            first,
+            {"indexes":[account], "doubles":[1,0,0,0], "blobs":["put"]}
+        ])
+    );
+}
+
+#[test]
 fn edge_put_checks_claim_mac_and_accepts_only_same_binding() {
     let a = Account::new();
     let (c, wire) = object(&a, 5, ObjectType::Manifest);

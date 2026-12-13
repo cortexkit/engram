@@ -107,7 +107,7 @@ fn counts_seal_into_hourly_facts_and_late_clocks_land_in_the_open_floor() {
 }
 
 #[test]
-fn analytics_read_receipt_rolls_back_with_counts_and_never_reopens_a_sealed_hour() {
+fn analytics_receipt_rolls_back_with_counts_and_never_reopens_a_sealed_hour() {
     let mut rows = account_rows(T0);
     usage::record_counts(
         &rows,
@@ -125,24 +125,32 @@ fn analytics_read_receipt_rolls_back_with_counts_and_never_reopens_a_sealed_hour
         "CREATE TRIGGER fail_read_count BEFORE INSERT ON v2_usage_open BEGIN SELECT RAISE(ABORT, 'fail count'); END",
         &[],
     ).unwrap();
-    let attempt = || rows.atomic(|| usage::record_analytics_reads(&rows, T0 as i64, 7, T0 + H + 1));
+    let counts = MeterDelta {
+        r2_class_a_ops: 2,
+        r2_class_b_ops: 8,
+        worker_requests: 7,
+        ..Default::default()
+    };
+    let attempt =
+        || rows.atomic(|| usage::record_analytics_counts(&rows, T0 as i64, counts, T0 + H + 1));
     assert!(attempt().unwrap_err().to_string().contains("fail count"));
     rows.counting()
         .exec_direct("DROP TRIGGER fail_read_count", &[])
         .unwrap();
     attempt().unwrap();
+    attempt().unwrap();
     assert_eq!(fact_keys(&rows), sealed);
     let open = rows
         .counting()
         .query_typed::<serde_json::Value>(
-            "SELECT hour,r2_class_b_ops,worker_requests FROM v2_usage_open",
+            "SELECT hour,r2_class_a_ops,r2_class_b_ops,worker_requests FROM v2_usage_open",
             &[],
         )
         .unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(
         *open[0],
-        serde_json::json!({"hour": T0 + 2 * H, "r2_class_b_ops":7, "worker_requests":7})
+        serde_json::json!({"hour": T0 + 2 * H, "r2_class_a_ops":2, "r2_class_b_ops":8, "worker_requests":7})
     );
 }
 

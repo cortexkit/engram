@@ -1,4 +1,4 @@
-//! Meter unpinned object GETs without an account-object hop on the read path.
+//! Meter unpinned object GETs and object PUTs without per-request account-object hops.
 
 use std::future::Future;
 
@@ -12,20 +12,45 @@ const LOOKBACK_HOURS: i64 = 24;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ReadCount {
+pub(crate) struct ObjectCount {
     pub source_hour: i64,
-    pub reads: u64,
+    #[serde(alias = "reads")]
+    pub worker_requests: u64,
+    #[serde(default)]
+    pub r2_class_a_ops: u64,
+    pub r2_class_b_ops: Option<u64>,
 }
 
 pub(crate) fn write_point(env: &Env, account: &str, body_bytes: u64) {
-    let written = env.analytics_engine("ENGRAM_READS").and_then(|dataset| {
+    write_operation_point(
+        env,
         AnalyticsEngineDataPointBuilder::new()
             .indexes([account])
-            .doubles([1.0, body_bytes as f64])
-            .write_to(&dataset)
-    });
+            .doubles([1.0, body_bytes as f64]),
+    );
+}
+
+pub(crate) fn write_put_point(env: &Env, account: &str, costs: crate::metering::MeterDelta) {
+    write_operation_point(
+        env,
+        AnalyticsEngineDataPointBuilder::new()
+            .indexes([account])
+            .blobs(["put"])
+            .doubles([
+                costs.worker_requests as f64,
+                0.0,
+                costs.r2_class_a_ops as f64,
+                (costs.r2_class_b_ops - 1) as f64,
+            ]),
+    );
+}
+
+fn write_operation_point(env: &Env, point: AnalyticsEngineDataPointBuilder) {
+    let written = env
+        .analytics_engine("ENGRAM_READS")
+        .and_then(|dataset| point.write_to(&dataset));
     if let Err(error) = written {
-        console_error!("object read analytics write skipped: {error}");
+        console_error!("object request analytics write skipped: {error}");
     }
 }
 
@@ -36,31 +61,34 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         .ok()
         .map(|s| s.to_string());
     let account = env.var("CF_ACCOUNT_ID").ok().map(|s| s.to_string());
-    if let Err(error) = collect_reads(
+    if let Err(error) = collect_counts(
         event.schedule() as i64,
         account.as_deref(),
         token.as_deref(),
         query_api,
-        |account, count| post_read_count(env.clone(), account, count),
+        |account, count| post_object_count(env.clone(), account, count),
     )
     .await
     {
-        console_error!("object read analytics collection skipped: {error}");
+        console_error!("object request analytics collection skipped: {error}");
     }
 }
 
 fn query_sql(start: i64) -> String {
     let start_seconds = start / 1000;
     let end_seconds = (start + HOUR_MS) / 1000;
+    // Every point, including a legacy read, represents one request and one
+    // Class B operation. Only PUT points carry additions in double3/double4.
     format!(
-        "SELECT index1 AS account, SUM(_sample_interval) AS reads, \
-         SUM(_sample_interval * double2) AS bytes FROM engram_reads \
+        "SELECT index1 AS account, SUM(_sample_interval) AS requests, \
+         SUM(_sample_interval * if(blob1 = 'put', double3, 0)) AS class_a, \
+         SUM(_sample_interval * (1 + if(blob1 = 'put', double4, 0))) AS class_b FROM engram_reads \
          WHERE timestamp >= toDateTime({start_seconds}, 'UTC') \
          AND timestamp < toDateTime({end_seconds}, 'UTC') GROUP BY account FORMAT JSON"
     )
 }
 
-async fn collect_reads<Q, Query, P, Post>(
+async fn collect_counts<Q, Query, P, Post>(
     scheduled_ms: i64,
     cf_account: Option<&str>,
     token: Option<&str>,
@@ -70,7 +98,7 @@ async fn collect_reads<Q, Query, P, Post>(
 where
     Q: FnMut(String, String, String) -> Query,
     Query: Future<Output = Result<SqlReply>>,
-    P: FnMut(String, ReadCount) -> Post,
+    P: FnMut(String, ObjectCount) -> Post,
     Post: Future<Output = Result<()>>,
 {
     let token = token
@@ -91,16 +119,24 @@ where
         let source_hour = current_hour - hours_ago * HOUR_MS;
         let reply = query(endpoint.clone(), token.to_owned(), query_sql(source_hour)).await?;
         for row in reply.data {
-            let reads = row.reads.count()?;
-            if reads > 0 && crate::canonical_account_id(&row.account) {
-                counts.push((row.account, ReadCount { source_hour, reads }));
+            let worker_requests = row.requests.count()?;
+            if worker_requests > 0 && crate::canonical_account_id(&row.account) {
+                counts.push((
+                    row.account,
+                    ObjectCount {
+                        source_hour,
+                        worker_requests,
+                        r2_class_a_ops: row.class_a.count()?,
+                        r2_class_b_ops: Some(row.class_b.count()?),
+                    },
+                ));
             }
         }
     }
     for (account, count) in counts {
         if let Err(error) = post(account, count).await {
             console_error!(
-                "object read analytics report for hour {} failed: {error}",
+                "object request analytics report for hour {} failed: {error}",
                 count.source_hour
             );
         }
@@ -126,13 +162,16 @@ struct SqlReply {
 #[derive(Deserialize)]
 struct SqlRow {
     account: String,
-    reads: SqlCount,
+    requests: SqlCount,
+    class_a: SqlCount,
+    class_b: SqlCount,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SqlCount {
     Number(u64),
+    Double(f64),
     Text(String),
 }
 
@@ -140,12 +179,27 @@ impl SqlCount {
     fn count(self) -> Result<u64> {
         let value = match self {
             Self::Number(value) => value,
-            Self::Text(value) => value
-                .parse::<u64>()
-                .map_err(|_| Error::RustError("invalid Analytics Engine read count".into()))?,
+            Self::Double(value) => Self::whole_double(value)?,
+            Self::Text(value) => match value.parse::<u64>() {
+                Ok(value) => value,
+                Err(_) => Self::whole_double(value.parse().unwrap_or(f64::NAN))?,
+            },
         };
         crate::bounded_sql_integer(value).map_err(|error| Error::RustError(error.into()))?;
         Ok(value)
+    }
+
+    // The operation columns are doubles in Analytics Engine, but the weighted
+    // sums are whole counts. Accept their floating-point representation only
+    // when it is safe to store as an integer.
+    fn whole_double(value: f64) -> Result<u64> {
+        if (0.0..=crate::MAX_SQL_INTEGER as f64).contains(&value) && value.fract() == 0.0 {
+            Ok(value as u64)
+        } else {
+            Err(Error::RustError(
+                "invalid Analytics Engine operation count".into(),
+            ))
+        }
     }
 }
 
@@ -161,7 +215,7 @@ async fn query_api(endpoint: String, token: String, sql: String) -> Result<SqlRe
     response.json().await
 }
 
-async fn post_read_count(env: Env, account: String, count: ReadCount) -> Result<()> {
+async fn post_object_count(env: Env, account: String, count: ObjectCount) -> Result<()> {
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(&account)?.get_stub()?;
     let mut init = RequestInit::new();
@@ -173,7 +227,7 @@ async fn post_read_count(env: Env, account: String, count: ReadCount) -> Result<
         // The account's permanent refusal record returns 403.
         200 | 403 => Ok(()),
         status => Err(Error::RustError(format!(
-            "object read analytics report returned {status}"
+            "object request analytics report returned {status}"
         ))),
     }
 }
@@ -193,7 +247,7 @@ mod tests {
     fn queries_each_complete_utc_hour_and_posts_each_nonzero_account_once() {
         let mut queries = Vec::new();
         let mut posts = Vec::new();
-        block_on(collect_reads(
+        block_on(collect_counts(
             SCHEDULED,
             Some(ACCOUNT),
             Some("read-token"),
@@ -202,12 +256,12 @@ mod tests {
                 assert_eq!(token, "read-token");
                 let reply = match queries.len() {
                     0 => serde_json::json!({"data": [
-                        {"account": ACCOUNT, "reads": "12", "bytes": 1300},
-                        {"account": OTHER, "reads": 0},
+                        {"account": ACCOUNT, "requests": "12", "class_a": "3e0", "class_b": 14.0},
+                        {"account": OTHER, "requests": 0, "class_a": 0, "class_b": 0},
                     ]}),
                     1 => serde_json::json!({"data": [
-                        {"account": ACCOUNT, "reads": 3},
-                        {"account": OTHER, "reads": 6},
+                        {"account": ACCOUNT, "requests": 3, "class_a": 1, "class_b": 3},
+                        {"account": OTHER, "requests": 6, "class_a": 0, "class_b": 6},
                     ]}),
                     _ => serde_json::json!({"data": []}),
                 };
@@ -225,8 +279,9 @@ mod tests {
             assert_eq!(
                 sql,
                 format!(
-                    "SELECT index1 AS account, SUM(_sample_interval) AS reads, \
-                SUM(_sample_interval * double2) AS bytes FROM engram_reads \
+                    "SELECT index1 AS account, SUM(_sample_interval) AS requests, \
+                SUM(_sample_interval * if(blob1 = 'put', double3, 0)) AS class_a, \
+                SUM(_sample_interval * (1 + if(blob1 = 'put', double4, 0))) AS class_b FROM engram_reads \
                 WHERE timestamp >= toDateTime({}, 'UTC') AND timestamp < toDateTime({end}, 'UTC') \
                 GROUP BY account FORMAT JSON",
                     end - 3600
@@ -238,23 +293,29 @@ mod tests {
             [
                 (
                     ACCOUNT.into(),
-                    ReadCount {
+                    ObjectCount {
                         source_hour: 1_767_308_400_000,
-                        reads: 12
+                        worker_requests: 12,
+                        r2_class_a_ops: 3,
+                        r2_class_b_ops: Some(14),
                     }
                 ),
                 (
                     ACCOUNT.into(),
-                    ReadCount {
+                    ObjectCount {
                         source_hour: 1_767_304_800_000,
-                        reads: 3
+                        worker_requests: 3,
+                        r2_class_a_ops: 1,
+                        r2_class_b_ops: Some(3),
                     }
                 ),
                 (
                     OTHER.into(),
-                    ReadCount {
+                    ObjectCount {
                         source_hour: 1_767_304_800_000,
-                        reads: 6
+                        worker_requests: 6,
+                        r2_class_a_ops: 0,
+                        r2_class_b_ops: Some(6),
                     }
                 ),
             ]
@@ -265,7 +326,7 @@ mod tests {
     fn missing_token_or_late_query_failure_delivers_no_counts() {
         for token in [None, Some("read-token")] {
             let mut queries = 0;
-            let result = block_on(collect_reads(
+            let result = block_on(collect_counts(
                 SCHEDULED,
                 Some(ACCOUNT),
                 token,
@@ -277,7 +338,9 @@ mod tests {
                         Ok(SqlReply {
                             data: vec![SqlRow {
                                 account: ACCOUNT.into(),
-                                reads: SqlCount::Number(1),
+                                requests: SqlCount::Number(1),
+                                class_a: SqlCount::Number(0),
+                                class_b: SqlCount::Number(1),
                             }],
                         })
                     })

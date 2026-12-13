@@ -13,8 +13,8 @@ The pieces:
   state.
 - `src/account_do.rs`: the end-of-request flush, the drain on the account
   alarm, and the `USAGE_INGEST` service binding call.
-- `src/read_analytics.rs`: the unpinned object GET data point and hourly
-  Analytics Engine collection.
+- `src/read_analytics.rs`: the edge data points for unpinned object GETs and
+  object PUTs, and their hourly Analytics Engine collection.
 
 ## Registry and sources
 
@@ -29,9 +29,9 @@ content-shaped dimension exists.
 | `restore_ops` | product counted | Creation of a new cloud restore pin, inside its effect transaction. | Once per new pin; renewals, set replays and releases do not count. A restore that fails immediately after pinning still counts one operation. |
 | `restored_bytes` | product counted, **metered only, not billable** | Successful object GET bodies whose `x-engram-restore-pin` identifies an active pin of the authenticated account, validated by that account's DO on the edge egress report. | Lossy in the user's favour: failed reports are never retried; delayed reports after expiry/release undercount. |
 | `r2_storage_byte_hours` | derived | The transactional `used_bytes` register, folded over completed UTC hours. The fold runs inside the storage transaction of every effect that writes the register, so the gauge is constant between two fold calls. | Exact at the request clock's millisecond resolution (see "Decimal quantities"). |
-| `r2_class_a_ops` | counted | Object PUTs: one when each upload commits (see below). Wrapper PUTs, delete-intent PUTs by the delete executor and purge LIST calls: counted in the account object. | Excludes retried object PUTs and uploads that never commit. |
-| `r2_class_b_ops` | counted | Object and wrapper GETs, hits and misses: unpinned object GETs via Analytics Engine; pinned object GETs and wrapper GETs via the edge's meter post. The existence HEAD before an object PUT: one when each upload commits. The wrapper PUT's existence HEAD, upload verification HEADs, expired-claim settlement and sweep HEADs, and the delete executor's HEADs: counted in the account object. | Excludes GETs refused before reaching R2, PUT-path HEADs for retried PUTs or uploads that never commit, and the second HEAD the edge makes when a conditional PUT loses a race. |
-| `worker_requests` | counted | Client requests the edge forwards to the account object (including claims and wrapper PUTs; unauthenticated sync is counted on its first hop), object and wrapper GETs by the same paths as Class B, and one for the PUT when each upload commits. | Excludes retried object PUTs, PUTs for uploads that never commit, and requests refused at the edge before R2 or forwarding (bad token, oversize body). |
+| `r2_class_a_ops` | counted | Object PUTs that call R2 PUT: collected via Analytics Engine. Wrapper PUTs, generation mirror PUTs, delete-intent PUTs and LIST calls: counted in the account object. | The Analytics Engine portion is estimated if sampled. R2 deletes are free and do not count. |
+| `r2_class_b_ops` | counted | Object and wrapper GETs, hits and misses: unpinned object GETs via Analytics Engine; pinned object GETs and wrapper GETs via the edge's meter post. Object PUT-path HEADs via Analytics Engine. The wrapper PUT's existence HEAD, upload verification HEADs, expired-claim settlement and sweep HEADs, and the delete executor's HEADs: counted in the account object. | Excludes requests refused before reaching R2. The Analytics Engine portion is estimated if sampled. |
+| `worker_requests` | counted | Client requests the edge forwards to the account object (including claims and wrapper PUTs; unauthenticated sync is counted on its first hop), object and wrapper GETs by the same paths as Class B, and every object PUT that reaches R2 via Analytics Engine. | Excludes requests refused at the edge before R2 or forwarding (bad token, oversize body). The Analytics Engine portion is estimated if sampled. |
 | `do_requests` | counted | One per account-object fetch, the edge's `/meter` posts included (each is a real billed request), and one per maintenance alarm invocation. | Drain, snapshot and Analytics Engine collection are reporting overhead and are not counted. |
 | `do_sql_rows_read` | approximated in the contract | The SQLite cursor's `rows_read` for every statement the account object issues through `CountingSql`: route reads (including session routes), reads made by write statements, and the usage buffer's own reads. | Uses the same cursor counters Cloudflare bills; excludes the statement that records a request's totals and the reporting overhead described below. |
 | `do_sql_rows_written` | approximated in the contract | The cursor's `rows_written`, likewise, including the usage buffer's own writes. | Exact likewise; the recording statement itself is added as one row. |
@@ -48,23 +48,24 @@ takeover, refused renewals, and every other session route remain metered.
 `do_storage_byte_hours` and `do_compute_gb_s` are in the contract registry
 and are not emitted either.
 
-R2 `DeleteObject` is a free operation in Cloudflare's price list, so the
-deletes made by the delete executor, intent revokes and purge are not
-counted as class A.
+R2 `DeleteObject` and `DeleteObjects` are free. The sweep's batch deletes,
+recovery-copy deletes, intent revokes and purge deletes do not count as Class A.
 
 ### Object PUTs and commits
 
 Object PUTs run at the edge with no Durable Object call: the edge checks the
-claim receipt instead. The account object counts one PUT, one existence HEAD
-and one Worker request when a backup or session commit first names the claim,
-in the same storage transaction as the settlement. Reused objects, replayed
-commits and claims that never get named add no upload charges. The claim
-request itself still counts as a Worker and Durable Object request.
+claim receipt instead. For each validated PUT that reaches R2, the edge records
+one Worker request, one Class B operation per HEAD (including the second HEAD
+after a refused conditional PUT), and one Class A operation only if it calls R2
+PUT. A retry that finds the object already stored with the same binding incurs
+one Class B operation and one Worker request, but no Class A operation. A PUT
+for an upload that never commits is billed for the R2 and Worker usage it
+incurred, but does not count towards `uploaded_bytes`.
 
-This undercounts actual traffic: the account object does not see a PUT the
-client retries after a lost response, or a PUT for an upload that never
-commits. A meter call per PUT would add the Durable Object round trip the
-upload path is designed to avoid.
+A backup or session commit adds no upload operation counts, even when it names
+a claim that was uploaded before edge metering began. The claim and commit
+requests themselves still count as Worker and Durable Object requests, and
+storage work they perform is counted separately.
 
 ### The edge's meter post
 
@@ -72,20 +73,24 @@ For wrapper GETs and object GETs carrying a restore pin, the edge schedules a
 best-effort report to the account object's internal `/meter` route without
 waiting for it before answering. A lost report undercounts the request.
 
-### Unpinned object GETs
+### Hourly edge collection
 
 Once the edge has formed an R2-backed GET response (including a 404 miss), it
 writes one best-effort `engram_reads` point to Workers Analytics Engine: the
-account ID, a count of one, and the object body size (zero for a miss). There is
-no per-read account-object call. Failures to log a point undercount usage.
+account ID, a count of one, and the object body size (zero for a miss). Object
+PUTs write to the same dataset: one point per request that reached R2, marked
+`put`, with the number of R2 PUTs and any HEAD beyond the first. Each point
+represents one Worker request and at least one Class B operation, including GET
+points recorded before PUT metering. Failures to log a point undercount usage.
 
 At ten minutes past each UTC hour, the cron queries each of the last 24 complete
 hours using the `CF_ACCOUNT_ID` var and `ENGRAM_ANALYTICS_TOKEN` secret. The
 query weights each sampled point by `_sample_interval`, the number of original
 points it represents, so an hour in which Analytics Engine sampled is billed
-an unbiased estimate rather than an exact count. The account object adds the estimated reads to
-`r2_class_b_ops` and `worker_requests` and keeps a receipt for each counted
-source hour, pruning receipts older than 48 hours as it records new counts.
+an estimate rather than an exact count. The account object adds the totals to
+`r2_class_a_ops`, `r2_class_b_ops` and `worker_requests` and keeps one receipt
+for the combined source hour, pruning receipts older than 48 hours as it
+records new counts.
 Bytes are not added to `egress_bytes` or `restored_bytes`. A missing
 token or failed query logs and leaves counts unchanged; the next run queries
 the window again.
@@ -93,13 +98,13 @@ A longer outage can lose counts outside that window. Points that become visible
 after their account and hour were counted are not billed. Counts are dropped while
 an account is erased or purged, and source hours before or straddling a new
 enrollment's `metered_since` are discarded rather than billing the new
-enrollment for old reads.
+enrollment for old requests.
 
 Counts land in the current open hour, never back in the source hour. In normal
-operation the unpinned read portions of Class B operations and Worker requests
-are one hour late against Cloudflare's hourly counts; after an outage they can
-land later. Reads from the last hour before a price change are priced at the
-new price.
+operation the unpinned GET and object PUT portions of these meters are one
+hour late against Cloudflare's hourly counts; after an outage they can land
+later. Requests from the last hour before a price change are priced at the new
+price.
 
 ## Product activation and coverage
 
@@ -422,14 +427,13 @@ observed. Full hours and fractions that terminate are exact.
 ## Honest limits
 
 - A metered GET's post can be lost (a failure, or the edge evicted before the
-  post lands); that request is undercounted. Unpinned object GETs are excluded
-  by design.
-- Retried object PUTs and uploads that never commit are undercounted, as above.
+  post lands); that request is undercounted. Unpinned object GETs and object
+  PUTs use best-effort Analytics Engine points instead.
 - A purge deletes the account object's storage, usage buffer included, so
   facts not yet delivered when a purge completes are lost with it.
 - A crash between a route's commit and the end-of-request flush loses that
-  request's counts (never doubles them). Committed uploads and storage are
-  recorded inside the route's own transaction and are not exposed to this.
+  request's counts (never doubles them). `uploaded_bytes` and storage effects
+  are recorded inside the route's own transaction and are not exposed to this.
 
 ## Contract and implementation notes
 
@@ -457,7 +461,7 @@ Points where the contract, the account service and this worker differ:
 
 `tests/it/usage_metering.rs` drives the buffer over real SQLite: sealing, the
 fold through register effects, the ingest batch shape, outcome handling and
-the watermark, and upload operation counts at commit. The real-Worker
+the watermark, and Analytics Engine receipts. The real-Worker
 suite (`tests/real_worker_e2e.rs`) runs a stand-in ingest
 (`tests/usage-ingest-stub`) as a second worker in the same `wrangler dev`
 process, under the production service name, so the `USAGE_INGEST` binding
