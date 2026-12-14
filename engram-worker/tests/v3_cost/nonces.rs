@@ -29,14 +29,13 @@ fn state_reports_oldest_signin_code_with_one_index_row_read() {
     )}));
 
     acct.fixture(json!({"action": "trace_clear"}));
-    let earliest = now_ms() - MAX_ENVELOPE_WINDOW_MS;
     let state = acct.client.state(acct.id).unwrap();
-    let latest = now_ms() - MAX_ENVELOPE_WINDOW_MS;
     assert_eq!(state.status, 200, "{}", state.text());
     let body = state.json().unwrap();
-    assert_eq!(body["signin_codes"]["oldest_seen_at"], oldest);
-    let cutoff = body["signin_codes"]["expiry_cutoff"].as_u64().unwrap();
-    assert!((earliest..=latest).contains(&cutoff), "{body}");
+    assert_eq!(
+        body["signin_codes"],
+        json!({"oldest_seen_at": oldest, "expiry_window_ms": MAX_ENVELOPE_WINDOW_MS}),
+    );
 
     let trace_id = state.header("x-engram-v3-trace-id").unwrap();
     let trace = acct.fixture(json!({"action": "trace"}));
@@ -58,8 +57,10 @@ fn state_reports_oldest_signin_code_with_one_index_row_read() {
     let state = acct.client.state(acct.id).unwrap();
     assert_eq!(state.status, 200, "{}", state.text());
     let body = state.json().unwrap();
-    assert_eq!(body["signin_codes"]["oldest_seen_at"], recent);
-    assert!(body["signin_codes"]["expiry_cutoff"].as_u64().unwrap() <= recent);
+    assert_eq!(
+        body["signin_codes"],
+        json!({"oldest_seen_at": recent, "expiry_window_ms": MAX_ENVELOPE_WINDOW_MS}),
+    );
 }
 
 #[test]

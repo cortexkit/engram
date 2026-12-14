@@ -397,7 +397,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(oldest) => oldest.map(|seen_at| {
             serde_json::json!({
                 "oldest_seen_at": seen_at,
-                "expiry_cutoff": rows_sql::nonce_expiry_cutoff(rows_sql::wall_clock_ms()),
+                "expiry_window_ms": rows_sql::NONCE_EXPIRY_WINDOW_MS,
             })
         }),
         Err(error) => return Some(crate::internal_error(&path, &error)),

@@ -314,8 +314,9 @@ pub(crate) fn gc_status_unknown(
 pub(crate) fn gc_status_from_state(
     account: String,
     state: &serde_json::Value,
+    now_ms: u64,
 ) -> serde_json::Value {
-    match render_gc_state(state) {
+    match render_gc_state(state, now_ms) {
         Ok(mut rendered) => {
             rendered["configured"] = json!(true);
             rendered["error"] = serde_json::Value::Null;
@@ -326,7 +327,10 @@ pub(crate) fn gc_status_from_state(
     }
 }
 
-pub(crate) fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::Value, String> {
+pub(crate) fn render_gc_state(
+    state: &serde_json::Value,
+    now_ms: u64,
+) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     fn field<'a>(parent: &'a Value, path: &str, name: &str) -> Result<&'a Value, String> {
         parent
@@ -427,7 +431,7 @@ pub(crate) fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::V
     let signin_codes = state.get("signin_codes").and_then(|codes| {
         Some(json!({
             "oldestSeenAt": codes.get("oldest_seen_at")?.as_u64()?,
-            "expiryCutoff": codes.get("expiry_cutoff")?.as_u64()?,
+            "expiryCutoff": now_ms.saturating_sub(codes.get("expiry_window_ms")?.as_u64()?),
         }))
     });
 
@@ -1285,9 +1289,11 @@ impl EngramState {
         };
 
         let gc = match (plain.as_ref(), account_state_read.as_ref()) {
-            (Some(keystore), Some(Ok(state))) => {
-                gc_status_from_state(hex16(&keystore.account_id), state)
-            }
+            (Some(keystore), Some(Ok(state))) => gc_status_from_state(
+                hex16(&keystore.account_id),
+                state,
+                crate::backup_app::now_ms(),
+            ),
             (Some(keystore), Some(Err(error))) => gc_status_unknown(
                 true,
                 Some(hex16(&keystore.account_id)),

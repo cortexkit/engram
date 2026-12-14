@@ -694,11 +694,12 @@ action result.
    twice. `recoveryKey` has the same shape as in overview; an unenrolled
    computer reports `{set:false, id:null}` and an unreadable keystore omits the
    member. `gc.signinCodes` is `{oldestSeenAt, expiryCutoff}` in Unix
-   milliseconds. If `oldestSeenAt` is below `expiryCutoff`, expired sign-in
-   codes remain; at or above the cutoff, the backlog has drained. The member is
-   `null` when the table is empty, the Worker does not report it, or `gc` is
-   unknown. The additions do not change legacy `enrolled`, `skippedEntries`,
-  `lastVerify`, `capturedUnix`, or `lastPublishUnix`.
+   milliseconds. The daemon estimates `expiryCutoff` by subtracting the Worker's
+   pruning window from its own clock. If `oldestSeenAt` is below `expiryCutoff`,
+   expired sign-in codes remain; at or above the cutoff, the backlog has
+   drained. The member is `null` when the table is empty, the Worker does not
+   report it, or `gc` is unknown. The additions do not change legacy `enrolled`,
+   `skippedEntries`, `lastVerify`, `capturedUnix`, or `lastPublishUnix`.
 
 ### Restore points and computers
 

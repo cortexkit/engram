@@ -573,7 +573,7 @@ fn iso_utc_from_ms_matches_the_workers_iso_strings() {
 #[test]
 fn gc_status_renders_every_reclamation_field_of_a_captured_state() {
     let state = captured_state("populated");
-    let gc = gc_status_from_state("acct".into(), &state);
+    let gc = gc_status_from_state("acct".into(), &state, 0);
     assert_eq!(keys(&gc), GC_KEYS.into_iter().collect());
     assert_eq!(gc["error"], serde_json::Value::Null, "{gc}");
     assert_eq!(gc["configured"], true);
@@ -648,7 +648,7 @@ fn product_status_preserves_current_totals_coverage_and_unknowns() {
         "metered_since": 1767225600000u64, "metered_since_iso": "2026-01-01T00:00:00Z",
         "ledger_metered_since": {"outcome":"refused", "stored":null,"at":1767225600010u64,"incident":true}
     });
-    let rendered = render_gc_state(&state).unwrap();
+    let rendered = render_gc_state(&state, 0).unwrap();
     assert_eq!(rendered["metering"]["product"], state["usage"]["product"]);
     assert_eq!(
         rendered["metering"]["product"]["restored_bytes"]["quantity"],
@@ -656,7 +656,7 @@ fn product_status_preserves_current_totals_coverage_and_unknowns() {
     );
     state["usage"].as_object_mut().unwrap().remove("product");
     assert_eq!(
-        render_gc_state(&state).unwrap()["metering"]["product"],
+        render_gc_state(&state, 0).unwrap()["metering"]["product"],
         serde_json::Value::Null
     );
 }
@@ -666,13 +666,13 @@ fn gc_status_exposes_held_ledger_refusal() {
     let _kdf_slot = crate::test_support::kdf();
     let mut state = captured_state("populated");
     assert_eq!(
-        gc_status_from_state("acct".into(), &state)["metering"]["ledgerRefused"],
+        gc_status_from_state("acct".into(), &state, 0)["metering"]["ledgerRefused"],
         serde_json::Value::Null
     );
     state["usage"]["ledger_refused"] =
         json!({"code":"account_not_active","since":1000,"lastChecked":2000});
     assert_eq!(
-        gc_status_from_state("acct".into(), &state)["metering"]["ledgerRefused"],
+        gc_status_from_state("acct".into(), &state, 0)["metering"]["ledgerRefused"],
         state["usage"]["ledger_refused"]
     );
 }
@@ -680,19 +680,27 @@ fn gc_status_exposes_held_ledger_refusal() {
 #[test]
 fn gc_status_reports_optional_signin_codes() {
     let mut state = captured_state("populated");
-    let legacy = gc_status_from_state("acct".into(), &state);
+    let now = 500_000;
+    let render_at =
+        |state: &serde_json::Value, now| gc_status_from_state("acct".into(), state, now);
+    let legacy = render_at(&state, now);
     assert_eq!(legacy.get("signinCodes"), Some(&serde_json::Value::Null));
     assert_eq!(legacy["pendingDeletion"], 4);
     assert_eq!(legacy["error"], serde_json::Value::Null);
 
-    state["signin_codes"] = json!({"oldest_seen_at": 150000, "expiry_cutoff": 200000});
+    state["signin_codes"] = json!({"oldest_seen_at": 150000, "expiry_window_ms": 300000});
     let mut populated = legacy.clone();
     populated["signinCodes"] = json!({"oldestSeenAt": 150000, "expiryCutoff": 200000});
-    assert_eq!(gc_status_from_state("acct".into(), &state), populated);
+    assert_eq!(render_at(&state, now), populated);
+    assert_eq!(
+        render_at(&state, now + 1)["signinCodes"]["expiryCutoff"],
+        200001
+    );
+    assert_eq!(render_at(&state, 1)["signinCodes"]["expiryCutoff"], 0);
 
     for unavailable in [serde_json::Value::Null, json!({"oldest_seen_at": 150000})] {
         state["signin_codes"] = unavailable;
-        assert_eq!(gc_status_from_state("acct".into(), &state), legacy);
+        assert_eq!(render_at(&state, now), legacy);
     }
 }
 
@@ -703,7 +711,7 @@ fn gc_status_shows_an_unset_retention_policy_as_absent_not_zero() {
     // How the Worker spells "no policy": 0 generations and a null age.
     assert_eq!(state["retention_keep_generations"], json!(0));
     assert_eq!(state["retention_keep_days"], serde_json::Value::Null);
-    let gc = gc_status_from_state("acct".into(), &state);
+    let gc = gc_status_from_state("acct".into(), &state, 0);
     assert_eq!(gc["error"], serde_json::Value::Null, "{gc}");
     assert_eq!(gc["retentionKeepGenerations"], serde_json::Value::Null);
     assert_eq!(gc["retentionKeepDays"], serde_json::Value::Null);
@@ -727,7 +735,7 @@ fn gc_status_reports_no_numbers_when_the_state_read_fails() {
     // Every key the populated rendering carries must be present and null
     // in the failure rendering, so a field added to one and not the other
     // fails here.
-    let populated = gc_status_from_state("acct".into(), &captured_state("populated"));
+    let populated = gc_status_from_state("acct".into(), &captured_state("populated"), 0);
     let assert_no_numbers = |gc: &serde_json::Value, expected_error: &str| {
         assert_eq!(keys(gc), keys(&populated));
         assert_eq!(gc["configured"], json!(true));
@@ -782,7 +790,7 @@ fn gc_status_reports_no_numbers_when_the_state_read_fails() {
                 parent.remove(name);
             }
         }
-        assert_no_numbers(&gc_status_from_state("acct".into(), &state), expected);
+        assert_no_numbers(&gc_status_from_state("acct".into(), &state, 0), expected);
     }
 }
 

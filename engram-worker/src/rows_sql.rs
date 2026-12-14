@@ -33,11 +33,19 @@ struct RosterBackfillSqlRow {
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const MAX_SQL_INTEGER: i64 = (1_i64 << 53) - 1;
 
+// Keep a nonce through both replay windows, including the boundary millisecond.
+pub(super) const NONCE_EXPIRY_WINDOW_MS: u64 = {
+    let envelope = engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS;
+    let challenge = engram_core::cloud::sync::CHALLENGE_TTL_MS;
+    if envelope > challenge {
+        envelope
+    } else {
+        challenge
+    }
+};
+
 pub(super) fn nonce_expiry_cutoff(now: u64) -> u64 {
-    // Keep a nonce through both replay windows, including the boundary millisecond.
-    let window = engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS
-        .max(engram_core::cloud::sync::CHALLENGE_TTL_MS);
-    now.saturating_sub(window)
+    now.saturating_sub(NONCE_EXPIRY_WINDOW_MS)
 }
 
 pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload,CASE WHEN backup_wiping=0 AND v3_ready=0 THEN backup_wipe_progress END AS drain FROM v2_registers WHERE id=1";
