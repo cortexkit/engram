@@ -2,15 +2,86 @@
 
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
+use serde_json::{json, Value};
 use subc_protocol::{
     session::{OperatorConfirmReply, OperatorConfirmRequest},
     ErrorBody, Frame, FrameType,
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::control_flags;
+use crate::{control_flags, ModuleError};
 
-type Refusal = (String, String);
+pub(crate) const REFUSAL_MESSAGE: &str = "operator confirmation refused this operation";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) code: &'static str,
+    pub(crate) daemon_code: String,
+    reason: Option<String>,
+}
+
+impl Refusal {
+    pub(crate) fn new(code: &'static str, daemon_code: impl Into<String>) -> Self {
+        Self {
+            code,
+            daemon_code: daemon_code.into(),
+            reason: None,
+        }
+    }
+
+    fn from_daemon(error: ErrorBody) -> Self {
+        let code = match error.code.as_str() {
+            "operator_declined" => "operator_declined",
+            "operator_summary_invalid"
+            | "operator_request_not_permitted"
+            | "not_registered"
+            | "unsupported_control_frame" => "operator_confirm_failed",
+            _ => "operator_presence_unavailable",
+        };
+        let reason = error
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["reason"].as_str())
+            .map(str::to_owned);
+        Self {
+            code,
+            daemon_code: error.code,
+            reason,
+        }
+    }
+
+    pub(crate) fn add_reason(&self, detail: &mut Value) {
+        if let Some(reason) = &self.reason {
+            detail["reason"] = json!(reason);
+        }
+    }
+
+    pub(crate) fn daemon_detail(&self) -> Value {
+        let mut detail = json!({"daemonCode": self.daemon_code});
+        self.add_reason(&mut detail);
+        detail
+    }
+
+    pub(crate) async fn send(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        request: &Frame,
+    ) -> Result<(), ModuleError> {
+        let mut body = serde_json::to_value(ErrorBody::new(self.code, REFUSAL_MESSAGE))
+            .map_err(ModuleError::Json)?;
+        body["detail"] = self.daemon_detail();
+        let header = &request.header;
+        crate::send_route_error_body(
+            writer,
+            header.ver,
+            header.channel,
+            header.epoch,
+            header.corr,
+            body,
+        )
+        .await
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Connection {
@@ -137,20 +208,7 @@ impl Connection {
                 }
             }
             FrameType::Error => match serde_json::from_slice::<ErrorBody>(&reply.body) {
-                Ok(error) => Err(match error.code.as_str() {
-                    "operator_declined" => ("operator_declined".into(), error.code),
-                    "operator_summary_invalid"
-                    | "operator_request_not_permitted"
-                    | "not_registered"
-                    | "unsupported_control_frame" => failed(&error.code),
-                    _ => unavailable(
-                        error
-                            .detail
-                            .as_ref()
-                            .and_then(|detail| detail["reason"].as_str())
-                            .unwrap_or(&error.code),
-                    ),
-                }),
+                Ok(error) => Err(Refusal::from_daemon(error)),
                 Err(_) => Err(unavailable("invalid_confirmation_error")),
             },
             _ => Err(unavailable("invalid_confirmation_frame")),
@@ -217,14 +275,14 @@ impl Drop for PendingCall<'_> {
 }
 
 fn failed(code: &str) -> Refusal {
-    ("operator_confirm_failed".into(), code.into())
+    Refusal::new("operator_confirm_failed", code)
 }
 
 fn unavailable(code: &str) -> Refusal {
-    ("operator_presence_unavailable".into(), code.into())
+    Refusal::new("operator_presence_unavailable", code)
 }
 
-pub(crate) fn summary(summary: String) -> Result<String, Refusal> {
+pub(crate) fn summary(summary: String) -> Result<String, (String, String)> {
     // Refuse, rather than truncate, an effect the person could not see in full.
     if summary.is_empty()
         || summary.len() > 200
@@ -391,7 +449,7 @@ mod tests {
             json!(null),
         ] {
             assert_eq!(
-                answer(FrameType::Response, body).await.unwrap_err().0,
+                answer(FrameType::Response, body).await.unwrap_err().code,
                 "operator_presence_unavailable"
             );
         }
@@ -417,14 +475,14 @@ mod tests {
                     json!({"code":daemon_code, "message":"refused"})
                 )
                 .await,
-                Err((engram_code.into(), daemon_code.into()))
+                Err(Refusal::new(engram_code, daemon_code))
             );
         }
         assert_eq!(
             answer(FrameType::Error, json!({"wrong":"body"}))
                 .await
                 .unwrap_err()
-                .0,
+                .code,
             "operator_presence_unavailable"
         );
     }
@@ -437,10 +495,7 @@ mod tests {
             connection
                 .confirm(&writer, &request(), "purge the backup account".into(), None)
                 .await,
-            Err((
-                "operator_confirm_failed".into(),
-                "unsupported_control_frame".into()
-            ))
+            Err(failed("unsupported_control_frame"))
         );
         assert!(outgoing.try_recv().is_err());
     }
@@ -501,7 +556,7 @@ mod tests {
             connection.confirm(&writer, &request, "purge the backup account".into(), None),
             daemon
         );
-        assert_eq!(result.unwrap_err().0, "operator_presence_unavailable");
+        assert_eq!(result.unwrap_err().code, "operator_presence_unavailable");
     }
 
     #[tokio::test]
@@ -517,14 +572,14 @@ mod tests {
             connection.confirm(&writer, &request, "purge the backup account".into(), None),
             daemon
         );
-        assert_eq!(result.unwrap_err().0, "operator_presence_unavailable");
+        assert_eq!(result.unwrap_err().code, "operator_presence_unavailable");
         assert_eq!(outgoing.recv().await.unwrap().header.ty, FrameType::Cancel);
         assert_eq!(
             connection
                 .confirm(&writer, &request, "purge the backup account".into(), None)
                 .await
                 .unwrap_err()
-                .0,
+                .code,
             "operator_presence_unavailable"
         );
         assert!(outgoing.try_recv().is_err());
@@ -577,5 +632,36 @@ mod tests {
             error["detail"]["daemonCode"],
             "operator_request_not_permitted"
         );
+    }
+
+    #[tokio::test]
+    async fn confirmation_wire_preserves_daemon_code_and_optional_reason_separately() {
+        let (writer, mut outgoing) = mpsc::channel::<Frame>(2);
+        for (detail, expected) in [
+            (
+                json!({"reason":"no_key"}),
+                json!({"daemonCode":"operator_presence_unavailable","reason":"no_key"}),
+            ),
+            (
+                json!({}),
+                json!({"daemonCode":"operator_presence_unavailable"}),
+            ),
+        ] {
+            let refusal = answer(
+                FrameType::Error,
+                json!({"code":"operator_presence_unavailable",
+                "message":"operator refused", "detail": detail}),
+            )
+            .await
+            .unwrap_err();
+            refusal.send(&writer, &request()).await.unwrap();
+            let frame = outgoing.recv().await.unwrap();
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(
+                body,
+                json!({"code":"operator_presence_unavailable", "message":REFUSAL_MESSAGE,
+                "detail":expected})
+            );
+        }
     }
 }

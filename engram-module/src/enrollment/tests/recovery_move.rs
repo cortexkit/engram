@@ -1,7 +1,7 @@
 use super::test_cloud::TestCloud;
 use super::wrapper_signed::enrolled_worker;
 use crate::enrollment::recovery_move::{
-    execute, handle, overview, prepare, Prepared, DECLINED_LINE, READY_LINE,
+    execute, handle, overview, prepare, MoveRefusal, Prepared, DECLINED_LINE, READY_LINE,
 };
 use crate::enrollment::recovery_renewal::check_all;
 use crate::enrollment::recovery_seal::RecoverySealKey;
@@ -35,10 +35,10 @@ fn no_vault(_: &EngramState) -> Result<RecoverySealKey, Refusal> {
     panic!("the vault must not be consulted here")
 }
 
-fn declined(_: String) -> std::future::Ready<Result<(), Refusal>> {
-    std::future::ready(Err((
-        "operator_declined".into(),
-        "operator_declined".into(),
+fn declined(_: String) -> std::future::Ready<Result<(), crate::operator_confirm::Refusal>> {
+    std::future::ready(Err(crate::operator_confirm::Refusal::new(
+        "operator_declined",
+        "operator_declined",
     )))
 }
 
@@ -271,7 +271,10 @@ async fn recovery_move_decline_is_recorded_and_the_op_moves_later() {
     })
     .await
     .unwrap_err();
-    assert_eq!(refusal.0, "operator_declined");
+    let MoveRefusal::Confirmation(refusal) = refusal else {
+        panic!("expected a confirmation refusal")
+    };
+    assert_eq!(refusal.code, "operator_declined");
     assert_eq!(
         summaries.lock().unwrap().as_slice(),
         [crate::approval::recovery_move_summary()]
@@ -506,13 +509,16 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
         &a.state,
         params.clone(),
         no_vault,
-        |_| -> std::future::Ready<Result<(), Refusal>> {
+        |_| -> std::future::Ready<Result<(), crate::operator_confirm::Refusal>> {
             panic!("no prompt while a computer has not updated")
         },
     )
     .await
     .unwrap_err();
-    assert_eq!(refusal.0, "readers_not_ready");
+    let MoveRefusal::Operation((code, _)) = refusal else {
+        panic!("expected a readiness refusal")
+    };
+    assert_eq!(code, "readers_not_ready");
 
     // The second computer's new build reports reader 2 when it mints a token.
     tokio::task::block_in_place(|| {

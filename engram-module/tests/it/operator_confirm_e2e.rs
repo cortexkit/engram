@@ -669,6 +669,7 @@ async fn unavailable_presence_preserves_store_and_disk() {
         error["detail"]["daemonCode"],
         "operator_presence_unavailable"
     );
+    assert_eq!(error["detail"]["reason"], "provider_error");
     assert_eq!(snapshot(&daemon), before);
     assert!(!home(&daemon).join("keystore.json").exists());
     assert_eq!(support::prompt_events(&daemon.operator_events).len(), 1);

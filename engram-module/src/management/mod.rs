@@ -669,7 +669,15 @@ pub(crate) async fn handle_management_request_from(
             |summary| state.operator.confirm(writer, &frame, summary, None),
         )
         .await;
-        return send_route_result(writer, ver, channel, epoch, corr, result).await;
+        return match result {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(crate::enrollment::recovery_move::MoveRefusal::Operation(error)) => {
+                send_route_result(writer, ver, channel, epoch, corr, Err(error)).await
+            }
+            Err(crate::enrollment::recovery_move::MoveRefusal::Confirmation(refusal)) => {
+                refusal.send(writer, &frame).await
+            }
+        };
     }
     // Track this op for the health lane's oldest-in-flight metric; the
     // guard drops on every return path (including early errors).
@@ -712,7 +720,7 @@ pub(crate) async fn handle_management_request_from(
                     None => Ok(()),
                 };
                 match permission {
-                    Err(refusal) => Err(refusal),
+                    Err(refusal) => return refusal.send(writer, &frame).await,
                     Ok(()) => {
                         run_management_op(
                             Arc::clone(state),

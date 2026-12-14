@@ -110,6 +110,7 @@ and keyset before deleting secrets so a later call can finish that erasure.
 
 These errors include `detail.daemonCode` with the daemon's refusal code (or
 a local diagnostic such as `unsupported_control_frame` for an older daemon).
+If the daemon supplies a reason, it is reported separately as `detail.reason`.
 Every failure refuses the operation. Approval authorizes only that one
 in-flight operation: legacy recovery-code redisplays and idempotent sets ask again,
 and no approval is cached. One operation asks once: a call without `fresh`
@@ -816,7 +817,7 @@ Bring and preview refuse `not_enrolled`, `source_not_backed_up`, or
 refuses `generation_unavailable` when a selected generation is gone, `busy`
 with `detail.retryable: true` when another run holds the restore slot,
 `operator_declined` for a decline, and `operator_presence_unavailable` with
-`detail.reason` when confirmation is unavailable.
+`detail.reason` when confirmation is unavailable and the daemon supplies a reason.
 
 **`project_files.sources {projectId}`** returns an array with the last completed
 bring per target folder: `{targetRoot, from: {computer, machine, name, path},

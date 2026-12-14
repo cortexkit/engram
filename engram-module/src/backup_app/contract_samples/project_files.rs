@@ -498,7 +498,7 @@ async fn bring_refusals(desktop: &mut Route, samples: &mut Samples<'_>, query: &
     assert_eq!(busy["detail"]["retryable"], true);
     drop(guard);
     desktop.confirmation = Confirmation::Decline;
-    desktop
+    let declined = desktop
         .sample(
             samples,
             "bring-operator-declined",
@@ -507,6 +507,7 @@ async fn bring_refusals(desktop: &mut Route, samples: &mut Samples<'_>, query: &
             Some("operator_declined"),
         )
         .await;
+    assert!(declined["detail"].get("reason").is_none());
     desktop.confirmation = Confirmation::NoKey;
     let presence = desktop
         .sample(

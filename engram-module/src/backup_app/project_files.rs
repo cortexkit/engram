@@ -275,13 +275,15 @@ pub(crate) async fn bring(
         .operator
         .confirm(writer, frame, summary, None)
         .await
-        .map_err(|(code, reason)| Refusal {
-            code: if code == "operator_declined" {
-                code
+        .map_err(|refusal| {
+            let code = if refusal.code == "operator_declined" {
+                refusal.code
             } else {
-                "operator_presence_unavailable".into()
-            },
-            detail: json!({"message":"operator confirmation refused this bring","reason":reason}),
+                "operator_presence_unavailable"
+            };
+            let mut reply = Refusal::new(code, "operator confirmation refused this bring");
+            refusal.add_reason(&mut reply.detail);
+            reply
         })?;
     blocking(state, move |state| {
         let _guard = RunGuard::acquire(state, RunKind::Restore).map_err(bring_error)?;

@@ -69,12 +69,13 @@ pub(crate) async fn handle(
             approval::routine_confirmation_operation(method, false),
         )
         .await
-        .map_err(|(code, daemon_code)| Refusal {
-            code,
-            detail: json!({
-                "message": "operator confirmation refused this operation",
-                "daemonCode": daemon_code,
-            }),
+        .map_err(|refusal| {
+            let mut detail = refusal.daemon_detail();
+            detail["message"] = json!(crate::operator_confirm::REFUSAL_MESSAGE);
+            Refusal {
+                code: refusal.code.into(),
+                detail,
+            }
         })?;
 
     super::jobs::blocking(state, move |state| {

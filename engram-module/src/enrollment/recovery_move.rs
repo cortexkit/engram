@@ -27,6 +27,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 type Refusal = (String, String);
 
+#[derive(Debug)]
+pub(crate) enum MoveRefusal {
+    Operation(Refusal),
+    Confirmation(crate::operator_confirm::Refusal),
+}
+
+impl From<Refusal> for MoveRefusal {
+    fn from(refusal: Refusal) -> Self {
+        Self::Operation(refusal)
+    }
+}
+
 pub(crate) const READY_LINE: &str =
     "Backup recovery can move to your vault's recovery key. Open Backup and Restore to finish.";
 pub(crate) const DECLINED_LINE: &str = "Backups still use the old recovery code";
@@ -413,16 +425,16 @@ pub(crate) async fn handle<F, Fut>(
     params: Value,
     get_key: GetKey,
     confirm: F,
-) -> Result<Value, Refusal>
+) -> Result<Value, MoveRefusal>
 where
     F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Result<(), Refusal>>,
+    Fut: Future<Output = Result<(), crate::operator_confirm::Refusal>>,
 {
     let Ok(_lock) = MOVE_LOCK.try_lock() else {
-        return Err((
+        return Err(MoveRefusal::Operation((
             "recovery_move_in_progress".into(),
             "Backup recovery is already being moved on this computer".into(),
-        ));
+        )));
     };
     let check_params = params.clone();
     let key = match blocking(state, move |state| prepare(state, &check_params, get_key)).await? {
@@ -431,10 +443,12 @@ where
     };
     if let Err(refusal) = confirm(crate::approval::recovery_move_summary()).await {
         drop(key);
-        if refusal.0 == "operator_declined" {
+        if refusal.code == "operator_declined" {
             blocking(state, record_decline).await?;
         }
-        return Err(refusal);
+        return Err(MoveRefusal::Confirmation(refusal));
     }
-    blocking(state, move |state| execute(state, &params, key)).await
+    blocking(state, move |state| execute(state, &params, key))
+        .await
+        .map_err(Into::into)
 }

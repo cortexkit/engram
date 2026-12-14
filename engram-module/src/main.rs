@@ -987,7 +987,7 @@ pub(crate) async fn send_route_error(
         code,
         "operator_declined" | "operator_presence_unavailable" | "operator_confirm_failed"
     ) {
-        error["message"] = json!("operator confirmation refused this operation");
+        error["message"] = json!(operator_confirm::REFUSAL_MESSAGE);
         error["detail"] = json!({ "daemonCode": message });
     }
     if code == "offset_mismatch" {

@@ -120,8 +120,7 @@
       "reply": {
         "code": "operator_declined",
         "detail": {
-          "message": "operator confirmation refused this bring",
-          "reason": "operator_declined"
+          "message": "operator confirmation refused this bring"
         },
         "message": "operator confirmation refused this bring"
       }

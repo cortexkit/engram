@@ -50,6 +50,14 @@ impl From<(String, String)> for Refusal {
     }
 }
 
+impl From<crate::operator_confirm::Refusal> for Refusal {
+    fn from(refusal: crate::operator_confirm::Refusal) -> Self {
+        let mut reply = Self::new(refusal.code, &refusal.daemon_code);
+        refusal.add_reason(&mut reply.detail);
+        reply
+    }
+}
+
 pub(crate) fn storage(error: impl std::fmt::Display) -> Refusal {
     Refusal::new("store_failed", error.to_string())
 }
