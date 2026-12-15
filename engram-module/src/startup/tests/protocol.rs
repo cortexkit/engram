@@ -68,6 +68,7 @@ fn manifest_declares_module_and_display_names() {
     let wire = serde_json::to_value(manifest("engram")).unwrap();
     assert_eq!(wire["module_name"], json!("Engram"));
     assert_eq!(wire["display_name"], json!("Backup and Restore"));
+    assert_eq!(wire["icon"], json!("database-backup"));
 }
 
 #[test]

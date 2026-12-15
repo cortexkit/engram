@@ -1084,6 +1084,9 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     .expect("the static display name is valid")
     .module_name(Some("Engram".into()))
     .expect("the static module name is valid")
+    // A Lucide icon name; the apps draw it beside the module's Settings row.
+    .icon("database-backup")
+    .expect("the static icon name is valid")
     .hosts_third_party_code(false)
     .provider_declarations(Some(std::collections::BTreeMap::from([(
         "callosum".into(),
