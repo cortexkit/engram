@@ -1,0 +1,11 @@
+{
+  "error": {
+    "code": "trim_cut_reserved",
+    "message": "trim_cut_reserved"
+  },
+  "method": "cut.discard_waiting",
+  "params": {
+    "module": "cerebellum",
+    "sessionRef": "07070707070707070707070707070707"
+  }
+}

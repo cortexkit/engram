@@ -161,7 +161,25 @@ async fn cut_discard_waiting_contract_samples() {
             ENTORHINAL,
             json!({"sessionRef":crate::hex16(&waiting),"module":"entorhinal"}),
         ),
+        ("07-unknown-stream.json", ENTORHINAL, request([6; 16])),
     ] {
         pin_sample(&state, caller, name, CUT_DISCARD_WAITING, params).await;
     }
+
+    let (unreleased, cut) = ([7; 16], [8; 16]);
+    import_cut(&state, unreleased, cut, false);
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .accept_hub_takeover(cut)
+        .unwrap();
+    pin_sample(
+        &state,
+        ENTORHINAL,
+        "08-unreleased-cut.json",
+        CUT_DISCARD_WAITING,
+        request(unreleased),
+    )
+    .await;
 }

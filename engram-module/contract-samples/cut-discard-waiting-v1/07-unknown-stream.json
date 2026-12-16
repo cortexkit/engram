@@ -1,0 +1,11 @@
+{
+  "error": {
+    "code": "not_waiting",
+    "message": "not_waiting"
+  },
+  "method": "cut.discard_waiting",
+  "params": {
+    "module": "cerebellum",
+    "sessionRef": "06060606060606060606060606060606"
+  }
+}
