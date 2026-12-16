@@ -537,7 +537,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             } else {
                 "resume or start a wipe of"
             };
-            format!("{action} cloud backups and conversation-stream copies; clear local backup state; keep the account, enrolled devices, agent records and memory streams; re-upload locally held sessions")
+            format!("{action} cloud backups and conversation-stream copies; clear local backup state; keep the account, enrolled devices, Fonso records and memory streams; re-upload locally held sessions")
         }
         UNENROLL_OP => {
             phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
@@ -1128,7 +1128,7 @@ mod tests {
             "clear local backup state",
             "keep the account",
             "enrolled devices",
-            "agent records",
+            "Fonso records",
             "memory streams",
             "re-upload locally held sessions",
         ] {

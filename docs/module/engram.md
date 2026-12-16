@@ -1,6 +1,6 @@
 # Backup and Restore
 
-Backup and Restore keeps an encrypted backup of your CortexKit data and helps you get it back. Once a day it copies each module's data, your CortexKit settings folder and the project files you choose. With cloud backup on, it encrypts everything on this computer and uploads it. Without it, nothing leaves this computer. It also saves your agents' session history, which lets an agent move to another computer or into an archive file.
+Backup and Restore keeps an encrypted backup of your CortexKit data and helps you get it back. Once a day it copies each module's data, your CortexKit settings folder and the project files you choose. With cloud backup on, it encrypts everything on this computer and uploads it. Without it, nothing leaves this computer. It also saves your Fonsos' session history, which lets a Fonso move to another computer or into an archive file.
 
 ## What it does
 
@@ -16,7 +16,7 @@ Every backup includes your CortexKit settings folder. By default that is `~/.con
 
 ### Project folders you opt in
 
-A project's files are backed up only when its checkout has a `.engram` file at the root that git tracks. Only projects that Agents and Projects currently lists are included.
+A project's files are backed up only when its folder has a `.engram` file at the root. In a git checkout, git must track that file. A folder without one is never in the nightly backup. Only projects that Agents and Projects currently lists are included.
 
 The `.engram` file is a UTF-8 list of what to include:
 
@@ -40,21 +40,21 @@ A listed path that doesn't exist is noted at backup time. A missing checkout is 
 
 ### Restoring beside your live data
 
-A restore never writes module data over the live copy. It places the restored files beside the live data, and the module that owns them imports them. Some restores need several modules, such as one agent session held by more than one module. The `restoreKinds` setting names the modules for each kind and the order they import in.
+A restore never writes module data over the live copy. It places the restored files beside the live data, and the module that owns them imports them. Some restores need several modules, such as one Fonso's session held by more than one module. The `restoreKinds` setting names the modules for each kind and the order they import in.
 
 Project files can go back to their original checkout, if Agents and Projects still lists it, or to a folder you choose.
 
-### Agent session history
+### Fonso session history
 
-Modules save their agents' conversation logs through Backup and Restore. Each log is written on this computer first. With cloud backup on, new history uploads about every five minutes.
+Modules save their Fonsos' conversation logs through Backup and Restore. Each log is written on this computer first. With cloud backup on, new history uploads about every five minutes.
 
-That history is what lets an agent move between your computers. Agents and Projects runs the move. It travels as encrypted data through CortexKit's shared storage, not through your backup account, so it works with or without cloud backup.
+That history is what lets a Fonso move between your computers. Agents and Projects runs the move. It travels as encrypted data through CortexKit's shared storage, not through your backup account, so it works with or without cloud backup.
 
-Agent archive files use the same history. Archiving writes one encrypted `.ckagent` file on this computer and checks it before the agent stops writing there. You can restore an archive on this computer or another one.
+Fonso archive files use the same history. Archiving writes one encrypted `.ckagent` file on this computer and checks it before the Fonso stops writing there. You can restore an archive on this computer or another one.
 
 ### Without a cloud backup account
 
-Without cloud backup, no backup leaves this computer. Session history is still saved here, agents can still move between computers, and you can still write and restore archive files. On a computer without a cloud backup account, archive files are protected by a password you enter.
+Without cloud backup, no backup leaves this computer. Session history is still saved here, Fonsos can still move between computers, and you can still write and restore archive files. On a computer without a cloud backup account, archive files are protected by a password you enter.
 
 ## How to use it
 
@@ -98,9 +98,9 @@ Choose a backup, or use the newest, and choose what to restore. A trial run prep
 
 When a restore replaces files, it keeps the originals for seven days unless you ask it not to.
 
-### Agent archive files
+### Fonso archive files
 
-The CortexKit desktop app lists your agent archive files. It can also copy, import and delete them. Each file shows whether this computer can open it. A file you have restored before is marked, and you can still restore it again.
+The Alfonso desktop app lists your Fonso archive files. It can also copy, import and delete them. Each file shows whether this computer can open it. A file you have restored before is marked, and you can still restore it again.
 
 Archive files are not part of the cloud backup. To keep one safe from losing this computer, save a copy somewhere else.
 
@@ -178,7 +178,7 @@ Backup and Restore keeps its data in one folder by default:
 - macOS and Linux: `~/.local/share/cortexkit/engram`, or `$XDG_DATA_HOME/cortexkit/engram` if you set it
 - Windows: `%LOCALAPPDATA%\cortexkit\engram`
 
-The folder holds the local database (`store.db`), the setup file (`keystore.json`) and the `archives` folder for agent archive files. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
+The folder holds the local database (`store.db`), the setup file (`keystore.json`) and the `archives` folder for Fonso archive files. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
 
 ### Retention
 
@@ -207,7 +207,7 @@ Every setting applies live, with no restart. If a change is invalid, Backup and 
 
 ### `/workerUrl`
 
-The address of the cloud backup service this computer uploads to. Leaving it empty removes the cloud target but does not unenroll this computer. An enrolled session needs a writer lease: time-limited permission from the cloud for this computer to write the session. Clearing the address can block writes that need to obtain or renew that permission. Agent moves and archive files do not use this address for transport.
+The address of the cloud backup service this computer uploads to. Leaving it empty removes the cloud target but does not unenroll this computer. An enrolled session needs a writer lease: time-limited permission from the cloud for this computer to write the session. Clearing the address can block writes that need to obtain or renew that permission. Fonso moves and archive files do not use this address for transport.
 
 Use an absolute HTTPS URL with a host. Plain HTTP is accepted only with the host `localhost`, `127.0.0.1` or `[::1]`, for local testing. The URL cannot contain a query or a fragment. Trailing slashes are removed when the address is used.
 
@@ -234,7 +234,7 @@ safety checks.
 
 ### `/restoreKinds`
 
-The kinds of multi-module restore this computer knows, such as restoring one agent session. Each entry names a kind and the modules that take part. A restore of a kind that isn't listed is refused.
+The kinds of multi-module restore this computer knows, such as restoring one Fonso's session. Each entry names a kind and the modules that take part. A restore of a kind that isn't listed is refused.
 
 Default: an empty list. Applies live.
 

@@ -1131,37 +1131,37 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: archive::ops::LIST_OP.to_string(),
                     kind: ManagementOperationKind::Query,
-                    description: Some("List published local agent archives and whether each can be opened.".to_string()),
+                    description: Some("List published local Fonso archives and whether each can be opened.".to_string()),
                 },
                 ManagementOperation {
                     name: archive::ops::READ_OP.to_string(),
                     kind: ManagementOperationKind::Query,
-                    description: Some("Read a chunk of a published agent archive's encrypted file.".to_string()),
+                    description: Some("Read a chunk of a published Fonso archive's encrypted file.".to_string()),
                 },
                 ManagementOperation {
                     name: archive::ops::DELETE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Delete a published agent archive not in use by a cut.".to_string()),
+                    description: Some("Delete a published Fonso archive not in use by a cut.".to_string()),
                 },
                 ManagementOperation {
                     name: archive::import::BEGIN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Start or resume staging an encrypted agent archive.".to_string()),
+                    description: Some("Start or resume staging an encrypted Fonso archive.".to_string()),
                 },
                 ManagementOperation {
                     name: archive::import::APPEND_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Append a chunk to an agent archive upload.".to_string()),
+                    description: Some("Append a chunk to a Fonso archive upload.".to_string()),
                 },
                 ManagementOperation {
                     name: archive::import::STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
-                    description: Some("Report the durable byte count and state of an agent archive upload.".to_string()),
+                    description: Some("Report the durable byte count and state of a Fonso archive upload.".to_string()),
                 },
                 ManagementOperation {
                     name: archive::import::COMMIT_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Verify and publish a staged agent archive.".to_string()),
+                    description: Some("Verify and publish a staged Fonso archive.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_STATUS_OP.to_string(),

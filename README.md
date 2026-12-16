@@ -8,8 +8,8 @@
 Engram is the encrypted backup module for CortexKit. A local daemon module
 (`ck-engram`) captures the data other CortexKit modules declare, encrypts every
 object on the computer before it leaves, and publishes nightly backups to a
-cloud service that never holds the keys. It also stores agents' session
-streams, so an agent can be moved from one computer to another.
+cloud service that never holds the keys. It also stores Fonsos' session
+streams, so a Fonso can be moved from one computer to another.
 
 Where to read next:
 
