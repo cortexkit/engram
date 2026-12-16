@@ -893,7 +893,7 @@ impl EngramState {
         self.log_session_recovery_issue(session_ref, reason, false);
     }
 
-    pub(super) fn log_session_recovery_retry(&self, session_ref: [u8; 16], reason: &str) {
+    pub(crate) fn log_session_recovery_retry(&self, session_ref: [u8; 16], reason: &str) {
         self.log_session_recovery_issue(session_ref, reason, true);
     }
 
@@ -905,7 +905,10 @@ impl EngramState {
         progress.previous_lease_waits.remove(&session_ref);
         if retrying {
             progress.renewal_errors.remove(&session_ref);
-            progress.recovery_retries.insert(session_ref);
+            progress
+                .recovery_retries
+                .entry(session_ref)
+                .or_insert_with(tokio::time::Instant::now);
         } else {
             progress.recovery_retries.remove(&session_ref);
             progress.renewal_errors.insert(session_ref);
@@ -937,7 +940,7 @@ impl EngramState {
                 let sessions: std::collections::HashSet<_> = sessions.iter().collect();
                 progress
                     .recovery_retries
-                    .retain(|session| sessions.contains(session));
+                    .retain(|session, _| sessions.contains(session));
             }
         }
     }

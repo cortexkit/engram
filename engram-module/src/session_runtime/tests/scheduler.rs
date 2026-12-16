@@ -3411,7 +3411,7 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
         let progress = state.session_progress_health.lock().unwrap();
         assert!(progress.held_elsewhere.contains(&id));
         assert!(!progress.renewal_errors.contains(&id));
-        assert!(!progress.recovery_retries.contains(&id));
+        assert!(!progress.recovery_retries.contains_key(&id));
         drop(progress);
         assert!(!session::device_lease::admits(
             ks.account_id,

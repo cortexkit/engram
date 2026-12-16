@@ -190,7 +190,8 @@ impl Drop for RunGuard {
 #[derive(Default)]
 pub(crate) struct SessionProgressHealth {
     pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
-    pub(crate) recovery_retries: std::collections::BTreeSet<[u8; 16]>,
+    /// Start of each session's consecutive compare-and-set retries.
+    pub(crate) recovery_retries: std::collections::BTreeMap<[u8; 16], tokio::time::Instant>,
     pub(crate) upload_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) previous_lease_waits: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) held_elsewhere: std::collections::BTreeSet<[u8; 16]>,

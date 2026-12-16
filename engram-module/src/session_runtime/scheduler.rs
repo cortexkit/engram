@@ -1342,7 +1342,7 @@ impl EngramState {
                 RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
             }
             Err(error) => {
-                self.log_session_recovery_retry(
+                self.log_session_recovery_failure(
                     session,
                     &format!("lease_reacquire_failed: {error}"),
                 );
@@ -1424,7 +1424,7 @@ impl EngramState {
             _ => self.complete_recovery_verify(target, &ks, session, store),
         };
         if let Err((code, detail)) = result {
-            self.log_session_recovery_retry(session, &format!("verification: {code}: {detail}"));
+            self.log_session_recovery_failure(session, &format!("verification: {code}: {detail}"));
             if queued.is_some_and(|job| {
                 store.get_lease_state(session).is_ok_and(|row| {
                     !row.is_some_and(|row| door_verification_applies(job, store, &row))

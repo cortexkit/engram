@@ -462,6 +462,7 @@ async fn normal_recovery_starting_up_expires_after_ten_minutes() {
 async fn scheduled_lease_recovery_retry_does_not_read_as_renewal_failure() {
     let state = recovering_after_restart();
     let id = [0x51; 16];
+    tokio::time::advance(STARTING_UP_HEALTH_WINDOW + std::time::Duration::from_secs(1)).await;
     state
         .health_cache
         .write()
@@ -469,17 +470,36 @@ async fn scheduled_lease_recovery_retry_does_not_read_as_renewal_failure() {
         .session_backup
         .blocked
         .insert(id, SessionBackupBlocker::RenewalOverdue);
-    {
-        let mut progress = state.session_progress_health.lock().unwrap();
-        progress.previous_lease_waits.remove(&id);
-        progress.recovery_retries.insert(id);
-    }
-    tokio::time::advance(STARTING_UP_HEALTH_WINDOW + std::time::Duration::from_secs(1)).await;
+    state.log_session_recovery_retry(id, "lease row changed before persist");
 
     let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Ok, "{detail}");
     assert_eq!(detail, "1 session retrying lease recovery.");
     assert_eq!(assert_plain_health_summary(&summary), detail);
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_lease_recovery_retry_degrades_after_ten_minutes_of_cas_misses() {
+    use std::time::Duration;
+
+    let state = recovering_after_restart();
+    let id = [0x51; 16];
+    state.log_session_recovery_retry(id, "lease row changed before persist");
+    tokio::time::advance(Duration::from_secs(599)).await;
+    state.log_session_recovery_retry(id, "lease row changed before persist");
+    let (status, detail, _, _) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(detail, "1 session retrying lease recovery.");
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (status, detail, metrics, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert_eq!(metrics["sessionBackupBlocked"], true);
+    assert_eq!(detail, "1 session with a lease renewal error.");
+    assert_eq!(
+        assert_plain_health_summary(&summary),
+        "A session lease renewal failed."
+    );
 }
 
 #[test]

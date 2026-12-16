@@ -7,6 +7,7 @@ pub(crate) use status::*;
 use crate::*;
 
 const HEALTH_DETAIL_LIMIT: usize = 160;
+const RECOVERY_RETRY_HEALTH_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// Normal post-restart recovery is healthy only inside this monotonic window;
 /// beyond it, an unfinished recovery must be visible as a degraded problem.
 /// It includes one full five-minute crash wait and time to verify history.
@@ -49,6 +50,7 @@ impl SessionBackupStatus {
     fn phases(
         &self,
         progress: &crate::state::SessionProgressHealth,
+        retry_expired: impl Fn(&[u8; 16]) -> bool,
     ) -> std::collections::BTreeMap<SessionBackupPhase, usize> {
         use SessionBackupPhase::*;
 
@@ -58,7 +60,7 @@ impl SessionBackupStatus {
             .chain(progress.verifying.keys())
             .chain(progress.uploading.keys())
             .chain(&progress.renewal_errors)
-            .chain(&progress.recovery_retries)
+            .chain(progress.recovery_retries.keys())
             .chain(&progress.upload_errors)
             .chain(self.blocked.keys())
             .collect();
@@ -75,9 +77,9 @@ impl SessionBackupStatus {
                 VerifyingHistory
             } else if progress.upload_errors.contains(id) {
                 UploadError
-            } else if progress.renewal_errors.contains(id) {
+            } else if progress.renewal_errors.contains(id) || retry_expired(id) {
                 RenewalError
-            } else if progress.recovery_retries.contains(id) {
+            } else if progress.recovery_retries.contains_key(id) {
                 RetryingRecovery
             } else if let Some(blocker) = self.blocked.get(id) {
                 match blocker {
@@ -1213,7 +1215,13 @@ impl EngramState {
             let progress = self.session_progress_health.lock().ok();
             let empty_progress = crate::state::SessionProgressHealth::default();
             let progress = progress.as_deref().unwrap_or(&empty_progress);
-            snap.session_phases = snap.session_backup.phases(progress);
+            let now = tokio::time::Instant::now();
+            let retry_expired = |id: &[u8; 16]| {
+                progress.recovery_retries.get(id).is_some_and(|&started| {
+                    now.duration_since(started) >= RECOVERY_RETRY_HEALTH_WINDOW
+                })
+            };
+            snap.session_phases = snap.session_backup.phases(progress, retry_expired);
             snap.session_history_errors.retain(|id, _| {
                 !snap.session_backup.held_elsewhere.contains(id)
                     && !progress.held_elsewhere.contains(id)
@@ -1225,32 +1233,32 @@ impl EngramState {
             let actionable_overdue = |(id, blocker): (&[u8; 16], &SessionBackupBlocker)| {
                 matches!(blocker, SessionBackupBlocker::RenewalOverdue)
                     && !is_held_elsewhere(id)
-                    && !progress.recovery_retries.contains(id)
+                    && !progress.recovery_retries.contains_key(id)
             };
             // A lease wait or verification takes display precedence over an error
             // for the same session. Check the raw progress as well so a hidden
             // error cannot be mistaken for normal recovery.
-            session_non_recovery_problem = progress
+            let upload_failed = progress
                 .upload_errors
                 .iter()
-                .chain(&progress.renewal_errors)
-                .any(|id| !is_held_elsewhere(id))
-                || snap.session_backup.blocked.iter().any(actionable_overdue);
-            if progress
-                .upload_errors
-                .iter()
-                .any(|id| !is_held_elsewhere(id))
-            {
-                raw_session_problems.push(SESSION_UPLOAD_HEALTH_SUMMARY.into());
-            }
-            if progress
+                .any(|id| !is_held_elsewhere(id));
+            let renewal_failed = progress
                 .renewal_errors
                 .iter()
                 .any(|id| !is_held_elsewhere(id))
-            {
+                || progress
+                    .recovery_retries
+                    .keys()
+                    .any(|id| !is_held_elsewhere(id) && retry_expired(id));
+            let renewal_overdue = snap.session_backup.blocked.iter().any(actionable_overdue);
+            session_non_recovery_problem = upload_failed || renewal_failed || renewal_overdue;
+            if upload_failed {
+                raw_session_problems.push(SESSION_UPLOAD_HEALTH_SUMMARY.into());
+            }
+            if renewal_failed {
                 raw_session_problems.push(SESSION_RENEWAL_HEALTH_SUMMARY.into());
             }
-            if snap.session_backup.blocked.iter().any(actionable_overdue) {
+            if renewal_overdue {
                 raw_session_problems.push(SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY.into());
             }
         }
