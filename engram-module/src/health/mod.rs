@@ -20,6 +20,7 @@ pub(crate) const STARTING_UP_HEALTH_SUMMARY: &str =
 pub(crate) enum SessionBackupPhase {
     WaitingForPreviousLease,
     VerifyingHistory,
+    RetryingRecovery,
     Uploading,
     FinishingRecovery,
     RenewalOverdue,
@@ -34,6 +35,7 @@ impl SessionBackupPhase {
                 ("waiting for the previous lease to expire", "lease wait")
             }
             Self::VerifyingHistory => ("verifying history", "verifying history"),
+            Self::RetryingRecovery => ("retrying lease recovery", "recovery retry"),
             Self::Uploading => ("uploading", "uploading"),
             Self::FinishingRecovery => ("finishing recovery", "recovering"),
             Self::RenewalOverdue => ("past the lease renewal deadline", "renewal overdue"),
@@ -56,6 +58,7 @@ impl SessionBackupStatus {
             .chain(progress.verifying.keys())
             .chain(progress.uploading.keys())
             .chain(&progress.renewal_errors)
+            .chain(&progress.recovery_retries)
             .chain(&progress.upload_errors)
             .chain(self.blocked.keys())
             .collect();
@@ -74,6 +77,8 @@ impl SessionBackupStatus {
                 UploadError
             } else if progress.renewal_errors.contains(id) {
                 RenewalError
+            } else if progress.recovery_retries.contains(id) {
+                RetryingRecovery
             } else if let Some(blocker) = self.blocked.get(id) {
                 match blocker {
                     SessionBackupBlocker::WriterDeferred => FinishingRecovery,
@@ -613,6 +618,10 @@ fn session_summary_reasons(snap: &HealthSnapshot) -> (Vec<String>, Vec<String>) 
         (
             SessionBackupPhase::VerifyingHistory,
             "Session backup is still verifying history.",
+        ),
+        (
+            SessionBackupPhase::RetryingRecovery,
+            "Session backup is retrying lease recovery.",
         ),
         (
             SessionBackupPhase::FinishingRecovery,
@@ -1213,6 +1222,11 @@ impl EngramState {
                 snap.session_backup.held_elsewhere.contains(id)
                     || progress.held_elsewhere.contains(id)
             };
+            let actionable_overdue = |(id, blocker): (&[u8; 16], &SessionBackupBlocker)| {
+                matches!(blocker, SessionBackupBlocker::RenewalOverdue)
+                    && !is_held_elsewhere(id)
+                    && !progress.recovery_retries.contains(id)
+            };
             // A lease wait or verification takes display precedence over an error
             // for the same session. Check the raw progress as well so a hidden
             // error cannot be mistaken for normal recovery.
@@ -1221,10 +1235,7 @@ impl EngramState {
                 .iter()
                 .chain(&progress.renewal_errors)
                 .any(|id| !is_held_elsewhere(id))
-                || snap.session_backup.blocked.iter().any(|(id, blocker)| {
-                    matches!(blocker, SessionBackupBlocker::RenewalOverdue)
-                        && !is_held_elsewhere(id)
-                });
+                || snap.session_backup.blocked.iter().any(actionable_overdue);
             if progress
                 .upload_errors
                 .iter()
@@ -1239,17 +1250,17 @@ impl EngramState {
             {
                 raw_session_problems.push(SESSION_RENEWAL_HEALTH_SUMMARY.into());
             }
-            if snap.session_backup.blocked.iter().any(|(id, blocker)| {
-                matches!(blocker, SessionBackupBlocker::RenewalOverdue) && !is_held_elsewhere(id)
-            }) {
+            if snap.session_backup.blocked.iter().any(actionable_overdue) {
                 raw_session_problems.push(SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY.into());
             }
         }
         let session_backup_blocked = snap.session_backup.lease_read_failed
-            || snap
-                .session_phases
-                .keys()
-                .any(|phase| *phase != SessionBackupPhase::Uploading);
+            || snap.session_phases.keys().any(|phase| {
+                !matches!(
+                    phase,
+                    SessionBackupPhase::Uploading | SessionBackupPhase::RetryingRecovery
+                )
+            });
         let capture_failure_gate = self.capture_failure_gate_evaluation();
         // A refreshed snapshot below the failure ceiling proves the gate open:
         // the gate can only hold at the ceiling. That proof wins over the
@@ -1363,6 +1374,7 @@ impl EngramState {
                 SessionBackupPhase::WaitingForPreviousLease
                     | SessionBackupPhase::VerifyingHistory
                     | SessionBackupPhase::Uploading
+                    | SessionBackupPhase::RetryingRecovery
                     | SessionBackupPhase::FinishingRecovery
             )
         });

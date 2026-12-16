@@ -227,6 +227,53 @@ fn successful_renewal_clears_an_earlier_renewal_failure_real_worker() {
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn renewal_reconciles_its_own_term_after_the_local_grant_expires_real_worker() {
+    use engram_store::{LeaseLossCause, LeaseState};
+    use session::renewal::Outcome;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = RecoveryClock;
+    let id = *b"renew-own-expiry";
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session_fix_acquire(&state, &target, id);
+    door_admit(&state, id, 0, b"busy").unwrap();
+    let store = state.store.as_ref().unwrap();
+    let ks = state.enrollment().unwrap();
+    let before = store.get_lease_state(id).unwrap().unwrap();
+    target
+        .session_runtime(ks.account_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .expire_for_test();
+    let renew = || state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+    // The failed tick clears the process-local grant, but the cloud still
+    // says the lease is live. A later tick must still reconcile this term.
+    assert!(matches!(renew(), Outcome::RetrySetup));
+    assert_eq!(store.get_lease_state(id).unwrap(), Some(before.clone()));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+    assert!(matches!(renew(), Outcome::RetrySetup));
+    let expired = store.get_lease_state(id).unwrap().unwrap();
+    assert_eq!(expired.state, LeaseState::LocalOnly);
+    assert_eq!(expired.classification_term, before.classification_term);
+    assert_eq!(expired.renewal_deadline_unix_ms, None);
+    assert_eq!(
+        store.lease_loss_cause(id).unwrap(),
+        Some(LeaseLossCause::Expired)
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn renewal_deadline_refresh_skips_equal_values() {
     use crate::session_runtime::scheduler::refresh_renewal_deadlines;
@@ -367,6 +414,141 @@ fn recover_previous_instance(lease_state: engram_store::LeaseState, sibling: boo
 #[test]
 fn restart_recovery_active_real_worker() {
     recover_previous_instance(engram_store::LeaseState::Active, true);
+}
+
+#[test]
+fn restart_renewal_does_not_demote_inherited_lease_during_recovery_real_worker() {
+    use crate::session_runtime::scheduler::AFTER_RECOVERY_DRIVER_LOAD;
+    use engram_store::LeaseState;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = RecoveryClock;
+    let id = *b"restart-renewal!";
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x59; 16]));
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"already backed up").unwrap();
+    session_idle_settle(&state, &target, id);
+    let before = store.get_lease_state(id).unwrap().unwrap();
+    assert_eq!(before.state, LeaseState::Active);
+    assert_eq!(
+        store.writer_uploaded_through(id).unwrap(),
+        Some(store.session_wal_watermark(id).unwrap())
+    );
+
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x5a; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let marked = ran.clone();
+    let renewal_target = target.clone();
+    AFTER_RECOVERY_DRIVER_LOAD.with(|hook| {
+        hook.replace(Some(Box::new(move |state| {
+            // Renewal reads the old row and sees the expired cloud grant
+            // after recovery loaded the lease row it will compare and replace.
+            state.session_scheduler_tick_with_target(|| Some(renewal_target));
+            marked.set(true);
+        })));
+    });
+    state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+    AFTER_RECOVERY_DRIVER_LOAD.with(|hook| hook.borrow_mut().take());
+    assert!(
+        ran.get(),
+        "the renewal tick must run before recovery persists"
+    );
+
+    let after = store.get_lease_state(id).unwrap().unwrap();
+    assert_eq!(after.state, LeaseState::Active, "{after:?}");
+    assert!(after.classification_term.unwrap() > before.classification_term.unwrap());
+    assert_eq!(state.health_report().2["sessionBackupBlocked"], false);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn restart_retries_a_lost_lease_cas_without_new_wal_real_worker() {
+    use crate::session_runtime::scheduler::AFTER_RECOVERY_DRIVER_LOAD;
+    use engram_store::{LeaseLossCause, LeaseState};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = RecoveryClock;
+    let id = *b"restart-cas-miss";
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x5b; 16]));
+    session_fix_acquire(&state, &target, id);
+    let store = state.store.as_ref().unwrap();
+    let before = store.get_lease_state(id).unwrap().unwrap();
+    assert_eq!(before.state, LeaseState::Active);
+    assert_eq!(store.session_wal_watermark(id).unwrap(), 0);
+
+    let mut old_expired = before.clone();
+    old_expired.session_ref = [0x5b; 16];
+    old_expired.state = LeaseState::LocalOnly;
+    old_expired.renewal_deadline_unix_ms = None;
+    store.put_lease_state(&old_expired).unwrap();
+    store
+        .put_lease_loss_cause(old_expired.session_ref, Some(LeaseLossCause::Expired))
+        .unwrap();
+
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x5c; 16]));
+    let restart = started + LEASE_TTL_MS + 1_000;
+    cloud::SESSION_TEST_NOW_MS.set(Some(restart));
+    let mut updated = before.clone();
+    updated.renewal_deadline_unix_ms = Some(1);
+    let concurrent = updated.clone();
+    AFTER_RECOVERY_DRIVER_LOAD.with(|hook| {
+        hook.replace(Some(Box::new(move |state| {
+            let store = state.store.as_ref().unwrap();
+            assert!(store.compare_lease_state(&before, &concurrent).unwrap());
+        })));
+    });
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    AFTER_RECOVERY_DRIVER_LOAD.with(|hook| hook.borrow_mut().take());
+    assert_eq!(store.get_lease_state(id).unwrap(), Some(updated.clone()));
+    assert_eq!(scheduler.retry_after[&id], restart + 1_000);
+    let (_, detail, metrics) = state.health_report();
+    assert!(
+        detail.contains("1 session retrying lease recovery."),
+        "{detail}"
+    );
+    assert!(!detail.contains("lease renewal error"), "{detail}");
+    assert_eq!(metrics["sessionBackupBlocked"], false);
+
+    // Nothing advances without the retry deadline; the following pass then
+    // binds from the fresh row and verifies without a participant write.
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert_eq!(store.get_lease_state(id).unwrap(), Some(updated.clone()));
+    cloud::SESSION_TEST_NOW_MS.set(Some(scheduler.retry_after[&id]));
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    let recovered = store.get_lease_state(id).unwrap().unwrap();
+    assert_eq!(recovered.state, LeaseState::Active);
+    assert!(recovered.classification_term.unwrap() > updated.classification_term.unwrap());
+    assert!(!scheduler.retry_after.contains_key(&id));
+    let (_, detail, metrics) = state.health_report();
+    assert!(!detail.contains("retrying lease recovery"), "{detail}");
+    assert_eq!(metrics["sessionBackupBlocked"], false);
+    assert_eq!(
+        store.get_lease_state(old_expired.session_ref).unwrap(),
+        Some(old_expired)
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -3226,12 +3408,11 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
         state.session_writer_scheduler_tick(&observed, &mut scheduler);
         assert_eq!(store.get_lease_state(id).unwrap(), Some(row));
         assert_eq!(scheduler.retry_after[&id], start + LEASE_TTL_MS + 30_001);
-        assert!(state
-            .session_progress_health
-            .lock()
-            .unwrap()
-            .renewal_errors
-            .contains(&id));
+        let progress = state.session_progress_health.lock().unwrap();
+        assert!(progress.held_elsewhere.contains(&id));
+        assert!(!progress.renewal_errors.contains(&id));
+        assert!(!progress.recovery_retries.contains(&id));
+        drop(progress);
         assert!(!session::device_lease::admits(
             ks.account_id,
             ks.device_pseudonym,

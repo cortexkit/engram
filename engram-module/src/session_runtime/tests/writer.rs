@@ -170,6 +170,13 @@ fn session_renewal_tick_with_worker_url_and_no_jwt_file_builds_target() {
     door_admit(&state, session_ref, 0, b"pending upload").unwrap();
     let (url, requests) = health_double(vec![(403, "device refused".into())]);
     state.settings.test_worker_url(&url);
+    let ks = state.enrollment().unwrap();
+    session::device_lease::bind_fixture(
+        &cloud::CloudTarget::new(url, "fixture".into(), None),
+        ks.account_id,
+        ks.device_pseudonym,
+        session_ref,
+    );
 
     let outcome = state.session_scheduler_tick(&mut None);
     // A mint refusal proves renewal built a target and contacted the worker.

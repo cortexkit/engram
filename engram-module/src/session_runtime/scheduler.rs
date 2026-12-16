@@ -4,6 +4,15 @@ use crate::*;
 
 pub(crate) const SESSION_WRITER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[cfg(test)]
+type AfterRecoveryDriverLoad = Box<dyn FnOnce(&EngramState)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_RECOVERY_DRIVER_LOAD: std::cell::RefCell<Option<AfterRecoveryDriverLoad>> =
+        std::cell::RefCell::new(None);
+}
+
 pub(crate) fn session_wall_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -505,14 +514,27 @@ impl EngramState {
     pub(crate) fn drive_session_scheduler_tick(
         &self,
         store: &engram_store::EngramStore,
-        rows: Vec<engram_store::LeaseRow>,
+        mut rows: Vec<engram_store::LeaseRow>,
         target: &cloud::CloudTarget,
         refused_identity: &mut Option<[u8; 32]>,
     ) -> session::renewal::Outcome {
+        use engram_store::LeaseState;
         use session::renewal::Outcome;
         let Some(ks) = self.enrollment() else {
             return Outcome::RetrySetup;
         };
+        // An inherited row can still say Active after its previous process
+        // has stopped. Only restart recovery may reconcile that row. In
+        // particular, a failed renewal must not demote it while recovery is
+        // reading cloud authority before persisting its bind intent.
+        let runtime = session::device_lease::runtime(target, ks.account_id, ks.device_pseudonym);
+        let Some(term) = runtime.lock().expect("device lease").last_granted_term() else {
+            return Outcome::Idle;
+        };
+        rows.retain(|row| row.classification_term == Some(term));
+        if rows.is_empty() {
+            return Outcome::Idle;
+        }
         // A definite mint refusal cannot be repaired by sending the same
         // credentials again. Reconsider only after enrollment or target changes.
         if *refused_identity == Some(renewal_identity(&target.base_url, &ks)) {
@@ -593,6 +615,16 @@ impl EngramState {
             };
             let renewal = {
                 let mut lease = runtime.lock().expect("device lease");
+                // Minting may have raced a new grant. Snapshot coverage before
+                // renew() can clear expired bindings, and never apply the
+                // result to rows from a different term.
+                let Some(granted_term) = lease.last_granted_term() else {
+                    return Outcome::Idle;
+                };
+                rows.retain(|row| row.classification_term == Some(granted_term));
+                if rows.is_empty() {
+                    return Outcome::Idle;
+                }
                 lease.renew(target, ks.account_id).map(|remaining| {
                     // Persist the shortened expiry against the grant's clock
                     // sample rather than applying a second margin here.
@@ -620,10 +652,7 @@ impl EngramState {
                     // writer tick without waiting for another participant admit.
                     use session::lease_driver::LeaseTransport;
                     for row in &rows {
-                        if !matches!(
-                            row.state,
-                            engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
-                        ) {
+                        if !matches!(row.state, LeaseState::Active | LeaseState::Uncertain) {
                             continue;
                         }
                         let mut transport = session::lease_driver::CloudLeaseTransport {
@@ -1031,6 +1060,7 @@ impl EngramState {
     fn clear_released_session_health(&self, session_ref: [u8; 16]) {
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.renewal_errors.remove(&session_ref);
+            progress.recovery_retries.remove(&session_ref);
             progress.upload_errors.remove(&session_ref);
         }
     }
@@ -1197,6 +1227,7 @@ impl EngramState {
             Ok(None) => {}
             Ok(Some(_)) => {
                 lane.clear_queued_verification();
+                self.clear_session_recovery_retry(session);
                 return RecoveryAttempt::Deferred(retry_after);
             }
             Err(_) => return RecoveryAttempt::Deferred(retry_after),
@@ -1250,6 +1281,10 @@ impl EngramState {
                 .lock()
                 .map_err(|error| engram_store::EngramStoreError::InvalidData(error.to_string()))?;
             let mut driver = LeaseDriver::load(store, session, transport)?;
+            #[cfg(test)]
+            if let Some(hook) = AFTER_RECOVERY_DRIVER_LOAD.with(|hook| hook.borrow_mut().take()) {
+                hook(self);
+            }
             if row.state == LeaseState::TakeoverVerify
                 && row.acquire_id.is_none()
                 && bound
@@ -1287,18 +1322,30 @@ impl EngramState {
                 self.log_previous_lease_wait(session);
                 RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)))
             }
-            Err(error) => {
+            Err(error @ DriverError::LeaseRowChanged) => {
+                // Discard the driver's stale expectation. The next pass
+                // checks the fresh row's eligibility and reloads the driver;
+                // waiting briefly lets concurrent row updates settle.
+                self.log_session_recovery_retry(session, &error.to_string());
+                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(1_000)))
+            }
+            Err(
+                error @ (DriverError::ForeignHolder
+                | DriverError::Transport(TransportError::HandedOff)),
+            ) => {
                 self.log_session_recovery_failure(
                     session,
                     &format!("lease_reacquire_failed: {error}"),
                 );
-                if matches!(
-                    error,
-                    DriverError::ForeignHolder | DriverError::Transport(TransportError::HandedOff)
-                ) {
-                    lane.clear_queued_verification();
-                    self.note_session_held_elsewhere(session);
-                }
+                lane.clear_queued_verification();
+                self.note_session_held_elsewhere(session);
+                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+            }
+            Err(error) => {
+                self.log_session_recovery_retry(
+                    session,
+                    &format!("lease_reacquire_failed: {error}"),
+                );
                 RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
             }
         }
@@ -1377,7 +1424,7 @@ impl EngramState {
             _ => self.complete_recovery_verify(target, &ks, session, store),
         };
         if let Err((code, detail)) = result {
-            self.log_session_recovery_failure(session, &format!("verification: {code}: {detail}"));
+            self.log_session_recovery_retry(session, &format!("verification: {code}: {detail}"));
             if queued.is_some_and(|job| {
                 store.get_lease_state(session).is_ok_and(|row| {
                     !row.is_some_and(|row| door_verification_applies(job, store, &row))
@@ -1455,6 +1502,7 @@ impl EngramState {
                 match attempt {
                     RecoveryAttempt::Ready => {
                         scheduler.retry_after.remove(&session);
+                        self.clear_session_recovery_retry(session);
                     }
                     RecoveryAttempt::Deferred(deadline) => {
                         deferred.insert(session);
@@ -1509,6 +1557,7 @@ impl EngramState {
                 RecoveryAttempt::Ready => {
                     scheduler.retry_after.remove(&session);
                     deferred.remove(&session);
+                    self.clear_session_recovery_retry(session);
                 }
                 RecoveryAttempt::Deferred(deadline) => {
                     deferred.insert(session);
@@ -1694,6 +1743,7 @@ impl EngramState {
         };
         let release_work = scheduler.pending_binding_repairs(store);
         if !session_work && !bind_work() && release_work.is_none() {
+            self.retain_session_recovery_retries(&[]);
             // Idle sessions still contribute local deferrals and health.
             for row in &rows {
                 if !matches!(store.session_hub_writer_refusal(row.session_ref), Ok(None)) {
@@ -1741,7 +1791,7 @@ impl EngramState {
         // Before publishing, each job checks its current lease and whether
         // the fold journal has since recorded an unrecoverable history error.
         let history_errors = self.session_history_errors_in_rows(&rows);
-        let sessions = rows
+        let sessions: Vec<_> = rows
             .iter()
             .filter(|row| {
                 self.session_lane_for(row.session_ref)
@@ -1764,6 +1814,8 @@ impl EngramState {
             })
             .map(|row| row.session_ref)
             .collect();
+        self.retain_session_recovery_retries(&sessions);
+        let attempted_recovery = !sessions.is_empty();
         let mut deferred =
             self.recover_scheduled_sessions(target, &ks, store, scheduler, sessions, spawner);
         if target
@@ -1910,7 +1962,12 @@ impl EngramState {
                 }),
             );
         }
-        self.refresh_writer_health(store, &rows);
+        // Recovery can have replaced an overdue lease with a freshly verified
+        // one. Don't put the pre-recovery deadline back into the health cache.
+        let recovered_rows = attempted_recovery
+            .then(|| store.session_writer_candidates().ok())
+            .flatten();
+        self.refresh_writer_health(store, recovered_rows.as_deref().unwrap_or(&rows));
     }
 
     fn refresh_writer_health(

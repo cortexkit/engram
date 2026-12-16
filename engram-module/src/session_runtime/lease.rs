@@ -1034,6 +1034,7 @@ impl EngramState {
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.previous_lease_waits.remove(&session_ref);
             progress.renewal_errors.remove(&session_ref);
+            progress.recovery_retries.remove(&session_ref);
             progress.held_elsewhere.remove(&session_ref);
         }
         Ok(())

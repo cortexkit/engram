@@ -97,6 +97,8 @@ pub enum DriverError {
     Transport(TransportError),
     #[error("lease admission refused: {0}")]
     AdmissionRefused(&'static str),
+    #[error("lease admission refused: lease row changed before persist")]
+    LeaseRowChanged,
     #[error("lease reconciliation remains ambiguous")]
     Ambiguous,
     #[error("the container is bound to another device")]
@@ -224,9 +226,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         );
         let changed = compare(&self.store, &self.persisted, &row)?;
         if !changed {
-            return Err(DriverError::AdmissionRefused(
-                "lease row changed before persist",
-            ));
+            return Err(DriverError::LeaseRowChanged);
         }
         self.persisted = row;
         Ok(())

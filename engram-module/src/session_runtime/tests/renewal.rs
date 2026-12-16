@@ -132,6 +132,13 @@ fn renewal_still_stops_after_device_not_enrolled() {
         (500, String::new()),
     ]);
     state.settings.test_worker_url(&url);
+    let ks = state.enrollment().unwrap();
+    session::device_lease::bind_fixture(
+        &cloud::CloudTarget::new(url, "fixture".into(), None),
+        ks.account_id,
+        ks.device_pseudonym,
+        session_ref,
+    );
     let mut refused = None;
     for _ in 0..3 {
         assert!(matches!(

@@ -458,6 +458,30 @@ async fn normal_recovery_starting_up_expires_after_ten_minutes() {
     assert_eq!(later_detail, detail);
 }
 
+#[tokio::test(start_paused = true)]
+async fn scheduled_lease_recovery_retry_does_not_read_as_renewal_failure() {
+    let state = recovering_after_restart();
+    let id = [0x51; 16];
+    state
+        .health_cache
+        .write()
+        .unwrap()
+        .session_backup
+        .blocked
+        .insert(id, SessionBackupBlocker::RenewalOverdue);
+    {
+        let mut progress = state.session_progress_health.lock().unwrap();
+        progress.previous_lease_waits.remove(&id);
+        progress.recovery_retries.insert(id);
+    }
+    tokio::time::advance(STARTING_UP_HEALTH_WINDOW + std::time::Duration::from_secs(1)).await;
+
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert_eq!(detail, "1 session retrying lease recovery.");
+    assert_eq!(assert_plain_health_summary(&summary), detail);
+}
+
 #[test]
 fn normal_recovery_starting_up_with_upload_error_stays_degraded() {
     let state = recovering_after_restart();

@@ -204,6 +204,7 @@ impl EngramState {
             match driver.resume_renewal(session_wall_now_ms()) {
                 Ok(_)
                 | Err(session::lease_driver::DriverError::Transport(_))
+                | Err(session::lease_driver::DriverError::LeaseRowChanged)
                 | Err(session::lease_driver::DriverError::AdmissionRefused(_)) => {}
                 Err(error) => return Err(("lease_driver_failed".into(), format!("{error:?}"))),
             }
@@ -833,6 +834,8 @@ impl EngramState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         progress.previous_lease_waits.remove(&session);
+        progress.recovery_retries.remove(&session);
+        progress.renewal_errors.remove(&session);
         progress.held_elsewhere.insert(session);
     }
 
@@ -887,12 +890,26 @@ impl EngramState {
     }
 
     pub(crate) fn log_session_recovery_failure(&self, session_ref: [u8; 16], reason: &str) {
+        self.log_session_recovery_issue(session_ref, reason, false);
+    }
+
+    pub(super) fn log_session_recovery_retry(&self, session_ref: [u8; 16], reason: &str) {
+        self.log_session_recovery_issue(session_ref, reason, true);
+    }
+
+    fn log_session_recovery_issue(&self, session_ref: [u8; 16], reason: &str, retrying: bool) {
         let mut progress = self
             .session_progress_health
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         progress.previous_lease_waits.remove(&session_ref);
-        progress.renewal_errors.insert(session_ref);
+        if retrying {
+            progress.renewal_errors.remove(&session_ref);
+            progress.recovery_retries.insert(session_ref);
+        } else {
+            progress.recovery_retries.remove(&session_ref);
+            progress.renewal_errors.insert(session_ref);
+        }
         let now = std::time::Instant::now();
         if progress
             .recovery_logged_at
@@ -900,10 +917,28 @@ impl EngramState {
             .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(60))
         {
             progress.recovery_logged_at.insert(session_ref, now);
+            let outcome = if retrying { "retrying" } else { "failed" };
             eprintln!(
-                "engram: session {} lease recovery failed: {reason}",
+                "engram: session {} lease recovery {outcome}: {reason}",
                 hex16(&session_ref)
             );
+        }
+    }
+
+    pub(super) fn clear_session_recovery_retry(&self, session: [u8; 16]) {
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            progress.recovery_retries.remove(&session);
+        }
+    }
+
+    pub(super) fn retain_session_recovery_retries(&self, sessions: &[[u8; 16]]) {
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            if !progress.recovery_retries.is_empty() {
+                let sessions: std::collections::HashSet<_> = sessions.iter().collect();
+                progress
+                    .recovery_retries
+                    .retain(|session| sessions.contains(session));
+            }
         }
     }
 
@@ -913,6 +948,7 @@ impl EngramState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         progress.renewal_errors.remove(&session_ref);
+        progress.recovery_retries.remove(&session_ref);
         progress.held_elsewhere.remove(&session_ref);
         if progress.previous_lease_waits.insert(session_ref) {
             eprintln!(

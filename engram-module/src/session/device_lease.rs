@@ -642,6 +642,12 @@ impl DeviceLease {
         Ok((self.term, instance_id()))
     }
 
+    /// The last term granted to this process, even after expiry. This is
+    /// evidence of which rows renewal may reconcile, not authority to write.
+    pub(crate) fn last_granted_term(&self) -> Option<u64> {
+        (self.term != 0).then_some(self.term)
+    }
+
     /// The device this lease belongs to; every lease from `runtime` has one.
     pub(crate) fn device(&self) -> Option<[u8; 16]> {
         self.key.as_ref().map(|key| key.2)
