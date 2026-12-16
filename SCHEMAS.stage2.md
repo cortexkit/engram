@@ -772,7 +772,9 @@ not prompt for operator confirmation. It reads only this computer's bound
 folders for the project, publishes one restore point, and carries every entry
 outside those folders forward from this computer's newest published generation.
 Git checkouts still require a tracked `.engram` list. A folder outside Git uses
-its `.engram` list if present and otherwise backs up the whole folder.
+its `.engram` list if present and otherwise backs up the whole folder. Only this
+on-request backup captures an unlisted folder outside Git; the nightly backup
+takes a folder, Git or not, only through its `.engram` list.
 
 The reply is `{computer: {id, name}, generation, folders: [{path, files, bytes,
 skipped: [{path, reason}]}]}`. The computer id matches `backup.computers`;

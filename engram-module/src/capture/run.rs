@@ -1974,7 +1974,7 @@ impl EngramState {
         let project_folders = project.map(|_| {
             super::project::folder_report(
                 &repo_discovery.roots,
-                &repo_discovery.unlisted_git_roots,
+                &repo_discovery.unlisted_roots,
                 &journal.entries,
                 &filetree_status,
                 &capture_skips,

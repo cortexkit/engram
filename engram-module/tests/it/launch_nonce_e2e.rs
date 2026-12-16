@@ -746,7 +746,7 @@ async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn whole_project_folder_round_trips_to_original_and_target_root() {
+async fn listed_plain_project_folder_round_trips_to_original_and_target_root() {
     if support::run_as_ckdev_test() {
         return;
     }
@@ -758,6 +758,8 @@ async fn whole_project_folder_round_trips_to_original_and_target_root() {
         .join("plain-project");
     std::fs::create_dir_all(root.join("nested")).unwrap();
     std::fs::write(root.join("nested/note"), b"whole folder backup").unwrap();
+    // The nightly backup takes a folder outside Git only through its list.
+    std::fs::write(root.join(".engram"), "nested/\n").unwrap();
     let _entorhinal = start_stub_module(
         &daemon.connection_file_path,
         stub_manifest_for("entorhinal", &["enumerate"]),
@@ -798,10 +800,14 @@ async fn whole_project_folder_round_trips_to_original_and_target_root() {
         json!({"generation": capture["generation"], "captureOnly": true, "targetRoot": target}),
     )
     .await;
-    let entry = format!("repo/{}/tree/2e", path_hex(&root));
+    let entry = format!(
+        "repo/{}/tree/{}",
+        path_hex(&root),
+        path_hex(std::path::Path::new("nested"))
+    );
     let key = engram_core::restore::restore_entry_key(&entry).unwrap();
     assert_eq!(
-        std::fs::read(target.join(key).join("nested/note")).unwrap(),
+        std::fs::read(target.join(key).join("note")).unwrap(),
         b"whole folder backup"
     );
     module.stop().await.expect("stop the module");

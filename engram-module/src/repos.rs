@@ -122,7 +122,20 @@ pub struct Discovery {
     pub roots: Vec<PathBuf>,
     pub plan: CapturePlan,
     pub skips: Vec<GenerationCaptureSkip>,
-    pub unlisted_git_roots: Vec<PathBuf>,
+    /// Bound folders that contribute nothing because they have no `.engram`
+    /// list (or, in a Git checkout, no tracked one).
+    pub unlisted_roots: Vec<PathBuf>,
+}
+
+/// What a bound folder without Git and without an `.engram` list contributes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlainFolders {
+    /// Nothing. Backup is opt-in: only a folder's own `.engram` list puts it
+    /// in the nightly backup, whether or not it is a Git checkout.
+    Unlisted,
+    /// The whole folder. Only a person's on-request project backup does this,
+    /// so that project's files can be brought to another computer.
+    WholeFolder,
 }
 
 fn skip(skips: &mut Vec<GenerationCaptureSkip>, id: &str, cause: Cause, reason: impl Into<String>) {
@@ -204,7 +217,18 @@ pub(crate) fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, (Cause,
     Ok(last)
 }
 
+/// Plans the nightly repo backup: every bound folder's `.engram` list.
 pub fn discover(result: RootReply) -> Discovery {
+    discover_with(result, PlainFolders::Unlisted)
+}
+
+/// Plans a person's on-request backup of one project's folders, where a plain
+/// folder without a list is captured whole.
+pub fn discover_for_project(result: RootReply) -> Discovery {
+    discover_with(result, PlainFolders::WholeFolder)
+}
+
+fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
     let mut discovery = Discovery {
         roots: Vec::new(),
         plan: CapturePlan {
@@ -214,7 +238,7 @@ pub fn discover(result: RootReply) -> Discovery {
             excluded_filetrees: Vec::new(),
         },
         skips: Vec::new(),
-        unlisted_git_roots: Vec::new(),
+        unlisted_roots: Vec::new(),
     };
     discovery.roots = match result {
         Ok(roots) => roots,
@@ -258,8 +282,8 @@ pub fn discover(result: RootReply) -> Discovery {
             }
             let include = root.join(".engram");
             let Some(meta) = path_metadata(&include)? else {
-                if is_git {
-                    discovery.unlisted_git_roots.push(root.clone());
+                if is_git || plain_folders == PlainFolders::Unlisted {
+                    discovery.unlisted_roots.push(root.clone());
                     return Ok(Vec::new());
                 }
                 if root.parent().is_none() {
@@ -285,7 +309,7 @@ pub fn discover(result: RootReply) -> Discovery {
                     .status
                     .success()
             {
-                discovery.unlisted_git_roots.push(root.clone());
+                discovery.unlisted_roots.push(root.clone());
                 return Err((
                     Cause::RepoUntrackedInclude,
                     ".engram must be tracked in git".into(),
@@ -761,7 +785,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn plain_folders_use_their_list_or_capture_the_whole_root() {
+    fn plain_folders_use_their_list_or_capture_the_whole_root_on_request() {
         let base = temp();
         let listed = base.join("listed");
         let whole = base.join("whole");
@@ -771,7 +795,7 @@ pub(crate) mod tests {
         fs::write(listed.join("keep"), b"listed").unwrap();
         fs::write(listed.join("omit"), b"not listed").unwrap();
 
-        let found = discover(Ok(vec![listed.clone(), whole.clone()]));
+        let found = discover_for_project(Ok(vec![listed.clone(), whole.clone()]));
         assert!(found.skips.is_empty(), "{:?}", found.skips);
         assert_eq!(found.plan.include.len(), 2);
         assert_eq!(
@@ -779,6 +803,30 @@ pub(crate) mod tests {
             file_entry_id(&listed, "keep")
         );
         assert_eq!(found.plan.include[1].entry_id, entry_id(&whole, "."));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn nightly_backup_skips_a_plain_folder_without_a_list() {
+        let base = temp();
+        let listed = base.join("listed");
+        let plain = base.join("plain");
+        fs::create_dir_all(&listed).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(listed.join(".engram"), "keep\n").unwrap();
+        fs::write(listed.join("keep"), b"listed").unwrap();
+        fs::write(plain.join("private"), b"never opted in").unwrap();
+
+        let found = discover(Ok(vec![listed.clone(), plain.clone()]));
+        assert!(found.skips.is_empty(), "{:?}", found.skips);
+        let ids: Vec<_> = found
+            .plan
+            .include
+            .iter()
+            .map(|e| e.entry_id.clone())
+            .collect();
+        assert_eq!(ids, vec![file_entry_id(&listed, "keep")]);
+        assert_eq!(found.unlisted_roots, vec![plain]);
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -797,7 +845,7 @@ pub(crate) mod tests {
             .unwrap()
             .set_len(2 * 1024 * 1024 * 1024 + 1)
             .unwrap();
-        let found = discover(Ok(vec![root.clone()]));
+        let found = discover_for_project(Ok(vec![root.clone()]));
         assert!(found.skips.is_empty(), "{:?}", found.skips);
         let staging = Staging {
             bmk: &[7; 32],

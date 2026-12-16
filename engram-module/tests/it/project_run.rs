@@ -145,6 +145,7 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
         }
         assert!(std::process::Command::new("git").env_clear().args(["init", "--quiet"]).arg(&unlisted).status().unwrap().success());
         fs::write(one.join(".engram"), "note\nobsolete\n").unwrap();
+        fs::write(other.join(".engram"), "note\n").unwrap();
         fs::write(one.join("obsolete"), "remove from listing after first backup").unwrap();
         let projects = json!({"projects": [
             {"projectId": "selected", "rootRecords": [
@@ -190,7 +191,9 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
             "workerUrl": worker.base_url(), "accountJwt": client.account_jwt(),
         })).await;
         assert_eq!(prior["published"], true, "{prior}");
-        assert_eq!(prior["entries"], 5, "{prior}");
+        // one's two listed files, other's listed note and the module entry. The
+        // nightly backup leaves out `two`, a plain folder without a list.
+        assert_eq!(prior["entries"], 4, "{prior}");
 
         fs::write(one.join(".engram"), "note\n").unwrap();
         fs::write(one.join("note"), b"changed first").unwrap();
@@ -219,10 +222,10 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
         let restore_dir = |id: &str| target.join(engram_core::restore::restore_entry_key(id).unwrap());
         let first = restore_dir(&format!("repo/{}/file/6e6f7465", path_hex(&one)));
         let second = restore_dir(&format!("repo/{}/tree/2e", path_hex(&two)));
-        let unrelated = restore_dir(&format!("repo/{}/tree/2e", path_hex(&other)));
+        let unrelated = restore_dir(&format!("repo/{}/file/6e6f7465", path_hex(&other)));
         assert_eq!(fs::read(first).unwrap(), b"changed first");
         assert_eq!(fs::read(second.join("note")).unwrap(), b"changed second");
-        assert_eq!(fs::read(unrelated.join("note")).unwrap(), b"initial");
+        assert_eq!(fs::read(unrelated).unwrap(), b"initial");
         assert_eq!(fs::read(restore_dir("example/tree").join("note")).unwrap(), b"initial module");
         assert!(!restore_dir(&format!("repo/{}/file/6f62736f6c657465", path_hex(&one))).exists());
 

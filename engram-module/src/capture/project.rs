@@ -107,9 +107,9 @@ impl EngramState {
                 "No folder for this project is bound on this computer.".into(),
             ));
         }
-        let discovery = repos::discover(Ok(roots));
+        let discovery = repos::discover_for_project(Ok(roots));
         if discovery.plan.include.is_empty() {
-            if discovery.roots.len() == discovery.unlisted_git_roots.len() {
+            if discovery.roots.len() == discovery.unlisted_roots.len() {
                 return Err((
                     "nothing_listed".into(),
                     "No project folder has a tracked .engram list.".into(),
@@ -143,7 +143,7 @@ struct Skipped {
 
 pub(super) fn folder_report(
     roots: &[PathBuf],
-    unlisted_git: &[PathBuf],
+    unlisted: &[PathBuf],
     entries: &BTreeMap<String, Vec<StagedItem>>,
     filetrees: &BTreeMap<String, FiletreeStatus>,
     skips: &[GenerationCaptureSkip],
@@ -191,7 +191,7 @@ pub(super) fn folder_report(
             });
         }
     }
-    for root in unlisted_git {
+    for root in unlisted {
         let i = indices[&hex_bytes(root.to_string_lossy().as_bytes())];
         if folders[i].skipped.is_empty() {
             folders[i].skipped.push(Skipped {
