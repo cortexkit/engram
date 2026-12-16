@@ -72,16 +72,52 @@ impl EngramStore {
         cloud_backup: bool,
         verification_pending: bool,
     ) -> Result<u64, EngramStoreError> {
+        self.discard_session_stream_inner(
+            session,
+            stream,
+            cloud_backup,
+            verification_pending,
+            false,
+        )
+    }
+
+    /// Like ordinary discard, but only for an unchanged receiver import or a
+    /// stream that already has no retained bytes.
+    pub fn discard_waiting_session_stream(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        cloud_backup: bool,
+        verification_pending: bool,
+    ) -> Result<u64, EngramStoreError> {
+        self.discard_session_stream_inner(session, stream, cloud_backup, verification_pending, true)
+    }
+
+    fn discard_session_stream_inner(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        cloud_backup: bool,
+        verification_pending: bool,
+        waiting_only: bool,
+    ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             let end = conn.query_row(
                 "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
                 params![session, stream],
                 |r| get_unsigned(r, 0),
             ).optional()?.unwrap_or(0);
+            let same_floor = end != 0 && floor_state(conn, session, stream)?.is_some_and(|(floor, _, _)| floor == end);
+            // Check eligibility in the transaction that sets the floor: an
+            // import or append could otherwise advance the end after the check.
+            if waiting_only && !same_floor
+                && hub_cuts::latest_receiver_stream_end(conn, session, stream)? != Some(end)
+            {
+                return Err(store_conflict("not_waiting"));
+            }
             if end == 0 {
                 return Ok(end);
             }
-            let same_floor = floor_state(conn, session, stream)?.is_some_and(|(floor, _, _)| floor == end);
             // Only repair a missing cloud request for a prior discard. A floor
             // can also come from a cloud commit or an imported move or archive.
             if same_floor && (!cloud_backup

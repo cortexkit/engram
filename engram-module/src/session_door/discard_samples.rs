@@ -1,3 +1,6 @@
+use super::discard_waiting_tests::{
+    accepted_and_released, import_cut, request, CEREBELLUM, ENTORHINAL,
+};
 use super::*;
 use crate::lane::DoorVerification;
 use std::{fs, path::Path, sync::Arc};
@@ -41,9 +44,12 @@ async fn pin_sample(
     sample[envelope] = serde_json::from_slice(&reply.body).unwrap();
 
     let current = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../contract-samples/session-discard-v1")
-        .join(name);
+    let suite = if method == CUT_DISCARD_WAITING {
+        "contract-samples/cut-discard-waiting-v1"
+    } else {
+        "../contract-samples/session-discard-v1"
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(suite).join(name);
     if std::env::var("ENGRAM_UPDATE_SAMPLES").as_deref() == Ok("1") {
         fs::write(&path, current).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
     } else {
@@ -130,4 +136,32 @@ async fn session_discard_contract_samples() {
         json!({"sessionRef":"not-a-session-ref"}),
     )
     .await;
+}
+
+#[tokio::test]
+async fn cut_discard_waiting_contract_samples() {
+    let (_dir, state) = local_fixture();
+    let state = Arc::new(state);
+    let (waiting, written, local) = ([1; 16], [2; 16], [3; 16]);
+    for (session, cut) in [(waiting, [4; 16]), (written, [5; 16])] {
+        import_cut(&state, session, cut, false);
+        accepted_and_released(&state, cut);
+    }
+    admit(&state, written, CEREBELLUM, 6, b"tail");
+    admit(&state, local, CEREBELLUM, 0, b"local");
+
+    for (name, caller, params) in [
+        ("01-waiting.json", ENTORHINAL, request(waiting)),
+        ("02-repeated.json", ENTORHINAL, request(waiting)),
+        ("03-written-after-import.json", ENTORHINAL, request(written)),
+        ("04-local-stream.json", ENTORHINAL, request(local)),
+        ("05-caller-forbidden.json", CEREBELLUM, request(waiting)),
+        (
+            "06-invalid-module.json",
+            ENTORHINAL,
+            json!({"sessionRef":crate::hex16(&waiting),"module":"entorhinal"}),
+        ),
+    ] {
+        pin_sample(&state, caller, name, CUT_DISCARD_WAITING, params).await;
+    }
 }

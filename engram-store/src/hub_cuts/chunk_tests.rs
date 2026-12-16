@@ -294,6 +294,97 @@ fn takeover_move_back_retries_after_discarding_stale_prefix() {
     assert_eq!(state(&db, SESSION).floor, partial.floor);
 }
 
+#[test]
+fn waiting_end_includes_archive_restore_without_the_lease_marker() {
+    let (_dir, store, db) = fixture("waiting-archive-restore");
+    let archive_id = [7; 16];
+    db.execute(
+        "INSERT INTO session_archive_records(archive_id,size,sha256,created_at,protection)
+         VALUES(?1,10,zeroblob(32),100,'account_keys')",
+        params![archive_id],
+    )
+    .unwrap();
+    let link = archives::ArchiveRestoreLink {
+        archive_id,
+        ticket_fingerprint: None,
+        agent_id: "agent-1".into(),
+        participants_json: r#"[{"module":"reserved:a","format":1}]"#.into(),
+    };
+    store
+        .start_archive_restore(ID, OTHER, &link, [1; 32])
+        .unwrap();
+    let stream = Stream::new(SESSION, 0, b"", 1, 4);
+    assert_eq!(
+        store
+            .install_hub_manifest(ID, &[stream.item()], None)
+            .unwrap(),
+        HubManifestInstall::Ready
+    );
+    assert!(store
+        .import_hub_takeover_stream_with_progress(
+            ID,
+            &stream.item(),
+            None,
+            1024,
+            || Ok(io::Cursor::new([0x91; 4])),
+            || {},
+        )
+        .unwrap());
+    assert_eq!(
+        latest_receiver_stream_end(&db, SESSION, STREAM).unwrap(),
+        None
+    );
+
+    store.accept_hub_takeover(ID).unwrap();
+    assert_eq!(
+        latest_receiver_stream_end(&db, SESSION, STREAM).unwrap(),
+        Some(4)
+    );
+    store.release_hub_takeover(ID).unwrap();
+    assert_eq!(
+        db.execute(
+            "DELETE FROM session_accepted_hub_imports WHERE session_ref=?1",
+            params![SESSION]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        latest_receiver_stream_end(&db, SESSION, STREAM).unwrap(),
+        Some(4)
+    );
+    assert_eq!(
+        latest_receiver_stream_end(&db, OTHER, STREAM).unwrap(),
+        None
+    );
+    assert_eq!(
+        latest_receiver_stream_end(&db, SESSION, "reserved:b").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn waiting_end_cannot_be_replaced_by_a_shorter_receiver_import() {
+    let (_dir, store, db) = fixture("waiting-shorter-import");
+    let longer = Stream::new(SESSION, 0, b"", 2, 4);
+    install(&store, ID, &[longer.item()]);
+    assert!(longer.import(&store, ID, |_, _| Ok(())).unwrap());
+    store.accept_hub_takeover(ID).unwrap();
+    store.release_hub_takeover(ID).unwrap();
+
+    let shorter = Stream::new(SESSION, 0, b"", 1, 4);
+    install(&store, LATER, &[shorter.item()]);
+    assert_refusal(
+        shorter.import(&store, LATER, |_, _| Ok(())),
+        "cut_import_conflict",
+    );
+    assert_eq!(state(&db, SESSION).durable, Some(8));
+    assert_eq!(
+        latest_receiver_stream_end(&db, SESSION, STREAM).unwrap(),
+        Some(8)
+    );
+}
+
 fn seed_conflict(db: &rusqlite::Connection, seq: usize) {
     let start = (seq - 1) * MIB;
     let raw = encode_record_frame(STREAM, start as u64, &vec![0xa1; MIB]).unwrap();

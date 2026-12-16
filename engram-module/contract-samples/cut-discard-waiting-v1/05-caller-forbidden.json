@@ -1,0 +1,11 @@
+{
+  "error": {
+    "code": "caller_forbidden",
+    "message": "caller_forbidden"
+  },
+  "method": "cut.discard_waiting",
+  "params": {
+    "module": "cerebellum",
+    "sessionRef": "01010101010101010101010101010101"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "error": {
+    "code": "invalid_request",
+    "detail": {
+      "field": "module"
+    },
+    "message": "parameter module is missing or malformed"
+  },
+  "method": "cut.discard_waiting",
+  "params": {
+    "module": "entorhinal",
+    "sessionRef": "01010101010101010101010101010101"
+  }
+}

@@ -1,7 +1,7 @@
 //! A participant stream is a module's opaque bytes within a session container,
 //! formed by concatenating its admitted records. The daemon-attested caller
-//! module ID names it (`reserved:<module_id>`), so a request cannot choose
-//! another module's stream.
+//! module ID names it (`reserved:<module_id>`) and scopes ordinary stream
+//! operations. Entorhinal can also discard another module's waiting import.
 
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -40,6 +40,7 @@ pub const METHODS: &[&str] = &[
     CUT_HANDOFF,
     CUT_TAKEOVER,
     CUT_ACCEPT,
+    CUT_DISCARD_WAITING,
     CUT_STATUS,
     CUT_READ,
     RELEASE,
@@ -356,6 +357,7 @@ const CUT_HANDOFF: &str = "cut.handoff";
 const CUT_TAKEOVER: &str = "cut.takeover";
 const CUT_ABORT: &str = "cut.abort";
 const CUT_ACCEPT: &str = "cut.accept";
+const CUT_DISCARD_WAITING: &str = "cut.discard_waiting";
 const CUT_READ: &str = "cut.read";
 const CUT_STATUS: &str = "cut.status";
 const ARCHIVE_PROTECTION: &str = "archive.protection";
@@ -368,6 +370,7 @@ const CUT_METHODS: &[&str] = &[
     RELEASE,
     CUT_READ,
     CUT_STATUS,
+    CUT_DISCARD_WAITING,
 ];
 
 /// The cut methods' wire refusals, separate from asynchronous job outcomes.
@@ -388,7 +391,7 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "stream_label_too_long",
         methods: CUT_METHODS,
-        meaning: "The route's module ID makes a stream label longer than 64 bytes, so the door rejects the call before dispatching it.",
+        meaning: "The route's module ID, or `module` on `cut.discard_waiting`, makes a stream label longer than 64 bytes.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -401,6 +404,24 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
         code: "unavailable",
         methods: CUT_METHODS,
         meaning: "A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "not_waiting",
+        methods: &[CUT_DISCARD_WAITING],
+        meaning: "The stream did not arrive in an accepted receiver import, or its durable end has changed since that import. Leave it to its owning module.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "trim_cut_reserved",
+        methods: &[CUT_DISCARD_WAITING],
+        meaning: "A cut or an in-progress handoff still protects the container; wait until the protection clears as for `session.discard`.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "lease_acquiring",
+        methods: &[CUT_DISCARD_WAITING],
+        meaning: "History verification is pending or lease authority is uncertain; retry when authority is established.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -632,6 +653,7 @@ fn documented(method: &str, code: &str) -> bool {
     RETENTION_REFUSALS
         .iter()
         .chain(STREAM_REFUSALS)
+        .chain(CUT_REFUSALS)
         .any(|r| r.code == code && r.methods.contains(&method))
 }
 
@@ -685,6 +707,10 @@ pub fn stream(principal: Option<&Principal>, scoped: bool) -> Result<String> {
     let Some(Principal::Reserved { module_id }) = principal.filter(|_| !scoped) else {
         return Err(refusal("caller_forbidden"));
     };
+    reserved_stream(module_id)
+}
+
+fn reserved_stream(module_id: &str) -> Result<String> {
     let label = format!("reserved:{module_id}");
     if label.len() > 64 {
         return Err(json!({"error":"stream_label_too_long","cap":64}));
@@ -978,21 +1004,30 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     }))
 }
 
-fn discard(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<Value> {
+fn discard(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    method: &str,
+) -> Result<Value> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     let cloud_backup = checked_enrollment(state)?.is_some();
     // Serialize the local decision with the final idle-release and handoff
     // checks. No cloud lease work runs on the door's reply path.
     let fence = state.session_handoff_fence_for(session_ref);
     let _fence = fence.lock().map_err(storage)?;
-    let floor = store
-        .discard_session_stream(
+    let verification_pending = state.session_verification_pending(session_ref);
+    let floor = if method == CUT_DISCARD_WAITING {
+        store.discard_waiting_session_stream(
             session_ref,
             stream,
             cloud_backup,
-            state.session_verification_pending(session_ref),
+            verification_pending,
         )
-        .map_err(|e| retention_error(DISCARD, e))?;
+    } else {
+        store.discard_session_stream(session_ref, stream, cloud_backup, verification_pending)
+    }
+    .map_err(|e| retention_error(method, e))?;
     crate::SESSION_WRITER_WAKE.notify_one();
     Ok(json!({"floor":floor}))
 }
@@ -1501,7 +1536,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
     if !METHODS.contains(&method) {
         return Err(unknown_method(SERVICE_ID, method));
     }
-    if method.starts_with("cut.") {
+    if method == CUT_DISCARD_WAITING {
+        require_entorhinal(stream)?;
+    } else if method.starts_with("cut.") {
         return crate::cut_ops::execute(state, stream, method, params);
     }
     if method == ARCHIVE_PROTECTION {
@@ -1600,7 +1637,22 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         "session.read" => read(state, session_ref, stream, params),
         "session.checkpoint" => checkpoint(state, session_ref, stream, params),
         "session.trim" => trim(state, session_ref, stream, params),
-        DISCARD => discard(state, session_ref, stream),
+        DISCARD => discard(state, session_ref, stream, DISCARD),
+        CUT_DISCARD_WAITING => {
+            let module = params["module"]
+                .as_str()
+                .filter(|&id| {
+                    id != "entorhinal"
+                        && subc_protocol::module_id::module_id_path_hazard(id).is_ok()
+                })
+                .ok_or_else(|| invalid_field("module"))?;
+            discard(
+                state,
+                session_ref,
+                &reserved_stream(module)?,
+                CUT_DISCARD_WAITING,
+            )
+        }
         _ => Err(unknown_method(SERVICE_ID, method)),
     }
 }
@@ -2000,6 +2052,9 @@ pub async fn serve(
 mod tests {
     mod discard_samples {
         include!("session_door/discard_samples.rs");
+    }
+    mod discard_waiting_tests {
+        include!("session_door/discard_waiting_tests.rs");
     }
     mod offsets_watch_tests {
         include!("session_door/offsets_watch_tests.rs");

@@ -2438,6 +2438,34 @@ pub(crate) fn receiver_cut(
     Ok(job)
 }
 
+pub(crate) fn latest_receiver_stream_end(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<Option<u64>> {
+    // Both hub moves and archive restores use receiver jobs. Acceptance
+    // requires every manifest item to be imported. Import rejects replacing a
+    // greater local end with a smaller one, so the greatest accepted end is
+    // the end from the latest arrival. Do not rely on session_accepted_hub_imports:
+    // lease verification can clear that marker without changing this stream.
+    let mut query = conn.prepare(
+        "SELECT c.data FROM session_hub_takeover_jobs j JOIN session_cuts c USING(cut_id)
+         WHERE j.manifest_verified=1 AND j.phase IN ('accepted','released')",
+    )?;
+    let mut rows = query.query([])?;
+    let mut latest = None;
+    while let Some(row) = rows.next()? {
+        let data: Vec<u8> = row.get(0)?;
+        let cut = serde_json::from_slice(&data).map_err(|e| index_error(&e.to_string()))?;
+        for item in cut_items(&cut)? {
+            if item.session_ref == session && item.stream == stream {
+                latest = latest.max(Some(item.end_offset));
+            }
+        }
+    }
+    Ok(latest)
+}
+
 fn record_receipt(
     conn: &rusqlite::Connection,
     id: [u8; 16],

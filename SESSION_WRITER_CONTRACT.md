@@ -289,7 +289,8 @@ separate route from the operator surface. It admits only daemon-attested module
 callers; `direct`, session-scoped and flow-scoped callers are refused
 `caller_forbidden`. The caller's stream label is `reserved:<module_id>`, taken
 from the principal the daemon set on the route bind, never from the request,
-so each caller reads and writes only its own stream in a container. A label
+so each caller reads and writes only its own stream in a container. The only
+cross-module retention call is `cut.discard_waiting`, described below. A label
 longer than 64 bytes is refused `stream_label_too_long` (`cap: 64`) before any
 row is written. Door refusals carry their extra fields in the error's `detail`.
 A body that cannot be decoded into a request envelope is refused
@@ -555,6 +556,25 @@ and the running SHA-256 chain resumes from the indexed state saved at the floor.
 No other stream's floor is changed. Pinned requests and replies are in
 [`contract-samples/session-discard-v1/`](contract-samples/session-discard-v1/).
 
+`cut.discard_waiting {sessionRef, module}` is available only to
+`reserved:entorhinal`. It discards the `reserved:<module>` stream left waiting
+on a receiver, for example when the named module is not installed there.
+`sessionRef` uses the ordinary session reference format. `module` is a module
+ID, without the `reserved:` prefix; the resulting label must fit in 64 bytes.
+Entorhinal must use `session.discard` for its own stream. A malformed field,
+including `module: "entorhinal"`, is `invalid_request` with `detail.field`;
+an oversized label is `stream_label_too_long` with `detail.cap: 64`.
+
+If the stream still has retained bytes, the receiver must have imported it in
+an accepted or released hub move or archive restore, and the local durable end
+must still equal the end from the most recent such import. If the end has since
+advanced, or there is no such import, the call refuses `not_waiting` (Stop).
+A stream already discarded through its durable end can be discarded again.
+The call uses the same fences and `{floor}` reply as `session.discard`; in
+particular, an accepted move can still reserve the stream until `cut.release`.
+Pinned requests and replies are in
+[`cut-discard-waiting-v1`](engram-module/contract-samples/cut-discard-waiting-v1/).
+
 A discard without backup or on a closed handed-off source stays local. A
 handed-off source respects its local hub reservations; it does not wait for
 another holder to update its old signed cloud mirror. With backup, an active,
@@ -769,6 +789,10 @@ are selected by those background
 loops. Deletes remain queued after an abort reply and across restart. Failed
 delete passes back off from one second to five minutes, resetting on success.
 
+After retiring an agent whose moved data is still waiting for a module on this
+computer, Entorhinal can use [`cut.discard_waiting`](#participant-door) without
+installing the module.
+
 ### Archive cuts and restores
 
 Before freezing an agent for an archive requested from another computer,
@@ -855,11 +879,14 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
-| `invalid_request` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | A parameter is missing, malformed or inconsistent with the caller's role; check `detail.field` and, for cut items, `detail.index` if present. | Stop |
-| `caller_forbidden` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | The caller must be Entorhinal on an unscoped route with a daemon-attested module principal. | Stop |
-| `stream_label_too_long` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | The route's module ID makes a stream label longer than 64 bytes, so the door rejects the call before dispatching it. | Stop |
-| `response_too_large` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check state before resending. | Stop |
-| `unavailable` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. | Retry |
+| `invalid_request` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | A parameter is missing, malformed or inconsistent with the caller's role; check `detail.field` and, for cut items, `detail.index` if present. | Stop |
+| `caller_forbidden` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The caller must be Entorhinal on an unscoped route with a daemon-attested module principal. | Stop |
+| `stream_label_too_long` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The route's module ID, or `module` on `cut.discard_waiting`, makes a stream label longer than 64 bytes. | Stop |
+| `response_too_large` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check state before resending. | Stop |
+| `unavailable` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. | Retry |
+| `not_waiting` | `cut.discard_waiting` | The stream did not arrive in an accepted receiver import, or its durable end has changed since that import. Leave it to its owning module. | Stop |
+| `trim_cut_reserved` | `cut.discard_waiting` | A cut or an in-progress handoff still protects the container; wait until the protection clears as for `session.discard`. | Retry |
+| `lease_acquiring` | `cut.discard_waiting` | History verification is pending or lease authority is uncertain; retry when authority is established. | Retry |
 | `too_large` | `cut.seal` | The item list exceeds the cut's size limit. | Stop |
 | `hub_move_too_large` | `cut.seal` | The hub move exceeds the entire store's capacity; `detail.sizeBytes` is the estimated storage size and `detail.limitBytes` is the cap. | Stop |
 | `cut_item_duplicate` | `cut.seal` | The items repeat a container and stream pair; list each pair once. | Stop |
