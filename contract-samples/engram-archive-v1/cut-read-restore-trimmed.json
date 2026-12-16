@@ -1,0 +1,17 @@
+{
+  "method": "cut.read",
+  "reply": {
+    "result": {
+      "author": "00000000000000000000000000000000",
+      "items": [
+        {
+          "digest": "185ee28f326ae552e2163e2ba8edf3c7f64a7fd6761e28b110b525008cce3c27",
+          "endOffset": 37,
+          "floor": 15,
+          "sessionRef": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "stream": "reserved:entorhinal"
+        }
+      ]
+    }
+  }
+}

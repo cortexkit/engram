@@ -343,9 +343,11 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     assert_hub_work(&descriptor);
     Driver::default().tick(store, &access).await.unwrap();
     assert_hub_work(&descriptor);
+    let mut expected = params(ID, &items);
+    expected["items"][0]["floor"] = json!(0);
     assert_eq!(
         call(&state, "cut.read").unwrap()["items"],
-        params(ID, &items)["items"]
+        expected["items"]
     );
     assert_eq!(
         read(&state, ID, A, 64).unwrap()["bytes"],
@@ -843,6 +845,8 @@ async fn pending_hub_range_survives_normal_fold_pruning_then_reads_refuse_pruned
     let request = json!({"cutId":crate::hex16(&ID),"sessionRef":crate::hex16(&SESSION),"fromOffset":3,"limit":3});
     let reply = session_door::execute(&state, A, "session.read", &request).unwrap();
     assert_eq!(reply["floor"], 3);
+    let cut = cut_ops::execute(&state, "reserved:entorhinal", "cut.read", &request).unwrap();
+    assert_eq!(cut["items"][0]["floor"], reply["floor"]);
     assert_eq!(reply["bytes"], "646566");
     assert_eq!(reply["digest"], crate::hex_bytes(&item.digest));
     for error in [
@@ -876,6 +880,11 @@ async fn pending_hub_range_survives_normal_fold_pruning_then_reads_refuse_pruned
     assert_eq!(
         session_door::execute(&state, A, "session.read", &at_new_floor).unwrap_err()["error"],
         "cut_range_not_local"
+    );
+    assert_eq!(
+        cut_ops::execute(&state, "reserved:entorhinal", "cut.read", &at_new_floor).unwrap()
+            ["items"][0]["floor"],
+        3
     );
 }
 

@@ -102,8 +102,28 @@ fn parse_items(params: &Value) -> Result<Vec<CutItem>> {
     })?;
     Ok(parsed)
 }
+fn item_view(item: &CutItem) -> Value {
+    json!({"sessionRef":crate::hex16(&item.session_ref),"stream":item.stream,
+        "endOffset":item.end_offset,"digest":crate::hex_bytes(&item.digest)})
+}
+
+#[cfg(test)]
 pub(crate) fn view(author: [u8; 16], items: &[CutItem]) -> Value {
-    json!({"author":crate::hex16(&author),"items":items.iter().map(|i|json!({"sessionRef":crate::hex16(&i.session_ref),"stream":i.stream,"endOffset":i.end_offset,"digest":crate::hex_bytes(&i.digest)})).collect::<Vec<_>>()})
+    json!({"author":crate::hex16(&author),"items":items.iter().map(item_view).collect::<Vec<_>>()})
+}
+
+pub(crate) fn read_view<'a>(
+    author: [u8; 16],
+    items: impl Iterator<Item = (&'a CutItem, u64)>,
+) -> Value {
+    let items = items
+        .map(|(item, floor)| {
+            let mut view = item_view(item);
+            view["floor"] = json!(floor);
+            view
+        })
+        .collect::<Vec<_>>();
+    json!({"author":crate::hex16(&author),"items":items})
 }
 
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
@@ -219,7 +239,7 @@ pub(crate) fn execute_with_identity(
                 {
                     Err(refusal("archive_ticket_unknown"))
                 }
-                "cut.read" => takeover::manifest(&job),
+                "cut.read" => takeover::manifest(store, &job),
                 "cut.status" => Ok(takeover::status(&job)),
                 _ => Err(hub_cut_jobs::step_unavailable()),
             };
@@ -252,7 +272,13 @@ pub(crate) fn execute_with_identity(
             }
             "cut.read" => {
                 let source = hub_cut_jobs::sealed_source(store, id)?;
-                Ok(view(source.row.author, &items(&source.row)?))
+                let items = items(&source.row)?;
+                let floors = items
+                    .iter()
+                    .map(|item| source.row.hub_manifest_floor(item))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(storage)?;
+                Ok(read_view(source.row.author, items.iter().zip(floors)))
             }
             "cut.status" => hub_cut_jobs::source_status(store, id),
             _ => Err(hub_cut_jobs::step_unavailable()),

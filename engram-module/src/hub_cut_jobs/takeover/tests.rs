@@ -935,6 +935,11 @@ async fn move_back_keeps_higher_matching_floor_and_skips_compacted_records() {
         })
         .unwrap();
     assert_eq!(floor, 6);
+    let read = read_session(&state, ID, A, 6).unwrap();
+    assert_eq!(read["floor"], 6);
+    assert_eq!(read["bytes"], crate::hex_bytes(b"ghi"));
+    let cut = command(&state, "cut.read", &params).unwrap();
+    assert_eq!(cut["items"][0]["floor"], read["floor"]);
 }
 
 #[tokio::test]
@@ -1089,7 +1094,7 @@ async fn accept_and_cut_reads_follow_import_progress_and_abort_keeps_imported_ro
         ID,
         vec![
             item(0, B, b"", &[], 2),
-            item(1, A, b"", &[(2, b"missing")], 2),
+            item(1, A, b"old", &[(2, b"missing")], 2),
         ],
     )
     .await;
@@ -1126,13 +1131,13 @@ async fn accept_and_cut_reads_follow_import_progress_and_abort_keeps_imported_ro
         read_session(&state, ID, A, 0).unwrap_err()["error"],
         "cut_takeover_closed"
     );
-    assert_eq!(
-        command(&state, "cut.read", &params).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let cut = command(&state, "cut.read", &params).unwrap();
+    let items = cut["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["stream"], B);
+    assert_eq!(items[0]["floor"], 0);
+    assert_eq!(items[1]["stream"], A);
+    assert_eq!(items[1]["floor"], 3);
     assert_eq!(
         read_session(&state, ID, B, 0).unwrap(),
         json!({"bytes":"","fromOffset":0,"endOffset":0,"streamEnd":0,

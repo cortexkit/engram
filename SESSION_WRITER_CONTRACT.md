@@ -744,7 +744,13 @@ Resolve takeover progress and failure indexes against the receiving computer's
 
 On either computer, the local row routes `cut.status`, `cut.read` and
 `session.read {cutId}` without a cloud call. On a readable hub row, `cut.read`
-returns `{author, items}` from the locally frozen or verified manifest.
+returns `{author, items}` from the locally frozen or verified manifest. Each
+item is `{sessionRef, stream, endOffset, digest, floor}`. `floor` is the integer
+byte offset at which the retained range starts on the answering computer, as
+reported by a cut-bound `session.read`. The source reports the sealed floor.
+Before a receiver imports a stream, it reports the manifest floor; afterward
+it can report a higher floor if it already held matching history trimmed to
+that offset. Clients reading an older reply with no `floor` treat it as `0`.
 Participant reads on the receiver use only imported streams, and even an
 empty stream waits for its imported mark. After staging and activation,
 `cut.accept` lifts the receiver's fence and any old handoff latches, returning
@@ -855,8 +861,9 @@ The takeover reply has the hub `{takeover, index, code, detail}` fields and
 top-level `agentId` and `participants` from the label. The receiver uses the
 local archive for verification and imports, with no hub objects to delete on
 release or abort. `cut.status`, `cut.read`, `cut.accept`, `cut.abort` and
-`cut.release` otherwise follow the receiver lifecycle above. Acceptance marks
-the archive `spent`; this is informational and does not prevent another restore.
+`cut.release` otherwise follow the receiver lifecycle above, including the
+`floor` in each `cut.read` item. Acceptance marks the archive `spent`; this is
+informational and does not prevent another restore.
 Account-key jobs can resume after a restart. Password tickets do not survive a
 restart: an interrupted password restore reports `archive_ticket_unknown` in
 status and refuses it on `cut.accept` and `cut.read`. Abort and obtain a fresh

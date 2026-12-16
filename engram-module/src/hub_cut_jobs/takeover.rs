@@ -266,11 +266,15 @@ fn readable(job: &HubTakeover) -> bool {
     )
 }
 
-pub(crate) fn manifest(job: &HubTakeover) -> DoorResult<Value> {
+pub(crate) fn manifest(store: &EngramStore, job: &HubTakeover) -> DoorResult<Value> {
     if !readable(job) || !job.manifest_verified {
         return Err(json!({"error":"cut_not_published"}));
     }
-    Ok(crate::cut_ops::view(job.request.author, &job.items))
+    let floors = store.hub_receiver_read_floors(job).map_err(door_store)?;
+    Ok(crate::cut_ops::read_view(
+        job.request.author,
+        job.items.iter().zip(floors),
+    ))
 }
 
 pub(crate) fn read(
