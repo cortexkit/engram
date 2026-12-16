@@ -284,9 +284,17 @@ async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
             );
             drive(receiver, &hub, root).await;
             assert_eq!(cut_status(receiver, &request)["takeover"]["state"], "taken");
+            let cut = as_box(receiver, receiver_box, "cut.read", &request);
             for (stream, bytes, floor) in [(A, &first, floor), (B, &second, 0)] {
                 let read = read_session(receiver, id, stream, floor as u64).unwrap();
+                let item = cut["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["stream"] == stream)
+                    .unwrap();
                 assert_eq!(read["floor"], floor);
+                assert_eq!(item["floor"], read["floor"]);
                 assert_eq!(read["bytes"], crate::hex_bytes(&bytes[floor..]));
                 assert_eq!(read["digest"], crate::hex_bytes(&Sha256::digest(bytes)));
                 if floor > 0 {

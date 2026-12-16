@@ -784,6 +784,22 @@ fn read_source_range(
     walk_source_range(conn, item, seq_head, frozen_floor, Some(take))
 }
 
+fn read_receiver_range(
+    conn: &rusqlite::Connection,
+    row: &CutRow,
+    item: &CutItem,
+    take: std::ops::Range<u64>,
+) -> rusqlite::Result<Option<HubSourceRange>> {
+    let seq_head = row
+        .hub_seq_heads
+        .get(&cut_hex(&item.session_ref))
+        .copied()
+        .ok_or_else(|| index_error("missing takeover sequence head"))?;
+    // A receiver can keep a local floor above the manifest's floor
+    // if its history has been checked to agree with the manifest.
+    read_source_range(conn, item, seq_head, None, take)
+}
+
 /// A stream's floor, with the SHA-256 state of its bytes `[0, floor)`.
 struct FloorStart {
     floor: u64,
@@ -1083,6 +1099,16 @@ fn hub_floor_key(item: &CutItem) -> String {
     format!("{}/{}", cut_hex(&item.session_ref), item.stream)
 }
 
+impl CutRow {
+    /// The floor supplied by the sealed or verified manifest, not the current local floor.
+    pub fn hub_manifest_floor(&self, item: &CutItem) -> Result<u64, EngramStoreError> {
+        self.hub_floors
+            .get(&hub_floor_key(item))
+            .copied()
+            .ok_or_else(|| EngramStoreError::InvalidData("missing hub manifest floor".into()))
+    }
+}
+
 /// The sequence head and floor a source cut froze for `item`.
 fn frozen_source(row: &CutRow, item: &CutItem) -> Result<(u64, u64), EngramStoreError> {
     let seq_head = row
@@ -1092,11 +1118,7 @@ fn frozen_source(row: &CutRow, item: &CutItem) -> Result<(u64, u64), EngramStore
         .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze sequence".into()))?;
     // A later lifecycle clear can promote the local floor over pruned
     // bytes. That must not silently shorten the source's sealed range.
-    let floor = row
-        .hub_floors
-        .get(&hub_floor_key(item))
-        .copied()
-        .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze floor".into()))?;
+    let floor = row.hub_manifest_floor(item)?;
     Ok((seq_head, floor))
 }
 
@@ -2807,14 +2829,37 @@ impl EngramStore {
                 if !imported {
                     return Ok(None);
                 }
-                let seq_head = row
-                    .hub_seq_heads
-                    .get(&cut_hex(&item.session_ref))
-                    .copied()
-                    .ok_or_else(|| index_error("missing takeover sequence head"))?;
-                // A receiver can keep a local floor above the manifest's floor
-                // if its history has been checked to agree with the manifest.
-                read_source_range(conn, item, seq_head, None, take)
+                read_receiver_range(conn, &row, item, take)
+            })
+            .map_err(Into::into)
+    }
+
+    /// Floors in verified manifest order. Pending streams use the manifest;
+    /// imported streams use the same local range check as a cut-bound read.
+    pub fn hub_receiver_read_floors(
+        &self,
+        job: &HubTakeover,
+    ) -> Result<Vec<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let row =
+                    cut_load(conn, job.id)?.ok_or_else(|| index_error("missing takeover cut"))?;
+                job.items
+                    .iter()
+                    .zip(&job.imported)
+                    .map(|(item, imported)| {
+                        let manifest_floor = row
+                            .hub_manifest_floor(item)
+                            .map_err(|e| index_error(&e.to_string()))?;
+                        if !imported || item.end_offset == 0 {
+                            return Ok(manifest_floor);
+                        }
+                        // An empty page checks the end digest without loading payload bytes.
+                        read_receiver_range(conn, &row, item, item.end_offset..item.end_offset)?
+                            .map(|range| range.floor)
+                            .ok_or_else(|| index_error("missing imported cut range"))
+                    })
+                    .collect()
             })
             .map_err(Into::into)
     }

@@ -11,6 +11,11 @@ IDs and `createdAt` respectively. Non-empty ciphertext chunks and ciphertext
 hashes in `archive.read` use `<ciphertext-bytes>` and `<ciphertext-sha256>`.
 Empty bytes at EOF, stream plaintext bytes and stream digests are literal.
 
+`cut-read-restore.json` records a restored stream with `floor: 0`.
+`cut-read-restore-trimmed.json` records a stream whose source had trimmed its
+prefix before sealing the archive. The receiver reports the retained floor,
+and the digest still covers the full stream through `endOffset`.
+
 The archive management success samples use a route stamped `alfonso-desktop`
 by the daemon's test harness. The `*-untrusted-app.json` samples record
 `operator_carrier_required` on an unstamped direct route to the same module.

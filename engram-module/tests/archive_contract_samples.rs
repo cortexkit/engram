@@ -1569,7 +1569,7 @@ async fn restore_samples(mut device: Device, samples: &mut Samples, bytes: &[u8]
         samples.0["delete-in-use.json"]["reply"]
     );
     let cut = json!({"cutId":id(0x20)});
-    device
+    let manifest = device
         .door
         .sample(samples, "cut-read-restore", "cut.read", cut.clone(), None)
         .await;
@@ -1583,6 +1583,11 @@ async fn restore_samples(mut device: Device, samples: &mut Samples, bytes: &[u8]
             None,
         )
         .await;
+    assert_eq!(manifest["result"]["items"][0]["floor"], 0);
+    assert_eq!(
+        manifest["result"]["items"][0]["floor"],
+        read["result"]["floor"]
+    );
     assert_eq!(read["result"]["bytes"], hex(PAYLOAD));
     assert_eq!(read["result"]["digest"], hex(&Sha256::digest(PAYLOAD)));
     assert_eq!(read["result"]["sourceCutId"], id(0x10));
@@ -1631,6 +1636,127 @@ async fn restore_samples(mut device: Device, samples: &mut Samples, bytes: &[u8]
         )
         .unwrap());
     device
+}
+
+async fn trimmed_restore_sample(source: &mut Device, samples: &mut Samples) {
+    let session = id(0x0d);
+    let prefix = b"trimmed prefix\n";
+    let payload = [prefix.as_slice(), PAYLOAD].concat();
+    for (from, bytes) in [(0, prefix.as_slice()), (prefix.len(), PAYLOAD)] {
+        source
+            .door
+            .call(
+                "session.admit",
+                json!({"sessionRef":session,"fromOffset":from,"bytes":hex(bytes)}),
+                None,
+            )
+            .await;
+    }
+    // Install the state of a completed trim without requiring cloud retention.
+    let db = source.db();
+    let args = rusqlite::params![[0x0d_u8; 16], STREAM, prefix.len() as i64];
+    assert_eq!(
+        db.execute(
+            "INSERT INTO session_stream_floors
+             SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index
+             WHERE session_ref=?1 AND stream=?2 AND end_offset=?3",
+            args,
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN (
+                SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3
+             )",
+            args,
+        )
+        .unwrap(),
+        1
+    );
+    db.execute(
+        "DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3",
+        args,
+    )
+    .unwrap();
+    drop(db);
+
+    let ticket = source
+        .mgmt
+        .call(
+            "archive.ticket",
+            json!({"purpose":"archive","password":PASSWORD}),
+            None,
+        )
+        .await;
+    let items = json!([{"sessionRef":session,"stream":STREAM,"endOffset":payload.len(),
+        "digest":hex(&Sha256::digest(&payload))}]);
+    source
+        .door
+        .call(
+            "cut.seal",
+            seal(0x30, Some(issued_ticket(&ticket)), items),
+            None,
+        )
+        .await;
+    source
+        .door
+        .await_status(&id(0x30), "/result/archive/state", "written")
+        .await;
+    source
+        .door
+        .call("cut.release", json!({"cutId":id(0x30)}), None)
+        .await;
+
+    let mut receiver = Device::start(None).await;
+    let bytes = fs::read(source.file(0x30)).unwrap();
+    let upload = import(&mut receiver.mgmt, "trimmed-stream", &bytes).await;
+    receiver
+        .mgmt
+        .call("archive.import_commit", upload, None)
+        .await;
+    let ticket = receiver
+        .mgmt
+        .call("archive.ticket", restore_ticket(0x30, PASSWORD), None)
+        .await;
+    receiver
+        .door
+        .call(
+            "cut.takeover",
+            takeover(0x31, 0x30, Some(issued_ticket(&ticket))),
+            None,
+        )
+        .await;
+    receiver
+        .door
+        .await_status(&id(0x31), "/result/takeover/state", "taken")
+        .await;
+    let manifest = receiver
+        .door
+        .sample(
+            samples,
+            "cut-read-restore-trimmed",
+            "cut.read",
+            json!({"cutId":id(0x31)}),
+            None,
+        )
+        .await;
+    let read = receiver
+        .door
+        .call(
+            "session.read",
+            json!({"cutId":id(0x31),"sessionRef":session,"fromOffset":prefix.len(),"limit":1024}),
+            None,
+        )
+        .await;
+    assert_eq!(read["result"]["bytes"], hex(PAYLOAD));
+    assert_eq!(read["result"]["floor"], prefix.len());
+    assert_eq!(
+        manifest["result"]["items"][0]["floor"],
+        read["result"]["floor"]
+    );
+    receiver.stop().await;
 }
 
 async fn account_samples(mut device: Device, samples: &mut Samples) {
@@ -1964,6 +2090,7 @@ async fn archive_contract_samples_match_production_replies() {
     assert_eq!(fs::read(source.file(0x10)).unwrap(), bytes);
     drop(unstamped);
     let receiver = restore_samples(Device::start(None).await, &mut samples, &bytes).await;
+    trimmed_restore_sample(&mut source, &mut samples).await;
     assert_eq!(
         cloud_requests.load(Ordering::SeqCst),
         0,
