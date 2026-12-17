@@ -1,0 +1,9 @@
+{
+  "method": "cut.abort",
+  "reply": {
+    "result": {
+      "outcome": "failed",
+      "reservationDropped": true
+    }
+  }
+}
