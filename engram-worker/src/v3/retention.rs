@@ -1091,8 +1091,11 @@ fn pin_effects<B: SqlBackend>(
                 .generation(key)
                 .map_err(core_error)?
                 .ok_or_else(|| core_error(Refusal::GenerationNotRestorable))?;
-            let effects =
-                decide::pin_set(&store, pin_id, key, expires_at, now).map_err(core_error)?;
+            // Validate every member against one snapshot of active deletions,
+            // not a fresh scan of deletion history for each object in the scope.
+            let effects = store
+                .transaction(|| decide::pin_set(&store, pin_id, key, expires_at, now))
+                .map_err(core_error)?;
             store.apply(&effects).map_err(core_error)?;
             let payload = pin_scope_row(rows, pin_id)?;
             exec(

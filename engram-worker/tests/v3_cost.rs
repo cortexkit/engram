@@ -1436,6 +1436,10 @@ fn publish_shape(
 }
 
 fn one_put(acct: &Acct) -> Upload {
+    reserve_and_put_manifest(acct, 0, vec![])
+}
+
+fn reserve_and_put_manifest(acct: &Acct, extra_bytes: u64, sources: Vec<Source>) -> Upload {
     let id = [0xEE; 16];
     let context = ObjectContext {
         account_id: acct.id,
@@ -1455,9 +1459,9 @@ fn one_put(acct: &Acct) -> Upload {
     acct.fixture(json!({"action": "trace_clear"}));
     let reserved = acct.publish(Request::Reserve {
         pub_id: Hex([9; 16]),
-        bytes: claim.wire_len,
+        bytes: claim.wire_len + extra_bytes,
         expires_at: now_ms() + 3_600_000,
-        sources: vec![],
+        sources,
     });
     assert_eq!(reserved.status(), 200, "{}", reserved.text().unwrap());
     let claimed = acct.publish(Request::ClaimBatch {
@@ -1515,29 +1519,46 @@ fn publish_before_idle(acct: &Acct) -> [u8; 16] {
     // directly seeding a generation would omit the account's hourly obligation.
     let upload = one_put(acct);
     let manifest = upload.claim.object_id;
-    let payload = Declaration {
-        entries: vec![Entry {
-            pseudonym: [1; 16],
-            disposition: 0,
-            members: vec![manifest],
-        }],
-        uploads: vec![upload],
-    }
-    .encode()
-    .unwrap();
-    let page = Page {
-        pub_id: [9; 16],
-        page_index: 0,
-        control_head: acct.head,
-        payload,
-    }
-    .encode()
-    .unwrap();
+    commit_restore_fixture(
+        acct,
+        manifest,
+        Declaration {
+            entries: vec![Entry {
+                pseudonym: [1; 16],
+                disposition: 0,
+                members: vec![manifest],
+            }],
+            uploads: vec![upload],
+        },
+    );
+    manifest
+}
+
+fn commit_restore_fixture(acct: &Acct, manifest: [u8; 16], declaration: Declaration) {
     let counts = Counts {
-        entries: 1,
-        members: 1,
-        uploads: 1,
+        entries: declaration.entries.len() as u64,
+        members: declaration
+            .entries
+            .iter()
+            .map(|entry| entry.members.len() as u64)
+            .sum(),
+        uploads: declaration.uploads.len() as u64,
     };
+    let payload = declaration.encode().unwrap();
+    let pages: Vec<_> = payload
+        .chunks(publication::PAGE_MAX - publication::PAGE_HEADER)
+        .enumerate()
+        .map(|(index, chunk)| {
+            Page {
+                pub_id: [9; 16],
+                page_index: index as u64,
+                control_head: acct.head,
+                payload: chunk.to_vec(),
+            }
+            .encode()
+            .unwrap()
+        })
+        .collect();
     let begin = Begin {
         size_bytes: None,
         pub_id: Hex([9; 16]),
@@ -1546,24 +1567,26 @@ fn publish_before_idle(acct: &Acct) -> [u8; 16] {
         manifest_id: Hex(manifest),
         expected_manifest_id: None,
         head_hash: Hex([0x11; 32]),
-        entry_count: 1,
-        member_count: 1,
-        upload_count: 1,
-        page_count: 1,
+        entry_count: counts.entries,
+        member_count: counts.members,
+        upload_count: counts.uploads,
+        page_count: pages.len() as u64,
         commitment: Hex(publication::commitment(
             [9; 16],
             acct.device,
             2,
             counts,
             acct.head,
-            std::slice::from_ref(&page),
+            &pages,
         )
         .unwrap()),
     };
     let response = acct.publish(Request::CommitBegin(begin));
     assert_eq!(response.status(), 200, "{}", response.text().unwrap());
-    let response = acct.page(page);
-    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    for page in pages {
+        let response = acct.page(page);
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    }
     let response = acct.publish(Request::Commit {
         pub_id: Hex([9; 16]),
         device: Hex(acct.device),
@@ -1578,7 +1601,6 @@ fn publish_before_idle(acct: &Acct) -> [u8; 16] {
         )[0]["n"],
         1
     );
-    manifest
 }
 
 fn retained_claim_bound(acct: &Acct) {
