@@ -1232,40 +1232,73 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub fn earliest_alarm_deadline(&self) -> R<Option<u64>> {
-        // Retired tasks remain until the clean-start wipe, but cannot make
-        // progress. Only kinds with an executor may re-arm the alarm.
-        // Keep the deadline-index fast path: choosing the kind index for IN
-        // would issue one seek per executor even on an otherwise idle account.
-        // These singleton executors only run the empty key. Compare each
-        // kind directly so SQLite need not read a temporary NOT IN set.
-        let rows = self
+        const ANY_KEY: [i64; 9] = [
+            usage_rows::USAGE_DRAIN_TASK,
+            usage_rows::HELD_SEAL_TASK,
+            task_kinds::RETENTION,
+            task_kinds::SWEEP,
+            task_kinds::PUBLISH_EXPIRY,
+            task_kinds::RESOLUTION,
+            task_kinds::SESSION_BATCH_EXPIRY,
+            task_kinds::SESSION_INDEX_EXPIRY,
+            task_kinds::BACKUP_WIPE_DRAIN,
+        ];
+        const EMPTY_KEY: [i64; 4] = [
+            task_kinds::PIN_SWEEP,
+            task_kinds::RETIRED_STREAM_CLEANUP,
+            task_kinds::RETIRED_AGENT_SYNC_CLEANUP,
+            task_kinds::CREDIT_EXPIRY,
+        ];
+        #[derive(Deserialize)]
+        struct Task {
+            kind: i64,
+            task_key: String,
+            deadline: i64,
+        }
+
+        // Check just the first deadline rather than filtering as we walk the
+        // global deadline index. Older accounts can have a long prefix of
+        // per-publication tasks for executors that no longer exist.
+        let head = self
             .counting
-            .query_typed::<V2CountSqlRow>(
-                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?,?,?,?) AND (task_key='' OR (kind<>? AND kind<>? AND kind<>? AND kind<>?))",
-                &[
-                    SqlParam::Integer(MAX_SQL_INTEGER),
-                    usage_rows::USAGE_DRAIN_TASK.into(),
-                    usage_rows::HELD_SEAL_TASK.into(),
-                    task_kinds::RETENTION.into(),
-                    task_kinds::SWEEP.into(),
-                    task_kinds::PUBLISH_EXPIRY.into(),
-                    task_kinds::RESOLUTION.into(),
-                    task_kinds::PIN_SWEEP.into(),
-                    task_kinds::SESSION_BATCH_EXPIRY.into(),
-                    task_kinds::SESSION_INDEX_EXPIRY.into(),
-                    task_kinds::BACKUP_WIPE_DRAIN.into(),
-                    task_kinds::RETIRED_STREAM_CLEANUP.into(),
-                    task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
-                    task_kinds::CREDIT_EXPIRY.into(),
-                    task_kinds::PIN_SWEEP.into(),
-                    task_kinds::RETIRED_STREAM_CLEANUP.into(),
-                    task_kinds::RETIRED_AGENT_SYNC_CLEANUP.into(),
-                    task_kinds::CREDIT_EXPIRY.into(),
-                ],
+            .query_typed::<Task>(
+                "SELECT kind,task_key,deadline FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? ORDER BY deadline LIMIT 1",
+                &[MAX_SQL_INTEGER.into()],
             )
             .map_err(RowsError::Storage)?;
-        rows.first()
-            .and_then(|row| row.count)
+        let Some(head) = head.first() else {
+            return Ok(None);
+        };
+        let deadline = if ANY_KEY.contains(&head.kind)
+            || (head.task_key.is_empty() && EMPTY_KEY.contains(&head.kind))
+        {
+            Some(head.deadline)
+        } else {
+            // Seek once per eligible kind, using the deadline index within a
+            // kind or the primary key for executors that take only the empty key.
+            let args = std::iter::once(MAX_SQL_INTEGER)
+                .chain(ANY_KEY)
+                .chain(EMPTY_KEY)
+                .map(SqlParam::Integer)
+                .collect::<Vec<_>>();
+            self.counting
+                .query_typed::<V2CountSqlRow>(
+                    "WITH any_key(kind) AS (VALUES (?2),(?3),(?4),(?5),(?6),(?7),(?8),(?9),(?10)),
+                          empty_key(kind) AS (VALUES (?11),(?12),(?13),(?14))
+                     SELECT MIN(deadline) AS count FROM (
+                         SELECT (SELECT MIN(deadline) FROM v2_tasks INDEXED BY v2_tasks_due
+                                 WHERE kind=any_key.kind AND deadline<?1) AS deadline FROM any_key
+                         UNION ALL
+                         SELECT (SELECT deadline FROM v2_tasks
+                                 WHERE kind=empty_key.kind AND task_key='' AND deadline<?1) FROM empty_key
+                     )",
+                    &args,
+                )
+                .map_err(RowsError::Storage)?
+                .first()
+                .and_then(|row| row.count)
+        };
+        deadline
             .map(|deadline| {
                 u64::try_from(deadline)
                     .map_err(|_| RowsError::Storage("negative alarm deadline".into()))

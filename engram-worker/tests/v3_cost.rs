@@ -35,6 +35,8 @@ mod generation_sizes;
 mod nonces;
 #[path = "v3_cost/pin_renewal.rs"]
 mod pin_renewal;
+#[path = "v3_cost/pinned_read_meter.rs"]
+mod pinned_read_meter;
 #[path = "v3_cost/recovery_renew.rs"]
 mod recovery_renew;
 #[path = "v3_cost/request_history.rs"]
@@ -1508,7 +1510,7 @@ fn one_put(acct: &Acct) -> Upload {
     }
 }
 
-fn publish_before_idle(acct: &Acct) {
+fn publish_before_idle(acct: &Acct) -> [u8; 16] {
     // A real claim, PUT and commit arm retention through the production path;
     // directly seeding a generation would omit the account's hourly obligation.
     let upload = one_put(acct);
@@ -1576,6 +1578,7 @@ fn publish_before_idle(acct: &Acct) {
         )[0]["n"],
         1
     );
+    manifest
 }
 
 fn retained_claim_bound(acct: &Acct) {
