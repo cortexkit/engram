@@ -644,9 +644,19 @@ struct OverviewHealth {
 }
 
 fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
-    let mut reason = match failure.code.as_str() {
-        "publish_storage_ceiling_exceeded" => {
-            "Cloud backup paused: account storage limit reached".to_string()
+    use engram_core::cloud::v3::refusal::Refusal;
+
+    match failure.code.as_str() {
+        code if code == Refusal::PublishStorageCeilingExceeded.code() => {
+            let reason = "Cloud backup is waiting: the storage limit is full";
+            match (failure.used_bytes, failure.quota_bytes) {
+                (Some(used), Some(quota)) => format!(
+                    "{reason} ({:.1} of {:.1} GB used)",
+                    used as f64 / 1_000_000_000.0,
+                    quota as f64 / 1_000_000_000.0,
+                ),
+                _ => reason.into(),
+            }
         }
         engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => match failure.ready_at_ms {
             Some(at) => format!(
@@ -682,17 +692,7 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             "Cloud backup paused: the backup software needs an update".into()
         }
         _ => "Cloud backup failing: the latest attempt did not complete".into(),
-    };
-    if failure.code == "publish_storage_ceiling_exceeded" {
-        if let (Some(used), Some(quota)) = (failure.used_bytes, failure.quota_bytes) {
-            reason.push_str(&format!(
-                " ({:.1} of {:.1} GB)",
-                used as f64 / 1_000_000_000.0,
-                quota as f64 / 1_000_000_000.0
-            ));
-        }
     }
-    reason
 }
 
 pub(crate) fn backup_run_failure_sentence(code: &str, now_unix: u64, publishing: bool) -> String {

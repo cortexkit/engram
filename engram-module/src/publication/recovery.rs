@@ -528,7 +528,7 @@ pub(crate) fn classify_publish_recovery(
             ),
         },
         cloud::PublishRefusalKind::StorageCeiling => PublishRecoveryAction::Terminal {
-            code: engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
+            code: refusal.code.clone(),
             detail: format!(
                 "{} (HTTP {}): {}",
                 engram_core::cloud::rows::STORAGE_CEILING_MESSAGE,

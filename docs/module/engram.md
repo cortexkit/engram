@@ -285,7 +285,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup 2 days behind"** or **"Cloud backup is stale (last backed up 5 days ago)."** Uploads have fallen behind. Look for another sentence on the same line that explains why.
 - **"Capture halted while 3 backups await upload."** Backups are waiting for uploads to finish. Fix the upload problem, and backups resume.
 - **"Capture halted after 3 consecutive capture failures."** Backups failed three times in a row. They try again once something changes, such as an update or a module's data.
-- **"Cloud backup paused: account storage limit reached."** Your backup account is full. Raise the storage limit or keep fewer backups.
+- **"Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used)."** The new backup would exceed your account's storage limit. Raise the limit or keep fewer backups. Health shows the amount used and the limit when the cloud reports both.
 - **"Cloud backup paused: a backup wipe is finishing."** A wipe you started is still running in the cloud. Backups resume on their own.
 - **"Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it."** A wipe of your cloud backups started but stopped before it finished, and backups wait until it does. Start the same wipe again, and backups resume once it completes.
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.

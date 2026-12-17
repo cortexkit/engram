@@ -530,14 +530,14 @@ fn normal_recovery_starting_up_with_publish_failure_stays_degraded() {
     let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
     assert!(
-        assert_plain_health_summary(&summary).contains("account storage limit reached"),
+        assert_plain_health_summary(&summary).contains("the storage limit is full"),
         "{summary:?}"
     );
     assert!(
         detail.contains("waiting for the previous lease to expire"),
         "{detail}"
     );
-    assert!(detail.contains("account storage limit reached"), "{detail}");
+    assert!(detail.contains("the storage limit is full"), "{detail}");
 }
 
 #[test]
@@ -850,8 +850,8 @@ fn storage_failure() -> PublishFailure {
         generation_seq: 45,
         code: "publish_storage_ceiling_exceeded".into(),
         at: NOW,
-        used_bytes: Some(102_700_000_000),
-        quota_bytes: Some(103_100_000_000),
+        used_bytes: Some(121_200_990_911),
+        quota_bytes: Some(128_849_018_880),
         ready_at_ms: None,
     }
 }
@@ -863,10 +863,7 @@ fn storage_ceiling_pauses_a_held_reservation_instead_of_claiming_upload_progress
     backup.publish.claimed_batches = 0;
     backup.publish.uploaded_batches = 0;
     backup.last_publish_failure = Some(storage_failure());
-    assert_eq!(
-        summary(&backup),
-        "Cloud backup paused: account storage limit reached (102.7 of 103.1 GB); 3 days behind."
-    );
+    let detail_with_lag = summary(&backup);
     let state = EngramState::default();
     *state.health_cache.write().unwrap() = backup;
     state.record_capture_failure_gate_evaluation(false);
@@ -874,7 +871,11 @@ fn storage_ceiling_pauses_a_held_reservation_instead_of_claiming_upload_progress
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
     assert_eq!(
         assert_plain_health_summary(&summary),
-        "Cloud backup paused: account storage limit reached (102.7 of 103.1 GB)."
+        "Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used)."
+    );
+    assert_eq!(
+        detail_with_lag,
+        "Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used); 3 days behind."
     );
     assert!(!detail.contains("uploading"), "{detail}");
     assert_eq!(metrics["publishing"]["state"], "in_flight");
@@ -883,8 +884,8 @@ fn storage_ceiling_pauses_a_held_reservation_instead_of_claiming_upload_progress
         json!({
             "code": "publish_storage_ceiling_exceeded",
             "at": NOW,
-            "usedBytes": 102_700_000_000u64,
-            "quotaBytes": 103_100_000_000u64,
+            "usedBytes": 121_200_990_911u64,
+            "quotaBytes": 128_849_018_880u64,
         })
     );
 }
@@ -943,7 +944,7 @@ fn persisted_publish_failure_survives_restart_and_suppresses_uploading() {
     assert_eq!(status, HealthStatus::Degraded);
     assert_eq!(
         detail,
-        "Cloud backup paused: account storage limit reached (102.7 of 103.1 GB)."
+        "Cloud backup is waiting: the storage limit is full (102.7 of 103.1 GB used)."
     );
     assert!(!detail.contains("uploading"));
     assert_eq!(metrics["publishing"]["state"], "in_flight");
