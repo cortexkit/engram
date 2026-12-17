@@ -680,6 +680,80 @@ async fn source_samples(
     samples: &mut Samples,
     cloud: &AtomicUsize,
 ) -> (Vec<u8>, [usize; 2]) {
+    let db = device.db();
+    // Install each source cut and upload job together so the daemon cannot
+    // observe a cut before its job exists.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for (n, state) in [(0x16, "failed"), (0x17, "queued")] {
+        seed_empty_cut(&db, n, true);
+        db.execute(
+            "UPDATE session_cuts SET receiver=?2, hub_work=?3,
+             data=CAST(json_set(CAST(data AS TEXT), '$.state', ?4, '$.fenced', json(?5)) AS BLOB)
+             WHERE cut_id=?1",
+            rusqlite::params![
+                [n; 16],
+                [0x22_u8; 16],
+                i64::from(state == "queued"),
+                if state == "failed" {
+                    "failed"
+                } else {
+                    "pending"
+                },
+                if state == "failed" { "false" } else { "true" },
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_hub_upload_jobs (cut_id,state,failure_code) VALUES (?1,?2,?3)",
+            rusqlite::params![
+                [n; 16],
+                state,
+                (state == "failed").then_some("cut_upload_interrupted")
+            ],
+        )
+        .unwrap();
+    }
+    db.execute_batch("COMMIT").unwrap();
+    let failed = device
+        .door
+        .sample(
+            samples,
+            "abort-hub-failed",
+            "cut.abort",
+            json!({"cutId":id(0x16)}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        failed,
+        json!({"result":{"outcome":"failed","reservationDropped":true}})
+    );
+    let repeat = device
+        .door
+        .sample(
+            samples,
+            "abort-hub-failed-repeat",
+            "cut.abort",
+            json!({"cutId":id(0x16)}),
+            None,
+        )
+        .await;
+    assert_eq!(repeat, failed);
+    let pending = device
+        .door
+        .sample(
+            samples,
+            "abort-hub-aborted",
+            "cut.abort",
+            json!({"cutId":id(0x17)}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        pending,
+        json!({"result":{"outcome":"aborted","reservationDropped":true}})
+    );
+
     device
         .door
         .sample(

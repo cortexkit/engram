@@ -3,7 +3,8 @@
 Each JSON file names the operation in `method` and gives the complete JSON
 wire body in `reply`: either the `result` envelope or the route error. The
 filename identifies the scenario. Replays and different causes that produce
-the same wire reply share a sample.
+the same wire reply normally share a sample. The hub-source abort samples
+include a failed cut's second abort to record its repeat reply explicitly.
 
 These are not runnable requests. `<ticket>` never represents a live bearer
 secret. `<upload-id>`, `<id-XX>` and `0` stand in for upload IDs, cut or archive
