@@ -90,7 +90,7 @@ impl Cloud {
         stream: &str,
     ) -> Result<Self, Error> {
         let target = state
-            .cloud_worker_target(&Value::Null, ks, state.keystore.as_ref())
+            .session_door_cloud_target(ks)
             .ok_or_else(|| Error::Unavailable("cloud target is unavailable".into()))?;
         let cache = session_door::read_cache(state, ks, session)
             .map_err(|(_, message)| Error::Unavailable(message))?;

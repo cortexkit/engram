@@ -6,7 +6,7 @@ use crate::session::device_lease;
 #[cfg(test)]
 impl CloudTarget {
     pub(crate) fn age_worker_token(&self, seconds: u64) {
-        if let Some(state) = self.token.lock().unwrap().as_mut() {
+        if let Some(state) = self.worker_tokens.token.lock().unwrap().as_mut() {
             state.exp_unix = state.exp_unix.saturating_sub(seconds);
         }
     }
@@ -49,7 +49,7 @@ impl CloudTarget {
         // Use the bearer for this exact lease owner. A reused target can now
         // hold a different account's credentials, and minting or syncing at
         // shutdown would compete with the release for the remaining budget.
-        let Some(bearer) = self.token.lock().ok().and_then(|state| {
+        let Some(bearer) = self.worker_tokens.token.lock().ok().and_then(|state| {
             state
                 .as_ref()
                 .filter(|state| {
@@ -68,7 +68,7 @@ impl CloudTarget {
         .expect("device lease release serializes");
         let timeout = deadline.saturating_duration_since(std::time::Instant::now());
         if !timeout.is_zero() {
-            let _ = exchange(self.session_http_request(account, device, bearer, wire, timeout));
+            let _ = exchange(self.session_http_request(account, device, &bearer, wire, timeout));
         }
     }
 
@@ -104,7 +104,7 @@ impl CloudTarget {
         let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
         let bearer = self.bearer()?;
         let timeout = timeout()?;
-        let request = self.session_http_request(account_id, pseudonym, bearer, wire, timeout);
+        let request = self.session_http_request(account_id, pseudonym, &bearer, wire, timeout);
         #[cfg(test)]
         let request = super::SESSION_TEST_NOW_MS.with(|clock| match clock.get() {
             Some(now) => request.header("x-engram-test-now-ms", now.to_string()),
@@ -113,6 +113,8 @@ impl CloudTarget {
         let sent = device_lease::GrantTime::now().instant;
         let reply = exchange(request)?;
         if reply.status != 200 {
+            self.worker_tokens
+                .discard_if_unauthorized(reply.status, &bearer);
             if reply.status == 409
                 && serde_json::from_slice::<serde_json::Value>(&reply.body)
                     .is_ok_and(|body| body["code"] == "device_lease_not_active")
@@ -145,7 +147,7 @@ impl CloudTarget {
         &self,
         account: [u8; 16],
         device: [u8; 16],
-        bearer: String,
+        bearer: &str,
         wire: Vec<u8>,
         timeout: std::time::Duration,
     ) -> reqwest::blocking::RequestBuilder {

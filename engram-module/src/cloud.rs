@@ -20,6 +20,7 @@ use engram_core::client_ops;
 use tokio_util::bytes::Bytes;
 
 mod device_auth;
+pub(crate) use device_auth::WorkerTokenCache;
 mod device_name;
 mod http;
 mod lifecycle;
@@ -207,9 +208,9 @@ pub struct CloudTarget {
     /// (the 4 Mbit/s upload ceiling, and the surface where a
     /// connect-phase hang wedged a publish for 30+ minutes).
     client: std::sync::Arc<std::sync::OnceLock<reqwest::blocking::Client>>,
-    token: std::sync::Arc<std::sync::Mutex<Option<TokenState>>>,
+    worker_tokens: std::sync::Arc<WorkerTokenCache>,
+    defer_contended_mint: bool,
     mint_creds: std::sync::Arc<std::sync::Mutex<Option<MintCreds>>>,
-    mint_attempt: std::sync::Arc<std::sync::Mutex<()>>,
     /// How `bearer()` recovers when its mid-run re-mint is refused for a stale
     /// control head. `None` until the module installs one.
     stale_head_resync: std::sync::Arc<std::sync::Mutex<Option<StaleHeadResync>>>,
@@ -229,9 +230,9 @@ impl CloudTarget {
             jwt,
             attestation,
             client: std::sync::Arc::new(std::sync::OnceLock::new()),
-            token: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            worker_tokens: Default::default(),
+            defer_contended_mint: false,
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: None,
@@ -261,6 +262,7 @@ impl CloudTarget {
                 .is_none_or(|current| state.credentials == *current)
         };
         let cached = self
+            .worker_tokens
             .token
             .lock()
             .expect("worker token mutex")
@@ -296,6 +298,7 @@ impl CloudTarget {
             // then the accurate answer.
             None => {
                 return Ok(self
+                    .worker_tokens
                     .token
                     .lock()
                     .expect("worker token mutex")
@@ -309,7 +312,8 @@ impl CloudTarget {
         // still authenticates, so it beats failing. It is used only if it was
         // minted with the same control head and generation: a mismatched token
         // is a guaranteed 401.
-        self.token
+        self.worker_tokens
+            .token
             .lock()
             .expect("worker token mutex")
             .as_ref()
@@ -371,7 +375,8 @@ impl CloudTarget {
             return None;
         }
         let now = now_ms() / 1_000;
-        self.token
+        self.worker_tokens
+            .token
             .lock()
             .expect("worker token mutex")
             .as_ref()
@@ -402,6 +407,7 @@ impl CloudTarget {
             account_generation: synced_generation,
             device_pseudonym: keystore.device_pseudonym,
         };
+        let _mint = self.lock_worker_token_mint()?;
         let token = self.mint_worker_token(&creds)?;
         // Only cache credentials after the possession proof succeeds; bearer
         // refreshes must never sign against an unverified head.
@@ -418,19 +424,13 @@ impl CloudTarget {
     ) -> Result<String, CloudError> {
         let creds = Self::mint_credentials(keystore);
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
-        let now = now_ms() / 1_000;
-        if let Some(cached) = self
-            .token
-            .lock()
-            .expect("worker token mutex")
-            .as_ref()
-            .filter(|state| state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS))
-            .filter(|state| state.credentials == creds)
-            .cloned()
-        {
-            return Ok(cached.token);
+        if let Some(cached) = self.worker_tokens.fresh_for(&creds) {
+            return Ok(cached);
         }
-        self.mint_worker_token(&creds)
+        let _mint = self.lock_worker_token_mint()?;
+        self.worker_tokens
+            .fresh_for(&creds)
+            .map_or_else(|| self.mint_worker_token(&creds), Ok)
     }
 
     /// POST the possession proof (a device-signed DeviceAuth request
@@ -438,41 +438,16 @@ impl CloudTarget {
     /// the bearer-less mint route and cache the returned token. Pure
     /// client-side: no JWT involved.
     fn mint_worker_token(&self, creds: &MintCreds) -> Result<String, CloudError> {
-        self.mint_worker_token_attempts(creds, true)
-    }
-
-    /// Mint a worker token, retrying a lost connection when `retry` is set.
-    fn mint_worker_token_attempts(
-        &self,
-        creds: &MintCreds,
-        retry: bool,
-    ) -> Result<String, CloudError> {
-        if retry {
-            self.mint_worker_token_with(creds, |attempt| retrying("worker token mint", attempt))
-        } else {
-            self.mint_worker_token_once(creds)
-                .map_err(AttemptError::into_cloud_error)
-        }
+        self.mint_worker_token_with(creds, |attempt| retrying("worker token mint", attempt))
     }
 
     /// One mint, keeping a transport loss distinguishable from a refusal so
     /// the caller decides whether to retry.
     fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
-        // Reads running in parallel on one target share a single token
-        // refresh instead of each minting its own token.
-        let _mint = self.mint_attempt.lock().expect("worker token mint mutex");
-        if let Some(state) = self
-            .token
-            .lock()
-            .expect("worker token mutex")
-            .as_ref()
-            .filter(|state| {
-                state.credentials == *creds
-                    && state.exp_unix
-                        >= (now_ms() / 1_000).saturating_add(TOKEN_REFRESH_MARGIN_SECS)
-            })
-        {
-            return Ok(state.token.clone());
+        // A request can reuse a token refreshed while it waited for the lock.
+        let _mint = self.lock_worker_token_mint()?;
+        if let Some(token) = self.worker_tokens.fresh_for(creds) {
+            return Ok(token);
         }
         let mut transport = None;
         let minted = self.mint_worker_token_with(creds, |attempt| {
@@ -600,7 +575,11 @@ impl CloudTarget {
     }
 
     pub fn discard_worker_token(&self) {
-        self.token.lock().expect("worker token mutex").take();
+        self.worker_tokens
+            .token
+            .lock()
+            .expect("worker token mutex")
+            .take();
     }
 
     /// Structural stale-credential detection for cached worker tokens.
@@ -1469,51 +1448,6 @@ impl CloudTarget {
             }
         }
         Err(last.unwrap_or_else(|| CloudError::Http("restore pin release did not run".into())))
-    }
-
-    /// Mint renewal credentials with a short deadline and without control-chain synchronization.
-    /// The renewal target owns its caches so it cannot change an in-flight publish's credentials.
-    pub fn session_renewal_target(
-        &self,
-        ks: &crate::keystore::Keystore,
-    ) -> Result<Self, CloudError> {
-        let client = client_builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let creds = Self::mint_credentials(ks);
-        let now = now_ms() / 1000;
-        let inherited = self
-            .token
-            .lock()
-            .map_err(|_| CloudError::Http("session token cache poisoned".into()))?
-            .as_ref()
-            .filter(|state| {
-                state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS)
-                    && state.credentials == creds
-            })
-            .cloned();
-        let cached = inherited.is_some();
-        let target = Self {
-            base_url: self.base_url.clone(),
-            jwt: self.jwt.clone(),
-            attestation: self.attestation.clone(),
-            client: std::sync::Arc::new(std::sync::OnceLock::from(client)),
-            token: std::sync::Arc::new(std::sync::Mutex::new(inherited)),
-            mint_creds: std::sync::Arc::new(std::sync::Mutex::new(Some(creds.clone()))),
-            mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
-            stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
-            usage_observer: self.usage_observer.clone(),
-            sync_cleanup: self.sync_cleanup.clone(),
-            #[cfg(test)]
-            object_read_metrics: self.object_read_metrics.clone(),
-        };
-        if !cached {
-            target.mint_worker_token_attempts(&creds, false)?;
-        }
-        Ok(target)
     }
 
     pub(crate) fn session_runtime(
@@ -3578,7 +3512,7 @@ mod tests {
             device_pseudonym: [5; 16],
         };
         *target.mint_creds.lock().unwrap() = Some(credentials.clone());
-        *target.token.lock().unwrap() = Some(TokenState {
+        *target.worker_tokens.token.lock().unwrap() = Some(TokenState {
             token: "worker-token".into(),
             exp_unix: u64::MAX,
             credentials,
@@ -4190,7 +4124,7 @@ mod tests {
             device_pseudonym: [5; 16],
         };
         *target.mint_creds.lock().unwrap() = Some(credentials.clone());
-        *target.token.lock().unwrap() = Some(super::TokenState {
+        *target.worker_tokens.token.lock().unwrap() = Some(super::TokenState {
             token: "worker-token".into(),
             exp_unix: u64::MAX,
             credentials: credentials.clone(),
@@ -4580,7 +4514,7 @@ mod tests {
             device_pseudonym: [5; 16],
         };
         *target.mint_creds.lock().unwrap() = Some(credentials.clone());
-        *target.token.lock().unwrap() = Some(TokenState {
+        *target.worker_tokens.token.lock().unwrap() = Some(TokenState {
             token: "worker-token".into(),
             exp_unix: u64::MAX,
             credentials,
@@ -5068,7 +5002,7 @@ mod tests {
         )]);
         with_cached_worker_token(&target);
         let renewal = target
-            .session_renewal_target(&keystore_at([9; 32]))
+            .session_renewal_target(&keystore_at([9; 32]), WorkerTokenCache::shared())
             .unwrap();
         assert_eq!(
             target
@@ -5375,7 +5309,7 @@ mod paging_and_pin_tests {
             device_pseudonym: [3; 16],
         };
         *target.mint_creds.lock().unwrap() = Some(credentials.clone());
-        *target.token.lock().unwrap() = Some(TokenState {
+        *target.worker_tokens.token.lock().unwrap() = Some(TokenState {
             token: "test-token".into(),
             exp_unix: u64::MAX,
             credentials,

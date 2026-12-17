@@ -1,8 +1,11 @@
 use super::{
-    base64url_decode, exchange, hex, now_ms, typed_refusal_code, AttemptError, CloudError,
-    CloudTarget, HttpReply, MintCreds, StaleHeadResync, TokenState,
+    base64url_decode, client_builder, exchange, hex, now_ms, typed_refusal_code, AttemptError,
+    CloudError, CloudTarget, HttpReply, MintCreds, StaleHeadResync, TokenState,
+    TOKEN_REFRESH_MARGIN_SECS,
 };
 use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::Duration;
 
 // Mirror the Worker's reader threshold and DeviceAuth resource ID. The
 // signed mint test checks the reported version and bytes against that contract.
@@ -17,7 +20,102 @@ fn control_reader_resource_id() -> [u8; 32] {
     id
 }
 
+#[derive(Default)]
+pub(crate) struct WorkerTokenCache {
+    pub(super) token: Mutex<Option<TokenState>>,
+    mint_attempt: Mutex<()>,
+    shared: bool,
+}
+
+impl WorkerTokenCache {
+    pub(crate) fn shared() -> Arc<Self> {
+        Arc::new(Self {
+            shared: true,
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn fresh_for(&self, creds: &MintCreds) -> Option<String> {
+        let refresh_at = (now_ms() / 1_000).saturating_add(TOKEN_REFRESH_MARGIN_SECS);
+        self.token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .filter(|state| state.credentials == *creds && state.exp_unix >= refresh_at)
+            .map(|state| state.token.clone())
+    }
+
+    /// Keep the current refusal, but let the next call mint again. A late
+    /// refusal of an older bearer must not evict a concurrent refresh.
+    pub(super) fn discard_if_unauthorized(&self, status: u16, bearer: &str) {
+        if self.shared && status == 401 {
+            let mut cached = self.token.lock().expect("worker token mutex");
+            if cached.as_ref().is_some_and(|state| state.token == bearer) {
+                cached.take();
+            }
+        }
+    }
+}
+
 impl CloudTarget {
+    /// Share the bearer, not this operation's mint credentials or recovery policy.
+    pub(crate) fn with_worker_tokens(mut self, worker_tokens: Arc<WorkerTokenCache>) -> Self {
+        self.worker_tokens = worker_tokens;
+        self.defer_contended_mint = false;
+        self.mint_creds = Default::default();
+        self.stale_head_resync = Default::default();
+        self.stale_head_resync_lock = Default::default();
+        self
+    }
+
+    pub(crate) fn with_renewal_worker_tokens(self, worker_tokens: Arc<WorkerTokenCache>) -> Self {
+        let mut target = self.with_worker_tokens(worker_tokens);
+        target.defer_contended_mint = true;
+        target
+    }
+
+    pub(super) fn lock_worker_token_mint(&self) -> Result<MutexGuard<'_, ()>, CloudError> {
+        let mint = &self.worker_tokens.mint_attempt;
+        // A door can spend several request timeouts retrying its mint. Renewal
+        // must be free to retry on its own schedule instead of waiting for it.
+        if self.defer_contended_mint {
+            mint.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => {
+                    CloudError::Http("worker token mint in progress".into())
+                }
+                TryLockError::Poisoned(_) => {
+                    CloudError::Http("worker token mint mutex poisoned".into())
+                }
+            })
+        } else {
+            Ok(mint.lock().expect("worker token mint mutex"))
+        }
+    }
+
+    /// Renewal has a short deadline. Its caller handles recovery if the cloud's
+    /// control head has changed.
+    pub(crate) fn session_renewal_target(
+        &self,
+        ks: &crate::keystore::Keystore,
+        worker_tokens: Arc<WorkerTokenCache>,
+    ) -> Result<Self, CloudError> {
+        let client = client_builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mut target = self.clone().with_renewal_worker_tokens(worker_tokens);
+        target.client = Arc::new(OnceLock::from(client));
+        let creds = Self::mint_credentials(ks);
+        *target.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
+        if target.worker_tokens.fresh_for(&creds).is_none() {
+            target
+                .mint_worker_token_once(&creds)
+                .map_err(AttemptError::into_cloud_error)?;
+        }
+        Ok(target)
+    }
+
     /// Install the sync `bearer()` runs, once, when its mid-run re-mint is
     /// refused because the captured control head is no longer the cloud's.
     pub fn set_stale_head_resync(&self, resync: StaleHeadResync) {
@@ -137,7 +235,7 @@ impl CloudTarget {
             exp_unix,
             credentials: creds.clone(),
         };
-        *self.token.lock().expect("worker token mutex") = Some(state);
+        *self.worker_tokens.token.lock().expect("worker token mutex") = Some(state);
         Ok(token)
     }
 }

@@ -87,7 +87,7 @@ impl Server {
             device_pseudonym: [3; 16],
         };
         *target.mint_creds.lock().unwrap() = Some(credentials.clone());
-        *target.token.lock().unwrap() = Some(TokenState {
+        *target.worker_tokens.token.lock().unwrap() = Some(TokenState {
             token: "fixture-worker-token".into(),
             exp_unix: u64::MAX,
             credentials,

@@ -543,28 +543,19 @@ impl EngramState {
         // Mint a device token using this machine's enrolled signing key, then
         // extend only its existing leases. Replaying all control records and
         // checking every protected object could exceed the lease's lifetime.
-        // The caller builds its target afresh on every tick. Start from the
-        // previous tick's renewal target instead, so its worker token carries
-        // over until it nears expiry rather than costing a mint every tick.
-        let previous = self
-            .session_background
-            .renewal_target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .filter(|previous| previous.base_url == target.base_url && previous.jwt == target.jwt);
-        let built = previous
-            .as_ref()
-            .unwrap_or(target)
-            .session_renewal_target(&ks);
+        let worker_tokens = self.session_background.worker_tokens(&target.base_url);
+        let built = target.session_renewal_target(&ks, Arc::clone(&worker_tokens));
         // Another computer may have appended to the account history since this
         // one last synced, and the Worker mints only at its current head. Sync
         // once, as the writer and the door do, and mint again at the synced head.
         let (ks, built) = match built {
             Err(error) if error.is_stale_head_mint_refusal() => {
-                match self.resync_renewal_keystore(target) {
+                let sync_target = target
+                    .clone()
+                    .with_renewal_worker_tokens(Arc::clone(&worker_tokens));
+                match self.resync_renewal_keystore(&sync_target) {
                     Ok(synced) => {
-                        let built = target.session_renewal_target(&synced);
+                        let built = target.session_renewal_target(&synced, worker_tokens);
                         (synced, built)
                     }
                     Err(error) => (ks, Err(error)),
@@ -573,14 +564,7 @@ impl EngramState {
             built => (ks, built),
         };
         let renewal_target = match built {
-            Ok(renewal) => {
-                *self
-                    .session_background
-                    .renewal_target
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(renewal.clone());
-                renewal
-            }
+            Ok(renewal) => renewal,
             Err(error) => {
                 eprintln!(
                     "session lease renewal target unavailable at {}: {error:?}",

@@ -3375,7 +3375,9 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
 
     let foreign = super::fold::fold_scale_worker::second_device(&worker, &state);
     cloud::SESSION_TEST_NOW_MS.set(Some(start + LEASE_TTL_MS + 1));
-    let foreign_target = target.session_renewal_target(&foreign).unwrap();
+    let foreign_target = target
+        .session_renewal_target(&foreign, Default::default())
+        .unwrap();
     let mut foreign_transport = session::lease_driver::CloudLeaseTransport {
         target: foreign_target.clone(),
         account_id: foreign.account_id,

@@ -36,6 +36,70 @@ fn busy_lease_behind_proxy(
 }
 
 #[test]
+fn renewal_defers_while_a_door_mint_is_in_flight_real_worker() {
+    use std::{sync::mpsc, time::Duration};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, _target, proxy, _observed)) =
+        busy_lease_behind_proxy(*b"renew-door-mint!")
+    else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    state.settings.test_worker_url(&proxy.url());
+
+    let (held_tx, held) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let mut release_rx = Some(release_rx);
+    proxy.hold_responses(Box::new(move |request| {
+        if !mint(request) {
+            return None;
+        }
+        let release_rx = release_rx.take()?;
+        let held_tx = held_tx.clone();
+        Some(Box::new(move || {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        }))
+    }));
+
+    std::thread::scope(|scope| {
+        let door = scope.spawn(|| state.session_door_cloud_target(&ks));
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (outcome_tx, outcome) = mpsc::channel();
+        let state = &state;
+        scope.spawn(move || {
+            let _ = outcome_tx.send(state.session_scheduler_tick(&mut None));
+        });
+        let while_held = outcome.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert!(door.join().unwrap().is_some());
+        assert!(
+            matches!(while_held, Ok(session::renewal::Outcome::RetrySetup)),
+            "renewal must return RetrySetup before the door's mint reply is released"
+        );
+    });
+
+    assert!(matches!(
+        state.session_scheduler_tick(&mut None),
+        session::renewal::Outcome::Scheduled { .. }
+    ));
+    assert_eq!(
+        proxy
+            .take_requests()
+            .iter()
+            .filter(|request| mint(request))
+            .count(),
+        1
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn renewal_retries_after_a_server_side_mint_failure_real_worker() {
     for (status, marker) in [
         (500, *b"renew-mint-500!!"),

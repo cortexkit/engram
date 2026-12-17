@@ -202,7 +202,8 @@ impl CloudTarget {
         retrying_with_policy(
             "object read",
             || {
-                let mut request = self.client().get(&url).bearer_auth(self.bearer()?);
+                let bearer = self.bearer()?;
+                let mut request = self.client().get(&url).bearer_auth(&bearer);
                 if let Some(pin) = pin {
                     pin.ensure_valid()?;
                     request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
@@ -210,6 +211,8 @@ impl CloudTarget {
                 let metrics = self.object_read_metrics();
                 metrics.get_attempt(caller);
                 let reply = exchange(request)?;
+                self.worker_tokens
+                    .discard_if_unauthorized(reply.status, &bearer);
                 match reply.status {
                     200 => {
                         metrics.downloaded(caller, reply.body.len());

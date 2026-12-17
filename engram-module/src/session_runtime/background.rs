@@ -34,10 +34,7 @@ pub(crate) enum RecoveryAttempt {
 pub(crate) struct SessionBackground {
     pub(crate) verification: Arc<SessionJobs>,
     pub(crate) uploads: Arc<SessionJobs>,
-    /// The cloud target the last successful renewal tick used. Renewal builds
-    /// its target afresh on every tick; carrying this one over lets the next
-    /// tick reuse its worker token instead of minting a new one each time.
-    pub(crate) renewal_target: Mutex<Option<cloud::CloudTarget>>,
+    worker_tokens: Mutex<Option<(String, Arc<cloud::WorkerTokenCache>)>>,
 }
 
 impl Default for SessionBackground {
@@ -45,7 +42,27 @@ impl Default for SessionBackground {
         Self {
             verification: Arc::new(SessionJobs::new(JobKind::Verify)),
             uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
-            renewal_target: Mutex::new(None),
+            worker_tokens: Mutex::new(None),
+        }
+    }
+}
+
+impl SessionBackground {
+    /// Renewals and participant doors build targets with different request
+    /// policies. Share their worker token for the same endpoint; the token
+    /// cache also checks the device, control head and generation on lookup.
+    pub(crate) fn worker_tokens(&self, base_url: &str) -> Arc<cloud::WorkerTokenCache> {
+        let mut slot = self
+            .worker_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((url, tokens)) if url == base_url => Arc::clone(tokens),
+            _ => {
+                let tokens = cloud::WorkerTokenCache::shared();
+                *slot = Some((base_url.to_owned(), Arc::clone(&tokens)));
+                tokens
+            }
         }
     }
 }
