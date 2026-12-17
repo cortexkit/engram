@@ -539,9 +539,10 @@ impl Attempt {
     ) -> Result<Option<VerifiedFile>, Failure> {
         let id = self.id;
         let items = manifest_items(store, &source.row).map_err(|error| match error {
-            super::UploadStop::Failed("cut_range_not_local") => {
-                Failure::Source("cut_range_not_local")
-            }
+            super::UploadStop::Failed {
+                code: "cut_range_not_local",
+                ..
+            } => Failure::Source("cut_range_not_local"),
             _ => Failure::Verify("write"),
         })?;
         let keys = Keys::for_write(state, id, source.job.protection)?;

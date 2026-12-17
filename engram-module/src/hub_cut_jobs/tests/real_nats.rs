@@ -31,7 +31,7 @@ impl HubAccess for NatsAccess {
         Ok(&self.0)
     }
 
-    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str> {
+    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], hub_keys::PeerKeyError> {
         Ok(x25519_dalek::x25519(
             box_key(receiver),
             x25519_dalek::X25519_BASEPOINT_BYTES,

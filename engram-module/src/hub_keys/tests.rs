@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn peer_keys_decodes_vendored_bare_reply() {
+    #[derive(Deserialize)]
+    struct Pack<'a> {
+        #[serde(borrow)]
+        cases: Vec<Case<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case<'a> {
+        name: &'a str,
+        reply: &'a serde_json::value::RawValue,
+    }
+
+    let bytes = crate::hub_test_vectors::bytes("callosum-peer-keys-v3.1", "cases.json");
+    let pack: Pack<'_> = serde_json::from_slice(&bytes).unwrap();
+    for name in [
+        "engram_sees_bus_and_verification_keys",
+        "engram_sees_bus_only_record",
+    ] {
+        let case = pack.cases.iter().find(|case| case.name == name).unwrap();
+        // The reply is valid but contains no entry for this machine ID.
+        assert_eq!(
+            decode_peer_reply(Ok(case.reply.get().as_bytes().to_vec()), [4; 16]),
+            Err(PeerKeyError::Missing),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn peer_keys_vectors_select_machine_id_and_bus_kind() {
     let pack = crate::hub_test_vectors::json("callosum-peer-keys-v3.1", "cases.json");
     let cases = pack["cases"].as_array().unwrap();
@@ -26,38 +56,37 @@ fn peer_keys_vectors_select_machine_id_and_bus_kind() {
         assert_eq!(select_peer_key(&reply, receiver).unwrap(), "ff06");
         // The projection vectors use shortened placeholder public keys;
         // production must refuse those rather than treating them as X25519 keys.
-        let decode = |result: &Value| {
-            decode_peer_reply(
-                Ok(json!({"result": result}).to_string().into_bytes()),
-                receiver,
-            )
-        };
-        assert_eq!(decode(&reply), Err(KeyFailure::UNAVAILABLE));
+        let decode =
+            |reply: &Value| decode_peer_reply(Ok(reply.to_string().into_bytes()), receiver);
+        assert_eq!(
+            decode(&reply),
+            Err(PeerKeyError::InvalidReply("expected a 32-byte hex bus key"))
+        );
         reply["peers"][1]["key_record"]["keys"]["bus_seal_x25519"]["pub"] = json!("fa".repeat(32));
         assert_eq!(decode(&reply).unwrap(), [0xfa; 32]);
         reply["peers"][1]["key_record"]["keys"]
             .as_object_mut()
             .unwrap()
             .remove("bus_seal_x25519");
-        assert_eq!(decode(&reply), Err(KeyFailure::RECEIVER_KEY_UNAVAILABLE));
+        assert_eq!(decode(&reply), Err(PeerKeyError::Missing));
         reply["peers"].as_array_mut().unwrap().pop();
-        assert_eq!(decode(&reply), Err(KeyFailure::RECEIVER_KEY_UNAVAILABLE));
+        assert_eq!(decode(&reply), Err(PeerKeyError::Missing));
     }
 }
 
 #[test]
-fn failed_callosum_call_is_unavailable_not_a_missing_key() {
-    let error = CallError::Module(subc_protocol::ErrorBody::new("op_failed", "unavailable"));
+fn callosum_route_errors_are_classified_by_code() {
+    for (code, expected) in [
+        ("fed_not_ready", PeerKeyError::NotReady),
+        ("fed_internal", PeerKeyError::Internal),
+        ("op_failed", PeerKeyError::Refused),
+    ] {
+        let error = CallError::Module(subc_protocol::ErrorBody::new(code, "unavailable"));
+        assert_eq!(decode_peer_reply(Err(error), [4; 16]), Err(expected));
+    }
     assert_eq!(
-        decode_peer_reply(Err(error), [4; 16]),
-        Err(KeyFailure::UNAVAILABLE)
-    );
-    assert_eq!(
-        decode_peer_reply(
-            Ok(br#"{"result":{"error":{"code":"op_failed"}}}"#.to_vec()),
-            [4; 16]
-        ),
-        Err(KeyFailure::UNAVAILABLE)
+        decode_peer_reply(Ok(br#"{"result":{"peers":[]}}"#.to_vec()), [4; 16]),
+        Err(PeerKeyError::InvalidReply("missing peers array"))
     );
 }
 

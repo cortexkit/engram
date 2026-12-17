@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 
 /// Verify the entire pinned pack before using any of its cases.
 pub(crate) fn json(pack: &str, file: &str) -> Value {
+    serde_json::from_slice(&bytes(pack, file)).unwrap()
+}
+
+pub(crate) fn bytes(pack: &str, file: &str) -> Vec<u8> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/vectors")
         .join(pack);
@@ -19,5 +23,5 @@ pub(crate) fn json(pack: &str, file: &str) -> Value {
             selected = Some(bytes);
         }
     }
-    serde_json::from_slice(&selected.expect("requested file in pinned SHA256SUMS")).unwrap()
+    selected.expect("requested file in pinned SHA256SUMS")
 }

@@ -49,7 +49,10 @@ impl HubAccess for Hub {
         Ok(&self.objects)
     }
 
-    async fn receiver_key(&self, _: [u8; 16]) -> std::result::Result<[u8; 32], &'static str> {
+    async fn receiver_key(
+        &self,
+        _: [u8; 16],
+    ) -> std::result::Result<[u8; 32], hub_keys::PeerKeyError> {
         Ok(x25519_dalek::x25519(
             [8; 32],
             x25519_dalek::X25519_BASEPOINT_BYTES,

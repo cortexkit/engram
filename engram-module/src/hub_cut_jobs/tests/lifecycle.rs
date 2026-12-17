@@ -102,6 +102,76 @@ async fn sealed_abort_and_failed_abort_return_the_persisted_outcomes() {
 }
 
 #[tokio::test]
+async fn cut_failed_before_any_object_aborts_twice_without_hub() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    seal(&state, ID, &[append(store, A, b"abc")]).unwrap();
+    {
+        let access = FixtureHub::default();
+        *access.key_error.lock().unwrap() = Some(hub_keys::PeerKeyError::Internal);
+        Driver::default().tick(store, &access).await.unwrap();
+    }
+    let status = call(&state, "cut.status", ID).unwrap();
+    assert_eq!(status["state"], "failed");
+    assert_eq!(status["upload"]["objects"], 0);
+    assert_eq!(
+        status["failure"],
+        json!({"code":"unavailable","detail":"receiver key"})
+    );
+
+    for _ in 0..2 {
+        let reply = cut_ops::execute_with_identity(
+            &state,
+            "reserved:entorhinal",
+            "cut.abort",
+            &json!({"cutId":crate::hex16(&ID)}),
+            || panic!("a source abort must not look up the hub box ID"),
+        );
+        assert_eq!(
+            reply.unwrap(),
+            json!({"outcome":"failed","reservationDropped":true})
+        );
+        assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
+        assert_eq!(call(&state, "cut.status", ID).unwrap(), status);
+    }
+}
+
+#[tokio::test]
+async fn peer_runtimes_not_ready_retries_same_upload() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    let mut driver = Driver::default();
+    seal(&state, ID, &[append(store, A, b"abc")]).unwrap();
+    *access.key_error.lock().unwrap() = Some(hub_keys::PeerKeyError::NotReady);
+    assert!(driver
+        .uploads(store, &access, &state.hub_cuts)
+        .await
+        .unwrap());
+
+    let queued = call(&state, "cut.status", ID).unwrap();
+    assert_eq!(queued["state"], "pending");
+    assert_eq!(queued["upload"]["state"], "queued");
+    assert_eq!(queued["upload"]["objects"], 0);
+    assert_eq!(queued["upload"]["detail"], "receiver key");
+    assert!(queued.get("failure").is_none());
+    assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
+    assert!(access.objects.published_names().is_empty());
+
+    assert!(driver
+        .uploads(store, &access, &state.hub_cuts)
+        .await
+        .unwrap());
+    assert_eq!(call(&state, "cut.status", ID).unwrap()["state"], "sealed");
+    assert!(store
+        .hub_source_cut(ID)
+        .unwrap()
+        .unwrap()
+        .failure_detail
+        .is_none());
+}
+
+#[tokio::test]
 async fn sealed_release_requires_handoff_or_abort_and_abort_leaves_the_source_writable() {
     let (_dir, _, state) = setup();
     let store = state.store.as_ref().unwrap();

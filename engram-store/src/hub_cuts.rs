@@ -643,6 +643,7 @@ pub struct HubSourceCut {
     pub manifest_sha256: Option<[u8; 32]>,
     pub sealed_key: Option<Vec<u8>>,
     pub failure_code: Option<String>,
+    pub failure_detail: Option<String>,
     pub release_outcome: Option<String>,
     pub handoff: BTreeMap<String, String>,
 }
@@ -1640,13 +1641,13 @@ fn source_cut(conn: &rusqlite::Connection, row: CutRow) -> rusqlite::Result<Opti
     };
     let id = row.cut_id;
     let handoff = source_handoff_progress(conn, id)?;
-    conn.query_row("SELECT state,objects,object_count,bytes,manifest_sha256,sealed_key,failure_code,release_outcome FROM session_hub_upload_jobs WHERE cut_id=?1", params![id], |r| {
+    conn.query_row("SELECT state,objects,object_count,bytes,manifest_sha256,sealed_key,failure_code,failure_detail,release_outcome FROM session_hub_upload_jobs WHERE cut_id=?1", params![id], |r| {
         let hash = r.get::<_, Option<Vec<u8>>>(4)?;
         Ok(HubSourceCut {
             row, receiver, handoff, upload_state: r.get(0)?, objects: get_unsigned(r, 1)?, object_count: get_unsigned(r, 2)?, bytes: get_unsigned(r, 3)?,
             manifest_sha256: hash.map(|v| fixed_bytes(v, "bad hub manifest hash")).transpose()?,
             sealed_key: r.get(5)?,
-            failure_code: r.get(6)?, release_outcome: r.get(7)?,
+            failure_code: r.get(6)?, failure_detail: r.get(7)?, release_outcome: r.get(8)?,
         })
     }).optional()
 }
@@ -1771,14 +1772,19 @@ pub(crate) fn latch_source(
     cut_save(conn, row)
 }
 
-fn fail_source(conn: &rusqlite::Connection, id: [u8; 16], code: &str) -> rusqlite::Result<()> {
+fn fail_source(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    code: &str,
+    detail: &str,
+) -> rusqlite::Result<()> {
     let Some(mut row) = pending_source(conn, id)? else {
         return Ok(());
     };
     queue_source_deletes(conn, id, false)?;
     conn.execute(
-        "UPDATE session_hub_upload_jobs SET state='failed',failure_code=?2 WHERE cut_id=?1",
-        params![id, code],
+        "UPDATE session_hub_upload_jobs SET state='failed',failure_code=?2,failure_detail=?3 WHERE cut_id=?1",
+        params![id, code, detail],
     )?;
     row.state = CutState::Failed;
     row.fenced = false;
@@ -1843,12 +1849,16 @@ impl EngramStore {
 
     /// Start a fresh upload after clearing a partial attempt. Keep the cut
     /// pending and its history reserved while the old tokens are reclaimed.
-    pub fn reset_hub_source_upload(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
+    pub fn reset_hub_source_upload(
+        &self,
+        id: [u8; 16],
+        detail: &str,
+    ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             if pending_source(conn, id)?.is_some() {
                 queue_source_deletes(conn, id, false)?;
                 conn.execute("DELETE FROM session_hub_object_tokens WHERE cut_id=?1", params![id])?;
-                conn.execute("UPDATE session_hub_upload_jobs SET state='queued',objects=0,bytes=0 WHERE cut_id=?1", params![id])?;
+                conn.execute("UPDATE session_hub_upload_jobs SET state='queued',objects=0,bytes=0,failure_detail=?2 WHERE cut_id=?1", params![id, detail])?;
             }
             Ok(())
         })
@@ -1857,7 +1867,12 @@ impl EngramStore {
     pub fn recover_hub_source_uploads(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             for row in cut_rows(conn, HUB_UPLOADS_SQL)? {
-                fail_source(conn, row.cut_id, "cut_upload_interrupted")?;
+                fail_source(
+                    conn,
+                    row.cut_id,
+                    "cut_upload_interrupted",
+                    "restart recovery",
+                )?;
             }
             conn.execute(
                 "UPDATE session_hub_outstanding_deletes SET held=0 WHERE held=1",
@@ -1867,8 +1882,13 @@ impl EngramStore {
         })
     }
 
-    pub fn fail_hub_source_upload(&self, id: [u8; 16], code: &str) -> Result<(), EngramStoreError> {
-        self.with_session_change(None, |conn| fail_source(conn, id, code))
+    pub fn fail_hub_source_upload(
+        &self,
+        id: [u8; 16],
+        code: &str,
+        detail: &str,
+    ) -> Result<(), EngramStoreError> {
+        self.with_session_change(None, |conn| fail_source(conn, id, code, detail))
     }
 
     pub fn abort_hub_source(
@@ -2091,7 +2111,7 @@ impl EngramStore {
     ) -> Result<bool, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let Some(mut row) = pending_source(conn, id)? else { return Ok(false); };
-            if conn.execute("UPDATE session_hub_upload_jobs SET manifest_sha256=?2,sealed_key=?3 WHERE cut_id=?1 AND objects=object_count AND manifest_sha256 IS NULL", params![id,hash,key])? != 1 {
+            if conn.execute("UPDATE session_hub_upload_jobs SET manifest_sha256=?2,sealed_key=?3,failure_detail=NULL WHERE cut_id=?1 AND objects=object_count AND manifest_sha256 IS NULL", params![id,hash,key])? != 1 {
                 return Err(index_error("hub upload cannot seal before every object completes"));
             }
             // `Published` is the shared store state for a completed source
@@ -3538,7 +3558,7 @@ mod tests {
         store.complete_hub_outstanding_delete(&deletes[0]).unwrap();
         assert_hub_work(&store);
         store
-            .fail_hub_source_upload(active, "cut_upload_interrupted")
+            .fail_hub_source_upload(active, "cut_upload_interrupted", "restart recovery")
             .unwrap();
         assert_hub_work(&store);
 

@@ -11,7 +11,7 @@ impl HubAccess for MoveHub {
         Ok(&self.0)
     }
 
-    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str> {
+    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], hub_keys::PeerKeyError> {
         assert!(matches!(receiver, AUTHOR | RECEIVER));
         Ok(x25519_dalek::x25519(
             [receiver[0] + 8; 32],

@@ -167,7 +167,7 @@ async fn s14_delete_pass_backoff_doubles_caps_and_resets() {
                 std::future::ready(if pass == 12 {
                     Ok(true)
                 } else {
-                    Err(UploadStop::Failed("hub_unavailable"))
+                    Err(HubError::Unavailable.into())
                 })
             })
             .await;
@@ -202,6 +202,7 @@ async fn s14_delete_pass_backoff_doubles_caps_and_resets() {
 pub(super) struct FixtureHub {
     objects: MemoryHubObjects,
     key_calls: std::sync::atomic::AtomicUsize,
+    key_error: Mutex<Option<hub_keys::PeerKeyError>>,
 }
 
 #[async_trait::async_trait]
@@ -210,10 +211,13 @@ impl HubAccess for FixtureHub {
         Ok(&self.objects)
     }
 
-    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str> {
+    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], hub_keys::PeerKeyError> {
         assert_eq!(receiver, RECEIVER);
         self.key_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(error) = self.key_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(x25519_dalek::x25519(
             [8; 32],
             x25519_dalek::X25519_BASEPOINT_BYTES,
@@ -556,7 +560,7 @@ async fn oversized_upload_never_seals_a_key_or_publishes_and_repeated_failures_d
         driver.tick(store, &access).await.unwrap();
         assert_eq!(
             source_status(store, id).unwrap(),
-            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","code":"hub_move_too_large","objects":0,"objectCount":2,"bytes":0},"failure":{"code":"hub_move_too_large"}})
+            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","code":"hub_move_too_large","objects":0,"objectCount":2,"bytes":0},"failure":{"code":"hub_move_too_large","detail":"stream capacity"}})
         );
         assert!(store.session_cut_fence(SESSION).unwrap().is_none());
         assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
@@ -661,7 +665,7 @@ async fn mid_upload_refusal_leaves_receipts_and_deletes_even_the_incomplete_obje
     result.unwrap();
     assert_eq!(
         source_status(store, ID).unwrap(),
-        json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","objects":1,"objectCount":3,"bytes":43+FRAME_WIRE_LEN},"failure":{"code":"cut_store_full"}})
+        json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","objects":1,"objectCount":3,"bytes":43+FRAME_WIRE_LEN},"failure":{"code":"cut_store_full","detail":"object write"}})
     );
     assert!(store.session_cut_fence(SESSION).unwrap().is_none());
     assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
@@ -723,7 +727,7 @@ async fn restart_fails_pending_uploads_with_or_without_a_token_and_reclaims_old_
     for (id, count, bytes) in [(ID, 2, 43), (queued, 1, 0)] {
         assert_eq!(
             source_status(&restarted, id).unwrap(),
-            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","objects":0,"objectCount":count,"bytes":bytes},"failure":{"code":"cut_upload_interrupted"}})
+            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","objects":0,"objectCount":count,"bytes":bytes},"failure":{"code":"cut_upload_interrupted","detail":"restart recovery"}})
         );
     }
     assert!(restarted.session_cut_fence(SESSION).unwrap().is_none());

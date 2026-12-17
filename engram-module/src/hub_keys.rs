@@ -90,10 +90,44 @@ fn peer_request() -> Value {
     json!({"method": PEER_KEYS_READ, "params": {}})
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum PeerKeyError {
+    #[error("fed_not_ready: peer runtimes are not ready yet")]
+    NotReady,
+    #[error("fed_internal: Connected Devices could not read peer keys")]
+    Internal,
+    #[error("Connected Devices returned an unknown route refusal")]
+    Refused,
+    #[error("peer key call: {0}")]
+    Transport(&'static str),
+    #[error("invalid peer key reply: {0}")]
+    InvalidReply(&'static str),
+    #[error("receiver or its bus sealing key is not visible in Connected Devices")]
+    Missing,
+}
+
+impl From<CallError> for PeerKeyError {
+    fn from(error: CallError) -> Self {
+        // Route messages and details are not trusted to be safe to log.
+        match error {
+            CallError::Module(error) => match error.code.as_str() {
+                "fed_not_ready" => Self::NotReady,
+                "fed_internal" => Self::Internal,
+                _ => Self::Refused,
+            },
+            CallError::NotSent(_) => Self::Transport("no usable reply before confirmation"),
+            CallError::OutcomeUnknown(_) => Self::Transport("no reply after sending"),
+            CallError::RouteDead(_) => Self::Transport("route closed"),
+            CallError::DaemonTooOld { .. } => Self::Transport("daemon version not supported"),
+            _ => Self::Transport("transport failed"),
+        }
+    }
+}
+
 pub(crate) async fn receiver_key(
     consumer: &SubcConsumer,
     receiver: [u8; 16],
-) -> Result<[u8; 32], KeyFailure> {
+) -> Result<[u8; 32], PeerKeyError> {
     let reply = call(
         consumer,
         "callosum",
@@ -106,21 +140,18 @@ pub(crate) async fn receiver_key(
 fn decode_peer_reply(
     reply: Result<Vec<u8>, CallError>,
     receiver: [u8; 16],
-) -> Result<[u8; 32], KeyFailure> {
-    let body = reply.map_err(|_| KeyFailure::UNAVAILABLE)?;
-    let reply: Value = serde_json::from_slice(&body).map_err(|_| KeyFailure::UNAVAILABLE)?;
-    let key = select_peer_key(
-        reply.get("result").ok_or(KeyFailure::UNAVAILABLE)?,
-        receiver,
-    )?;
-    wire_hex::decode(key).ok_or(KeyFailure::UNAVAILABLE)
+) -> Result<[u8; 32], PeerKeyError> {
+    let reply: Value =
+        serde_json::from_slice(&reply?).map_err(|_| PeerKeyError::InvalidReply("invalid JSON"))?;
+    let key = select_peer_key(&reply, receiver)?;
+    wire_hex::decode(key).ok_or(PeerKeyError::InvalidReply("expected a 32-byte hex bus key"))
 }
 
-fn select_peer_key(result: &Value, receiver: [u8; 16]) -> Result<&str, KeyFailure> {
-    let peers = result
+fn select_peer_key(reply: &Value, receiver: [u8; 16]) -> Result<&str, PeerKeyError> {
+    let peers = reply
         .get("peers")
         .and_then(Value::as_array)
-        .ok_or(KeyFailure::UNAVAILABLE)?;
+        .ok_or(PeerKeyError::InvalidReply("missing peers array"))?;
     let peer = peers
         .iter()
         .find(|peer| {
@@ -129,11 +160,12 @@ fn select_peer_key(result: &Value, receiver: [u8; 16]) -> Result<&str, KeyFailur
                 .and_then(wire_hex::decode)
                 == Some(receiver)
         })
-        .ok_or(KeyFailure::RECEIVER_KEY_UNAVAILABLE)?;
+        .ok_or(PeerKeyError::Missing)?;
     peer.pointer("/key_record/keys/bus_seal_x25519")
         .and_then(|key| key.get("pub"))
-        .map_or(Err(KeyFailure::RECEIVER_KEY_UNAVAILABLE), |key| {
-            key.as_str().ok_or(KeyFailure::UNAVAILABLE)
+        .map_or(Err(PeerKeyError::Missing), |key| {
+            key.as_str()
+                .ok_or(PeerKeyError::InvalidReply("bus key is not a string"))
         })
 }
 

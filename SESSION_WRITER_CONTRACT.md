@@ -697,8 +697,8 @@ for each trim request the seal cancelled. Source `cut.status {cutId}` returns:
 
 | `state` | Other fields |
 | --- | --- |
-| `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading` |
-| `failed` | `handoff`, the same `upload` fields with `upload.state: "failed"`, and `failure: {code}`. For `hub_move_too_large`, `upload.code` also carries the code. Abort can clean up the cut without changing this shape. |
+| `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading`. After a retry, `upload.detail` names the step that stopped the last attempt. |
+| `failed` | `handoff`, the upload counters with `upload.state: "failed"`, and `failure: {code, detail?}`. If stored, `failure.detail` names the step that failed. For `hub_move_too_large`, `upload.code` also carries the code. Abort can clean up the cut without changing this shape. |
 | `sealed` | `handoff`, `manifestSha256` (64 lowercase hex digits), `sealedKey` (lowercase hex encoding of a one-byte scheme followed by its payload), `objectCount`, `bytes` |
 | `aborted` / `released` | `handoff` only |
 

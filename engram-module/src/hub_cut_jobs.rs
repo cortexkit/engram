@@ -17,7 +17,9 @@ use engram_core::{
     wire_hex,
 };
 use engram_store::hub_cuts::HubSourceReadError;
-use engram_store::{CutOutcome, CutRow, CutState, EngramStore, HubFrameRange, HubSourceCut};
+use engram_store::{
+    CutOutcome, CutRow, CutState, EngramStore, EngramStoreError, HubFrameRange, HubSourceCut,
+};
 use futures_util::{stream, Stream, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -222,6 +224,14 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
                 }
                 value["failure"] = json!({"code":code});
             }
+            if let Some(detail) = cut.failure_detail {
+                let section = if cut.row.state == CutState::Failed {
+                    "failure"
+                } else {
+                    "upload"
+                };
+                value[section]["detail"] = json!(detail);
+            }
             value
         }
         CutState::Published => {
@@ -303,7 +313,7 @@ pub(crate) fn read_source(
 #[async_trait::async_trait]
 trait HubAccess: Sync {
     async fn objects(&self) -> Result<&dyn HubObjects, HubError>;
-    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str>;
+    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], hub_keys::PeerKeyError>;
 
     #[cfg(test)]
     fn fixture_content_key(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
@@ -348,11 +358,12 @@ impl HubAccess for LiveHub<'_> {
         Ok(hub)
     }
 
-    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str> {
-        let consumer = self.consumer().await.map_err(|error| error.code)?;
-        hub_keys::receiver_key(consumer, receiver)
+    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], hub_keys::PeerKeyError> {
+        let consumer = self
+            .consumer()
             .await
-            .map_err(|error| error.code)
+            .map_err(|_| hub_keys::PeerKeyError::Transport("no daemon connection"))?;
+        hub_keys::receiver_key(consumer, receiver).await
     }
 }
 
@@ -374,35 +385,69 @@ impl TakeoverAccess for LiveHub<'_> {
 #[derive(Debug, PartialEq, Eq)]
 enum UploadStop {
     Closed,
-    Failed(&'static str),
-    Retry(String),
+    Failed {
+        code: &'static str,
+        step: &'static str,
+        cause: String,
+    },
+    Retry {
+        step: &'static str,
+        cause: String,
+    },
 }
 
-impl From<HubError> for UploadStop {
-    fn from(error: HubError) -> Self {
-        Self::Failed(match error {
-            HubError::StorageRefused => "cut_store_full",
-            HubError::MessageTooLarge => "hub_message_too_large",
-            HubError::NotGranted => "hub_not_granted",
-            _ => "hub_unavailable",
-        })
+impl UploadStop {
+    fn failed(code: &'static str, step: &'static str, cause: impl std::fmt::Display) -> Self {
+        Self::Failed {
+            code,
+            step,
+            cause: cause.to_string(),
+        }
     }
-}
 
-impl From<engram_store::EngramStoreError> for UploadStop {
-    fn from(error: engram_store::EngramStoreError) -> Self {
-        eprintln!("hub cut upload journal: {error}");
-        Self::Failed("unavailable")
+    fn unavailable<E: std::fmt::Display>(step: &'static str) -> impl Fn(E) -> Self {
+        move |error| Self::failed("unavailable", step, error)
+    }
+
+    fn hub(step: &'static str) -> impl Fn(HubError) -> Self {
+        move |error| {
+            let code = match error {
+                HubError::StorageRefused => "cut_store_full",
+                HubError::MessageTooLarge => "hub_message_too_large",
+                HubError::NotGranted => "hub_not_granted",
+                _ => "hub_unavailable",
+            };
+            Self::failed(code, step, error)
+        }
+    }
+
+    fn peer_key(error: hub_keys::PeerKeyError) -> Self {
+        let step = "receiver key";
+        match error {
+            hub_keys::PeerKeyError::NotReady => Self::Retry {
+                step,
+                cause: error.to_string(),
+            },
+            hub_keys::PeerKeyError::Missing => {
+                Self::failed("receiver_key_unavailable", step, error)
+            }
+            _ => Self::failed("unavailable", step, error),
+        }
     }
 }
 
 impl From<HubSourceReadError> for UploadStop {
     fn from(error: HubSourceReadError) -> Self {
+        let step = "source read";
         match error {
-            HubSourceReadError::Gone => Self::Failed("cut_range_not_local"),
-            HubSourceReadError::Mismatch => Self::Failed("cut_digest_mismatch"),
-            HubSourceReadError::Unavailable(message) => Self::Retry(message),
-            HubSourceReadError::Store(error) => error.into(),
+            HubSourceReadError::Gone => Self::failed("cut_range_not_local", step, error),
+            HubSourceReadError::Mismatch => Self::failed("cut_digest_mismatch", step, error),
+            // These messages may contain cloud response bodies; log only the error class.
+            HubSourceReadError::Unavailable(_) => Self::Retry {
+                step,
+                cause: "source history temporarily unavailable".into(),
+            },
+            HubSourceReadError::Store(error) => Self::unavailable(step)(error),
         }
     }
 }
@@ -418,14 +463,22 @@ fn gate(open: bool) -> UploadResult<()> {
 }
 
 fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<ManifestItem>> {
-    let items = cut::decode_items(&row.items).map_err(|_| UploadStop::Failed("unavailable"))?;
+    let step = "manifest read";
+    let items = cut::decode_items(&row.items).map_err(UploadStop::unavailable(step))?;
     items
         .iter()
         .enumerate()
         .map(|(index, item)| {
             let range = store
-                .verify_hub_source_range(row, item)?
-                .ok_or(UploadStop::Failed("cut_range_not_local"))?;
+                .verify_hub_source_range(row, item)
+                .map_err(UploadStop::unavailable(step))?
+                .ok_or_else(|| {
+                    UploadStop::failed(
+                        "cut_range_not_local",
+                        step,
+                        "frozen range missing from index",
+                    )
+                })?;
             Ok(manifest_item(range, index, item))
         })
         .collect()
@@ -461,11 +514,22 @@ async fn write_object(
     name: String,
     frames: impl Stream<Item = UploadResult<Vec<u8>>> + Send,
 ) -> UploadResult<()> {
+    let journal = UploadStop::unavailable("object journal");
+    let write = UploadStop::hub("object write");
+    let pending = || gate(store.hub_source_upload_pending(id).map_err(&journal)?);
     let mut writer = ObjectWriter::begin(hub, name.clone(), |name, token| {
-        gate(store.record_hub_source_token(id, name, token.as_str())?)
+        gate(
+            store
+                .record_hub_source_token(id, name, token.as_str())
+                .map_err(&journal)?,
+        )
     })?;
     let record_ack = |ack: Result<u64, HubError>| -> UploadResult<()> {
-        gate(store.record_hub_source_chunk(id, &name, ack?)?)
+        gate(
+            store
+                .record_hub_source_chunk(id, &name, ack.map_err(&write)?)
+                .map_err(&journal)?,
+        )
     };
     futures_util::pin_mut!(frames);
     let mut result = async {
@@ -473,12 +537,12 @@ async fn write_object(
             if writer.window_full() {
                 record_ack(writer.acknowledge_next().await.expect("full chunk window"))?;
             }
-            gate(store.hub_source_upload_pending(id)?)?;
+            pending()?;
             let Some(frame) = frames.next().await else {
                 break;
             };
-            gate(store.hub_source_upload_pending(id)?)?;
-            writer.queue_chunk(frame?).await?;
+            pending()?;
+            writer.queue_chunk(frame?).await.map_err(&write)?;
         }
         Ok(())
     }
@@ -490,9 +554,13 @@ async fn write_object(
         result = result.and(recorded);
     }
     result?;
-    gate(store.hub_source_upload_pending(id)?)?;
-    writer.finish().await?;
-    gate(store.complete_hub_source_object(id, &name)?)
+    pending()?;
+    writer.finish().await.map_err(write)?;
+    gate(
+        store
+            .complete_hub_source_object(id, &name)
+            .map_err(journal)?,
+    )
 }
 
 async fn upload(
@@ -514,31 +582,56 @@ async fn upload(
         let row = source.row.clone();
         let items = tokio::task::spawn_blocking(move || manifest_items(&store, &row))
             .await
-            .map_err(|_| UploadStop::Failed("unavailable"))??;
+            .map_err(UploadStop::unavailable("manifest read"))??;
         Manifest::new(identity, items)
     };
     let plaintext = manifest
         .encode()
-        .map_err(|_| UploadStop::Failed("unavailable"))?;
+        .map_err(UploadStop::unavailable("manifest encode"))?;
     // Every length here comes from the record index (`end_offset - floor`)
     // and the manifest encoding, so a cut that cannot fit is refused before
     // any payload is read.
     let estimate = manifest.estimated_store_bytes(plaintext.len() as u64);
-    let hub = access.objects().await?;
-    gate(store.hub_source_upload_pending(id)?)?;
-    let info = hub.stream_info().await?;
-    gate(store.hub_source_upload_pending(id)?)?;
+    let hub = access
+        .objects()
+        .await
+        .map_err(UploadStop::hub("hub connect"))?;
+    let pending = || {
+        gate(
+            store
+                .hub_source_upload_pending(id)
+                .map_err(UploadStop::unavailable("upload journal"))?,
+        )
+    };
+    pending()?;
+    let info = hub
+        .stream_info()
+        .await
+        .map_err(UploadStop::hub("stream info"))?;
+    pending()?;
     if info.max_bytes > 0 {
         let limit = info.max_bytes as u64;
         if estimate > limit {
-            return Err(UploadStop::Failed(MOVE_TOO_LARGE));
+            return Err(UploadStop::failed(
+                MOVE_TOO_LARGE,
+                "stream capacity",
+                format!("cut needs {estimate} bytes, capacity is {limit}"),
+            ));
         }
         if info.bytes_used.saturating_add(estimate) > limit {
-            return Err(UploadStop::Failed("cut_store_full"));
+            return Err(UploadStop::failed(
+                "cut_store_full",
+                "stream capacity",
+                format!(
+                    "cut needs {estimate} bytes, {} of {limit} bytes already used",
+                    info.bytes_used
+                ),
+            ));
         }
     }
-    let generate_key =
-        || hub_cut::generate_content_key().map_err(|_| UploadStop::Failed("unavailable"));
+    let generate_key = || {
+        hub_cut::generate_content_key().map_err(UploadStop::unavailable("content key generation"))
+    };
     #[cfg(not(test))]
     let key = generate_key()?;
     #[cfg(test)]
@@ -546,9 +639,9 @@ async fn upload(
     let peer = access
         .receiver_key(source.receiver)
         .await
-        .map_err(UploadStop::Failed)?;
+        .map_err(UploadStop::peer_key)?;
     let sealed = hub_cut::seal_key(&key, &identity, &peer)
-        .map_err(|_| UploadStop::Failed("receiver_key_unavailable"))?;
+        .map_err(|error| UploadStop::failed("receiver_key_unavailable", "key seal", error))?;
     let prefix = crate::hex16(&id);
     for item in &manifest.items {
         let sealer = FrameSealer::new(&key, &id, ObjectIndex::Stream(item.index));
@@ -582,12 +675,12 @@ async fn upload(
                     )
                 })
                 .await
-                .map_err(|_| UploadStop::Failed("unavailable"))
+                .map_err(UploadStop::unavailable("source read"))
                 .and_then(|result| result.map_err(Into::into))
                 .and_then(|bytes| {
                     sealer
                         .seal_frame(&bytes, frame + 1 == count)
-                        .map_err(|_| UploadStop::Failed("unavailable"))
+                        .map_err(UploadStop::unavailable("stream frame seal"))
                 });
                 Some((result, (frame + 1, sealer)))
             }
@@ -595,7 +688,7 @@ async fn upload(
         write_object(store, hub, id, name, frames).await?;
     }
     let frames = hub_cut::seal_frames(&key, &id, ObjectIndex::Manifest, &plaintext)
-        .map(|frame| frame.map_err(|_| UploadStop::Failed("unavailable")));
+        .map(|frame| frame.map_err(UploadStop::unavailable("manifest frame seal")));
     write_object(
         store,
         hub,
@@ -604,15 +697,17 @@ async fn upload(
         stream::iter(frames),
     )
     .await?;
-    gate(store.finish_hub_source_upload(
-        id,
-        Sha256::digest(&plaintext).into(),
-        &sealed.to_bytes(),
-    )?)
+    gate(
+        store
+            .finish_hub_source_upload(id, Sha256::digest(&plaintext).into(), &sealed.to_bytes())
+            .map_err(UploadStop::unavailable("upload completion"))?,
+    )
 }
 
+type DeleteError = Box<dyn std::error::Error + Send + Sync>;
+
 #[cfg(test)]
-async fn delete_objects(store: &EngramStore, access: &impl HubAccess) -> Result<(), UploadStop> {
+async fn delete_objects(store: &EngramStore, access: &impl HubAccess) -> Result<(), DeleteError> {
     delete_objects_observed(store, access, &mut false).await
 }
 
@@ -620,7 +715,7 @@ async fn delete_objects_observed(
     store: &EngramStore,
     access: &impl HubAccess,
     changed: &mut bool,
-) -> Result<(), UploadStop> {
+) -> Result<(), DeleteError> {
     let deletes = store.hub_outstanding_deletes()?;
     if deletes.is_empty() {
         return Ok(());
@@ -659,14 +754,18 @@ struct Driver {
     source_state: Option<Arc<EngramState>>,
     // If local storage refused a failure transaction, retry only that
     // transaction. Reusing the object names would race with delayed deletes.
-    failures: BTreeMap<[u8; 16], &'static str>,
-    retrying: BTreeSet<[u8; 16]>,
+    failures: BTreeMap<[u8; 16], (&'static str, &'static str)>,
+    retrying: BTreeMap<[u8; 16], &'static str>,
     stopped: BTreeSet<[u8; 16]>,
 }
 
 impl Driver {
     #[cfg(test)]
-    async fn tick(&mut self, store: &EngramStore, access: &impl HubAccess) -> UploadResult<()> {
+    async fn tick(
+        &mut self,
+        store: &EngramStore,
+        access: &impl HubAccess,
+    ) -> Result<(), EngramStoreError> {
         if let Err(error) = delete_objects(store, access).await {
             eprintln!("hub cut deletes deferred: {error:?}");
         }
@@ -680,7 +779,7 @@ impl Driver {
         store: &EngramStore,
         access: &impl HubAccess,
         runtime: &Runtime,
-    ) -> UploadResult<bool> {
+    ) -> Result<bool, EngramStoreError> {
         let retrying_write =
             !self.stopped.is_empty() || !self.failures.is_empty() || !self.retrying.is_empty();
         for id in &self.stopped {
@@ -688,13 +787,13 @@ impl Driver {
             runtime.delete_wake.notify_one();
         }
         self.stopped.clear();
-        for (id, code) in &self.failures {
-            store.fail_hub_source_upload(*id, code)?;
+        for (id, (code, step)) in &self.failures {
+            store.fail_hub_source_upload(*id, code, step)?;
             runtime.delete_wake.notify_one();
         }
         self.failures.clear();
-        for id in &self.retrying {
-            store.reset_hub_source_upload(*id)?;
+        for (id, step) in &self.retrying {
+            store.reset_hub_source_upload(*id, step)?;
             runtime.delete_wake.notify_one();
         }
         self.retrying.clear();
@@ -711,12 +810,13 @@ impl Driver {
             }
             let result = upload(store, access, &source, self.source_state.as_ref()).await;
             match &result {
-                Err(UploadStop::Failed(code)) => {
-                    self.failures.insert(id, code);
+                Err(UploadStop::Failed { code, step, cause }) => {
+                    log_upload_stop(id, "failed", step, code, cause);
+                    self.failures.insert(id, (code, step));
                 }
-                Err(UploadStop::Retry(message)) => {
-                    eprintln!("hub cut source read deferred: {message}");
-                    self.retrying.insert(id);
+                Err(UploadStop::Retry { step, cause }) => {
+                    log_upload_stop(id, "retrying", step, "unavailable", cause);
+                    self.retrying.insert(id, step);
                 }
                 _ => {}
             }
@@ -729,13 +829,13 @@ impl Driver {
                 runtime.delete_wake.notify_one();
             }
             match result {
-                Err(UploadStop::Failed(code)) => {
-                    store.fail_hub_source_upload(id, code)?;
+                Err(UploadStop::Failed { code, step, .. }) => {
+                    store.fail_hub_source_upload(id, code, step)?;
                     self.failures.remove(&id);
                     runtime.delete_wake.notify_one();
                 }
-                Err(UploadStop::Retry(_)) => {
-                    store.reset_hub_source_upload(id)?;
+                Err(UploadStop::Retry { step, .. }) => {
+                    store.reset_hub_source_upload(id, step)?;
                     self.retrying.remove(&id);
                     runtime.delete_wake.notify_one();
                 }
@@ -744,6 +844,14 @@ impl Driver {
         }
         Ok(had_work)
     }
+}
+
+fn log_upload_stop(id: [u8; 16], outcome: &str, step: &str, code: &str, cause: &str) {
+    eprintln!(
+        "engram: hub cut {} upload {outcome} at {step} ({code}): {}",
+        crate::hex16(&id),
+        cause.escape_debug(),
+    );
 }
 
 async fn run_uploads(state: &Arc<EngramState>, store: &EngramStore) {
@@ -786,7 +894,7 @@ async fn run_deletes(state: &EngramState, store: &EngramStore) {
     .await;
 }
 
-async fn run_delete_passes<F: std::future::Future<Output = Result<bool, UploadStop>>>(
+async fn run_delete_passes<F: std::future::Future<Output = Result<bool, DeleteError>>>(
     wake: &Notify,
     mut pass: impl FnMut() -> F,
 ) {
