@@ -1627,7 +1627,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 return offset_reply(state, session_ref, stream, true);
             }
             let target = state
-                .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+                .session_door_cloud_target(&ks)
                 .ok_or_else(|| refusal("lease_unavailable"))?;
             state
                 .drive_session_writer(&target, &ks, session_ref, false)
@@ -1848,7 +1848,7 @@ fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<Cloud
         return Ok(None);
     };
     let target = state
-        .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+        .session_door_cloud_target(&ks)
         .ok_or_else(|| refusal("lease_unavailable"))?;
     let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
     let token = crate::read_current_session_token_cached(
@@ -3953,6 +3953,92 @@ mod tests {
             let untrimmed = read_range(&state, id, T, 0, 64).unwrap();
             assert_eq!(untrimmed["bytes"], crate::hex_bytes(b"ttuu"));
         }
+    }
+
+    #[test]
+    fn cloud_read_pages_share_one_worker_token_real_worker() {
+        use crate::test_support::*;
+        use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+        let _kdf = kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"cloud-read-pages";
+        let Some((worker, path, writer, target, _)) = session_fix_worker(id) else {
+            return;
+        };
+        let _writer_dir = session::TestDirectory(path);
+        session_fix_acquire(&writer, &target, id);
+        session_fix_pub(&writer, id, engram_store::LeasePubOk::Ok);
+        door_admit(&writer, id, 0, b"aabbcc").unwrap();
+        let ks = writer.enrollment().unwrap();
+        writer.drive_session_writer(&target, &ks, id, true).unwrap();
+
+        // A separate store has no local records to answer the reads from.
+        let (_reader_dir, mut reader) = local_fixture();
+        reader.keystore = writer.keystore.clone();
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        reader.settings.test_worker_url(&proxy.url());
+        let read = |from: usize| {
+            execute(
+                &reader,
+                S,
+                READ,
+                &json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"limit":2}),
+            )
+        };
+        let count_mints = || {
+            proxy
+                .take_requests()
+                .iter()
+                .filter(|request| request.method == "POST" && request.path.ends_with("/auth"))
+                .count()
+        };
+        for (page, expected) in ["6161", "6262", "6363"].into_iter().enumerate() {
+            let from = page * 2;
+            assert_eq!(
+                read(from).unwrap(),
+                json!({"bytes":expected,"fromOffset":from,"endOffset":from+2,"streamEnd":6})
+            );
+        }
+        assert_eq!(
+            count_mints(),
+            1,
+            "three cloud pages must mint exactly one token"
+        );
+
+        proxy.set_fault(Some(Box::new(|request| {
+            request
+                .path
+                .ends_with("/session")
+                .then_some(ProxyFault::Status(401))
+        })));
+        assert_eq!(read(0).unwrap_err()["error"], "unavailable");
+        assert_eq!(
+            count_mints(),
+            0,
+            "the refused read must not retry with a new bearer"
+        );
+        proxy.set_fault(None);
+        assert_eq!(read(0).unwrap()["bytes"], "6161");
+        assert_eq!(
+            count_mints(),
+            1,
+            "the next page must mint after the refusal"
+        );
+
+        reader
+            .session_door_cloud_target(&ks)
+            .unwrap()
+            .age_worker_token(u64::MAX);
+        assert_eq!(
+            count_mints(),
+            0,
+            "aging the current token must not mint another"
+        );
+        assert_eq!(read(0).unwrap()["bytes"], "6161");
+        assert_eq!(count_mints(), 1, "a page must refresh an expired token");
     }
 
     #[test]

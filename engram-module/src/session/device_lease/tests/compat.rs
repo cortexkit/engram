@@ -54,7 +54,9 @@ fn daemon_takeover_waits_for_crashed_devices_full_grant_real_worker() {
     session_fix_acquire(&state, &target, session);
     let other = second_device(&worker, &state);
     let account = other.account_id;
-    let successor = target.session_renewal_target(&other).unwrap();
+    let successor = target
+        .session_renewal_target(&other, Default::default())
+        .unwrap();
     // The first holder sends nothing more after the bind, as on a crash.
     let first = read(&successor, account, session).unwrap().1.unwrap();
     assert_eq!(first.holder_lease_expires_at, clock.0.wall_ms + 300_000);

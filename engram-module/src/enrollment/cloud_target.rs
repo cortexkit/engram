@@ -26,6 +26,20 @@ impl EngramState {
             Err(_) => None,
         }
     }
+
+    pub(crate) fn session_door_cloud_target(
+        &self,
+        keystore: &keystore::Keystore,
+    ) -> Option<cloud::CloudTarget> {
+        let target = self
+            .cloud_target_for_publish(&serde_json::Value::Null)
+            .inspect_err(|(_, reason)| eprintln!("engram: cloud config invalid: {reason}"))
+            .ok()??;
+        let worker_tokens = self.session_background.worker_tokens(&target.base_url);
+        let target = target.with_worker_tokens(worker_tokens);
+        ensure_worker_token_resyncing(&target, keystore, self.keystore.as_ref()).ok()?;
+        Some(target)
+    }
 }
 
 /// Mint (or reuse) the worker token for `keystore`, recovering once when the
