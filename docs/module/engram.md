@@ -115,12 +115,12 @@ Actions that change or expose your backups ask the person at the computer to con
 ### macOS
 
 - File permission bits are restored. Special bits (set-user-ID, set-group-ID and sticky) are dropped on restore and listed in the restore report.
-- Backup and Restore doesn't check for a metered network on macOS, so uploads treat every network as unmetered.
+- Backup and Restore treats a network as metered if macOS reports it as expensive (such as a phone hotspot) or uses Low Data Mode on it.
 
 ### Linux
 
 - File permission bits are restored as on macOS.
-- Backup and Restore asks NetworkManager whether the network is metered. The `meteredUploadOptin` setting has an effect only on Linux.
+- Backup and Restore asks NetworkManager whether the network is metered.
 
 ### Windows
 
@@ -132,7 +132,7 @@ Actions that change or expose your backups ask the person at the computer to con
 - Restores under paths longer than about 248 characters fail.
 - If another program holds a file open, the restore stops before changing that file. Close the program and run the restore again.
 - Backup and Restore's private folders are readable only by you.
-- Backup and Restore doesn't check for a metered network on Windows, so uploads treat every network as unmetered.
+- Backup and Restore uses the Windows connection profile to check for metered or roaming connections.
 
 ## Security
 
@@ -207,7 +207,7 @@ Every setting applies live, with no restart. If a change is invalid, Backup and 
 
 ### `/meteredUploadOptin`
 
-Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. This setting applies only on Linux and Windows, where Backup and Restore checks for metered networks.
+Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. This setting applies on macOS, Linux and Windows. If the system doesn't report the network cost, Backup and Restore treats it as unmetered.
 
 Default: `false`. Applies live.
 

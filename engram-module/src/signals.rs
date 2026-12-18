@@ -1,12 +1,8 @@
-//! OS signal sources for the §14 scheduler: power state and network
-//! class. SUBC's rule: OS truth first, config only LOOSENS (the
-//! meteredUploadOptin knob); when the OS gives no answer we report
-//! Unknown honestly and treat it conservatively per signal (power
-//! Unknown → battery-safe behavior would starve backups, so Unknown
-//! maps to AC; network Unknown → unmetered, because macOS constrained
-//! paths are the exception and stage-only starvation is the worse
-//! failure for a backup product — both mappings are visible in
-//! backup.status, never silent).
+//! OS signal sources for the scheduler: power state and network cost.
+//! The OS supplies the classification; `meteredUploadOptin` only loosens
+//! the upload policy. To avoid holding backups indefinitely when no OS
+//! answer is available, the scheduler treats unknown power as AC and
+//! unknown network cost as unmetered. `backup.status` still reports Unknown.
 //!
 //! Each sample carries the provider that produced it, so `backup.status`
 //! can show which OS source answered and which OS has none. The probe
@@ -14,12 +10,15 @@
 //! outcome and assert the reported value and source without depending on
 //! the machine the tests run on.
 //!
-//! The crate forbids unsafe code. The Windows system power and connection-cost
-//! bindings live in engram-core; this module classifies their answers.
+//! The crate forbids unsafe code. Native Windows and macOS bindings live
+//! in engram-core; this module classifies their answers.
 
 use std::path::Path;
 #[cfg(unix)]
 use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+pub(crate) use engram_core::macos_network::start_path_monitor as start_network_cost_monitor;
 
 /// How long a signal probe may run. The scheduler samples on every tick, so a
 /// probe that hangs (a wedged `pmset`, a D-Bus broker that never answers)
@@ -40,9 +39,11 @@ pub const POWER_SOURCE: Option<&str> = if cfg!(target_os = "macos") {
 };
 
 /// The network-cost provider this OS has, or `None` where it has none.
-/// Linux reads NetworkManager and Windows queries its Internet connection
-/// profile. macOS has no command that reports the signal.
-pub const NETWORK_COST_SOURCE: Option<&str> = if cfg!(target_os = "linux") {
+/// macOS uses Network.framework, Linux reads NetworkManager and Windows
+/// queries its Internet connection profile.
+pub const NETWORK_COST_SOURCE: Option<&str> = if cfg!(target_os = "macos") {
+    Some("Network.framework")
+} else if cfg!(target_os = "linux") {
     Some("networkmanager")
 } else if cfg!(windows) {
     Some("NetworkInformation")
@@ -291,6 +292,17 @@ fn network_cost_from_windows(sample: Option<(i32, bool)>) -> Network {
     }
 }
 
+/// An expensive path (such as a phone hotspot) or a constrained path
+/// (Low Data Mode) is metered.
+#[cfg(any(target_os = "macos", test))]
+fn network_cost_from_macos(expensive: bool, constrained: bool) -> Network {
+    if expensive || constrained {
+        Network::Metered
+    } else {
+        Network::Unmetered
+    }
+}
+
 /// Classify one macOS `pmset -g batt` outcome, with no probe of its own so a
 /// test can inject the outcome. `None` is a probe that failed or timed out.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -324,14 +336,14 @@ fn power_from_acl_inestatus(acl_line_status: Option<u8>) -> Power {
 
 /// Sample network class and say which provider answered.
 ///
+/// macOS: Network.framework publishes changes to the current path. Read the
+/// latest cost without waiting; before the first path arrives, report Unknown.
+///
 /// Linux: NetworkManager's global `Metered` property, read over the system bus
 /// with `busctl`. It is NetworkManager's own verdict for the primary
 /// connection, including its guesses (a phone hotspot is "guess-yes"), and it
 /// is the signal desktop Linux exposes for exactly this decision.
 ///
-/// macOS has no command that reports it: the signal lives on
-/// `NWPathMonitor` (`isExpensive`/`isConstrained`), which needs a
-/// Network.framework binding, so macOS reports Unknown until one exists.
 /// Windows: WinRT reports the cost and roaming status of the Internet
 /// connection profile. A missing profile reads Unknown, just like a Linux
 /// probe that cannot reach NetworkManager.
@@ -342,11 +354,16 @@ pub fn sample_network_cost() -> Sourced<Network> {
             source: None,
         };
     };
+    #[cfg(target_os = "macos")]
+    let value = engram_core::macos_network::path_cost()
+        .map_or(Network::Unknown, |(expensive, constrained)| {
+            network_cost_from_macos(expensive, constrained)
+        });
     #[cfg(target_os = "linux")]
     let value = network_cost_from_busctl(probe_nm_metered().as_deref());
     #[cfg(windows)]
     let value = network_cost_from_windows(engram_core::windows_network::internet_cost());
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let value = Network::Unknown;
     Sourced {
         value,
@@ -452,6 +469,22 @@ mod tests {
             (Some((1, true)), Network::Metered),
         ] {
             assert_eq!(network_cost_from_windows(sample), expected, "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn macos_path_cost_flags_map_to_network_verdicts() {
+        for (expensive, constrained, expected) in [
+            (true, false, Network::Metered),
+            (false, true, Network::Metered),
+            (true, true, Network::Metered),
+            (false, false, Network::Unmetered),
+        ] {
+            assert_eq!(
+                network_cost_from_macos(expensive, constrained),
+                expected,
+                "expensive={expensive}, constrained={constrained}"
+            );
         }
     }
 
@@ -746,16 +779,22 @@ mod tests {
         }
     }
 
-    /// macOS doesn't have a native network-cost probe yet.
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_network_cost_has_no_provider() {
-        assert_eq!(
-            sample_network_cost(),
-            Sourced {
-                value: Network::Unknown,
-                source: None
+    fn macos_path_monitor_reports_network_cost() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sample = sample_network_cost();
+            assert_eq!(sample.source, Some("Network.framework"));
+            if sample.value != Network::Unknown {
+                println!("macOS network cost: {sample:?}");
+                break;
             }
-        );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no path from Network.framework within 5 seconds"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

@@ -697,6 +697,9 @@ pub(crate) async fn scheduler_loop_with_params(
     scheduler_params: serde_json::Value,
 ) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    // Let macOS deliver its initial path before the first scheduling decision.
+    #[cfg(target_os = "macos")]
+    signals::start_network_cost_monitor();
     let mut last_ceremony_cleanup = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(SAMPLE_EVERY).await;
