@@ -182,7 +182,7 @@ pub(super) fn tighten(data: &Path, finding: &Finding) -> FixOutcome {
         // new rights even when the previous owner bits were unusual.
         let mask = if directory { 0o700 } else { 0o600 };
         if mode & 0o7777 != mode & mask {
-            targets.push((file, Mode::from_bits_truncate(mode & mask)));
+            targets.push((file, Mode::from_bits_truncate((mode & mask) as _)));
         }
     }
     for (file, mode) in targets {
