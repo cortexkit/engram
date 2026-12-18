@@ -27,6 +27,7 @@ mod capture_hold;
 mod capture_manifest;
 mod cli;
 mod cloud;
+mod cloud_address;
 use cloud::object_read_metrics::ObjectReadCaller;
 mod config;
 mod cut_ops;
@@ -46,11 +47,11 @@ mod hub_test_vectors;
 mod keystore;
 mod operator_confirm;
 mod outgoing;
+mod owner_call;
 mod private_data;
 mod reply;
 mod repo_budget;
 mod repos;
-mod restore_unit;
 #[cfg(test)]
 mod secret_scan;
 mod session;
@@ -1279,11 +1280,6 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: RESTORE_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Restore a generation, or selected paths from it, to a target tree. `generation` numbers are per device: `device` names whose generation to restore, and omitting it means this device. For vault recovery, use `privateTarget: true` and an existing empty, user-owned 0700 `targetRoot`. `dryRun: true` previews without writing or asking for confirmation.".to_string()),
-                },
-                ManagementOperation {
-                    name: RESTORE_UNIT_OP.to_string(),
-                    kind: ManagementOperationKind::Mutate,
-                    description: Some("Restore one module's unit from one of this device's generations and hand it to that module's owner for import.".to_string()),
                 },
                 ManagementOperation {
                     name: backup_app::jobs::RESTORE_START.into(),

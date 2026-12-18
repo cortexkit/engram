@@ -284,12 +284,8 @@ fn daemon_recover_reconciles_exact_pair_when_worker_rekey_reply_is_lost() {
 #[test]
 fn daemon_recover_lost_daemon_reply_can_use_the_managed_worker_after_cleanup() {
     let (server, _, key) = format_two_cloud();
-    let mut fresh = Fresh::new();
-    let config = config::EngramConfig {
-        worker_url: Some(server.url.clone()),
-        ..Default::default()
-    };
-    fresh.state.settings = settings::Current::for_test(config.clone());
+    let fresh = Fresh::new();
+    fresh.state.settings.test_cloud_url(&server.url);
     let samples = recovery_samples();
     let request = &samples["samples"]["request-vault-key"]["request"];
     let mut params = request["params"].clone();
@@ -314,8 +310,8 @@ fn daemon_recover_lost_daemon_reply_can_use_the_managed_worker_after_cleanup() {
         assert_completed(&fresh, &cloud.chain, &reply);
         cloud.requests.clear();
     }
-    let mut fresh = fresh.restart();
-    fresh.state.settings = settings::Current::for_test(config);
+    let fresh = fresh.restart();
+    fresh.state.settings.test_cloud_url(&server.url);
     let mut wrong_key = params.clone();
     wrong_key["derivedKey"] = json!(URL_SAFE_NO_PAD.encode([0x42; 32]));
     let file = fresh.path.join("keystore.json");

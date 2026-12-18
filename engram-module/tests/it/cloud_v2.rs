@@ -2994,9 +2994,7 @@ fn second_device_enrollment(complete: bool) {
         // the genesis record exists cloud-side and the device can mint tokens.
         let daemon = support::start_daemon_with_storage().await;
         if complete {
-            daemon.write_startup_settings(json!({
-                "workerUrl": worker_url.replace("127.0.0.1", "localhost")
-            }));
+            daemon.use_dev_cloud(&worker_url.replace("127.0.0.1", "localhost"));
         }
         let (daemon, _module, mut consumer, route) = support::open_route_on(daemon).await;
         let enrolled = rpc(
@@ -3031,8 +3029,8 @@ fn second_device_enrollment(complete: bool) {
         assert_eq!(before["control_seq"], 0, "{before}");
 
         // The new device asks; the enrolled device challenges and approves.
-        let (daemon2, _module2, mut consumer2, route2) = support::open_engram_route_with_settings(
-            json!({"workerUrl": proxy.url().replace("127.0.0.1", "localhost")}),
+        let (daemon2, _module2, mut consumer2, route2) = support::open_engram_route_with_dev_cloud(
+            &proxy.url().replace("127.0.0.1", "localhost"),
         )
         .await;
         let requested = rpc(
@@ -5699,7 +5697,7 @@ async fn open_supervised_engram_for_door(
     let handle = subc_daemon::SupervisorHandle::new();
     let daemon = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
     if let Some(url) = worker_url {
-        daemon.write_startup_settings(json!({"workerUrl": url.replace("127.0.0.1", "localhost")}));
+        daemon.use_dev_cloud(&url.replace("127.0.0.1", "localhost"));
     }
     let (module, stream, route) = start_supervised_door(&daemon, &handle).await;
     (daemon, module, stream, route, handle)
@@ -5727,10 +5725,13 @@ async fn start_supervised_door(
             "--subc".into(),
             daemon.connection_file_path.display().to_string(),
         ],
-        env: vec![(
-            "XDG_CONFIG_HOME".into(),
-            daemon.temp_dir.join("config").display().to_string(),
-        )],
+        env: vec![
+            (
+                "XDG_CONFIG_HOME".into(),
+                daemon.temp_dir.join("config").display().to_string(),
+            ),
+            support::dev_cloud_env(&daemon.temp_dir.join("config")),
+        ],
         reserved: true,
         reserved_prefixes: vec![],
         protocol: Default::default(),

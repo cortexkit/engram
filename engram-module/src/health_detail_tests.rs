@@ -837,8 +837,12 @@ fn catalog_failure_is_plain_words() {
 
 #[test]
 fn metrics_preserve_values_removed_from_detail() {
-    let state = EngramState::default();
-    state.settings.test_worker_url("https://worker.example");
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = crate::test_support::ceremony_test_state();
+    let _home = crate::session::TestDirectory(path);
+    crate::test_support::enroll_local_only(&state);
+    crate::test_support::mark_cloud_enrollment(&state);
+    state.settings.test_cloud_url("https://worker.example");
     state.active_run.store(
         RunKind::Publish.metric_code(),
         std::sync::atomic::Ordering::Release,

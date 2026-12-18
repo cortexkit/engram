@@ -12,7 +12,7 @@ mod session_v3_f2 {
     }
 
     fn set_target(state: &EngramState, target: &cloud::CloudTarget) {
-        state.settings.test_worker_url(&target.base_url);
+        state.settings.test_cloud_url(&target.base_url);
     }
 
     fn operation(request: &ProxiedRequest, name: &str) -> bool {

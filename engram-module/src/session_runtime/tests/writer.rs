@@ -169,7 +169,8 @@ fn session_renewal_tick_with_worker_url_and_no_jwt_file_builds_target() {
     activate_session_lease(&state, session_ref);
     door_admit(&state, session_ref, 0, b"pending upload").unwrap();
     let (url, requests) = health_double(vec![(403, "device refused".into())]);
-    state.settings.test_worker_url(&url);
+    state.settings.test_cloud_url(&url);
+    crate::test_support::mark_cloud_enrollment(&state);
     let ks = state.enrollment().unwrap();
     session::device_lease::bind_fixture(
         &cloud::CloudTarget::new(url, "fixture".into(), None),
@@ -870,7 +871,7 @@ fn session_idle_release_reacquires_on_admit_real_worker() {
         "release must leave all cloud data readable"
     );
 
-    state.settings.test_worker_url(&proxy.url());
+    state.settings.test_cloud_url(&proxy.url());
     let read = session_door::execute(
         &state,
         "reserved:mc",
@@ -1259,7 +1260,7 @@ fn session_same_term_rebind_after_lost_local_binding_real_worker() {
         )
     };
     runtime.lock().unwrap().invalidate(marker);
-    state.settings.test_worker_url(&worker.base_url());
+    state.settings.test_cloud_url(&worker.base_url());
     let refused = door_admit(&state, marker, 2, b"bb").unwrap_err();
     assert_eq!(
         refused["error"], "lease_acquiring",

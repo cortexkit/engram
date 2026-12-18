@@ -4200,11 +4200,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_unit_survives_an_expired_account_jwt() {
-        assert_cached_worker_token_is_independent_of_account_jwt();
-    }
-
-    #[test]
     fn a_failed_head_cas_is_reconciled_by_readback_only_when_the_head_actually_moved() {
         use super::HeadReadbackClassification::{Landed, NotLanded};
         assert_eq!(

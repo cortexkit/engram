@@ -1,22 +1,59 @@
 use crate::test_support::*;
 use crate::*;
 
+/// The cloud address is not a setting: a cloud enrollment targets it, a
+/// local-only enrollment makes no cloud requests, and a computer with no
+/// enrollment can still reach it for the ceremonies that join or recover an
+/// account, while it does not count as set up for cloud backup.
 #[test]
-fn configured_worker_url_builds_an_empty_bearer_target() {
-    let state = EngramState::default();
-    let config_path = config::default_path().unwrap();
-    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config_path,
-        json!({"workerUrl": "https://worker.example/", "jwtPath": "/missing/account.jwt"})
-            .to_string(),
-    )
-    .unwrap();
-    settings::config_files(&state.settings, &config_path);
-    std::fs::remove_file(config_path).unwrap();
-    let target = state.cloud_target_for_publish(&json!({})).unwrap().unwrap();
-    assert_eq!(target.base_url, "https://worker.example");
-    assert!(target.jwt.is_empty());
+fn the_cloud_target_follows_the_enrollment_not_a_setting() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = ceremony_test_state();
+    let _home = crate::session::TestDirectory(path);
+    state.settings.test_cloud_url("https://worker.example/");
+    let target = || {
+        state
+            .cloud_target_for_publish(&json!({}))
+            .unwrap()
+            .map(|target| (target.base_url.clone(), target.jwt.clone()))
+    };
+    let cloud = Some(("https://worker.example".to_owned(), String::new()));
+
+    assert_eq!(
+        target(),
+        cloud,
+        "a ceremony before enrollment needs the cloud"
+    );
+    assert!(!state.cloud_configured(&json!({})));
+
+    enroll_local_only(&state);
+    assert_eq!(
+        target(),
+        None,
+        "a local-only enrollment makes no cloud requests"
+    );
+    assert!(!state.cloud_configured(&json!({})));
+    let status = state.status(&json!({}));
+    assert_eq!(status["enrolled"], json!(true), "{status}");
+    assert_eq!(state.health_report().2["cloudConfigured"], json!(false));
+
+    let ks = state.enrollment().unwrap();
+    state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .mark_cloud_account(ks.account_id)
+        .unwrap();
+    assert_eq!(target(), cloud, "a cloud enrollment uses the cloud address");
+    assert!(state.cloud_configured(&json!({})));
+    assert_eq!(state.health_report().2["cloudConfigured"], json!(true));
+    assert_eq!(
+        state
+            .cloud_target_for_publish(&json!({"captureOnly": true}))
+            .unwrap()
+            .map(|target| target.base_url.clone()),
+        None
+    );
 }
 
 #[test]

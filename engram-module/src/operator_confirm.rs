@@ -344,7 +344,6 @@ mod tests {
             ("engram.revoke", false, false),
             ("engram.unenroll", false, false),
             ("restore.run", false, false),
-            ("restore.unit", false, false),
             ("session.force_take", false, false),
             ("session.park_repair", false, true),
         ];

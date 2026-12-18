@@ -1,6 +1,4 @@
 {
-  "restoreKinds": {
-    "session": [{"module": "broca", "paths": ["../not-a-relative-template"]}]
-  },
+  "backupHour": 24,
   "jwtPath": "account.jwt"
 }

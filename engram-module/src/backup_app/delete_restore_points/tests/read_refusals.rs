@@ -1,5 +1,5 @@
 use super::*;
-use crate::{config, settings, EXPORT_GENERATION_OP, RESTORE_RUN_OP, RESTORE_UNIT_OP, VERIFY_OP};
+use crate::{EXPORT_GENERATION_OP, RESTORE_RUN_OP, VERIFY_OP};
 use engram_core::control::{self, record_hash};
 
 fn peer_deletes_first_generation(
@@ -107,8 +107,7 @@ fn purge_deleted_row(worker: &WorkerHarness, account: [u8; 16], rank: u64) {
 #[test]
 fn peer_deletion_refuses_every_reader_even_after_retention_purged_the_row() {
     let _kdf = test_support::kdf();
-    let (worker, path, mut state, capture) =
-        test_support::upload_retry_fixture([0xD2; 16]).unwrap();
+    let (worker, path, state, capture) = test_support::upload_retry_fixture([0xD2; 16]).unwrap();
     let _home = crate::session::TestDirectory(path.clone());
     assert_eq!(
         state.backup_run_management(&capture).unwrap()["published"],
@@ -143,13 +142,6 @@ fn peer_deletion_refuses_every_reader_even_after_retention_purged_the_row() {
     let stage = path.join("staging").join(hex16(&first.pub_id));
     std::fs::create_dir_all(&stage).unwrap();
     std::fs::write(stage.join("test-staging"), "cached staging").unwrap();
-    let config_file = path.join("restore-kinds.json");
-    std::fs::write(
-        &config_file,
-        r#"{"restoreKinds":[{"kind":"fixture","participants":[{"module":"configs"}]}]}"#,
-    )
-    .unwrap();
-    state.settings = settings::Current::for_test(config::load(&config_file).unwrap().unwrap());
     let state = with_operator(state);
     let store = state.store.as_ref().unwrap();
     let rank = first.device_seq;
@@ -177,10 +169,6 @@ fn peer_deletion_refuses_every_reader_even_after_retention_purged_the_row() {
     for (method, params) in [
         (RESTORE_RUN_OP, dry_run),
         (RESTORE_RUN_OP, restore.clone()),
-        (
-            RESTORE_UNIT_OP,
-            json!({"workerUrl":worker_url,"generation":rank,"kind":"fixture","id":"demo"}),
-        ),
         (VERIFY_OP, json!({"workerUrl":worker_url,"generation":rank})),
         (EXPORT_GENERATION_OP, export.clone()),
     ] {
@@ -232,26 +220,14 @@ fn peer_deletion_refuses_every_reader_even_after_retention_purged_the_row() {
 #[test]
 fn local_only_readers_keep_their_unknown_generation_errors() {
     let _kdf = test_support::kdf();
-    let (path, mut state) = test_support::ceremony_test_state();
+    let (path, state) = test_support::ceremony_test_state();
     let _home = crate::session::TestDirectory(path.clone());
     state.enroll(&json!({"localOnly":true})).unwrap();
-    let config_file = path.join("restore-kinds.json");
-    std::fs::write(
-        &config_file,
-        r#"{"restoreKinds":[{"kind":"fixture","participants":[{"module":"configs"}]}]}"#,
-    )
-    .unwrap();
-    state.settings = settings::Current::for_test(config::load(&config_file).unwrap().unwrap());
     let state = with_operator(state);
     let restore = json!({"generation":99,"targetRoot":path.join("restore-target")});
     let export = json!({"generationSeq":99,"dir":path.join("export-target")});
     for (method, params, code) in [
         (RESTORE_RUN_OP, restore.clone(), "not_found"),
-        (
-            RESTORE_UNIT_OP,
-            json!({"generation":99,"kind":"fixture","id":"demo"}),
-            "not_found",
-        ),
         (VERIFY_OP, json!({"generation":99}), "not_found"),
         (
             VERIFY_OP,
@@ -347,12 +323,12 @@ fn offline_restore_can_use_the_published_head_but_not_older_published_staging() 
 #[test]
 fn offline_restore_fails_closed_if_a_lost_publication_reply_may_have_advanced_the_head() {
     let _kdf = test_support::kdf();
-    let (path, mut state, _, successor) = test_support::staged_successor_after_published_head();
+    let (path, state, _, successor) = test_support::staged_successor_after_published_head();
     let _home = crate::session::TestDirectory(path.clone());
-    state.settings = settings::Current::for_test(config::EngramConfig {
-        worker_url: Some(test_support::UNREACHABLE_WORKER_URL.into()),
-        ..Default::default()
-    });
+    state
+        .settings
+        .test_cloud_url(test_support::UNREACHABLE_WORKER_URL);
+    test_support::mark_cloud_enrollment(&state);
     let store = state.store.as_ref().unwrap();
     let head = store.newest_published_generation().unwrap().unwrap();
     let target_root = path.join("offline-restore");

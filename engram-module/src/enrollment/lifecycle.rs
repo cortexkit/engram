@@ -607,28 +607,29 @@ impl EngramState {
         Ok(())
     }
 
+    /// The cloud a total-loss recovery talks to. The computer has no usable
+    /// enrollment yet, so this is the cloud address itself, or in development
+    /// builds the request's own `workerUrl`.
     pub(crate) fn recovery_worker_url(
         &self,
         params: &serde_json::Value,
     ) -> Result<String, (String, String)> {
-        if let Some(url) = params.get("workerUrl") {
+        if let Some(url) = params
+            .get("workerUrl")
+            .filter(|_| cloud_address::REQUEST_OVERRIDE_ALLOWED)
+        {
             return url
                 .as_str()
                 .filter(|url| !url.is_empty())
                 .map(|url| url.trim_end_matches('/').to_owned())
                 .ok_or_else(|| ("invalid_request".into(), "workerUrl must be a URL".into()));
         }
-        self.settings
-            .get()
-            .map_err(|detail| ("cloud_config_invalid".into(), detail))?
-            .worker_url
-            .clone()
-            .ok_or_else(|| {
-                (
-                    "invalid_request".into(),
-                    "No backup Worker URL is configured.".into(),
-                )
-            })
+        self.cloud_address().ok_or_else(|| {
+            (
+                "invalid_request".into(),
+                "This development build has no cloud address.".into(),
+            )
+        })
     }
 
     /// `engram.recover` — total-loss recovery. The bootstrap device

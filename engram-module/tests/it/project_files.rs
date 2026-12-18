@@ -31,16 +31,17 @@ impl Daemon {
     async fn start(worker: &str) -> Self {
         let home = support::unique_temp_dir("pf");
         let config_home = home.join("config");
-        let settings = config_home.join("cortexkit/engram.jsonc");
-        fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        fs::write(settings, json!({"workerUrl":worker}).to_string()).unwrap();
+        support::use_dev_cloud(&config_home, worker);
         let connection = home.join("subc.json");
         let module = ConfiguredModule {
             module_id: "engram".into(),
             program: cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
             script: None,
             args: vec![],
-            env: vec![("XDG_CONFIG_HOME".into(), config_home.display().to_string())],
+            env: vec![
+                ("XDG_CONFIG_HOME".into(), config_home.display().to_string()),
+                support::dev_cloud_env(&config_home),
+            ],
             log: None,
             enabled: true,
             registration_channel: true,

@@ -38,9 +38,7 @@ fn older_worker_name_put_404_logs_once_without_failing_start() {
             )
             .await;
             proxy.take_requests();
-            daemon.write_startup_settings(
-                json!({"workerUrl": proxy.url().replace("127.0.0.1", "localhost")}),
-            );
+            daemon.use_dev_cloud(&proxy.url().replace("127.0.0.1", "localhost"));
 
             // Both starts should retry because the 404 did not leave a success marker.
             let mut module = module;

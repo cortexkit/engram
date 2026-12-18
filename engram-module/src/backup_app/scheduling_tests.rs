@@ -303,7 +303,7 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
 
     let (_, mut state) = ceremony_test_state_at(path.clone());
     state.operator = operator_confirm::Connection::new(&["operator.confirm".into()]);
-    state.settings.test_worker_url(&proxy.url());
+    state.settings.test_cloud_url(&proxy.url());
     // The test pins the pause age for the health check but leaves publication's
     // credential and reservation clocks on real time.
     state.backup_usage(&json!({})).unwrap();

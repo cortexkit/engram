@@ -210,7 +210,7 @@ async fn open_supervised_engram_for_door(
     if let Some(url) = worker_url {
         // The cache for device authentication is keyed by the exact Worker URL.
         // The scheduler and foreground RPCs must use the same spelling.
-        daemon.write_startup_settings(json!({"workerUrl":url}));
+        daemon.use_dev_cloud(url);
     }
     let (module, stream, route) = start_supervised_door(&daemon, &handle).await;
     (daemon, module, stream, route, handle)
@@ -238,10 +238,13 @@ async fn start_supervised_door(
             "--subc".into(),
             daemon.connection_file_path.display().to_string(),
         ],
-        env: vec![(
-            "XDG_CONFIG_HOME".into(),
-            daemon.temp_dir.join("config").display().to_string(),
-        )],
+        env: vec![
+            (
+                "XDG_CONFIG_HOME".into(),
+                daemon.temp_dir.join("config").display().to_string(),
+            ),
+            crate::support::dev_cloud_env(&daemon.temp_dir.join("config")),
+        ],
         reserved: true,
         reserved_prefixes: vec![],
         protocol: Default::default(),
@@ -1032,7 +1035,7 @@ fn session_first_copy_backlogs(sizes: &[usize]) {
     let url = proxy.url();
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let daemon = support::start_daemon_with_storage().await;
-        daemon.write_startup_settings(json!({"workerUrl": url}));
+        daemon.use_dev_cloud(&url);
         let (daemon, _module, mut stream, route, _log) = support::open_route_on_logged(daemon).await;
         let (_, keys) = enroll_and_publish_for_recovery(&mut stream, route, &daemon.temp_dir, &url, &jwt).await;
         let db = rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
@@ -1143,7 +1146,7 @@ fn session_full_wal_fold_transfer(baseline_mib: &[u64]) {
         let a = support::start_daemon_with_storage().await;
         // The independent renewal timer reads the persisted cloud target, just
         // as a long-lived shipped module does, while the fixture admits its WAL.
-        a.write_startup_settings(json!({"workerUrl": url}));
+        a.use_dev_cloud(&url);
         let (a, _module, mut stream, route, _log) = support::open_route_on_logged(a).await;
         let (_code, keys) = enroll_and_publish_for_recovery( &mut stream, route, &a.temp_dir, &url, &jwt).await;
         let id = [0x74; 16]; let params = json!({"sessionRef": hex(&id), "workerUrl": url, "accountJwt": jwt});

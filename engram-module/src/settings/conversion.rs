@@ -348,9 +348,8 @@ mod tests {
         let original = concat!(
             "{\n",
             "  // this file is already current\n",
-            "  \"workerUrl\": \"https://worker.example\",\n",
             "  \"meteredUploadOptin\": false,\n",
-            "  \"restoreKinds\": []\n",
+            "  \"backupHour\": 3\n",
             "}\n"
         );
         let fixture = Fixture::new("engram-settings-noop", original);
@@ -372,6 +371,53 @@ mod tests {
         );
         assert!(backups(&fixture.data_dir).is_empty());
         assert!(fixture.state.settings.error().is_none());
+    }
+
+    /// The settings file on a computer set up while the cloud address and
+    /// restore steps were settings. Startup drops both, keeps every comment and
+    /// the remaining setting, and saves the original bytes.
+    #[test]
+    fn removed_cloud_address_and_restore_steps_are_dropped_keeping_comments() {
+        let original = concat!(
+            "{\n",
+            "  // Engram settings\n",
+            "  \"workerUrl\": \"https://old-cloud.example\", // the old cloud address\n",
+            "  /* keep uploads off metered networks */\n",
+            "  \"meteredUploadOptin\": false,\n",
+            "  \"restoreKinds\": []\n",
+            "}\n"
+        );
+        let fixture = Fixture::new("engram-settings-removed-cloud", original);
+
+        fixture.convert();
+
+        let converted = String::from_utf8(fs::read(&fixture.path).unwrap()).unwrap();
+        assert!(converted.contains("// Engram settings"), "{converted}");
+        assert!(
+            converted.contains("/* keep uploads off metered networks */"),
+            "{converted}"
+        );
+        assert!(!converted.contains("workerUrl"), "{converted}");
+        assert!(!converted.contains("restoreKinds"), "{converted}");
+        assert_eq!(
+            parse(&converted).unwrap(),
+            json!({"meteredUploadOptin": false})
+        );
+        let backups = backups(&fixture.data_dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), original.as_bytes());
+        assert!(fixture.state.settings.error().is_none());
+
+        let only_removed = Fixture::new(
+            "engram-settings-only-removed",
+            "{\n  // nothing else here\n  \"workerUrl\": \"\",\n  \"restoreKinds\": []\n}\n",
+        );
+        only_removed.convert();
+        let converted = fs::read(&only_removed.path).unwrap();
+        assert_eq!(
+            parse(std::str::from_utf8(&converted).unwrap()).unwrap(),
+            json!({})
+        );
     }
 
     #[test]
@@ -440,6 +486,21 @@ mod tests {
         assert_eq!(fs::read(&fixture.path).unwrap(), original.as_bytes());
         assert_eq!(fs::read(&data_dir).unwrap(), b"occupied");
         assert_health_names(&fixture.state, "module data directory");
+    }
+
+    #[test]
+    fn set_edit_decodes_pointer_segments_and_preserves_comments() {
+        let mut document = "{ // keep\n  \"a/b\": 1\n}\n".to_owned();
+        apply_edit(
+            &mut document,
+            Edit::Set {
+                pointer: "/a~1b".into(),
+                value: json!(2),
+            },
+        )
+        .unwrap();
+        assert!(document.contains("// keep"));
+        assert_eq!(parse(&document).unwrap(), json!({"a/b": 2}));
     }
 
     #[test]

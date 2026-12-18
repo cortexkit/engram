@@ -954,7 +954,7 @@ pub(super) fn folded_source() -> Option<FoldedSource> {
 
     const SIZE: usize = 900_000;
     let (worker, path, source, target, _) = session_fix_worker(SESSION)?;
-    source.settings.test_worker_url(&worker.base_url());
+    source.settings.test_cloud_url(&worker.base_url());
     session_fix_acquire(&source, &target, SESSION);
     session_fix_pub(&source, SESSION, engram_store::LeasePubOk::Ok);
     let ks = source.enrollment().unwrap();

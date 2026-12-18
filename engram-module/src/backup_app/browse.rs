@@ -300,7 +300,6 @@ fn children_page(
 #[derive(Default)]
 struct RestoreOptions {
     roots: Vec<PathBuf>,
-    kinds: crate::config::RestoreKinds,
 }
 
 fn original_roots(
@@ -343,56 +342,20 @@ impl RestoreOptions {
         if key.computer != own {
             return Self::default();
         }
-        let roots = original_roots(state, key, own, entries);
-        // restore.unit still uses a local generation number. A recovered
-        // computer or reused rank must not offer a unit restore for a different root.
-        let local = state
-            .store
-            .as_ref()
-            .and_then(|store| store.generation(Some(key.rank)).ok().flatten())
-            .is_some_and(|row| {
-                row.manifest_object_id == key.object_id && row.commit_hash == key.commit_hash
-            });
-        let kinds = if local {
-            state
-                .settings
-                .get()
-                .map(|settings| settings.restore_kinds.clone())
-                .unwrap_or_default()
-        } else {
-            Default::default()
-        };
-        Self { roots, kinds }
+        Self {
+            roots: original_roots(state, key, own, entries),
+        }
     }
 
     fn node(&self, key: GenerationKey, entry: &Entry) -> Result<Value, Refusal> {
         let id = &entry.entry_id;
         let kind = entry_kind(entry);
-        let computer = crate::hex16(&key.computer);
         let to_original = kind == "repo" && crate::repos::original_target(id, &self.roots).is_ok();
-        let mut options = path_options(
+        let options = path_options(
             key,
             id,
             to_original.then_some("the backed-up path in the original checkout"),
         );
-        if matches!(kind, "module_database" | "folder") {
-            if let Some((owner, _)) = id.split_once('/') {
-                for (kind, participants) in &self.kinds.0 {
-                    if participants
-                        .iter()
-                        .any(|participant| participant.module == owner)
-                    {
-                        options.push(json!({
-                            "kind":"into_module", "title":format!("Restore {kind} into its modules"),
-                            "overwrites":participants.iter().map(|p| p.module.as_str()).collect::<Vec<_>>().join(", "),
-                            "operation":"restore.unit", "params":{
-                                "kind":kind, "id":"<chosen>", "device":computer, "generation":key.rank,
-                            },
-                        }));
-                    }
-                }
-            }
-        }
         let items = entry
             .items
             .iter()

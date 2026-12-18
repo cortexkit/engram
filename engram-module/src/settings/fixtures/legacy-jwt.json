@@ -1,4 +1,4 @@
 {
-  "workerUrl": "https://worker.example",
+  "backupHour": 2,
   "jwtPath": "account.jwt"
 }

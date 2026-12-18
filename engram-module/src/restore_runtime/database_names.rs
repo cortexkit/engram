@@ -104,30 +104,4 @@ impl DatabaseRestoreNames {
             .get(entry_id)
             .is_some_and(|rename| rename.matches(path))
     }
-
-    pub(crate) fn unit_path(&self, owned: &[Entry], path: &str) -> Result<String, RestoreError> {
-        let ambiguous =
-            || RestoreError::ValidationFailed(format!("ambiguous database restore path '{path}'"));
-        let mut destination = None;
-        for rename in owned.iter().filter_map(|entry| self.0.get(&entry.entry_id)) {
-            if !rename.matches(path) {
-                continue;
-            }
-            let name = rename.current.as_str();
-            if destination.is_some_and(|previous| previous != name) {
-                return Err(ambiguous());
-            }
-            destination = Some(name);
-        }
-        let destination = destination.unwrap_or(path);
-        if destination != path
-            && owned.iter().any(|entry| {
-                !self.0.contains_key(&entry.entry_id)
-                    && entry.items.iter().any(|item| item.path == path)
-            })
-        {
-            return Err(ambiguous());
-        }
-        Ok(destination.to_owned())
-    }
 }

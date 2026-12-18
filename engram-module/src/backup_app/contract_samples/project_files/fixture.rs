@@ -95,7 +95,7 @@ impl Drop for Files {
 
 pub(super) fn enroll(state: &EngramState, home: &Path, worker: &WorkerHarness) -> (String, String) {
     let url = worker.base_url();
-    state.settings.test_worker_url(&url);
+    state.settings.test_cloud_url(&url);
     let client = worker.client_for_account(ACCOUNT).unwrap();
     let jwt = client.account_jwt();
     let quota = 1 << 30;
@@ -120,7 +120,7 @@ pub(super) fn enroll(state: &EngramState, home: &Path, worker: &WorkerHarness) -
 
     // Join a second computer with a synthetic name and no machine ID.
     let (_, peer) = test_support::ceremony_test_state_at(home.join("peer"));
-    peer.settings.test_worker_url(&url);
+    peer.settings.test_cloud_url(&url);
     let request = peer
         .enroll_request(&json!({"accountId":hex16(&ACCOUNT)}))
         .unwrap();

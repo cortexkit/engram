@@ -235,25 +235,11 @@ async fn unsupported_presence_refuses_every_gated_method_before_the_operation() 
 #[tokio::test]
 async fn relative_restore_targets_are_refused_before_presence() {
     let _kdf_slot = crate::test_support::kdf();
-    let (data_home, mut state) = fleet_backup_test_fixture();
-    state.settings = settings::Current::for_test(config::EngramConfig {
-        restore_kinds: config::parse_restore_kinds(&json!([
-            {"kind":"session","participants":[{"module":"broca"}]}
-        ]))
-        .unwrap(),
-        ..Default::default()
-    });
+    let (data_home, state) = fleet_backup_test_fixture();
     let state = Arc::new(state);
-    for (method, params) in [
-        (RESTORE_RUN_OP, json!({"targetRoot":"relative"})),
-        (
-            RESTORE_UNIT_OP,
-            json!({"generation":1,"kind":"session","id":"test","targetRoot":"relative"}),
-        ),
-    ] {
-        let (code, daemon_code) = presence_refusal(&state, method, &params).await;
-        assert_eq!(code, "invalid_request", "{method}: {daemon_code}");
-    }
+    let (code, daemon_code) =
+        presence_refusal(&state, RESTORE_RUN_OP, &json!({"targetRoot":"relative"})).await;
+    assert_eq!(code, "invalid_request", "{daemon_code}");
     drop(state);
     let _ = std::fs::remove_dir_all(data_home);
 }

@@ -48,19 +48,8 @@ async fn fixture(
     script: &str,
     limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
 ) -> (TestDaemon, ModuleProcess, TcpStream, Route) {
-    fixture_with_settings(script, limits, None).await
-}
-
-async fn fixture_with_settings(
-    script: &str,
-    limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
-    settings: Option<Value>,
-) -> (TestDaemon, ModuleProcess, TcpStream, Route) {
     let daemon =
         support::start_daemon_with_operator_script(true, None, None, Some(script), limits).await;
-    if let Some(settings) = settings {
-        daemon.write_startup_settings(settings);
-    }
     support::open_route_on(daemon).await
 }
 
@@ -161,7 +150,6 @@ enum Setup {
     Enrolled,
     PurgedEnrollment,
     Restore,
-    UnitRestore,
     Transfer,
     Session,
     Parked,
@@ -223,7 +211,7 @@ async fn setup(
         )
         .unwrap();
     }
-    if matches!(kind, Setup::Restore | Setup::UnitRestore) {
+    if matches!(kind, Setup::Restore) {
         let source = daemon.temp_dir.join("source");
         std::fs::create_dir_all(source.join("store")).unwrap();
         std::fs::write(source.join("store/value"), b"historical backup").unwrap();
@@ -291,9 +279,6 @@ fn ordinary_params(method: &str, daemon: &TestDaemon, code: Option<&str>) -> Val
         "restore.run" => {
             json!({"generation":1,"targetRoot":daemon.temp_dir.join("targets"),"paths":["magic-context/store"],"overwrite":true,"keepBackup":false})
         }
-        "restore.unit" => {
-            json!({"generation":1,"kind":"session","id":"test"})
-        }
         "session.force_take" => json!({"sessionRef":"55".repeat(16),"confirm":true}),
         "session.park_repair" => json!({"sessionRef":"55".repeat(16),"abandon":true}),
         _ => panic!("no test arguments for {method}"),
@@ -305,7 +290,6 @@ fn ordinary_params(method: &str, daemon: &TestDaemon, code: Option<&str>) -> Val
             | "engram.generation_retirement_backfill"
             | "session.force_take"
             | "restore.run"
-            | "restore.unit"
             | "engram.recovery_confirm"
     ) {
         params
@@ -355,12 +339,7 @@ fn shows_path(text: &str, path: &Value) -> bool {
 
 async fn decline_preserves_state(method: &str, kind: Setup) {
     let script = format!("{}decline\n", "approve\n".repeat(kind.approvals()));
-    let settings = matches!(kind, Setup::UnitRestore).then(|| {
-        json!({"restoreKinds":[{"kind":"session", "participants":[{
-            "module":"magic-context", "paths":["magic-context/store"], "source":"magic-context/store"
-        }]}]})
-    });
-    let (daemon, _module, mut stream, route) = fixture_with_settings(&script, None, settings).await;
+    let (daemon, _module, mut stream, route) = fixture(&script, None).await;
     let code = setup(&daemon, &mut stream, route, kind).await;
     let params = if matches!(kind, Setup::Transfer) {
         transfer_params(&mut stream, route).await
@@ -414,10 +393,6 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
             assert!(text.contains("magic-context/store"));
             assert!(shows_path(text, &params["targetRoot"]));
             assert!(text.contains("backup=none"));
-        }
-        "restore.unit" => {
-            assert!(text.contains("session"));
-            assert!(text.contains("into configured owners"));
         }
         "engram.retention_set" => {
             assert!(text.contains("3 generations"));
@@ -596,11 +571,6 @@ decline_case!(
     Restore
 );
 decline_case!(
-    decline_restore_unit_preserves_store_and_disk,
-    "restore.unit",
-    UnitRestore
-);
-decline_case!(
     decline_force_take_preserves_store_and_disk,
     "session.force_take",
     Session
@@ -739,10 +709,6 @@ async fn malformed_requests_do_not_consume_any_presence_prompt() {
             json!({"deviceSeq":1}),
         ),
         ("restore.run", json!({"targetRoot":42})),
-        (
-            "restore.unit",
-            json!({"generation":1,"kind":"session","id":"../escape"}),
-        ),
         (
             "session.force_take",
             json!({"sessionRef":"55".repeat(16),"confirm":false}),

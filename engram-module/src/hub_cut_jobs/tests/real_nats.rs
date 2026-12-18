@@ -273,7 +273,7 @@ fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() 
         .unwrap();
 
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    source.settings.test_worker_url(&proxy.url());
+    source.settings.test_cloud_url(&proxy.url());
     assert_eq!(
         seal(&source, ID, std::slice::from_ref(&item)).unwrap()["state"],
         "pending"
@@ -407,8 +407,8 @@ fn received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_
         .write_legacy_for_test(&receiver_keys);
     let receiver_target =
         crate::cloud::CloudTarget::new(worker.base_url(), source_target.jwt.clone(), None);
-    source.settings.test_worker_url(&worker.base_url());
-    receiver.settings.test_worker_url(&worker.base_url());
+    source.settings.test_cloud_url(&worker.base_url());
+    receiver.settings.test_cloud_url(&worker.base_url());
     let (source, receiver) = (Arc::new(source), Arc::new(receiver));
     let receiver_store = receiver.store.as_ref().unwrap();
 

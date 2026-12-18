@@ -55,7 +55,7 @@ fn vault_restore_contract_samples_match_production_replies() {
         .device_seq;
 
     let (fresh_home, fresh) = test_support::ceremony_test_state();
-    fresh.settings.test_worker_url(&url);
+    fresh.settings.test_cloud_url(&url);
     // Keep the paths short enough to include both entries in the prompt.
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce).unwrap();

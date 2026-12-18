@@ -626,7 +626,7 @@ fn boot_and_ceremony_open_reconcile_expired_intents_by_verified_slot() {
             f.approver.reopen();
         }
         let state = f.approver.state();
-        state.settings.test_worker_url(&f.cloud.url);
+        state.settings.test_cloud_url(&f.cloud.url);
         f.cloud.state.lock().unwrap().unreadable = true;
         state.reconcile_ceremony_vault().unwrap();
         for request in [&f.request, &landed, &ambiguous] {
@@ -655,7 +655,7 @@ fn hourly_tick_reconciles_expired_intents_only_when_due() {
         f.age_past_challenge_expiry(request);
     }
     let state = f.approver.state.as_ref().unwrap();
-    state.settings.test_worker_url(&f.cloud.url);
+    state.settings.test_cloud_url(&f.cloud.url);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -692,7 +692,7 @@ fn expired_intent_reconciliation_shares_one_page_with_ended_retention() {
     let observed = approval_now_ms() + 16 * 60 * 1_000;
     clock.set(observed);
     let state = f.approver.state();
-    state.settings.test_worker_url(&f.cloud.url);
+    state.settings.test_cloud_url(&f.cloud.url);
 
     state.reconcile_ceremony_vault().unwrap();
     assert_eq!(f.intent_count(), 131 - 64);

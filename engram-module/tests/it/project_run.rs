@@ -25,15 +25,16 @@ fn start_daemon(worker_url: &str) -> Daemon {
     fs::create_dir_all(&base).unwrap();
     let base = fs::canonicalize(base).unwrap();
     let config_home = base.join("config");
-    let settings = config_home.join("cortexkit/engram.jsonc");
-    fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    fs::write(settings, json!({"workerUrl": worker_url}).to_string()).unwrap();
+    support::use_dev_cloud(&config_home, worker_url);
     let engram = ConfiguredModule {
         module_id: "engram".into(),
         program: engram().into(),
         script: None,
         args: vec![],
-        env: vec![("XDG_CONFIG_HOME".into(), config_home.display().to_string())],
+        env: vec![
+            ("XDG_CONFIG_HOME".into(), config_home.display().to_string()),
+            support::dev_cloud_env(&config_home),
+        ],
         log: None,
         enabled: true,
         registration_channel: true,

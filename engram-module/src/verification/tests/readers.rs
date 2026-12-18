@@ -41,40 +41,6 @@ mod module_reader_tests {
     }
 
     #[test]
-    fn restore_small_unit_loads_only_participant_pieces() {
-        let _kdf_slot = crate::test_support::kdf();
-        let (home, mut state, row) = two_groups();
-        let root = pieced_root_for_row(&state, &row);
-        let beta = root
-            .entries
-            .iter()
-            .find(|entry| entry.entry_id == "beta/state")
-            .unwrap();
-        let beta_piece = &root.pieces[beta.spans[0].piece as usize];
-        std::fs::remove_file(staging_dir_of(&state, &row).join(hex16(&beta_piece.object_id)))
-            .unwrap();
-        let config_path = home.join("unit-config.json");
-        std::fs::write(
-            &config_path,
-            json!({"restoreKinds": [{"kind": "fixture", "participants": [
-                {"module": "alpha", "paths": ["data.bin"], "source": "deliberately-absent"}
-            ]}]})
-            .to_string(),
-        )
-        .unwrap();
-        state.settings = settings::Current::for_test(config::load(&config_path).unwrap().unwrap());
-        // Reaching the configured source check proves alpha authenticated and
-        // materialized without needing beta's missing piece or a live owner.
-        let error = state
-            .restore_unit(&json!({"generation": row.device_seq, "kind": "fixture", "id": "test"}))
-            .unwrap_err();
-        assert_eq!(error.0, "materialization_failed", "{error:?}");
-        assert!(error.1.contains("source path is absent"), "{error:?}");
-        drop(state);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
     fn restore_run_fetches_only_selected_pieces_and_resolves_paths_before_loading() {
         let _kdf_slot = crate::test_support::kdf();
         let (home, state, row) = two_groups();
@@ -339,12 +305,12 @@ mod module_reader_tests {
     }
 
     /// A staged object that cannot be read is a read failure for restore too,
-    /// not damage: `restore.run` and `restore.unit` name the source, the
-    /// object and that the call can be retried.
+    /// not damage: `restore.run` names the source, the object and that the
+    /// call can be retried.
     #[test]
     fn restore_reports_unreadable_staged_objects_as_retryable_read_errors() {
         let _kdf_slot = crate::test_support::kdf();
-        let (home, mut state, row) = two_groups();
+        let (home, state, row) = two_groups();
         let root = pieced_root_for_row(&state, &row);
         let staging = staging_dir_of(&state, &row);
         let alpha_piece = root
@@ -414,70 +380,7 @@ mod module_reader_tests {
         let saved = make_unreadable(&data_objects);
         assert_read_error(state.restore_run(&params).unwrap_err(), [0; 16]);
         assert!(!target.join("alpha_state").exists());
-
-        let config_path = home.join("unit-config.json");
-        std::fs::write(
-            &config_path,
-            json!({"restoreKinds": [{"kind": "fixture", "participants": [
-                {"module": "alpha", "paths": ["data.bin"]}
-            ]}]})
-            .to_string(),
-        )
-        .unwrap();
-        state.settings = settings::Current::for_test(config::load(&config_path).unwrap().unwrap());
-        let error = state
-            .restore_unit(&json!({"generation": row.device_seq, "kind": "fixture", "id": "test"}))
-            .unwrap_err();
-        assert_read_error(error, [0; 16]);
         make_readable(saved);
-        drop(state);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    /// With a reachable cloud and an owner still to import, `restore.unit`
-    /// pins the generation before reading any object, as `restore.run` does.
-    /// A pin the cloud does not grant refuses the call before plaintext is
-    /// materialized or an owner is called.
-    #[test]
-    fn restore_unit_pins_the_generation_before_reading_objects() {
-        let _kdf_slot = crate::test_support::kdf();
-        let (home, mut state, row) = two_groups();
-        let config_path = home.join("unit-config.json");
-        std::fs::write(
-            &config_path,
-            json!({"restoreKinds": [{"kind": "fixture", "participants": [
-                {"module": "alpha", "paths": ["data.bin"]}
-            ]}]})
-            .to_string(),
-        )
-        .unwrap();
-        state.settings = settings::Current::for_test(config::load(&config_path).unwrap().unwrap());
-        let ks = state.enrollment().unwrap();
-        // The server serves the chain, so the cloud is reachable, and refuses
-        // everything else, including the pin and worker-token minting.
-        let server = ChainOnlyServer::start(vec![ks.genesis_wire.clone()]);
-        let error = state
-            .restore_unit(&json!({
-                "generation": row.device_seq,
-                "kind": "fixture",
-                "id": "test",
-                "workerUrl": server.url,
-            }))
-            .unwrap_err();
-        assert_eq!(error.0, "restore_pin_failed", "{error:?}");
-        let requests = server.requests.lock().unwrap().clone();
-        assert!(
-            requests.iter().all(|request| !request.contains("/o/")),
-            "no object may be read before the pin: {requests:?}"
-        );
-        let handoff = state
-            .keystore
-            .as_ref()
-            .unwrap()
-            .data_dir()
-            .join("staging/restore-unit");
-        assert!(!handoff.exists(), "nothing was materialized");
-        drop(server);
         drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }

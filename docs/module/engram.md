@@ -40,7 +40,7 @@ A listed path that doesn't exist is noted at backup time. A missing checkout is 
 
 ### Restoring beside your live data
 
-A restore never writes module data over the live copy. It places the restored files beside the live data, and the module that owns them imports them. Some restores need several modules, such as one Fonso's session held by more than one module. The `restoreKinds` setting names the modules for each kind and the order they import in.
+A restore never writes module data over the live copy. It places the restored files beside the live data, and the module that owns them imports them.
 
 Project files can go back to their original checkout, if Agents and Projects still lists it, or to a folder you choose.
 
@@ -60,7 +60,7 @@ Without cloud backup, no backup leaves this computer. Session history is still s
 
 ### Turn on cloud backup
 
-Turning on cloud backup needs the person at the computer to confirm. It uses your CortexKit account and a storage size you choose. Uploads also need the cloud backup address in the `workerUrl` setting.
+Turning on cloud backup needs the person at the computer to confirm. It uses your CortexKit account and a storage size you choose. A computer with cloud backup uploads to CortexKit's cloud backup service; there is no address to set.
 
 Create a recovery key in the Credential Vault before turning on cloud backup. Your vault's recovery key protects the cloud recovery copy, which is created with the first upload. Backup and Restore does not issue a separate code for cloud setup.
 
@@ -205,14 +205,6 @@ You can change these settings in the CortexKit desktop app's Settings screen, or
 
 Every setting applies live, with no restart. If a change is invalid, Backup and Restore keeps using the last valid settings and reports the problem in its health summary.
 
-### `/workerUrl`
-
-The address of the cloud backup service this computer uploads to. Leaving it empty removes the cloud target but does not unenroll this computer. An enrolled session needs a writer lease: time-limited permission from the cloud for this computer to write the session. Clearing the address can block writes that need to obtain or renew that permission. Fonso moves and archive files do not use this address for transport.
-
-Use an absolute HTTPS URL with a host. Plain HTTP is accepted only with the host `localhost`, `127.0.0.1` or `[::1]`, for local testing. The URL cannot contain a query or a fragment. Trailing slashes are removed when the address is used.
-
-Default: empty. Applies live.
-
 ### `/meteredUploadOptin`
 
 Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. This setting applies only on Linux and Windows, where Backup and Restore checks for metered networks.
@@ -231,42 +223,6 @@ clock change skips the preferred hour.
 Changes take effect without restarting. Remove the setting to return to the
 24-hour schedule. Scheduled backups still respect a pause and the usual
 safety checks.
-
-### `/restoreKinds`
-
-The kinds of multi-module restore this computer knows, such as restoring one Fonso's session. Each entry names a kind and the modules that take part. A restore of a kind that isn't listed is refused.
-
-Default: an empty list. Applies live.
-
-### `/restoreKinds/kind`
-
-The name of the restore kind. It must not be empty, and each name can appear only once.
-
-Default: none. Every entry must set it. Applies live.
-
-### `/restoreKinds/participants`
-
-The modules that take part in this kind of restore, in the order they import. Each entry is one module. The list needs at least one entry.
-
-Default: none. Every entry must set it. Applies live.
-
-### `/restoreKinds/participants/module`
-
-The ID of the module that takes part. It must not be empty.
-
-Default: none. Every entry must set it. Applies live.
-
-### `/restoreKinds/participants/paths`
-
-Optional. The files this module owns in a backup, as relative paths. A path may contain `{id}`, which stands for the item being restored. Use `/` as the separator on every system. Paths cannot be empty, absolute, or contain a `..` or empty component. If you set the list, it must not be empty.
-
-Default: not set. Applies live.
-
-### `/restoreKinds/participants/source`
-
-Optional. The relative path the module imports from. It follows the same `/` separator and template rules as `paths`.
-
-Default: not set. Applies live.
 
 ## Commands
 
@@ -289,7 +245,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup paused: a backup wipe is finishing."** A wipe you started is still running in the cloud. Backups resume on their own.
 - **"Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it."** A wipe of your cloud backups started but stopped before it finished, and backups wait until it does. Start the same wipe again, and backups resume once it completes.
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.
-- **"Cloud backup failing: the cloud could not be reached."** Check your network connection and the `workerUrl` setting.
+- **"Cloud backup failing: the cloud could not be reached."** Check your network connection.
 - **"Cloud backup paused: sign-in is required."** This computer couldn't get permission to upload.
 - **"Cloud backup failing: the cloud refused the backup."** The cloud turned down the upload. Check the verbose health output for the reason.
 - **"Cloud backup failing: local backup files are missing."** Files for a waiting backup are gone from the data folder.

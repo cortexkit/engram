@@ -437,7 +437,7 @@ fn pruned_cloud_prefix_can_be_archived_and_restored_real_worker() {
         return;
     };
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    source.settings.test_worker_url(&proxy.url());
+    source.settings.test_cloud_url(&proxy.url());
     let marker = crate::hex16(&closed_slab);
     proxy.set_fault(Some(Box::new(move |request| {
         (request.method == "GET" && request.path.contains(&marker))

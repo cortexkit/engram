@@ -49,7 +49,7 @@ fn renewal_defers_while_a_door_mint_is_in_flight_real_worker() {
         return;
     };
     let ks = state.enrollment().unwrap();
-    state.settings.test_worker_url(&proxy.url());
+    state.settings.test_cloud_url(&proxy.url());
 
     let (held_tx, held) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
@@ -195,7 +195,8 @@ fn renewal_still_stops_after_device_not_enrolled() {
         (500, String::new()),
         (500, String::new()),
     ]);
-    state.settings.test_worker_url(&url);
+    state.settings.test_cloud_url(&url);
+    mark_cloud_enrollment(&state);
     let ks = state.enrollment().unwrap();
     session::device_lease::bind_fixture(
         &cloud::CloudTarget::new(url, "fixture".into(), None),

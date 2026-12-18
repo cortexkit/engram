@@ -5,51 +5,16 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngramConfig {
-    pub worker_url: Option<String>,
     pub metered_upload_optin: bool,
     pub backup_hour: Option<u8>,
-    pub restore_kinds: RestoreKinds,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RestoreKinds(pub(crate) Vec<(String, Vec<RestoreParticipant>)>);
-
-impl RestoreKinds {
-    pub(crate) fn get(&self, kind: &str) -> Option<&Vec<RestoreParticipant>> {
-        self.0
-            .iter()
-            .find(|(name, _)| name == kind)
-            .map(|(_, value)| value)
-    }
-
-    pub(crate) fn contains_key(&self, kind: &str) -> bool {
-        self.get(kind).is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get_mut(&mut self, kind: &str) -> Option<&mut Vec<RestoreParticipant>> {
-        self.0
-            .iter_mut()
-            .find(|(name, _)| name == kind)
-            .map(|(_, value)| value)
-    }
-}
-
-#[cfg(test)]
-impl std::ops::Index<&str> for RestoreKinds {
-    type Output = Vec<RestoreParticipant>;
-
-    fn index(&self, kind: &str) -> &Self::Output {
-        self.get(kind).expect("test restore kind missing")
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreParticipant {
-    pub module: String,
-    pub paths: Option<Vec<String>>,
-    pub source: Option<String>,
-}
+/// The startup reader's warnings for removed settings that older files may
+/// still carry. Startup conversion normally drops them from the file first.
+pub(crate) const RESTORE_KINDS_IGNORED: &str =
+    "restoreKinds is ignored; restore steps are no longer configured";
+pub(crate) const WORKER_URL_IGNORED: &str =
+    "workerUrl is ignored; a cloud-enrolled computer uses the built-in cloud address";
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -90,10 +55,7 @@ fn load_with_warning(
     for (k, val) in obj {
         match k.as_str() {
             "workerUrl" => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| ConfigError::Malformed("workerUrl must be a string".into()))?;
-                cfg.worker_url = parse_worker_url(s)?;
+                warn(WORKER_URL_IGNORED);
             }
             "jwtPath" => {
                 warn("jwtPath is ignored; the account token file can be deleted");
@@ -105,11 +67,7 @@ fn load_with_warning(
             }
             "backupHour" => cfg.backup_hour = Some(parse_backup_hour(val)?),
             "restoreKinds" => {
-                cfg.restore_kinds = if val.is_array() {
-                    parse_restore_kinds(val)?
-                } else {
-                    parse_legacy_restore_kinds(val)?
-                };
+                warn(RESTORE_KINDS_IGNORED);
             }
             "workspaceRoots" => {
                 return Err(ConfigError::Malformed(
@@ -138,193 +96,6 @@ pub(crate) fn parse_jsonc(bytes: &[u8]) -> Result<serde_json::Value, ConfigError
     serde_json::from_str::<DuplicateKeyCheck>(&json)
         .map_err(|e| ConfigError::Malformed(e.to_string()))?;
     serde_json::from_str(&json).map_err(|e| ConfigError::Malformed(e.to_string()))
-}
-
-pub(crate) fn parse_worker_url(s: &str) -> Result<Option<String>, ConfigError> {
-    if s.is_empty() {
-        return Ok(None);
-    }
-    let url = reqwest::Url::parse(s)
-        .map_err(|_| ConfigError::Malformed("workerUrl must be a valid URL".into()))?;
-    // Worker routes append a path to this string; a query or fragment would
-    // turn the appended path into part of the query or fragment instead.
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(ConfigError::Malformed(
-            "workerUrl must not carry a query or fragment".into(),
-        ));
-    }
-    // The URL parser normalizes numerical aliases (such as 127.1) to
-    // 127.0.0.1. Require the supplied authority to name the loopback itself.
-    let loopback = s.split_once("://").is_some_and(|(_, rest)| {
-        let authority = rest.split('/').next().unwrap_or_default();
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        let host = if host.starts_with('[') {
-            host.split_once(']').map(|(host, _)| host).unwrap_or(host)
-        } else {
-            host.split(':').next().unwrap_or_default()
-        };
-        matches!(
-            (url.host_str(), host),
-            (Some("127.0.0.1"), "127.0.0.1") | (Some("[::1]"), "[::1")
-        ) || (url.host_str() == Some("localhost") && host.eq_ignore_ascii_case("localhost"))
-    });
-    if url.host_str().is_none()
-        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-    {
-        return Err(ConfigError::Malformed(
-            "workerUrl must be https (or http with an exact loopback host for dev)".into(),
-        ));
-    }
-    Ok(Some(s.trim_end_matches('/').to_owned()))
-}
-
-fn parse_legacy_restore_kinds(value: &serde_json::Value) -> Result<RestoreKinds, ConfigError> {
-    let kinds = value
-        .as_object()
-        .ok_or_else(|| ConfigError::Malformed("restoreKinds must be an object".into()))?;
-    let mut parsed = RestoreKinds::default();
-    for (kind, participants) in kinds {
-        if kind.trim().is_empty() {
-            return Err(ConfigError::Malformed(
-                "restoreKinds keys must be nonempty".into(),
-            ));
-        }
-        parsed
-            .0
-            .push((kind.clone(), parse_participants(kind, participants)?));
-    }
-    Ok(parsed)
-}
-
-pub(crate) fn parse_restore_kinds(value: &serde_json::Value) -> Result<RestoreKinds, ConfigError> {
-    let kinds = value.as_array().ok_or_else(|| ConfigError::Malformed(
-        "restoreKinds must be an array of {kind, participants} objects; the old map form is no longer supported".into(),
-    ))?;
-    let mut parsed = RestoreKinds::default();
-    for (index, entry) in kinds.iter().enumerate() {
-        let object = entry.as_object().ok_or_else(|| {
-            ConfigError::Malformed(format!("restoreKinds[{index}] must be an object"))
-        })?;
-        if let Some(key) = object
-            .keys()
-            .find(|key| !matches!(key.as_str(), "kind" | "participants"))
-        {
-            return Err(ConfigError::UnknownKey(format!(
-                "restoreKinds[{index}].{key}"
-            )));
-        }
-        let kind = entry["kind"]
-            .as_str()
-            .filter(|kind| !kind.trim().is_empty())
-            .ok_or_else(|| {
-                ConfigError::Malformed(format!(
-                    "restoreKinds[{index}].kind must be a nonempty string"
-                ))
-            })?;
-        if parsed.contains_key(kind) {
-            return Err(ConfigError::Malformed(format!(
-                "restoreKinds[{index}] duplicates an earlier kind"
-            )));
-        }
-        parsed.0.push((
-            kind.to_owned(),
-            parse_participants(kind, &entry["participants"])?,
-        ));
-    }
-    Ok(parsed)
-}
-
-fn parse_participants(
-    kind: &str,
-    participants: &serde_json::Value,
-) -> Result<Vec<RestoreParticipant>, ConfigError> {
-    let participants = participants.as_array().ok_or_else(|| {
-        ConfigError::Malformed(format!("restoreKinds.{kind} participants must be an array"))
-    })?;
-    if participants.is_empty() {
-        return Err(ConfigError::Malformed(format!(
-            "restoreKinds.{kind} must contain at least one participant"
-        )));
-    }
-    let mut result = Vec::with_capacity(participants.len());
-    for (index, participant) in participants.iter().enumerate() {
-        let object = participant.as_object().ok_or_else(|| {
-            ConfigError::Malformed(format!("restoreKinds.{kind}[{index}] must be an object"))
-        })?;
-        for key in object.keys() {
-            if !matches!(key.as_str(), "module" | "paths" | "source") {
-                return Err(ConfigError::UnknownKey(format!(
-                    "restoreKinds.{kind}[{index}].{key}"
-                )));
-            }
-        }
-        let module = object
-            .get("module")
-            .and_then(serde_json::Value::as_str)
-            .filter(|module| !module.trim().is_empty())
-            .ok_or_else(|| {
-                ConfigError::Malformed(format!(
-                    "restoreKinds.{kind}[{index}].module must be a nonempty string"
-                ))
-            })?
-            .to_string();
-        let paths = match object.get("paths") {
-            None => None,
-            Some(value) => Some(parse_templates(
-                value,
-                &format!("restoreKinds.{kind}[{index}].paths"),
-            )?),
-        };
-        let source = match object.get("source") {
-            None => None,
-            Some(value) => Some(parse_template(
-                value,
-                &format!("restoreKinds.{kind}[{index}].source"),
-            )?),
-        };
-        result.push(RestoreParticipant {
-            module,
-            paths,
-            source,
-        });
-    }
-    Ok(result)
-}
-
-fn parse_templates(value: &serde_json::Value, field: &str) -> Result<Vec<String>, ConfigError> {
-    let values = value
-        .as_array()
-        .ok_or_else(|| ConfigError::Malformed(format!("{field} must be an array of strings")))?;
-    if values.is_empty() {
-        return Err(ConfigError::Malformed(format!("{field} must not be empty")));
-    }
-    values
-        .iter()
-        .map(|value| parse_template(value, field))
-        .collect()
-}
-
-fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, ConfigError> {
-    let template = value
-        .as_str()
-        .ok_or_else(|| ConfigError::Malformed(format!("{field} must contain strings")))?;
-    let without_id = template.replace("{id}", "");
-    if template.is_empty()
-        || template.starts_with('/')
-        || template.contains('\\')
-        || (template.as_bytes().get(1) == Some(&b':')
-            && template.as_bytes()[0].is_ascii_alphabetic())
-        || template
-            .split('/')
-            .any(|segment| segment.is_empty() || segment == "..")
-        || without_id.contains('{')
-        || without_id.contains('}')
-    {
-        return Err(ConfigError::Malformed(format!(
-            "{field} contains an invalid relative path template"
-        )));
-    }
-    Ok(template.to_string())
 }
 
 /// The fleet config home, resolved the way the daemon resolves its own
@@ -508,36 +279,6 @@ mod tests {
         assert_eq!(value["path"], "/home/jörg/日本\\wal");
     }
 
-    #[test]
-    fn plaintext_worker_requires_exact_loopback_host() {
-        for url in [
-            "http://localhost.evil.com",
-            "http://localhost@evil.com",
-            "https://",
-            "http://127.0.0.1.evil.com",
-        ] {
-            let p = tmp(
-                "worker.jsonc",
-                &serde_json::json!({"workerUrl": url}).to_string(),
-            );
-            assert!(load(&p).is_err(), "accepted {url}");
-            std::fs::remove_file(p).unwrap();
-        }
-        for url in [
-            "http://localhost:8787",
-            "http://127.0.0.1:8787",
-            "http://[::1]:8787",
-            "https://worker.example",
-        ] {
-            let p = tmp(
-                "worker.jsonc",
-                &serde_json::json!({"workerUrl": url}).to_string(),
-            );
-            assert!(load(&p).is_ok(), "rejected {url}");
-            std::fs::remove_file(p).unwrap();
-        }
-    }
-
     fn env_of<'a>(
         pairs: &'a [(&'a str, &'a str)],
     ) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
@@ -613,24 +354,22 @@ mod tests {
         let p = tmp(
             "full.jsonc",
             r#"{
-                // the deployed worker
-                "workerUrl": "https://engram-worker.example.workers.dev/",
-                "meteredUploadOptin": true
+                // upload on a phone hotspot too
+                "meteredUploadOptin": true,
+                "backupHour": 2
             }"#,
         );
         let cfg = load(&p).unwrap().unwrap();
-        assert_eq!(
-            cfg.worker_url.as_deref(),
-            Some("https://engram-worker.example.workers.dev")
-        );
         assert!(cfg.metered_upload_optin);
+        assert_eq!(cfg.backup_hour, Some(2));
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]
     fn deprecated_jwt_path_loads_with_one_warning_and_is_ignored() {
         let p = tmp(
             "deprecated-jwt.jsonc",
-            r#"{"workerUrl":"https://worker.example", "jwtPath":"/missing/account.jwt"}"#,
+            r#"{"backupHour": 3, "jwtPath":"/missing/account.jwt"}"#,
         );
         let mut warnings = Vec::new();
         let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))
@@ -639,7 +378,7 @@ mod tests {
         assert_eq!(
             cfg,
             EngramConfig {
-                worker_url: Some("https://worker.example".into()),
+                backup_hour: Some(3),
                 ..Default::default()
             }
         );
@@ -650,14 +389,44 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 
+    /// A daemon without settings delivery reads the file directly. A file
+    /// that still names the removed cloud address loads, with a warning, and
+    /// the address is not used: only enrollment decides the cloud target.
+    #[test]
+    fn removed_worker_url_loads_with_one_warning_and_is_ignored() {
+        let p = tmp(
+            "removed-worker-url.jsonc",
+            r#"{"workerUrl": "https://engram-worker.example.workers.dev", "meteredUploadOptin": false}"#,
+        );
+        let mut warnings = Vec::new();
+        let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg, EngramConfig::default());
+        assert_eq!(warnings, [WORKER_URL_IGNORED]);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn removed_restore_kinds_loads_with_one_warning_and_is_ignored() {
+        let p = tmp(
+            "removed-restore-kinds.jsonc",
+            r#"{"meteredUploadOptin": true, "restoreKinds": []}"#,
+        );
+        let mut warnings = Vec::new();
+        let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.metered_upload_optin);
+        assert_eq!(warnings, [RESTORE_KINDS_IGNORED]);
+        std::fs::remove_file(p).unwrap();
+    }
+
     #[test]
     fn fail_loud_matrix() {
         // Unknown key.
         let p = tmp("unk.jsonc", r#"{"workerURL": "https://x"}"#);
         assert!(matches!(load(&p), Err(ConfigError::UnknownKey(k)) if k == "workerURL"));
-        // Non-https URL.
-        let p = tmp("http.jsonc", r#"{"workerUrl": "http://evil.example"}"#);
-        assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
         // Malformed JSON.
         let p = tmp("bad.jsonc", "{");
         assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
@@ -699,29 +468,14 @@ mod tests {
     #[test]
     fn a_key_named_twice_is_refused_at_any_depth() {
         for body in [
-            r#"{"workerUrl": "https://a.example", "workerUrl": "https://b.example"}"#,
-            r#"{"restoreKinds": {"session": [{"module": "a", "module": "b", "paths": ["x"]}]}}"#,
+            r#"{"backupHour": 1, "backupHour": 2}"#,
+            r#"{"restoreKinds": [{"kind": "a", "kind": "b"}]}"#,
         ] {
             let p = tmp("dup.jsonc", body);
             assert!(
                 matches!(load(&p), Err(ConfigError::Malformed(ref m)) if m.contains("duplicate key")),
                 "{body}"
             );
-            std::fs::remove_file(p).unwrap();
-        }
-    }
-
-    #[test]
-    fn worker_url_with_query_or_fragment_is_refused() {
-        for url in [
-            "https://worker.example/?token=1",
-            "https://worker.example/#frag",
-        ] {
-            let p = tmp(
-                "query.jsonc",
-                &serde_json::json!({"workerUrl": url}).to_string(),
-            );
-            assert!(matches!(load(&p), Err(ConfigError::Malformed(_))), "{url}");
             std::fs::remove_file(p).unwrap();
         }
     }
@@ -736,83 +490,6 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 
-    #[test]
-    fn restore_kinds_parse_in_config_order_and_reject_unknown_nested_keys() {
-        let p = tmp(
-            "restore.jsonc",
-            r#"{
-                "restoreKinds": {
-                    "session": [
-                        {"module": "subconscious-broca", "paths": ["wal/{id}.wal"], "source": "wal/{id}.wal"},
-                        {"module": "magic-context", "paths": ["state/mc.sqlite3"], "source": "state/mc.sqlite3"}
-                    ]
-                }
-            }"#,
-        );
-        let cfg = load(&p).unwrap().unwrap();
-        let participants = &cfg.restore_kinds["session"];
-        assert_eq!(participants[0].module, "subconscious-broca");
-        assert_eq!(participants[1].module, "magic-context");
-
-        let p = tmp(
-            "restore-unknown.jsonc",
-            r#"{"restoreKinds":{"session":[{"module":"broca","unexpected":true}]}}"#,
-        );
-        assert!(
-            matches!(load(&p), Err(ConfigError::UnknownKey(key)) if key.ends_with(".unexpected"))
-        );
-    }
-
-    #[test]
-    fn restore_templates_reject_traversal_and_absolute_paths() {
-        for template in [
-            r#"{"restoreKinds":{"session":[{"module":"broca","paths":["../wal/{id}.wal"]}]}}"#,
-            r#"{"restoreKinds":{"session":[{"module":"broca","source":"/tmp/{id}"}]}}"#,
-        ] {
-            let p = tmp("restore-hostile.jsonc", template);
-            assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
-        }
-    }
-
-    /// The settings schema refuses most of these shapes before the parser
-    /// sees them, but older daemons hand Engram the settings file without a
-    /// schema check, so the parser must keep refusing every empty value on
-    /// its own.
-    #[test]
-    fn restore_kinds_parser_refuses_empty_values() {
-        for (value, reason) in [
-            (
-                serde_json::json!([{"kind": "", "participants": [{"module": "broca"}]}]),
-                "kind must be a nonempty",
-            ),
-            (
-                serde_json::json!([{"kind": "session", "participants": []}]),
-                "at least one participant",
-            ),
-            (
-                serde_json::json!([{"kind": "session", "participants": [{}]}]),
-                "module must be a nonempty",
-            ),
-            (
-                serde_json::json!([{"kind": "session", "participants": [{"module": ""}]}]),
-                "module must be a nonempty",
-            ),
-            (
-                serde_json::json!([{"kind": "session", "participants": [{"module": "broca", "paths": []}]}]),
-                "paths must not be empty",
-            ),
-            (
-                serde_json::json!([{"kind": "session", "participants": [{"module": "broca", "source": ""}]}]),
-                "invalid relative path template",
-            ),
-        ] {
-            let error = parse_restore_kinds(&value).unwrap_err();
-            assert!(
-                matches!(&error, ConfigError::Malformed(message) if message.contains(reason)),
-                "{value}: {error:?}"
-            );
-        }
-    }
     #[test]
     fn workspace_roots_refuses_with_declaration_migration_message() {
         for body in [

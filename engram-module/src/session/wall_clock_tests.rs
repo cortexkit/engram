@@ -105,7 +105,7 @@ fn assert_idle_recovery(id: [u8; 16], refusal: IdleRefusal) {
     };
     let _path = TestDirectory(path);
     let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
-    state.settings.test_worker_url(&proxy.url());
+    state.settings.test_cloud_url(&proxy.url());
     let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
     let now = session_wall_now_ms();
     let _clock = Clock::pause_at(now);

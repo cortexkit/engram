@@ -714,22 +714,6 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             };
             format!("restore {device}/{generation} paths={selection} into {target}; overwrite={}, backup={backup}", params["overwrite"] == true)
         }
-        RESTORE_UNIT_OP => {
-            restore_runtime::restore_target_root(params)?;
-            let generation = number(params, "generation")?;
-            requested_generation_device(params)?;
-            let kind = text(params, "kind")?;
-            let id = text(params, "id")?;
-            restore_unit::sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
-            if params.get("runId").is_some() {
-                restore_unit::id_from_param(Some(text(params, "runId")?))?;
-            }
-            let mode = params
-                .get("mode")
-                .map(|mode| quoted(&mode.to_string()))
-                .unwrap_or_else(|| "owner default".into());
-            format!("restore unit {} id {} generation {generation} into configured owners, replacing owner data; mode={mode}", quoted(kind), quoted(id))
-        }
         SESSION_FORCE_TAKE_OP => {
             confirmation(params)?;
             let session = EngramState::session_ref(params)?;
@@ -827,19 +811,6 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
             .keystore
             .as_ref()
             .ok_or_else(|| ("no_storage".into(), "no keystore home".into()))?;
-    }
-    if method == RESTORE_UNIT_OP {
-        let cfg = state
-            .settings
-            .get()
-            .map_err(|error| ("config_invalid".into(), error))?;
-        let kind = text(params, "kind")?;
-        if !cfg.restore_kinds.contains_key(kind) {
-            return Err((
-                "unknown_kind".into(),
-                format!("restore kind '{kind}' is not configured"),
-            ));
-        }
     }
     if let Some(url) = params.get("workerUrl") {
         let url = reqwest::Url::parse(
@@ -966,10 +937,6 @@ mod tests {
             (
                 RESTORE_RUN_OP,
                 json!({"generation":5,"paths":["magic-context/store"],"targetRoot":if cfg!(windows) { "C:/tmp/restore" } else { "/tmp/restore" },"overwrite":true}),
-            ),
-            (
-                RESTORE_UNIT_OP,
-                json!({"generation":5,"kind":"workspace","id":"project"}),
             ),
             (
                 SESSION_FORCE_TAKE_OP,
@@ -1174,10 +1141,6 @@ mod tests {
             (RESTORE_RUN_OP, json!({"keepBackup":"false"})),
             (RESTORE_RUN_OP, json!({"paths":[]})),
             (RESTORE_RUN_OP, json!({"paths":[42]})),
-            (
-                RESTORE_UNIT_OP,
-                json!({"generation":1,"kind":"workspace","id":"../escape"}),
-            ),
             (
                 SESSION_FORCE_TAKE_OP,
                 json!({"sessionRef":"55".repeat(16),"confirm":false}),

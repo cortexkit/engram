@@ -93,7 +93,9 @@ fn doctor_dispatches_before_normal_startup_with_no_home_or_daemon() {
         let mut cmd = Command::new(PROGRAM);
         cmd.env_clear()
             .env("XDG_DATA_HOME", &data)
-            .env("XDG_CONFIG_HOME", &config);
+            .env("XDG_CONFIG_HOME", &config)
+            // An empty development cloud address keeps this Engram offline.
+            .env("ENGRAM_DEV_CLOUD_URL", "");
         cmd
     };
     let output = command()

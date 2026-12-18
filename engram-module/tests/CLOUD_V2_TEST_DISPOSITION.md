@@ -89,7 +89,7 @@ This table is the PR-body source of truth for every test removed from the pre-v2
 | `restore_durability_label_marks_only_non_head_generations` | a — v1-only machinery | deleted with its production path |
 | `restore_mints_a_worker_token_instead_of_relying_on_the_account_jwt` | c — property survives; SimCloud removed | `cloud_v2::enroll_capture_publish_incremental_reuse_and_restore_from_real_worker` plus named local durability/classification coverage |
 | `restore_unit_authorizes_revoked_signer_at_manifest_control_head` | c — property survives; SimCloud removed | `cloud_v2::enroll_capture_publish_incremental_reuse_and_restore_from_real_worker` plus named local durability/classification coverage |
-| `restore_unit_survives_an_expired_account_jwt` | c — property survives; SimCloud removed | `restore_unit_survives_an_expired_account_jwt` (v2 decision seam / Worker-token unit) |
+| `restore_unit_survives_an_expired_account_jwt` | a — operation removed | deleted with the `restore.unit` operation |
 | `retention_migration_coverage_excludes_one_active_head_but_no_older_history` | a — v1-only machinery | deleted with its production path |
 | `retention_resumes_scheduler_inventory_without_changing_owner_or_banked_prefix` | a — v1-only machinery | deleted with its production path |
 | `retention_revalidates_a_completed_scheduler_verdict_before_consuming_it` | a — v1-only machinery | deleted with its production path |

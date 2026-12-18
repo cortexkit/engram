@@ -117,13 +117,19 @@ Worker.
    receipt, and one obtained before removal stays usable until it expires.
    A wrapper PUT does reach the account object, which requires an active
    signer.
-  The daemon-managed cloud connection setting is `workerUrl`, not an account
-  credential or token-file path. Session renewal and uploads mint short-lived
-  worker tokens from the enrolled device key. Human-present enrollment, unsigned quota
-  changes and recovery receive a fresh `accountJwt` per call. Enrollment with
-  `localOnly:true` uses neither a cloud account nor an account token. The legacy
-  file reader ignores `jwtPath` with a warning that the token file can be
-  deleted; managed settings refuse it.
+  The cloud address is built in (`cloud_address.rs`, `https://backup.cortexkit.io`),
+  not a setting. A cloud enrollment uses it; a local-only enrollment makes no
+  cloud requests. Development builds may override it with the
+  `ENGRAM_DEV_CLOUD_URL` environment variable and accept a per-request
+  `workerUrl`; release builds compile both out and refuse a request that names
+  `workerUrl` as `invalid_request` (`detail.field: "workerUrl"`). Session
+  renewal and uploads mint short-lived worker tokens from the enrolled device
+  key. Human-present enrollment, unsigned quota changes and recovery receive a
+  fresh `accountJwt` per call. Enrollment with `localOnly:true` uses neither a
+  cloud account nor an account token. Startup conversion drops the removed
+  `jwtPath`, `workerUrl` and `restoreKinds` keys from the user's settings file;
+  the legacy file reader ignores them with a warning, and managed settings
+  refuse them.
 - **Reference admission uses edge upload receipts, not per-object R2 HEADs.**
   A claim receipt permits a PUT; the upload receipt returned after storage or
   verification of an identical stored binding proves that upload to commit or
@@ -144,7 +150,7 @@ Worker.
 - **Destructive management ops need the person.** Purge, unenroll, retention
    and quota changes, release of retired entry floors, revoke, recovery and its
    confirmation, enrollment approval and completion, export, restore
-   (`restore.run`, `restore.unit`),
+   (`restore.run`),
   retirement backfill and session force-take or park repair first ask the
   daemon for operator confirmation (`operator_confirm.rs`; the summaries are
   in `approval.rs`). Only CortexKit's trusted Alfonso desktop app skips the
@@ -308,7 +314,7 @@ both forever.
   `state_root`. Cloud reads of selected pieces use ordered windows of at most
   eight. Export and the post-publish index cache retain verified ciphertext.
   No caller decodes pieces outside the loader.
-- *Sources.* Restore, `restore.unit`, capture reuse and local-source verify
+- *Sources.* Restore, capture reuse and local-source verify
   read pieces from the generation's staging directory, then other staging
   directories, then the cloud. Cloud-source verify reads every piece from the
   cloud. Export reads staging, then the cloud, and writes each piece's
@@ -376,10 +382,9 @@ Details: [`CLOUD_PLANE_V3.md`](CLOUD_PLANE_V3.md#publish-and-quota).
 ## Restore and verify
 
 `restore.rs` plans a generation from its manifest: relative, collision-free
-paths under Unicode caseless folding. If supplied to `restore.run` or
-`restore.unit`, `targetRoot` must be absolute. Both resolve selection against
-the entry table before loading pieces: `restore.run` does this for requested
-paths and `restore.unit` for its participants' entries. An unselected entry's
+paths under Unicode caseless folding. If supplied to `restore.run`,
+`targetRoot` must be absolute. It resolves the requested paths against the
+entry table before loading pieces. An unselected entry's
 unavailable piece does not block the restore. An all-entry load verifies the
 digest of the reconstructed entries against the manifest's `state_root`.
 Restore verifies and decrypts objects from staging or the cloud into a private
@@ -393,8 +398,7 @@ held open refuses `target_in_use`. Cloud restores hold a generation pin
 the generation's signing identity (`origin {author, thisMachine}`) and warn
 `restore_from_another_machine` when the signer is another enrolled device.
 A module entry is restored beside the live store, never over it: the owner
-module installs it, and `restore.unit` hands the restored tree to the owner's
-import (`restore_unit.rs`, `RESTORE_CONTRACT.md`). A repo entry may restore to
+module imports it (`RESTORE_CONTRACT.md`). A repo entry may restore to
 its original checkout path, as described under Repos.
 
 `backup.verify` checks a published generation from staging or the cloud. Full
@@ -740,7 +744,7 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | Session writer, lease driver, door, cuts | module `session/`, `session_door.rs`, `cut_ops.rs` |
 | Hub agent moves | module `cut_ops.rs`, `hub_cut_jobs/`, `hub_objects.rs` |
 | Retired agent-sync data removal | module `startup/mod.rs`, worker `v3/retired_agent_sync.rs` |
-| Unit restore, export, keystore | module `restore_unit.rs`, `export.rs`, `keystore.rs` |
+| Export, keystore | module `export.rs`, `keystore.rs` |
 | Edge routing, credentials, size caps | worker `lib.rs`, `auth.rs` |
 | Object and wrapper PUT/GET | worker `objects.rs`, `wrapper_routes.rs`, `wrapper_row_routes.rs` |
 | Account DO, shared account routes and rows | worker `account_do.rs`, `routes_v2.rs`, `*_routes.rs`, `rows_sql.rs` |

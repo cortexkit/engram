@@ -213,15 +213,16 @@ impl SampleDaemon {
         let connection_file = temp_dir.join("subc-conn.json");
         let config_home = temp_dir.join("config");
         if let Some(worker_url) = worker_url {
-            let settings = config_home.join("cortexkit/engram.jsonc");
-            fs::create_dir_all(settings.parent().unwrap()).unwrap();
-            fs::write(settings, json!({"workerUrl":worker_url}).to_string()).unwrap();
+            support::use_dev_cloud(&config_home, worker_url);
         }
         let engram = configured_module(
             "engram",
             cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
             vec![],
-            vec![("XDG_CONFIG_HOME".into(), config_home.display().to_string())],
+            vec![
+                ("XDG_CONFIG_HOME".into(), config_home.display().to_string()),
+                support::dev_cloud_env(&config_home),
+            ],
             true,
         );
         let (args, env) = participant_command(&temp_dir, "entorhinal");

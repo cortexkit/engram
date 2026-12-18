@@ -197,10 +197,13 @@ async fn session_door_contract_samples_match_production_replies() {
         "engram",
         cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
         vec![],
-        vec![(
-            "XDG_CONFIG_HOME".into(),
-            temp_dir.join("config").display().to_string(),
-        )],
+        vec![
+            (
+                "XDG_CONFIG_HOME".into(),
+                temp_dir.join("config").display().to_string(),
+            ),
+            support::dev_cloud_env(&temp_dir.join("config")),
+        ],
         true,
     );
     let participant = configured_module(

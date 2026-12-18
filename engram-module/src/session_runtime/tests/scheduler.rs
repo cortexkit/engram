@@ -831,7 +831,7 @@ fn observe_idle_wake(
     let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
     observed.ensure_worker_token(&ks).unwrap();
     session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
-    state.settings.test_worker_url(&proxy.url());
+    state.settings.test_cloud_url(&proxy.url());
     proxy
 }
 
@@ -1712,7 +1712,7 @@ fn door_resumes_restart(id: [u8; 16], scheduler_waits_first: bool) {
         "the restart must keep the history receipt"
     );
     let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
-    restarted.settings.test_worker_url(&proxy.url());
+    restarted.settings.test_cloud_url(&proxy.url());
     if scheduler_waits_first {
         // The previous instance's device lease is still live a second before
         // it expires, so the scheduler's recovery bind is refused.
@@ -2239,7 +2239,7 @@ fn door_retries_stale_control_head_until_scheduler_syncs_real_worker() {
     };
     let ks = state.enrollment().unwrap();
     let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
-    state.settings.test_worker_url(&proxy.url());
+    state.settings.test_cloud_url(&proxy.url());
     let target = state.cloud_target(&json!({})).unwrap();
     target.ensure_worker_token(&ks).unwrap();
 
@@ -2341,7 +2341,7 @@ fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
     let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
         return;
     };
-    state.settings.test_worker_url(&target.base_url);
+    state.settings.test_cloud_url(&target.base_url);
     session_fix_acquire(&state, &target, id);
     session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
     door_admit(&state, id, 0, b"abc").unwrap();
@@ -2441,7 +2441,7 @@ fn receipt_ancestry_bounds_writer_and_wake_gets_after_200_folds_real_worker() {
     let _dir = session::TestDirectory(path);
     let ks = state.enrollment().unwrap();
     let store = state.store.as_ref().unwrap();
-    state.settings.test_worker_url(&target.base_url);
+    state.settings.test_cloud_url(&target.base_url);
     session_fix_acquire(&state, &target, id);
     session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
     const FOLDS: u64 = 200;
@@ -2909,7 +2909,7 @@ fn idle_released_session_discards_in_background_real_worker() {
 
     drop(state);
     let (path, restarted) = ceremony_test_state_at(path);
-    restarted.settings.test_worker_url(&proxy.url());
+    restarted.settings.test_cloud_url(&proxy.url());
     let store = restarted.store.as_ref().unwrap();
     assert!(store.session_discard_upload_pending(id).unwrap());
     let scheduled_target = restarted.cloud_target(&json!({})).unwrap();

@@ -202,7 +202,8 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
     use std::time::{Duration, Instant};
     let _kdf = kdf();
     let (path, state, account) = overview_fixture(Some(NOW - 60 * DAY));
-    state.settings.test_worker_url("http://unused");
+    state.settings.test_cloud_url("http://unused");
+    crate::test_support::mark_cloud_enrollment(&state);
     let at = credit_date();
     let wire = json!({"code":"credit_exhausted","detail":{"sinceMs":at-DAY,"deleteAfterMs":at}})
         .to_string();
@@ -253,7 +254,8 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
 fn credit_deletion_health_notice_survives_topup_until_publish() {
     let _kdf = kdf();
     let (path, state, account) = overview_fixture(None);
-    state.settings.test_worker_url("http://unused");
+    state.settings.test_cloud_url("http://unused");
+    crate::test_support::mark_cloud_enrollment(&state);
     let at = credit_date();
     let credit = &state.backup_usage_cache.credit;
     let mut status = json!({"credit":{"mode":"prepaid","state":"ok","sinceMs":null,"deleteAfterMs":null,"deletedForCreditAtMs":at},"v3":null,"calling_device_head":null});
@@ -285,7 +287,7 @@ fn credit_deletion_health_notice_survives_topup_until_publish() {
 fn credit_never_funded_is_not_described_as_running_out() {
     let _kdf = kdf();
     let (path, state, account) = overview_fixture(None);
-    state.settings.test_worker_url("http://unused");
+    state.settings.test_cloud_url("http://unused");
     let at = credit_date();
     let refusal = json!({"code":"credit_exhausted","detail":{"sinceMs":at-DAY,"deleteAfterMs":at,"neverFunded":true}});
     let detail = credit::Exhausted::parse(402, &refusal.to_string()).unwrap();

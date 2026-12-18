@@ -35,7 +35,7 @@ fn assert_cloud_reads(proxy: &RecordingProxy, ids: &[[u8; 16]], chain: bool) {
 #[test]
 fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
     let _kdf = kdf();
-    let (worker, path, mut state, params) =
+    let (worker, path, state, params) =
         upload_retry_fixture([0x95; 16]).expect("browse needs a real local Worker");
     let (repo_ids, _) = add_small_repo_for_pieced_two_gen(&path, &state);
     let source = path.join("upload-source");
@@ -55,24 +55,6 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
         {"entry_id":"configs/database","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"},
         {"entry_id":"configs/whole","class":"portable","mechanism":"whole-db","path":"whole.db","writer_interaction":"backup-api-live"}
     ]}"#).unwrap();
-    state.settings = crate::settings::Current::for_test(crate::config::EngramConfig {
-        restore_kinds: crate::config::RestoreKinds(vec![(
-            "workspace".into(),
-            vec![
-                crate::config::RestoreParticipant {
-                    module: "configs".into(),
-                    paths: None,
-                    source: None,
-                },
-                crate::config::RestoreParticipant {
-                    module: "other".into(),
-                    paths: None,
-                    source: None,
-                },
-            ],
-        )]),
-        ..Default::default()
-    });
     let captured = state.backup_run_management(&params).unwrap();
     assert_eq!(captured["published"], true, "{captured}");
     let row = state
@@ -147,15 +129,7 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
             },
         })
     );
-    assert_eq!(folder["restoreOptions"][1]["kind"], "into_module");
-    assert_eq!(folder["restoreOptions"][1]["overwrites"], "configs, other");
-    assert_eq!(folder["restoreOptions"][1]["operation"], "restore.unit");
-    assert_eq!(
-        folder["restoreOptions"][1]["params"],
-        json!({
-            "kind":"workspace", "id":"<chosen>", "device":own, "generation":row.device_seq,
-        })
-    );
+    assert_eq!(folder["restoreOptions"].as_array().unwrap().len(), 1);
 
     let second = browse(json!({"limit":3, "cursor":first["nextCursor"]})).unwrap();
     assert_cloud_reads(&proxy, &[pieces[1].object_id], false);

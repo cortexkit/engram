@@ -3,7 +3,7 @@
 // their own file so that the scan checking every shipped child process clears
 // its environment can tell test code from shipped code by where it sits.
 
-use crate::private_data::{repair_inventory, verify_private_tree};
+use crate::private_data::repair_inventory;
 use crate::private_windows::*;
 use cortexkit_lease::test_support::{grant_everyone, read_acl};
 use std::path::PathBuf;
@@ -262,7 +262,6 @@ fn junctions_in_verified_trees_are_refused_and_never_followed() {
     let handoff = at(&data, "staging/restore-unit/run");
     engram_core::private_fs::create_dir_all(&handoff).unwrap();
     engram_core::private_fs::write(handoff.join("payload"), b"private").unwrap();
-    crate::private_data::verify_private_tree(&handoff).unwrap();
     let links = [
         data.join("linked-container"),
         at(&data, "staging/linked-run"),
@@ -291,11 +290,6 @@ fn junctions_in_verified_trees_are_refused_and_never_followed() {
         external_acls,
         "repair must not follow a junction to change another directory"
     );
-    let refusal = crate::private_data::verify_private_tree(&handoff).unwrap_err();
-    assert!(
-        refusal.contains(&handoff.join("linked").display().to_string()),
-        "{refusal}"
-    );
     assert_eq!(
         std::fs::read(external.join("outside")).unwrap(),
         b"another program's file"
@@ -305,29 +299,6 @@ fn junctions_in_verified_trees_are_refused_and_never_followed() {
     }
     std::fs::remove_dir_all(data).unwrap();
     std::fs::remove_dir_all(external).unwrap();
-}
-
-#[test]
-fn private_tree_verification_refuses_widened_entries_and_special_permissions() {
-    let root = unique_dir("tree");
-    let tree = root.join("handoff");
-    engram_core::private_fs::create_dir_all(tree.join("nested")).unwrap();
-    engram_core::private_fs::write(at(&tree, "nested/file"), b"private").unwrap();
-    verify_private_tree(&tree).unwrap();
-
-    grant_users_read(&at(&tree, "nested/file"));
-    let refusal = verify_private_tree(&tree).unwrap_err();
-    assert!(
-        refusal.contains(&at(&tree, "nested/file").display().to_string()),
-        "{refusal}"
-    );
-    std::fs::remove_file(at(&tree, "nested/file")).unwrap();
-    verify_private_tree(&tree).unwrap();
-
-    set_null_dacl(&tree.join("nested"));
-    let refusal = verify_private_tree(&tree).unwrap_err();
-    assert!(refusal.contains("null DACL"), "{refusal}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

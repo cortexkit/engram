@@ -211,6 +211,30 @@ pub(crate) fn test_supervisor(
     })
 }
 
+/// Engram development builds take their cloud address from this variable.
+pub(crate) const DEV_CLOUD_URL_ENV: &str = "ENGRAM_DEV_CLOUD_URL";
+
+/// Where the harness remembers which Worker a test's Engram should use. Only
+/// the harness reads this file; Engram sees the environment variable.
+fn dev_cloud_file(config_home: &Path) -> PathBuf {
+    config_home.join("ckdev-cloud-url")
+}
+
+/// Record the Worker the Engram launched with `config_home` should use.
+pub(crate) fn use_dev_cloud(config_home: &Path, url: &str) {
+    std::fs::create_dir_all(config_home).unwrap();
+    std::fs::write(dev_cloud_file(config_home), url).unwrap();
+}
+
+/// The cloud address variable for an Engram launched with `config_home`.
+/// Without a recorded Worker it is empty, which a development build reads as
+/// "no cloud address": a test Engram never reaches the production cloud, and
+/// a cloud-enrolled test computer stays offline unless its test names a Worker.
+pub(crate) fn dev_cloud_env(config_home: &Path) -> (String, String) {
+    let url = std::fs::read_to_string(dev_cloud_file(config_home)).unwrap_or_default();
+    (DEV_CLOUD_URL_ENV.into(), url)
+}
+
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -236,6 +260,12 @@ impl TestDaemon {
         let path = self.temp_dir.join("config/cortexkit/engram.jsonc");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    }
+
+    /// Point the Engram launched next for this daemon at a local Worker.
+    /// Call it before launching Engram; see [`dev_cloud_env`].
+    pub(crate) fn use_dev_cloud(&self, url: &str) {
+        use_dev_cloud(&self.temp_dir.join("config"), url);
     }
 
     /// Share the router's control-channel (channel 0) request forwarding table.
@@ -531,6 +561,9 @@ pub(crate) async fn spawn_engram_on_registration(
             "XDG_CONFIG_HOME",
             subc_connection_file.parent().unwrap().join("config"),
         )
+        .envs([dev_cloud_env(
+            &subc_connection_file.parent().unwrap().join("config"),
+        )])
         .stderr(process::Stdio::inherit())
         .kill_on_drop(true);
     #[cfg(unix)]
@@ -926,7 +959,6 @@ fn expects_operator_prompt(body: &Value) -> bool {
         | "engram.quota_set"
         | "engram.export_generation"
         | "engram.generation_retirement_backfill"
-        | "restore.unit"
         | "session.force_take"
         | "session.park_repair" => true,
         _ => false,
@@ -956,11 +988,13 @@ pub(crate) async fn open_engram_route_with_storage(
     open_route_on(start_daemon_with_storage().await).await
 }
 
-pub(crate) async fn open_engram_route_with_settings(
-    settings: Value,
+/// `open_engram_route_with_storage` whose Engram uses `worker_url` as its
+/// cloud address.
+pub(crate) async fn open_engram_route_with_dev_cloud(
+    worker_url: &str,
 ) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
     let daemon = start_daemon_with_storage().await;
-    daemon.write_startup_settings(settings);
+    daemon.use_dev_cloud(worker_url);
     open_route_on(daemon).await
 }
 
@@ -1049,10 +1083,13 @@ pub(crate) fn spawn_supervised_engram(
         module_id: MODULE_ID.into(),
         program: cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
         args: vec![],
-        env: vec![(
-            "XDG_CONFIG_HOME".into(),
-            daemon.temp_dir.join("config").display().to_string(),
-        )],
+        env: vec![
+            (
+                "XDG_CONFIG_HOME".into(),
+                daemon.temp_dir.join("config").display().to_string(),
+            ),
+            dev_cloud_env(&daemon.temp_dir.join("config")),
+        ],
         reserved: true,
         reserved_prefixes: vec![],
         protocol: Default::default(),

@@ -968,7 +968,7 @@ fn backup_app_contract_samples_match_production_replies() {
     let client = worker.client_for_account(account).unwrap();
     let jwt = client.account_jwt();
     let (path, state) = test_support::ceremony_test_state();
-    state.settings.test_worker_url(&worker.base_url());
+    state.settings.test_cloud_url(&worker.base_url());
     let quota = 1_000_000_000;
     let enrolled = crate::enrollment::recovery_seal::with_test_reply(VAULT_RECOVERY_KEY, || {
         state.enroll(&json!({"accountJwt":jwt,"quotaBytes":quota}))
@@ -1107,7 +1107,7 @@ fn recovery_move_reply(
     let client = worker.client_for_account(account).unwrap();
     let jwt = client.account_jwt();
     let (path, state) = test_support::ceremony_test_state();
-    state.settings.test_worker_url(&worker.base_url());
+    state.settings.test_cloud_url(&worker.base_url());
     let enrolled = state
         .enroll_legacy(&json!({"accountJwt":jwt,"quotaBytes":1_000_000_000}))
         .unwrap();
@@ -1227,7 +1227,7 @@ fn credit_enable_replies(
             .unwrap();
 
         let (path, state) = test_support::ceremony_test_state();
-        state.settings.test_worker_url(&worker.base_url());
+        state.settings.test_cloud_url(&worker.base_url());
         let jwt = client.account_jwt();
         let enrolled = state
             .enroll_legacy(&json!({"accountJwt":jwt,"quotaBytes":1_000_000_000}))

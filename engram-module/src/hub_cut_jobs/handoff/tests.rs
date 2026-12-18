@@ -463,7 +463,7 @@ fn hub_handoff_acquires_device_writer_before_releasing_real_worker() {
     // Lose the local grant while the Worker still recognizes this instance.
     device_lease::forget_account(ks.account_id, ks.device_pseudonym);
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    source.settings.test_worker_url(&proxy.url());
+    source.settings.test_cloud_url(&proxy.url());
     let observed = CloudTarget::new(proxy.url(), target.jwt.clone(), None);
     let runtime = device_lease::runtime(&observed, ks.account_id, ks.device_pseudonym);
     assert!(runtime.lock().unwrap().writer().is_err());
@@ -542,7 +542,7 @@ fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
         Some(LeaseLossCause::Expired)
     );
     let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
-    source.settings.test_worker_url(&proxy.url());
+    source.settings.test_cloud_url(&proxy.url());
     let observed = CloudTarget::new(proxy.url(), target.jwt.clone(), None);
     observed.ensure_worker_token(&ks).unwrap();
     let runtime = device_lease::runtime(&observed, ks.account_id, ks.device_pseudonym);

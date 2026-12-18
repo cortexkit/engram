@@ -90,10 +90,13 @@ fn spawn_supervised_program(
         module_id: MODULE_ID.to_string(),
         program: program.into(),
         args,
-        env: vec![(
-            "XDG_CONFIG_HOME".to_string(),
-            daemon.temp_dir.join("config").display().to_string(),
-        )],
+        env: vec![
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                daemon.temp_dir.join("config").display().to_string(),
+            ),
+            support::dev_cloud_env(&daemon.temp_dir.join("config")),
+        ],
         reserved: true,
         reserved_prefixes: Vec::new(),
         protocol: Default::default(),

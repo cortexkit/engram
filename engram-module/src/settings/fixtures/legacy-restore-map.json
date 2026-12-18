@@ -1,5 +1,4 @@
 {
-  "workerUrl": "https://worker.example/",
   "meteredUploadOptin": true,
   "restoreKinds": {
     "session": [

@@ -221,10 +221,7 @@ async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
         let (a_dir, descriptor, mut a) = setup();
         let (b_dir, _, mut b) = setup();
         for state in [&mut a, &mut b] {
-            state.settings = crate::settings::Current::for_test(crate::config::EngramConfig {
-                worker_url: Some(proxy.url()),
-                ..Default::default()
-            });
+            state.settings.test_cloud_url(&proxy.url());
             assert!(state.enrollment_checked().unwrap().is_none());
         }
         admit(&a, A, 0, b"one");

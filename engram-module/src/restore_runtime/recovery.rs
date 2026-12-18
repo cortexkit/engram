@@ -203,9 +203,11 @@ impl EngramState {
         removed
     }
 
-    /// Reclaim plaintext handoffs after reconciling entry journals at boot.
-    /// No invocation using a handoff survives a daemon restart; a retry
-    /// rematerializes the handoff rather than reusing leftover plaintext.
+    /// Reclaim plaintext handoffs under `staging/restore-unit` after
+    /// reconciling entry journals at boot. This build no longer creates them
+    /// (the unit restore operation was removed), but an older build may have
+    /// left plaintext there, and its `restore_unit_runs` rows still decide
+    /// which directories are safe to remove.
     pub(crate) fn reclaim_abandoned_restore_unit_staging(&self) -> Vec<PathBuf> {
         let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
             return Vec::new();
@@ -358,24 +360,6 @@ impl EngramState {
                     .iter()
                     .find(|entry| paths_overlap(path.as_ref(), &entry.live))
                 {
-                    return Err(entry.refusal());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_restore_recovery_entries<'a>(
-        &self,
-        entry_ids: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), (String, String)> {
-        let pending = self
-            .restore_recovery_ambiguities
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if !pending.is_empty() {
-            for entry_id in entry_ids {
-                if let Some(entry) = pending.iter().find(|entry| entry.entry_id == entry_id) {
                     return Err(entry.refusal());
                 }
             }

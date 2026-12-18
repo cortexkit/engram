@@ -307,7 +307,7 @@ impl EngramState {
         );
         let target = self.cloud_target_for_read(params)?.ok_or((
             "export_cloud_not_configured".into(),
-            "configure workerUrl before export".into(),
+            "this computer is not set up for cloud backup".into(),
         ))?;
         // No cloud-plane version preflight here: export only READS objects, and
         // the cutover runbook exports against the old Worker before deploying
@@ -475,7 +475,7 @@ impl EngramState {
         let cloud = match self.publish_generation(params, &generation) {
             Ok(cloud) => cloud.ok_or((
                 "publish_cloud_not_configured".into(),
-                "configure workerUrl before backup.publish".into(),
+                "this computer is not set up for cloud backup".into(),
             ))?,
             Err((code, detail)) if code == backup_app::credit::PAUSED => {
                 return Ok(json!({

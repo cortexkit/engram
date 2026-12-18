@@ -20,7 +20,7 @@ use engram_core::staging::{CaptureHold, HoldOutcome};
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, ErrorBody};
 
-use crate::restore_unit::{block_on_bounded, call_owner_method, OwnerWireError};
+use crate::owner_call::{block_on_bounded, call_owner_method, OwnerWireError};
 
 /// Management-op suffixes an owner registers to participate. The prefix is the
 /// descriptor's `module_id`, so `cerebellum` exposes `cerebellum.capture_hold`.

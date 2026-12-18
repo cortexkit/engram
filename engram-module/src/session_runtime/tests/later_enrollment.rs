@@ -818,10 +818,10 @@ fn failed_hub_handoff_retries_without_foreign_verification_even_after_cut_releas
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = [0xca; 16];
     let cut = [0xcb; 16];
-    let Some((worker, source_path, mut source, target, _)) = held_fixture(3, id) else {
+    let Some((worker, source_path, source, target, _)) = held_fixture(3, id) else {
         return;
     };
-    let (path, mut receiver) = ceremony_test_state();
+    let (path, receiver) = ceremony_test_state();
     let store = receiver.store.as_ref().unwrap();
     let source_store = source.store.as_ref().unwrap();
     let keys = fold_scale_worker::second_device(&worker, &source);
@@ -847,12 +847,8 @@ fn failed_hub_handoff_retries_without_foreign_verification_even_after_cut_releas
     );
 
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    let config = config::EngramConfig {
-        worker_url: Some(proxy.url()),
-        ..Default::default()
-    };
-    source.settings = settings::Current::for_test(config.clone());
-    receiver.settings = settings::Current::for_test(config);
+    source.settings.test_cloud_url(&proxy.url());
+    receiver.settings.test_cloud_url(&proxy.url());
     let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
     install_enrollment(&receiver, &keys);
     observed.ensure_worker_token(&keys).unwrap();
@@ -1378,11 +1374,7 @@ fn hub_and_unknown_cut_reads_do_not_contact_the_worker() {
     let keys = fold_scale_worker::second_device(&worker, &source);
     install_enrollment(&receiver, &keys);
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-    let config = config::EngramConfig {
-        worker_url: Some(proxy.url()),
-        ..Default::default()
-    };
-    receiver.settings = settings::Current::for_test(config.clone());
+    receiver.settings.test_cloud_url(&proxy.url());
     let mut sha = RunningSha256::new();
     sha.update(b"data");
     let item = CutItem {
@@ -1469,7 +1461,7 @@ fn hub_and_unknown_cut_reads_do_not_contact_the_worker() {
         if restart {
             drop(receiver);
             receiver = ceremony_test_state_at(path.clone()).1;
-            receiver.settings = settings::Current::for_test(config.clone());
+            receiver.settings.test_cloud_url(&proxy.url());
         }
         assert_eq!(
             command(&receiver, "cut.accept", miss).unwrap_err()["error"],

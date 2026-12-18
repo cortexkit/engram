@@ -66,7 +66,7 @@ fn documentation_page_has_one_heading_per_setting() {
     let mut expected = BTreeSet::new();
     anchors(&super::schema_json(), "", &mut expected);
     assert!(
-        expected.contains("/workerUrl"),
+        expected.contains("/backupHour"),
         "the anchor walk must find the top-level settings"
     );
 

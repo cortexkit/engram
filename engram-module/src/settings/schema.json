@@ -4,14 +4,6 @@
   "type": "object",
   "unevaluatedProperties": false,
   "properties": {
-    "workerUrl": {
-      "title": "Cloud backup address",
-      "type": "string",
-      "description": "Address of the cloud backup service. An empty address removes the cloud target but does not unenroll this computer or waive session lease requirements.",
-      "default": "",
-      "x-ck-apply": "live",
-      "x-ck-layers": ["user"]
-    },
     "meteredUploadOptin": {
       "title": "Upload on metered networks",
       "type": "boolean",
@@ -30,90 +22,6 @@
       "x-ck-required": false,
       "x-ck-apply": "live",
       "x-ck-layers": ["user"]
-    },
-    "restoreKinds": {
-      "title": "Restore steps",
-      "type": "array",
-      "description": "Restore kinds and the ordered modules that participate in each restore.",
-      "default": [],
-      "x-ck-apply": "live",
-      "x-ck-layers": ["user"],
-      "items": {
-        "title": "Restore kind",
-        "type": "object",
-        "description": "One named restore kind.",
-        "x-ck-apply": "live",
-        "x-ck-layers": ["user"],
-        "unevaluatedProperties": false,
-        "required": ["kind", "participants"],
-        "properties": {
-          "kind": {
-            "title": "Name",
-            "type": "string",
-            "minLength": 1,
-            "description": "Unique, nonempty restore kind name.",
-            "x-ck-required": true,
-            "x-ck-apply": "live",
-            "x-ck-layers": ["user"]
-          },
-          "participants": {
-            "title": "Modules",
-            "type": "array",
-            "description": "Modules in restore order. At least one participant is required.",
-            "minItems": 1,
-            "x-ck-required": true,
-            "x-ck-apply": "live",
-            "x-ck-layers": ["user"],
-            "items": {
-              "title": "Module",
-              "type": "object",
-              "description": "One module and the artifact paths it owns.",
-              "x-ck-apply": "live",
-              "x-ck-layers": ["user"],
-              "unevaluatedProperties": false,
-              "required": ["module"],
-              "properties": {
-                "module": {
-                  "title": "Module",
-                  "type": "string",
-                  "minLength": 1,
-                  "description": "Nonempty module identifier.",
-                  "x-ck-required": true,
-                  "x-ck-apply": "live",
-                  "x-ck-layers": ["user"]
-                },
-                "paths": {
-                  "title": "Paths",
-                  "type": "array",
-                  "minItems": 1,
-                  "description": "Optional nonempty list of relative artifact path templates. Omit to leave paths unspecified.",
-                  "x-ck-required": false,
-                  "x-ck-apply": "live",
-                  "x-ck-layers": ["user"],
-                  "items": {
-                    "title": "Path",
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Relative artifact path template, optionally containing {id}.",
-                    "x-ck-required": true,
-                    "x-ck-apply": "live",
-                    "x-ck-layers": ["user"]
-                  }
-                },
-                "source": {
-                  "title": "Source path",
-                  "type": "string",
-                  "minLength": 1,
-                  "description": "Optional relative source path template, optionally containing {id}. Omit to leave the source unspecified.",
-                  "x-ck-required": false,
-                  "x-ck-apply": "live",
-                  "x-ck-layers": ["user"]
-                }
-              }
-            }
-          }
-        }
-      }
     }
   }
 }

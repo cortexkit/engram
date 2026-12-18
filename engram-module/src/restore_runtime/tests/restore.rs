@@ -259,16 +259,14 @@ mod private_target {
 }
 
 #[test]
-fn restore_small_relative_target_root_is_refused_by_both_operations() {
+fn restore_small_relative_target_root_is_refused() {
     let _kdf_slot = crate::test_support::kdf();
     let (home, state, generation, _, _) = restore_safety_fixture(false);
-    let request = json!({"generation": generation, "targetRoot": "relative", "kind": "not-configured", "id": "test", "dryRun": true});
-    for result in [state.restore_run(&request), state.restore_unit(&request)] {
-        let (code, detail) = result.unwrap_err();
-        assert_eq!(code, "invalid_request", "{detail}");
-        assert!(detail.contains("targetRoot"), "{detail}");
-        assert!(detail.contains("absolute"), "{detail}");
-    }
+    let request = json!({"generation": generation, "targetRoot": "relative", "dryRun": true});
+    let (code, detail) = state.restore_run(&request).unwrap_err();
+    assert_eq!(code, "invalid_request", "{detail}");
+    assert!(detail.contains("targetRoot"), "{detail}");
+    assert!(detail.contains("absolute"), "{detail}");
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -364,25 +362,6 @@ fn restore_paths_select_exact_entries_and_pin_refs() {
         selected_object_ids,
         std::collections::BTreeSet::from([[1; 16]])
     );
-}
-
-#[test]
-fn historical_restore_uses_generation_epoch_after_key_rotation() {
-    let _kdf_slot = crate::test_support::kdf();
-    let (path, state, generation) = staged_local_publication();
-    let mut keystore = state.enrollment().unwrap();
-    let historical_key = keystore.bmk_for_epoch(0).unwrap();
-    keystore.bmks.push((1, [0x91; 32]));
-
-    let mut historical = generation;
-    historical.key_epoch = 0;
-    assert_eq!(
-        EngramState::restore_generation_key(&keystore, &historical).unwrap(),
-        (0, historical_key)
-    );
-
-    drop(state);
-    let _ = std::fs::remove_dir_all(path);
 }
 
 #[test]

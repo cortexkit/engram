@@ -1328,7 +1328,8 @@ impl EngramState {
             .read()
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
-        let (cloud_configured, config_error) = self.settings.health_state();
+        let cloud_configured = self.cloud_configured(&serde_json::Value::Null);
+        let config_error = self.settings.error();
         let sweep_health = cloud::cached_sweep_health(snap.account_id);
         let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();

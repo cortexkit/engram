@@ -97,9 +97,9 @@ fn enumerate_roots(connection: &Path, project_id: Option<&str>) -> RootReply {
             format!("read connection file: {e}"),
         )
     })?;
-    let reply = crate::restore_unit::block_on_bounded(
+    let reply = crate::owner_call::block_on_bounded(
         Duration::from_secs(5),
-        crate::restore_unit::call_owner_method(
+        crate::owner_call::call_owner_method(
             connection,
             "entorhinal",
             subc_protocol::BindIdentity::new("engram-repo-backup", "enumerate"),

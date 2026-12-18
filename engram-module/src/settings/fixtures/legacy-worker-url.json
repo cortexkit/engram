@@ -1,0 +1,5 @@
+{
+  "workerUrl": "https://old-cloud.example",
+  "meteredUploadOptin": false,
+  "restoreKinds": []
+}

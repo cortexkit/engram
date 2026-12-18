@@ -1206,9 +1206,9 @@ pub(crate) fn fleet_backup_test_fixture() -> (std::path::PathBuf, EngramState) {
     (data_home, state)
 }
 
-/// The sixteen methods SCHEMAS.stage2.md lists as presence-gated. A test
+/// The fifteen methods SCHEMAS.stage2.md lists as presence-gated. A test
 /// below holds this list equal to the one the dispatch actually gates.
-pub(crate) const GATED_METHOD_NAMES: [&str; 16] = [
+pub(crate) const GATED_METHOD_NAMES: [&str; 15] = [
     "engram.purge",
     "engram.unenroll",
     "engram.retention_set",
@@ -1222,7 +1222,6 @@ pub(crate) const GATED_METHOD_NAMES: [&str; 16] = [
     "engram.export_generation",
     "engram.generation_retirement_backfill",
     "restore.run",
-    "restore.unit",
     "session.force_take",
     "session.park_repair",
 ];
@@ -1335,11 +1334,6 @@ pub(crate) fn gated_method_cases() -> Vec<(&'static str, serde_json::Value, bool
             "restore.run",
             json!({"generation": 1, "paths": ["magic-context/store"], "overwrite": true}),
             false,
-        ),
-        (
-            "restore.unit",
-            json!({"generation": 1, "kind": "session", "id": "test"}),
-            true,
         ),
         (
             "session.force_take",
@@ -2459,6 +2453,20 @@ pub(crate) fn staged_manifest_commit(
 pub(crate) fn enroll_local_only(state: &EngramState) {
     let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
     assert_eq!(enrolled["complete"], true);
+}
+
+/// Record this state's enrollment as a cloud enrollment, as the cloud's first
+/// worker token would. Only a cloud enrollment reaches the cloud address, so a
+/// test that models a cloud-backed computer on top of a local-only test
+/// enrollment calls this.
+pub(crate) fn mark_cloud_enrollment(state: &EngramState) {
+    let ks = state.enrollment().unwrap();
+    state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .mark_cloud_account(ks.account_id)
+        .unwrap();
 }
 
 /// Supply a live device bind and its local Active mirror for door-only tests.

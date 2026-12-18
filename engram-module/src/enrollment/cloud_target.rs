@@ -183,14 +183,18 @@ impl EngramState {
         self.cloud_target_for_read(params)
     }
 
-    /// Resolve an explicit worker URL first, then the current settings.
-    /// Capture-only flags cannot suppress a read's deletion check. An invalid
-    /// configuration is an error, not evidence that there is no cloud target.
+    /// Resolve a request's own Worker first (development builds only; release
+    /// builds refuse such a request before it gets here), then the built-in
+    /// cloud address when this computer's enrollment uses the cloud.
+    /// Capture-only flags cannot suppress a read's deletion check.
     pub(crate) fn cloud_target_for_read(
         &self,
         params: &serde_json::Value,
     ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
-        match (params["workerUrl"].as_str(), params["accountJwt"].as_str()) {
+        let requested = params["workerUrl"]
+            .as_str()
+            .filter(|_| cloud_address::REQUEST_OVERRIDE_ALLOWED);
+        match (requested, params["accountJwt"].as_str()) {
             (Some(base_url), jwt) => {
                 return Ok(Some(
                     cloud::CloudTarget::new(
@@ -210,18 +214,20 @@ impl EngramState {
                 ));
             }
         }
-        let cfg = self
-            .settings
-            .get()
-            .map_err(|error| ("cloud_config_invalid".into(), error))?;
-        let Some(base_url) = &cfg.worker_url else {
+        // Not enrolled yet still reaches the cloud: joining an account and
+        // recovering one are ceremonies run before this computer has an
+        // enrollment, and nothing runs in the background until it has one.
+        if !self.enrollment_uses_cloud(true) {
+            return Ok(None);
+        }
+        let Some(base_url) = self.cloud_address() else {
             return Ok(None);
         };
-        // A configured worker URL is enough: routine calls mint short-lived
-        // worker tokens from the device key, so no account token is needed here.
+        // The address is enough: routine calls mint short-lived worker tokens
+        // from the device key, so no account token is needed here.
         Ok(Some(
             cloud::CloudTarget::new(
-                base_url.clone(),
+                base_url,
                 String::new(),
                 params["enableAttestation"].as_str().map(str::to_string),
             )
@@ -305,19 +311,49 @@ pub(crate) fn ensure_cloud_plane_version(
 }
 
 impl EngramState {
+    /// Whether this computer backs up to the cloud: its enrollment is a cloud
+    /// enrollment (a local-only one never is) and there is a cloud address.
+    /// A computer that is not enrolled is not configured for cloud backup.
     pub(crate) fn cloud_configured(&self, params: &serde_json::Value) -> bool {
         if params["stageOnly"].as_bool() == Some(true)
             || params["captureOnly"].as_bool() == Some(true)
         {
             return false;
         }
-        if params["workerUrl"].as_str().is_some() || params["accountJwt"].as_str().is_some() {
-            return params["workerUrl"].as_str().is_some();
+        let requested = params["workerUrl"]
+            .as_str()
+            .filter(|_| cloud_address::REQUEST_OVERRIDE_ALLOWED);
+        if requested.is_some() || params["accountJwt"].as_str().is_some() {
+            return requested.is_some();
         }
-        // Invalid settings with no prior view must not look like local-only mode.
-        match self.settings.get() {
-            Ok(cfg) => cfg.worker_url.is_some(),
-            Err(_) => self.settings.error().is_some(),
+        self.enrollment_uses_cloud(false) && self.cloud_address().is_some()
+    }
+
+    /// Whether this computer's enrollment uses the cloud, read from the
+    /// keystore's non-secret state without touching the vault. A cloud
+    /// enrollment (created with a cloud quota, or joined to an account the
+    /// cloud holds) does, including one whose cloud backups were purged, so
+    /// the purge's own refusals and follow-ups still see a target. A
+    /// local-only enrollment does not. `not_enrolled` answers for a computer
+    /// with no enrollment. An unreadable keystore must not read as local-only
+    /// mode: callers then fail on their own enrollment read and report it.
+    pub(crate) fn enrollment_uses_cloud(&self, not_enrolled: bool) -> bool {
+        match self.reporting_enrollment(false) {
+            Ok(None) => not_enrolled,
+            Ok(Some(enrollment)) => {
+                enrollment.state.cloud_quota_bytes.is_some() || enrollment.state.cloud_account
+            }
+            Err(_) => true,
         }
+    }
+
+    /// The cloud address this computer's cloud requests go to: the built-in
+    /// production address, a development build's override, or, in unit
+    /// tests, the test Worker this state was given.
+    pub(crate) fn cloud_address(&self) -> Option<String> {
+        #[cfg(test)]
+        return self.settings.test_cloud_address();
+        #[cfg(not(test))]
+        cloud_address::process_address()
     }
 }

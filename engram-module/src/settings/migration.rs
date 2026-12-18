@@ -1,7 +1,7 @@
 //! Pure pointer edits for upgrading the old user settings document. The JSONC
 //! editor, not the converter, will preserve comments and replace the file.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use subc_client_rs::config::{LayerValue, ValidationContext};
 use subc_protocol::config::Layer;
 
@@ -9,6 +9,13 @@ use super::{parse_effective, schema};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Edit {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the edit contract supports sets; current legacy keys need only removals"
+        )
+    )]
     Set {
         pointer: String,
         value: Value,
@@ -20,7 +27,7 @@ pub(super) enum Edit {
         not(test),
         expect(
             dead_code,
-            reason = "the edit contract supports renames; current legacy keys need only sets and removals"
+            reason = "the edit contract supports renames; current legacy keys need only removals"
         )
     )]
     Rename {
@@ -38,30 +45,11 @@ pub(super) fn convert(old: &Value) -> Result<Vec<Edit>, Unrecognized> {
     let old = old.as_object().ok_or(Unrecognized)?;
     let mut candidate = old.clone();
     let mut edits = Vec::new();
-    let mut new_restore_shape = false;
-    if let Some(kinds) = old.get("restoreKinds") {
-        match kinds {
-            Value::Object(map) => {
-                let value = Value::Array(map.iter().map(|(kind, participants)| {
-                    json!({"kind":kind, "participants":participants})
-                }).collect());
-                candidate.insert("restoreKinds".into(), value.clone());
-                edits.push(Edit::Set {
-                    pointer: "/restoreKinds".into(),
-                    value,
-                });
-            }
-            Value::Array(_) => new_restore_shape = true,
-            _ => return Err(Unrecognized),
-        }
-    }
-    for key in ["jwtPath", "workspaceRoots"] {
+    // Settings Engram no longer reads. Whatever value an old file holds for
+    // one, the value has no effect now, so it is dropped rather than judged:
+    // the cloud address is built in, and restore steps are not configured.
+    for key in ["jwtPath", "workspaceRoots", "workerUrl", "restoreKinds"] {
         if candidate.remove(key).is_some() {
-            // The previous format never accepted the array together with a
-            // retired key; do not guess what to do with a hybrid document.
-            if new_restore_shape {
-                return Err(Unrecognized);
-            }
             edits.push(Edit::Remove {
                 pointer: format!("/{key}"),
             });

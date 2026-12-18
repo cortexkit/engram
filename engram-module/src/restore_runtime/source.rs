@@ -599,13 +599,6 @@ pub(crate) struct RestoreOrigin {
     pub(crate) this_machine: Option<bool>,
 }
 
-pub(crate) struct VerifiedRestoreUnit {
-    pub(crate) generation: engram_store::GenerationRow,
-    pub(crate) entries: Vec<engram_core::commit::Entry>,
-    pub(crate) source: StagingSource,
-    pub(crate) origin: RestoreOrigin,
-}
-
 impl RestoreOrigin {
     pub(crate) fn json(self) -> serde_json::Value {
         json!({

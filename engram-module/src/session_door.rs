@@ -3746,7 +3746,8 @@ mod tests {
         let server = crate::cloud::object_test_server::Server::new();
         report_plane(&server, 3);
         // The configured Worker, not the stand-in: this is the production path.
-        state.settings.test_worker_url(&server.target.base_url);
+        state.settings.test_cloud_url(&server.target.base_url);
+        crate::test_support::mark_cloud_enrollment(&state);
         assert_eq!(
             execute(
                 &state,
@@ -3803,7 +3804,8 @@ mod tests {
                 drop(stream);
             }
         });
-        state.settings.test_worker_url(&format!("http://{address}"));
+        state.settings.test_cloud_url(&format!("http://{address}"));
+        crate::test_support::mark_cloud_enrollment(&state);
         let error = execute(
             &state,
             S,
@@ -3979,7 +3981,7 @@ mod tests {
         let (_reader_dir, mut reader) = local_fixture();
         reader.keystore = writer.keystore.clone();
         let proxy = RecordingProxy::start(worker.base_url()).unwrap();
-        reader.settings.test_worker_url(&proxy.url());
+        reader.settings.test_cloud_url(&proxy.url());
         let read = |from: usize| {
             execute(
                 &reader,

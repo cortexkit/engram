@@ -51,14 +51,14 @@ Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.
 `engram.revoke`, `engram.enroll_approve`,
 `engram.enroll_complete` when installing `approveBlob`,
 `engram.export_generation`, `engram.generation_retirement_backfill`,
-`restore.run` except `dryRun:true`, `restore.unit`, `session.force_take`,
+`restore.run` except `dryRun:true`, `session.force_take`,
 `session.park_repair`, `backup.pause`, `backup.resume`, `restore.start`,
 `export.start`, and `backup.delete_restore_points` on a real call with a
 nonempty plan to confirm. Read-only status, capture, verify, ordinary backups
 and coordinated session writes/handoff do not require presence.
 
 `engram.backup_wipe` accepts optional boolean `fresh` (default `false`), plus
-`workerUrl` and an optional `accountJwt`. The first call durably
+an optional `accountJwt`. The first call durably
 records its signed wipe act before sending it. Without a local journal, a
 default call may start only the first clean start of an unready account. A
 ready account refuses with `backup_wipe_fresh_required`; a running wipe is
@@ -82,8 +82,8 @@ An enrolled device needs no account JWT for `engram.backup_wipe`,
 `backup.delete_restore_points`, or `engram.quota_set` (raising or lowering):
 each sends a record signed by this device, under this device's own worker
 token, and reads `/chain` with that token. Account credentials are
-never read from disk: settings supply `workerUrl` alone, including for session
-renewal and uploads. Enrollment (`engram.enroll`), unsigned quota changes and
+never read from disk: every call, including session renewal and uploads, goes
+to the built-in cloud address (see [Cloud address](#cloud-address)). Enrollment (`engram.enroll`), unsigned quota changes and
 total-loss recovery (`engram.recover`) take a fresh `accountJwt` in the call.
 Cloud enrollment without it refuses with `account_jwt_required`. Cloud
 enrollment also requires a Credential Vault recovery key (`recovery_key_missing`
@@ -94,7 +94,7 @@ without a vault recovery key retains the format-1 fallback for compatibility.
 A removed device cannot mint its own worker token. To erase that device's
 local enrollment without purging the live account, call `engram.unenroll`
 with `confirmPhrase:"delete my local engram enrollment"`, a fresh
-`accountJwt`, and the configured Worker (or an explicit `workerUrl`). Before
+and `accountJwt`. Before
 confirmation Engram verifies matching account history, including that the
 device was enrolled and is no longer active. Without a usable sign-in or if
 the device is still active, the refusal is `account_still_live`. This proof is
@@ -191,7 +191,7 @@ when this computer's vault key changed from the key that matched the copy.
 
 `engram.recover` takes `accountId`, `accountJwt` and exactly one of `derivedKey`
 (32 bytes, unpadded base64url) or `recoveryCode` (unmoved format 1 only).
-`workerUrl` defaults to the managed setting. After the computer's check it
+Recovery uses the built-in cloud address. After the computer's check it
 opens the verified chain's current copy, appends the reset and rekey, and
 returns `complete:true` only after installing this computer's operational
 key. If the reply is lost, retry with the same input. It never stores the
@@ -211,8 +211,7 @@ derived key. See the [vault recovery samples](engram-module/contract-samples/eng
 `engram.retained_entries {}` lists active cloud floors for entries that no
 longer appear in **their capturing device's** newest published generation.
 It includes other devices on the account; every floor of a removed device is
-retired. No operator confirmation or account JWT is needed. Optional
-`workerUrl` overrides the configured Worker for this call.
+retired. No operator confirmation or account JWT is needed.
 
 The response is `{entries, sizeNote}`. Each entry has `entryId`, `device`
 (capturing device pseudonym), `deviceStatus` (`thisDevice`, `enrolledDevice`,
@@ -226,7 +225,7 @@ shared objects may make the space actually freed smaller.
 `engram.release_entry_floors {entries:[{device, entryId, rank}]}` releases
 exactly the listed floors. Use the device, entry ID and rank from the list.
 The selectors must be nonempty and unique by device and entry ID; one act
-allows at most 1,024 selectors. Optional `workerUrl` works as above. A live entry refuses with
+allows at most 1,024 selectors. A live entry refuses with
 `floor_entry_live`; a missing, already released or changed floor refuses with
 `floor_rank_stale`. A refusal does not release any floors. The daemon asks
 once for operator confirmation summarizing the number of selected entries and
@@ -255,8 +254,10 @@ older daemons that do not support settings delivery, Engram reads the file
 once at startup.
 
 Startup converts a recognized old file in place before sending the daemon
-declaration or reading the file on an older daemon. Conversion preserves comments,
-replaces the old `restoreKinds` map with an array, and removes retired keys.
+declaration or reading the file on an older daemon. Conversion preserves comments
+and removes the retired keys `jwtPath`, `workspaceRoots`, `workerUrl` and
+`restoreKinds`, whatever their values; a file holding only retired keys becomes
+`{}`.
 It saves the original bytes owner-only in Engram's module data directory with
 a UTC-stamped `engram.jsonc.pre-settings-conversion-*` name. Replacement is
 atomic and keeps the user file's permissions. An unrecognized or unwritable
@@ -264,16 +265,30 @@ file is left alone and reported in health without preventing startup.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `workerUrl` | `""` | No cloud target when empty; clearing it does not unenroll the device or waive session lease requirements. Use HTTPS, or HTTP with exactly `localhost`, `127.0.0.1` or `[::1]`. Queries and fragments are refused; trailing slashes are removed when used. |
 | `meteredUploadOptin` | `false` | Allow scheduled uploads on metered networks. |
-| `restoreKinds` | `[]` | Ordered array of `{ "kind": "session", "participants": [{ "module": "broca", "paths": ["wal/{id}.wal"], "source": "wal/{id}.wal" }] }` entries. Kind names are unique and nonempty, participants are nonempty and run in order, and each module name is nonempty. `paths` and `source` may be omitted; templates must be relative without traversal. |
 
-Managed settings refuse unknown keys, `null`, and the old map form of
-`restoreKinds`. The fallback still accepts that map and warns that `jwtPath`
-is ignored and the token file can be deleted. `workspaceRoots` was replaced by
-tracked `.engram` files; neither retired key belongs in the managed document.
+Managed settings refuse unknown keys, `null`, and each retired key by name.
+The fallback reader warns that `jwtPath`, `workerUrl` and `restoreKinds` are
+ignored, and refuses `workspaceRoots`, which tracked `.engram` files replaced.
 An invalid delivery is reported by Engram without replacing the last usable
 settings. The daemon reports invalid edits it does not deliver.
+
+## Cloud address
+
+There is no cloud address setting. Release builds talk only to
+`https://backup.cortexkit.io`. Whether a computer uses it is decided by its
+enrollment: a cloud enrollment (created with a cloud quota, or joined to an
+account the cloud holds) does, a local-only enrollment makes no cloud
+requests, and a computer with no enrollment reaches it only for the
+ceremonies that join or recover an account. `backup.status` and health report
+`cloudConfigured: true` only for a cloud enrollment.
+
+A release build refuses any management request that carries `workerUrl` with
+`invalid_request` and `detail: {"field": "workerUrl"}`, rather than sending it
+to a different server than the caller named. Development builds accept
+`workerUrl` per request and take their default address from the
+`ENGRAM_DEV_CLOUD_URL` environment variable (empty means no cloud address);
+release builds compile both out.
 
 ## Restore replies and refusals
 
@@ -317,31 +332,20 @@ resume.
   boot recovery finishes it.
   A permission failure (access denied) keeps its existing error code unless
   probing the target again finds it held open.
-- `restore.unit` never installs into a live target itself; the owners import
-  from a private handoff tree. It returns `target_in_use` only when the
-  handoff tree left by an earlier attempt of the same run cannot be removed
-  because an owner still holds it open; `detail.path` names that tree.
-  Nothing has been materialized or imported by the refused call, and owners
-  that already imported in earlier attempts keep their import and are listed
-  in the message. A handoff tree that cannot be removed after an owner's
-  import returns `cleanup_failed`, as before.
 
 ### `cloud_read_error` and `local_read_error`
 
-`restore.run` and `restore.unit` return these codes when an object they need
+`restore.run` returns these codes when an object it needs
 (an index piece, page-map object or data object) could not be read: a cloud
 transport, auth or restore-pin failure is `cloud_read_error`, and a local
 staging I/O failure is `local_read_error`. The backup is not known to be
 damaged. `detail.object` names the object (32 hex) and `detail.retryable` is
 `true`: run the same call again once the source is reachable. A
-`restore.run` refused this way has changed no live target. A `restore.unit`
-refused this way keeps the run pending with the outcomes already recorded, so
-a retry with the same `runId` (or none) resumes it.
+`restore.run` refused this way has changed no live target.
 
 An object that no source holds, or whose bytes fail authentication, is still
-reported as damage: `object_corrupt` for index pieces, `restore_failed` from
-`restore.run` and `materialization_failed` from `restore.unit` for data
-objects. `restore_failed` mentions the target parent only when writing the
+reported as damage: `object_corrupt` for index pieces and `restore_failed`
+from `restore.run` for data objects. `restore_failed` mentions the target parent only when writing the
 scratch tree beside the target failed.
 
 ## What capture does not record
@@ -360,8 +364,8 @@ Capture does not record every kind of file metadata on any OS:
 
 Engram's data directory, its per-run `staging`, `restore`, `restore-backups`
 and `restore-unconsented` directories, the target-local restore scratch
-directories, the keystore, exports, `records/`, the session read cache and
-the `restore.unit` handoff tree are created owner-only: owned by the current
+directories, the keystore, exports, `records/` and the session read cache are created
+owner-only: owned by the current
 user with a protected DACL that grants only that user. At startup engram
 reapplies that DACL to each of them that an older version left wider and
 logs each changed path. It never follows a symlink, junction or mount point
@@ -561,10 +565,9 @@ uploading, so a missing answer never stops a scheduled upload on its own.
 
 ## Exporting a generation
 
-`engram.export_generation {generationSeq, dir, workerUrl?, accountJwt?, device?}`
+`engram.export_generation {generationSeq, dir, accountJwt?, device?}`
 exports this device's generation to a new directory and requires operator
-confirmation. `workerUrl` can override the configured Worker; the device can
-use its own worker token without an account JWT. Success is `{objects, bytes,
+confirmation. The device can use its own worker token without an account JWT. Success is `{objects, bytes,
 missing, wrapperEpoch, wrapperSource}` with an empty `missing` array. The
 export contains encrypted objects, secret-free enrollment state and an
 encrypted recovery copy. `wrapperSource` is `cloud` when using the recovery
@@ -736,13 +739,10 @@ action result.
   Each is `{kind, title, overwrites, operation, params}`. The `to_folder`
   recipe calls `restore.start` with `{device: computer, generation,
   paths:[entry], targetRoot:"<chosen>"}`. `to_original` omits `targetRoot` and
-  is offered for a repo in a bound checkout on this computer. `into_module`,
-  offered for compatible local entries whose owner participates in a
-  configured restore kind, invokes synchronous `restore.unit` with `{kind,
-  id:"<chosen>", device: computer, generation}`; `overwrites` names the
-  participants. Substitute the chosen destination or unit id, and add a fresh
-  `requestKey` when calling `restore.start`. Child rows use the selector
-  `<entry ID>/<relative child path>` and never offer `into_module`. Both
+  is offered for a repo in a bound checkout on this computer. Substitute the
+  chosen destination, and add a fresh `requestKey` when calling
+  `restore.start`. Child rows use the selector
+  `<entry ID>/<relative child path>`. Both
   `restore.start` and `restore.run` resolve the longest matching entry ID;
   an unmatched entry or child is refused. A child file restore only writes
   that file. A folder restore mirrors the chosen subtree, including removing
@@ -886,7 +886,7 @@ Storage is reclaimed later by the sweep, not by this call.
   For a new attempt after a rank refusal, preview again with a new key.
 
 The verified control chain records which points were deleted. A subsequent
-restore (`restore.run`, including dry run, `restore.unit`, or `restore.start`),
+restore (`restore.run`, including dry run, or `restore.start`),
 export (`engram.export_generation` or `export.start`), or `backup.verify` of
 such a point refuses `restore_point_deleted` even after retention has purged
 the row. This preflight does not cancel already running reads on other
@@ -900,12 +900,11 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
 
 - **`restore.start`** takes `requestKey` and the `restore.run` parameters,
   including `device?`, `generation?`, `paths?`, `entry?`, `targetRoot?`,
-  `overwrite?`, `keepBackup?`, and the optional cloud target override
-  (`workerUrl?`, `accountJwt?`). `device` is the computer from the backup
+  `overwrite?`, `keepBackup?`, and an optional `accountJwt`. `device` is the computer from the backup
   reads. Specify `generation` when restoring another computer's point.
   `dryRun:true` refuses `invalid_request`; preview through `restore.run`
   instead.
-- **`export.start {requestKey, generationSeq, dir, device?, workerUrl?, accountJwt?}`**
+- **`export.start {requestKey, generationSeq, dir, device?, accountJwt?}`**
   takes the `engram.export_generation` parameters: use the restore point's
   `generation` as `generationSeq`. Only local generations may be exported;
   another computer's point refuses `device_not_local`. `dir` must be a new
@@ -1030,7 +1029,7 @@ the user need and the API that covers it.
 | 1–2: storage and forecast | `backup.usage`, `backup.overview`, `backup.overview_watch`; no free-up schedule or deletion-adjusted forecast. |
 | 3: restore-point list | `backup.list`; total size and entry count for other computers' points are deferred. |
 | 4: browse a restore point | `backup.browse`; child restore is out of scope. |
-| 5: restore progress | `restore.start`, `restore.status`, `restore.cancel`, `job.watch`; `restore.unit` remains synchronous. |
+| 5: restore progress | `restore.start`, `restore.status`, `restore.cancel`, `job.watch`. |
 | 6: backup progress | `backup.status.progress`, `backup.overview`, `backup.overview_watch`; `backup.run` is unchanged. |
 | 7–8: pause and schedule | `backup.pause`, `backup.resume`, the `backupHour` setting, and overview/watch pause and schedule state. |
 | 9: included/skipped | Existing `backup.status` fields; no new members for this gap. |

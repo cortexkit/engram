@@ -7,15 +7,8 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const REMEDY: &str = "make it owned by the current user with a protected DACL that grants \
     only that user, or remove it, then restart engram";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Expect {
-    File,
-    Any,
-}
-
-/// Verify one entry without following it. Returns whether it is a
-/// directory, so a tree walk knows to descend.
-pub(super) fn verify_entry(path: &Path, expect: Expect) -> Result<bool, String> {
+/// Verify one regular file without following it.
+pub(super) fn verify_file(path: &Path) -> Result<(), String> {
     let refuse = |reason: String| format!("{}: {reason}; {REMEDY}", path.display());
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| refuse(format!("could not be inspected: {error}")))?;
@@ -24,13 +17,11 @@ pub(super) fn verify_entry(path: &Path, expect: Expect) -> Result<bool, String> 
             "is a symlink, junction or mount point, which engram never follows".into(),
         ));
     }
-    let directory = metadata.is_dir();
-    if !(metadata.is_file() || directory && expect == Expect::Any) {
-        return Err(refuse("is not a regular file or directory".into()));
+    if !metadata.is_file() {
+        return Err(refuse("is not a regular file".into()));
     }
     cortexkit_lease::verify_private(path)
-        .map_err(|error| refuse(format!("is not owner-only: {error}")))?;
-    Ok(directory)
+        .map_err(|error| refuse(format!("is not owner-only: {error}")))
 }
 
 #[derive(Clone, Copy)]

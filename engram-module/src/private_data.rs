@@ -40,35 +40,12 @@ pub fn repair_inventory(data: &Path, scratch_roots: &[PathBuf]) -> std::io::Resu
 /// or is not a regular file. The error names the path and the remedy.
 #[cfg(windows)]
 pub fn verify_private_file(path: &Path) -> Result<(), String> {
-    windows::verify_entry(path, windows::Expect::File).map(|_| ())
-}
-
-/// Refuse a private tree unless every entry in it is owner-only and is a
-/// regular file or directory. Reparse points are refused without following.
-#[cfg(windows)]
-pub fn verify_private_tree(root: &Path) -> Result<(), String> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        if windows::verify_entry(&path, windows::Expect::Any)? {
-            for entry in std::fs::read_dir(&path)
-                .map_err(|error| format!("inspect private tree {}: {error}", path.display()))?
-            {
-                stack.push(
-                    entry
-                        .map_err(|error| {
-                            format!("inspect private tree {}: {error}", path.display())
-                        })?
-                        .path(),
-                );
-            }
-        }
-    }
-    Ok(())
+    windows::verify_file(path)
 }
 
 #[cfg(windows)]
 mod windows {
-    pub(super) use crate::private_windows::{verify_entry, Expect};
+    pub(super) use crate::private_windows::verify_file;
 
     pub fn repair(data: &std::path::Path, scratch_roots: &[std::path::PathBuf]) -> super::Repair {
         crate::private_windows::repair(data, scratch_roots)

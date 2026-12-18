@@ -27,15 +27,12 @@ pub(crate) use session::Session;
 pub(crate) const ENABLE_MANAGED_SETTINGS: bool = true;
 
 const SCHEMA_JSON: &str = include_str!("schema.json");
-const FIELDS: [&str; 4] = [
-    "/backupHour",
-    "/meteredUploadOptin",
-    "/restoreKinds",
-    "/workerUrl",
-];
+const FIELDS: [&str; 2] = ["/backupHour", "/meteredUploadOptin"];
 const JWT_REMOVED: &str = "jwtPath is ignored; the account token file can be deleted";
 const ROOTS_REMOVED: &str = "workspaceRoots removed: repos now declare backups in .engram files";
-const OLD_MAP: &str = "restoreKinds must be an array of {kind, participants} objects; the old map form is no longer supported";
+const RESTORE_KINDS_REMOVED: &str = "restoreKinds removed: restore steps are no longer configured";
+const WORKER_URL_REMOVED: &str =
+    "workerUrl removed: a cloud-enrolled computer uses the built-in cloud address";
 
 fn schema_json() -> Value {
     serde_json::from_str(SCHEMA_JSON).expect("embedded Engram settings must be JSON")
@@ -72,6 +69,8 @@ struct View {
 #[derive(Default)]
 pub(crate) struct Current {
     view: RwLock<View>,
+    #[cfg(test)]
+    test_cloud_url: RwLock<Option<String>>,
 }
 
 impl Current {
@@ -86,15 +85,6 @@ impl Current {
 
     pub(crate) fn error(&self) -> Option<String> {
         self.view.read().unwrap().error.clone()
-    }
-
-    pub(crate) fn health_state(&self) -> (bool, Option<String>) {
-        let view = self.view.read().unwrap();
-        let configured = view.usable.as_ref().map_or_else(
-            || view.error.is_some(),
-            |config| config.worker_url.is_some(),
-        );
-        (configured, view.error.clone())
     }
 
     fn replace(&self, config: EngramConfig) {
@@ -116,11 +106,17 @@ impl Current {
         current
     }
 
+    /// Point this state's cloud requests at a test Worker. Unit tests share
+    /// one process, so they cannot use the process-wide development override
+    /// in `cloud_address`; each state carries its own address instead.
     #[cfg(test)]
-    pub(crate) fn test_worker_url(&self, worker_url: &str) {
-        let mut cfg = self.get().unwrap().as_ref().clone();
-        cfg.worker_url = Some(worker_url.to_owned());
-        self.replace(cfg);
+    pub(crate) fn test_cloud_url(&self, url: &str) {
+        *self.test_cloud_url.write().unwrap() = Some(url.trim_end_matches('/').to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cloud_address(&self) -> Option<String> {
+        self.test_cloud_url.read().unwrap().clone()
     }
 }
 
@@ -166,16 +162,7 @@ fn config_apply(current: &Current, module: &str, view: &ConfigView) -> Result<()
 }
 
 fn parse_effective(value: &Value) -> Result<EngramConfig, (&'static str, String)> {
-    let worker_url = config::parse_worker_url(
-        value["workerUrl"]
-            .as_str()
-            .expect("schema-validated string"),
-    )
-    .map_err(|error| ("/workerUrl", reason(error)))?;
-    let restore_kinds = config::parse_restore_kinds(&value["restoreKinds"])
-        .map_err(|error| ("/restoreKinds", reason(error)))?;
     Ok(EngramConfig {
-        worker_url,
         metered_upload_optin: value["meteredUploadOptin"]
             .as_bool()
             .expect("schema-validated boolean"),
@@ -184,7 +171,6 @@ fn parse_effective(value: &Value) -> Result<EngramConfig, (&'static str, String)
             .map(config::parse_backup_hour)
             .transpose()
             .map_err(|error| ("/backupHour", reason(error)))?,
-        restore_kinds,
     })
 }
 
@@ -254,15 +240,15 @@ fn review(
         };
         let value = config::parse_jsonc(&bytes)
             .map_err(|error| vec![refusal("value_invalid", "", reason(error))])?;
+        // Startup conversion drops these from the user file; a file that
+        // still names one is refused with the reason, not as an unknown key.
         for (key, message) in [
             ("/jwtPath", JWT_REMOVED),
             ("/workspaceRoots", ROOTS_REMOVED),
-            ("/restoreKinds", OLD_MAP),
+            ("/restoreKinds", RESTORE_KINDS_REMOVED),
+            ("/workerUrl", WORKER_URL_REMOVED),
         ] {
-            if value
-                .pointer(key)
-                .is_some_and(|value| key != "/restoreKinds" || value.is_object())
-            {
+            if value.pointer(key).is_some() {
                 migration_refusals.push(refusal("value_invalid", key, message));
             }
         }

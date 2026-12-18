@@ -24,8 +24,6 @@ pub(crate) const GENERATION_RETIREMENT_BACKFILL_OP: &str = "engram.generation_re
 
 pub(crate) const RESTORE_RUN_OP: &str = "restore.run";
 
-pub(crate) const RESTORE_UNIT_OP: &str = "restore.unit";
-
 pub(crate) const RETENTION_SET_OP: &str = "engram.retention_set";
 pub(crate) const RETAINED_ENTRIES_OP: &str = "engram.retained_entries";
 pub(crate) const RELEASE_ENTRY_FLOORS_OP: &str = "engram.release_entry_floors";
@@ -462,6 +460,14 @@ pub(crate) async fn handle_management_request_from(
         }
     };
 
+    if let Some(error) = cloud_address_override_refusal(
+        &request.method,
+        &request.params,
+        cloud_address::REQUEST_OVERRIDE_ALLOWED,
+    ) {
+        return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
+    }
+
     let archive_ticket = request.method == archive::tickets::TICKET_OP;
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
@@ -763,6 +769,30 @@ pub(crate) async fn handle_management_request_from(
     send_route_result(writer, ver, channel, epoch, corr, result).await
 }
 
+/// The refusal for a request that names its own cloud Worker in a build that
+/// talks only to the built-in cloud address. Sending such a request to the
+/// built-in address instead would act on a different server than the caller
+/// named, so it is refused, naming the field.
+///
+/// `engram.recover` is exempt for now: a recovery request can still name its
+/// Worker.
+fn cloud_address_override_refusal(
+    method: &str,
+    params: &serde_json::Value,
+    allowed: bool,
+) -> Option<serde_json::Value> {
+    if allowed || method == RECOVER_OP || params.get("workerUrl").is_none() {
+        return None;
+    }
+    let mut error = serde_json::to_value(ErrorBody::new(
+        "invalid_request",
+        "workerUrl is not accepted: this build uses only the built-in cloud address",
+    ))
+    .expect("an error body serializes");
+    error["detail"] = json!({"field": "workerUrl"});
+    Some(error)
+}
+
 /// Every method `handle_management_request` serves. The manifest declares
 /// exactly these (a test holds the two together), and the unknown-method
 /// refusal lists them.
@@ -804,7 +834,6 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     EXPORT_GENERATION_OP,
     GENERATION_RETIREMENT_BACKFILL_OP,
     RESTORE_RUN_OP,
-    RESTORE_UNIT_OP,
     RETENTION_SET_OP,
     RETAINED_ENTRIES_OP,
     RELEASE_ENTRY_FLOORS_OP,
@@ -921,7 +950,6 @@ pub(crate) fn dispatch_management_op(
         EXPORT_GENERATION_OP => state.export_generation(params),
         GENERATION_RETIREMENT_BACKFILL_OP => state.generation_retirement_backfill(params),
         RESTORE_RUN_OP => state.restore_run(params),
-        RESTORE_UNIT_OP => state.restore_unit(params),
         RETENTION_SET_OP => state.retention_set(params),
         RETAINED_ENTRIES_OP => entry_floors::list(state, params),
         ENROLL_OP => state.enroll(params),
@@ -967,6 +995,27 @@ mod project_desktop_tests {
     use serde_json::Value;
     use subc_protocol::scope::{FederatedAttributes, RemoteClaim, ScopeAttributes, ScopeKind};
     use subc_protocol::Principal;
+
+    /// A release build refuses any request that names its own Worker, with
+    /// the field named; a development build lets it through so tests can
+    /// drive a local Worker.
+    #[test]
+    fn a_request_worker_address_is_refused_only_when_overrides_are_off() {
+        let named = json!({"workerUrl": "https://elsewhere.example", "generation": 1});
+        let refusal = cloud_address_override_refusal(RESTORE_RUN_OP, &named, false).unwrap();
+        assert_eq!(refusal["code"], "invalid_request");
+        assert_eq!(refusal["detail"], json!({"field": "workerUrl"}));
+        assert!(cloud_address_override_refusal(RESTORE_RUN_OP, &named, true).is_none());
+        assert!(
+            cloud_address_override_refusal(RESTORE_RUN_OP, &json!({"generation": 1}), false)
+                .is_none()
+        );
+        assert_eq!(
+            cloud_address::REQUEST_OVERRIDE_ALLOWED,
+            cfg!(debug_assertions),
+            "only development builds accept a request's own Worker"
+        );
+    }
 
     fn paired_bind(class: FederatedPeerClass, claim: Option<RemoteClaim>) -> Frame {
         let principal = Principal::Reserved {
