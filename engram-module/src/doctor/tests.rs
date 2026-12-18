@@ -43,7 +43,6 @@ impl Sandbox {
 fn room() -> disk::Space {
     disk::Space {
         available: 20 * 1024 * disk::MIB,
-        total: 40 * 1024 * disk::MIB,
     }
 }
 
@@ -197,19 +196,15 @@ fn doctor_reports_each_rejected_catalog_and_skips_an_enrolled_modules_copy() {
 }
 
 #[test]
-fn doctor_disk_low_uses_either_threshold_and_not_equality() {
+fn doctor_disk_low_uses_free_space_alone_and_not_equality() {
     let mut findings = Vec::new();
-    for (available, total, low) in [
-        (5, 100, false),
-        (4, 10, true),
-        (6, 121, true),
-        (6, 60, false),
-    ] {
+    // Free space alone decides: 151 GiB free on a 3.6 TiB disk is plenty,
+    // though only 4 % of it is free.
+    for (available, low) in [(10, false), (9, true), (151, false)] {
         findings.clear();
         disk::check_space(
             disk::Space {
                 available: available * 1024 * disk::MIB,
-                total: total * 1024 * disk::MIB,
             },
             &mut findings,
         )
@@ -335,10 +330,7 @@ fn doctor_compaction_disk_full_leaves_database_untouched() {
     fixtures::sparse_freelist(&db).unwrap();
     let before = fs::metadata(&db).unwrap();
     assert_eq!(
-        store::compact(&env.homes.data, |_| Ok(disk::Space {
-            available: 0,
-            total: 0
-        })),
+        store::compact(&env.homes.data, |_| Ok(disk::Space { available: 0 })),
         failed("disk_full")
     );
     assert_eq!(

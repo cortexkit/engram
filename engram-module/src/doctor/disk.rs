@@ -13,21 +13,21 @@ pub(super) const MIB: u64 = 1024 * 1024;
 
 pub(super) struct Space {
     pub available: u64,
-    pub total: u64,
 }
 
 pub(super) fn space(path: &Path) -> io::Result<Space> {
     let stats = fs4::statvfs(path)?;
     Ok(Space {
         available: stats.available_space(),
-        total: stats.total_space(),
     })
 }
 
+pub(super) const LOW_SPACE: u64 = 10 * 1024 * MIB;
+
 pub(super) fn check_space(space: Space, findings: &mut Vec<Finding>) -> Result<(), CheckError> {
-    if space.available < 5 * 1024 * MIB
-        || u128::from(space.available) * 20 < u128::from(space.total)
-    {
+    // A nightly backup stages up to about 10 GB before it uploads. A share of
+    // the disk is no guide: 4 % of a large disk still holds many backups.
+    if space.available < LOW_SPACE {
         findings.push(report(
             "disk.low",
             Severity::Warning,
