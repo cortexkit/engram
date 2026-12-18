@@ -1039,7 +1039,7 @@ mod tests {
     fn destructive_and_secret_bearing_requests_each_have_an_effect_summary() {
         let state = EngramState::default();
         let requests = valid_requests();
-        assert_eq!(requests.len(), 16);
+        assert_eq!(requests.len(), 15);
         let gated = requests
             .iter()
             .map(|(method, _)| *method)
