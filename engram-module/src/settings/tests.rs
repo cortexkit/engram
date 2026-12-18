@@ -48,11 +48,11 @@ async fn declaration_schema_and_sdk_wire_bytes() {
 }
 
 #[test]
-fn metered_upload_optin_is_declared_for_linux_and_windows_only() {
-    assert_eq!(
-        schema().normalized()["properties"]["meteredUploadOptin"]["x-ck-platforms"],
-        json!(["linux", "windows"])
-    );
+fn metered_upload_optin_has_no_platform_filter_and_defaults_off() {
+    let schema = schema();
+    let setting = &schema.normalized()["properties"]["meteredUploadOptin"];
+    assert_eq!(setting["default"], json!(false));
+    assert!(setting.get("x-ck-platforms").is_none());
 }
 
 #[test]

@@ -38,6 +38,8 @@ pub mod filetree_pack;
 #[cfg(feature = "client")]
 pub mod hub_cut;
 pub mod jwt;
+#[cfg(all(feature = "client", target_os = "macos"))]
+pub mod macos_network;
 #[cfg(feature = "client")]
 pub mod native_paths;
 #[cfg(feature = "capture-db")]

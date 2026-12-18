@@ -13,7 +13,7 @@ repository.workspace = true
 # client-side machinery. "client" gates everything that compresses or
 # touches disk (zstd), "capture-db" additionally links bundled SQLite.
 default = ["client", "capture-db"]
-client = ["dep:zstd", "dep:rmp-serde", "dep:cortexkit-lease", "dep:hpke", "dep:base64", "dep:rustix", "dep:windows"]
+client = ["dep:zstd", "dep:rmp-serde", "dep:cortexkit-lease", "dep:hpke", "dep:base64", "dep:rustix", "dep:windows", "dep:block2"]
 capture-db = ["client", "dep:rusqlite"]
 # Test-only hooks other crates' tests need (for example, sealing page-db slabs
 # Raw to reproduce heads written before slabs were compressed). Enabled only
@@ -48,6 +48,9 @@ cortexkit-lease = { version = "=0.1.11", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", optional = true, features = ["Networking_Connectivity", "Win32_System_WinRT"] }

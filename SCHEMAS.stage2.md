@@ -550,7 +550,7 @@ for its whole timeout, and a status read must not wait on one.
 
 | OS | `power.source` | `networkCost.source` |
 | --- | --- | --- |
-| macOS | `pmset` (unknown when it fails, times out or is unparsable) | `none` |
+| macOS | `pmset` (unknown when it fails, times out or is unparsable) | `Network.framework` (metered for an expensive path or Low Data Mode; unknown until a path is reported) |
 | Linux | `power_supply_class` (unknown when unreadable or empty) | `networkmanager` (unknown when busctl fails, or `Metered` is 0 or malformed) |
 | Windows | `GetSystemPowerStatus` (unknown on `ACLineStatus` 255 or an API failure) | `NetworkInformation` (metered for fixed or variable cost or roaming; unknown without an Internet profile or network-cost determination) |
 
