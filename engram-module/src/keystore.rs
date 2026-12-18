@@ -33,6 +33,8 @@ pub(crate) mod memory_vault;
 mod retry;
 mod roster_additions;
 mod state_file;
+pub(crate) use erasure::erasure_path;
+pub(crate) use state_file::SECRET_FIELDS;
 pub(crate) mod vault;
 
 use std::fs;

@@ -30,6 +30,7 @@ mod cloud;
 use cloud::object_read_metrics::ObjectReadCaller;
 mod config;
 mod cut_ops;
+mod doctor;
 mod entry_floors;
 mod export;
 mod fleet;
@@ -119,12 +120,17 @@ pub(crate) const READY_CORR: u64 = 2;
 
 pub(crate) const EGRESS_BUFFER: usize = 64;
 
-pub(crate) fn main() {
+pub(crate) fn main() -> std::process::ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some((command, doctor_args)) = args.split_first() {
+        if command == "doctor" {
+            return doctor::run(doctor_args);
+        }
+    }
     // `--help` and `-h` print the usage above and exit 0 before any store,
     // network or daemon contact, and an unknown option is refused by name
     // with exit 2. Both run before thread protection and the TLS provider
     // so help works on any machine that can execute the binary.
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if cli::wants_help(&args) {
         cli::print_usage();
         std::process::exit(0);
@@ -164,6 +170,7 @@ pub(crate) fn main() {
         eprintln!("ck-engram: {error}");
         std::process::exit(1);
     }
+    std::process::ExitCode::SUCCESS
 }
 
 fn real_main() -> Result<(), ModuleError> {
@@ -1459,6 +1466,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         provides: vec![
             // Backup and Restore is installed on this computer.
             "backup/v1".to_string(),
+            "doctor/v1".to_string(),
             BIND_NO_PROJECT_CAPABILITY.to_string(),
             "engram-hub-cuts/v1".to_string(),
             subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),

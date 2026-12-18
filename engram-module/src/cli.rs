@@ -13,6 +13,7 @@ use std::ffi::OsString;
 pub(crate) const USAGE: &str = "\
 ck-engram is the Backup and Restore module, started by the CortexKit daemon, not run by hand.
 Usage: ck-engram --subc <connection-file>
+       ck-engram doctor --help
 Options:
   --subc <connection-file>  Path to the daemon-supplied connection file (also spelled --subc=<connection-file>)
   --version                 Print the binary version and exit

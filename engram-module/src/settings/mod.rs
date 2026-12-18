@@ -212,6 +212,32 @@ fn config_review(module: &str, request: ConfigReviewRequest) -> ConfigReviewRepl
     }
 }
 
+/// Diagnose the user layer without performing the on-disk startup conversion.
+/// The returned pointer identifies a setting, never its value or a parse error.
+pub(crate) fn doctor_validate_user_file(bytes: &[u8], path: &str) -> Result<(), String> {
+    use subc_protocol::config::{ConfigLayer, ConfigLayerSnapshot};
+
+    let value = config::parse_jsonc(bytes).map_err(|_| String::new())?;
+    // Conversion validates the in-memory result against the managed schema
+    // and semantic validator before it returns any edits.
+    if migration::convert(&value).is_ok() {
+        return Ok(());
+    }
+    // The converter intentionally discards the reason on refusal; use the
+    // managed review to retain its setting pointer, not its diagnostic text.
+    let module = crate::DEFAULT_MODULE_ID;
+    let snapshot = ConfigLayerSnapshot::file(module, ConfigLayer::User, path, Some(bytes.to_vec()));
+    review(module, ConfigReviewRequest::new(0, vec![snapshot], None))
+        .map(|_| ())
+        .map_err(|errors| {
+            errors
+                .into_iter()
+                .flat_map(|error| error.paths)
+                .next()
+                .unwrap_or_default()
+        })
+}
+
 fn review(
     module: &str,
     request: ConfigReviewRequest,

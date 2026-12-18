@@ -32,7 +32,7 @@ pub(crate) fn erasure_failure(error: KeystoreError) -> (String, String) {
 
 impl KeystoreFile {
     fn erasure_path(&self) -> PathBuf {
-        self.path.with_extension("erasing.json")
+        erasure_path(&self.path)
     }
 
     pub(crate) fn erasure_pending(&self) -> Result<bool, KeystoreError> {
@@ -49,6 +49,10 @@ impl KeystoreFile {
         }
         Ok(())
     }
+}
+
+pub(crate) fn erasure_path(keystore_path: &Path) -> PathBuf {
+    keystore_path.with_extension("erasing.json")
 }
 
 impl CeremonyGuard {

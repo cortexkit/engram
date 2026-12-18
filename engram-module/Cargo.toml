@@ -8,6 +8,9 @@ repository.workspace = true
 # The test-only privacy trampoline is a second binary; `cargo run` means the module.
 default-run = "ck-engram"
 
+[features]
+doctor-conformance = []
+
 [[bin]]
 name = "ck-engram"
 path = "src/main.rs"
@@ -20,16 +23,24 @@ path = "tests/support/privacy_trampoline.rs"
 test = false
 bench = false
 
+[[test]]
+name = "doctor_conformance"
+required-features = ["doctor-conformance"]
+
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
+cortexkit-doctor = "=0.4.2"
+cortexkit-lease = "=0.1.11"
+cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
 reqwest = { workspace = true }
+rusqlite = { workspace = true }
 rustls = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
@@ -56,21 +67,17 @@ zeroize = { workspace = true, features = ["serde"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
-# Startup repair reapplies owner-only DACLs to existing engram-private files
-# with the shared primitive engram-core already uses for creation.
-[target.'cfg(windows)'.dependencies]
-cortexkit-lease = { version = "=0.1.11" }
-
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-lease = { version = "=0.1.11", features = ["test-support"] }
 
 [dev-dependencies]
+cortexkit-doctor-conformance = "=0.4.2"
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-store = { path = "../engram-store", features = ["test-sql-trace"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
 cortexkit-test-support = "0.1.14"
 hpke = { workspace = true }
 nkeys = "0.4.5"
-rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 subc-daemon = { workspace = true, features = ["test-support"] }
+tempfile = "3"
