@@ -6,6 +6,10 @@
 name = "engram-worker"
 main = "entrypoint.mjs"
 compatibility_date = "2026-07-01"
+# Backup and Restore's built-in cloud address. The workers.dev address stays on
+# until every computer runs a build that uses this one.
+workers_dev = true
+routes = [{ pattern = "backup.cortexkit.io", custom_domain = true }]
 
 [build]
 # `cargo metadata --locked` runs first because worker-build's cargo invocation
