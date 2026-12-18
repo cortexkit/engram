@@ -19,8 +19,7 @@
         "params": {
           "accountId": "11111111111111111111111111111111",
           "accountJwt": "<account JWT>",
-          "recoveryCode": "<legacy backup recovery code>",
-          "workerUrl": "https://backup.example.com"
+          "recoveryCode": "<legacy backup recovery code>"
         }
       }
     },

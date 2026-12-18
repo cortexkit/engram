@@ -460,11 +460,9 @@ pub(crate) async fn handle_management_request_from(
         }
     };
 
-    if let Some(error) = cloud_address_override_refusal(
-        &request.method,
-        &request.params,
-        cloud_address::REQUEST_OVERRIDE_ALLOWED,
-    ) {
+    if let Some(error) =
+        cloud_address_override_refusal(&request.params, cloud_address::REQUEST_OVERRIDE_ALLOWED)
+    {
         return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
     }
 
@@ -773,15 +771,11 @@ pub(crate) async fn handle_management_request_from(
 /// talks only to the built-in cloud address. Sending such a request to the
 /// built-in address instead would act on a different server than the caller
 /// named, so it is refused, naming the field.
-///
-/// `engram.recover` is exempt for now: a recovery request can still name its
-/// Worker.
 fn cloud_address_override_refusal(
-    method: &str,
     params: &serde_json::Value,
     allowed: bool,
 ) -> Option<serde_json::Value> {
-    if allowed || method == RECOVER_OP || params.get("workerUrl").is_none() {
+    if allowed || params.get("workerUrl").is_none() {
         return None;
     }
     let mut error = serde_json::to_value(ErrorBody::new(
@@ -1002,14 +996,14 @@ mod project_desktop_tests {
     #[test]
     fn a_request_worker_address_is_refused_only_when_overrides_are_off() {
         let named = json!({"workerUrl": "https://elsewhere.example", "generation": 1});
-        let refusal = cloud_address_override_refusal(RESTORE_RUN_OP, &named, false).unwrap();
+        let refusal = cloud_address_override_refusal(&named, false).unwrap();
         assert_eq!(refusal["code"], "invalid_request");
         assert_eq!(refusal["detail"], json!({"field": "workerUrl"}));
-        assert!(cloud_address_override_refusal(RESTORE_RUN_OP, &named, true).is_none());
-        assert!(
-            cloud_address_override_refusal(RESTORE_RUN_OP, &json!({"generation": 1}), false)
-                .is_none()
-        );
+        assert!(cloud_address_override_refusal(&named, true).is_none());
+        let recover = json!({"workerUrl": "https://elsewhere.example", "accountJwt": "token"});
+        let refusal = cloud_address_override_refusal(&recover, false).unwrap();
+        assert_eq!(refusal["detail"], json!({"field": "workerUrl"}));
+        assert!(cloud_address_override_refusal(&json!({"generation": 1}), false).is_none());
         assert_eq!(
             cloud_address::REQUEST_OVERRIDE_ALLOWED,
             cfg!(debug_assertions),

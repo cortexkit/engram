@@ -3,8 +3,8 @@
 [`samples.json`](samples.json) shows the request and reply bodies for
 `engram.recover`. Use an account JWT and either `derivedKey`, the unpadded
 base64url 32-byte key derived by the vault for `engram/recovery-copy/v1`
-(format 2), or `recoveryCode` for an unmoved account (format 1). If the
-request omits `workerUrl`, the daemon uses its managed Worker setting.
+(format 2), or `recoveryCode` for an unmoved account (format 1). Recovery uses
+the built-in cloud address; a request that names `workerUrl` is refused.
 
 The derived key in the sample is a synthetic test vector, not an account
 credential. Angle-bracket placeholders must be replaced with actual values.
