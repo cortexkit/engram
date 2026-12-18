@@ -168,6 +168,42 @@ fn repo_over_backup_limit_health_sentence_and_metrics() {
     assert_eq!(metrics["repoBackupSkips"][0]["carried"], false);
 }
 
+#[test]
+fn repo_root_unreadable_health_sentence_and_metrics() {
+    let checkout = std::path::PathBuf::from("/Users/example/Downloads");
+    let id = repos::entry_id(&checkout, "");
+    let reason = format!(
+        "Repository {} wasn't backed up because git rev-parse did not finish within 10 seconds",
+        checkout.display()
+    );
+    let mut snap = backed_up(60);
+    snap.repo_root_skips = vec![engram_store::GenerationCaptureSkip {
+        entry_id: id.clone(),
+        cause: engram_store::GenerationCaptureSkipCause::RepoRootUnreadable,
+        reason: reason.clone(),
+        repo_limit: None,
+    }];
+    assert_eq!(summary(&snap), format!("{reason}."));
+    snap.last_publish_unix = Some(session_wall_now_ms() / 1000);
+    snap.computed_at = Some(std::time::Instant::now());
+    let state = EngramState::default();
+    state.record_capture_failure_gate_evaluation(false);
+    *state.health_cache.write().unwrap() = snap;
+    let (health, detail, metrics, summary) = state.health_report_with_summary();
+    assert_eq!(health, HealthStatus::Degraded);
+    assert!(detail.contains(&reason));
+    assert_eq!(
+        assert_plain_health_summary(&summary),
+        REPO_ROOT_UNREADABLE_HEALTH_SUMMARY
+    );
+    assert_eq!(metrics["repoBackupSkips"][0]["entryId"], json!(id));
+    assert_eq!(
+        metrics["repoBackupSkips"][0]["cause"],
+        "repo_root_unreadable"
+    );
+    assert_eq!(metrics["repoBackupSkips"][0]["reason"], json!(reason));
+}
+
 fn absent_source(ever_captured: bool) -> AbsentPortableSourceMetric {
     AbsentPortableSourceMetric {
         entry_id: "alpha/data".into(),

@@ -11,9 +11,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Command, Stdio},
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 pub type RootReply = Result<Vec<PathBuf>, (Cause, String)>;
@@ -21,6 +23,8 @@ pub type RootReply = Result<Vec<PathBuf>, (Cause, String)>;
 // A dot names the bound folder itself, and cannot collide with a listed path:
 // the .engram parser rejects dot components.
 const WHOLE_FOLDER: &str = ".";
+const ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 // Only the fields engram acts on are read; every other key in Entorhinal's
 // reply is ignored, so a field it adds or drops elsewhere can't stop repo
@@ -138,6 +142,85 @@ enum PlainFolders {
     WholeFolder,
 }
 
+#[derive(Clone)]
+enum RootProbeSuccess {
+    Listed(Vec<(String, PathBuf)>),
+    NoList { is_git: bool },
+}
+
+#[derive(Clone)]
+struct RootProbeResult {
+    outcome: Result<RootProbeSuccess, (Cause, String)>,
+    skips: Vec<GenerationCaptureSkip>,
+    unlisted: bool,
+}
+
+impl RootProbeResult {
+    fn failure(cause: Cause, reason: String) -> Self {
+        Self {
+            outcome: Err((cause, reason)),
+            skips: Vec::new(),
+            unlisted: false,
+        }
+    }
+}
+
+struct RootProbeState {
+    step: String,
+    result: Option<RootProbeResult>,
+}
+
+struct RootProbe {
+    state: Mutex<RootProbeState>,
+    ready: Condvar,
+    deadline: Instant,
+    timeout: Duration,
+}
+
+impl RootProbe {
+    fn set_step(&self, step: impl Into<String>) {
+        self.state.lock().unwrap().step = step.into();
+    }
+
+    fn finish(&self, result: RootProbeResult) {
+        self.state.lock().unwrap().result = Some(result);
+        self.ready.notify_all();
+    }
+}
+
+// Capture, project runs and status all share this process-wide registry. A
+// thread stuck in a kernel filesystem call cannot be killed, so its root's
+// entry remains here until that thread returns and no caller can start a
+// second probe of the same root behind it.
+static ROOT_PROBES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<RootProbe>>>> =
+    OnceLock::new();
+
+fn root_probes() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<RootProbe>>> {
+    ROOT_PROBES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn probe_limit(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        let seconds = timeout.as_secs();
+        format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
+    } else {
+        format!("{} milliseconds", timeout.as_millis())
+    }
+}
+
+fn probe_timeout_reason(root: &Path, step: &str, timeout: Duration, in_flight: bool) -> String {
+    let suffix = if in_flight {
+        "; its earlier probe is still running"
+    } else {
+        ""
+    };
+    format!(
+        "Repository {} wasn't backed up because {step} did not finish within {}{suffix}",
+        root.display(),
+        probe_limit(timeout)
+    )
+}
+
 fn skip(skips: &mut Vec<GenerationCaptureSkip>, id: &str, cause: Cause, reason: impl Into<String>) {
     skips.push(GenerationCaptureSkip {
         repo_limit: None,
@@ -175,27 +258,89 @@ fn filetree_entry(entry_id: String, rel_path: PathBuf, root_index: usize) -> Pla
     }
 }
 
-fn git_program(root: &Path) -> PathBuf {
+fn git_program(_root: &Path) -> PathBuf {
     #[cfg(test)]
-    if let Some(program) = tests::fake_git_program(root) {
+    if let Some(program) = tests::fake_git_program(_root) {
         return program;
     }
     PathBuf::from("git")
 }
 
-fn git_check(root: &Path, args: &[&str]) -> Result<std::process::Output, (Cause, String)> {
-    Command::new(git_program(root))
+fn git_check(
+    root: &Path,
+    args: &[&str],
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<std::process::Output, (Cause, String)> {
+    let mut child = Command::new(git_program(root))
         .env_clear()
         .arg("-C")
         .arg(root)
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| {
             (
                 Cause::WorkspaceUnreadable,
                 format!("git {}: {error}", args[0]),
             )
-        })
+        })?;
+    let step = format!("git {}", args[0]);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                // The discovery caller may already have returned at the
+                // deadline. This worker kills only the process spawned above
+                // and still waits to reap it before reporting the timeout.
+                let kill_error = child.kill().err();
+                let reap_error = child.wait().err();
+                let mut reason = probe_timeout_reason(root, &step, timeout, false);
+                if let Some(error) = kill_error {
+                    reason.push_str(&format!("; killing Git also failed: {error}"));
+                }
+                if let Some(error) = reap_error {
+                    reason.push_str(&format!("; reaping Git also failed: {error}"));
+                }
+                return Err((Cause::RepoRootUnreadable, reason));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err((
+                    Cause::WorkspaceUnreadable,
+                    format!("{step}: waiting for Git: {error}"),
+                ));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(GIT_POLL_INTERVAL.min(remaining));
+    };
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_end(&mut stdout).map_err(|error| {
+            (
+                Cause::WorkspaceUnreadable,
+                format!("{step}: reading Git output: {error}"),
+            )
+        })?;
+    }
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_end(&mut stderr).map_err(|error| {
+            (
+                Cause::WorkspaceUnreadable,
+                format!("{step}: reading Git error output: {error}"),
+            )
+        })?;
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // Check ancestors as well as the leaf: an ordinary-looking checkout below a
@@ -236,6 +381,229 @@ pub fn discover_for_project(result: RootReply) -> Discovery {
     discover_with(result, PlainFolders::WholeFolder)
 }
 
+fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
+    let mut skips = Vec::new();
+    let mut unlisted = false;
+    let outcome = (|| -> Result<RootProbeSuccess, (Cause, String)> {
+        probe.set_step("checking the root folder");
+        #[cfg(test)]
+        tests::before_filesystem_probe(root);
+        match path_metadata(root)? {
+            Some(meta) if meta.is_dir() => {}
+            None => {
+                return Err((
+                    Cause::RepoRootMissing,
+                    "registered checkout is absent; previous backups remain recoverable".into(),
+                ));
+            }
+            _ => {
+                return Err((
+                    Cause::WorkspaceUnavailable,
+                    "registered root is not a directory".into(),
+                ));
+            }
+        }
+        probe.set_step("git rev-parse");
+        let git = git_check(
+            root,
+            &["rev-parse", "--is-inside-work-tree"],
+            probe.deadline,
+            probe.timeout,
+        )?;
+        let is_git = git.status.success();
+        // A failed probe is only evidence of a plain folder if Git says it
+        // did not find a repository. For example, an ownership or access
+        // refusal must not turn a tracked-list checkout into a full backup.
+        if !is_git && !git.stderr.starts_with(b"fatal: not a git repository") {
+            return Err((
+                Cause::WorkspaceUnreadable,
+                format!(
+                    "checking Git checkout: {}",
+                    String::from_utf8_lossy(&git.stderr).trim()
+                ),
+            ));
+        }
+        let include = root.join(".engram");
+        probe.set_step("checking .engram");
+        let Some(meta) = path_metadata(&include)? else {
+            return Ok(RootProbeSuccess::NoList { is_git });
+        };
+        if !meta.is_file() {
+            return Err((
+                Cause::RepoInvalidInclude,
+                ".engram must be a regular file".into(),
+            ));
+        }
+        if is_git {
+            probe.set_step("git ls-files");
+            if !git_check(
+                root,
+                &["ls-files", "--error-unmatch", "--", ".engram"],
+                probe.deadline,
+                probe.timeout,
+            )?
+            .status
+            .success()
+            {
+                unlisted = true;
+                return Err((
+                    Cause::RepoUntrackedInclude,
+                    ".engram must be tracked in git".into(),
+                ));
+            }
+        }
+        probe.set_step("reading .engram");
+        let text = fs::read_to_string(include)
+            .map_err(|e| (Cause::WorkspaceUnreadable, format!("reading .engram: {e}")))?;
+        let includes = engram_core::repo_backup::parse(&text).map_err(|e| {
+            (
+                Cause::RepoInvalidInclude,
+                format!("{}: line {}", e.reason.as_str(), e.line),
+            )
+        })?;
+        let mut entries = Vec::new();
+        for include in includes {
+            let Some(relative) = engram_core::native_paths::protocol_path(Path::new(&include.path))
+            else {
+                skip(
+                    &mut skips,
+                    &entry_id(root, &include.path),
+                    Cause::UnrepresentableItemPath,
+                    format!("line {}: repo path is not representable", include.line),
+                );
+                continue;
+            };
+            let mut entry_id = entry_id(root, &relative);
+            probe.set_step("checking a listed .engram path");
+            let Some(meta) = path_metadata(&root.join(&relative))? else {
+                skip(
+                    &mut skips,
+                    &entry_id,
+                    Cause::RepoPathMissing,
+                    format!("line {}: listed path is absent", include.line),
+                );
+                continue;
+            };
+            if (!meta.is_dir() && !meta.is_file()) || (include.directory && !meta.is_dir()) {
+                return Err((
+                    Cause::RepoInvalidInclude,
+                    format!("line {}: repo_path_type_refused", include.line),
+                ));
+            }
+            if meta.is_file() {
+                entry_id = file_entry_id(root, &relative);
+            }
+            // Duplicate or nested declarations would install overlapping
+            // targets independently, so collapse them to the enclosing tree.
+            if entries.iter().any(|(_, rel_path): &(String, PathBuf)| {
+                Path::new(&include.path).starts_with(rel_path)
+            }) {
+                continue;
+            }
+            entries.retain(|(_, rel_path)| !rel_path.starts_with(&include.path));
+            entries.push((entry_id, relative.into()));
+        }
+        Ok(RootProbeSuccess::Listed(entries))
+    })();
+    RootProbeResult {
+        outcome,
+        skips,
+        unlisted,
+    }
+}
+
+fn configured_probe_timeout(_root: &Path) -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = tests::test_probe_timeout(_root) {
+        return timeout;
+    }
+    ROOT_PROBE_TIMEOUT
+}
+
+fn start_root_probe(root: &Path) -> Arc<RootProbe> {
+    let mut probes = root_probes().lock().unwrap();
+    if let Some(probe) = probes.get(root) {
+        return Arc::clone(probe);
+    }
+    let timeout = configured_probe_timeout(root);
+    let probe = Arc::new(RootProbe {
+        state: Mutex::new(RootProbeState {
+            step: "starting the root probe".into(),
+            result: None,
+        }),
+        ready: Condvar::new(),
+        deadline: Instant::now() + timeout,
+        timeout,
+    });
+    probes.insert(root.to_path_buf(), Arc::clone(&probe));
+    drop(probes);
+
+    let worker_probe = Arc::clone(&probe);
+    let worker_root = root.to_path_buf();
+    if let Err(error) = std::thread::Builder::new()
+        .name("engram-repo-probe".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                probe_root(&worker_root, &worker_probe)
+            }))
+            .unwrap_or_else(|_| {
+                RootProbeResult::failure(
+                    Cause::RepoRootUnreadable,
+                    format!(
+                        "Repository {} wasn't backed up because its probe stopped unexpectedly",
+                        worker_root.display()
+                    ),
+                )
+            });
+            worker_probe.finish(result);
+            #[cfg(test)]
+            tests::probe_finished(&worker_root);
+        })
+    {
+        probe.finish(RootProbeResult::failure(
+            Cause::RepoRootUnreadable,
+            format!(
+                "Repository {} wasn't backed up because starting its probe failed: {error}",
+                root.display()
+            ),
+        ));
+    }
+    probe
+}
+
+fn wait_root_probe(root: &Path, probe: &Arc<RootProbe>) -> RootProbeResult {
+    let mut state = probe.state.lock().unwrap();
+    let result = loop {
+        if let Some(result) = &state.result {
+            break result.clone();
+        }
+        let now = Instant::now();
+        if now >= probe.deadline {
+            return RootProbeResult::failure(
+                Cause::RepoRootUnreadable,
+                probe_timeout_reason(root, &state.step, probe.timeout, true),
+            );
+        }
+        let (next, _) = probe
+            .ready
+            .wait_timeout(state, probe.deadline.saturating_duration_since(now))
+            .unwrap();
+        state = next;
+    };
+    drop(state);
+
+    // A completed result is shared with callers already waiting on this slot.
+    // Removing it lets the next discovery take a fresh look at the root.
+    let mut probes = root_probes().lock().unwrap();
+    if probes
+        .get(root)
+        .is_some_and(|current| Arc::ptr_eq(current, probe))
+    {
+        probes.remove(root);
+    }
+    result
+}
+
 fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
     let mut discovery = Discovery {
         roots: Vec::new(),
@@ -256,129 +624,51 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
             return discovery;
         }
     };
-    for (index, root) in discovery.roots.iter().enumerate() {
-        let id = entry_id(root, "");
-        let planned = (|| -> Result<Vec<PlannedEntry>, (Cause, String)> {
-            match path_metadata(root)? {
-                Some(meta) if meta.is_dir() => {}
-                None => {
-                    return Err((
-                        Cause::RepoRootMissing,
-                        "registered checkout is absent; previous backups remain recoverable".into(),
-                    ))
-                }
-                _ => {
-                    return Err((
-                        Cause::WorkspaceUnavailable,
-                        "registered root is not a directory".into(),
-                    ))
-                }
+
+    // Start every root before waiting for any one of them. One privacy prompt
+    // therefore cannot delay the first probe of every later healthy root, and
+    // a discovery pass waits about one root bound rather than the sum of all
+    // stuck roots' bounds.
+    let probes = discovery
+        .roots
+        .iter()
+        .map(|root| (root.clone(), start_root_probe(root)))
+        .collect::<Vec<_>>();
+    for (index, (root, probe)) in probes.into_iter().enumerate() {
+        let result = wait_root_probe(&root, &probe);
+        discovery.skips.extend(result.skips);
+        if result.unlisted {
+            discovery.unlisted_roots.push(root.clone());
+        }
+        match result.outcome {
+            Ok(RootProbeSuccess::Listed(entries)) => {
+                discovery.plan.include.extend(
+                    entries
+                        .into_iter()
+                        .map(|(id, relative)| filetree_entry(id, relative, index)),
+                );
             }
-            let git = git_check(root, &["rev-parse", "--is-inside-work-tree"])?;
-            let is_git = git.status.success();
-            // A failed probe is only evidence of a plain folder if Git says it
-            // did not find a repository. For example, an ownership or access
-            // refusal must not turn a tracked-list checkout into a full backup.
-            if !is_git && !git.stderr.starts_with(b"fatal: not a git repository") {
-                return Err((
-                    Cause::WorkspaceUnreadable,
-                    format!(
-                        "checking Git checkout: {}",
-                        String::from_utf8_lossy(&git.stderr).trim()
-                    ),
-                ));
-            }
-            let include = root.join(".engram");
-            let Some(meta) = path_metadata(&include)? else {
+            Ok(RootProbeSuccess::NoList { is_git }) => {
                 if is_git || plain_folders == PlainFolders::Unlisted {
-                    discovery.unlisted_roots.push(root.clone());
-                    return Ok(Vec::new());
-                }
-                if root.parent().is_none() {
-                    return Err((
+                    discovery.unlisted_roots.push(root);
+                } else if root.parent().is_none() {
+                    skip(
+                        &mut discovery.skips,
+                        &entry_id(&root, ""),
                         Cause::WorkspaceUnavailable,
-                        "repo_filesystem_root_refused: a filesystem root cannot be backed up as a whole folder".into(),
+                        "repo_filesystem_root_refused: a filesystem root cannot be backed up as a whole folder",
+                    );
+                } else {
+                    discovery.plan.include.push(filetree_entry(
+                        entry_id(&root, WHOLE_FOLDER),
+                        PathBuf::new(),
+                        index,
                     ));
                 }
-                return Ok(vec![filetree_entry(
-                    entry_id(root, WHOLE_FOLDER),
-                    PathBuf::new(),
-                    index,
-                )]);
-            };
-            if !meta.is_file() {
-                return Err((
-                    Cause::RepoInvalidInclude,
-                    ".engram must be a regular file".into(),
-                ));
             }
-            if is_git
-                && !git_check(root, &["ls-files", "--error-unmatch", "--", ".engram"])?
-                    .status
-                    .success()
-            {
-                discovery.unlisted_roots.push(root.clone());
-                return Err((
-                    Cause::RepoUntrackedInclude,
-                    ".engram must be tracked in git".into(),
-                ));
+            Err((cause, reason)) => {
+                skip(&mut discovery.skips, &entry_id(&root, ""), cause, reason);
             }
-            let text = fs::read_to_string(include)
-                .map_err(|e| (Cause::WorkspaceUnreadable, format!("reading .engram: {e}")))?;
-            let includes = engram_core::repo_backup::parse(&text).map_err(|e| {
-                (
-                    Cause::RepoInvalidInclude,
-                    format!("{}: line {}", e.reason.as_str(), e.line),
-                )
-            })?;
-            let mut entries = Vec::new();
-            for include in includes {
-                let Some(relative) =
-                    engram_core::native_paths::protocol_path(Path::new(&include.path))
-                else {
-                    skip(
-                        &mut discovery.skips,
-                        &entry_id(root, &include.path),
-                        Cause::UnrepresentableItemPath,
-                        format!("line {}: repo path is not representable", include.line),
-                    );
-                    continue;
-                };
-                let mut entry_id = entry_id(root, &relative);
-                let Some(meta) = path_metadata(&root.join(&relative))? else {
-                    skip(
-                        &mut discovery.skips,
-                        &entry_id,
-                        Cause::RepoPathMissing,
-                        format!("line {}: listed path is absent", include.line),
-                    );
-                    continue;
-                };
-                if (!meta.is_dir() && !meta.is_file()) || (include.directory && !meta.is_dir()) {
-                    return Err((
-                        Cause::RepoInvalidInclude,
-                        format!("line {}: repo_path_type_refused", include.line),
-                    ));
-                }
-                if meta.is_file() {
-                    entry_id = file_entry_id(root, &relative);
-                }
-                // Duplicate or nested declarations would install overlapping
-                // targets independently, so collapse them to the enclosing tree.
-                if entries
-                    .iter()
-                    .any(|e: &PlannedEntry| Path::new(&include.path).starts_with(&e.rel_path))
-                {
-                    continue;
-                }
-                entries.retain(|e: &PlannedEntry| !e.rel_path.starts_with(&include.path));
-                entries.push(filetree_entry(entry_id, relative.into(), index));
-            }
-            Ok(entries)
-        })();
-        match planned {
-            Ok(entries) => discovery.plan.include.extend(entries),
-            Err((cause, reason)) => skip(&mut discovery.skips, &id, cause, reason),
         }
     }
     discovery
@@ -445,6 +735,20 @@ pub(crate) mod tests {
     struct TestRootConfig {
         fake_git: Option<PathBuf>,
         timeout: Option<Duration>,
+        block: Option<Arc<TestBlock>>,
+    }
+
+    #[derive(Default)]
+    struct TestBlockState {
+        released: bool,
+        finished: bool,
+    }
+
+    #[derive(Default)]
+    struct TestBlock {
+        state: Mutex<TestBlockState>,
+        changed: Condvar,
+        starts: std::sync::atomic::AtomicUsize,
     }
 
     static TEST_ROOTS: OnceLock<Mutex<std::collections::HashMap<PathBuf, TestRootConfig>>> =
@@ -462,13 +766,41 @@ pub(crate) mod tests {
             .and_then(|config| config.fake_git.clone())
     }
 
-    #[allow(dead_code)]
     pub(super) fn test_probe_timeout(root: &Path) -> Option<Duration> {
         test_roots()
             .lock()
             .unwrap()
             .get(root)
             .and_then(|config| config.timeout)
+    }
+
+    fn test_block(root: &Path) -> Option<Arc<TestBlock>> {
+        test_roots()
+            .lock()
+            .unwrap()
+            .get(root)
+            .and_then(|config| config.block.clone())
+    }
+
+    pub(super) fn before_filesystem_probe(root: &Path) {
+        let Some(block) = test_block(root) else {
+            return;
+        };
+        block
+            .starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut state = block.state.lock().unwrap();
+        while !state.released {
+            state = block.changed.wait(state).unwrap();
+        }
+    }
+
+    pub(super) fn probe_finished(root: &Path) {
+        let Some(block) = test_block(root) else {
+            return;
+        };
+        block.state.lock().unwrap().finished = true;
+        block.changed.notify_all();
     }
 
     pub(crate) struct FakeGitGuard {
@@ -491,10 +823,60 @@ pub(crate) mod tests {
             TestRootConfig {
                 fake_git: Some(program),
                 timeout: Some(timeout),
+                block: None,
             },
         );
         FakeGitGuard {
             root: root.to_path_buf(),
+        }
+    }
+
+    pub(crate) struct FilesystemBlockGuard {
+        root: PathBuf,
+        block: Arc<TestBlock>,
+    }
+
+    impl FilesystemBlockGuard {
+        pub(crate) fn starts(&self) -> usize {
+            self.block.starts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for FilesystemBlockGuard {
+        fn drop(&mut self) {
+            {
+                let mut state = self.block.state.lock().unwrap();
+                state.released = true;
+                self.block.changed.notify_all();
+            }
+            if self.starts() != 0 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut state = self.block.state.lock().unwrap();
+                while !state.finished {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "test root probe did not finish");
+                    let (next, _) = self.block.changed.wait_timeout(state, remaining).unwrap();
+                    state = next;
+                }
+            }
+            root_probes().lock().unwrap().remove(&self.root);
+            test_roots().lock().unwrap().remove(&self.root);
+        }
+    }
+
+    fn install_filesystem_block(root: &Path, timeout: Duration) -> FilesystemBlockGuard {
+        let block = Arc::new(TestBlock::default());
+        test_roots().lock().unwrap().insert(
+            root.to_path_buf(),
+            TestRootConfig {
+                fake_git: None,
+                timeout: Some(timeout),
+                block: Some(Arc::clone(&block)),
+            },
+        );
+        FilesystemBlockGuard {
+            root: root.to_path_buf(),
+            block,
         }
     }
 
@@ -893,6 +1275,52 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(ids, vec![file_entry_id(&listed, "keep")]);
         assert_eq!(found.unlisted_roots, vec![plain]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn stuck_filesystem_probe_is_shared_without_starting_a_second_thread() {
+        let base = temp();
+        let stuck = base.join("stuck-filesystem");
+        let healthy = base.join("healthy");
+        fs::create_dir_all(&stuck).unwrap();
+        init_repo(&healthy, "docs/\n");
+        fs::create_dir_all(healthy.join("docs")).unwrap();
+        fs::write(healthy.join("docs/note"), b"captured").unwrap();
+        let block = install_filesystem_block(&stuck, Duration::from_millis(150));
+
+        let started = Instant::now();
+        let first = discover(Ok(vec![stuck.clone(), healthy.clone()]));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let started = Instant::now();
+        let second = discover(Ok(vec![stuck.clone(), healthy.clone()]));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        assert_eq!(
+            block.starts(),
+            1,
+            "both calls must share the stuck root's existing probe"
+        );
+        for found in [&first, &second] {
+            let skip = found
+                .skips
+                .iter()
+                .find(|skip| skip.cause == Cause::RepoRootUnreadable)
+                .expect("the stuck root has a named skip");
+            assert_eq!(skip.entry_id, entry_id(&stuck, ""));
+            assert!(skip.reason.contains(&stuck.to_string_lossy().to_string()));
+            assert!(skip.reason.contains("checking the root folder"));
+            assert!(skip.reason.contains("earlier probe is still running"));
+            assert!(
+                found
+                    .plan
+                    .include
+                    .iter()
+                    .any(|entry| entry.entry_id == entry_id(&healthy, "docs")),
+                "the readable root remains in both plans"
+            );
+        }
+        drop(block);
         fs::remove_dir_all(base).unwrap();
     }
 
