@@ -746,6 +746,24 @@ pub(super) async fn tick(
         };
         match result {
             Err(Stop::Failure(failure)) => {
+                // The refusal reaches Entorhinal through cut.status; log it too so
+                // a stopped move can be diagnosed on this computer. Codes and
+                // details here are engram's own, never key material.
+                eprintln!(
+                    "engram: hub cut {} takeover {} ({}){}",
+                    crate::hex16(&id),
+                    if failure.retryable() {
+                        "retrying"
+                    } else {
+                        "failed"
+                    },
+                    failure.code,
+                    failure
+                        .detail
+                        .as_ref()
+                        .map(|detail| format!(": {detail}"))
+                        .unwrap_or_default(),
+                );
                 if let Err(error) = store.fail_hub_takeover(id, &failure) {
                     // A full database may not even have room for the failure status.
                     if let Some(index) = failure.index {
