@@ -803,16 +803,19 @@ pub(crate) mod tests {
         block.changed.notify_all();
     }
 
+    #[cfg(unix)]
     pub(crate) struct FakeGitGuard {
         root: PathBuf,
     }
 
+    #[cfg(unix)]
     impl Drop for FakeGitGuard {
         fn drop(&mut self) {
             test_roots().lock().unwrap().remove(&self.root);
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn install_fake_git(
         root: &Path,
         program: PathBuf,
