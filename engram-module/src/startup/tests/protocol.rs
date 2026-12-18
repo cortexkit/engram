@@ -55,6 +55,7 @@ fn manifest_declares_exact_capabilities() {
         manifest["capabilities"]["provides"],
         json!([
             "backup/v1",
+            "doctor/v1",
             BIND_NO_PROJECT_CAPABILITY,
             "engram-hub-cuts/v1",
             "operator-app/v1",
