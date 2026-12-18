@@ -314,6 +314,128 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
     drop(worker);
 }
 
+#[cfg(unix)]
+#[test]
+fn repo_discovery_timeout_bounds_capture_and_status_and_preserves_other_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let state = Arc::new(state);
+    let stuck = repos::tests::unlinked_dir(&data_home).join("stuck-checkout");
+    let healthy = repos::tests::unlinked_dir(&data_home).join("healthy-checkout");
+    std::fs::create_dir_all(&stuck).unwrap();
+    repos::tests::init_repo(&healthy, "docs/\n");
+    std::fs::create_dir_all(healthy.join("docs")).unwrap();
+    std::fs::write(healthy.join("docs/note"), b"still captured").unwrap();
+
+    let calls = data_home.join("fake-git-calls");
+    let fake_git = data_home.join("fake-git");
+    std::fs::write(
+        &fake_git,
+        format!("#!/bin/sh\necho $$ >> {}\nexec sleep 30\n", calls.display()),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&fake_git).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&fake_git, permissions).unwrap();
+    let _fake = repos::tests::install_fake_git(&stuck, fake_git, Duration::from_millis(150));
+    register_test_roots(&state, vec![stuck.clone(), healthy.clone()]);
+
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let capture_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let reply = capture_state.backup_run_management(&json!({"captureOnly": true}));
+        let _ = reply_tx.send((started.elapsed(), reply));
+    });
+    let (capture_elapsed, run) = reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("an unreadable bound root must not block capture");
+    let run = run.expect("the healthy root must still be captured");
+    assert!(
+        capture_elapsed < Duration::from_secs(5),
+        "capture exceeded the test's discovery bound"
+    );
+    let journal = run_journal(&state, &run);
+    assert!(
+        journal
+            .entries
+            .contains_key(&repos::entry_id(&healthy, "docs")),
+        "the readable checkout was captured"
+    );
+    assert!(
+        journal.entries.keys().all(|id| !id.starts_with(&format!(
+            "repo/{}",
+            crate::hex_bytes(stuck.to_string_lossy().as_bytes())
+        ))),
+        "the timed-out checkout was not captured"
+    );
+    let generation = state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(Some(run["generation"].as_u64().unwrap()))
+        .unwrap()
+        .unwrap();
+    let capture_skip = generation
+        .capture_skips
+        .as_deref()
+        .unwrap()
+        .iter()
+        .find(|skip| skip.cause.as_str() == "repo_root_unreadable")
+        .expect("capture records the timed-out root");
+    assert_eq!(capture_skip.entry_id, repos::entry_id(&stuck, ""));
+    assert!(capture_skip
+        .reason
+        .contains(&stuck.to_string_lossy().to_string()));
+    assert!(capture_skip.reason.contains("git rev-parse"));
+
+    let pid = std::fs::read_to_string(&calls)
+        .expect("the fake Git child started")
+        .lines()
+        .next()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the timed-out Git child was killed and reaped");
+
+    let started = Instant::now();
+    let status = state.status(&json!({}));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "an unreadable bound root must not block backup.status"
+    );
+    let status_skip = status["repoBackup"]["skips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skip| skip["cause"] == "repo_root_unreadable")
+        .expect("status uses the same bounded discovery");
+    assert_eq!(status_skip["entryId"], json!(repos::entry_id(&stuck, "")));
+    assert!(status_skip["reason"]
+        .as_str()
+        .unwrap()
+        .contains("git rev-parse"));
+    assert!(status["repoBackup"]["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|repo| repo["checkout"] == json!(healthy.to_string_lossy())));
+
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
 #[test]
 fn manifest_limit_without_repos_still_refuses_oversized_modules() {
     let _kdf_slot = crate::test_support::kdf();

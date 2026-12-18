@@ -175,8 +175,16 @@ fn filetree_entry(entry_id: String, rel_path: PathBuf, root_index: usize) -> Pla
     }
 }
 
+fn git_program(root: &Path) -> PathBuf {
+    #[cfg(test)]
+    if let Some(program) = tests::fake_git_program(root) {
+        return program;
+    }
+    PathBuf::from("git")
+}
+
 fn git_check(root: &Path, args: &[&str]) -> Result<std::process::Output, (Cause, String)> {
-    Command::new("git")
+    Command::new(git_program(root))
         .env_clear()
         .arg("-C")
         .arg(root)
@@ -431,6 +439,64 @@ pub fn original_target(id: &str, roots: &[PathBuf]) -> Result<PathBuf, (String, 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct TestRootConfig {
+        fake_git: Option<PathBuf>,
+        timeout: Option<Duration>,
+    }
+
+    static TEST_ROOTS: OnceLock<Mutex<std::collections::HashMap<PathBuf, TestRootConfig>>> =
+        OnceLock::new();
+
+    fn test_roots() -> &'static Mutex<std::collections::HashMap<PathBuf, TestRootConfig>> {
+        TEST_ROOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    pub(super) fn fake_git_program(root: &Path) -> Option<PathBuf> {
+        test_roots()
+            .lock()
+            .unwrap()
+            .get(root)
+            .and_then(|config| config.fake_git.clone())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn test_probe_timeout(root: &Path) -> Option<Duration> {
+        test_roots()
+            .lock()
+            .unwrap()
+            .get(root)
+            .and_then(|config| config.timeout)
+    }
+
+    pub(crate) struct FakeGitGuard {
+        root: PathBuf,
+    }
+
+    impl Drop for FakeGitGuard {
+        fn drop(&mut self) {
+            test_roots().lock().unwrap().remove(&self.root);
+        }
+    }
+
+    pub(crate) fn install_fake_git(
+        root: &Path,
+        program: PathBuf,
+        timeout: Duration,
+    ) -> FakeGitGuard {
+        test_roots().lock().unwrap().insert(
+            root.to_path_buf(),
+            TestRootConfig {
+                fake_git: Some(program),
+                timeout: Some(timeout),
+            },
+        );
+        FakeGitGuard {
+            root: root.to_path_buf(),
+        }
+    }
 
     pub(crate) fn init_repo(root: &Path, list: &str) {
         fs::create_dir_all(root).unwrap();
