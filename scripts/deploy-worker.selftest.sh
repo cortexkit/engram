@@ -109,7 +109,7 @@ STUB
 cat > "$stub_dir/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${!#}" != 'https://old-cloud.example/health' ]]; then
+if [[ "${!#}" != 'https://backup.cortexkit.io/health' ]]; then
   printf 'unexpected curl invocation: %s\n' "$*" >&2
   exit 97
 fi

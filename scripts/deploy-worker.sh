@@ -142,7 +142,7 @@ if [[ ! "$new_version" =~ ^[[:alnum:]_-]+$ ]]; then
   refuse 'Wrangler deploy did not report a valid new version id'
 fi
 
-health_url='https://old-cloud.example/health'
+health_url='https://backup.cortexkit.io/health'
 if health_code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
   --connect-timeout 10 --max-time 30 "$health_url")" && [[ "$health_code" == '200' ]]; then
   health_result='HTTP 200'
