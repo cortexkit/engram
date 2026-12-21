@@ -1,10 +1,14 @@
-# Plain session-door samples
+# Session-door samples
 
 Each JSON file contains the request and unmodified reply bodies recorded from
 the real daemon's `session-door`, called as the attested `reserved:basal`
-module on a computer without cloud backup. No request has a `cutId`. The test
-admits two records, `abc` and `defg`, at offsets 0 and 3, making the durable
-end 7. Offsets and limits count bytes; payloads are lowercase hexadecimal.
+module. Offsets and limits count bytes; payloads are lowercase hexadecimal.
+
+## Reads and retention without a cut
+
+These requests omit `cutId` and run on a computer without cloud backup. The
+test admits two records, `abc` and `defg`, at offsets 0 and 3, making the
+durable end 7.
 
 | File | Recorded behavior |
 | --- | --- |
@@ -27,6 +31,23 @@ end 7. Offsets and limits count bytes; payloads are lowercase hexadecimal.
 Checkpoint and trim cannot establish a floor without cloud backup on this
 computer. The below-floor examples instead follow `session.discard`; they do
 not demonstrate a cloud-confirmed trim.
+
+## Cut-bound reads
+
+Each request calls `session.read {sessionRef, fromOffset, limit, cutId}`. Stop
+and Retry follow the [stream method refusals in the session writer contract](../../SESSION_WRITER_CONTRACT.md#stream-method-refusals).
+
+| File | Recorded behavior | Next |
+| --- | --- | --- |
+| `read-cut-takeover-closed.json` | `cut_takeover_closed`: the receiver's takeover failed permanently before importing the stream. | Stop |
+| `read-cut-digest-mismatch.json` | `cut_digest_mismatch`: a source record disagrees with the verified index for the frozen range. | Stop |
+| `read-cut-import-pending.json` | `cut_import_pending`: the receiver has not imported the stream and takeover can still complete. | Retry |
+| `read-cut-not-published.json` | `cut_not_published`: the cut ID is unknown. | Stop |
+| `read-cut-item-missing.json` | `cut_item_missing`: the cut is readable but has no item for this session and caller's stream. | Stop |
+| `read-cut-range-not-local.json` | `cut_range_not_local`: the source history is missing from both the WAL and eligible cloud history. | Stop |
+| `read-cut-page.json` | A successful page with `digest`, `floor` and `midstate`. | — |
+
+## Regenerating the samples
 
 The contract test compares the full set of regenerated requests and replies
 against these files. To inspect regenerated values without overwriting them:
