@@ -1,7 +1,3 @@
 {
-  // Workers may run builds and tests on the remote build servers, one command
-  // at a time with `runon: "linux"` (or "windows", "macos").
-  "remote_exec": {
-    "enabled": true
-  }
+  // Remote Builds is inherited from the Everywhere settings.
 }
