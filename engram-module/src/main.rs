@@ -21,6 +21,7 @@
 mod approval;
 mod archive;
 mod backup_app;
+mod backup_enable;
 use backup_app::project_files;
 mod backup_wipe;
 mod capture_hold;

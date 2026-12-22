@@ -1,0 +1,189 @@
+//! Account-token requests identify the daemon as Engram, never as the app that asked for setup.
+
+#![allow(dead_code)]
+
+use std::{path::Path, time::Duration};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use subc_client_rs::{CallError, CallOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+pub(super) const CONFIRM_FOR: Duration = Duration::from_secs(290);
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const REGISTRATION_GRACE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+pub(super) enum Audience {
+    Read,
+    Enable,
+}
+
+impl Audience {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "cortexkit-account:backup-read",
+            Self::Enable => "cortexkit-account:backup-enable",
+        }
+    }
+}
+
+pub(super) struct AccountToken {
+    pub(super) jwt: Zeroizing<String>,
+    pub(super) expires_at_ms: u64,
+    pub(super) account_id: [u8; 16],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Error {
+    Unavailable,
+    Cancelled,
+    TimedOut,
+    Registering,
+    UpdateRequired,
+    Refused {
+        code: String,
+        reason: Option<String>,
+        retry_after_ms: Option<u64>,
+    },
+}
+
+pub(super) async fn account_token(
+    path: &Path,
+    audience: Audience,
+    started_at: Instant,
+    cancel: &CancellationToken,
+) -> Result<AccountToken, Error> {
+    let consumer = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::Cancelled),
+        connected = crate::hub_keys::connect_claimed(path) => connected.map_err(|_| Error::Unavailable)?,
+    };
+    let result = read_token(&consumer, audience, started_at, cancel).await;
+    // This consumer owns only the token route. Closing it also withdraws the
+    // question if no reply has arrived, without touching other vault calls.
+    consumer.close().await;
+    result
+}
+
+async fn read_token(
+    consumer: &SubcConsumer,
+    audience: Audience,
+    started_at: Instant,
+    cancel: &CancellationToken,
+) -> Result<AccountToken, Error> {
+    let timeout = match audience {
+        Audience::Read => READ_TIMEOUT,
+        Audience::Enable => CONFIRM_FOR,
+    };
+    let call = consumer.call(
+        RouteTarget::ManagementSurface {
+            module_id: "claustrum".into(),
+        },
+        BindIdentity::new("engram-backup-enable", "claustrum"),
+        request_body(audience),
+        // The local timer owns the deadline so it can also close the route.
+        CallOptions {
+            timeout: timeout + Duration::from_secs(1),
+            ..Default::default()
+        },
+    );
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::Cancelled),
+        () = tokio::time::sleep(timeout) => match audience {
+            Audience::Read => Err(Error::Unavailable),
+            Audience::Enable => Err(Error::TimedOut),
+        },
+        reply = call => match reply {
+            Ok(body) => decode(&Zeroizing::new(body), audience, started_at.elapsed()),
+            Err(CallError::Module(error)) => Err(refusal(&error.code, error.detail.as_ref(), started_at.elapsed())),
+            Err(_) => Err(Error::Unavailable),
+        }
+    }
+}
+
+fn request_body(audience: Audience) -> Vec<u8> {
+    json!({"method": "credential.account_token", "params": {"audience": audience.as_str()}})
+        .to_string()
+        .into_bytes()
+}
+
+#[derive(Deserialize)]
+struct Reply<'a> {
+    #[serde(borrow)]
+    result: ReplyResult<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+#[serde(bound(deserialize = "'de: 'a"))]
+enum ReplyResult<'a> {
+    Refused { error: Refusal<'a> },
+    Token(WireToken<'a>),
+}
+
+#[derive(Deserialize)]
+struct Refusal<'a> {
+    code: &'a str,
+    #[serde(flatten)]
+    details: Value,
+}
+
+#[derive(Deserialize)]
+struct WireToken<'a> {
+    jwt: &'a str,
+    expires_at_ms: u64,
+    audience: &'a str,
+    account: &'a str,
+}
+
+fn decode(body: &[u8], audience: Audience, since_start: Duration) -> Result<AccountToken, Error> {
+    let reply: Reply<'_> = serde_json::from_slice(body).map_err(|_| Error::Unavailable)?;
+    match reply.result {
+        ReplyResult::Refused { error } => {
+            Err(refusal(error.code, Some(&error.details), since_start))
+        }
+        ReplyResult::Token(wire) if wire.audience == audience.as_str() && !wire.jwt.is_empty() => {
+            let account_id = engram_core::ulid::decode(wire.account).ok_or(Error::Unavailable)?;
+            Ok(AccountToken {
+                jwt: Zeroizing::new(wire.jwt.to_owned()),
+                expires_at_ms: wire.expires_at_ms,
+                account_id,
+            })
+        }
+        ReplyResult::Token(_) => Err(Error::Unavailable),
+    }
+}
+
+fn refusal(code: &str, detail: Option<&Value>, since_start: Duration) -> Error {
+    match code {
+        "not_found" if since_start < REGISTRATION_GRACE => Error::Registering,
+        "not_found" | "unknown_method" => Error::UpdateRequired,
+        code => Error::Refused {
+            code: code.to_owned(),
+            reason: detail
+                .and_then(|v| v.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            retry_after_ms: detail
+                .and_then(|v| v.get("retry_after_ms"))
+                .and_then(Value::as_u64),
+        },
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_token() -> AccountToken {
+    AccountToken {
+        jwt: Zeroizing::new("fixture.read.token".into()),
+        expires_at_ms: u64::MAX,
+        account_id: [2; 16],
+    }
+}
+
+#[cfg(test)]
+mod tests;
