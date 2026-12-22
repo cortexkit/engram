@@ -25,3 +25,4 @@ engram-worker/build/
 
 # Wrangler writes the Cloudflare account id and owner email here.
 .wrangler/
+__pycache__/
