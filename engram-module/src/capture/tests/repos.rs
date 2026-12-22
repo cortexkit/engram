@@ -145,15 +145,18 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
         return;
     };
     let repo_ids = add_manifest_pressure_repos(&path, &state);
+    // Staged first and published below: the comparison with the reference
+    // writer needs every staged object, and publishing deletes the data ones.
+    let mut stage_only = params.clone();
+    stage_only["stageOnly"] = json!(true);
     let run = state
         .backup_run_inner_with_manifest_limit(
-            &params,
+            &stage_only,
             &mut None,
             SMALL_MANIFEST_LIMIT,
             engram_store::CaptureCaller::Management,
         )
         .expect("pieced root stays under a small limit with all entries kept");
-    assert_eq!(run["published"], true);
     assert_eq!(run["entries"], 3);
     let journal = run_journal(&state, &run);
     let mut expected_ids = vec!["configs/tree".to_string()];
@@ -165,21 +168,8 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
     );
     assert!(journal.filetree.contains_key("configs/tree"));
     let store = state.store.as_ref().unwrap();
-    let row = store
-        .generation(Some(run["generation"].as_u64().unwrap()))
-        .unwrap()
-        .unwrap();
-    assert!(row.published);
-    assert_eq!(row.entry_count, 3);
-    let skips = row.capture_skips.as_ref().unwrap();
-    assert!(
-        skips
-            .iter()
-            .all(|skip| skip.cause.as_str() != "manifest_upload_limit"),
-        "pieced capture drops nothing, so no manifest_upload_limit skip is recorded"
-    );
-    let status = state.status(&json!({}));
-    assert_eq!(status["repoBackup"]["skips"].as_array().unwrap().len(), 0);
+    let generation = run["generation"].as_u64();
+    let row = store.generation(generation).unwrap().unwrap();
     let ks = state.enrollment().unwrap();
     let dir = state
         .keystore
@@ -208,6 +198,19 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
     entry_ids.sort();
     assert_eq!(entry_ids, expected_ids);
     assert_finalization_bytes_match_legacy(&state, &row, &journal, &entries, &wire, &dir);
+    assert_eq!(state.backup_publish(&params).unwrap()["published"], true);
+    let row = store.generation(generation).unwrap().unwrap();
+    assert!(row.published);
+    assert_eq!(row.entry_count, 3);
+    let skips = row.capture_skips.as_ref().unwrap();
+    assert!(
+        skips
+            .iter()
+            .all(|skip| skip.cause.as_str() != "manifest_upload_limit"),
+        "pieced capture drops nothing, so no manifest_upload_limit skip is recorded"
+    );
+    let status = state.status(&json!({}));
+    assert_eq!(status["repoBackup"]["skips"].as_array().unwrap().len(), 0);
     let _commit = staged_manifest_commit(&state, &row);
     let split = engram_core::publish::journal_to_entries(
         &journal,
