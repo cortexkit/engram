@@ -47,6 +47,9 @@ pub(super) struct WaitingFor {
     name: String,
 }
 
+// Saved in the request-key ledger, so an update can meet one written by an older
+// version. A new field needs a default, or that attempt could neither go on nor
+// make room for another one.
 #[derive(Serialize, Deserialize)]
 struct Attempt {
     key: String,
@@ -576,19 +579,19 @@ async fn step(
                 .computers
                 .into_iter()
                 .find(|row| row.machine_id == attempt.computer),
-            Err(_) => return Ok(away(state, attempt)),
+            Err(_) => return Ok(keep_waiting(state, attempt, false)),
         };
         let Some(computer) = computer else {
             return Ok(Some(needs_approval("not_paired")));
         };
         if computer.pairing_unknown() {
-            return Ok(away(state, attempt));
+            return Ok(keep_waiting(state, attempt, false));
         }
         if let Err((code, _)) = computer.require_pairing() {
             return Ok(if code == "not_paired" {
                 Some(needs_approval("not_paired"))
             } else {
-                away(state, attempt)
+                keep_waiting(state, attempt, false)
             });
         }
         if attempt.name.is_none() {
@@ -678,7 +681,7 @@ async fn step(
                 "not_enrolled" => Some(needs_approval("interrupted")),
                 "update_required" => Some(needs_approval("update_required")),
                 "account_mismatch" | "invalid_request" => Some(needs_approval("internal")),
-                _ => away(state, attempt),
+                code => keep_waiting(state, attempt, code == "fed_peer_away"),
             })
         }
     };
@@ -742,7 +745,7 @@ async fn step(
                 Err(_) => Ok(None),
             }
         }
-        _ => Ok(away(state, attempt)),
+        _ => Ok(keep_waiting(state, attempt, false)),
     }
 }
 
@@ -750,11 +753,14 @@ fn internal() -> Refusal {
     Refusal::new("internal", "Backup join could not read its saved request")
 }
 
-fn away(state: &EngramState, attempt: &Attempt) -> Option<Setup> {
+/// Try again later, until the attempt's time is up. `away` only when Connected
+/// Devices says that the other computer isn't there: a slow or unclear answer
+/// must not send the person to a computer that is on.
+fn keep_waiting(state: &EngramState, attempt: &Attempt, away: bool) -> Option<Setup> {
     if attempt.expired() {
         return Some(needs_approval("timed_out"));
     }
-    state.backup_setup.transition(attempt.progress(true));
+    state.backup_setup.transition(attempt.progress(away));
     None
 }
 
