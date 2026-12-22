@@ -522,6 +522,38 @@ fn a_renewal_that_could_not_follow_the_rotation_stays_due_until_the_daily_check(
     a.clear();
 }
 
+/// The process stops right after it recorded the rotation, before the renewal
+/// that has to follow it could start.
+#[test]
+fn a_crash_right_after_the_rotation_leaves_its_renewal_due() {
+    let _kdf = kdf();
+    let a = Account::interrupted_removal();
+    let params = a.params(&a.victim);
+    keystore::crash_at(keystore::CrashPoint::CeremonyState);
+    let stopped = with_vault(2, || a.remove(&params)).unwrap_err();
+    assert!(stopped.1.contains("injected crash"), "{stopped:?}");
+    let a = a.restart();
+    assert_eq!(a.load().bmks.len(), 2, "the rotation is recorded");
+    assert_eq!((a.sent(is_rotation), a.sent(is_renewal)), (2, 0));
+    assert_eq!(a.copy_key(), [1; 16]);
+    assert_eq!(a.health(), Some(RecoveryHealth::Due), "before any check");
+
+    // The check asks nobody.
+    a.daily_check(2).unwrap();
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert_eq!(a.health(), None);
+
+    // The removal itself still has to be closed here. That sends nothing new.
+    assert_eq!(
+        with_vault(2, || a.remove(&params)).unwrap()["complete"],
+        true
+    );
+    assert_eq!((a.sent(is_rotation), a.sent(is_renewal)), (2, 1));
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert_eq!(a.health(), None);
+    a.clear();
+}
+
 #[test]
 fn a_pending_removal_is_refused_while_this_computer_has_an_outdated_recovery_key() {
     let _kdf = kdf();

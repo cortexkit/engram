@@ -568,6 +568,7 @@ pub(crate) enum CrashPoint {
     MigrationStrip,
     InstallPut,
     CeremonyPut,
+    CeremonyState,
     EraseCeremony,
     EraseKeys,
     RemoveFile,
@@ -1332,6 +1333,7 @@ impl KeystoreFile {
         }
         if state_changed {
             self.write_state(&state)?;
+            crash_point(CrashPoint::CeremonyState)?;
         }
         Ok(())
     }
