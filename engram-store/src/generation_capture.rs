@@ -1,7 +1,7 @@
 use super::{
     decode_generation, invalid_fold_data, sql_u64, ChunkPolicy, EngramStore, EngramStoreError,
     GenerationCaptureSkip, GenerationClosureAccounting, GenerationReservation, GenerationRow,
-    GENERATION_COLUMNS,
+    Migration, GENERATION_COLUMNS,
 };
 use rusqlite::{params, OptionalExtension};
 
@@ -28,6 +28,13 @@ impl GenerationTrigger {
         }
     }
 }
+
+/// Rows written before this column count as full. An older binary ignores the
+/// column, so what it writes afterwards counts as full too.
+pub(super) const SCOPE_MIGRATION: Migration = Migration {
+    version: 82,
+    statements: "ALTER TABLE generations ADD COLUMN full_backup INTEGER NOT NULL DEFAULT 1 CHECK(full_backup IN (0,1));",
+};
 
 /// How much of this computer the capture behind a generation covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,24 +148,37 @@ impl EngramStore {
         self.with_conn_fenced(|conn| {
             let seq = sql_u64(device_seq)?;
             let trigger = trigger.map(GenerationTrigger::as_str);
-            let (column, value) = if trigger.is_some() { (", trigger", ", ?16") } else { ("", "") };
+            // Name the newer columns only when they differ from their default.
+            let mut columns = String::new();
+            let mut value_slots = String::new();
+            if trigger.is_some() {
+                columns += ", trigger";
+                value_slots += ", ?16";
+            }
+            if scope == GenerationScope::Partial {
+                columns += ", full_backup";
+                value_slots += ", 0";
+            }
             let chunk_policy = chunk_policy.as_str();
             let entry_count = sql_u64(entry_count)?;
             let staged_bytes = sql_u64(staged_bytes)?;
-            let values = params![seq, pub_id, commit_hash, manifest_object_id, key_epoch,
+            let mut row = params![seq, pub_id, commit_hash, manifest_object_id, key_epoch,
                 chunk_policy, entry_count, staged_bytes, capture_skips_json,
                 generation_closure_objects, closure_entries_json, reused_objects, new_objects,
-                new_bytes, entry_new_json, trigger];
+                new_bytes, entry_new_json].to_vec();
+            if trigger.is_some() {
+                row.push(&trigger);
+            }
             conn.execute(
                 &format!(
                     "INSERT INTO generations
                      (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                       entry_count, staged_bytes, published, created_at, capture_skips_json,
                       generation_closure_objects, generation_closure_entries_json, reused_objects,
-                      new_objects, new_bytes, generation_entry_new_json{column})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11, ?12, ?13, ?14, ?15{value})"
+                      new_objects, new_bytes, generation_entry_new_json{columns})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11, ?12, ?13, ?14, ?15{value_slots})"
                 ),
-                &values[..15 + usize::from(trigger.is_some())],
+                row.as_slice(),
             )?;
             if scope == GenerationScope::Partial {
                 // Only a full capture reads every module's catalog, so only one
@@ -192,7 +212,7 @@ impl EngramStore {
                     params![sql_u64(seq)?],
                     |row| {
                         let trigger = row
-                            .get::<_, Option<String>>(19)?
+                            .get::<_, Option<String>>(20)?
                             .as_deref()
                             .map(GenerationTrigger::parse)
                             .transpose()?;
@@ -202,5 +222,183 @@ impl EngramStore {
                 .optional()
             })
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        tests::{descriptor_at, store, store_dir},
+        MIGRATIONS,
+    };
+
+    fn capture(store: &EngramStore, byte: u8, scope: GenerationScope, created_at: u64) -> u64 {
+        let seq = store
+            .record_generation_with_trigger(
+                store.reserve_generation().unwrap(),
+                [byte; 16],
+                [byte; 32],
+                [byte; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                50,
+                &[],
+                None,
+                Some(GenerationTrigger::Manual),
+                scope,
+            )
+            .unwrap();
+        store
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "UPDATE generations SET created_at=?1 WHERE device_seq=?2",
+                    params![sql_u64(created_at)?, sql_u64(seq)?],
+                )
+            })
+            .unwrap();
+        seq
+    }
+
+    fn published_at(store: &EngramStore, seq: u64, at: u64) {
+        store.complete_publication(seq, 0, 0, seq, [1; 16]).unwrap();
+        store
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "UPDATE generations SET published_at=?1 WHERE device_seq=?2",
+                    params![sql_u64(at)?, sql_u64(seq)?],
+                )
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn schedule_and_freshness_use_the_newest_full_backup() {
+        let (_dir, store) = store();
+        assert_eq!(store.latest_full_capture_unix().unwrap(), 0);
+        capture(&store, 1, GenerationScope::Partial, 50);
+        published_at(&store, 1, 60);
+        assert_eq!(store.latest_full_capture_unix().unwrap(), 0);
+        assert_eq!(store.generation_stats().unwrap().last_publish_unix, None);
+        assert_eq!(store.newest_full_generation().unwrap(), None);
+
+        capture(&store, 2, GenerationScope::Full, 100);
+        published_at(&store, 2, 110);
+        capture(&store, 3, GenerationScope::Partial, 200);
+        published_at(&store, 3, 210);
+        assert_eq!(store.latest_full_capture_unix().unwrap(), 100);
+        let stats = store.generation_stats().unwrap();
+        assert_eq!(stats.last_publish_unix, Some(110));
+        assert_eq!(
+            stats.last_published,
+            Some(3),
+            "the cloud head is the newest generation of either kind"
+        );
+        let full = store.newest_full_generation().unwrap().unwrap();
+        assert!(full.full_backup && full.device_seq == 2);
+        assert!(!store.generation(Some(3)).unwrap().unwrap().full_backup);
+    }
+
+    #[test]
+    fn a_partial_backup_settles_neither_a_rejection_nor_a_failure_streak() {
+        let (_dir, store) = store();
+        let active = || {
+            store
+                .descriptor_rejection_status()
+                .unwrap()
+                .unwrap()
+                .active()
+        };
+        let streak = || {
+            store
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures
+        };
+        store
+            .record_descriptor_rejection(&[("broken".into(), "bad json".into())])
+            .unwrap();
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                None,
+                None,
+                None,
+                crate::CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        for byte in 1..=2 {
+            let seq = capture(&store, byte, GenerationScope::Partial, 10);
+            published_at(&store, seq, 10);
+            assert!(active(), "partial backup {seq} read no other catalog");
+            assert_eq!(streak(), 1);
+        }
+        let seq = capture(&store, 3, GenerationScope::Full, 20);
+        assert!(!active());
+        published_at(&store, seq, 20);
+        assert_eq!(streak(), 0);
+        // A rejection that was already settled stays settled.
+        capture(&store, 4, GenerationScope::Partial, 30);
+        assert!(!active());
+    }
+
+    #[test]
+    fn older_rows_count_as_full_and_an_older_reader_still_works() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        let previous_chain = &MIGRATIONS[..MIGRATIONS
+            .iter()
+            .position(|m| m.version == SCOPE_MIGRATION.version)
+            .unwrap()];
+        // The columns and values an older binary inserts and reads.
+        let insert = |store: &EngramStore, byte: u8| {
+            store
+                .with_conn_fenced(|conn| {
+                    conn.execute(
+                        "INSERT INTO generations (pub_id,commit_hash,manifest_object_id,key_epoch,
+                         chunk_policy,entry_count,staged_bytes,published,created_at,trigger)
+                         VALUES (?1,?2,?1,0,'cdc',1,50,0,?3,'manual')",
+                        params![[byte; 16], [byte; 32], i64::from(byte)],
+                    )
+                })
+                .unwrap();
+        };
+        let old = EngramStore::open_with_chain(&descriptor, previous_chain).unwrap();
+        insert(&old, 1);
+        drop(old);
+
+        let current = EngramStore::open(&descriptor).unwrap();
+        assert!(current.generation(Some(1)).unwrap().unwrap().full_backup);
+        // The raw insert took number 1 without reserving it.
+        current.reserve_generation().unwrap();
+        assert_eq!(capture(&current, 2, GenerationScope::Partial, 2), 2);
+        assert_eq!(current.latest_full_capture_unix().unwrap(), 1);
+        let head = current.schema_head().unwrap();
+        drop(current);
+
+        let old = EngramStore::open_with_chain(&descriptor, previous_chain).unwrap();
+        assert_eq!(old.schema_head().unwrap(), head, "opening never downgrades");
+        let rows: Vec<(i64, i64, String)> = old
+            .inner
+            .with_conn(|conn| {
+                conn.prepare("SELECT device_seq,created_at,trigger FROM generations ORDER BY 1")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(rows, [(1, 1, "manual".into()), (2, 2, "manual".into())]);
+        insert(&old, 3);
+        drop(old);
+
+        let current = EngramStore::open(&descriptor).unwrap();
+        assert!(
+            current.generation(Some(3)).unwrap().unwrap().full_backup,
+            "an older binary cannot mark what it captured"
+        );
+        assert!(!current.generation(Some(2)).unwrap().unwrap().full_backup);
+        drop(current);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

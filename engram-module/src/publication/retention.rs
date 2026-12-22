@@ -110,9 +110,8 @@ impl EngramState {
             if !Self::generation_is_stale(journal.as_ref(), newest_published.as_ref()) {
                 continue;
             }
-            if self.superseded_only_by_a_partial_backup(
+            if Self::superseded_only_by_a_partial_backup(
                 store,
-                &ks,
                 generation,
                 newest_published.as_ref(),
             ) {

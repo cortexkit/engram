@@ -82,6 +82,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
         state.backup_run_management(&params).unwrap()["published"],
         true
     );
+    crate::test_support::count_generations_as_full(&state);
     enroll_peer(&worker, &state);
     let ks = state.enrollment().unwrap();
     let own = crate::hex16(&ks.device_pseudonym);

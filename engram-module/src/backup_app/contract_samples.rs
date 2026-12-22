@@ -1001,6 +1001,7 @@ fn backup_app_contract_samples_match_production_replies() {
         state.backup_run_management(&params).unwrap()["published"],
         true
     );
+    test_support::count_generations_as_full(&state);
     let first = state
         .store
         .as_ref()
@@ -1065,6 +1066,7 @@ fn backup_app_contract_samples_match_production_replies() {
         route.state.backup_run_management(&params).unwrap()["published"],
         true
     );
+    test_support::count_generations_as_full(&route.state);
     let head = route
         .state
         .store
@@ -1120,6 +1122,7 @@ fn recovery_move_reply(
         state.backup_run_management(&params).unwrap()["published"],
         true
     );
+    test_support::count_generations_as_full(&state);
     state
         .keystore
         .as_ref()

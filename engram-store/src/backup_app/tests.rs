@@ -95,7 +95,20 @@ fn schema_76_seed_survives_upgrade_and_legacy_reopen() {
     let previous = EngramStore::open_with_chain(&original_descriptor, previous_chain).unwrap();
     assert_eq!(previous.schema_head().unwrap(), 76);
     assert_eq!(capture(&previous, 1, None), 1);
-    let first = previous.generation(Some(1)).unwrap().unwrap();
+    // That schema has no column saying what a generation covered.
+    let first = previous
+        .inner
+        .with_conn(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {} FROM generations WHERE device_seq=1",
+                    crate::GENERATION_COLUMNS.replace("full_backup", "1")
+                ),
+                [],
+                crate::decode_generation,
+            )
+        })
+        .unwrap();
     drop(previous);
 
     let source = Connection::open(original.join("store.db")).unwrap();

@@ -1,5 +1,4 @@
 use super::project::ProjectCapture;
-use crate::publication::waiting::PARTIAL_JOURNAL;
 use crate::*;
 use engram_store::{BackupRunTrigger, CaptureCaller, GenerationScope, GenerationTrigger};
 
@@ -978,11 +977,7 @@ impl EngramState {
         // module-prefixed by the descriptor convention). The combined
         // journal is re-written last, making it the resume authority.
         let mut journal = engram_core::staging::Journal {
-            module_id: match scope {
-                GenerationScope::Full => "fleet",
-                GenerationScope::Partial => PARTIAL_JOURNAL,
-            }
-            .to_string(),
+            module_id: "fleet".to_string(),
             ..Default::default()
         };
         for (entry_id, reason) in absent_settings {
@@ -2067,6 +2062,7 @@ impl EngramState {
             new_objects: Some(total_new_objects),
             new_bytes: Some(total_new_bytes),
             entry_new: Some(entry_new),
+            full_backup: scope == GenerationScope::Full,
         };
         // Publishing is the longest phase and the one an operator is most
         // likely to mistake for a stall: the upload sidecar advances but the

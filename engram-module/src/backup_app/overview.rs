@@ -89,7 +89,7 @@ impl EngramState {
             .last_publish_unix
             .map(|unix| unix.saturating_mul(1000));
         let last_capture_at = store
-            .latest_capture_unix()
+            .latest_full_capture_unix()
             .map_err(crate::store_error)?
             .saturating_mul(1000);
         let backup_hour = self.settings.get().ok().and_then(|cfg| cfg.backup_hour);

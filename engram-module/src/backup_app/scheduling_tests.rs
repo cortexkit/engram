@@ -431,6 +431,7 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
     release_upload.send(()).unwrap();
     let reply = capture.join().unwrap().unwrap();
     assert_eq!(reply["published"], true);
+    count_generations_as_full(&state);
     assert_eq!(
         state.status(&json!({}))["progress"],
         json!({"phase":"idle"})

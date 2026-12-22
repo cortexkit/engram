@@ -663,15 +663,18 @@ action result.
   `backing_up` while a capture or upload runs (including a manual one while
   paused); `failing` for a degraded backup check; `out_of_credit` for a prepaid
   account that ran out of credit; `paused` for an active local pause;
-  `behind` when no backup has published in the last 36 hours; otherwise
+  `behind` when no full backup has published in the last 36 hours; otherwise
   `up_to_date`. `failing` has `code` and `sentence` from backup health, while
   `paused` has `code: "paused"` and a plain pause sentence. `out_of_credit` has
   `code: "out_of_credit"` and a notice (not a health error) with the deletion
   date in local time. If the cloud has already deleted the backups, the notice
   gives the deletion date until this computer next publishes successfully.
   `paused: {until?}`
-  can also accompany other states. `lastBackupAt` is the latest local
-  publication, if any. `nextBackupAt` is the projected next capture and is
+  can also accompany other states. `lastBackupAt` is this computer's latest
+  published full backup, if any. A full backup covers every module and every
+  listed project folder; a project backup or a one-module `backup.run` is not
+  one and moves neither time. `nextBackupAt` is the projected next full
+  capture and is
   omitted while paused, out of credit, or failing. `usedBytes`, `limitBytes` and `fullBy` are
   available only after a successful cloud usage read for this account, and
   `fullBy` only when the forecast can compute it. A usage reading less than
@@ -729,7 +732,11 @@ action result.
    expired sign-in codes remain; at or above the cutoff, the backlog has
    drained. The member is `null` when the table is empty, the Worker does not
    report it, or `gc` is unknown. The additions do not change legacy `enrolled`,
-   `skippedEntries`, `lastVerify`, `capturedUnix`, or `lastPublishUnix`.
+   `skippedEntries`, `lastVerify`, or `capturedUnix`. `staleness`,
+   `lastPublishUnix`, `publishAgeSeconds` and `publishStaleness` describe the
+   latest full backup, as do `absentPortableSources` and
+   `refusedTableExclusions`. `lastGeneration` is the newest published restore
+   point, full or partial.
 
 ### Restore points and computers
 
@@ -791,7 +798,9 @@ action result.
   without those being deleted or about to expire. It always comes from the
   cloud read, for this computer too. Unknown summaries are
   omitted. For a known summary, `state` is `up_to_date` if the last backup
-  is under 36 hours old, otherwise `behind` (including no backup).
+  is under 36 hours old, otherwise `behind` (including no backup). For this
+  computer, `lastBackupAt` and `state` count only full backups. The cloud does
+  not record which backups are full, so another computer's row counts any.
 
 ### Backing up a project's folders now
 
@@ -820,7 +829,9 @@ its name is `null` if unknown. Counts describe the files captured now and
 their original byte lengths. Skip paths name the declared capture path; the
 reason identifies skipped descendants when applicable. Repeating a recorded
 `requestKey` with the same parameters returns the same outcome, including the
-original generation. Different parameters refuse `request_key_reused`.
+original generation. Different parameters refuse `request_key_reused`. A
+project backup does not count as the nightly backup: it does not move the
+schedule, and it clears no warning that a full backup raised.
 
 | Refusal | Meaning |
 | --- | --- |

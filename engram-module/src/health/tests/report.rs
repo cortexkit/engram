@@ -131,7 +131,7 @@ fn a_newer_capture_with_corrected_time_stops_catchup() {
     .unwrap();
     let store = state.store.as_ref().unwrap();
     let scheduler_would_capture = || {
-        let last = store.latest_capture_unix().unwrap() * 1000;
+        let last = store.latest_full_capture_unix().unwrap() * 1000;
         let inputs = engram_core::scheduler::SchedulerInputs {
             now_ms: u64::try_from(unix_now_secs()).unwrap() * 1000,
             last_full_capture_ms: last,
@@ -153,6 +153,7 @@ fn a_newer_capture_with_corrected_time_stops_catchup() {
         }))
         .unwrap();
     assert!(reply["generation"].as_u64().unwrap() > first.device_seq);
+    count_generations_as_full(&state);
     assert!(
         !scheduler_would_capture(),
         "a completed catch-up must supersede the future-dated row"

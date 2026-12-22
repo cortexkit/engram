@@ -105,6 +105,7 @@ fn saturation_status_renders_insufficient_data_as_unknown_not_zero() {
         new_objects: None,
         new_bytes: None,
         entry_new: None,
+        full_backup: true,
     }];
     assert_eq!(
         saturation_status(&rows, false, None, None),

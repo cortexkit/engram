@@ -135,7 +135,7 @@ fn decode_entry_references(bytes: Vec<u8>) -> Result<BTreeMap<String, u64>, rusq
 // Payload pruning must not rewind either the allocator or the admission head.
 const SESSION_WAL_HEAD_SQL: &str = "SELECT MAX(COALESCE((SELECT MAX(seq) FROM session_wal_records WHERE session_ref=?1),0),COALESCE((SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1),0),COALESCE((SELECT floor FROM session_sequence_floors WHERE session_ref=?1),0))";
 
-const GENERATION_COLUMNS: &str = "device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at, published, generation_closure_objects, generation_closure_entries_json, reused_objects, new_objects, new_bytes, generation_entry_new_json";
+const GENERATION_COLUMNS: &str = "device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at, published, generation_closure_objects, generation_closure_entries_json, reused_objects, new_objects, new_bytes, generation_entry_new_json, full_backup";
 
 fn decode_generation(r: &rusqlite::Row<'_>) -> Result<GenerationRow, rusqlite::Error> {
     Ok(GenerationRow {
@@ -167,6 +167,7 @@ fn decode_generation(r: &rusqlite::Row<'_>) -> Result<GenerationRow, rusqlite::E
             .get::<_, Option<Vec<u8>>>(18)?
             .map(decode_generation_entry_new)
             .transpose()?,
+        full_backup: r.get(19)?,
     })
 }
 
@@ -1380,6 +1381,7 @@ const MIGRATIONS: &[Migration] = &[
     backup_wipe::CREDIT_WIPE_MIGRATION,
     revoke_journal::RECOVERY_SEAL_MIGRATION,
     project_files::MIGRATION,
+    generation_capture::SCOPE_MIGRATION,
 ];
 
 mod backup_wipe;
@@ -1996,6 +1998,8 @@ pub struct GenerationRow {
     /// Per-entry breakdown of fresh objects and ciphertext bytes.
     /// `None` means the generation predates this measurement.
     pub entry_new: Option<BTreeMap<String, GenerationEntryNew>>,
+    /// Whether the capture covered the whole fleet ([`GenerationScope::Full`]).
+    pub full_backup: bool,
 }
 
 /// Durable identity of a generation whose ledger row was retired.
@@ -2026,9 +2030,10 @@ pub struct GenerationStats {
     pub staged: u64,
     pub staged_unpublished: u64,
     pub last_published: Option<u64>,
-    /// Unix seconds of the most recent completed publication. `None` means no
-    /// generation has ever reached the cloud — an honest absence, distinct
-    /// from a publish long ago.
+    /// Unix seconds of the most recent completed publication of a full backup.
+    /// Freshness is judged by this, and a partial backup says nothing about
+    /// the rest of the computer. `None` means no full backup has ever reached
+    /// the cloud — an honest absence, distinct from a publish long ago.
     pub last_publish_unix: Option<u64>,
 }
 
@@ -3035,7 +3040,7 @@ impl EngramStore {
                 COALESCE((SELECT staged FROM generation_status_counts WHERE singleton=1),0),
                 COALESCE((SELECT unpublished FROM generation_status_counts WHERE singleton=1),0),
                 (SELECT device_seq FROM generations WHERE published=1 ORDER BY device_seq DESC LIMIT 1),
-                (SELECT published_at FROM generations WHERE published=1 ORDER BY published_at DESC LIMIT 1)", [], |r| Ok(GenerationStats {
+                (SELECT published_at FROM generations WHERE published=1 AND full_backup=1 ORDER BY published_at DESC LIMIT 1)", [], |r| Ok(GenerationStats {
                 staged:get_unsigned(r, 0)?, staged_unpublished:get_unsigned(r, 1)?, last_published:get_optional_unsigned(r, 2)?, last_publish_unix:get_optional_unsigned(r, 3)?,
             }))
         }).map_err(Into::into)
@@ -3217,7 +3222,8 @@ impl EngramStore {
             // capture. Clear its failure circuit in this same transaction so
             // a recovered backlog cannot remain published yet capture-gated.
             // Preserve the prior attempt outcome and timestamp: publication
-            // is recovery, not a capture attempt.
+            // is recovery, not a capture attempt. The streak describes full
+            // captures, so publishing a partial backup leaves it alone.
             conn.execute(
                 "UPDATE capture_attempt_latch SET
                          consecutive_failures = 0,
@@ -3228,8 +3234,9 @@ impl EngramStore {
                          attempt_environment = NULL,
                          recovered_at = unixepoch(),
                          recovery_reason = 'staged_generation_published'
-                       WHERE id = 1 AND consecutive_failures > 0",
-                [],
+                       WHERE id = 1 AND consecutive_failures > 0
+                         AND (SELECT full_backup FROM generations WHERE device_seq = ?1)",
+                params![sql_u64(device_seq)?],
             )?;
             Ok(())
         })
@@ -3319,13 +3326,29 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Unix seconds of the newest completed generation by device sequence
-    /// (0 = never). Wall time may go backward between captures.
-    pub fn latest_capture_unix(&self) -> Result<u64, EngramStoreError> {
+    /// The newest full backup, published or not. It holds the latest evidence
+    /// about every module and project folder on this computer.
+    pub fn newest_full_generation(&self) -> Result<Option<GenerationRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    &format!("SELECT {GENERATION_COLUMNS} FROM generations WHERE full_backup=1 ORDER BY device_seq DESC LIMIT 1"),
+                    [],
+                    decode_generation,
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Unix seconds of the newest full backup by device sequence (0 = never),
+    /// from which the next nightly backup is scheduled. Partial backups don't
+    /// postpone it. Wall time may go backward between captures.
+    pub fn latest_full_capture_unix(&self) -> Result<u64, EngramStoreError> {
         let v = self.inner.with_conn(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT created_at FROM generations ORDER BY device_seq DESC LIMIT 1",
+                    "SELECT created_at FROM generations WHERE full_backup=1 ORDER BY device_seq DESC LIMIT 1",
                     [],
                     |r| r.get::<_, i64>(0),
                 )
@@ -9108,7 +9131,23 @@ mod tests {
     /// tests of earlier migrations seed backup and session rows and then read
     /// them back, which the wipe would delete before they could look.
     fn open_before_backup_wipe(descriptor: &StorageDescriptor) -> EngramStore {
-        EngramStore::open_with_chain(descriptor, migrations_before(58)).unwrap()
+        let store = EngramStore::open_with_chain(descriptor, migrations_before(58)).unwrap();
+        // Current queries name this newer column. Reaching its migration would
+        // run the wipe and remove the rows these tests read, so add it alone.
+        store
+            .with_conn_fenced(|conn| {
+                let present: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('generations') WHERE name='full_backup')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !present {
+                    conn.execute_batch(generation_capture::SCOPE_MIGRATION.statements)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
     }
 
     fn schema_before_backup_wipe() -> u64 {
@@ -12418,7 +12457,7 @@ mod tests {
 
         assert!(s.publication_head_before(2).is_err());
         assert!(s.generation(None).is_err());
-        assert!(s.latest_capture_unix().is_err());
+        assert!(s.latest_full_capture_unix().is_err());
         assert!(s.journal_cursor().is_err());
         assert!(s.root_set().is_err());
         assert!(s.durable_watermark([0; 16]).is_err());
@@ -12642,7 +12681,7 @@ mod tests {
             assert_eq!(s.generation(Some(1)).unwrap().unwrap().device_seq, 1);
             let stats = s.generation_stats().unwrap();
             assert!(stats.staged > 0);
-            assert!(s.latest_capture_unix().unwrap() > 0);
+            assert!(s.latest_full_capture_unix().unwrap() > 0);
             s.inner
                 .with_conn_mut(|conn| conn.progress_handler(0, None::<fn() -> bool>))
                 .unwrap();

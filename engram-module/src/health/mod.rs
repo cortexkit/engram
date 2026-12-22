@@ -197,8 +197,8 @@ pub(crate) struct HealthSnapshot {
     pub(crate) staged: u64,
     pub(crate) staged_unpublished: u64,
     pub(crate) last_published: Option<u64>,
-    /// Unix seconds of the last COMPLETED publication, from the same store
-    /// read as the counts above. `None` means no generation has ever reached
+    /// Unix seconds of the last COMPLETED publication of a full backup, from the
+    /// same store read as the counts above. `None` means none has ever reached
     /// the cloud — absence, not a very large age. Capture freshness and
     /// publish freshness diverge exactly when publication is broken while
     /// captures keep running, so the health lane tracks both.
@@ -2098,15 +2098,20 @@ impl EngramState {
                     .unwrap_or_default()
             }
         };
-        // A failed read keeps the previous skips so it doesn't look like the
-        // latest backup has no omissions.
+        // Only a full capture looks at every source, so what the last one left
+        // out stands until the next. A failed read keeps the previous skips so
+        // it doesn't look like the latest backup has no omissions.
         let (
             absent_sources,
             refused_exclusions,
             repo_limit_skips,
             repo_root_skips,
             plain_file_skips,
-        ) = match self.store.as_ref().map(|store| store.generation(None)) {
+        ) = match self
+            .store
+            .as_ref()
+            .map(|store| store.newest_full_generation())
+        {
             None | Some(Ok(None)) => Default::default(),
             Some(Ok(Some(row))) => {
                 let skips = row.capture_skips.as_deref().unwrap_or_default();

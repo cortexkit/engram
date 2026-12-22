@@ -213,6 +213,7 @@ pub(crate) fn budget_row(
         new_objects: None,
         new_bytes: None,
         entry_new: None,
+        full_backup: true,
     }
 }
 
@@ -1757,6 +1758,18 @@ pub(crate) fn touch_a_few_pages(connection: &rusqlite::Connection, byte: u8) {
 
 /// Capture, then mark the generation published in the local ledger: the
 /// state a landed publish leaves behind, without a cloud.
+/// Treat every generation so far as a full backup. A fixture that names one
+/// module, because its data home is a shared temporary directory, uses this
+/// where the test needs what the nightly backup would have left behind.
+pub(crate) fn count_generations_as_full(state: &EngramState) {
+    let database = state.keystore.as_ref().unwrap().data_dir().join("store.db");
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute("UPDATE generations SET full_backup=1", [])
+        .unwrap();
+    state.refresh_health_cache();
+}
+
 pub(crate) fn capture_and_mark_published(
     state: &EngramState,
     params: &serde_json::Value,

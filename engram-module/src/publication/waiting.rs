@@ -13,18 +13,7 @@ use engram_store::{BackupRunTrigger, EngramStore, GenerationRow, PublicationHead
 /// A partial backup was refused because a full one could not be uploaded first.
 pub(crate) const WAITING_BACKUP_CODE: &str = "waiting_backup_not_uploaded";
 
-/// The staging journal's module name for a partial backup. A full one is named
-/// `fleet`, as is every journal an older build staged.
-pub(crate) const PARTIAL_JOURNAL: &str = "partial";
-
 impl EngramState {
-    /// Whether `generation` captured the whole fleet. A generation whose
-    /// journal cannot be read counts as full, the kind that must not be lost.
-    fn generation_is_full(&self, ks: Option<&keystore::Keystore>, row: &GenerationRow) -> bool {
-        ks.and_then(|ks| self.resume_generation_journal(row, ks).ok())
-            .is_none_or(|(journal, _)| journal.module_id != PARTIAL_JOURNAL)
-    }
-
     /// Whether uploads wait for another network: the scheduler's latest sample
     /// was metered and the person has not allowed uploads on such networks.
     pub(crate) fn metered_network_holds_uploads(&self) -> bool {
@@ -41,18 +30,16 @@ impl EngramState {
     /// published row cannot be read, that is assumed, because deleting the
     /// backup could not be undone.
     pub(crate) fn superseded_only_by_a_partial_backup(
-        &self,
         store: &EngramStore,
-        ks: &keystore::Keystore,
         generation: &GenerationRow,
         head: Option<&PublicationHead>,
     ) -> bool {
         let Some(head) = head else {
             return false;
         };
-        self.generation_is_full(Some(ks), generation)
+        generation.full_backup
             && match store.generation(Some(head.device_seq)) {
-                Ok(Some(head)) => !self.generation_is_full(Some(ks), &head),
+                Ok(Some(head)) => !head.full_backup,
                 Ok(None) => false,
                 Err(_) => true,
             }
@@ -62,16 +49,14 @@ impl EngramState {
     /// with every full backup ahead of the partial ones. Publishing a full
     /// backup makes a staged partial one obsolete, never the reverse.
     pub(crate) fn staged_upload_order(
-        &self,
         store: &EngramStore,
     ) -> Result<Vec<GenerationRow>, (String, String)> {
-        let ks = self.enrollment_checked()?;
         let (mut order, partial): (Vec<_>, Vec<_>) = store
             .list_unpublished_generations()
             .map_err(store_error)?
             .into_iter()
             .rev()
-            .partition(|row| self.generation_is_full(ks.as_ref(), row));
+            .partition(|row| row.full_backup);
         order.extend(partial);
         Ok(order)
     }
@@ -82,21 +67,19 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return Ok(None);
         };
-        let ks = self.enrollment_checked()?;
         let Some(waiting) = store
             .list_unpublished_generations()
             .map_err(store_error)?
             .into_iter()
             .rev()
-            .find(|row| self.generation_is_full(ks.as_ref(), row))
+            .find(|row| row.full_backup)
         else {
             return Ok(None);
         };
         let head = store.newest_published_generation().map_err(store_error)?;
-        Ok((!head.is_some_and(|head| {
-            head.device_seq > waiting.device_seq && self.generation_is_full(ks.as_ref(), &head)
-        }))
-        .then_some(waiting))
+        let superseded =
+            head.is_some_and(|head| head.full_backup && head.device_seq > waiting.device_seq);
+        Ok((!superseded).then_some(waiting))
     }
 
     /// Upload the full backup that is still waiting, so that the partial backup

@@ -129,15 +129,15 @@ pub(crate) async fn drain_staged_backlog(
     state: Arc<EngramState>,
     publish_params: serde_json::Value,
 ) -> bool {
-    // The listing reads SQLite and staging journals, so it runs on the blocking
-    // pool like every other store access from this loop. A failed read is
-    // logged and drains nothing this tick; it is not an empty backlog.
+    // The listing is a SQLite read, so it runs on the blocking pool like
+    // every other store access from this loop. A failed read is logged and
+    // drains nothing this tick; it is not an empty backlog.
     let list_state = Arc::clone(&state);
     let unpublished = match tokio::task::spawn_blocking(move || {
         list_state
             .store
             .as_ref()
-            .map(|store| list_state.staged_upload_order(store))
+            .map(EngramState::staged_upload_order)
     })
     .await
     {
@@ -479,7 +479,7 @@ impl EngramState {
             Some(_) => store
                 .unpublished_generation(requested)
                 .map_err(store_error)?,
-            None => self.staged_upload_order(store)?.into_iter().next(),
+            None => Self::staged_upload_order(store)?.into_iter().next(),
         };
         let generation = generation.ok_or((
             "nothing_to_publish".into(),
@@ -726,7 +726,7 @@ impl EngramState {
         }
         let newest = store.newest_publication_head().map_err(store_error)?;
         if Self::generation_is_stale(Some(&journal), newest.as_ref()) {
-            if self.superseded_only_by_a_partial_backup(store, &ks, generation, newest.as_ref()) {
+            if Self::superseded_only_by_a_partial_backup(store, generation, newest.as_ref()) {
                 return Err(("stale_publication_base".into(), "a partial backup was published after this full one was staged; the full one is kept until a new full backup is published".into()));
             }
             // The retention floor protects the newest head's complete support

@@ -583,6 +583,17 @@ impl EngramState {
                 )
             })
             .flatten();
+        // What the last full capture had to leave out stays true until another
+        // full capture has looked again.
+        let latest_full_row = store
+            .and_then(|store| {
+                status_read(
+                    &mut read_errors,
+                    "latest full generation",
+                    store.newest_full_generation(),
+                )
+            })
+            .flatten();
         // Whether this device has EVER published, which is what the `stage`
         // field reports. Distinct from `latest` above: the newest generation is
         // unpublished for the whole of every capture and upload. `None` when
@@ -774,7 +785,7 @@ impl EngramState {
             Some(store) => status_read(
                 &mut read_errors,
                 "latest capture time",
-                store.latest_capture_unix(),
+                store.latest_full_capture_unix(),
             ),
         };
         let now_unix = std::time::SystemTime::now()
@@ -1041,8 +1052,8 @@ impl EngramState {
             fleet.push(json!({"module": "engram", "status": "enrolled", "entries": planned.len(), "capturable": planned.len(), "plannedEntries": planned, "discoverySkips": skips}));
         }
         // Discovery cannot see omissions decided after capture. Keep the latest
-        // generation's size skips visible until another capture replaces it.
-        if let Some(captured) = latest_row
+        // full generation's size skips visible until another one replaces it.
+        if let Some(captured) = latest_full_row
             .as_ref()
             .and_then(|row| row.capture_skips.as_ref())
         {
@@ -1071,7 +1082,7 @@ impl EngramState {
             .include
             .iter()
             .filter(|entry| {
-                !latest_row
+                !latest_full_row
                     .as_ref()
                     .and_then(|row| row.capture_skips.as_ref())
                     .is_some_and(|skips| {
@@ -1411,11 +1422,11 @@ impl EngramState {
             // forward from their last good generation instead of captured.
             // `active` until a capture runs with every descriptor valid.
             "descriptorRejection": descriptor_rejection,
-            // Portable entries the newest generation did not capture because
+            // Portable entries the newest full generation did not capture because
             // their declared source was absent, with the reason and whether an
             // earlier generation captured a copy. Empty once a generation captures
             // them; null if no generation exists or the newest one has no skip data.
-            "absentPortableSources": absent_portable_sources_json(latest_row.as_ref()),
+            "absentPortableSources": absent_portable_sources_json(latest_full_row.as_ref()),
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
             "captureAttempt": capture_attempt,
@@ -1482,7 +1493,7 @@ impl EngramState {
                 },
             },
         });
-        // Page-db entries the newest generation did not capture because their
+        // Page-db entries the newest full generation did not capture because their
         // exclude_tables could not be emptied, each with the refusal and
         // whether its last good copy was carried forward. Empty once a
         // generation captures them; null as for absentPortableSources. Added
@@ -1492,7 +1503,7 @@ impl EngramState {
             .unrecovered_restore_runs
             .load(std::sync::atomic::Ordering::Relaxed));
         status["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
-        status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
+        status["refusedTableExclusions"] = refused_table_exclusions_json(latest_full_row.as_ref());
         status["pageDbVersionAges"] = page_db_version_ages;
         status["configError"] = json!(config_error);
         status["objectReads"] = cloud::object_read_metrics::cumulative_json();

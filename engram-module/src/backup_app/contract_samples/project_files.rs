@@ -404,6 +404,8 @@ async fn capture_second(desktop: &mut Route, samples: &mut Samples<'_>, first: &
         )
         .await;
     assert_eq!(replay, *first);
+    // The sample shows a computer whose nightly backup is recent too.
+    test_support::count_generations_as_full(&desktop.state);
     let computers = desktop
         .sample(samples, "computers", COMPUTERS, json!({}), None)
         .await;

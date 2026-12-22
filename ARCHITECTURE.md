@@ -249,7 +249,10 @@ capture: the event input is hard-wired off. On a metered network capture still
 stages locally and upload waits. Capture stops after three staged generations
 await publication, and after three consecutive real failures in an unchanged
 environment (a new executable, catalog, config or source re-arms it; a
-successful run resets the streak). Owners, ACLs, extended attributes and
+successful run resets the streak). A generation that covers one project or one
+named module is partial (`generations.full_backup = 0`). It moves no nightly
+clock or freshness, and it may not overtake a staged full generation, which
+uploads first (`publication/waiting.rs`). Owners, ACLs, extended attributes and
 alternate data streams are not captured on any OS; Windows lists its own gaps
 in `SCHEMAS.stage2.md`.
 

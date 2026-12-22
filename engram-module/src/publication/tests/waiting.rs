@@ -198,7 +198,7 @@ fn a_project_run_changes_nothing_when_the_waiting_backup_cannot_upload() {
         let attempt = store.publication_attempt(2).unwrap().unwrap();
         (
             f.ledger(),
-            store.latest_capture_unix().unwrap(),
+            store.latest_full_capture_unix().unwrap(),
             store.capture_attempt().unwrap(),
             store.publication_upload_receipts(attempt.pub_id).unwrap(),
             staging_dir_of(&f.state, &waiting).is_dir(),
@@ -318,6 +318,9 @@ fn a_waiting_full_backup_uploads_before_a_newer_partial_one() {
 fn a_project_run_settles_nothing_that_needs_a_full_backup() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xc6) else { return };
+    write_fleet_module(&f.home, "mod-b", "mod-b/tree", 2);
+    f.run(json!({})).unwrap();
+    std::fs::remove_dir_all(f.home.join("mod-b/tree")).unwrap();
     std::fs::write(f.home.join("mod-a/engram-catalog.json"), "{").unwrap();
     f.run(json!({})).unwrap();
     let store = f.store();
@@ -337,6 +340,9 @@ fn a_project_run_settles_nothing_that_needs_a_full_backup() {
         assert_eq!(status["descriptorRejection"]["state"], "active", "{label}");
         let overview = f.state.backup_overview(&json!({})).unwrap();
         assert_eq!(overview["state"], "failing", "{label}: {overview}");
+        let missing = &f.state.health_report().2["absentPortableSources"];
+        assert_eq!(missing[0]["entryId"], "mod-b/tree", "{label}: {missing}");
+        assert_eq!(&status["absentPortableSources"], missing, "{label}");
     };
     rejected("before");
     let streak = store.capture_attempt().unwrap().unwrap();
@@ -348,4 +354,37 @@ fn a_project_run_settles_nothing_that_needs_a_full_backup() {
     assert_eq!(after.outcome_code, streak.outcome_code);
     assert_eq!(after.attempted_at, streak.attempted_at);
     assert_eq!(after.phase, None, "the finished run must not look alive");
+}
+
+#[test]
+fn a_project_run_does_not_count_as_the_nightly_backup() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc7) else { return };
+    f.project_run("first").unwrap();
+    let nightly = unix_now_secs() - 40 * 3600;
+    rusqlite::Connection::open(f.home.join("engram/store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE generations SET created_at=?1, published_at=?1 WHERE device_seq<=2",
+            [nightly],
+        )
+        .unwrap();
+
+    assert_eq!(f.project_run("second").unwrap()["generation"], 4);
+
+    assert_eq!(
+        f.store().latest_full_capture_unix().unwrap(),
+        nightly as u64
+    );
+    let now = backup_app::now_ms();
+    let overview = f.state.backup_overview(&json!({})).unwrap();
+    assert_eq!(overview["state"], "behind", "{overview}");
+    assert_eq!(overview["lastBackupAt"], nightly * 1000);
+    assert!(
+        overview["nextBackupAt"].as_u64().unwrap() <= now + 60_000,
+        "the nightly is overdue: {overview}"
+    );
+    let computers = f.state.backup_computers(&json!({})).unwrap();
+    assert_eq!(computers["items"][0]["state"], "behind");
+    assert_eq!(computers["items"][0]["lastGeneration"], 4);
 }

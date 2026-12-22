@@ -746,10 +746,10 @@ pub(crate) async fn scheduler_loop_with_params(
                 // An unreadable capture time reads as "never captured", which
                 // makes a capture due. That errs toward attempting a backup,
                 // and the capture's own store writes then fail loudly.
-                let last_full_unix = match state.store.as_ref().map(|store| store.latest_capture_unix()) {
+                let last_full_unix = match state.store.as_ref().map(|store| store.latest_full_capture_unix()) {
                     Some(Ok(unix)) => unix,
                     Some(Err(error)) => {
-                        eprintln!("engram scheduler: latest capture time unreadable, treating a capture as due: {error}");
+                        eprintln!("engram scheduler: latest full capture time unreadable, treating a capture as due: {error}");
                         0
                     }
                     None => 0,

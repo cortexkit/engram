@@ -1593,12 +1593,10 @@ fn repo_over_backup_limit_does_not_block_module_publication() {
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((worker, path, state, _, mut params)) = session_v3_worker([0xce; 16]) else {
+    let Some((worker, path, state, mut params)) = fleet_worker_fixture([0xce; 16]) else {
         return;
     };
     write_fleet_module(&path, "critical", "critical/state", 0x42);
-    params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
-    params["sourceRoot"] = json!(path.join("critical"));
     // Both limits include the root manifest.
     params["testGenerationClosureLimit"] = json!(4);
     let root = repos::tests::unlinked_dir(&path).join("repo");
@@ -1656,12 +1654,10 @@ fn repo_over_backup_limit_carries_published_copy_and_restores_it() {
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((worker, path, state, _, mut params)) = session_v3_worker([0xcf; 16]) else {
+    let Some((worker, path, state, mut params)) = fleet_worker_fixture([0xcf; 16]) else {
         return;
     };
     write_fleet_module(&path, "critical", "critical/state", 0x42);
-    params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
-    params["sourceRoot"] = json!(path.join("critical"));
     let root = repos::tests::unlinked_dir(&path).join("repo");
     repos::tests::init_repo(&root, "docs\n");
     std::fs::create_dir_all(root.join("docs")).unwrap();
