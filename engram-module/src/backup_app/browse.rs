@@ -165,15 +165,16 @@ impl EngramState {
             if !ids.contains(&entry) {
                 return Err(path_not_found());
             }
-            let mut selected = source::read_entries(
-                &target,
-                &ks,
-                &root,
-                Selection::Subset([entry.to_owned()].into()),
-            )?;
-            let entry = selected.pop().ok_or_else(path_not_found)?;
-            let roots =
-                original_roots(self, key, ks.device_pseudonym, std::slice::from_ref(&entry));
+            let entry = self
+                .backup_browse_cache
+                .entry(&target, &ks, account, key, &root, entry)?
+                .ok_or_else(path_not_found)?;
+            let roots = original_roots(
+                self,
+                key,
+                ks.device_pseudonym,
+                std::slice::from_ref(&*entry),
+            );
             return children_page(&browse, key, &entry, &roots);
         }
 

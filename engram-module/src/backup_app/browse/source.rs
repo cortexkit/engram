@@ -5,8 +5,8 @@ use crate::restore_runtime::source::{
     fetch_manifest_verifier, ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS,
 };
 use engram_core::commit::{
-    load_entries_batched, AuthenticatedManifest, CommitRef, Entry, ManifestResolveError,
-    PieceLoadOptions, Selection,
+    load_entries_batched, AuthenticatedManifest, CommitRef, DataRef, Entry, Item,
+    ManifestResolveError, PieceLoadOptions, Selection,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use std::collections::VecDeque;
@@ -71,14 +71,67 @@ impl GenerationKey {
 }
 
 const CACHED_ROOTS: usize = 8;
+/// Room for the file lists of the entries someone is browsing. A list takes
+/// roughly 200 bytes per file.
+const CACHED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Verified parts of restore points that were browsed recently. Callers look
+/// up the generation in the cloud before every use, so a deleted restore point
+/// is refused although its parts may still be here.
+#[derive(Default)]
+pub(crate) struct BrowseCache(Mutex<Cached>);
 
 #[derive(Default)]
-pub(crate) struct BrowseCache(Mutex<CachedRoots>);
-
-#[derive(Default)]
-struct CachedRoots {
+struct Cached {
     account: Option<Account>,
     roots: VecDeque<(GenerationKey, Arc<AuthenticatedManifest>)>,
+    /// Most recently used first.
+    entries: VecDeque<CachedEntry>,
+}
+
+struct CachedEntry {
+    key: GenerationKey,
+    entry: Arc<Entry>,
+    bytes: usize,
+}
+
+impl Cached {
+    fn entry(&mut self, key: GenerationKey, id: &str) -> Option<Arc<Entry>> {
+        let position = self
+            .entries
+            .iter()
+            .position(|cached| cached.key == key && cached.entry.entry_id == id)?;
+        let hit = self.entries.remove(position)?;
+        let entry = Arc::clone(&hit.entry);
+        self.entries.push_front(hit);
+        Some(entry)
+    }
+
+    fn keep_entry(&mut self, key: GenerationKey, entry: Arc<Entry>, limit: usize) {
+        let bytes = entry_bytes(&entry);
+        // One entry over the limit would only push out all the others.
+        if bytes > limit || self.entry(key, &entry.entry_id).is_some() {
+            return;
+        }
+        self.entries.push_front(CachedEntry { key, entry, bytes });
+        let mut total = 0;
+        self.entries.retain(|cached| {
+            total += cached.bytes;
+            total <= limit
+        });
+    }
+}
+
+fn entry_bytes(entry: &Entry) -> usize {
+    let items = entry.items.iter().map(|item| {
+        item.path.capacity()
+            + item.symlink_target.capacity()
+            + item.data.capacity() * std::mem::size_of::<DataRef>()
+    });
+    std::mem::size_of::<Entry>()
+        + entry.entry_id.capacity()
+        + entry.items.capacity() * std::mem::size_of::<Item>()
+        + items.sum::<usize>()
 }
 
 impl BrowseCache {
@@ -87,6 +140,7 @@ impl BrowseCache {
         if cache.account != account {
             cache.account = account;
             cache.roots.clear();
+            cache.entries.clear();
         }
     }
 
@@ -115,6 +169,42 @@ impl BrowseCache {
             cache.roots.truncate(CACHED_ROOTS);
         }
         Ok(root)
+    }
+
+    /// One entry's file list, downloaded and verified the first time. `None`
+    /// means the restore point has no such entry.
+    pub(super) fn entry(
+        &self,
+        target: &CloudTarget,
+        ks: &Keystore,
+        account: Account,
+        key: GenerationKey,
+        root: &AuthenticatedManifest,
+        id: &str,
+    ) -> Result<Option<Arc<Entry>>, Refusal> {
+        {
+            let mut cache = self.0.lock().unwrap();
+            if cache.account == Some(account) {
+                if let Some(entry) = cache.entry(key, id) {
+                    return Ok(Some(entry));
+                }
+            }
+        }
+        let selection = Selection::Subset([id.to_owned()].into());
+        let Some(mut entry) = read_entries(target, ks, root, selection)?.pop() else {
+            return Ok(None);
+        };
+        // Browsing shows names, kinds and sizes. Where the content is stored
+        // takes most of the memory and is never shown.
+        for item in &mut entry.items {
+            item.data = Vec::new();
+        }
+        let entry = Arc::new(entry);
+        let mut cache = self.0.lock().unwrap();
+        if cache.account == Some(account) {
+            cache.keep_entry(key, Arc::clone(&entry), CACHED_ENTRY_BYTES);
+        }
+        Ok(Some(entry))
     }
 }
 
@@ -284,4 +374,69 @@ pub(super) fn read_entries(
         ),
     })?;
     Ok(loaded.entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::commit::ItemKind;
+
+    fn key(rank: u64) -> GenerationKey {
+        GenerationKey {
+            computer: [1; 16],
+            rank,
+            object_id: [2; 16],
+            commit_hash: [3; 32],
+        }
+    }
+
+    fn entry(id: &str, path_bytes: usize) -> Arc<Entry> {
+        Arc::new(Entry {
+            entry_id: id.into(),
+            adapter_version: 1,
+            class: 0,
+            capture_stamp: 0,
+            cursor_authority: 0,
+            items: vec![Item {
+                path: "p".repeat(path_bytes),
+                kind: ItemKind::File,
+                mode: 0o600,
+                raw_len: 1,
+                digest: [0; 32],
+                data: Vec::new(),
+                symlink_target: String::new(),
+            }],
+        })
+    }
+
+    #[test]
+    fn entries_are_kept_by_bytes_and_the_least_recently_used_goes_first() {
+        let mut cache = Cached::default();
+        let limit = 3 * entry_bytes(&entry("a", 10_000)) + 100;
+        for id in ["a", "b", "c"] {
+            cache.keep_entry(key(1), entry(id, 10_000), limit);
+        }
+        assert!(cache.entry(key(1), "a").is_some());
+        cache.keep_entry(key(1), entry("d", 10_000), limit);
+        assert!(
+            cache.entry(key(1), "b").is_none(),
+            "b was used least recently"
+        );
+        for id in ["a", "c", "d"] {
+            assert!(cache.entry(key(1), id).is_some(), "{id}");
+        }
+        assert!(cache.entry(key(2), "a").is_none(), "another restore point");
+
+        cache.keep_entry(key(1), entry("huge", limit), limit);
+        assert!(cache.entry(key(1), "huge").is_none());
+        assert_eq!(cache.entries.len(), 3, "a huge entry evicts nothing");
+        assert!(
+            cache
+                .entries
+                .iter()
+                .map(|cached| cached.bytes)
+                .sum::<usize>()
+                <= limit
+        );
+    }
 }

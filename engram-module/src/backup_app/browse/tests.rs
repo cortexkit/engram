@@ -147,6 +147,8 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
         );
         let children = browse(json!({"entry":repo["entry"]})).unwrap();
         assert_cloud_reads(&proxy, &[pieces[1].object_id], false);
+        assert_eq!(browse(json!({"entry":repo["entry"]})).unwrap(), children);
+        assert_cloud_reads(&proxy, &[], false);
         for child in children["items"].as_array().unwrap() {
             let options = child["restoreOptions"].as_array().unwrap();
             assert_eq!(options.len(), 2);
@@ -187,7 +189,7 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
     assert!(proxy.take_requests().is_empty());
     let page =
         browse(json!({"entry":"configs/tree", "path":"dir", "limit":1, "cursor":cursor})).unwrap();
-    assert_cloud_reads(&proxy, &[pieces[0].object_id], false);
+    assert_cloud_reads(&proxy, &[], false);
     assert_eq!(
         page["items"],
         json!([{"name":"a", "kind":"file", "size":1,
@@ -197,7 +199,7 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
         json!({"entry":"configs/tree", "path":"dir", "limit":1, "cursor":page["nextCursor"]}),
     )
     .unwrap();
-    assert_cloud_reads(&proxy, &[pieces[0].object_id], false);
+    assert_cloud_reads(&proxy, &[], false);
     assert_eq!(
         page,
         json!({"items":[{"name":"nested", "kind":"folder",
@@ -210,7 +212,7 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
                 .0,
             "browse_path_not_found"
         );
-        assert_cloud_reads(&proxy, &[pieces[0].object_id], false);
+        assert_cloud_reads(&proxy, &[], false);
     }
     assert_eq!(
         browse(json!({"entry":"configs/database"})).unwrap_err().0,
@@ -222,6 +224,32 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
         "browse_path_not_found"
     );
     assert_cloud_reads(&proxy, &[], false);
+
+    // Another account's session must not see the names, and must not leave
+    // them behind for the first account either.
+    let kf = state.keystore.as_ref().unwrap();
+    let cached = json!({"entry":"configs/tree", "path":"dir"});
+    let shown = browse(cached.clone()).unwrap();
+    assert_cloud_reads(&proxy, &[], false);
+    let mut later = kf.load().unwrap().unwrap();
+    later.account_generation += 1;
+    kf.write_legacy_for_test(&later);
+    browse(cached.clone()).unwrap_err();
+    kf.write_legacy_for_test(&ks);
+    proxy.take_requests();
+    assert_eq!(browse(cached.clone()).unwrap(), shown);
+    assert_cloud_reads(
+        &proxy,
+        &[row.manifest_object_id, pieces[0].object_id],
+        false,
+    );
+
+    // The entry is cached again. Deleting the restore point must still win.
+    // Deletion first marks the generation retired, which is state 2.
+    trace(json!({"action":"sql", "sql":format!(
+        "UPDATE v3_generations SET state=2 WHERE device=X'{own}' AND rank={}", row.device_seq
+    )}));
+    assert_eq!(browse(cached).unwrap_err().0, "not_found");
     drop(db);
     drop(guard);
     drop(state);
