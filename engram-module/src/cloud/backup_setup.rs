@@ -12,6 +12,10 @@ pub(crate) enum WriteVerdict {
     Unanswered,
     ExpiredOrInvalid,
     NeedsCredit,
+    AccountInactive,
+    TryAgain,
+    RecoveryCopyMissing,
+    Internal,
     Refused,
 }
 
@@ -85,6 +89,7 @@ impl CloudTarget {
             self.client().put(url).body(keys.wrapper_wire.clone()),
             jwt,
             |status, code| status == 403 && code == Some("wrapper_signature_required"),
+            |_| true,
         )
     }
 
@@ -106,6 +111,10 @@ impl CloudTarget {
                 .body(genesis.body),
             jwt,
             |status, code| status == 409 && code == Some("genesis_exists"),
+            |body| {
+                serde_json::from_slice::<serde_json::Value>(body)
+                    .is_ok_and(|value| value["applied"] == true)
+            },
         )
     }
 }
@@ -114,6 +123,7 @@ fn setup_write(
     request: reqwest::blocking::RequestBuilder,
     jwt: &str,
     exists: impl FnOnce(u16, Option<&str>) -> bool,
+    is_success: impl FnOnce(&[u8]) -> bool,
 ) -> WriteVerdict {
     let Ok(mut attestation) = HeaderValue::from_str(jwt) else {
         return WriteVerdict::Refused;
@@ -125,12 +135,68 @@ fn setup_write(
         Err(_) => return WriteVerdict::Refused,
     };
     let code = super::typed_refusal_code(&reply.error_text());
-    match (reply.status, code.as_deref()) {
-        (200, _) => WriteVerdict::Written,
-        (401, _) => WriteVerdict::ExpiredOrInvalid,
-        (403, Some("out_of_credit" | "credit_exhausted")) => WriteVerdict::NeedsCredit,
+    classify(reply.status, code.as_deref(), exists, || {
+        is_success(&reply.body)
+    })
+}
+
+fn classify(
+    status: u16,
+    code: Option<&str>,
+    exists: impl FnOnce(u16, Option<&str>) -> bool,
+    is_success: impl FnOnce() -> bool,
+) -> WriteVerdict {
+    match (status, code) {
+        (200, _) if is_success() => WriteVerdict::Written,
+        (200, _) => WriteVerdict::Unanswered,
+        (_, Some("out_of_credit" | "credit_exhausted")) => WriteVerdict::NeedsCredit,
+        (_, Some("account_deleted" | "account_not_active")) => WriteVerdict::AccountInactive,
+        (_, Some("engram_enable_attestation_expired")) | (401, _) => WriteVerdict::ExpiredOrInvalid,
+        (_, Some("quota_out_of_range" | "engram_enable_attestation_forbidden")) => {
+            WriteVerdict::Internal
+        }
+        (_, Some("purge_in_progress" | "unavailable")) => WriteVerdict::TryAgain,
+        (409, Some("recovery_copy_missing")) => WriteVerdict::RecoveryCopyMissing,
         (status, code) if exists(status, code) => WriteVerdict::AlreadyExists,
         (429 | 500..=599, _) => WriteVerdict::Unanswered,
+        (400 | 422, _) => WriteVerdict::Internal,
         _ => WriteVerdict::Refused,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_enable_worker_refusals_keep_their_meaning() {
+        for (status, code, expected) in [
+            (402, "credit_exhausted", WriteVerdict::NeedsCredit),
+            (403, "account_deleted", WriteVerdict::AccountInactive),
+            (
+                401,
+                "engram_enable_attestation_expired",
+                WriteVerdict::ExpiredOrInvalid,
+            ),
+            (
+                403,
+                "engram_enable_attestation_forbidden",
+                WriteVerdict::Internal,
+            ),
+            (400, "quota_out_of_range", WriteVerdict::Internal),
+            (409, "purge_in_progress", WriteVerdict::TryAgain),
+            (503, "unavailable", WriteVerdict::TryAgain),
+            (
+                409,
+                "recovery_copy_missing",
+                WriteVerdict::RecoveryCopyMissing,
+            ),
+        ] {
+            assert_eq!(
+                classify(status, Some(code), |_, _| false, || false),
+                expected,
+                "{code}"
+            );
+        }
     }
 }

@@ -78,6 +78,9 @@ pub(super) fn open<'a>(
     params: &Value,
 ) -> Result<Ceremonies<'a>, Refusal> {
     kf.require_no_erasure().map_err(ceremony_failure)?;
+    if state.backup_setup.busy() {
+        kf.require_no_backup_setup()?;
+    }
     // Retire the referring rows before erasing their secrets. A crash between
     // the two leaves orphans that the next open can erase.
     reconcile_expired_intents(state, store, kf, params)?;

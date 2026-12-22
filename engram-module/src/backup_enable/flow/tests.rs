@@ -1,4 +1,6 @@
 use super::*;
+use crate::enrollment::tests::test_cloud::{SetupPermit, TestCloud};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MACHINE: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_MACHINE: &str = "abcdef0123456789abcdef0123456789";
@@ -42,7 +44,7 @@ async fn restart_before_the_upload_interrupts_without_installing() {
     let pending = reply.pending.unwrap();
     assert_eq!(pending.keys.control_head, original.keys.control_head);
     let file = state.keystore.as_ref().unwrap();
-    erase(file, pending).await;
+    erase(file, pending).await.unwrap();
     assert!(file.pending_backup_setup().unwrap().is_none());
     assert!(file.load().unwrap().is_none());
     drop(state);
@@ -68,17 +70,315 @@ async fn restart_after_install_removes_only_the_leftover_setup() {
     state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
     let original = journal(&state, Some(1));
     let file = state.keystore.as_ref().unwrap();
-    assert!(install(file, &original).await.state == State::On);
+    assert!(install(file, &original).await.unwrap().state == State::On);
     let reply = reconcile(&state).await.unwrap();
     assert_eq!(
         serde_json::to_value(reply.setup).unwrap(),
         serde_json::json!({"state":"on"})
     );
-    erase(file, reply.pending.unwrap()).await;
+    erase(file, reply.pending.unwrap()).await.unwrap();
     assert!(file.pending_backup_setup().unwrap().is_none());
     let installed = file.load().unwrap().unwrap();
     assert!(installed.cloud_account);
     assert_eq!(installed.device_seed, original.keys.device_seed);
     drop(state);
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_confirmation_route_does_not_open_another_question() {
+    let mut questions = 0;
+    let outcome = confirm_token(
+        &CancellationToken::new(),
+        || {
+            questions += 1;
+            std::future::ready(Err(vault::Error::Unavailable))
+        },
+        || {},
+    )
+    .await;
+    assert!(matches!(outcome, Err(setup) if setup.reason == Some("vault_unavailable")));
+    assert_eq!(questions, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_wrapper_put_never_needs_genesis_readback() {
+    let mut writes = 0;
+    let result = drive_upload(
+        tokio::time::Instant::now(),
+        |wrapper| {
+            writes += 1;
+            assert!(wrapper);
+            std::future::ready(WriteVerdict::Unanswered)
+        },
+        || async {
+            panic!("a wrapper PUT cannot create a first record");
+        },
+    )
+    .await;
+    assert_eq!(result, Upload::Refused);
+    assert_eq!(writes, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn eviction_of_the_recovery_copy_repeats_the_same_pair_at_most_three_times() {
+    let mut writes = Vec::new();
+    let result = drive_upload(
+        tokio::time::Instant::now(),
+        |wrapper| {
+            writes.push(wrapper);
+            std::future::ready(if wrapper {
+                WriteVerdict::Written
+            } else {
+                WriteVerdict::RecoveryCopyMissing
+            })
+        },
+        || std::future::ready(SetupLanding::Unknown),
+    )
+    .await;
+    assert_eq!(result, Upload::Refused);
+    assert_eq!(writes, [true, false, true, false, true, false, true, false]);
+}
+
+#[tokio::test]
+async fn local_clock_ten_minutes_ahead_does_not_suppress_the_uploads() {
+    let (path, state) = crate::test_support::ceremony_test_state();
+    let expires_at_ms = now_ms() - 10 * 60 * 1000;
+    let pending = Arc::new(journal(&state, Some(expires_at_ms)));
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let target = blocking(move || CloudTarget::for_backup_setup(base))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        for expected in ["PUT /wrapper/", "POST /a/"] {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            assert!(first.starts_with(expected), "{first}");
+            let mut attested = false;
+            let mut len = 0;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).await.unwrap(), 0);
+                let header = header.trim_end();
+                if header.is_empty() {
+                    break;
+                }
+                assert!(!header.starts_with("authorization:"));
+                attested |= header == "x-engram-enable-attestation: only.fixture.jwt";
+                if let Some(size) = header.strip_prefix("content-length: ") {
+                    len = size.parse().unwrap();
+                }
+            }
+            assert!(attested);
+            reader.read_exact(&mut vec![0; len]).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"applied\":true}").await.unwrap();
+        }
+    });
+    let permission = account::Attestation {
+        jwt: zeroize::Zeroizing::new("only.fixture.jwt".into()),
+        expires_at_ms,
+        received_at: tokio::time::Instant::now(),
+    };
+    assert_eq!(upload(&target, &pending, permission).await, Upload::Applied);
+    task.await.unwrap();
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(start_paused = true)]
+async fn undecodable_vault_item_is_retained_and_blocks_setup() {
+    use crate::keystore::vault::KeysVault;
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let vault = state.keystore.as_ref().unwrap().test_vault();
+    let mut session = vault.open().unwrap();
+    session
+        .put(
+            "backup-setup",
+            zeroize::Zeroizing::new(b"future backup setup item".to_vec()),
+            None,
+        )
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), reconcile(&state))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.backup_setup.blocked());
+    assert_eq!(
+        serde_json::to_value(state.backup_setup.snapshot()).unwrap(),
+        serde_json::json!({"state":"failed","reason":"internal"})
+    );
+    assert_eq!(
+        &*session.get("backup-setup").unwrap().value,
+        b"future backup setup item"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+fn setup_cloud(
+    pending: &PendingSetup,
+    chain: Vec<engram_core::control::ControlRecord>,
+) -> TestCloud {
+    let device = ed25519_dalek::SigningKey::from_bytes(&pending.keys.device_seed)
+        .verifying_key()
+        .to_bytes();
+    let fake = TestCloud::start(chain, Some(device));
+    fake.state.lock().unwrap().setup_permit = Some(SetupPermit {
+        jwt: "test.permission.jwt".into(),
+        account: crate::hex16(&pending.keys.account_id),
+        locator: crate::hex32(&pending.keys.wrapper_locator),
+        copy_hash: *blake3::hash(&pending.keys.wrapper_wire).as_bytes(),
+        genesis_hash: pending.keys.control_head,
+        now_ms: 1_797_930_000_000,
+        expiry_ms: 1_797_930_300_000,
+    });
+    fake
+}
+
+#[tokio::test]
+async fn restart_after_a_lost_genesis_reply_installs_the_same_keys_by_sealed_sync() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let original = journal(&state, Some(1_797_930_300_000));
+    let cloud = setup_cloud(&original, Vec::new());
+    cloud.state.lock().unwrap().setup_drop_genesis_reply = true;
+    state.settings.test_cloud_url(&cloud.url);
+    let base = cloud.url.clone();
+    let expected_key = zeroize::Zeroizing::new(original.keys.device_seed);
+    blocking(move || {
+        let target = CloudTarget::for_backup_setup(base).unwrap();
+        assert_eq!(
+            target.put_setup_wrapper(&original.keys, "test.permission.jwt"),
+            WriteVerdict::Written
+        );
+        assert_eq!(
+            target.post_setup_genesis(&original.keys, original.quota_bytes, "test.permission.jwt"),
+            WriteVerdict::Unanswered
+        );
+    })
+    .await;
+    // Drop the attempt's keys and attestation, leaving only the vault journal.
+    let outcome = reconcile(&state).await.unwrap();
+    assert!(outcome.setup.state == State::On);
+    let installed = state.keystore.as_ref().unwrap().load().unwrap().unwrap();
+    assert_eq!(&installed.device_seed, &*expected_key);
+    let recorded = cloud.state.lock().unwrap();
+    assert_eq!(recorded.chain.len(), 1);
+    assert_eq!(
+        recorded
+            .requests
+            .iter()
+            .filter(|(method, path)| method == "POST" && path.ends_with("/lifecycle"))
+            .count(),
+        1
+    );
+    assert!(recorded
+        .requests
+        .iter()
+        .any(|(method, path)| method == "POST" && path.ends_with("/sync")));
+    drop(recorded);
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn a_different_first_computer_refuses_the_copy_and_does_not_install_our_keys() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let original = Arc::new(journal(&state, Some(1_797_930_300_000)));
+    let other = vault_genesis(
+        original.keys.account_id,
+        Some(original.quota_bytes),
+        RecoverySealKey {
+            id: [4; 16],
+            key: zeroize::Zeroizing::new([5; 32]),
+        },
+    )
+    .unwrap();
+    let first = engram_core::control::record_from_bytes(&other.genesis_wire).unwrap();
+    let cloud = setup_cloud(&original, vec![first]);
+    let base = cloud.url.clone();
+    let target = blocking(move || CloudTarget::for_backup_setup(base))
+        .await
+        .unwrap();
+    let permission = account::Attestation {
+        jwt: zeroize::Zeroizing::new("test.permission.jwt".into()),
+        received_at: tokio::time::Instant::now(),
+        expires_at_ms: 1_797_930_300_000,
+    };
+    assert_eq!(
+        upload(&target, &original, permission).await,
+        Upload::Competing
+    );
+    assert!(state.keystore.as_ref().unwrap().load().unwrap().is_none());
+    let recorded = cloud.state.lock().unwrap();
+    assert_eq!(recorded.chain.len(), 1);
+    assert_eq!(
+        engram_core::control::record_hash(&recorded.chain[0]),
+        other.control_head
+    );
+    assert_eq!(recorded.requests.len(), 2);
+    drop(recorded);
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn restart_can_discard_an_unlanded_genesis_after_the_workers_grace_window() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let expiry = 1_797_930_300_000;
+    let pending = journal(&state, Some(expiry));
+    let cloud = setup_cloud(&pending, Vec::new());
+    cloud
+        .state
+        .lock()
+        .unwrap()
+        .setup_permit
+        .as_mut()
+        .unwrap()
+        .now_ms = expiry + EXPIRY_MARGIN_MS + 1_000;
+    state.settings.test_cloud_url(&cloud.url);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), reconcile(&state))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outcome.setup.state == State::Off);
+    assert_eq!(outcome.setup.reason, Some("interrupted"));
+    assert!(state.keystore.as_ref().unwrap().load().unwrap().is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_can_drop_a_setup_waiting_to_retry_genesis() {
+    let (sent, mut writes) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        drive_upload(
+            tokio::time::Instant::now(),
+            |wrapper| {
+                sent.send(wrapper).unwrap();
+                std::future::ready(if wrapper {
+                    WriteVerdict::Written
+                } else {
+                    WriteVerdict::Unanswered
+                })
+            },
+            || std::future::ready(SetupLanding::Unknown),
+        )
+        .await
+    });
+    assert_eq!(writes.recv().await, Some(true));
+    assert_eq!(writes.recv().await, Some(false));
+    let now = tokio::time::Instant::now();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(tokio::time::Instant::now(), now);
+    assert_eq!(writes.recv().await, None);
 }

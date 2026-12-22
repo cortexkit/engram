@@ -1,7 +1,5 @@
 //! Durable first-computer setup. It is not an enrollment until installed.
 
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use subc_protocol::machine_id::MachineId;
 use zeroize::Zeroizing;
@@ -99,10 +97,26 @@ impl Keystore {
 }
 
 fn invalid_item() -> KeystoreError {
-    KeystoreError::KeysUnavailable("the vault's pending backup setup is invalid".into())
+    KeystoreError::VaultConflict("the vault's pending backup setup is invalid".into())
 }
 
 impl KeystoreFile {
+    pub(crate) fn require_no_backup_setup(&self) -> Result<(), (String, String)> {
+        if self.exists() || self.machine.is_none() {
+            return Ok(());
+        }
+        if self
+            .pending_backup_setup()
+            .map_err(super::ceremony_failure)?
+            .is_some_and(|pending| Some(&pending.machine) == self.machine.as_ref())
+        {
+            return Err((
+                "busy".into(),
+                "Wait for this computer's backup setup to finish.".into(),
+            ));
+        }
+        Ok(())
+    }
     pub(crate) fn pending_backup_setup(&self) -> Result<Option<PendingSetup>, KeystoreError> {
         let mut session = self.custody.vault.open()?;
         let Some(listed) = session.list()?.into_iter().find(|item| item.name == ITEM) else {

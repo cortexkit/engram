@@ -1,8 +1,5 @@
 //! Account-service reads and the exchange for permission to write one first record and recovery copy.
 
-// Used by the setup flow, independently of the Engram roster credential.
-#![allow(dead_code)]
-
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -46,8 +43,16 @@ struct Refusal {
 
 #[derive(Deserialize)]
 pub(super) struct Eligibility {
+    #[serde(deserialize_with = "required_option")]
     pub(super) refusal: Option<EarlyRefusal>,
+    #[serde(deserialize_with = "required_option")]
     pub(super) first_computer: Option<FirstComputer>,
+}
+
+fn required_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -163,21 +168,13 @@ pub(super) struct FirstWrite {
 pub(super) struct Attestation {
     pub(super) jwt: Zeroizing<String>,
     pub(super) expires_at_ms: u64,
+    pub(super) received_at: tokio::time::Instant,
 }
 
 #[derive(Deserialize)]
 struct EnableReply<'a> {
     attestation: &'a str,
     expires_at_ms: u64,
-    #[serde(rename = "notified")]
-    _notified: Notification,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Notification {
-    Email,
-    None,
 }
 
 impl Client {
@@ -235,6 +232,7 @@ impl Client {
         Ok(Attestation {
             jwt: Zeroizing::new(reply.attestation.to_owned()),
             expires_at_ms: reply.expires_at_ms,
+            received_at: tokio::time::Instant::now(),
         })
     }
 }

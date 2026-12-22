@@ -460,6 +460,7 @@ where
     outgoing::mark_serving();
     let mut boot_finished = false;
     let mut background_tasks = vec![
+        backup_enable::start_recovery(&state),
         tokio::spawn(Arc::clone(&state).retry_vault()),
         tokio::spawn(hub_cut_jobs::run(Arc::clone(&state), data_dir)),
         tokio::spawn(archive::import::expiry_loop(Arc::clone(&state))),
@@ -524,6 +525,7 @@ where
     // this returns. A vault retry already running on a blocking thread keeps
     // its own reference until that call returns (bounded by the vault's
     // call deadline); abort cannot stop it.
+    state.backup_setup.stop();
     for task in &background_tasks {
         task.abort();
     }
@@ -1116,9 +1118,19 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
          {"surface":"management", "name":project_files::PREVIEW, "audience":["app"]},
          {"surface":"management", "name":project_files::BRING, "audience":["app"], "title":"Bring project files"},
          {"surface":"management", "name":project_files::SOURCES, "audience":["app"]},
-         {"surface":"management", "name":BACKUP_COMPUTERS_OP, "audience":["app"]}
+          {"surface":"management", "name":BACKUP_COMPUTERS_OP, "audience":["app"]},
+          {"surface":"management", "name":BACKUP_OVERVIEW_OP, "audience":["app"]},
+          {"surface":"management", "name":backup_app::watch::WATCH, "audience":["app"]},
+          {"surface":"management", "name":backup_enable::ENABLE, "audience":["app"]},
+          {"surface":"management", "name":backup_enable::CANCEL, "audience":["app"]}
          ]}).as_object().expect("static Callosum declaration is an object").clone(),
-     )])))
+      ), (
+          "claustrum".into(),
+          json!({"v":1,"grants":[
+            {"audience":"cortexkit-account:backup-read", "operation":"account_token"},
+            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"}
+          ]}).as_object().expect("static Credential Vault declaration is an object").clone(),
+      )])))
     .provides(vec![ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
         transport: subc_protocol::manifest::InternalTransport::Bulk,
@@ -1342,7 +1354,17 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: ENROLL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Enable cloud backup on this device using the Credential Vault's recovery key, or create a local-only account.".to_string()),
+                    description: Some("Development only: enroll with caller-supplied credentials or create a local-only account.".into()),
+                },
+                ManagementOperation {
+                    name: backup_enable::ENABLE.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Start turning on backup for this computer. The Credential Vault asks the person to confirm.".into()),
+                },
+                ManagementOperation {
+                    name: backup_enable::CANCEL.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Cancel turning on backup before the first upload starts.".into()),
                 },
                 ManagementOperation {
                     name: RECOVER_OP.to_string(),
@@ -1470,6 +1492,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         provides: vec![
             // Backup and Restore is installed on this computer.
             "backup/v1".to_string(),
+            "engram-backup-enable/v1".to_string(),
             "doctor/v1".to_string(),
             BIND_NO_PROJECT_CAPABILITY.to_string(),
             "engram-hub-cuts/v1".to_string(),

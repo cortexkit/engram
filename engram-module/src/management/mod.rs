@@ -112,8 +112,14 @@ fn desktop_project_method(method: &str) -> bool {
 }
 
 fn paired_desktop_method(method: &str) -> bool {
-    // The roster query also remains available on the ordinary local route.
-    method == BACKUP_COMPUTERS_OP || desktop_project_method(method)
+    matches!(
+        method,
+        BACKUP_COMPUTERS_OP
+            | BACKUP_OVERVIEW_OP
+            | backup_app::watch::WATCH
+            | crate::backup_enable::ENABLE
+            | crate::backup_enable::CANCEL
+    ) || desktop_project_method(method)
 }
 
 fn local_project_method(method: &str) -> bool {
@@ -506,6 +512,10 @@ pub(crate) async fn handle_management_request_from(
     let project_run = request.method == project::OPERATION;
     let project_watch = request.method == project_files::WATCH;
     let paired = paired && paired_desktop_method(&request.method);
+    let setup_op = matches!(
+        request.method.as_str(),
+        crate::backup_enable::ENABLE | crate::backup_enable::CANCEL
+    );
     let caller_forbidden = || {
         send_route_error(
             writer,
@@ -522,7 +532,7 @@ pub(crate) async fn handle_management_request_from(
     if !project_watch && forbidden && !paired && !local_module {
         return caller_forbidden().await;
     }
-    if protected && !project_desktop && !local_module {
+    if (protected && !project_desktop && !local_module) || (setup_op && !project_desktop) {
         return send_route_error(
             writer,
             ver,
@@ -565,6 +575,18 @@ pub(crate) async fn handle_management_request_from(
     }
 
     let method = request.method.as_str();
+    if method == ENROLL_OP && !crate::enrollment::CALLER_ENROLLMENT_ALLOWED {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "backup_enable_required",
+            "Use engram.backup_enable to enroll this computer.",
+        )
+        .await;
+    }
     let backup_app_read = matches!(
         method,
         BACKUP_USAGE_OP
@@ -611,6 +633,15 @@ pub(crate) async fn handle_management_request_from(
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(error) => jobs::refuse(writer, &frame, error).await,
         };
+    }
+    if setup_op {
+        return match crate::backup_enable::handle(state, method, request.params).await {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(error) => jobs::refuse(writer, &frame, error).await,
+        };
+    }
+    if method == BACKUP_OVERVIEW_OP {
+        let _ = jobs::blocking(state, crate::backup_enable::observe).await;
     }
     if request.method == backup_app::watch::WATCH {
         return backup_app::watch::start(frame, writer, state).await;
@@ -794,6 +825,8 @@ fn cloud_address_override_refusal(
 /// exactly these (a test holds the two together), and the unknown-method
 /// refusal lists them.
 pub(crate) const MANAGEMENT_OPS: &[&str] = &[
+    crate::backup_enable::ENABLE,
+    crate::backup_enable::CANCEL,
     backup_app::delete_restore_points::OPERATION,
     crate::backup_app::jobs::RESTORE_START,
     crate::backup_app::jobs::RESTORE_STATUS,
@@ -1093,6 +1126,36 @@ mod project_desktop_tests {
             call(&tx, &mut rx, &state, BACKUP_RUN_OP).await["code"],
             "caller_forbidden"
         );
+    }
+
+    #[tokio::test]
+    async fn backup_setup_admits_only_app_bindings() {
+        for (binding, expected) in [
+            (desktop_management_bind_frame(), "invalid_request"),
+            (
+                paired_bind(FederatedPeerClass::App, None),
+                "invalid_request",
+            ),
+            (
+                management_bind_frame(json!({"kind":"direct"}), Value::Null),
+                "operator_carrier_required",
+            ),
+            (
+                management_bind_frame(
+                    json!({"kind":"reserved", "module_id":"callosum"}),
+                    Value::Null,
+                ),
+                "caller_forbidden",
+            ),
+        ] {
+            let state = Arc::new(EngramState::default());
+            let (tx, mut rx) = mpsc::channel(2);
+            handle_frame(binding, &tx, &state).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+            for method in [crate::backup_enable::ENABLE, crate::backup_enable::CANCEL] {
+                assert_eq!(call(&tx, &mut rx, &state, method).await["code"], expected);
+            }
+        }
     }
 
     #[tokio::test]

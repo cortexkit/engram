@@ -446,6 +446,18 @@ pub(crate) fn interrupted_publish_fixture(
 
 /// Read one HTTP request head and body from a mock-server connection.
 pub(crate) fn mock_read_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+    let (method, path, body, _) = mock_read_request_with_headers(stream);
+    (method, path, body)
+}
+
+pub(crate) fn mock_read_request_with_headers(
+    stream: &mut std::net::TcpStream,
+) -> (
+    String,
+    String,
+    Vec<u8>,
+    std::collections::BTreeMap<String, String>,
+) {
     use std::io::Read;
     // Some mock servers poll a non-blocking listener. On macOS an accepted
     // socket inherits that flag, so a read before the request arrives
@@ -470,13 +482,15 @@ pub(crate) fn mock_read_request(stream: &mut std::net::TcpStream) -> (String, St
     let mut request_line = lines.next().unwrap_or_default().split(' ');
     let method = request_line.next().unwrap_or_default().to_string();
     let path = request_line.next().unwrap_or_default().to_string();
-    let content_length = lines
-        .find_map(|line| {
+    let headers: std::collections::BTreeMap<_, _> = lines
+        .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().unwrap_or(0))
+            Some((name.to_ascii_lowercase(), value.trim().to_owned()))
         })
-        .unwrap_or(0);
+        .collect();
+    let content_length = headers
+        .get("content-length")
+        .map_or(0, |value| value.parse::<usize>().unwrap_or(0));
     let mut body = request[head_end + 4..].to_vec();
     while body.len() < content_length {
         let mut chunk = [0u8; 8192];
@@ -485,7 +499,7 @@ pub(crate) fn mock_read_request(stream: &mut std::net::TcpStream) -> (String, St
         body.extend_from_slice(&chunk[..received]);
     }
     body.truncate(content_length);
-    (method, path, body)
+    (method, path, body, headers)
 }
 
 pub(crate) fn mock_respond(stream: &mut std::net::TcpStream, content_type: &str, body: &[u8]) {

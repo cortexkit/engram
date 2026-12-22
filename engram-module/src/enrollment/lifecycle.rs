@@ -663,6 +663,9 @@ impl EngramState {
             .reporting_enrollment(false)
             .map_err(crate::keystore::ceremony_failure)?;
         let existing = enrollment.as_ref().map(|report| &report.state);
+        if self.backup_setup.busy() {
+            kf.require_no_backup_setup()?;
+        }
         if existing.is_some_and(|state| state.account_id != account_id || !state.cloud_account) {
             return Err(already_enrolled());
         }

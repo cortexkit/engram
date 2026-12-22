@@ -1,7 +1,5 @@
 //! Account-token requests identify the daemon as Engram, never as the app that asked for setup.
 
-#![allow(dead_code)]
-
 use std::{path::Path, time::Duration};
 
 use serde::Deserialize;
@@ -33,12 +31,13 @@ impl Audience {
 
 pub(super) struct AccountToken {
     pub(super) jwt: Zeroizing<String>,
-    pub(super) expires_at_ms: u64,
+    pub(super) received_at: Instant,
     pub(super) account_id: [u8; 16],
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Error {
+    ConnectUnavailable,
     Unavailable,
     Cancelled,
     TimedOut,
@@ -57,11 +56,22 @@ pub(super) async fn account_token(
     started_at: Instant,
     cancel: &CancellationToken,
 ) -> Result<AccountToken, Error> {
+    account_token_with_open(path, audience, started_at, cancel, || {}).await
+}
+
+pub(super) async fn account_token_with_open(
+    path: &Path,
+    audience: Audience,
+    started_at: Instant,
+    cancel: &CancellationToken,
+    on_open: impl FnOnce(),
+) -> Result<AccountToken, Error> {
     let consumer = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::Cancelled),
-        connected = crate::hub_keys::connect_claimed(path) => connected.map_err(|_| Error::Unavailable)?,
+        connected = crate::hub_keys::connect_claimed(path) => connected.map_err(|_| Error::ConnectUnavailable)?,
     };
+    on_open();
     let result = read_token(&consumer, audience, started_at, cancel).await;
     // This consumer owns only the token route. Closing it also withdraws the
     // question if no reply has arrived, without touching other vault calls.
@@ -136,7 +146,8 @@ struct Refusal<'a> {
 #[derive(Deserialize)]
 struct WireToken<'a> {
     jwt: &'a str,
-    expires_at_ms: u64,
+    #[serde(rename = "expires_at_ms")]
+    _expires_at_ms: u64,
     audience: &'a str,
     account: &'a str,
 }
@@ -151,7 +162,7 @@ fn decode(body: &[u8], audience: Audience, since_start: Duration) -> Result<Acco
             let account_id = engram_core::ulid::decode(wire.account).ok_or(Error::Unavailable)?;
             Ok(AccountToken {
                 jwt: Zeroizing::new(wire.jwt.to_owned()),
-                expires_at_ms: wire.expires_at_ms,
+                received_at: Instant::now(),
                 account_id,
             })
         }
@@ -180,7 +191,7 @@ fn refusal(code: &str, detail: Option<&Value>, since_start: Duration) -> Error {
 pub(super) fn test_token() -> AccountToken {
     AccountToken {
         jwt: Zeroizing::new("fixture.read.token".into()),
-        expires_at_ms: u64::MAX,
+        received_at: Instant::now(),
         account_id: [2; 16],
     }
 }

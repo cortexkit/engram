@@ -55,6 +55,7 @@ fn manifest_declares_exact_capabilities() {
         manifest["capabilities"]["provides"],
         json!([
             "backup/v1",
+            "engram-backup-enable/v1",
             "doctor/v1",
             BIND_NO_PROJECT_CAPABILITY,
             "engram-hub-cuts/v1",
@@ -73,7 +74,7 @@ fn manifest_declares_module_and_display_names() {
 }
 
 #[test]
-fn manifest_declares_only_project_capture_and_transfer_to_paired_apps() {
+fn manifest_limits_paired_apps_to_projects_computers_and_backup_setup() {
     let wire = serde_json::to_value(manifest("engram")).unwrap();
     assert_eq!(wire["hosts_third_party_code"], false);
     assert_eq!(
@@ -90,9 +91,20 @@ fn manifest_declares_only_project_capture_and_transfer_to_paired_apps() {
                 {"surface":"management", "name":"project_files.preview", "audience":["app"]},
                 {"surface":"management", "name":"project_files.bring", "audience":["app"], "title":"Bring project files"},
                 {"surface":"management", "name":"project_files.sources", "audience":["app"]},
-                {"surface":"management", "name":"backup.computers", "audience":["app"]}
+                {"surface":"management", "name":"backup.computers", "audience":["app"]},
+                {"surface":"management", "name":"backup.overview", "audience":["app"]},
+                {"surface":"management", "name":"backup.overview_watch", "audience":["app"]},
+                {"surface":"management", "name":"engram.backup_enable", "audience":["app"]},
+                {"surface":"management", "name":"engram.backup_enable_cancel", "audience":["app"]}
             ],
         })
+    );
+    assert_eq!(
+        wire["provider_declarations"]["claustrum"],
+        json!({"v":1,"grants":[
+            {"audience":"cortexkit-account:backup-read", "operation":"account_token"},
+            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"}
+        ]})
     );
 }
 

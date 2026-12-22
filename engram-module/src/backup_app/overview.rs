@@ -130,6 +130,15 @@ impl EngramState {
         let recovery_problem = self
             .restore_recovery_refusal()
             .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
+        if matches!(self.reporting_enrollment(false), Ok(None)) {
+            let mut reply = OverviewInputs {
+                health_problem: recovery_problem,
+                ..OverviewInputs::default()
+            }
+            .render();
+            reply["setup"] = json!(self.backup_setup.off_snapshot());
+            return Ok((None, reply));
+        }
         let ks = match (self.enrollment_checked(), &recovery_problem) {
             (Ok(Some(ks)), _) => ks,
             (_, Some(problem)) => {
@@ -191,6 +200,9 @@ impl EngramState {
             inputs.progress = None;
         }
         let mut reply = inputs.render();
+        if let Some(setup) = crate::backup_enable::overview_setup(self) {
+            reply["setup"] = json!(setup);
+        }
         if let Some(key) = super::recovery_key_status(Some(&ks.persisted())) {
             reply["recoveryKey"] = key;
             if let Some(recovery_move) = crate::enrollment::recovery_move::overview(&ks) {

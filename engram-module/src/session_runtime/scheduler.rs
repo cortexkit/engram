@@ -284,11 +284,19 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
     // repeat the same scan back to back.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
+    let mut enrollment = state
+        .keystore
+        .as_ref()
+        .map(crate::keystore::KeystoreFile::subscribe_enrollment_changes);
     let mut retry_at = None;
     loop {
         tokio::select! {
             _ = ticker.tick() => {},
             _ = SESSION_WRITER_WAKE.notified() => {},
+            _ = async {
+                if let Some(enrollment) = &mut enrollment { let _ = enrollment.changed().await; }
+                else { std::future::pending::<()>().await; }
+            } => {},
             _ = async {
                 if let Some(deadline) = retry_at {
                     tokio::time::sleep_until(deadline).await;

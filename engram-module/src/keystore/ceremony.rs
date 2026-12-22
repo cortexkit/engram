@@ -13,6 +13,14 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) struct CeremonyGuard(MutexGuard<'static, ()>);
 
+pub(crate) fn try_lock() -> Option<CeremonyGuard> {
+    match LOCK.try_lock() {
+        Ok(guard) => Some(CeremonyGuard(guard)),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(CeremonyGuard(err.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 pub(crate) fn lock() -> CeremonyGuard {
     CeremonyGuard(
         LOCK.lock()

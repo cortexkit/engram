@@ -17,7 +17,7 @@ mod recovery_renewal;
 mod revoke_journal;
 mod revoke_recovery_key;
 mod rotation;
-mod test_cloud;
+pub(crate) mod test_cloud;
 mod unenroll;
 mod wrapper_limit_resume;
 mod wrapper_signed;

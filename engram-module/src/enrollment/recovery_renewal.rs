@@ -56,9 +56,19 @@ pub(crate) fn health(state: &PersistedState) -> Option<RecoveryHealth> {
 
 pub(crate) async fn run(state: Arc<EngramState>) {
     let mut timer = daily_timer();
+    let mut enrollment = state
+        .keystore
+        .as_ref()
+        .map(KeystoreFile::subscribe_enrollment_changes);
     loop {
-        // The first tick is immediate; subsequent ticks check at most daily.
-        timer.tick().await;
+        // Check a new enrollment without waiting until tomorrow's tick.
+        tokio::select! {
+            _ = timer.tick() => {},
+            _ = async {
+                if let Some(enrollment) = &mut enrollment { let _ = enrollment.changed().await; }
+                else { std::future::pending::<()>().await; }
+            } => {},
+        }
         let state = Arc::clone(&state);
         let result = tokio::task::spawn_blocking(move || {
             let result = check_enrollment(&state);

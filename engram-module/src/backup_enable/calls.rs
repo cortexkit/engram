@@ -1,0 +1,387 @@
+use std::{sync::Arc, time::Duration};
+
+use engram_store::BackupRequestUpdate;
+use serde_json::{json, Value};
+
+use crate::{
+    backup_app::{
+        jobs,
+        request_keys::{Answer, Refusal, RequestKey, Scope},
+    },
+    EngramState,
+};
+
+use super::{
+    coordinator::{Setup, State},
+    flow, SetupCoordinator,
+};
+
+pub(crate) const ENABLE: &str = "engram.backup_enable";
+pub(crate) const CANCEL: &str = "engram.backup_enable_cancel";
+const MIN_QUOTA: u64 = 1_000_000_000;
+const MAX_QUOTA: u64 = 50_000_000_000;
+
+fn key(value: &Value) -> Result<&str, Refusal> {
+    value
+        .as_str()
+        .filter(|key| (1..=128).contains(&key.chars().count()))
+        .ok_or_else(|| Refusal::new("invalid_request", "requestKey must be 1–128 characters"))
+}
+
+fn enable_params(params: &Value) -> Result<(&str, u64), Refusal> {
+    let quota = params["quotaBytes"]
+        .as_u64()
+        .filter(|quota| (MIN_QUOTA..=MAX_QUOTA).contains(quota))
+        .ok_or_else(|| {
+            Refusal::new(
+                "invalid_request",
+                "quotaBytes must be from 1000000000 to 50000000000",
+            )
+        })?;
+    if params.as_object().is_none_or(|obj| obj.len() != 2) {
+        return Err(Refusal::new(
+            "invalid_request",
+            "backup enable needs requestKey and quotaBytes",
+        ));
+    }
+    Ok((key(&params["requestKey"])?, quota))
+}
+
+fn cancel_params(params: &Value) -> Result<Option<&str>, Refusal> {
+    let obj = params
+        .as_object()
+        .filter(|obj| obj.keys().all(|key| key == "requestKey"))
+        .ok_or_else(|| {
+            Refusal::new(
+                "invalid_request",
+                "backup enable cancel takes only an optional requestKey",
+            )
+        })?;
+    obj.get("requestKey").map(key).transpose()
+}
+
+fn reply(setup: Setup) -> Value {
+    json!({"setup": setup})
+}
+
+fn with_setup(code: &str, message: &str, setup: Setup) -> Refusal {
+    Refusal {
+        code: code.into(),
+        detail: json!({"message": message, "setup": setup}),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Local,
+    Cloud,
+}
+
+fn enrollment(state: &EngramState) -> Result<Mode, Refusal> {
+    Ok(
+        match state
+            .reporting_enrollment(false)
+            .map_err(|detail| Refusal::new("internal", detail))?
+        {
+            Some(ks) if ks.state.cloud_account || ks.state.cloud_quota_bytes.is_some() => {
+                Mode::Cloud
+            }
+            Some(_) => Mode::Local,
+            None => Mode::Off,
+        },
+    )
+}
+
+fn ledger(state: &EngramState) -> Result<Scope, Refusal> {
+    let machine = state
+        .keystore
+        .as_ref()
+        .and_then(|file| file.machine.as_ref())
+        .ok_or_else(|| Refusal::new("internal", "This computer's identity is not available"))?;
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| Refusal::new("no_storage", "No managed storage"))?;
+    // A replay after a lost reply must not ask the person again, even if the
+    // daemon restarted or no account has signed in on this computer yet.
+    let scope = blake3::derive_key(
+        "engram/backup-enable/request-keys/v1",
+        machine.as_str().as_bytes(),
+    );
+    Ok(Scope {
+        store,
+        account: scope[..16].try_into().unwrap(),
+    })
+}
+
+fn binding(request_key: &str, quota: u64) -> Result<RequestKey, Refusal> {
+    RequestKey::parse(
+        ENABLE,
+        &mut json!({"requestKey":request_key,"quotaBytes":quota}),
+    )
+}
+
+fn binding_error(error: Refusal) -> Refusal {
+    if error.code == "request_key_reused" {
+        Refusal::new(
+            "invalid_request",
+            "requestKey was already used with a different quotaBytes",
+        )
+    } else {
+        error
+    }
+}
+
+pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value) -> Answer {
+    if method == CANCEL {
+        let key = cancel_params(&params)?.map(str::to_owned);
+        return jobs::blocking(state, move |state| {
+            if enrollment(state)? == Mode::Cloud {
+                return Ok(reply(Setup::new(State::On)));
+            }
+            state
+                .backup_setup
+                .cancel(key.as_deref())
+                .map(|setup| {
+                    reply(if setup.state == State::On {
+                        Setup::new(State::Off)
+                    } else {
+                        setup
+                    })
+                })
+                .map_err(|setup| {
+                    with_setup("too_late", "The first upload has already started", setup)
+                })
+        })
+        .await?;
+    }
+    let (key, quota) = enable_params(&params)?;
+    let key = key.to_owned();
+    // Admission and binding are serialized separately from the overview, so
+    // persisting a replay record never holds the lock used by a read or watch.
+    let _admission = state.backup_setup.admission.lock().await;
+    jobs::blocking(state, move |state| start(state, key, quota)).await?
+}
+
+fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
+    match enrollment(state)? {
+        Mode::Cloud => return Ok(reply(Setup::new(State::On))),
+        Mode::Local => {
+            return Err(Refusal::new(
+                "local_only_enrollment",
+                "This computer has a local-only enrollment",
+            ))
+        }
+        Mode::Off => {}
+    }
+    let scope = ledger(state)?;
+    let binding = binding(&key, quota)?;
+    if state.backup_setup.blocked() {
+        return Ok(reply(state.backup_setup.snapshot()));
+    }
+    if let Some(answer) = binding.replay(&scope).map_err(binding_error)? {
+        return answer;
+    }
+    let recorded = binding.pending(&scope).map_err(binding_error)?;
+    if state.backup_setup.busy() {
+        let current = state.backup_setup.snapshot();
+        if current.request_key.as_deref() == Some(&key) {
+            if current.quota_bytes != Some(quota) {
+                return Err(Refusal::new(
+                    "invalid_request",
+                    "requestKey was already used with a different quotaBytes",
+                ));
+            }
+            return Ok(reply(current));
+        }
+        return Err(with_setup(
+            "already_running",
+            "Backup setup is already running",
+            current,
+        ));
+    }
+    if let Some(recorded) = recorded {
+        let setup = Setup::stopped("interrupted").request(&key, quota);
+        let answer: Answer = Ok(reply(setup.clone()));
+        let wire = serde_json::to_vec(&answer).expect("setup reply serializes");
+        binding.advance_pending(&scope, &recorded, BackupRequestUpdate::Answer(&wire))?;
+        state.backup_setup.finished(setup);
+        return answer;
+    }
+    let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
+        Refusal::new("busy", "Recovery or enrollment is running on this computer")
+    })?;
+    if scope
+        .store
+        .pending_enrollment()
+        .map_err(crate::store_error)?
+        .is_some()
+        || scope
+            .store
+            .pending_recovery_confirm()
+            .map_err(crate::store_error)?
+            .is_some()
+    {
+        return Err(Refusal::new(
+            "busy",
+            "Recovery or enrollment is pending on this computer",
+        ));
+    }
+    binding.record_pending(&scope, Vec::new())?;
+    let cancel = state
+        .backup_setup
+        .begin(&key, quota)
+        .map_err(|setup| with_setup("already_running", "Backup setup is already running", setup))?;
+    let initial = state.backup_setup.snapshot();
+    let task_state = Arc::clone(state);
+    let task = tokio::spawn(async move {
+        let outcome = flow::attempt(Arc::clone(&task_state), key, quota, cancel).await;
+        finish(&task_state, outcome).await;
+    });
+    state.backup_setup.track(task.abort_handle());
+    Ok(reply(initial))
+}
+
+pub(crate) fn overview_setup(state: &EngramState) -> Option<Setup> {
+    match enrollment(state) {
+        Ok(Mode::Cloud) => Some(Setup::new(State::On)),
+        Ok(Mode::Local) => None,
+        _ => Some(state.backup_setup.off_snapshot()),
+    }
+}
+
+pub(crate) fn observe(state: &Arc<EngramState>) {
+    if state.recovery_request_refusal().is_none()
+        && matches!(enrollment(state), Ok(Mode::Off))
+        && state.backup_setup.start_read()
+    {
+        let task = tokio::spawn(flow::early_read(Arc::clone(state)));
+        state.backup_setup.track(task.abort_handle());
+    }
+}
+
+pub(crate) fn start_recovery(state: &Arc<EngramState>) -> tokio::task::JoinHandle<()> {
+    state.backup_setup.recover(None);
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        if let Some(outcome) = flow::reconcile(&state).await {
+            finish(&state, outcome).await;
+        } else if !state.backup_setup.blocked() {
+            state
+                .backup_setup
+                .finished(overview_setup(&state).unwrap_or_else(|| Setup::new(State::Off)));
+        }
+    })
+}
+
+async fn finish(state: &Arc<EngramState>, mut outcome: flow::Outcome) {
+    if outcome.setup.state != State::On && outcome.setup.offer.is_none() {
+        outcome.setup.offer = state.backup_setup.snapshot().offer;
+    }
+    let key_quota = outcome
+        .setup
+        .request_key
+        .clone()
+        .zip(outcome.setup.quota_bytes)
+        .or_else(|| {
+            outcome
+                .pending
+                .as_ref()
+                .map(|pending| (pending.request_key.clone(), pending.quota_bytes))
+        });
+    if let Some((key, quota)) = key_quota {
+        loop {
+            let key = key.clone();
+            let setup = outcome.setup.clone();
+            let recorded =
+                jobs::blocking(state, move |state| persist(state, &key, quota, setup)).await;
+            if matches!(recorded, Ok(Ok(()))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    if let Some(pending) = outcome.pending.take() {
+        if let Some(file) = &state.keystore {
+            if flow::erase(file, pending).await.is_err() {
+                flow::block(state);
+                return;
+            }
+        }
+    }
+    if state.backup_setup.blocked() {
+        return;
+    }
+    let on = outcome.setup.state == State::On;
+    state.backup_setup.finished(outcome.setup);
+    if on {
+        loop {
+            let run = jobs::blocking(state, |state| state.backup_run_management(&json!({}))).await;
+            if !matches!(run, Ok(Err((code, _))) if code == "busy") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+fn persist(state: &EngramState, key: &str, quota: u64, setup: Setup) -> Result<(), Refusal> {
+    let scope = ledger(state)?;
+    let binding = binding(key, quota)?;
+    if binding.replay(&scope)?.is_some() {
+        return Ok(());
+    }
+    let recorded = match binding.pending(&scope)? {
+        Some(recorded) => recorded,
+        None => binding.record_pending(&scope, Vec::new())?,
+    };
+    let answer: Answer = Ok(reply(setup));
+    let wire = serde_json::to_vec(&answer).expect("setup reply serializes");
+    binding.advance_pending(&scope, &recorded, BackupRequestUpdate::Answer(&wire))
+}
+
+impl SetupCoordinator {
+    pub(crate) fn stop(&self) {
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_restart_between_acceptance_and_journaling_replays_interrupted() {
+        let (path, mut state) = crate::test_support::ceremony_test_state();
+        state.keystore.as_mut().unwrap().machine =
+            Some("0123456789abcdef0123456789abcdef".parse().unwrap());
+        let scope = ledger(&state).unwrap();
+        let key = "lost-reply";
+        binding(key, MIN_QUOTA)
+            .unwrap()
+            .record_pending(&scope, Vec::new())
+            .unwrap();
+        // Startup found no draft in the vault. Stored admission still prevents
+        // a second confirmation when the app repeats its first call.
+        let state = Arc::new(state);
+        for _ in 0..2 {
+            assert_eq!(
+                start(&state, key.into(), MIN_QUOTA).unwrap(),
+                json!({
+                    "setup":{"state":"off","reason":"interrupted","requestKey":key,"quotaBytes":MIN_QUOTA},
+                })
+            );
+            assert!(!state.backup_setup.busy());
+        }
+        assert_eq!(
+            start(&state, key.into(), MAX_QUOTA).unwrap_err().code,
+            "invalid_request"
+        );
+        drop(scope);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+}

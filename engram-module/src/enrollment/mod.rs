@@ -7,6 +7,8 @@ pub(crate) mod lifecycle;
 pub(crate) mod recovery_move;
 pub(crate) mod recovery_renewal;
 pub(crate) mod recovery_seal;
+
+pub(crate) const CALLER_ENROLLMENT_ALLOWED: bool = cfg!(any(test, debug_assertions));
 pub(crate) mod rotation;
 pub(crate) mod unenroll;
 
@@ -212,6 +214,12 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        if !CALLER_ENROLLMENT_ALLOWED {
+            return Err((
+                "backup_enable_required".into(),
+                "Use engram.backup_enable to enroll this computer.".into(),
+            ));
+        }
         self.enroll_inner(params, false)
     }
 
@@ -1222,4 +1230,4 @@ impl EngramState {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

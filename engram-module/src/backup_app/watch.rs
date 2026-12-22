@@ -66,6 +66,7 @@ async fn stream(
 ) -> Result<(), Refusal> {
     let mut changes = state.backup_activity.subscribe();
     let mut transitions = state.backup_activity.transitions();
+    let mut setup = state.backup_setup.subscribe();
     let mut enrollment = state
         .keystore
         .as_ref()
@@ -79,20 +80,30 @@ async fn stream(
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut usage = tokio::time::interval(Duration::from_millis(super::usage::STATE_FRESH_MS));
     usage.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let first = snapshot(state, None).await?;
+    // The setup coordinator enforces the read cadence. Check sooner than its
+    // shortest interval so starting a read just after a tick does not cost
+    // the whole next interval.
+    let mut setup_reads = tokio::time::interval(Duration::from_secs(1));
+    setup_reads.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let first = snapshot(state, None, None).await?;
     deliver(writer, frame, &first.1).await?;
     let mut previous = Some(first);
     let mut next_progress = Instant::now() + Duration::from_secs(1);
     loop {
-        let event = tokio::select! {
+        let (event, setup_change) = tokio::select! {
             // A short capture may finish well before the next progress frame.
             // Keep its start and finish distinct rather than coalescing them.
-            event = transitions.recv() => event.ok(),
+            event = transitions.recv() => (event.ok(), None),
+            changed = setup.recv() => (None, changed.ok()),
             _ = async {
                 tokio::time::sleep_until(next_progress).await;
                 let _ = changes.changed().await;
-            } => None,
-            _ = clock.tick() => None,
+            } => (None, None),
+            _ = clock.tick() => (None, None),
+            _ = setup_reads.tick(), if previous.as_ref().is_some_and(|(account, _)| account.is_none()) => {
+                jobs::blocking(state, crate::backup_enable::observe).await?;
+                continue;
+            },
             _ = usage.tick() => {
                 refresh(state);
                 continue;
@@ -105,11 +116,11 @@ async fn stream(
                 }
             } => {
                 refresh(state);
-                None
+                (None, None)
             },
         };
-        let boundary = event.is_some();
-        let value = match snapshot(state, event).await {
+        let boundary = event.is_some() || setup_change.is_some();
+        let value = match snapshot(state, event, setup_change).await {
             Ok(value) => value,
             // An open watch can survive switching accounts. Never replay the
             // previous account's value while no enrollment is available.
@@ -141,11 +152,16 @@ fn refresh(state: &Arc<EngramState>) {
 async fn snapshot(
     state: &Arc<EngramState>,
     transition: Option<Transition>,
+    setup: Option<crate::backup_enable::Setup>,
 ) -> Result<(Option<[u8; 16]>, Value), Refusal> {
     jobs::blocking(state, move |state| {
-        state
+        let (account, mut reply) = state
             .overview(&json!({}), false, transition)
-            .map_err(Refusal::from)
+            .map_err(Refusal::from)?;
+        if let Some(setup) = setup {
+            reply["setup"] = json!(setup);
+        }
+        Ok((account, reply))
     })
     .await?
 }

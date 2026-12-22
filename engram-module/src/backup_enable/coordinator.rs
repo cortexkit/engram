@@ -33,9 +33,9 @@ pub(crate) struct Setup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) confirm_by_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) first_computer: Option<FirstComputer>,
+    pub(super) first_computer: Option<Box<FirstComputer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) offer: Option<Offer>,
+    pub(super) offer: Option<Box<Offer>>,
 }
 
 impl Setup {
@@ -81,11 +81,14 @@ struct Current {
     read_at: Option<Instant>,
     reading: bool,
     recovering: bool,
+    blocked: bool,
 }
 
 pub(crate) struct SetupCoordinator {
     current: Mutex<Current>,
     changes: broadcast::Sender<Setup>,
+    pub(super) admission: tokio::sync::Mutex<()>,
+    pub(super) tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl Default for SetupCoordinator {
@@ -98,15 +101,51 @@ impl Default for SetupCoordinator {
                 read_at: None,
                 reading: false,
                 recovering: false,
+                blocked: false,
             }),
             changes: broadcast::channel(32).0,
+            admission: Default::default(),
+            tasks: Default::default(),
         }
     }
 }
 
 impl SetupCoordinator {
+    pub(super) fn track(&self, task: tokio::task::AbortHandle) {
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        let current = self.current.lock().unwrap();
+        current.recovering || current.active.is_some() || current.blocked
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        self.current.lock().unwrap().blocked
+    }
+
+    pub(super) fn block(&self) {
+        let mut current = self.current.lock().unwrap();
+        current.active = None;
+        current.uploading = false;
+        current.recovering = false;
+        current.blocked = true;
+        self.broadcast(&mut current, Setup::failure("internal"));
+    }
     pub(crate) fn snapshot(&self) -> Setup {
         self.current.lock().unwrap().setup.clone()
+    }
+
+    pub(crate) fn off_snapshot(&self) -> Setup {
+        let setup = self.snapshot();
+        // A later unenroll must not leave the setup page saying backup is on.
+        if setup.state == State::On {
+            Setup::new(State::Off)
+        } else {
+            setup
+        }
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Setup> {
@@ -122,6 +161,13 @@ impl SetupCoordinator {
 
     pub(super) fn transition(&self, mut setup: Setup) {
         let mut current = self.current.lock().unwrap();
+        if current
+            .active
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return;
+        }
         if let (Some(key), Some(quota)) = (&current.setup.request_key, current.setup.quota_bytes) {
             setup = setup.request(key, quota);
         }
@@ -157,7 +203,7 @@ impl SetupCoordinator {
     }
 
     pub(super) fn cancel(&self, key: Option<&str>) -> Result<Setup, Setup> {
-        let current = self.current.lock().unwrap();
+        let mut current = self.current.lock().unwrap();
         if key.is_some() && key != current.setup.request_key.as_deref() {
             return Ok(current.setup.clone());
         }
@@ -170,6 +216,7 @@ impl SetupCoordinator {
             setup.request_key.clone_from(&current.setup.request_key);
             setup.quota_bytes = current.setup.quota_bytes;
             setup.offer.clone_from(&current.setup.offer);
+            self.broadcast(&mut current, setup.clone());
             return Ok(setup);
         }
         Ok(current.setup.clone())
@@ -201,12 +248,18 @@ impl SetupCoordinator {
 
     pub(super) fn start_read(&self) -> bool {
         let mut current = self.current.lock().unwrap();
+        let interval = if current.setup.state == State::Off {
+            300
+        } else {
+            15
+        };
         if current.active.is_some()
             || current.recovering
+            || current.blocked
             || current.reading
             || current
                 .read_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(300))
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(interval))
         {
             return false;
         }
@@ -218,7 +271,7 @@ impl SetupCoordinator {
     pub(super) fn finish_read(&self, mut setup: Setup) {
         let mut current = self.current.lock().unwrap();
         current.reading = false;
-        if current.active.is_some() || current.recovering {
+        if current.active.is_some() || current.recovering || current.blocked {
             return;
         }
         setup.request_key.clone_from(&current.setup.request_key);
@@ -228,5 +281,29 @@ impl SetupCoordinator {
             setup.reason = current.setup.reason;
         }
         self.broadcast(&mut current, setup);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_needs_recovery_key_overview_rechecks_when_the_vault_gets_a_key() {
+        let coordinator = SetupCoordinator::default();
+        let mut updates = coordinator.subscribe();
+        assert!(coordinator.start_read());
+        coordinator.finish_read(Setup::new(State::NeedsRecoveryKey));
+        assert!(updates.try_recv().unwrap().state == State::NeedsRecoveryKey);
+        tokio::time::advance(Duration::from_secs(14)).await;
+        assert!(!coordinator.start_read());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(coordinator.start_read());
+        coordinator.finish_read(Setup::new(State::Off));
+        assert!(updates.try_recv().unwrap().state == State::Off);
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(!coordinator.start_read());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(coordinator.start_read());
     }
 }

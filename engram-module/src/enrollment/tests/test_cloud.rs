@@ -1,4 +1,4 @@
-use crate::test_support::{mock_read_request, mock_respond};
+use crate::test_support::{mock_read_request_with_headers, mock_respond};
 use engram_core::device_name::{DeviceNameRecord, MAX_SEALED_LEN, MIN_SEALED_LEN};
 use engram_core::{cloud::sync, control, jwt::b64url_encode};
 use serde_json::{json, Value};
@@ -12,7 +12,7 @@ type ObserveControlSend = Box<dyn FnMut(&[u8]) + Send>;
 type CompetingRotation =
     Box<dyn FnOnce(&[control::ControlRecord]) -> control::ControlRecord + Send>;
 
-pub(super) struct CloudState {
+pub(crate) struct CloudState {
     pub chain: Vec<control::ControlRecord>,
     pub sent: Vec<Vec<u8>>,
     pub refuse_append: bool,
@@ -34,11 +34,13 @@ pub(super) struct CloudState {
     /// Computers reported as not yet reading RecoveryRenew. A RecoveryRenew
     /// append is refused `readers_not_ready` while any are listed.
     pub readers_pending: Vec<[u8; 16]>,
+    pub setup_permit: Option<SetupPermit>,
+    pub setup_drop_genesis_reply: bool,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SyncFault {
+pub(crate) enum SyncFault {
     NotEnrolled,
     Auth,
     Transport,
@@ -46,7 +48,7 @@ pub(super) enum SyncFault {
     RouteMissing,
 }
 
-pub(super) struct TestCloud {
+pub(crate) struct TestCloud {
     pub url: String,
     pub state: Arc<Mutex<CloudState>>,
     stop: std::sync::mpsc::Sender<()>,
@@ -75,6 +77,8 @@ impl TestCloud {
             requests: Vec::new(),
             refuse_device_name: false,
             readers_pending: Vec::new(),
+            setup_permit: None,
+            setup_drop_genesis_reply: false,
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -131,9 +135,78 @@ fn serve(
     joiner: Option<[u8; 32]>,
     sync_key: &[u8; 32],
 ) {
-    let (method, path, body) = mock_read_request(stream);
+    let (method, path, body, headers) = mock_read_request_with_headers(stream);
     state.requests.push((method.clone(), path.clone()));
     let family = path.rsplit('/').next().unwrap();
+    if let Some(permit) = &state.setup_permit {
+        let token = headers.get("x-engram-enable-attestation");
+        let wrapper = method == "PUT" && path.starts_with("/wrapper/");
+        let lifecycle = method == "POST" && family == "lifecycle";
+        if token.is_some() || wrapper || lifecycle {
+            if token != Some(&permit.jwt) || permit.now_ms >= permit.expiry_ms {
+                return reject(stream, 401, "unauthorized");
+            }
+            if headers.contains_key("authorization") {
+                return reject(stream, 403, "unexpected_credential");
+            }
+            if wrapper {
+                if family != permit.locator || *blake3::hash(&body).as_bytes() != permit.copy_hash {
+                    return reject(stream, 403, "attestation_binding");
+                }
+                if !state.chain.is_empty() {
+                    return reject(stream, 403, "wrapper_signature_required");
+                }
+                state.wrappers.insert(family.to_owned(), body);
+                return mock_respond(stream, "application/json", br#"{"status":"created"}"#);
+            }
+            if !lifecycle {
+                return reject(stream, 403, "attestation_forbidden");
+            }
+            if path != format!("/a/{}/lifecycle", permit.account) {
+                return reject(stream, 401, "unauthorized");
+            }
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            if request["operation"] != "genesis_create" {
+                return reject(stream, 403, "attestation_forbidden");
+            }
+            let wire: Vec<u8> = serde_json::from_value(request["control_record"].clone()).unwrap();
+            let record = control::record_from_bytes(&wire).unwrap();
+            if control::record_hash(&record) != permit.genesis_hash {
+                return reject(stream, 403, "attestation_binding");
+            }
+            if let Some(first) = state.chain.first() {
+                if control::record_to_bytes(first) != wire {
+                    return reject(stream, 409, "genesis_exists");
+                }
+            } else {
+                if !state.wrappers.contains_key(&permit.locator) {
+                    return reject(stream, 409, "recovery_copy_missing");
+                }
+                state.chain.push(record);
+                if state.setup_drop_genesis_reply {
+                    state.setup_drop_genesis_reply = false;
+                    return;
+                }
+            }
+            return mock_respond(stream, "application/json", br#"{"applied":true}"#);
+        }
+        if family == "sync-challenge" {
+            let enrolled = control::verify_chain(&state.chain)
+                .ok()
+                .is_some_and(|roster| {
+                    joiner.is_some_and(|device| roster.devices.contains_key(&device))
+                });
+            if !enrolled {
+                let date = chrono::DateTime::from_timestamp_millis(permit.now_ms as i64)
+                    .unwrap()
+                    .format("%a, %d %b %Y %H:%M:%S GMT");
+                let body = br#"{"code":"device_not_enrolled"}"#;
+                write!(stream, "HTTP/1.1 403 Forbidden\r\nDate: {date}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(body).unwrap();
+                return;
+            }
+        }
+    }
     if family == "sync-challenge" {
         if state.chain.is_empty() {
             stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\naccount not found").unwrap();
@@ -380,6 +453,16 @@ fn serve(
         _ => panic!("unexpected cloud request {method} {path}"),
     };
     mock_respond(stream, "application/json", response.to_string().as_bytes());
+}
+
+pub(crate) struct SetupPermit {
+    pub jwt: String,
+    pub account: String,
+    pub locator: String,
+    pub copy_hash: [u8; 32],
+    pub genesis_hash: [u8; 32],
+    pub now_ms: u64,
+    pub expiry_ms: u64,
 }
 
 fn reject(stream: &mut TcpStream, status: u16, code: &str) {
