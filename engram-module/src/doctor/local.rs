@@ -57,27 +57,20 @@ pub(super) fn check_data(data: &Path, findings: &mut Vec<Finding>) -> Result<(),
             vec![path_evidence("marker_file", PathCategory::Data, &erasure)?],
         )?);
     }
-    let mut leftovers = Vec::new();
-    for (name, field) in [
-        ("restore", "restore_dir"),
-        ("restore-backups", "restore_backups_dir"),
-    ] {
-        let path = data.join(name);
-        if disk::directory(&path)
-            && fs::read_dir(&path)
-                .map_err(|_| CheckError)?
-                .next()
-                .is_some()
-        {
-            leftovers.push(path_evidence(field, PathCategory::Data, &path)?);
-        }
-    }
-    if !leftovers.is_empty() {
+    // `restore-backups` is no sign of trouble: a restore that worked keeps the
+    // files it replaced there for a week.
+    let restore = data.join("restore");
+    if disk::directory(&restore)
+        && fs::read_dir(&restore)
+            .map_err(|_| CheckError)?
+            .next()
+            .is_some()
+    {
         findings.push(report(
             "restore.leftovers",
             Severity::Warning,
             summaries::RESTORE_INTERRUPTED,
-            leftovers,
+            vec![path_evidence("restore_dir", PathCategory::Data, &restore)?],
         )?);
     }
     Ok(())

@@ -150,8 +150,9 @@ fn doctor_detects_unfinished_erase_and_restore_work() {
     assert!(has(&findings, "restore.leftovers"));
     assert!(has(&findings, "unenroll.unfinished"));
     fs::remove_dir(restore.join("incomplete")).unwrap();
-    fs::create_dir_all(env.homes.data.join("restore-backups/incomplete")).unwrap();
-    assert!(has(&env.check(Mode::Quick), "restore.leftovers"));
+    // A finished restore keeps the replaced files here for a week.
+    fs::create_dir_all(env.homes.data.join("restore-backups/finished")).unwrap();
+    assert!(!has(&env.check(Mode::Quick), "restore.leftovers"));
 }
 
 #[test]
