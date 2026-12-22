@@ -1,7 +1,7 @@
 use super::{database_names::DatabaseRestoreNames, restore_plan_error};
 use engram_core::commit::{Entry, ItemKind};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Refusal = (String, String);
 
@@ -26,6 +26,26 @@ fn unmatched(paths: &[impl AsRef<str>]) -> Refusal {
 
 fn beneath<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
     path.strip_prefix(parent)?.strip_prefix('/')
+}
+
+/// Whether a write-ahead log or rollback journal for the database file `file`
+/// is on disk beside it.
+fn has_database_log(file: &Path) -> Result<bool, Refusal> {
+    for suffix in ["-wal", "-journal"] {
+        let mut path = file.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err((
+                    "restore_failed".into(),
+                    format!("{}: {error}", Path::new(&path).display()),
+                ))
+            }
+        }
+    }
+    Ok(false)
 }
 
 impl RestoreSelection {
@@ -155,6 +175,18 @@ impl RestoreSelection {
             if request.whole {
                 scoped.push(entry);
                 continue;
+            }
+            // SQLite would replay an old log over the file put back beside it.
+            // Restoring the whole entry moves the log away too, and names every
+            // other file in that folder in the plan the caller has to accept.
+            if let [item] = entry.items.as_slice() {
+                if !entry.entry_id.starts_with("repo/")
+                    && !item.path.contains('/')
+                    && has_database_log(&targets[&entry.entry_id].join(&item.path))?
+                {
+                    scoped.push(entry);
+                    continue;
+                }
             }
             let base = targets
                 .remove(&entry.entry_id)

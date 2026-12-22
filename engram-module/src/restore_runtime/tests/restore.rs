@@ -468,3 +468,126 @@ fn a_staged_generation_restores_offline_while_the_cloud_is_unreachable() {
     );
     let _ = std::fs::remove_dir_all(path);
 }
+
+/// Capture a one-file entry and restore it into a chosen folder, returning the
+/// restored file.
+fn restored_single_file(
+    home: &Path,
+    state: &EngramState,
+    source: &Path,
+    mechanism: &str,
+) -> (u64, PathBuf, PathBuf) {
+    let descriptor = home.join("single-file-catalog.json");
+    std::fs::write(
+        &descriptor,
+        json!({"schema_version":1,"module_id":"single","entries":[
+            {"entry_id":"single/data","class":"portable","mechanism":mechanism,"path":source.file_name().unwrap().to_str().unwrap()}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let run = state
+        .backup_run_management(&json!({
+            "descriptorPath": descriptor, "sourceRoot": source.parent().unwrap(), "captureOnly": true,
+        }))
+        .unwrap();
+    let generation = run["generation"].as_u64().unwrap();
+    let root = home.join("restored");
+    state
+        .restore_run(&json!({"generation": generation, "targetRoot": root}))
+        .unwrap();
+    let folder = root.join("single_data");
+    let file = std::fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    (generation, root, file)
+}
+
+/// SQLite replays whatever write-ahead log it finds beside a database file, so
+/// putting a database back must not leave the old log there.
+#[test]
+fn restoring_a_database_by_its_file_path_leaves_no_old_log_beside_it() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("sqlite-source");
+    std::fs::create_dir_all(&source).unwrap();
+    let live = rusqlite::Connection::open(source.join("state.db")).unwrap();
+    live.execute_batch(
+        "PRAGMA journal_mode=WAL; CREATE TABLE t(v INTEGER); INSERT INTO t VALUES(1);",
+    )
+    .unwrap();
+    let (generation, root, file) =
+        restored_single_file(&home, &state, &source.join("state.db"), "whole-db");
+    let beside = |suffix: &str| {
+        let mut name = file.file_name().unwrap().to_owned();
+        name.push(suffix);
+        file.with_file_name(name)
+    };
+    let read = || -> i64 {
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .query_row("SELECT v FROM t", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(read(), 1);
+
+    // Someone used the restored copy, and that program was killed: its last
+    // change is only in the log beside the database.
+    let kept = home.join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    let used = rusqlite::Connection::open(&file).unwrap();
+    used.execute_batch("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=999;")
+        .unwrap();
+    std::fs::copy(&file, kept.join("db")).unwrap();
+    std::fs::copy(beside("-wal"), kept.join("wal")).unwrap();
+    drop(used);
+    std::fs::copy(kept.join("db"), &file).unwrap();
+    std::fs::copy(kept.join("wal"), beside("-wal")).unwrap();
+    let note = file.with_file_name("note.txt");
+    std::fs::write(&note, b"added since").unwrap();
+
+    let selector = format!(
+        "single/data/{}",
+        file.file_name().unwrap().to_str().unwrap()
+    );
+    let mut request = json!({"generation": generation, "targetRoot": root, "paths": [selector]});
+    let refusal = state.restore_run(&request).unwrap_err();
+    assert_eq!(refusal.0, "would_overwrite", "{refusal:?}");
+    assert!(refusal.1.contains("note.txt"), "{refusal:?}");
+    assert_eq!(std::fs::read(&note).unwrap(), b"added since");
+    assert!(beside("-wal").exists());
+
+    request["overwrite"] = json!(true);
+    state.restore_run(&request).unwrap();
+    assert!(!beside("-wal").exists(), "the old log must not be replayed");
+    assert_eq!(read(), 1, "the database must read as it was backed up");
+    drop(state);
+    drop(live);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("plain-source");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree/notes"), b"backed up").unwrap();
+    let (generation, root, file) =
+        restored_single_file(&home, &state, &source.join("tree"), "filetree");
+    std::fs::write(&file, b"changed").unwrap();
+    let sibling = file.with_file_name("sibling");
+    std::fs::write(&sibling, b"added since").unwrap();
+    state
+        .restore_run(&json!({
+            "generation": generation, "targetRoot": root, "paths": ["single/data/notes"], "overwrite": true,
+        }))
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"backed up");
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"added since");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
