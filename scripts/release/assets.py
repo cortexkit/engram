@@ -163,9 +163,15 @@ def check_no_build_paths(name, content, folders=None):
             # private, and "s:/" would be found in every "https://".
             if not needle or re.fullmatch("[a-z]:", needle):
                 continue
-            # Don't print the path: it's what must not reach a log.
-            if any(f"{needle}/".encode() in text for text in texts):
-                raise ValueError(f"{name}: contains a path under {label}")
+            for text in texts:
+                found = text.find(f"{needle}/".encode())
+                if found < 0:
+                    continue
+                # Don't print the folder: it's what must not reach a log. The
+                # rest of the path tells which part of the build put it there.
+                start = found + len(needle) + 1
+                rest = re.match(rb"[\x20-\x7e]{0,120}", text[start:])[0].decode()
+                raise ValueError(f"{name}: contains a path under {label}: .../{rest}")
 
 
 def check_macos_signature(executable, ad_hoc):

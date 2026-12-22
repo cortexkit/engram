@@ -266,7 +266,7 @@ class ArchiveTest(ScratchRepository):
             script.write(f"# {home}/.cargo/registry/src/lib.rs\n")
         self.pack()
         result = self.verify(HOME=str(home))
-        self.assertRefused(result, "contains a path under the home folder")
+        self.assertRefused(result, "contains a path under the home folder: .../.cargo/registry/src/lib.rs")
         self.assertNotIn(str(home), result.stderr + result.stdout)
 
     def test_a_program_that_cannot_run_here_is_checked_by_its_bytes(self):
