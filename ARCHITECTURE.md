@@ -621,6 +621,19 @@ route and no implemented server reconstruction from R2 mirrors. See
   the expiry and grace interval proves it can no longer land. The daemon
   installs the final keys before erasing the pending item and launching an
   ordinary backup run. Retry keys in SQLite contain no credentials.
+- **Another computer.** `engram.backup_join` shares the setup coordinator and
+  computer-scoped request-key ledger. Only Connected Devices may carry the
+  two join operations from a claimless, verified, same-account peer Engram.
+  The receiving Engram persists an immutable request and files a person-present
+  Approvals card before making any enrollment challenge. It saves the first
+  decision matching the request and its computer before acknowledging the feed.
+  The requesting computer must read the approval to start the ceremony. The
+  approver then rechecks the pairing before adding it. Only `engram.join_status` on the
+  requesting computer's route returns the sealed answer. The new computer
+  keeps its one-time key and device seed in the vault, verifies the transfer
+  against the cloud chain and installs it without replacing existing keys.
+  Both ends resume from durable state after a restart; the joining computer
+  runs an ordinary first backup after installation.
 - **Signed acts.** An unsigned `quota_set` raise uses an account JWT.
   Purge, backup wipe, retention, entry-floor release,
   the reseed family and both quota directions (`QuotaLower`, `QuotaRaise`)

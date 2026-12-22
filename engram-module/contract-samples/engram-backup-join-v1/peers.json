@@ -1,0 +1,222 @@
+{
+  "in_backup": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "inBackup": true
+      }
+    }
+  },
+  "not_found": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "state": "not_found"
+      }
+    }
+  },
+  "not_in_backup": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "inBackup": false
+      }
+    }
+  },
+  "request_account_mismatch": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "account_mismatch",
+      "detail": {
+        "message": "The request belongs to another backup account."
+      },
+      "message": "The request belongs to another backup account."
+    }
+  },
+  "request_approved": {
+    "frame": "response",
+    "method": "engram.join_request",
+    "reply": {
+      "result": {
+        "state": "approved"
+      }
+    }
+  },
+  "request_invalid_blob": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "invalid_request",
+      "detail": {
+        "message": "Invalid enrollment request blob."
+      },
+      "message": "Invalid enrollment request blob."
+    }
+  },
+  "request_not_enrolled": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "not_enrolled",
+      "detail": {
+        "message": "This computer is not in the backup."
+      },
+      "message": "This computer is not in the backup."
+    }
+  },
+  "request_rate_limited": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "too_many_requests",
+      "detail": {
+        "message": "This computer has asked to join too often.",
+        "retryAfterMs": 3600000
+      },
+      "message": "This computer has asked to join too often."
+    }
+  },
+  "request_unknown_account": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "unavailable",
+      "detail": {
+        "message": "Backup join is temporarily unavailable."
+      },
+      "message": "Backup join is temporarily unavailable."
+    }
+  },
+  "request_unpaired": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "not_paired",
+      "detail": {
+        "message": "This computer is not paired and verified on the same account."
+      },
+      "message": "This computer is not paired and verified on the same account."
+    }
+  },
+  "request_update_required": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "update_required",
+      "detail": {
+        "message": "Update Approvals on this computer to join its backup."
+      },
+      "message": "Update Approvals on this computer to join its backup."
+    }
+  },
+  "request_waiting": {
+    "frame": "response",
+    "method": "engram.join_request",
+    "reply": {
+      "result": {
+        "expiresAtMs": 950400000,
+        "state": "waiting_for_person"
+      }
+    }
+  },
+  "status_approved_with_answer": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "approveBlob": "sealed",
+        "challengeBlob": "challenge-1",
+        "state": "approved"
+      }
+    }
+  },
+  "status_approved_without_answer": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "state": "approved"
+      }
+    }
+  },
+  "status_declined": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "state": "declined"
+      }
+    }
+  },
+  "status_failed": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "code": "challenge_rejected",
+        "state": "failed"
+      }
+    }
+  },
+  "status_timed_out": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "state": "timed_out"
+      }
+    }
+  },
+  "status_waiting": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "expiresAtMs": 950400000,
+        "state": "waiting_for_person"
+      }
+    }
+  },
+  "status_withdrawn": {
+    "frame": "response",
+    "method": "engram.join_status",
+    "reply": {
+      "result": {
+        "state": "withdrawn"
+      }
+    }
+  },
+  "withdraw_approved": {
+    "frame": "response",
+    "method": "engram.join_request",
+    "reply": {
+      "result": {
+        "state": "approved"
+      }
+    }
+  },
+  "withdraw_confirmed": {
+    "frame": "response",
+    "method": "engram.join_request",
+    "reply": {
+      "result": {
+        "state": "withdrawn"
+      }
+    }
+  },
+  "withdraw_unavailable": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "unavailable",
+      "detail": {
+        "message": "Backup join is temporarily unavailable."
+      },
+      "message": "Backup join is temporarily unavailable."
+    }
+  }
+}

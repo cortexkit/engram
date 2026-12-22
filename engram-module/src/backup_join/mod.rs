@@ -4,7 +4,7 @@ mod incoming;
 pub(crate) mod ports;
 
 pub(crate) use ceremony::scrub_reply;
-pub(crate) use incoming::{handle, run};
+pub(crate) use incoming::{handle, run, IncomingCoordinator};
 
 use engram_core::wire_hex;
 use serde_json::{json, Map, Value};
@@ -65,3 +65,17 @@ pub(crate) fn peer_computer(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn record_samples(file: &str, replies: std::collections::BTreeMap<&str, Value>) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("contract-samples/engram-backup-join-v1")
+        .join(file);
+    let actual = format!("{}\n", serde_json::to_string_pretty(&replies).unwrap());
+    if std::env::var_os("UPDATE_ENGRAM_BACKUP_JOIN_SAMPLES").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, actual).unwrap();
+    } else {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), actual);
+    }
+}

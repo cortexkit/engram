@@ -186,6 +186,46 @@ storage price uses the current account service price, including markup, for
 one billion bytes stored for 730 hours; usage charges are additional.
 `creditNanos` is shown only for prepaid credit and may be zero or negative.
 
+## Add a second computer from the app
+
+Capability: `engram-backup-join/v1`. `engram.backup_join {requestKey, computer?}`
+uses the same app admission, request-key replay and `{setup}` reply as
+`engram.backup_enable`. It starts in `needs_approval`, or in `off` when the app
+names a paired computer by its machine id. Without an id, Engram picks the first
+`ready` computer. If none is ready, it refuses `computer_away` without starting.
+`engram.backup_enable_cancel {requestKey?}` also cancels a join. It tries to
+withdraw the request for at most 10 seconds. If the other computer confirms
+that it started the enrollment ceremony, it refuses cancellation with
+`too_late`. Otherwise the target erases the attempt's keys, returns
+`needs_approval` with `cancelled`, and allows another attempt immediately.
+An unconfirmed withdrawal is retried in the background without blocking setup.
+
+While `needs_approval`, `setup.computers` lists verified same-account computers:
+`[{id, name, state, lastSeenMs?}]`. A missing list means the computers are not
+known yet; an empty list means no eligible computer was found. `ready` means
+the computer answered that it is enrolled; `away` means it is not connected;
+`unavailable` means it is paired but could not answer about backup. Only
+`away` includes a known `lastSeenMs`. The list refreshes in the background;
+overview does not wait for it. An active join shows `setting_up`, then `waiting_for_person` with
+`waitingFor: {name}` and `confirmByMs` from the card, then `setting_up` again
+after approval while keys are installed. While trying to reach the other
+computer in `setting_up`, setup may carry `computer_away`. On success setup
+becomes `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
+`timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
+`cloud_unavailable`, `vault_unavailable` or `internal`.
+
+The paired-computer share `backup-join` exposes only these operations. They
+require a Connected Devices federated `computer` stamp with origin
+`reserved:engram`, no carried claim, and a fresh verified, same-account roster
+entry. No app, phone or local module uses these operations.
+
+| Operation | Reply (`result`) |
+| --- | --- |
+| `engram.join_request {request, requestBlob}` | Records one request and files or resumes its card. Returns `waiting_for_person` with `expiresAtMs`, `approved` without blobs, or the terminal state. A new request withdraws the computer's older open card. More than three new cards per hour returns `too_many_requests` with `detail.retryAfterMs`. |
+| `engram.join_request {request, withdraw:true}` | Returns the resulting state. `approved` means the requester already started collecting the sealed answer; `unavailable` means the withdrawal was not confirmed. |
+| `engram.join_status {}` | Returns `{inBackup: boolean}`. |
+| `engram.join_status {request}` | Returns the original computer's request state. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. |
+
 ## Join completion
 
 `engram.enroll_complete` with an `approveBlob` verifies the approval against

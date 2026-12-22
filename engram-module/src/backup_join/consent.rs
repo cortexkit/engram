@@ -78,6 +78,9 @@ fn apply_record(
         return Ok(());
     }
     let phase = match record["state"].as_str() {
+        _ if record["binding"].is_null() && record["answered_choice_id"].is_null() => {
+            Phase::TimedOut
+        }
         Some("answered")
             if bound
                 && record["answered_choice_id"] == "allow"
@@ -239,10 +242,7 @@ pub(super) async fn withdraw_duplicate(
                 if matches!(
                     error.0.as_str(),
                     "elicitation_not_found" | "elicitation_not_owner"
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(error) => return Err(error),
         }
         offer.card_id = Some(answer.clone());

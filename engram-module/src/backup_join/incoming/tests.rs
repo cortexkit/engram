@@ -9,6 +9,24 @@ const FINGERPRINT: &str = "75877bb41d393b5fb8455ce60ecd8dda";
 const ACCOUNT: [u8; 16] = [9; 16];
 const NOW: u64 = 10 * DAY_MS;
 
+macro_rules! served {
+    ($name:literal) => {
+        serde_json::from_str::<Value>(include_str!(concat!(
+            "../../../tests/fixtures/backup-join-upstream/consent-requester-engram-v1/",
+            $name,
+            ".json"
+        )))
+        .unwrap()
+    };
+}
+
+fn apply_card_identity(mut record: Value, live: &Value) -> Value {
+    for field in ["elicitation_id", "binding", "expires_at_ms"] {
+        record[field] = live[field].clone();
+    }
+    record
+}
+
 thread_local! { static CLOCK: Cell<u64> = const { Cell::new(NOW) }; }
 
 fn now() -> u64 {
@@ -30,12 +48,13 @@ struct Cards {
 impl Cards {
     fn answer(&mut self, choice: &str, presence: Option<&str>, binding: Option<Value>) {
         let live = self.live.take().unwrap();
-        let mut answer = serde_json::from_str::<Value>(include_str!(
-            "../../../tests/fixtures/backup-join-upstream/astrocyte-alfonso-limit-requester-answers-reply.json"
-        )).unwrap()["result"]["records"][0].take();
-        answer["elicitation_id"] = live["elicitation_id"].clone();
+        let template = if choice == "deny" {
+            served!("decline-requester-get-reply")["result"].take()
+        } else {
+            served!("phone-approval-requester-answers-reply")["result"]["records"][0].take()
+        };
+        let mut answer = apply_card_identity(template, &live);
         answer["binding"] = binding.unwrap_or_else(|| live["binding"].clone());
-        answer["expires_at_ms"] = live["expires_at_ms"].clone();
         answer["answered_choice_id"] = json!(choice);
         answer["answered_at_ms"] = json!(now());
         if let Some(presence) = presence {
@@ -50,6 +69,8 @@ impl Cards {
 struct Fake {
     roster: Mutex<Value>,
     files: bool,
+    account: Option<[u8; 16]>,
+    account_error: Mutex<Option<&'static str>>,
     cards: Mutex<Cards>,
     challenges: AtomicUsize,
     approvals: AtomicUsize,
@@ -65,6 +86,8 @@ impl Fake {
         Self {
             roster: Mutex::new(recorded_roster("engram_account")),
             files: true,
+            account: Some(ACCOUNT),
+            account_error: Default::default(),
             cards: Default::default(),
             challenges: Default::default(),
             approvals: Default::default(),
@@ -146,11 +169,6 @@ impl Modules for Fake {
         match method {
             "consent.request" => {
                 assert!(self.files);
-                let filing: Value = serde_json::from_str(include_str!(
-                    "../../../tests/fixtures/backup-join-upstream/astrocyte-filing-overall-limit.json"
-                )).unwrap();
-                assert_eq!(filing["method"], method);
-                assert_eq!(filing["params"]["kind"], params["kind"]);
                 if cards.live.is_some() && !cards.answer_on_refile {
                     let mut original = cards.filed.last().unwrap().clone();
                     original["expires_in_ms"] = params["expires_in_ms"].clone();
@@ -164,17 +182,21 @@ impl Modules for Fake {
                     cards.answer("allow", Some("verified"), None);
                 }
                 cards.filed.push(params.clone());
-                let mut reply: Value = serde_json::from_str(include_str!(
-                    "../../../tests/fixtures/backup-join-upstream/astrocyte-overall-limit-filing-reply.json"
-                )).unwrap();
+                let mut reply = if cards.live.is_some() {
+                    served!("phone-approval-repeat-filing-reply")
+                } else {
+                    served!("phone-approval-filing-reply")
+                };
                 let id = cards
                     .live
                     .as_ref()
                     .map(|live| live["elicitation_id"].clone())
                     .unwrap_or_else(|| json!(format!("el_{}", cards.filed.len())));
                 reply["result"]["elicitation_id"] = id.clone();
-                cards.live = Some(json!({"elicitation_id": id, "state": "pending",
-                    "expires_at_ms": now() + params["expires_in_ms"].as_u64().unwrap(), "binding": params["binding"]}));
+                cards.live = Some(apply_card_identity(
+                    served!("phone-approval-open-requester-get-reply")["result"].take(),
+                    &json!({"elicitation_id": id, "expires_at_ms": now() + params["expires_in_ms"].as_u64().unwrap(), "binding": params["binding"]}),
+                ));
                 if std::mem::take(&mut cards.lose_filing_reply) {
                     return Err(unavailable());
                 }
@@ -200,7 +222,19 @@ impl Modules for Fake {
                     .iter()
                     .find(|answer| answer["elicitation_id"] == id)
                 {
-                    return Ok(answer.clone());
+                    return Ok(
+                        if method == "consent.withdraw" && answer["answered_choice_id"] == "allow" {
+                            let mut record = apply_card_identity(
+                                served!("withdraw-answered-withdraw-reply")["result"].take(),
+                                answer,
+                            );
+                            record["answered_at_ms"] = answer["answered_at_ms"].clone();
+                            record["presence"] = answer["presence"].clone();
+                            record
+                        } else {
+                            answer.clone()
+                        },
+                    );
                 }
                 if let Some(card) = cards
                     .live
@@ -210,9 +244,12 @@ impl Modules for Fake {
                     if method == "consent.get" {
                         return Ok(card.clone());
                     }
-                    let mut card = cards.live.take().unwrap();
-                    card["state"] = json!("withdrawn");
-                    return Ok(card);
+                    let mut record = apply_card_identity(
+                        served!("withdraw-open-withdraw-reply")["result"].take(),
+                        &cards.live.take().unwrap(),
+                    );
+                    record["answered_at_ms"] = json!(now());
+                    return Ok(record);
                 }
                 Err(refusal("elicitation_not_owner", "Unknown card"))
             }
@@ -224,7 +261,10 @@ impl Modules for Fake {
 #[async_trait::async_trait]
 impl Ceremony for Fake {
     async fn account(&self) -> Result<Option<[u8; 16]>, Refusal> {
-        Ok(Some(ACCOUNT))
+        if let Some(code) = *self.account_error.lock().unwrap() {
+            return Err(refusal(code, "Enrollment unavailable"));
+        }
+        Ok(self.account)
     }
 
     async fn challenge(&self, _: &str) -> Result<String, Refusal> {
@@ -307,6 +347,247 @@ impl Fixture {
 
 fn request(account: [u8; 16]) -> String {
     b64url_encode(&EnrollmentRequest::new(account, [2; 32], [3; 32]).encode())
+}
+
+async fn sample(method: &str, answer: Answer) -> Value {
+    let (writer, mut reader) = tokio::sync::mpsc::channel(1);
+    let ver = subc_protocol::PROTOCOL_VERSION;
+    match answer {
+        Ok(result) => crate::send_route_result(&writer, ver, 9, 3, 1, Ok(result))
+            .await
+            .unwrap(),
+        Err(error) => {
+            let frame = subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                crate::control_flags(),
+                9,
+                3,
+                1,
+                Vec::new(),
+            )
+            .unwrap();
+            crate::backup_app::jobs::refuse(&writer, &frame, error)
+                .await
+                .unwrap();
+        }
+    }
+    let reply = reader.recv().await.unwrap();
+    let kind = if reply.header.ty == subc_protocol::FrameType::Response {
+        "response"
+    } else {
+        "error"
+    };
+    json!({"method":method, "frame":kind, "reply":serde_json::from_slice::<Value>(&reply.body).unwrap()})
+}
+
+#[tokio::test]
+async fn backup_join_filing_matches_the_served_engram_card_and_refused_presence_leaves_it_pending()
+{
+    let f = Fixture::new();
+    let filing = served!("filing");
+    let id = filing["params"]["binding"]["computer"].as_str().unwrap();
+    let request_id = filing["params"]["binding"]["request"].as_str().unwrap();
+    f.double.roster.lock().unwrap()["computers"][0]["machine_id"] = json!(id);
+    f.double.roster.lock().unwrap()["computers"][0]["name"] = json!("Laptop");
+    f.double.roster.lock().unwrap()["self"]["name"] = json!("Studio");
+    let computer = Computer {
+        id: id.into(),
+        fingerprint: FINGERPRINT.into(),
+    };
+    let waiting = f
+        .incoming()
+        .dispatch(
+            computer.clone(),
+            REQUEST,
+            json!({"request":request_id,"requestBlob":request(ACCOUNT)}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.double.cards.lock().unwrap().filed,
+        vec![filing["params"].clone()]
+    );
+    let refused = served!("phone-approval-phone-answer-without-check-reply");
+    assert_eq!(refused["result"]["code"], "elicitation_presence_required");
+    assert_eq!(refused["result"]["elicitation"]["state"], "pending");
+    f.incoming().tick().await.unwrap();
+    assert_eq!(
+        f.incoming()
+            .dispatch(computer, STATUS, json!({"request":request_id}))
+            .await
+            .unwrap(),
+        waiting
+    );
+    assert_eq!(f.double.challenges.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn backup_join_peer_samples_match_management_frames() {
+    let mut replies = std::collections::BTreeMap::new();
+    let mut off = Fixture::new();
+    off.double.account = None;
+    replies.insert(
+        "not_in_backup",
+        sample(STATUS, off.send(STATUS, json!({})).await).await,
+    );
+    replies.insert(
+        "request_not_enrolled",
+        sample(REQUEST, off.file("join").await).await,
+    );
+    let f = Fixture::new();
+    replies.insert(
+        "in_backup",
+        sample(STATUS, f.send(STATUS, json!({})).await).await,
+    );
+    replies.insert(
+        "not_found",
+        sample(STATUS, f.send(STATUS, json!({"request":"unknown"})).await).await,
+    );
+    replies.insert(
+        "request_invalid_blob",
+        sample(
+            REQUEST,
+            f.send(REQUEST, json!({"request":"join", "requestBlob":"invalid"}))
+                .await,
+        )
+        .await,
+    );
+    replies.insert(
+        "request_account_mismatch",
+        sample(
+            REQUEST,
+            f.send(
+                REQUEST,
+                json!({"request":"join", "requestBlob":request([1;16])}),
+            )
+            .await,
+        )
+        .await,
+    );
+    replies.insert(
+        "request_waiting",
+        sample(REQUEST, f.file("join").await).await,
+    );
+    replies.insert(
+        "status_waiting",
+        sample(STATUS, f.send(STATUS, json!({"request":"join"})).await).await,
+    );
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    consent::answers(&f.double, &f.store, now()).await.unwrap();
+    replies.insert(
+        "status_approved_without_answer",
+        sample(STATUS, f.send(STATUS, json!({"request":"join"})).await).await,
+    );
+    replies.insert(
+        "request_approved",
+        sample(REQUEST, f.file("join").await).await,
+    );
+    replies.insert(
+        "withdraw_approved",
+        sample(
+            REQUEST,
+            f.send(REQUEST, json!({"request":"join","withdraw":true}))
+                .await,
+        )
+        .await,
+    );
+    f.incoming().tick().await.unwrap();
+    replies.insert(
+        "status_approved_with_answer",
+        sample(STATUS, f.send(STATUS, json!({"request":"join"})).await).await,
+    );
+    f.file("decline").await.unwrap();
+    f.double.cards.lock().unwrap().answer("deny", None, None);
+    f.incoming().tick().await.unwrap();
+    replies.insert(
+        "status_declined",
+        sample(STATUS, f.send(STATUS, json!({"request":"decline"})).await).await,
+    );
+    f.file("withdraw").await.unwrap();
+    replies.insert(
+        "withdraw_confirmed",
+        sample(
+            REQUEST,
+            f.send(REQUEST, json!({"request":"withdraw","withdraw":true}))
+                .await,
+        )
+        .await,
+    );
+    replies.insert(
+        "status_withdrawn",
+        sample(STATUS, f.send(STATUS, json!({"request":"withdraw"})).await).await,
+    );
+    replies.insert(
+        "request_rate_limited",
+        sample(REQUEST, f.file("fourth").await).await,
+    );
+    let f = Fixture::new();
+    f.file("expires").await.unwrap();
+    CLOCK.set(NOW + DAY_MS);
+    {
+        let mut cards = f.double.cards.lock().unwrap();
+        let live = cards.live.take().unwrap();
+        let mut record = apply_card_identity(
+            served!("deadline-requester-get-reply")["result"].take(),
+            &live,
+        );
+        record["answered_at_ms"] = json!(now());
+        cards.settled.push(record);
+    }
+    f.incoming().tick().await.unwrap();
+    replies.insert(
+        "status_timed_out",
+        sample(STATUS, f.send(STATUS, json!({"request":"expires"})).await).await,
+    );
+    let f = Fixture::new();
+    f.file("fails").await.unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    *f.double.challenge_error.lock().unwrap() = Some("challenge_rejected");
+    f.incoming().tick().await.unwrap();
+    f.status("fails").await;
+    f.incoming().tick().await.unwrap();
+    replies.insert(
+        "status_failed",
+        sample(STATUS, f.send(STATUS, json!({"request":"fails"})).await).await,
+    );
+    let mut f = Fixture::new();
+    f.double.cards.lock().unwrap().lose_filing_reply = true;
+    assert_eq!(f.file("lost").await.unwrap_err().code, "unavailable");
+    f.double.cards.lock().unwrap().unavailable = true;
+    replies.insert(
+        "withdraw_unavailable",
+        sample(
+            REQUEST,
+            f.send(REQUEST, json!({"request":"lost","withdraw":true}))
+                .await,
+        )
+        .await,
+    );
+    f.double.cards.lock().unwrap().unavailable = false;
+    f.double.files = false;
+    replies.insert(
+        "request_update_required",
+        sample(REQUEST, f.file("join").await).await,
+    );
+    *f.double.roster.lock().unwrap() = recorded_roster("engram_no_signed_list");
+    replies.insert(
+        "request_unknown_account",
+        sample(REQUEST, f.file("join").await).await,
+    );
+    f.double.roster.lock().unwrap()["computers"][0]["same_account"] = json!(false);
+    replies.insert(
+        "request_unpaired",
+        sample(REQUEST, f.file("join").await).await,
+    );
+    super::super::record_samples("peers.json", replies);
 }
 
 #[tokio::test]
@@ -400,12 +681,16 @@ async fn backup_join_files_the_exact_card_and_only_status_can_return_a_verified_
         .answer("allow", Some("verified"), None);
     f.incoming().tick().await.unwrap();
     assert_eq!(f.file("r").await.unwrap(), json!({"state": "approved"}));
+    assert_eq!(f.double.challenges.load(SeqCst), 0);
+    assert_eq!(f.status("r").await, json!({"state":"approved"}));
+    assert_eq!(f.double.challenges.load(SeqCst), 0);
     assert_eq!(
         f.send(REQUEST, json!({"request":"r", "withdraw":true}))
             .await
             .unwrap(),
         json!({"state":"approved"})
     );
+    f.incoming().tick().await.unwrap();
     let approved =
         json!({"state":"approved", "challengeBlob":"challenge-1", "approveBlob":"sealed"});
     assert_eq!(f.status("r").await, approved);
@@ -444,6 +729,8 @@ async fn backup_join_validates_binding_presence_and_pairing_after_the_answer() {
             .unwrap()
             .answer(choice, presence, binding);
         if revoke {
+            f.incoming().tick().await.unwrap();
+            f.status("r").await;
             f.double.roster.lock().unwrap()["computers"][0]["verified_by_person"] = json!(false);
         }
         f.incoming().tick().await.unwrap();
@@ -542,7 +829,7 @@ async fn backup_join_does_not_confirm_cancellation_until_the_card_is_withdrawn()
 }
 
 #[tokio::test]
-async fn backup_join_withdrawal_cannot_reverse_a_yes_even_before_the_background_poll() {
+async fn backup_join_withdraws_an_authorized_card_until_the_requester_reads_it() {
     let f = Fixture::new();
     f.file("r").await.unwrap();
     f.double
@@ -554,10 +841,55 @@ async fn backup_join_withdrawal_cannot_reverse_a_yes_even_before_the_background_
         .send(REQUEST, json!({"request":"r", "withdraw":true}))
         .await
         .unwrap();
-    assert_eq!(withdrawal, json!({"state":"approved"}));
+    assert_eq!(withdrawal, json!({"state":"withdrawn"}));
     assert_eq!(f.double.challenges.load(SeqCst), 0);
     f.incoming().tick().await.unwrap();
-    assert_eq!(f.status("r").await["state"], "approved");
+    assert_eq!(f.status("r").await["state"], "withdrawn");
+    assert_eq!(f.double.challenges.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn backup_join_does_not_add_a_computer_that_never_collects_an_approval() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.incoming().tick().await.unwrap();
+    CLOCK.set(NOW + DAY_MS);
+    f.incoming().tick().await.unwrap();
+    assert_eq!(f.status("r").await, json!({"state":"timed_out"}));
+    assert_eq!(f.double.approvals.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn backup_join_refuses_outdated_keys_before_filing_and_stops_once_they_are_known_outdated() {
+    let f = Fixture::new();
+    *f.double.account_error.lock().unwrap() = Some("keys_out_of_date");
+    assert_eq!(
+        f.send(STATUS, json!({})).await.unwrap(),
+        json!({"inBackup":false})
+    );
+    assert_eq!(f.file("r").await.unwrap_err().code, "not_enrolled");
+    assert!(f.double.cards.lock().unwrap().filed.is_empty());
+    *f.double.account_error.lock().unwrap() = None;
+    f.file("r").await.unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.incoming().tick().await.unwrap();
+    f.status("r").await;
+    *f.double.account_error.lock().unwrap() = Some("keys_out_of_date");
+    f.incoming().tick().await.unwrap();
+    assert_eq!(
+        f.status("r").await,
+        json!({"state":"failed", "code":"keys_out_of_date"})
+    );
+    assert_eq!(f.double.challenges.load(SeqCst), 0);
 }
 
 #[tokio::test]
@@ -609,6 +941,8 @@ async fn backup_join_reuses_the_yes_but_caps_fresh_challenges() {
             .lock()
             .unwrap()
             .answer("allow", Some("verified"), None);
+        f.incoming().tick().await.unwrap();
+        f.status("r").await;
         for _ in 0..7 {
             f.incoming().tick().await.unwrap();
         }

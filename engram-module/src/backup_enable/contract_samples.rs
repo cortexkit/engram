@@ -22,15 +22,15 @@ const CANCEL: &str = calls::CANCEL;
 const OVERVIEW: &str = "backup.overview";
 const WATCH: &str = "backup.overview_watch";
 
-struct Route {
-    state: Arc<EngramState>,
+pub(super) struct Route {
+    pub(super) state: Arc<EngramState>,
     tx: mpsc::Sender<Frame>,
     rx: mpsc::Receiver<Frame>,
     corr: u64,
 }
 
 impl Route {
-    async fn new(state: EngramState, binding: Frame) -> Self {
+    pub(super) async fn new(state: EngramState, binding: Frame) -> Self {
         let state = Arc::new(state);
         let (tx, mut rx) = mpsc::channel(16);
         handle_frame(binding, &tx, &state).await.unwrap();
@@ -43,7 +43,7 @@ impl Route {
         }
     }
 
-    async fn send(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn send(&mut self, method: &str, params: Value) -> Value {
         self.corr += 1;
         let mut flags = crate::control_flags();
         if method == WATCH {

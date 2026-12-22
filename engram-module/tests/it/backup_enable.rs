@@ -154,7 +154,10 @@ async fn call(
     )
 }
 
-async fn project_catalog(connection: &Path, projects: Value) -> tokio::task::JoinHandle<()> {
+pub(super) async fn project_catalog(
+    connection: &Path,
+    projects: Value,
+) -> tokio::task::JoinHandle<()> {
     let mut stream = support::connect_consumer(connection).await;
     let manifest = ModuleManifest::builder("entorhinal", "0.0.0")
         .protocol_ver(PROTOCOL_VERSION)

@@ -65,6 +65,7 @@ pub(super) fn is_permanent(code: &str) -> bool {
             | "new_key_refused"
             | "control_chain_full"
             | "enrollment_recipient_revoked"
+            | "keys_out_of_date"
     )
 }
 
@@ -79,10 +80,14 @@ pub(super) trait Ceremony: Sync {
 impl Ceremony for Arc<EngramState> {
     async fn account(&self) -> Result<Option<[u8; 16]>, Refusal> {
         blocking(self, |state| {
-            state.enrollment_checked().map(|ks| {
-                ks.filter(|ks| ks.cloud_account || ks.cloud_quota_bytes.is_some())
-                    .map(|ks| ks.account_id)
-            })
+            let Some(keys) = state
+                .enrollment_checked()?
+                .filter(|ks| ks.is_cloud_enrollment())
+            else {
+                return Ok(None);
+            };
+            keys.require_current_bmks()?;
+            Ok(Some(keys.account_id))
         })
         .await
         .map_err(|_| unavailable())?

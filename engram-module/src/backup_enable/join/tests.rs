@@ -21,8 +21,28 @@ fn attempt() -> Attempt {
         request: None,
         confirm_by_ms: None,
         authorized: false,
-        cancel_requested: false,
+        collecting_keys: false,
     }
+}
+
+async fn start_without_test_contention(state: &Arc<EngramState>, params: Value) -> Answer {
+    // Independent fixtures share the process-wide ceremony lock. A busy
+    // result from that lock does not say anything about this fixture's setup.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let result = start(state, params.clone()).await;
+            if !result.as_ref().is_err_and(|error| {
+                error.code == "busy"
+                    && error.detail["message"]
+                        == "Recovery or enrollment is running on this computer"
+            }) {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("test ceremony lock did not become available")
 }
 
 #[tokio::test]
@@ -115,7 +135,7 @@ async fn backup_join_uses_the_first_computer_selected_before_it_restarts() {
             last_seen_ms: None,
         },
     ]));
-    let reply = start(&state, json!({"requestKey":"selected"}))
+    let reply = start_without_test_contention(&state, json!({"requestKey":"selected"}))
         .await
         .unwrap();
     assert_eq!(reply["setup"]["state"], "setting_up");
@@ -140,6 +160,10 @@ fn backup_join_only_reports_away_before_the_card_and_keeps_its_deadline() {
     );
     attempt.authorized = true;
     assert_eq!(
+        calls::reply(attempt.progress(true))["setup"]["reason"],
+        "computer_away"
+    );
+    assert_eq!(
         calls::reply(attempt.progress(false)),
         json!({"setup":{"state":"setting_up", "requestKey":"attempt"}})
     );
@@ -147,6 +171,151 @@ fn backup_join_only_reports_away_before_the_card_and_keeps_its_deadline() {
         calls::reply(terminal(&json!({"state":"not_found"})).unwrap())["setup"]["reason"],
         "interrupted"
     );
+}
+
+#[tokio::test]
+async fn backup_join_cancel_while_away_releases_setup_for_a_different_computer() {
+    let (_directory, state) = fixture();
+    let mut attempt = attempt();
+    attempt.request = Some("already-sent".into());
+    let scope = calls::ledger(&state).unwrap();
+    attempt
+        .binding()
+        .unwrap()
+        .record_pending(&scope, serde_json::to_vec(&attempt).unwrap())
+        .unwrap();
+    assert!(state.backup_setup.begin_join(&attempt.key, false).is_ok());
+    let cancelled = calls::handle(&state, calls::CANCEL, json!({"requestKey":attempt.key}))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["setup"]["reason"], "cancelled");
+    let another = "44444444444444444444444444444444";
+    let started =
+        start_without_test_contention(&state, json!({"requestKey":"another", "computer":another}))
+            .await
+            .unwrap();
+    assert_eq!(started["setup"]["state"], "setting_up");
+    assert_eq!(journal(&state).unwrap().unwrap().2.computer, another);
+    state.backup_setup.stop();
+}
+
+#[test]
+fn backup_join_does_not_display_an_empty_list_before_discovery() {
+    let setup = Setup::new(State::NeedsApproval);
+    assert!(json!(setup).get("computers").is_none());
+}
+
+#[tokio::test]
+async fn backup_join_keeps_a_paired_computer_that_cannot_answer_about_backup() {
+    let row = serde_json::from_value(
+        json!({"machine_id":COMPUTER,"name":"Desk","fingerprint":COMPUTER,
+        "verified_by_person":true,"same_account":true,"connected":true}),
+    )
+    .unwrap();
+    let computer = classify_computer(row, |_| {
+        std::future::ready(Err(Refusal::new("fed_not_exposed", "Disabled")))
+    })
+    .await;
+    assert_eq!(json!(computer)["state"], "unavailable");
+}
+
+#[tokio::test]
+async fn backup_join_cancels_an_away_computer_during_a_poll_and_can_start_on_another() {
+    let (_directory, state) = fixture();
+    let mut attempt = attempt();
+    let account = [6; 16];
+    let requested = jobs::blocking(&state, move |state| {
+        state.enroll_request(&json!({"accountId":crate::hex16(&account)}))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    attempt.account = Some(account);
+    attempt.request = Some(requested["requestDigest"].as_str().unwrap().into());
+    let scope = calls::ledger(&state).unwrap();
+    let digest = scope
+        .store
+        .pending_enrollment()
+        .unwrap()
+        .unwrap()
+        .request_digest;
+    attempt
+        .binding()
+        .unwrap()
+        .record_pending(&scope, serde_json::to_vec(&attempt).unwrap())
+        .unwrap();
+    let token = state
+        .backup_setup
+        .begin_join(&attempt.key, false)
+        .ok()
+        .unwrap();
+    let (waiting, started) = tokio::sync::oneshot::channel();
+    let in_flight = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            let admission = state.backup_setup.admission.lock().await;
+            let mut poll = Poll {
+                state: &state,
+                token: &token,
+                admission: Some(admission),
+            };
+            poll.call(async {
+                waiting.send(()).unwrap();
+                std::future::pending::<()>().await
+            })
+            .await
+        }
+    });
+    started.await.unwrap();
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(2),
+        calls::handle(&state, calls::CANCEL, json!({"requestKey":attempt.key})),
+    )
+    .await
+    .expect("cancellation must not wait for a read from the other computer")
+    .unwrap();
+    assert_eq!(cancelled["setup"]["state"], "needs_approval");
+    assert_eq!(cancelled["setup"]["reason"], "cancelled");
+    assert!(in_flight.await.unwrap().is_err());
+    assert!(scope.store.pending_enrollment().unwrap().is_none());
+    jobs::blocking(&state, move |state| {
+        let lock = crate::keystore::ceremony::lock();
+        let ceremonies = lock.open(state.keystore.as_ref().unwrap()).unwrap();
+        assert!(ceremonies.requester(digest).is_err());
+    })
+    .await
+    .unwrap();
+    let next = "44444444444444444444444444444444";
+    assert_eq!(
+        start_without_test_contention(&state, json!({"requestKey":"retry", "computer":next}))
+            .await
+            .unwrap()["setup"]["state"],
+        "setting_up"
+    );
+    assert_eq!(journal(&state).unwrap().unwrap().2.computer, next);
+    state.backup_setup.stop();
+}
+
+#[test]
+fn backup_join_incomplete_pairing_is_not_an_empty_inventory() {
+    let base = json!({"machine_id":COMPUTER,"name":"Desk","fingerprint":COMPUTER,
+        "verified_by_person":true,"same_account":true,"connected":true});
+    for missing in ["same_account", "verified_by_person"] {
+        let mut row = base.clone();
+        row.as_object_mut().unwrap().remove(missing);
+        assert!(discovery_candidates(vec![serde_json::from_value(row).unwrap()]).is_none());
+    }
+}
+
+#[test]
+fn backup_join_discovery_distinguishes_not_read_empty_and_unknown_pairing() {
+    let coordinator = super::super::coordinator::SetupCoordinator::default();
+    coordinator.transition(Setup::new(State::NeedsApproval));
+    assert!(json!(coordinator.snapshot()).get("computers").is_none());
+    coordinator.finish_computers_read(Some(Vec::new()));
+    assert_eq!(json!(coordinator.snapshot())["computers"], json!([]));
+    coordinator.finish_computers_read(None);
+    assert_eq!(json!(coordinator.snapshot())["computers"], json!([]));
 }
 
 #[tokio::test]
@@ -215,6 +384,11 @@ async fn backup_join_computer_discovery_obeys_connected_devices_and_only_shows_l
             Some("away"),
         ),
         (Some(true), Ok(json!({"inBackup": false})), None),
+        (
+            Some(true),
+            Err(Refusal::new("fed_not_exposed", "Disabled")),
+            Some("unavailable"),
+        ),
         (Some(false), Ok(json!({"inBackup": true})), Some("away")),
     ] {
         let mut wire = row.clone();

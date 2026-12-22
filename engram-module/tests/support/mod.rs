@@ -270,6 +270,11 @@ impl TestDaemon {
         use_dev_cloud(&self.temp_dir.join("config"), url);
     }
 
+    pub(crate) fn use_dev_account(&mut self, url: &str) {
+        self.engram_env
+            .push(("ENGRAM_DEV_ACCOUNT_URL".into(), url.into()));
+    }
+
     /// Make the Engram launched next for this daemon close every page-map leaf
     /// at 2,048 rows, as builds before the byte budget did. Published backups
     /// still hold such maps, so restoring and patching them must keep working.
@@ -352,6 +357,24 @@ pub(crate) async fn start_daemon_with_operator_script(
     script: Option<&str>,
     limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
 ) -> TestDaemon {
+    start_daemon_for_test(with_storage, supervisor, bind_budget, script, limits, None).await
+}
+
+pub(crate) async fn start_daemon_for_backup_join(
+    supervisor: subc_daemon::SupervisorHandle,
+    machine: &str,
+) -> TestDaemon {
+    start_daemon_for_test(true, Some(supervisor), None, None, None, Some(machine)).await
+}
+
+async fn start_daemon_for_test(
+    with_storage: bool,
+    supervisor: Option<subc_daemon::SupervisorHandle>,
+    bind_budget: Option<Duration>,
+    script: Option<&str>,
+    limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
+    machine: Option<&str>,
+) -> TestDaemon {
     assert_scripted_test_process();
     let temp_dir = unique_temp_dir("engram-e2e-daemon");
     std::fs::create_dir_all(&temp_dir).unwrap();
@@ -385,6 +408,9 @@ pub(crate) async fn start_daemon_with_operator_script(
     let forwarding = std::sync::Arc::new(subc_daemon::ForwardingTable::default());
     forwarding.configure_operator_script(&operator_script, Some(&operator_events), limits);
     let mut control = ControlHandler::with_forwarding(std::sync::Arc::clone(&registry), forwarding);
+    if let Some(machine) = machine {
+        control = control.with_machine_id(Some(machine.parse().unwrap()));
+    }
     if with_storage {
         control =
             control.with_storage_config(Some(subc_daemon::daemon_config::StorageConfig::Sqlite {

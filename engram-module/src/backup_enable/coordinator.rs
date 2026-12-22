@@ -37,9 +37,9 @@ pub(crate) struct Setup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) offer: Option<Box<Offer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) computers: Option<Vec<super::join::Computer>>,
+    pub(super) computers: Option<Box<[super::join::Computer]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) waiting_for: Option<super::join::WaitingFor>,
+    pub(super) waiting_for: Option<Box<super::join::WaitingFor>>,
 }
 
 impl Setup {
@@ -52,7 +52,7 @@ impl Setup {
             confirm_by_ms: None,
             first_computer: None,
             offer: None,
-            computers: (state == State::NeedsApproval).then(Vec::new),
+            computers: None,
             waiting_for: None,
         }
     }
@@ -142,7 +142,11 @@ impl SetupCoordinator {
         self.current.lock().unwrap().joining
     }
 
-    pub(super) fn begin_join(&self, key: &str, recovering: bool) -> Result<(), Setup> {
+    pub(super) fn begin_join(
+        &self,
+        key: &str,
+        recovering: bool,
+    ) -> Result<CancellationToken, Setup> {
         let mut current = self.current.lock().unwrap();
         if current.active.is_some() || current.blocked || (current.recovering && !recovering) {
             return Err(current.setup.clone());
@@ -150,14 +154,20 @@ impl SetupCoordinator {
         current.recovering = false;
         current.joining = true;
         current.attempt_result = false;
-        current.active = Some(CancellationToken::new());
+        let token = CancellationToken::new();
+        current.active = Some(token.clone());
         let mut setup = Setup::new(State::SettingUp);
         setup.request_key = Some(key.into());
         setup
             .first_computer
             .clone_from(&current.setup.first_computer);
         self.broadcast(&mut current, setup);
-        Ok(())
+        Ok(token)
+    }
+
+    pub(super) fn join_installing(&self) -> bool {
+        let current = self.current.lock().unwrap();
+        current.joining && current.uploading
     }
 
     pub(super) fn start_computers_read(&self) -> bool {
@@ -180,7 +190,7 @@ impl SetupCoordinator {
         current.join_reading = false;
         if let (State::NeedsApproval, Some(computers)) = (current.setup.state, computers) {
             let mut setup = current.setup.clone();
-            setup.computers = Some(computers);
+            setup.computers = Some(computers.into_boxed_slice());
             self.broadcast(&mut current, setup);
         }
     }
@@ -311,7 +321,9 @@ impl SetupCoordinator {
         if setup.state != State::On && setup.offer.is_none() {
             setup.offer.clone_from(&current.setup.offer);
         }
-        current.active = None;
+        if let Some(token) = current.active.take().filter(|_| current.joining) {
+            token.cancel();
+        }
         current.uploading = false;
         current.recovering = false;
         current.joining = false;
@@ -348,8 +360,7 @@ impl SetupCoordinator {
         }
         if current.attempt_result
             && (matches!(setup.state, State::Off | State::Failed)
-                || (setup.state == State::NeedsApproval
-                    && current.setup.state == State::NeedsApproval))
+                || current.setup.state == State::NeedsApproval)
         {
             // A fresh offer is useful, but a quiet recheck is not a new
             // attempt and must not hide why the last one ended.

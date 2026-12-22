@@ -74,15 +74,11 @@ The storage limit is a ceiling, not a bill. The page shows the current storage p
 
 ### Add a second computer
 
-Adding a computer links it to the same backup account. You need both computers, but you don't need to enter your vault's recovery key.
+1. Sign in to the same CortexKit account on both computers. In Connected Devices, pair the new computer with one that already backs up, and compare the pairing code when asked.
+2. Open Backup and Restore for the new computer and select **Use these backups**. If the other computer is away, leave the request running. It continues when that computer comes back, even if you close the app or restart either computer.
+3. Open the approval card on the other computer, on your phone, or in your paired CortexKit app. Check the name of the new computer, then select **Let it use my backups** and verify it's you. You can cancel until the new computer starts collecting the backup keys, even when the other computer is away. If nobody answers the card within a day, nothing is shared.
 
-1. On the new computer, start a request with your backup account ID. Copy the request to a computer that already backs up.
-2. On that computer, answer the request and copy the answer back to the new computer.
-3. Both computers now show a short code. Check that the codes match.
-4. Approve on the computer that already backs up. A person must confirm at that computer.
-5. Copy the approval to the new computer and finish there. A person must confirm at this computer too.
-
-If another account change displaced the approved join, start a new challenge and compare the new short code before approving again. Do not retry the displaced challenge.
+After approval, the new computer starts its first backup automatically. It can read everything in your account's backups, including backups from your other computers. The original computer keeps backing up, and both computers count toward the same storage limit. There is no second code to compare or recovery key to enter. If you no longer have any computer that backs up, use [your recovery key](#recover-after-losing-every-computer) instead.
 
 ### Move existing backups to your vault's recovery key
 

@@ -39,6 +39,7 @@ pub(super) struct Computer {
 enum ComputerState {
     Ready,
     Away,
+    Unavailable,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -57,7 +58,8 @@ struct Attempt {
     request: Option<String>,
     confirm_by_ms: Option<u64>,
     authorized: bool,
-    cancel_requested: bool,
+    #[serde(default)]
+    collecting_keys: bool,
 }
 
 impl Attempt {
@@ -78,12 +80,13 @@ impl Attempt {
             if let Some(deadline) = self.confirm_by_ms {
                 setup.state = State::WaitingForPerson;
                 setup.confirm_by_ms = Some(deadline);
-                setup.waiting_for = Some(WaitingFor {
+                setup.waiting_for = Some(Box::new(WaitingFor {
                     name: self.name.clone().unwrap_or_else(|| "Computer".into()),
-                });
-            } else if away {
-                setup.reason = Some("computer_away");
+                }));
             }
+        }
+        if away && setup.state == State::SettingUp {
+            setup.reason = Some("computer_away");
         }
         self.setup(setup)
     }
@@ -275,7 +278,7 @@ fn start_locked(
         request: None,
         confirm_by_ms: None,
         authorized: false,
-        cancel_requested: false,
+        collecting_keys: false,
     };
     binding.record_pending(
         &scope,
@@ -286,14 +289,17 @@ fn start_locked(
 }
 
 fn begin(state: &Arc<EngramState>, attempt: &Attempt, recovering: bool) -> Result<(), Refusal> {
-    state
+    let token = state
         .backup_setup
         .begin_join(&attempt.key, recovering)
         .map_err(|setup| {
             calls::with_setup("already_running", "Backup setup is already running", setup)
         })?;
     state.backup_setup.transition(attempt.progress(false));
-    let task = tokio::spawn(run(Arc::clone(state)));
+    if attempt.collecting_keys {
+        state.backup_setup.mark_uploading();
+    }
+    let task = tokio::spawn(run(Arc::clone(state), token));
     state.backup_setup.track(task.abort_handle());
     Ok(())
 }
@@ -311,7 +317,7 @@ pub(super) fn resume(state: &Arc<EngramState>) -> bool {
         Ok(Some((_, _, attempt))) if begin(state, &attempt, true).is_ok() => true,
         Ok(None) => false,
         _ => {
-            state.backup_setup.block();
+            state.backup_setup.finished(needs_approval("internal"));
             true
         }
     }
@@ -350,9 +356,7 @@ async fn remote(
 async fn discover(modules: &LiveModules<'_>) -> Option<Vec<Computer>> {
     use futures_util::{stream, StreamExt};
     let list = modules.computers().await.ok()?;
-    let eligible = list.computers.into_iter().filter(|row| {
-        row.eligible() && engram_core::wire_hex::decode::<16>(&row.machine_id).is_some()
-    });
+    let eligible = discovery_candidates(list.computers)?;
     Some(
         stream::iter(eligible.map(|row| {
             classify_computer(row, |id| async move {
@@ -366,6 +370,17 @@ async fn discover(modules: &LiveModules<'_>) -> Option<Vec<Computer>> {
     )
 }
 
+fn discovery_candidates(
+    computers: Vec<ListedComputer>,
+) -> Option<impl Iterator<Item = ListedComputer>> {
+    if computers.iter().any(ListedComputer::pairing_unknown) {
+        return None;
+    }
+    Some(computers.into_iter().filter(|row| {
+        row.eligible() && engram_core::wire_hex::decode::<16>(&row.machine_id).is_some()
+    }))
+}
+
 async fn classify_computer<F: std::future::Future<Output = Answer>>(
     row: ListedComputer,
     probe: impl FnOnce(String) -> F,
@@ -375,8 +390,9 @@ async fn classify_computer<F: std::future::Future<Output = Answer>>(
     } else {
         match probe(row.machine_id.clone()).await {
             Ok(reply) if reply["inBackup"] == true => ComputerState::Ready,
+            Ok(reply) if reply["inBackup"] == false => return None,
             Err(error) if error.code == "fed_peer_away" => ComputerState::Away,
-            _ => return None,
+            _ => ComputerState::Unavailable,
         }
     };
     Some(Computer {
@@ -404,8 +420,8 @@ fn terminal(reply: &Value) -> Option<Setup> {
         "withdrawn" => Some(needs_approval("cancelled")),
         "declined" => Some(needs_approval("declined")),
         "timed_out" => Some(needs_approval("timed_out")),
-        "failed" => Some(Setup::failure(match reply["code"].as_str() {
-            Some("not_paired") => return Some(needs_approval("not_paired")),
+        "failed" => Some(needs_approval(match reply["code"].as_str() {
+            Some("not_paired") => "not_paired",
             Some("update_required") => "update_required",
             Some("unavailable" | "cloud_unreachable") => "cloud_unavailable",
             _ => "internal",
@@ -414,17 +430,68 @@ fn terminal(reply: &Value) -> Option<Setup> {
     }
 }
 
-async fn run(state: Arc<EngramState>) {
+struct Poll<'a> {
+    state: &'a Arc<EngramState>,
+    token: &'a CancellationToken,
+    admission: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+// A reply dropped while cancellation holds admission may already carry the
+// sealed transfer. Scrub it even though no caller can collect it.
+struct PeerReply(Value);
+
+impl Drop for PeerReply {
+    fn drop(&mut self) {
+        crate::backup_join::scrub_reply(&mut self.0);
+    }
+}
+
+impl Poll<'_> {
+    async fn call<T>(
+        &mut self,
+        future: impl std::future::Future<Output = T>,
+    ) -> Result<T, Refusal> {
+        // Wait for other providers without holding up cancellation. Reclaim
+        // admission before touching the keys, journal or setup for this attempt.
+        drop(self.admission.take());
+        let value = tokio::select! {
+            value = future => value,
+            () = self.token.cancelled() => return Err(internal()),
+        };
+        self.admission = Some(self.state.backup_setup.admission.lock().await);
+        if self.token.is_cancelled() {
+            return Err(internal());
+        }
+        Ok(value)
+    }
+
+    async fn request(
+        &mut self,
+        modules: &LiveModules<'_>,
+        computer: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<PeerReply, Refusal>, Refusal> {
+        self.call(async {
+            remote(modules, computer, method, params)
+                .await
+                .map(PeerReply)
+        })
+        .await
+    }
+}
+
+async fn run(state: Arc<EngramState>, token: CancellationToken) {
     let modules = LiveModules::new(&state);
     loop {
         let admission = state.backup_setup.admission.lock().await;
-        if !state.backup_setup.joining() {
+        if token.is_cancelled() {
             return;
         }
         let (scope, mut pending, mut attempt) = match journal(&state) {
             Ok(Some(value)) => value,
             Ok(None) => {
-                state.backup_setup.block();
+                state.backup_setup.finished(needs_approval("internal"));
                 return;
             }
             Err(_) => {
@@ -434,37 +501,41 @@ async fn run(state: Arc<EngramState>) {
             }
         };
         let delay = attempt.poll();
-        if let Ok(Some(setup)) = step(&state, &modules, &scope, &mut pending, &mut attempt).await {
+        let mut poll = Poll {
+            state: &state,
+            token: &token,
+            admission: Some(admission),
+        };
+        if let Ok(Some(setup)) = step(&mut poll, &modules, &scope, &mut pending, &mut attempt).await
+        {
             if finish(&state, &scope, &pending, &attempt, setup.clone())
                 .await
                 .is_ok()
             {
-                drop(admission);
+                drop(poll);
                 if setup.state == State::On {
                     calls::first_backup(&state).await;
                 }
                 return;
             }
         }
-        drop(admission);
+        drop(poll);
         tokio::select! {
             () = tokio::time::sleep(delay) => (),
             () = state.backup_setup.join_wake.notified() => (),
+            () = token.cancelled() => return,
         }
     }
 }
 
 async fn step(
-    state: &Arc<EngramState>,
+    poll: &mut Poll<'_>,
     modules: &LiveModules<'_>,
     scope: &Scope,
     pending: &mut BackupRequestPending,
     attempt: &mut Attempt,
 ) -> Result<Option<Setup>, Refusal> {
-    if attempt.cancel_requested && !attempt.authorized {
-        return withdraw(state, modules, scope, pending, attempt).await;
-    }
-
+    let state = poll.state;
     if attempt.authorized
         && scope
             .store
@@ -481,7 +552,7 @@ async fn step(
         return Ok(Some(if account.is_some() && account == attempt.account {
             Setup::new(State::On)
         } else {
-            Setup::failure("internal")
+            needs_approval("internal")
         }));
     }
 
@@ -492,15 +563,15 @@ async fn step(
         };
         // A request sent before the outage may already have an answer. Do not
         // create a fresh approval card now just because its filing reply was lost.
-        remote(
+        poll.request(
             modules,
             &attempt.computer,
             STATUS,
             json!({"request":request}),
         )
-        .await
+        .await?
     } else if first_call {
-        let computer = match modules.computers().await {
+        let computer = match poll.call(modules.computers()).await? {
             Ok(list) => list
                 .computers
                 .into_iter()
@@ -510,6 +581,9 @@ async fn step(
         let Some(computer) = computer else {
             return Ok(Some(needs_approval("not_paired")));
         };
+        if computer.pairing_unknown() {
+            return Ok(away(state, attempt));
+        }
         if let Err((code, _)) = computer.require_pairing() {
             return Ok(if code == "not_paired" {
                 Some(needs_approval("not_paired"))
@@ -522,13 +596,14 @@ async fn step(
             advance(scope, pending, attempt)?;
         }
         if attempt.account.is_none() {
-            let token = vault::account_token(
-                &state.connection_file_path,
-                vault::Audience::Read,
-                state.process_started_at,
-                &CancellationToken::new(),
-            )
-            .await;
+            let token = poll
+                .call(vault::account_token(
+                    &state.connection_file_path,
+                    vault::Audience::Read,
+                    state.process_started_at,
+                    poll.token,
+                ))
+                .await?;
             match token {
                 Ok(token) => {
                     attempt.account = Some(token.account_id);
@@ -541,11 +616,11 @@ async fn step(
                 ) if !attempt.expired() => return Ok(None),
                 Err(error) => {
                     let setup = flow::vault_failure(error);
-                    return Ok(Some(if setup.state == State::Failed {
-                        setup
-                    } else {
-                        Setup::failure(setup.reason.unwrap_or("vault_unavailable"))
-                    }));
+                    return Ok(Some(needs_approval(match setup.reason {
+                        Some("update_required") => "update_required",
+                        Some("internal") => "internal",
+                        _ => "vault_unavailable",
+                    })));
                 }
             }
         }
@@ -564,7 +639,7 @@ async fn step(
                     "already_enrolled" | "invalid_request" | "enrollment_pending"
                 ) =>
             {
-                return Ok(Some(Setup::failure("internal")));
+                return Ok(Some(needs_approval("internal")));
             }
             Err(_) if !attempt.expired() => return Ok(None),
             Err(_) => return Ok(Some(needs_approval("timed_out"))),
@@ -572,49 +647,48 @@ async fn step(
         let request = wire["requestDigest"].as_str().ok_or_else(internal)?;
         if attempt.request.as_deref() != Some(request) {
             if attempt.request.is_some() {
-                return Ok(Some(Setup::failure("internal")));
+                return Ok(Some(needs_approval("internal")));
             }
             attempt.request = Some(request.into());
             // Save the request id before the first call can reach the other computer.
             advance(scope, pending, attempt)?;
         }
-        remote(
+        poll.request(
             modules,
             &attempt.computer,
             REQUEST,
             json!({"request":request, "requestBlob":wire["requestBlob"]}),
         )
-        .await
+        .await?
     } else {
-        remote(
+        poll.request(
             modules,
             &attempt.computer,
             STATUS,
             json!({"request":attempt.request}),
         )
-        .await
+        .await?
     };
 
-    let mut reply = match result {
+    let mut received = match result {
         Ok(reply) => reply,
         Err(error) => {
             return Ok(match error.code.as_str() {
                 "not_paired" | "caller_forbidden" => Some(needs_approval("not_paired")),
                 "not_enrolled" => Some(needs_approval("interrupted")),
-                "update_required" => Some(Setup::failure("update_required")),
-                "account_mismatch" | "invalid_request" => Some(Setup::failure("internal")),
+                "update_required" => Some(needs_approval("update_required")),
+                "account_mismatch" | "invalid_request" => Some(needs_approval("internal")),
                 _ => away(state, attempt),
             })
         }
     };
-    if let Some(setup) = terminal(&reply) {
-        crate::backup_join::scrub_reply(&mut reply);
+    let reply = &mut received.0;
+    if let Some(setup) = terminal(reply) {
         return Ok(Some(setup));
     }
     match reply["state"].as_str() {
         Some("waiting_for_person") if !attempt.authorized => {
             attempt.confirm_by_ms = Some(reply["expiresAtMs"].as_u64().ok_or_else(internal)?);
-            crate::backup_join::scrub_reply(&mut reply);
             advance(scope, pending, attempt)?;
             state.backup_setup.transition(attempt.progress(false));
             Ok(None)
@@ -625,15 +699,21 @@ async fn step(
                 advance(scope, pending, attempt)?;
                 state.backup_setup.transition(attempt.progress(false));
             }
+            if !reply["challengeBlob"].is_string() || !reply["approveBlob"].is_string() {
+                return Ok(None);
+            }
+            if !attempt.collecting_keys {
+                // After a restart, the install may still need the one-time
+                // keys. Record that cancellation can no longer erase them.
+                attempt.collecting_keys = true;
+                advance(scope, pending, attempt)?;
+            }
             let (challenge, approve) = (reply["challengeBlob"].take(), reply["approveBlob"].take());
             let mut blobs = Value::Object(serde_json::Map::from_iter([
                 ("challengeBlob".into(), challenge),
                 ("approveBlob".into(), approve),
             ]));
-            if !blobs["challengeBlob"].is_string() || !blobs["approveBlob"].is_string() {
-                crate::backup_join::scrub_reply(&mut blobs);
-                return Ok(None);
-            }
+            state.backup_setup.mark_uploading();
             let result = jobs::blocking(state, move |state| {
                 let result = state.enroll_join_complete(&blobs);
                 crate::backup_join::scrub_reply(&mut blobs);
@@ -657,15 +737,12 @@ async fn step(
                             | "already_enrolled"
                     ) =>
                 {
-                    Ok(Some(Setup::failure("internal")))
+                    Ok(Some(needs_approval("internal")))
                 }
                 Err(_) => Ok(None),
             }
         }
-        _ => {
-            crate::backup_join::scrub_reply(&mut reply);
-            Ok(away(state, attempt))
-        }
+        _ => Ok(away(state, attempt)),
     }
 }
 
@@ -681,34 +758,43 @@ fn away(state: &EngramState, attempt: &Attempt) -> Option<Setup> {
     None
 }
 
-async fn withdraw(
-    state: &EngramState,
+async fn withdrawal_started(
     modules: &LiveModules<'_>,
-    scope: &Scope,
-    pending: &mut BackupRequestPending,
-    attempt: &mut Attempt,
-) -> Result<Option<Setup>, Refusal> {
-    let Some(request) = &attempt.request else {
-        return Ok(Some(needs_approval("cancelled")));
-    };
-    let reply = match remote(
-        modules,
-        &attempt.computer,
-        REQUEST,
-        json!({"request":request, "withdraw":true}),
+    computer: &str,
+    request: &str,
+) -> Result<bool, Refusal> {
+    let mut reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        remote(
+            modules,
+            computer,
+            REQUEST,
+            json!({"request":request, "withdraw":true}),
+        ),
     )
     .await
-    {
-        Ok(reply) => reply,
-        Err(_) => return Ok(away(state, attempt)),
-    };
-    if reply["state"] == "approved" {
-        attempt.authorized = true;
-        advance(scope, pending, attempt)?;
-        state.backup_setup.transition(attempt.progress(false));
-        return Ok(None);
-    }
-    Ok(terminal(&reply))
+    .map_err(|_| Refusal::new("unavailable", "The other computer did not answer"))??;
+    crate::backup_join::scrub_reply(&mut reply);
+    Ok(reply["state"] == "approved")
+}
+
+fn retry_withdrawal(state: &Arc<EngramState>, computer: String, request: String, end: u64) {
+    let cloned = Arc::clone(state);
+    let task = tokio::spawn(async move {
+        // The local keys are already erased. This retry only takes the card
+        // off the other computer; it never keeps a new attempt from starting.
+        let modules = LiveModules::new(&cloned);
+        while now_ms() < end {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if withdrawal_started(&modules, &computer, &request)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+    });
+    state.backup_setup.track(task.abort_handle());
 }
 
 async fn finish(
@@ -734,43 +820,61 @@ async fn finish(
     Ok(setup)
 }
 
+pub(super) fn cancel_installing(state: &EngramState, key: Option<&str>) -> Answer {
+    let setup = state.backup_setup.snapshot();
+    if key.is_some() && key != setup.request_key.as_deref() {
+        return Ok(calls::reply(setup));
+    }
+    Err(calls::with_setup(
+        "too_late",
+        "This computer has already started joining the backup",
+        setup,
+    ))
+}
+
 pub(super) async fn cancel(state: &Arc<EngramState>, key: Option<&str>) -> Answer {
+    if state.backup_setup.join_installing() {
+        return cancel_installing(state, key);
+    }
     let (scope, mut pending, mut attempt) = journal(state)?.ok_or_else(internal)?;
     if key.is_some_and(|key| key != attempt.key) {
         return Ok(calls::reply(state.backup_setup.snapshot()));
     }
-    let too_late = || {
-        calls::with_setup(
-            "too_late",
-            "This computer has already been approved for backup",
-            state.backup_setup.snapshot(),
-        )
-    };
-    if attempt.authorized {
-        return Err(too_late());
+    let mut retry = false;
+    if let Some(request) = &attempt.request {
+        match withdrawal_started(&LiveModules::new(state), &attempt.computer, request).await {
+            Ok(true) => {
+                attempt.authorized = true;
+                advance(&scope, &mut pending, &attempt)?;
+                state.backup_setup.transition(attempt.progress(false));
+                state.backup_setup.join_wake.notify_one();
+                return cancel_installing(state, key);
+            }
+            Ok(false) => (),
+            Err(_) => retry = true,
+        }
     }
-    if !attempt.cancel_requested {
-        attempt.cancel_requested = true;
-        advance(&scope, &mut pending, &attempt)?;
+    let setup = finish(
+        state,
+        &scope,
+        &pending,
+        &attempt,
+        needs_approval("cancelled"),
+    )
+    .await?;
+    if retry {
+        let end = attempt
+            .confirm_by_ms
+            .unwrap_or_else(now_ms)
+            .saturating_add(DAY_MS);
+        if let Some(request) = attempt.request {
+            retry_withdrawal(state, attempt.computer, request, end);
+        }
     }
-    // Keep retrying after a transport loss, including across restart. A local
-    // cancel reply must not race a yes that Approvals has already committed.
-    state.backup_setup.join_wake.notify_one();
-    let modules = LiveModules::new(state);
-    if let Some(setup) = withdraw(state, &modules, &scope, &mut pending, &mut attempt).await? {
-        return finish(state, &scope, &pending, &attempt, setup)
-            .await
-            .map(calls::reply);
-    }
-    if attempt.authorized {
-        return Err(too_late());
-    }
-    Err(calls::with_setup(
-        "unavailable",
-        "The other computer has not confirmed cancellation yet",
-        state.backup_setup.snapshot(),
-    ))
+    Ok(calls::reply(setup))
 }
 
+#[cfg(test)]
+mod samples;
 #[cfg(test)]
 mod tests;

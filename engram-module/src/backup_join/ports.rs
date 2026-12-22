@@ -29,8 +29,7 @@ pub(crate) struct ListedComputer {
     pub(crate) machine_id: String,
     pub(super) fingerprint: String,
     pub(super) name: Option<String>,
-    #[serde(default)]
-    verified_by_person: bool,
+    verified_by_person: Option<bool>,
     same_account: Option<bool>,
     #[serde(default)]
     removed: bool,
@@ -44,13 +43,21 @@ impl ListedComputer {
     }
 
     pub(crate) fn require_pairing(&self) -> Result<(), Refusal> {
-        if !self.verified_by_person || self.removed || self.same_account == Some(false) {
+        if self.verified_by_person != Some(true) || self.removed || self.same_account == Some(false)
+        {
             return Err(not_paired());
         }
         if self.same_account.is_none() {
             return Err(unavailable());
         }
         Ok(())
+    }
+
+    pub(crate) fn pairing_unknown(&self) -> bool {
+        !self.removed
+            && self.verified_by_person != Some(false)
+            && self.same_account != Some(false)
+            && (self.verified_by_person.is_none() || self.same_account.is_none())
     }
 
     pub(crate) fn display_name(&self) -> String {

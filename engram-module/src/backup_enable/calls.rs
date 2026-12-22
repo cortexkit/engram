@@ -140,6 +140,9 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
     }
     if method == CANCEL {
         let key = cancel_params(&params)?.map(str::to_owned);
+        if state.backup_setup.join_installing() {
+            return super::join::cancel_installing(state, key.as_deref());
+        }
         let _admission = state.backup_setup.admission.lock().await;
         if state.backup_setup.joining() {
             return super::join::cancel(state, key.as_deref()).await;

@@ -18,14 +18,14 @@ pub(super) const MIGRATION: Migration = Migration {
             card_id TEXT,
             answer_id TEXT,
             phase TEXT NOT NULL CHECK(phase IN
-                ('pending','authorized','approved','declined','timed_out','withdrawn','failed')),
+                ('pending','authorized','approving','approved','declined','timed_out','withdrawn','failed')),
             challenge_id TEXT,
             attempts INTEGER NOT NULL DEFAULT 0,
             code TEXT,
             finished_at_ms INTEGER
         );
         CREATE UNIQUE INDEX backup_join_pending_computer ON backup_join_offers(computer)
-            WHERE phase='pending';
+            WHERE phase IN ('pending','authorized');
         CREATE INDEX backup_join_card ON backup_join_offers(card_id);
         CREATE INDEX backup_join_rate ON backup_join_offers(computer,created_at_ms);
         CREATE TABLE backup_join_consent_cursor (
@@ -39,6 +39,7 @@ pub(super) const MIGRATION: Migration = Migration {
 pub enum BackupJoinPhase {
     Pending,
     Authorized,
+    Approving,
     Approved,
     Declined,
     TimedOut,
@@ -51,6 +52,7 @@ impl BackupJoinPhase {
         match self {
             Self::Pending => "pending",
             Self::Authorized => "authorized",
+            Self::Approving => "approving",
             Self::Approved => "approved",
             Self::Declined => "declined",
             Self::TimedOut => "timed_out",
@@ -63,6 +65,7 @@ impl BackupJoinPhase {
         Ok(match value {
             "pending" => Self::Pending,
             "authorized" => Self::Authorized,
+            "approving" => Self::Approving,
             "approved" => Self::Approved,
             "declined" => Self::Declined,
             "timed_out" => Self::TimedOut,
@@ -90,6 +93,9 @@ pub struct BackupJoinOffer {
     pub challenge_id: Option<String>,
     pub attempts: u64,
     pub code: Option<String>,
+    // For Authorized and Approving this is the time the person said yes,
+    // which bounds when the ceremony can start or retry. Otherwise it is the
+    // terminal time used for retention.
     pub finished_at_ms: Option<u64>,
 }
 
@@ -152,7 +158,7 @@ impl EngramStore {
     ) -> Result<Option<BackupJoinOffer>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.query_row(
-                &format!("SELECT {COLUMNS} FROM backup_join_offers WHERE computer=?1 AND phase='pending'"),
+                &format!("SELECT {COLUMNS} FROM backup_join_offers WHERE computer=?1 AND phase IN ('pending','authorized')"),
                 [computer],
                 decode,
             ).optional()
@@ -162,7 +168,7 @@ impl EngramStore {
     pub fn unsettled_backup_join_offers(&self) -> Result<Vec<BackupJoinOffer>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM backup_join_offers WHERE phase IN ('pending','authorized')
+                 "SELECT {COLUMNS} FROM backup_join_offers WHERE phase IN ('pending','authorized','approving')
                  OR (answer_id IS NOT NULL AND card_id IS NOT NULL AND answer_id<>card_id)
                  ORDER BY created_at_ms,request"
             ))?
@@ -237,7 +243,7 @@ impl EngramStore {
     pub fn prune_backup_join_offers(&self, before_ms: u64) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM backup_join_offers WHERE phase<>'authorized' AND finished_at_ms<=?1",
+                "DELETE FROM backup_join_offers WHERE phase NOT IN ('authorized','approving') AND finished_at_ms<=?1",
                 [sql_u64(before_ms)?],
             )?;
             Ok(())

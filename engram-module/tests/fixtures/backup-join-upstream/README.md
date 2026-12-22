@@ -6,8 +6,8 @@
   `reserved:engram` cases. `callosum-provider-route-binds.json` and
   `callosum-fleet-share-relay.json` record daemon route stamps and share relay
   scenarios by Connected Devices.
-- The `astrocyte-*` files are from Approvals' served Spending Tracker cards,
-  v1: upstream `filing-overall-limit.json`, `overall-limit-filing-reply.json`,
-  and `alfonso-limit-requester-answers-reply.json`. The filing and answer
-  envelopes serve as the Approvals double's template until there are recorded
-  Engram cards. The double fills in the Engram binding and the actual decision.
+- `consent-requester-engram-v1/` is the subset of the Approvals pretag corpus
+  `consent-requester-engram-v1-pretag` used by the join tests (upstream
+  `SHA256SUMS` SHA-256 `88bfdaa7df0707eaa4b0442cdddfec2c56727e906b1857fe332e9ff987c266bb`).
+  The tests compare the filing exactly and use the served requester envelopes
+  for approval, decline, expiry, withdrawal and lost filing replies.

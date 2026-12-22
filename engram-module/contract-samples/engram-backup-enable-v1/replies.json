@@ -316,7 +316,6 @@
         "result": {
           "sentence": "Backup is off on this computer.",
           "setup": {
-            "computers": [],
             "firstComputer": {
               "name": "Study computer",
               "sinceMs": 1797930000000
@@ -336,7 +335,6 @@
         "result": {
           "sentence": "Backup is off on this computer.",
           "setup": {
-            "computers": [],
             "quotaBytes": 50000000000,
             "requestKey": "example-setup",
             "state": "needs_approval"

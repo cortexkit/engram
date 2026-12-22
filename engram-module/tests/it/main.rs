@@ -2,6 +2,7 @@
 mod support;
 
 mod backup_enable;
+mod backup_join;
 mod ckdev_names;
 mod cloud_v2;
 #[cfg(unix)]

@@ -19,6 +19,12 @@ const HOUR_MS: u64 = 60 * 60 * 1_000;
 const POLL: Duration = Duration::from_secs(5);
 const MAX_CHALLENGES: u64 = 6;
 
+#[derive(Default)]
+pub(crate) struct IncomingCoordinator {
+    lock: tokio::sync::Mutex<()>,
+    wake: tokio::sync::Notify,
+}
+
 pub(super) fn save(store: &EngramStore, offer: &Offer) -> Result<(), Refusal> {
     store.update_backup_join_offer(offer).map_err(store_error)
 }
@@ -35,7 +41,7 @@ fn waiting(offer: &Offer) -> Value {
 fn state_reply(offer: &Offer) -> Value {
     match offer.phase {
         Phase::Pending => waiting(offer),
-        Phase::Authorized | Phase::Approved => json!({"state": "approved"}),
+        Phase::Authorized | Phase::Approving | Phase::Approved => json!({"state": "approved"}),
         Phase::Declined => json!({"state": "declined"}),
         Phase::TimedOut => json!({"state": "timed_out"}),
         Phase::Withdrawn => json!({"state": "withdrawn"}),
@@ -69,6 +75,13 @@ struct Incoming<'a> {
 }
 
 impl Incoming<'_> {
+    async fn ready_account(&self) -> Result<Option<[u8; 16]>, Refusal> {
+        match self.ceremony.account().await {
+            Err((code, _)) if code == "keys_out_of_date" => Ok(None),
+            result => result,
+        }
+    }
+
     fn offer(&self, id: &str) -> Result<Option<Offer>, Refusal> {
         self.store.backup_join_offer(id).map_err(store_error)
     }
@@ -84,7 +97,7 @@ impl Incoming<'_> {
         let peer = computers.require(&computer)?;
         let params = params.as_object().ok_or_else(invalid_params)?;
         if method == STATUS && params.is_empty() {
-            return Ok(json!({"inBackup": self.ceremony.account().await?.is_some()}));
+            return Ok(json!({"inBackup": self.ready_account().await?.is_some()}));
         }
         self.prune()?;
         let id = request_id(params)?;
@@ -116,8 +129,7 @@ impl Incoming<'_> {
             .filter(|blob| blob.len() <= 256)
             .ok_or_else(invalid_params)?;
         let account = self
-            .ceremony
-            .account()
+            .ready_account()
             .await?
             .ok_or_else(|| refusal("not_enrolled", "This computer is not in the backup."))?;
         check_request(blob, account)?;
@@ -181,10 +193,7 @@ impl Incoming<'_> {
     }
 
     async fn withdraw(&self, offer: &mut Offer) -> Result<(), Refusal> {
-        if offer.phase != Phase::Pending {
-            return Ok(());
-        }
-        if offer.card_id.is_none() {
+        if offer.phase == Phase::Pending && offer.card_id.is_none() {
             consent::recover_filing(self.modules, self.store, offer, self.now)
                 .await
                 .map_err(|_| unavailable())?;
@@ -195,13 +204,32 @@ impl Incoming<'_> {
         if offer.phase == Phase::Pending {
             consent::withdraw(self.modules, self.store, offer, (self.now)()).await?;
         }
+        if offer.phase == Phase::Authorized {
+            // A yes permits the join; only a subsequent read commits the
+            // computer to collecting the keys. Until then withdrawal wins.
+            let phase = if self.yes_expired(offer) {
+                Phase::TimedOut
+            } else {
+                Phase::Withdrawn
+            };
+            finished(offer, phase, (self.now)());
+            save(self.store, offer)?;
+        }
         Ok(())
     }
 
     async fn status(&self, offer: Option<Offer>) -> Result<Value, Refusal> {
-        let Some(offer) = offer else {
+        let Some(mut offer) = offer else {
             return Ok(json!({"state": "not_found"}));
         };
+        if offer.phase == Phase::Authorized {
+            if self.yes_expired(&offer) {
+                finished(&mut offer, Phase::TimedOut, (self.now)());
+            } else {
+                offer.phase = Phase::Approving;
+            }
+            save(self.store, &offer)?;
+        }
         if offer.phase != Phase::Approved {
             return Ok(state_reply(&offer));
         }
@@ -218,23 +246,28 @@ impl Incoming<'_> {
 
     async fn tick(&self) -> Result<(), Refusal> {
         self.prune()?;
-        if self
+        let offers = self
             .store
             .unsettled_backup_join_offers()
-            .map_err(store_error)?
-            .is_empty()
-        {
+            .map_err(store_error)?;
+        if offers.is_empty() {
             return Ok(());
         }
         let read_at = (self.now)();
-        let read_answers = consent::answers(self.modules, self.store, read_at)
-            .await
-            .is_ok();
-        for mut offer in self
-            .store
-            .unsettled_backup_join_offers()
-            .map_err(store_error)?
-        {
+        let (read_answers, offers) = if offers.iter().any(|offer| offer.phase == Phase::Pending) {
+            let read = consent::answers(self.modules, self.store, read_at)
+                .await
+                .is_ok();
+            (
+                read,
+                self.store
+                    .unsettled_backup_join_offers()
+                    .map_err(store_error)?,
+            )
+        } else {
+            (false, offers)
+        };
+        for mut offer in offers {
             let _ = consent::withdraw_duplicate(self.modules, self.store, &mut offer).await;
             match offer.phase {
                 Phase::Pending
@@ -259,18 +292,25 @@ impl Incoming<'_> {
                         }
                     }
                 }
-                Phase::Authorized => self.authorize(&mut offer).await?,
+                Phase::Authorized if self.yes_expired(&offer) => {
+                    finished(&mut offer, Phase::TimedOut, (self.now)());
+                    save(self.store, &offer)?;
+                }
+                Phase::Approving => self.authorize(&mut offer).await?,
                 _ => {}
             }
         }
         Ok(())
     }
 
-    async fn authorize(&self, offer: &mut Offer) -> Result<(), Refusal> {
-        if offer
+    fn yes_expired(&self, offer: &Offer) -> bool {
+        offer
             .finished_at_ms
             .is_some_and(|yes_at| (self.now)() >= yes_at.saturating_add(DAY_MS))
-        {
+    }
+
+    async fn authorize(&self, offer: &mut Offer) -> Result<(), Refusal> {
+        if self.yes_expired(offer) {
             return self.fail(offer, "unavailable".into());
         }
         let err = match self.modules.computers().await {
@@ -287,6 +327,7 @@ impl Incoming<'_> {
         let account = match self.ceremony.account().await {
             Ok(Some(account)) => account,
             Ok(None) => return self.fail(offer, "not_enrolled".into()),
+            Err((code, _)) if is_permanent(&code) => return self.fail(offer, code),
             Err(_) => return Ok(()),
         };
         if let Err((code, _)) = check_request(&offer.request_blob, account) {
@@ -305,10 +346,7 @@ impl Incoming<'_> {
             offer.attempts += 1;
             save(self.store, offer)?;
         }
-        if offer
-            .finished_at_ms
-            .is_some_and(|yes_at| (self.now)() >= yes_at.saturating_add(DAY_MS))
-        {
+        if self.yes_expired(offer) {
             return self.fail(offer, "unavailable".into());
         }
         match self
@@ -348,15 +386,23 @@ pub(crate) async fn handle(
         return Err(refusal.into());
     }
     let store = state.store.as_ref().ok_or_else(unavailable)?;
-    let _guard = state.backup_join_incoming.lock().await;
-    Incoming {
+    let _guard = state.backup_join_incoming.lock.lock().await;
+    let reply = Incoming {
         store,
         modules: &LiveModules::new(state),
         ceremony: state,
         now: now_ms,
     }
     .dispatch(computer, method, params)
-    .await
+    .await;
+    if method == STATUS
+        && reply
+            .as_ref()
+            .is_ok_and(|value| value["state"] == "approved")
+    {
+        state.backup_join_incoming.wake.notify_one();
+    }
+    reply
 }
 
 pub(crate) async fn run(state: Arc<EngramState>) {
@@ -373,9 +419,12 @@ pub(crate) async fn run(state: Arc<EngramState>) {
     let mut timer = tokio::time::interval(POLL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        timer.tick().await;
+        tokio::select! {
+            _ = timer.tick() => (),
+            () = state.backup_join_incoming.wake.notified() => (),
+        }
         if state.recovery_request_refusal().is_none() {
-            let _guard = state.backup_join_incoming.lock().await;
+            let _guard = state.backup_join_incoming.lock.lock().await;
             let _ = incoming.tick().await;
         }
     }

@@ -305,7 +305,7 @@ pub(crate) struct EngramState {
     pub(crate) backup_jobs: backup_app::jobs::Jobs,
     pub(crate) backup_request_keys: backup_app::request_keys::RequestKeys,
     pub(crate) backup_setup: crate::backup_enable::SetupCoordinator,
-    pub(crate) backup_join_incoming: tokio::sync::Mutex<()>,
+    pub(crate) backup_join_incoming: crate::backup_join::IncomingCoordinator,
     /// Pending runs left unresolved by the latest boot recovery pass.
     pub(crate) unrecovered_restore_runs: std::sync::atomic::AtomicUsize,
     /// Bounded diagnostic samples; the count above includes every unresolved run.
