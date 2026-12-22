@@ -430,6 +430,55 @@ fn settle_superseded_revoke(
     ))
 }
 
+/// Give a pending removal that started with the old recovery code a new seed
+/// and the vault key `vault`, now that the account has moved to that key.
+/// Finishing the prepared rotation instead would lock the account's only
+/// recovery copy to a code that nobody has seen.
+///
+/// The old seed is what recreates that rotation's backup key, so it may go only
+/// if the rotation can't reach the account any more. That is so when another
+/// record already holds its position. It is also so when it was signed on the
+/// current, moved history: it was never sent then, because every send first
+/// checks that same history for the move. Builds that record no seal format
+/// sent without that check, so for theirs only the first reason counts.
+fn use_vault_key(
+    store: &engram_store::EngramStore,
+    journal: &mut engram_store::RevokeJournal,
+    roster: &engram_core::control::RosterState,
+    vault: [u8; 16],
+) -> Result<(), (String, String)> {
+    let wal = store.rotation_wal().map_err(store_error)?;
+    if let Some(wal) = &wal {
+        let signed = engram_core::control::record_from_bytes(&wal.control_record).ok_or((
+            "rotation_wal_invalid".into(),
+            "stored KEY_ROTATE record is undecodable".into(),
+        ))?;
+        let cannot_land = roster.head_seq >= signed.seq
+            || (wal.seal_format.is_some() && roster.head == signed.parent);
+        if wal.state != engram_store::RotationWalState::Prepared || !cannot_land {
+            return Err((
+                "rotation_unsettled".into(),
+                "The key rotation prepared for this removal may still reach the account, so it was kept and nothing changed. Try again later.".into(),
+            ));
+        }
+    }
+    let seed = journal.derivation_seed.ok_or((
+        "revoke_journal_invalid".into(),
+        "the revoke did not record a rotation derivation input".into(),
+    ))?;
+    let mut next_seed = [0; 32];
+    fill_random(&mut next_seed)?;
+    {
+        let _ceremony = ceremony_lock();
+        store
+            .replace_revoke_recovery_key(journal.id, seed, next_seed, vault, wal.as_ref())
+            .map_err(store_error)?;
+    }
+    journal.derivation_seed = Some(next_seed);
+    (journal.seal_format, journal.recovery_key_id) = SealPlan::Vault(vault).journal_fields();
+    Ok(())
+}
+
 type VerifiedChain = (
     Vec<engram_core::control::ControlRecord>,
     engram_core::control::RosterState,
@@ -517,15 +566,21 @@ impl EngramState {
         let ks = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-        if let Some(journal) = store.revoke_journal().map_err(store_error)? {
-            plan.note_changed_key(self);
+        if let Some(mut journal) = store.revoke_journal().map_err(store_error)? {
+            let copy = kf
+                .reporting_enrollment(false)
+                .map_err(crate::state::enrollment_load_failure)?
+                .map_or(CopySeal::Unread, |enrollment| {
+                    CopySeal::cached(&enrollment.state)
+                });
+            plan.note_key_change(self, copy);
             check_plan(&plan)?;
             // A pending removal continues with the copy it already uploaded
             // under its old recovery key. This renewal then locks that copy to
             // the new key. It needs a seed of its own, because a renewal is
             // recognised in the account's history by what its seed derives.
             let renewal = plan
-                .changed_key()
+                .new_key()
                 .map(|recovery_key_id| {
                     let mut derivation_seed = [0; 32];
                     fill_random(&mut derivation_seed)?;
@@ -549,12 +604,44 @@ impl EngramState {
             ))?;
             let mut ks = ks;
             let mut verified = read_revoke_chain(&target, &ks).map_err(reconcile_revoke_error)?;
-            if journal.recovery_key_id.is_some()
+            let mut key = None;
+            if !journal.decline_rotation
                 && still_seals_a_copy(&ks, store, &journal, (&verified.0, &verified.1))?
             {
-                let vault = self.recovery_seal_key()?.id;
-                (ks, verified) =
-                    self.require_current_vault_key((&target, kf, store), ks, verified, vault)?;
+                if journal.recovery_key_id.is_some() {
+                    let vault = self.recovery_seal_key()?.id;
+                    (ks, verified) =
+                        self.require_current_vault_key((&target, kf, store), ks, verified, vault)?;
+                } else if super::recovery_seal::current_frame(&target, &verified.0, &verified.1)?
+                    .recovery_key_id
+                    .is_some()
+                {
+                    // Remember the moved copy before comparing the answer, so
+                    // that the next question says what changed.
+                    let frame = super::recovery_renewal::cache_copy(
+                        &target,
+                        kf,
+                        store,
+                        &ks,
+                        &verified.0,
+                        &verified.1,
+                    )?;
+                    plan.note_key_change(self, CopySeal::from(&frame));
+                    check_plan(&plan)?;
+                    let vault = self.recovery_seal_key()?;
+                    ks = self.enrollment_checked()?.ok_or((
+                        "not_enrolled".into(),
+                        "the keystore disappeared during the revoke".into(),
+                    ))?;
+                    (ks, verified) = self.require_current_vault_key(
+                        (&target, kf, store),
+                        ks,
+                        verified,
+                        vault.id,
+                    )?;
+                    use_vault_key(store, &mut journal, &verified.1, vault.id)?;
+                    key = Some(vault);
+                }
             }
             return resume_revoke(
                 self,
@@ -563,7 +650,7 @@ impl EngramState {
                 store,
                 &target,
                 journal,
-                (verified, None, renewal),
+                (verified, key, renewal),
             );
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
@@ -715,7 +802,7 @@ impl EngramState {
         {
             let _ceremony = ceremony_lock();
             store
-                .replace_revoke_recovery_key(journal.id, seed, next_seed, key.id)
+                .replace_revoke_recovery_key(journal.id, seed, next_seed, key.id, None)
                 .map_err(store_error)?;
         }
         journal.derivation_seed = Some(next_seed);
@@ -944,21 +1031,23 @@ impl EngramState {
             "stored KEY_ROTATE record is undecodable".into(),
         ))?;
         if !landed && wal.state == engram_store::RotationWalState::Prepared {
+            let head_moved = roster.head != stored.parent || roster.head_seq + 1 != stored.seq;
+            if head_moved && revoke_id.is_none() {
+                persist_verified_roster(kf, &roster)?;
+                store
+                    .clear_rotation_wal(wal.derivation_seed)
+                    .map_err(store_error)?;
+                return Err((
+                    "rotation_conflict".into(),
+                    "the prepared KEY_ROTATE no longer names the cloud head; no rotation landed"
+                        .into(),
+                ));
+            }
             if material.code.is_some() {
                 super::recovery_seal::prevent_legacy_downgrade(target, &chain, &roster)?;
             }
             let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-            if roster.head != stored.parent || roster.head_seq + 1 != stored.seq {
-                if revoke_id.is_none() {
-                    persist_verified_roster(kf, &roster)?;
-                    store
-                        .clear_rotation_wal(wal.derivation_seed)
-                        .map_err(store_error)?;
-                    return Err((
-                        "rotation_conflict".into(),
-                        "the prepared KEY_ROTATE no longer names the cloud head; no rotation landed".into(),
-                    ));
-                }
+            if head_moved {
                 if roster.key_epoch.checked_add(1) != Some(wal.new_epoch) {
                     return Err((
                         "rotation_conflict".into(),
@@ -1065,6 +1154,9 @@ impl EngramState {
             wal.state = engram_store::RotationWalState::RecordCommitted;
         }
 
+        // Another computer may have replaced this rotation's copy by the time
+        // its reply is known. Its code, if it had one, opens nothing then.
+        let copy_replaced = roster.wrapper_locator != material.wrapper_locator;
         let renewal = renewal.filter(|row| Some(row.recovery_key_id) != wal.recovery_key_id);
         kf.update_after_rotation_and_renew(
             wal.new_epoch,
@@ -1080,7 +1172,7 @@ impl EngramState {
         )
         .map_err(crate::keystore::ceremony_failure)?;
         if material.code.is_some() {
-            if wal.seal_format == Some(1) {
+            if wal.seal_format == Some(1) && !copy_replaced {
                 kf.record_missing_recovery_key(ks.account_id)
                     .map_err(crate::keystore::ceremony_failure)?;
             }
@@ -1106,6 +1198,15 @@ impl EngramState {
         }
         if let Some(current) = kf.load().ok().flatten() {
             device_name::publish(target, kf, &current);
+            if copy_replaced {
+                // The start-up and daily check also does this, so a failure
+                // only delays it.
+                if let Err((code, detail)) = super::recovery_renewal::cache_copy(
+                    target, kf, store, &current, &chain, &roster,
+                ) {
+                    eprintln!("engram: reading the current recovery copy after a key rotation [{code}]: {detail}");
+                }
+            }
         }
         if renewal.is_some() {
             self.renew_after_rotation(target, kf, store);
@@ -1117,7 +1218,7 @@ impl EngramState {
             "keyEpoch": wal.new_epoch,
             "complete": true,
         });
-        if let Some(code) = &material.code {
+        if let Some(code) = material.code.as_ref().filter(|_| !copy_replaced) {
             reply["recoveryCode"] = json!(code.as_str());
         }
         Ok(reply)

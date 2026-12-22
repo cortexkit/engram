@@ -194,6 +194,16 @@ the copy to the new key at once. If that renewal can't run, the reply is still
 the startup or daily check renews it without asking again. If no copy was
 uploaded yet, the rotation is prepared again under the new key.
 
+An account can move to the vault's recovery key while a revoke that started
+with the old recovery code waits for its rotation. The confirmation then says
+so, and the confirmed call prepares the rotation again under the vault key. The
+old rotation is dropped only once it can no longer reach the account. Until
+then the call is refused as `rotation_unsettled`. If another computer moved the
+account and this one has not read the new copy yet, the first call is refused
+as `revoke_changed`, and the next confirmation says what changed. If the old
+rotation had already landed before the move, the call finishes it and returns
+no `recoveryCode`, because that code no longer opens anything.
+
 An installed legacy rotation that still awaits confirmation reports
 `rotation:"landed"`, `complete:false` and `recoveryConfirmationRequired:true`.
 `engram.recovery_confirm` takes `recoveryCode` only for pending legacy state;
@@ -220,6 +230,7 @@ derived key. See the [vault recovery samples](engram-module/contract-samples/eng
 | `recovery_key_outdated` | `engram.revoke` | This computer's vault does not have the recovery key that protects the backups now. Nothing changed. Import the current recovery key on this computer and try again, or use `declineRotation:true` for a removal that has not started. |
 | `recovery_key_changed` | `engram.revoke` | The vault's recovery key changed again while the confirmed call ran. Ask for a new confirmation. |
 | `revoke_changed` | `engram.revoke` | The removal, or the recovery key it would use, is no longer what the person confirmed. Ask for a new confirmation. |
+| `rotation_unsettled` | `engram.revoke` | The key rotation prepared for this removal may still reach the account, so it was kept. Nothing changed. Try again later. |
 | `wrapper_count_limit` | recovery copy upload | The Worker's typed refusal for a recovery copy PUT when the account already holds the maximum number of copies. |
 | `recovery_input_mismatch` | `engram.recover` | The credential kind does not match the current copy's format. Nothing is written. |
 | `recovery_key_wrong` | `engram.recover` | The supplied credential did not open the current copy. Nothing is written. |

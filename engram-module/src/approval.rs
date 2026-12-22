@@ -46,6 +46,17 @@ pub(crate) fn routine_confirmation_operation(
     }
 }
 
+/// How backup recovery changed since a pending removal started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyChange {
+    /// The vault has another recovery key now.
+    NewKey([u8; 16]),
+    /// The removal started with the old recovery code, and the account has
+    /// moved to the vault's recovery key since. `None` if this computer's
+    /// vault can't say which key it holds.
+    Moved(Option<[u8; 16]>),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RevokePlan {
     Remove {
@@ -56,9 +67,7 @@ pub(crate) enum RevokePlan {
         /// `None` when this computer has not read the current recovery copy
         /// yet, so it cannot tell whether the copy still uses the old code.
         moves_recovery: Option<bool>,
-        /// The vault's recovery key, when it is no longer the one a pending
-        /// removal started with.
-        changed_key: Option<[u8; 16]>,
+        change: Option<KeyChange>,
     },
     FinishRotation([u8; 32], SealPlan),
     ShowRecoveryCode([u8; 32]),
@@ -73,7 +82,7 @@ impl RevokePlan {
                 journal,
                 seal,
                 moves_recovery,
-                changed_key,
+                change,
             } => {
                 let effect = if journal.is_some() {
                     "resume removal of"
@@ -82,8 +91,10 @@ impl RevokePlan {
                 };
                 if *decline_rotation {
                     format!("{effect} device {target}; account keys will not change")
-                } else if changed_key.is_some() {
+                } else if matches!(change, Some(KeyChange::NewKey(_))) {
                     format!("{effect} device {target} and rotate account keys; your vault's recovery key changed since the removal started, and backup recovery will use the new key")
+                } else if matches!(change, Some(KeyChange::Moved(_))) {
+                    format!("{effect} device {target} and rotate account keys; backup recovery moved to your vault's recovery key since the removal started, and will use that key")
                 } else if *moves_recovery == Some(true) {
                     format!("This revokes device {target}, rotates account keys and moves backup recovery to your vault's recovery key; the old backup code stops working")
                 } else if matches!(seal, Some(SealPlan::Vault(_))) {
@@ -122,7 +133,7 @@ impl RevokePlan {
                     journal,
                     seal,
                     moves_recovery: None,
-                    changed_key,
+                    change,
                 },
                 Self::Remove {
                     target: current_target,
@@ -130,16 +141,16 @@ impl RevokePlan {
                     journal: current_journal,
                     seal: current_seal,
                     moves_recovery: _,
-                    changed_key: current_changed_key,
+                    change: current_change,
                 },
             ) => {
-                (target, decline_rotation, journal, seal, changed_key)
+                (target, decline_rotation, journal, seal, change)
                     == (
                         current_target,
                         current_decline,
                         current_journal,
                         current_seal,
-                        current_changed_key,
+                        current_change,
                     )
             }
             _ => self == current,
@@ -189,7 +200,7 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
                     .then(|| SealPlan::from_journal(journal.seal_format, journal.recovery_key_id))
                     .transpose()?,
                 moves_recovery: Some(false),
-                changed_key: None,
+                change: None,
             });
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
@@ -225,33 +236,40 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
         journal: None,
         seal: None,
         moves_recovery: Some(false),
-        changed_key: None,
+        change: None,
     })
 }
 
 impl RevokePlan {
-    /// Note a recovery key that changed since a pending removal started, from
-    /// a local vault read. A vault that can't be read is not a change; the
-    /// removal reports that itself if it needs the key.
-    pub(crate) fn note_changed_key(&mut self, state: &EngramState) {
+    /// Note how backup recovery changed since a pending removal started, given
+    /// what locks the account's `copy` now. This reads only the local vault. A
+    /// vault that can't be read is not a new key; the removal reports that
+    /// itself if it needs the key.
+    pub(crate) fn note_key_change(&mut self, state: &EngramState, copy: CopySeal) {
         if let Self::Remove {
             journal: Some(_),
-            seal: Some(SealPlan::Vault(started_with)),
-            changed_key,
+            seal: Some(started_with),
+            change,
             ..
         } = self
         {
-            *changed_key = state
-                .recovery_seal_key()
-                .ok()
-                .map(|key| key.id)
-                .filter(|id| id != started_with);
+            let vault = || state.recovery_seal_key().ok().map(|key| key.id);
+            *change = match started_with {
+                SealPlan::Vault(id) => vault().filter(|now| now != id).map(KeyChange::NewKey),
+                SealPlan::Code => {
+                    matches!(copy, CopySeal::Vault(_)).then(|| KeyChange::Moved(vault()))
+                }
+            };
         }
     }
 
-    pub(crate) fn changed_key(&self) -> Option<[u8; 16]> {
+    /// The recovery key that replaced the one a pending removal started with.
+    pub(crate) fn new_key(&self) -> Option<[u8; 16]> {
         match self {
-            Self::Remove { changed_key, .. } => *changed_key,
+            Self::Remove {
+                change: Some(KeyChange::NewKey(id)),
+                ..
+            } => Some(*id),
             _ => None,
         }
     }
@@ -308,8 +326,9 @@ fn prepare_revoke_prompt(state: &EngramState, params: &Value) -> Result<RevokePl
         .map_err(crate::state::enrollment_load_failure)?
         .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
     preflight(state, REVOKE_OP, params)?;
-    plan.note_changed_key(state);
-    drop(plan.resolve_seal(state, || Ok(CopySeal::cached(&enrollment.state)))?);
+    let copy = CopySeal::cached(&enrollment.state);
+    plan.note_key_change(state, copy);
+    drop(plan.resolve_seal(state, || Ok(copy))?);
     Ok(plan)
 }
 

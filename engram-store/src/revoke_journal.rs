@@ -301,21 +301,33 @@ impl EngramStore {
         })
     }
 
-    /// Bind a pending revoke's key rotation to another vault recovery key, with
-    /// a new seed. The seed is what recreates the new backup key, so this
-    /// refuses once a rotation record signed from the old one exists: that
-    /// record may still reach the account.
+    /// Bind a pending revoke's key rotation to a vault recovery key, with a new
+    /// seed. The seed is what recreates the new backup key, so this refuses
+    /// while a rotation signed from the old one exists: that record may still
+    /// reach the account. A caller that has proven it can't passes it as
+    /// `dropped`, and it goes in the same transaction.
     pub fn replace_revoke_recovery_key(
         &self,
         id: [u8; 32],
         previous_seed: [u8; 32],
         next_seed: [u8; 32],
         recovery_key_id: [u8; 16],
+        dropped: Option<&RotationWalRow>,
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
+            if let Some(wal) = dropped {
+                let changed = conn.execute(
+                    "DELETE FROM rotation_wal WHERE id=1 AND state='PREPARED'
+                     AND derivation_seed=?1 AND control_record=?2",
+                    params![previous_seed, wal.control_record],
+                )?;
+                if changed != 1 {
+                    return Err(store_conflict("prepared rotation WAL changed or is absent"));
+                }
+            }
             let changed = conn.execute(
-                "UPDATE revoke_journal SET derivation_seed=?3,recovery_key_id=?4
-                 WHERE id=?1 AND derivation_seed=?2 AND seal_format=2
+                "UPDATE revoke_journal SET derivation_seed=?3,seal_format=2,recovery_key_id=?4
+                 WHERE id=?1 AND derivation_seed=?2
                    AND completed_decline IS NULL AND superseded=0
                    AND NOT EXISTS (SELECT 1 FROM rotation_wal)",
                 params![id, previous_seed, next_seed, recovery_key_id],
@@ -490,31 +502,58 @@ mod tests {
             target: [3; 16],
             attempts: vec![vec![4]],
             derivation_seed: Some([5; 32]),
-            seal_format: Some(2),
-            recovery_key_id: Some([6; 16]),
+            seal_format: Some(1),
+            recovery_key_id: None,
             decline_rotation: false,
             capacity_blocked: false,
         };
         store.put_revoke_journal(&revoke).unwrap();
-        let replace = |from, to, key| store.replace_revoke_recovery_key([1; 32], from, to, key);
-        assert!(replace([9; 32], [7; 32], [8; 16]).is_err());
+        let replace = |from, to, key, dropped| {
+            store.replace_revoke_recovery_key([1; 32], from, to, key, dropped)
+        };
+        assert!(replace([9; 32], [7; 32], [8; 16], None).is_err());
         assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
-        replace([5; 32], [7; 32], [8; 16]).unwrap();
+        replace([5; 32], [7; 32], [8; 16], None).unwrap();
         revoke.derivation_seed = Some([7; 32]);
+        revoke.seal_format = Some(2);
         revoke.recovery_key_id = Some([8; 16]);
         assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
 
+        let wal = RotationWalRow {
+            derivation_seed: [7; 32],
+            new_epoch: 1,
+            control_record: vec![1],
+            state: RotationWalState::Prepared,
+            seal_format: Some(2),
+            recovery_key_id: Some([8; 16]),
+        };
+        store.put_rotation_wal(&wal).unwrap();
+        let another = RotationWalRow {
+            control_record: vec![2],
+            ..wal.clone()
+        };
+        for dropped in [None, Some(&another)] {
+            assert!(replace([7; 32], [5; 32], [6; 16], dropped).is_err());
+        }
+        assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
+        assert_eq!(store.rotation_wal().unwrap().unwrap(), wal);
+
+        // The exact prepared rotation goes together with the old seed, but
+        // never one that is known to have landed.
+        replace([7; 32], [5; 32], [6; 16], Some(&wal)).unwrap();
+        revoke.derivation_seed = Some([5; 32]);
+        revoke.recovery_key_id = Some([6; 16]);
+        assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
+        assert!(store.rotation_wal().unwrap().is_none());
+        let landed = RotationWalRow {
+            derivation_seed: [5; 32],
+            ..wal.clone()
+        };
+        store.put_rotation_wal(&landed).unwrap();
         store
-            .put_rotation_wal(&RotationWalRow {
-                derivation_seed: [7; 32],
-                new_epoch: 1,
-                control_record: vec![1],
-                state: RotationWalState::Prepared,
-                seal_format: Some(2),
-                recovery_key_id: Some([8; 16]),
-            })
+            .advance_rotation_wal([5; 32], RotationWalState::RecordCommitted)
             .unwrap();
-        assert!(replace([7; 32], [5; 32], [6; 16]).is_err());
+        assert!(replace([5; 32], [7; 32], [8; 16], Some(&landed)).is_err());
         assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();

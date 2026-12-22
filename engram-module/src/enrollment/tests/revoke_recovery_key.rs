@@ -56,6 +56,30 @@ impl Account {
         let (path, state) = ceremony_test_state();
         let mut ks = vault_genesis([0x96; 16], Some(10_000_000), key(1)).unwrap();
         ks.cloud_account = true;
+        let account = Self::start(path, state, &ks);
+        change(&mut ks);
+        account
+            .state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .install(&ks)
+            .unwrap();
+        account
+    }
+
+    /// The same computers, on an account that still uses the old recovery code.
+    fn with_code() -> Self {
+        let (path, state) = ceremony_test_state();
+        let reply = state.enroll_legacy(&json!({"localOnly": true})).unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode": reply["recoveryCode"]}))
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        Self::start(path, state, &ks)
+    }
+
+    fn start(path: PathBuf, state: EngramState, ks: &keystore::Keystore) -> Self {
         let signer = SigningKey::from_bytes(&ks.device_seed);
         let peer = SigningKey::from_bytes(&[0x72; 32]);
         let victim = SigningKey::from_bytes(&[0x73; 32]);
@@ -79,8 +103,6 @@ impl Account {
             .unwrap()
             .wrappers
             .insert(hex32(&ks.wrapper_locator), ks.wrapper_wire.clone());
-        change(&mut ks);
-        state.keystore.as_ref().unwrap().install(&ks).unwrap();
         Self {
             path,
             state,
@@ -187,12 +209,25 @@ impl Account {
         let mut cloud = self.cloud.state.lock().unwrap();
         let roster = control::verify_chain(&cloud.chain).unwrap();
         let recovery = SigningKey::from_bytes(&[tag ^ 0xA0; 32]);
-        let bmks: Vec<_> = ks
+        let mut bmks: Vec<_> = ks
             .bmks
             .iter()
             .filter(|(epoch, _)| *epoch <= roster.key_epoch)
             .copied()
             .collect();
+        // The other computer already holds the key of a rotation whose reply
+        // this one lost.
+        if bmks.iter().all(|(epoch, _)| *epoch != roster.key_epoch) {
+            let wal = self.store().rotation_wal().unwrap().unwrap();
+            assert_eq!(wal.new_epoch, roster.key_epoch);
+            let bmk = super::super::rotation::derive_rotation_bytes(
+                &ks,
+                &wal.derivation_seed,
+                wal.new_epoch,
+                b"backup-master-key",
+            );
+            bmks.push((wal.new_epoch, bmk));
+        }
         let payload = engram_core::account::build_wrapper_payload(
             &ks.keyset_id,
             &bmks,
@@ -576,5 +611,304 @@ fn the_first_removal_from_a_computer_that_just_joined_matches_its_question() {
     .unwrap();
     assert_eq!(reply["complete"], true);
     assert_eq!(a.copy_key(), [1; 16]);
+    a.clear();
+}
+
+const MOVED: &str = "moved to your vault's recovery key since the removal started";
+
+/// Start removing the third computer with the old code and lose the key
+/// rotation, then let another computer move the account to `key(2)`.
+fn moved_during_a_code_removal() -> Account {
+    let a = Account::with_code();
+    a.cloud.state.lock().unwrap().refuse_rotation = true;
+    assert_eq!(
+        a.remove(&a.params(&a.victim)).unwrap_err().0,
+        "rotation_not_committed"
+    );
+    a.cloud.state.lock().unwrap().refuse_rotation = false;
+    a.peer_renews(2);
+    a.restart()
+}
+
+#[test]
+fn a_removal_started_with_the_old_code_finishes_after_the_account_moved() {
+    let _kdf = kdf();
+    let a = moved_during_a_code_removal();
+    let params = a.params(&a.victim);
+    let journal = a.journal().unwrap();
+    let wal = a.store().rotation_wal().unwrap().unwrap();
+    let sent = a.cloud.state.lock().unwrap().sent.len();
+
+    // This computer has not seen the move, so its first question is the old
+    // one. An answer to that changes nothing on the account.
+    let stale = with_vault(2, || prepare_call(&a.state, REVOKE_OP, &params)).unwrap();
+    assert!(stale
+        .summary
+        .as_ref()
+        .unwrap()
+        .contains("replacement recovery code"));
+    let refusal = with_vault(2, || {
+        a.state.revoke_prepared(&params, stale.revoke.as_ref())
+    })
+    .unwrap_err();
+    assert_eq!(refusal.0, "revoke_changed");
+    assert!(refusal.1.contains(MOVED), "{refusal:?}");
+    assert_eq!(a.cloud.state.lock().unwrap().sent.len(), sent);
+    assert_eq!(a.journal().unwrap(), journal);
+    assert_eq!(a.store().rotation_wal().unwrap().unwrap(), wal);
+
+    // The next question says what changed, from what this computer now knows.
+    a.cloud.state.lock().unwrap().requests.clear();
+    let state_file = std::fs::read(a.path.join("keystore.json")).unwrap();
+    let question = with_vault(2, || prepare_call(&a.state, REVOKE_OP, &params)).unwrap();
+    let text = question.summary.unwrap();
+    assert!(text.contains(MOVED), "{text}");
+    assert!(!text.contains("recovery code"), "{text}");
+    assert!(a.cloud.state.lock().unwrap().requests.is_empty());
+    assert_eq!(a.journal().unwrap(), journal);
+    assert_eq!(
+        std::fs::read(a.path.join("keystore.json")).unwrap(),
+        state_file,
+        "asking must change nothing"
+    );
+
+    let reply = with_vault(2, || {
+        a.state.revoke_prepared(&params, question.revoke.as_ref())
+    })
+    .unwrap();
+    assert_eq!(reply["complete"], true);
+    assert!(reply.get("recoveryCode").is_none());
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert!(a.journal().is_none());
+    assert!(a.store().rotation_wal().unwrap().is_none());
+    assert_eq!(a.health(), None);
+    {
+        let cloud = a.cloud.state.lock().unwrap();
+        assert!(is_renewal(&cloud.chain[4].body));
+        assert!(is_rotation(&cloud.chain[5].body));
+        assert_ne!(
+            control::record_to_bytes(&cloud.chain[5]),
+            wal.control_record
+        );
+        assert_eq!(cloud.chain.len(), 6);
+    }
+    a.clear();
+}
+
+/// The rotation takes the vault key and is then interrupted again.
+#[test]
+fn a_moved_removal_survives_a_crash_after_its_seed_was_replaced() {
+    let _kdf = kdf();
+    let a = moved_during_a_code_removal();
+    let params = a.params(&a.victim);
+    let started = a.journal().unwrap();
+    a.daily_check(2).unwrap();
+    a.cloud.state.lock().unwrap().refuse_rotation = true;
+    assert_eq!(
+        with_vault(2, || a.remove(&params)).unwrap_err().0,
+        "rotation_not_committed"
+    );
+    let replaced = a.journal().unwrap();
+    assert_eq!(replaced.id, started.id);
+    assert_eq!(replaced.attempts, started.attempts);
+    assert_eq!(
+        (replaced.seal_format, replaced.recovery_key_id),
+        (Some(2), Some([2; 16]))
+    );
+    assert_ne!(replaced.derivation_seed, started.derivation_seed);
+
+    a.cloud.state.lock().unwrap().refuse_rotation = false;
+    let a = a.restart();
+    let question = with_vault(2, || prepare_call(&a.state, REVOKE_OP, &params)).unwrap();
+    assert!(!question.summary.unwrap().contains("since the removal"));
+    assert_eq!(
+        with_vault(2, || a.remove(&params)).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert_eq!(a.load().bmks.len(), 2);
+    a.clear();
+}
+
+/// Neither the removal itself nor a rotation had reached the account.
+#[test]
+fn a_moved_removal_that_never_reached_the_account_starts_again_with_the_vault_key() {
+    let _kdf = kdf();
+    let a = Account::with_code();
+    let params = a.params(&a.victim);
+    a.cloud.state.lock().unwrap().refuse_append = true;
+    assert_eq!(a.remove(&params).unwrap_err().0, "revoke_not_committed");
+    assert!(a.store().rotation_wal().unwrap().is_none());
+    a.cloud.state.lock().unwrap().refuse_append = false;
+    a.peer_renews(2);
+    a.daily_check(2).unwrap();
+    let reply = with_vault(2, || a.remove(&params)).unwrap();
+    assert_eq!(reply["complete"], true);
+    assert!(reply.get("recoveryCode").is_none());
+    assert_eq!(a.copy_key(), [2; 16]);
+    a.clear();
+}
+
+#[test]
+fn a_moved_removal_is_refused_while_this_computer_has_an_outdated_recovery_key() {
+    let _kdf = kdf();
+    let a = moved_during_a_code_removal();
+    let params = a.params(&a.victim);
+    let journal = a.journal().unwrap();
+    a.daily_check(1).unwrap();
+    assert_eq!(
+        with_vault(1, || a.remove(&params)).unwrap_err().0,
+        "recovery_key_outdated"
+    );
+    assert_eq!(a.journal().unwrap(), journal);
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert_eq!(
+        with_vault(2, || a.remove(&params)).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [2; 16]);
+    a.clear();
+}
+
+/// The removal landed with the old code, then another computer moved the
+/// account. This is the rotation this computer signed next, at `seq` after
+/// `parent`; the account does not hold it.
+fn with_absent_code_rotation(
+    seal_format: Option<u8>,
+    position: impl FnOnce(&control::RosterState) -> ([u8; 32], u64),
+) -> (Account, engram_store::RotationWalRow) {
+    let a = Account::with_code();
+    a.cloud.state.lock().unwrap().drop_append_and_readback = true;
+    assert_eq!(
+        a.remove(&a.params(&a.victim)).unwrap_err().0,
+        "revoke_reconcile_failed"
+    );
+    a.cloud.state.lock().unwrap().unreadable = false;
+    a.peer_renews(2);
+    a.daily_check(2).unwrap();
+    let roster = control::verify_chain(&a.cloud.state.lock().unwrap().chain).unwrap();
+    let (parent, seq) = position(&roster);
+    let record = control::sign_record(
+        parent,
+        seq,
+        &SigningKey::from_bytes(&a.load().device_seed),
+        RecordBody::KeyRotate {
+            new_key_epoch: 1,
+            new_wrapper_locator: [0x51; 32],
+            new_wrapper_ct_hash: [0x52; 32],
+            new_recovery_authority_pubkey: [0x53; 32],
+            bmk_commitment: [0x54; 32],
+            ts: 3,
+        },
+    );
+    let wal = engram_store::RotationWalRow {
+        derivation_seed: a.journal().unwrap().derivation_seed.unwrap(),
+        new_epoch: 1,
+        control_record: control::record_to_bytes(&record),
+        state: engram_store::RotationWalState::Prepared,
+        seal_format,
+        recovery_key_id: None,
+    };
+    a.store().put_rotation_wal(&wal).unwrap();
+    (a, wal)
+}
+
+#[test]
+fn a_rotation_signed_after_the_move_was_never_sent_and_is_dropped() {
+    let _kdf = kdf();
+    let (a, wal) = with_absent_code_rotation(Some(1), |roster| (roster.head, roster.head_seq + 1));
+    assert_eq!(
+        with_vault(2, || a.remove(&a.params(&a.victim))).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert!(!a
+        .cloud
+        .state
+        .lock()
+        .unwrap()
+        .sent
+        .contains(&wal.control_record));
+    a.clear();
+}
+
+/// A rotation signed after a record that the account's history does not hold
+/// could still land once that history is back. One from an older build could
+/// have been sent on top of the moved account.
+#[test]
+fn a_rotation_that_may_still_land_keeps_its_removal() {
+    let _kdf = kdf();
+    for (seal_format, parent, ahead) in [
+        (Some(1), Some([0x55; 32]), 1),
+        (Some(1), Some([0x55; 32]), 2),
+        (None, None, 1),
+    ] {
+        let (a, wal) = with_absent_code_rotation(seal_format, |roster| {
+            (parent.unwrap_or(roster.head), roster.head_seq + ahead)
+        });
+        let params = a.params(&a.victim);
+        let journal = a.journal().unwrap();
+        let sent = a.cloud.state.lock().unwrap().sent.len();
+        assert_eq!(
+            with_vault(2, || a.remove(&params)).unwrap_err().0,
+            "rotation_unsettled"
+        );
+        assert_eq!(a.journal().unwrap(), journal);
+        assert_eq!(a.store().rotation_wal().unwrap().unwrap(), wal);
+        assert_eq!(a.cloud.state.lock().unwrap().sent.len(), sent);
+
+        // Once other records hold its position it can't land any more.
+        for tag in [3, 4].into_iter().take(ahead as usize) {
+            a.peer_renews(tag);
+        }
+        let current = 2 + ahead as u8;
+        assert_eq!(
+            with_vault(current, || a.remove(&params)).unwrap()["complete"],
+            true
+        );
+        assert_eq!(a.copy_key(), [current; 16]);
+        a.clear();
+    }
+}
+
+/// The replacement code of a rotation that landed stopped working when another
+/// computer moved the account, so nobody may be told to keep it.
+#[test]
+fn a_landed_rotation_shows_no_code_once_the_account_moved() {
+    let _kdf = kdf();
+    let a = Account::with_code();
+    let params = a.params(&a.victim);
+    for refused in ["revoke_reconcile_failed", "rotation_reconcile_failed"] {
+        a.cloud.state.lock().unwrap().drop_append_and_readback = true;
+        assert_eq!(a.remove(&params).unwrap_err().0, refused);
+        a.cloud.state.lock().unwrap().unreadable = false;
+    }
+    a.peer_renews(2);
+    let a = a.restart();
+    let reply = with_vault(2, || a.remove(&params)).unwrap();
+    assert_eq!(reply["complete"], true);
+    assert!(reply.get("recoveryCode").is_none(), "{reply}");
+    assert_eq!(a.sent(is_rotation), 1);
+    assert!(a.journal().is_none());
+    assert_eq!(a.copy_key(), [2; 16]);
+    let roster = control::verify_chain(&a.cloud.state.lock().unwrap().chain).unwrap();
+    assert_eq!(a.load().wrapper_locator, roster.wrapper_locator);
+    assert_eq!(a.health(), None);
+    a.clear();
+}
+
+/// Older builds prepared a rotation without a removal journal.
+#[test]
+fn a_rotation_without_a_journal_is_cleared_once_the_account_moved() {
+    let _kdf = kdf();
+    let a = moved_during_a_code_removal();
+    a.store().abandon_revoke(a.journal().unwrap().id).unwrap();
+    assert_eq!(
+        with_vault(2, || a.remove(&a.params(&a.victim)))
+            .unwrap_err()
+            .0,
+        "rotation_conflict"
+    );
+    assert!(a.store().rotation_wal().unwrap().is_none());
     a.clear();
 }
