@@ -286,14 +286,22 @@ fn a_lost_commit_reply_keeps_every_object_until_the_cloud_confirms() {
         let commit = request
             .json_body
             .as_ref()
-            .is_some_and(|body| body["operation"] == "v3.commit");
+            .is_some_and(|body| body["request"]["operation"] == "v3.commit");
         if commit && !down {
             down = true;
             return Some(ProxyFault::DropResponse);
         }
         down.then_some(ProxyFault::DropRequest)
     })));
+    f.proxy.take_requests();
     f.state.backup_publish(&f.params).unwrap_err();
+    let faults = f
+        .proxy
+        .take_requests()
+        .into_iter()
+        .filter(|request| request.fault == Some(ProxyFault::DropResponse))
+        .count();
+    assert_eq!(faults, 1, "the commit reply must be the one that got lost");
     assert!(!f.row(&json!(staged.device_seq)).published);
     let dir = staging_dir_of(&f.state, &staged);
     assert_eq!(files(&dir), complete);
