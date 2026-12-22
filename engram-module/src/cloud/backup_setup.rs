@@ -1,0 +1,136 @@
+//! The only two writes authorized by a backup-enable attestation alone.
+
+use super::{exchange, hex, AttemptError, CloudError, CloudTarget};
+use reqwest::header::HeaderValue;
+
+const ATTESTATION_HEADER: &str = "x-engram-enable-attestation";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WriteVerdict {
+    Written,
+    AlreadyExists,
+    Unanswered,
+    ExpiredOrInvalid,
+    NeedsCredit,
+    Refused,
+}
+
+pub(super) struct GenesisPayload {
+    pub(super) control_head: [u8; 32],
+    pub(super) body: Vec<u8>,
+}
+
+pub(super) fn genesis_payload(
+    account_id: [u8; 16],
+    genesis_wire: Vec<u8>,
+    quota_bytes: u64,
+) -> Result<GenesisPayload, CloudError> {
+    use engram_core::control::{record_from_bytes, record_hash, RecordBody};
+    if quota_bytes == 0 {
+        return Err(CloudError::Http(
+            "genesis quota_bytes must be positive".into(),
+        ));
+    }
+    let record = record_from_bytes(&genesis_wire)
+        .ok_or_else(|| CloudError::Http("genesis control record is malformed".into()))?;
+    if record.seq != 0 || record.parent != [0; 32] {
+        return Err(CloudError::Http(
+            "genesis control record has a non-genesis sequence or parent".into(),
+        ));
+    }
+    let device = match record.body {
+        RecordBody::Genesis {
+            account_id: named_account,
+            device_pseudonym,
+            ..
+        } if named_account == account_id => device_pseudonym,
+        _ => {
+            return Err(CloudError::Http(
+                "genesis control record names a different account".into(),
+            ))
+        }
+    };
+    let control_head = record_hash(&record);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "operation": "genesis_create", "account_generation": 0, "quota_bytes": quota_bytes,
+        "control_head": control_head, "control_record": genesis_wire, "device": device,
+    }))
+    .map_err(|error| CloudError::Http(error.to_string()))?;
+    Ok(GenesisPayload { control_head, body })
+}
+
+impl CloudTarget {
+    pub(crate) fn for_backup_setup(base: String) -> Result<Self, CloudError> {
+        use std::time::Duration;
+        let target = Self::new(base, String::new(), None);
+        // A redirect would forward our custom header to a different URL,
+        // and the attestation is only for the two exact backup routes.
+        let client = super::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| CloudError::Http("could not initialize backup setup transport".into()))?;
+        let _ = target.client.set(client);
+        Ok(target)
+    }
+
+    pub(crate) fn put_setup_wrapper(
+        &self,
+        keys: &crate::keystore::Keystore,
+        jwt: &str,
+    ) -> WriteVerdict {
+        let url = format!("{}/wrapper/{}", self.base_url, hex(&keys.wrapper_locator));
+        setup_write(
+            self.client().put(url).body(keys.wrapper_wire.clone()),
+            jwt,
+            |status, code| status == 403 && code == Some("wrapper_signature_required"),
+        )
+    }
+
+    pub(crate) fn post_setup_genesis(
+        &self,
+        keys: &crate::keystore::Keystore,
+        quota_bytes: u64,
+        jwt: &str,
+    ) -> WriteVerdict {
+        let Ok(genesis) = genesis_payload(keys.account_id, keys.genesis_wire.clone(), quota_bytes)
+        else {
+            return WriteVerdict::Refused;
+        };
+        let url = format!("{}/a/{}/lifecycle", self.base_url, hex(&keys.account_id));
+        setup_write(
+            self.client()
+                .post(url)
+                .header("content-type", "application/json")
+                .body(genesis.body),
+            jwt,
+            |status, code| status == 409 && code == Some("genesis_exists"),
+        )
+    }
+}
+
+fn setup_write(
+    request: reqwest::blocking::RequestBuilder,
+    jwt: &str,
+    exists: impl FnOnce(u16, Option<&str>) -> bool,
+) -> WriteVerdict {
+    let Ok(mut attestation) = HeaderValue::from_str(jwt) else {
+        return WriteVerdict::Refused;
+    };
+    attestation.set_sensitive(true);
+    let reply = match exchange(request.header(ATTESTATION_HEADER, attestation)) {
+        Ok(reply) => reply,
+        Err(AttemptError::Transport(_)) => return WriteVerdict::Unanswered,
+        Err(_) => return WriteVerdict::Refused,
+    };
+    let code = super::typed_refusal_code(&reply.error_text());
+    match (reply.status, code.as_deref()) {
+        (200, _) => WriteVerdict::Written,
+        (401, _) => WriteVerdict::ExpiredOrInvalid,
+        (403, Some("out_of_credit" | "credit_exhausted")) => WriteVerdict::NeedsCredit,
+        (status, code) if exists(status, code) => WriteVerdict::AlreadyExists,
+        (429 | 500..=599, _) => WriteVerdict::Unanswered,
+        _ => WriteVerdict::Refused,
+    }
+}

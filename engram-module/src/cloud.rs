@@ -19,12 +19,16 @@ use engram_core::client_ops;
 // reqwest itself uses.
 use tokio_util::bytes::Bytes;
 
+mod backup_setup;
+pub(crate) use backup_setup::WriteVerdict;
 mod device_auth;
 pub(crate) use device_auth::WorkerTokenCache;
 mod device_name;
 mod http;
 mod lifecycle;
+mod sync;
 use self::http::client_builder;
+pub(crate) use sync::SetupLanding;
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
 const CLOUD_REQUEST_TIMEOUT_MS: u64 = 120_000;
@@ -463,78 +467,6 @@ impl CloudTarget {
             (Err(_), Some(detail)) => Err(AttemptError::Transport(detail)),
             (minted, _) => minted.map_err(AttemptError::Answered),
         }
-    }
-
-    /// Complete the unauthenticated challenge flow and open the sealed current
-    /// control head for this enrolled device. No account JWT or worker token is
-    /// sent on either request.
-    pub fn sync_state(
-        &self,
-        keystore: &crate::keystore::Keystore,
-    ) -> Result<engram_core::cloud::sync::SyncStateView, CloudError> {
-        self.sync_state_for_device(keystore.account_id, keystore.device_seed)
-    }
-
-    fn sync_state_for_device(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-    ) -> Result<engram_core::cloud::sync::SyncStateView, CloudError> {
-        use engram_core::cloud::sync::{
-            open_sync_response, sign_request, SealedSyncResponse, SyncChallenge,
-        };
-        use x25519_dalek::{PublicKey, StaticSecret};
-
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let device_public = signing_key.verifying_key().to_bytes();
-        let challenge_url = format!("{}/a/{}/sync-challenge", self.base_url, hex(&account_id));
-        let sync_url = format!("{}/a/{}/sync", self.base_url, hex(&account_id));
-        // The challenge/sync pair is one read, retried as a unit. The Worker
-        // consumes a challenge when it answers /sync and refuses it again as
-        // `challenge_consumed` (sync_routes.rs:sync), so a lost /sync reply is
-        // retried with a fresh challenge and ephemeral key, never resent.
-        retrying("sealed sync read", || {
-            let challenge_reply = exchange(
-                self.client()
-                    .get(&challenge_url)
-                    .header("x-engram-device-key", hex(&device_public)),
-            )?;
-            if challenge_reply.status != 200 {
-                return Err(CloudError::Rejected(
-                    challenge_reply.status,
-                    challenge_reply.error_text(),
-                )
-                .into());
-            }
-            let challenge: SyncChallenge = serde_json::from_slice(&challenge_reply.body)
-                .map_err(|error| CloudError::Http(format!("bad sync challenge: {error}")))?;
-
-            let mut ephemeral_secret = [0u8; 32];
-            getrandom::getrandom(&mut ephemeral_secret)
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-            let ephemeral_public =
-                PublicKey::from(&StaticSecret::from(ephemeral_secret)).to_bytes();
-            let request = sign_request(&signing_key, challenge, now_ms(), ephemeral_public);
-            let reply = exchange(
-                self.client()
-                    .post(&sync_url)
-                    .header("content-type", "application/json")
-                    .body(
-                        serde_json::to_vec(&request)
-                            .map_err(|error| CloudError::Http(error.to_string()))?,
-                    ),
-            )?;
-            if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-            }
-            let sealed: SealedSyncResponse = serde_json::from_slice(&reply.body)
-                .map_err(|error| CloudError::Http(format!("bad sync response: {error}")))?;
-            open_sync_response(&account_id, ephemeral_secret, &sealed)
-                .map_err(|error| {
-                    CloudError::Http(format!("sync response verification failed: {error:?}"))
-                })
-                .map_err(AttemptError::from)
-        })
     }
 
     /// Refuse a pre-v2 Worker before the auth mint or any publication
@@ -3027,40 +2959,8 @@ impl CloudTarget {
         genesis_wire: Vec<u8>,
         quota_bytes: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        if quota_bytes == 0 {
-            return Err(CloudError::Http(
-                "genesis quota_bytes must be positive".into(),
-            ));
-        }
-        let record = engram_core::control::record_from_bytes(&genesis_wire)
-            .ok_or_else(|| CloudError::Http("genesis control record is malformed".into()))?;
-        if record.seq != 0 || record.parent != [0; 32] {
-            return Err(CloudError::Http(
-                "genesis control record has a non-genesis sequence or parent".into(),
-            ));
-        }
-        let device = match record.body {
-            engram_core::control::RecordBody::Genesis {
-                account_id: named_account,
-                device_pseudonym,
-                ..
-            } if named_account == account_id => device_pseudonym,
-            _ => {
-                return Err(CloudError::Http(
-                    "genesis control record names a different account".into(),
-                ))
-            }
-        };
-        let control_head = engram_core::control::record_hash(&record);
-        let body = serde_json::to_vec(&serde_json::json!({
-            "operation": "genesis_create",
-            "account_generation": 0,
-            "quota_bytes": quota_bytes,
-            "control_head": control_head,
-            "control_record": genesis_wire,
-            "device": device,
-        }))
-        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let backup_setup::GenesisPayload { body, control_head } =
+            backup_setup::genesis_payload(account_id, genesis_wire, quota_bytes)?;
         // After a lost reply, sync proves landing at this genesis head or
         // non-landing when the account's registers are absent. A membership
         // refusal from an existing account proves neither.

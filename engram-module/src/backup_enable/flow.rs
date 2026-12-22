@@ -1,0 +1,586 @@
+//! Settle first-computer enrollment without a caller-controlled credential.
+
+use std::{sync::Arc, time::Duration};
+
+use engram_core::jwt::b64url_encode;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    backup_app::now_ms,
+    cloud::{CloudTarget, SetupLanding, WriteVerdict},
+    enrollment::recovery_seal::{vault_genesis, RecoverySealKey},
+    keystore::{backup_setup::PendingSetup, KeystoreFile},
+    EngramState,
+};
+
+use super::{
+    account,
+    coordinator::{Setup, State},
+    vault,
+};
+
+const SHORT_RETRY: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_secs(20);
+const EXPIRY_MARGIN_MS: u64 = 120_000;
+
+pub(super) struct Outcome {
+    pub(super) setup: Setup,
+    pub(super) pending: Option<PendingSetup>,
+}
+
+struct Preflight {
+    setup: Setup,
+    account: Option<[u8; 16]>,
+    key: Option<RecoverySealKey>,
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("backup setup I/O task panicked")
+}
+
+async fn recovery_key(state: &Arc<EngramState>) -> Result<RecoverySealKey, Setup> {
+    let state = Arc::clone(state);
+    blocking(move || state.recovery_seal_key())
+        .await
+        .map_err(|(code, _)| {
+            if code == "recovery_key_missing" {
+                Setup::new(State::NeedsRecoveryKey)
+            } else {
+                Setup::failure("vault_unavailable")
+            }
+        })
+}
+
+async fn first_computer(client: &account::Client, state: &EngramState) -> Setup {
+    let mut setup = Setup::new(State::NeedsApproval);
+    let cancel = CancellationToken::new();
+    if let Ok(token) = vault::account_token(
+        &state.connection_file_path,
+        vault::Audience::Read,
+        state.process_started_at,
+        &cancel,
+    )
+    .await
+    {
+        if let Ok(eligibility) = client.eligibility(&token).await {
+            setup.first_computer = eligibility.first_computer;
+        }
+    }
+    setup
+}
+
+async fn preflight(
+    state: &Arc<EngramState>,
+    client: &account::Client,
+    cancel: &CancellationToken,
+) -> Preflight {
+    let key = recovery_key(state).await;
+    let read = vault::account_token(
+        &state.connection_file_path,
+        vault::Audience::Read,
+        state.process_started_at,
+        cancel,
+    )
+    .await;
+    let mut result = Preflight {
+        setup: Setup::new(State::Off),
+        account: None,
+        key: None,
+    };
+    let token = match read {
+        Ok(token) => token,
+        Err(error) => {
+            result.setup = vault_failure(error);
+            return result;
+        }
+    };
+    let (eligibility, credit) = tokio::join!(client.eligibility(&token), client.credit(&token));
+    let mut setup = match eligibility {
+        Ok(eligibility) => match eligibility.refusal {
+            Some(account::EarlyRefusal::OutOfCredit) => Setup::new(State::NeedsCredit),
+            Some(account::EarlyRefusal::BackupExists) => Setup {
+                first_computer: eligibility.first_computer,
+                ..Setup::new(State::NeedsApproval)
+            },
+            None => match key {
+                Ok(key) => {
+                    result.key = Some(key);
+                    result.account = Some(token.account_id);
+                    Setup::new(State::Off)
+                }
+                Err(setup) => setup,
+            },
+        },
+        Err(error) => account_failure(error),
+    };
+    setup.offer = credit.ok().and_then(|credit| credit.offer(now_ms()));
+    result.setup = setup;
+    result
+}
+
+pub(super) async fn early_read(state: Arc<EngramState>) {
+    let setup = match account::Client::new(account::process_address()) {
+        Ok(client) => {
+            let age = state.process_started_at.elapsed();
+            let mut answer = preflight(&state, &client, &CancellationToken::new())
+                .await
+                .setup;
+            if matches!(
+                answer.reason,
+                Some("cloud_unavailable" | "vault_unavailable")
+            ) || (answer.reason == Some("update_required") && age < Duration::from_secs(60))
+            {
+                answer = Setup::new(State::Off);
+            }
+            answer
+        }
+        Err(_) => Setup::new(State::Off),
+    };
+    state.backup_setup.finish_read(setup);
+}
+
+pub(super) async fn attempt(
+    state: Arc<EngramState>,
+    key: String,
+    quota: u64,
+    cancel: CancellationToken,
+) -> Outcome {
+    match run_attempt(&state, &key, quota, &cancel).await {
+        Ok((setup, pending)) => Outcome {
+            setup: setup.request(&key, quota),
+            pending,
+        },
+        Err(setup) => Outcome {
+            setup: setup.request(&key, quota),
+            pending: None,
+        },
+    }
+}
+
+async fn run_attempt(
+    state: &Arc<EngramState>,
+    request_key: &str,
+    quota: u64,
+    cancel: &CancellationToken,
+) -> Result<(Setup, Option<PendingSetup>), Setup> {
+    let file = state
+        .keystore
+        .clone()
+        .ok_or_else(|| Setup::failure("internal"))?;
+    let machine = file
+        .machine
+        .clone()
+        .ok_or_else(|| Setup::failure("internal"))?;
+    let client = account::Client::new(account::process_address()).map_err(account_failure)?;
+    let base = state
+        .cloud_address()
+        .ok_or_else(|| Setup::failure("cloud_unavailable"))?;
+    let target = blocking(move || CloudTarget::for_backup_setup(base))
+        .await
+        .map_err(|_| Setup::failure("cloud_unavailable"))?;
+    loop {
+        let mut retries = 0;
+        let check = loop {
+            if cancel.is_cancelled() {
+                return Err(Setup::stopped("cancelled"));
+            }
+            let check = preflight(state, &client, cancel).await;
+            if check.setup.reason == Some("vault_unavailable")
+                && state.process_started_at.elapsed() < Duration::from_secs(60)
+                || (retryable(&check.setup) && retries < 3)
+            {
+                retries += 1;
+                pause(cancel, SHORT_RETRY).await?;
+            } else {
+                break check;
+            }
+        };
+        let (Some(account), Some(seal)) = (check.account, check.key) else {
+            return Err(check.setup);
+        };
+        let recovery_key_id = seal.id;
+        let keys =
+            vault_genesis(account, Some(quota), seal).map_err(|_| Setup::failure("internal"))?;
+        let mut pending = PendingSetup::new(
+            machine.clone(),
+            request_key.into(),
+            quota,
+            recovery_key_id,
+            keys,
+        );
+        let mut active = Setup::new(State::SettingUp);
+        active.offer = check.setup.offer;
+        state.backup_setup.transition(active);
+
+        let saved = save(&file, pending).await;
+        pending = saved.0;
+        if !saved.1 {
+            return Ok((Setup::failure("vault_unavailable"), Some(pending)));
+        }
+        match confirmed_write(state, &file, &client, &target, pending, cancel).await {
+            Confirmation::Finished(setup, pending) => return Ok((setup, Some(*pending))),
+            Confirmation::KeyChanged(pending) => {
+                // Only an unsent record may be replaced. The old token is gone,
+                // and the new record requires its own confirmation.
+                erase(&file, *pending).await;
+                state.backup_setup.transition(Setup::new(State::SettingUp));
+            }
+        }
+    }
+}
+
+enum Confirmation {
+    Finished(Setup, Box<PendingSetup>),
+    KeyChanged(Box<PendingSetup>),
+}
+
+async fn confirmed_write(
+    state: &Arc<EngramState>,
+    file: &KeystoreFile,
+    client: &account::Client,
+    target: &CloudTarget,
+    pending: PendingSetup,
+    cancel: &CancellationToken,
+) -> Confirmation {
+    // Keep ownership of the pending item even when a refusal arrives before upload.
+    let mut pending = Box::new(pending);
+    let verdict = async {
+        let mut retries = 0;
+        let token = loop {
+            if cancel.is_cancelled() {
+                return Err(Setup::stopped("cancelled"));
+            }
+            state.backup_setup.transition(Setup {
+                confirm_by_ms: Some(now_ms().saturating_add(vault::CONFIRM_FOR.as_secs() * 1000)),
+                ..Setup::new(State::WaitingForPerson)
+            });
+            match vault::account_token(
+                &state.connection_file_path,
+                vault::Audience::Enable,
+                state.process_started_at,
+                cancel,
+            )
+            .await
+            {
+                Ok(token) => break token,
+                Err(vault::Error::Registering) => pause(cancel, SHORT_RETRY).await?,
+                Err(error) => {
+                    let setup = vault_failure(error);
+                    if retryable(&setup) && retries < 3 {
+                        retries += 1;
+                        pause(cancel, SHORT_RETRY).await?;
+                    } else {
+                        return Err(setup);
+                    }
+                }
+            }
+        };
+        state.backup_setup.transition(Setup::new(State::SettingUp));
+        if cancel.is_cancelled() {
+            return Err(Setup::stopped("cancelled"));
+        }
+        if token.account_id != pending.keys.account_id {
+            return Err(Setup::new(State::NeedsAccount));
+        }
+        let binding = account::FirstWrite {
+            wrapper_locator: b64url_encode(&pending.keys.wrapper_locator),
+            wrapper_ct_hash: b64url_encode(blake3::hash(&pending.keys.wrapper_wire).as_bytes()),
+            genesis_hash: b64url_encode(&pending.keys.control_head),
+        };
+        let mut retries = 0;
+        let attestation = loop {
+            let answer = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Setup::stopped("cancelled")),
+                answer = client.enable(&token, &binding) => answer,
+            };
+            match answer {
+                Ok(attestation) => break attestation,
+                Err(account::Error::Refused { ref code, .. }) if code == "backup_exists" => {
+                    return Err(first_computer(client, state).await)
+                }
+                Err(error) => {
+                    let setup = account_failure(error);
+                    if retryable(&setup) && retries < 3 && now_ms() < token.expires_at_ms {
+                        retries += 1;
+                        pause(cancel, SHORT_RETRY).await?;
+                    } else {
+                        return Err(setup);
+                    }
+                }
+            }
+        };
+        drop(token);
+        let seal = recovery_key(state).await?;
+        if seal.id != pending.recovery_key_id {
+            return Ok(None);
+        }
+        drop(seal);
+        Ok(Some(attestation))
+    }
+    .await;
+
+    let attestation = match verdict {
+        Ok(Some(attestation)) => attestation,
+        Ok(None) => return Confirmation::KeyChanged(pending),
+        Err(setup) => return Confirmation::Finished(setup, pending),
+    };
+    if cancel.is_cancelled() {
+        return Confirmation::Finished(Setup::stopped("cancelled"), pending);
+    }
+    pending.attestation_expires_at_ms = Some(attestation.expires_at_ms);
+    let (pending, saved) = save(file, *pending).await;
+    let pending = Box::new(pending);
+    if !saved {
+        return Confirmation::Finished(Setup::failure("vault_unavailable"), pending);
+    }
+    if !state.backup_setup.mark_uploading() {
+        return Confirmation::Finished(Setup::stopped("cancelled"), pending);
+    }
+    let target = target.clone();
+    let (pending, result) = blocking(move || {
+        let result = upload(&target, &pending, attestation);
+        (pending, result)
+    })
+    .await;
+    let setup = match result {
+        Upload::Applied => install(file, &pending).await,
+        Upload::Competing => first_computer(client, state).await,
+        Upload::Unknown => settle(file, &pending, target_for(state).await).await,
+        Upload::NeedsCredit => Setup::new(State::NeedsCredit),
+        Upload::Refused => Setup::failure("cloud_unavailable"),
+    };
+    Confirmation::Finished(setup, pending)
+}
+
+enum Upload {
+    Applied,
+    Competing,
+    Unknown,
+    NeedsCredit,
+    Refused,
+}
+
+fn upload(
+    target: &CloudTarget,
+    pending: &PendingSetup,
+    attestation: account::Attestation,
+) -> Upload {
+    let mut wrapper = true;
+    let mut ambiguous_genesis = false;
+    while now_ms() < attestation.expires_at_ms {
+        let verdict = if wrapper {
+            target.put_setup_wrapper(&pending.keys, &attestation.jwt)
+        } else {
+            target.post_setup_genesis(&pending.keys, pending.quota_bytes, &attestation.jwt)
+        };
+        match verdict {
+            WriteVerdict::Written if wrapper => wrapper = false,
+            WriteVerdict::Written => return Upload::Applied,
+            WriteVerdict::AlreadyExists if !wrapper => return Upload::Competing,
+            WriteVerdict::AlreadyExists => loop {
+                match target.backup_setup_landing(pending.keys.account_id, pending.keys.device_seed)
+                {
+                    SetupLanding::Enrolled => return Upload::Applied,
+                    SetupLanding::NotEnrolled { .. } => return Upload::Competing,
+                    SetupLanding::Unknown if now_ms() >= attestation.expires_at_ms => {
+                        return Upload::Unknown
+                    }
+                    SetupLanding::Unknown => std::thread::sleep(POLL),
+                }
+            },
+            WriteVerdict::Unanswered => {
+                ambiguous_genesis |= !wrapper;
+                std::thread::sleep(SHORT_RETRY);
+            }
+            WriteVerdict::ExpiredOrInvalid => return Upload::Unknown,
+            WriteVerdict::NeedsCredit if !ambiguous_genesis => return Upload::NeedsCredit,
+            WriteVerdict::Refused if !ambiguous_genesis => return Upload::Refused,
+            _ => return Upload::Unknown,
+        }
+    }
+    Upload::Unknown
+}
+
+async fn target_for(state: &EngramState) -> Option<CloudTarget> {
+    let base = state.cloud_address()?;
+    blocking(move || CloudTarget::for_backup_setup(base))
+        .await
+        .ok()
+}
+
+async fn settle(file: &KeystoreFile, pending: &PendingSetup, target: Option<CloudTarget>) -> Setup {
+    let expiry = pending
+        .attestation_expires_at_ms
+        .expect("only uploads need a cloud verdict");
+    loop {
+        if let Some(target) = target.clone() {
+            let account = pending.keys.account_id;
+            let seed = zeroize::Zeroizing::new(pending.keys.device_seed);
+            match blocking(move || target.backup_setup_landing(account, *seed)).await {
+                SetupLanding::Enrolled => return install(file, pending).await,
+                SetupLanding::NotEnrolled {
+                    server_ms: Some(now),
+                } if now >= expiry.saturating_add(EXPIRY_MARGIN_MS) => {
+                    return Setup::stopped("interrupted")
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+async fn install(file: &KeystoreFile, pending: &PendingSetup) -> Setup {
+    loop {
+        let file = file.clone();
+        let mut keys = pending.keys.duplicate_for_setup();
+        // The Worker already has our first record: ordinary publishing must
+        // mint an enrolled-device token, never take its bootstrap path.
+        keys.cloud_account = true;
+        let installed = blocking(move || {
+            if let Some(existing) = file.load()? {
+                return Ok(
+                    (existing.account_id, existing.keyset_id) == (keys.account_id, keys.keyset_id)
+                );
+            }
+            file.install(&keys).map(|()| true)
+        })
+        .await;
+        match installed {
+            Ok(true) => return Setup::new(State::On),
+            Ok(false) => return Setup::failure("internal"),
+            Err(_) => tokio::time::sleep(SHORT_RETRY).await,
+        }
+    }
+}
+
+async fn save(file: &KeystoreFile, mut pending: PendingSetup) -> (PendingSetup, bool) {
+    let file = file.clone();
+    blocking(move || {
+        let written = file.save_backup_setup(&mut pending).is_ok();
+        (pending, written)
+    })
+    .await
+}
+
+pub(super) async fn erase(file: &KeystoreFile, mut pending: PendingSetup) {
+    loop {
+        let file = file.clone();
+        let (retained, result) = blocking(move || {
+            let result = file.erase_backup_setup(&pending);
+            (pending, result)
+        })
+        .await;
+        if result.is_ok() {
+            return;
+        }
+        pending = retained;
+        tokio::time::sleep(SHORT_RETRY).await;
+    }
+}
+
+pub(super) async fn reconcile(state: &EngramState) -> Option<Outcome> {
+    let file = state.keystore.as_ref()?;
+    let pending = loop {
+        let file = file.clone();
+        match blocking(move || file.pending_backup_setup()).await {
+            Ok(pending) => break pending?,
+            Err(_) => tokio::time::sleep(SHORT_RETRY).await,
+        }
+    };
+    let machine = file.machine.as_ref()?;
+    if machine != &pending.machine {
+        erase(file, pending).await;
+        return None;
+    }
+    let final_already = loop {
+        let file = file.clone();
+        let account_keyset = (pending.keys.account_id, pending.keys.keyset_id);
+        match blocking(move || {
+            file.load()
+                .map(|ks| ks.map(|ks| (ks.account_id, ks.keyset_id)))
+        })
+        .await
+        {
+            Ok(Some(ids)) => break Some(ids == account_keyset),
+            Ok(None) => break None,
+            Err(_) => tokio::time::sleep(SHORT_RETRY).await,
+        }
+    };
+    let setup = match final_already {
+        Some(true) => Setup::new(State::On),
+        Some(false) => Setup::failure("internal"),
+        None if pending.attestation_expires_at_ms.is_none() => Setup::stopped("interrupted"),
+        None => {
+            state
+                .backup_setup
+                .recover(Some((&pending.request_key, pending.quota_bytes)));
+            settle(file, &pending, target_for(state).await).await
+        }
+    }
+    .request(&pending.request_key, pending.quota_bytes);
+    Some(Outcome {
+        setup,
+        pending: Some(pending),
+    })
+}
+
+async fn pause(cancel: &CancellationToken, duration: Duration) -> Result<(), Setup> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Setup::stopped("cancelled")),
+        () = tokio::time::sleep(duration) => Ok(()),
+    }
+}
+
+fn retryable(setup: &Setup) -> bool {
+    matches!(
+        setup.reason,
+        Some("vault_unavailable" | "cloud_unavailable")
+    )
+}
+
+fn account_failure(error: account::Error) -> Setup {
+    match error {
+        account::Error::Refused { code, .. } => match code.as_str() {
+            "out_of_credit" => Setup::new(State::NeedsCredit),
+            "backup_exists" => Setup::new(State::NeedsApproval),
+            "machine_revoked" => Setup::new(State::NeedsAccount),
+            "account_deleted" | "account_not_active" => Setup::failure("account_not_active"),
+            "auth_failed" => Setup::failure("update_required"),
+            "invalid_request" | "token_bound" => Setup::failure("internal"),
+            _ => Setup::failure("cloud_unavailable"),
+        },
+        _ => Setup::failure("cloud_unavailable"),
+    }
+}
+
+fn vault_failure(error: vault::Error) -> Setup {
+    use vault::Error;
+    match error {
+        Error::Cancelled => Setup::stopped("cancelled"),
+        Error::TimedOut => Setup::stopped("timed_out"),
+        Error::Registering | Error::Unavailable => Setup::failure("vault_unavailable"),
+        Error::UpdateRequired => Setup::failure("update_required"),
+        Error::Refused { code, reason, .. } => match (code.as_str(), reason.as_deref()) {
+            ("approval_declined", Some("person" | "backoff") | None) => Setup::stopped("declined"),
+            ("approval_declined", _) => Setup::stopped("cancelled"),
+            ("approval_unavailable", Some("timeout")) => Setup::stopped("timed_out"),
+            ("approval_unavailable", Some("no_presence" | "unsupported_platform")) => {
+                Setup::stopped("nobody_can_confirm")
+            }
+            ("account_login_required" | "machine_revoked", _) => Setup::new(State::NeedsAccount),
+            ("out_of_credit", _) => Setup::new(State::NeedsCredit),
+            ("backup_exists", _) => Setup::new(State::NeedsApproval),
+            ("account_deleted" | "account_not_active", _) => Setup::failure("account_not_active"),
+            ("exchange_disabled" | "rate_limited", _) => Setup::failure("cloud_unavailable"),
+            _ => Setup::failure("vault_unavailable"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;

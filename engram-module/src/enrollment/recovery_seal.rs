@@ -301,7 +301,7 @@ fn decode_reply(body: &[u8]) -> Result<RecoverySealKey, Refusal> {
     Ok(RecoverySealKey { id, key })
 }
 
-pub(super) fn vault_genesis(
+pub(crate) fn vault_genesis(
     account_id: [u8; 16],
     quota: Option<u64>,
     seal_key: RecoverySealKey,

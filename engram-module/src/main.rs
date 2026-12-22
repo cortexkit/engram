@@ -394,6 +394,7 @@ where
         backup_activity: Default::default(),
         backup_browse_cache: Default::default(),
         process_started_at: tokio::time::Instant::from_std(process_started_at),
+        backup_setup: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),

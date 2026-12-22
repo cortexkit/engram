@@ -25,6 +25,7 @@
 //!
 //! Serialization is serde_json (local config posture, never wire).
 
+pub(crate) mod backup_setup;
 pub(crate) mod ceremony;
 mod cloud_wipe;
 pub(crate) mod erasure;
