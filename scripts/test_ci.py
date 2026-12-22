@@ -32,6 +32,19 @@ class CiTests(unittest.TestCase):
         self.assertEqual(fast_suites, set(full["jobs"]["tests"]["strategy"]["matrix"]["suite"]))
         self.assertIn('"$SUITE" full', json.dumps(full).replace('\\"', '"'))
 
+    def test_matrix_has_every_part_once_for_each_split_suite(self):
+        rows = workflow("ci.yml")["jobs"]["tests"]["strategy"]["matrix"]["include"]
+        for suite in {row["suite"] for row in rows}:
+            with self.subTest(suite=suite):
+                jobs = [row for row in rows if row["suite"] == suite]
+                if suite in ("module-unit", "module-it"):
+                    self.assertGreater(len(jobs), 1)
+                    self.assertCountEqual([row["part"] for row in jobs],
+                                          [f"{i}/{len(jobs)}" for i in range(1, len(jobs) + 1)])
+                else:
+                    self.assertEqual(len(jobs), 1)
+                    self.assertNotIn("part", jobs[0])
+
     def test_every_build_job_has_rust_cache_and_runtime_has_npm_cache(self):
         for filename in ("ci.yml", "full-tests.yml"):
             for job in workflow(filename)["jobs"].values():

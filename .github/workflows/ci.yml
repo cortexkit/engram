@@ -40,6 +40,8 @@ jobs:
         run: scripts/check-train-preconditions.selftest.sh
       - name: Train-branch preconditions still hold
         run: scripts/check-train-preconditions.sh
+      - name: CI test partition self-test
+        run: scripts/ci-tests.selftest.sh
       - name: No internal files tracked under .cortexkit
         run: scripts/check-cortexkit-layout.sh
       - name: External Cargo path dependency self-test
@@ -102,8 +104,40 @@ jobs:
             runtime: 'false'
           - suite: module-unit
             runtime: 'true'
+            part: '1/8'
+          - suite: module-unit
+            runtime: 'true'
+            part: '2/8'
+          - suite: module-unit
+            runtime: 'true'
+            part: '3/8'
+          - suite: module-unit
+            runtime: 'true'
+            part: '4/8'
+          - suite: module-unit
+            runtime: 'true'
+            part: '5/8'
+          - suite: module-unit
+            runtime: 'true'
+            part: '6/8'
+          - suite: module-unit
+            runtime: 'true'
+            part: '7/8'
+          - suite: module-unit
+            runtime: 'true'
+            part: '8/8'
           - suite: module-it
             runtime: 'true'
+            part: '1/4'
+          - suite: module-it
+            runtime: 'true'
+            part: '2/4'
+          - suite: module-it
+            runtime: 'true'
+            part: '3/4'
+          - suite: module-it
+            runtime: 'true'
+            part: '4/4'
           - suite: module-targets
             runtime: 'true'
           # The worker `it` suite includes tests that start the real Worker
@@ -141,4 +175,5 @@ jobs:
       - name: Tests
         env:
           SUITE: ${{ matrix.suite }}
-        run: bash scripts/ci-tests.sh "$SUITE"
+          PART: ${{ matrix.part }}
+        run: bash scripts/ci-tests.sh "$SUITE" ${PART:+"$PART"}

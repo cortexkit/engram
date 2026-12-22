@@ -3,12 +3,78 @@
 # Cargo targets in both. Fast smoke tests select individual tests by exact name.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-suite="${1:?usage: ci-tests.sh <suite> [full]}"
+usage='usage: ci-tests.sh <suite> [fast|full] [PART/TOTAL]'
+suite="${1:?$usage}"
 mode="${2:-fast}"
-case "$mode" in fast|full) ;; *) echo "unknown test mode: $mode" >&2; exit 2 ;; esac
+part="${3:-}"
+case "$mode" in
+  fast|full) ;;
+  */*)
+    if [ "$#" -gt 2 ]; then echo "$usage" >&2; exit 2; fi
+    part="$mode"
+    mode=fast
+    ;;
+  *) echo "unknown test mode: $mode" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 3 ]; then echo "$usage" >&2; exit 2; fi
+if [ -n "$part" ]; then
+  case "$suite" in
+    module-unit|module-it) ;;
+    *) echo "test parts are not supported for $suite" >&2; exit 2 ;;
+  esac
+  if ! [[ "$part" =~ ^[1-9][0-9]{0,8}/[1-9][0-9]{0,8}$ ]] || (( ${part%/*} > ${part#*/} )); then
+    echo "invalid test part: $part (expected 1 <= PART <= TOTAL)" >&2
+    exit 2
+  fi
+  part_index=$((${part%/*} - 1))
+  part_total="${part#*/}"
+fi
 
 exact_test() {
   cargo test -p "$1" --test "$2" --locked -- --exact "$3" --test-threads=1
+}
+
+test_options=()
+smoke_tests=()
+run_module_tests() {
+  local listed smoke_listed='' sorted entry name previous='' index=0
+  local selected=()
+  # The +-expansions keep empty arrays legal under set -u on macOS Bash 3.2.
+  if [ -z "$part" ]; then
+    cargo "${test_target[@]}" -- "$@" ${test_options[@]+"${test_options[@]}"}
+    for name in ${smoke_tests[@]+"${smoke_tests[@]}"}; do
+      exact_test engram-module it "$name"
+    done
+    return
+  fi
+
+  listed="$(cargo "${test_target[@]}" -- --list "$@")"
+  if [ -n "${smoke_tests[0]:-}" ]; then
+    smoke_listed="$(cargo "${test_target[@]}" -- --list --exact "${smoke_tests[@]}")"
+  fi
+  # Spread neighboring tests across runners: tests in the same module often
+  # share an expensive fixture, so contiguous ranges cluster the slow cases.
+  sorted="$(printf '%s\n' "$listed" "$smoke_listed" | LC_ALL=C sort)"
+  while IFS= read -r entry; do
+    case "$entry" in
+      *': test'|*': benchmark') name="${entry%: *}" ;;
+      *) continue ;;
+    esac
+    if [ "$name" = "$previous" ]; then
+      echo "duplicate test listed for $suite: $name" >&2
+      return 1
+    fi
+    previous="$name"
+    if (( index % part_total == part_index )); then selected+=("$name"); fi
+    index=$((index + 1))
+  done <<< "$sorted"
+
+  if [ -z "${selected[0]:-}" ]; then
+    echo "empty test part $part for $suite ($index tests after filters)" >&2
+    return 1
+  fi
+  printf '%s part %s: %s of %s tests\n' "$suite" "$part" "${#selected[@]}" "$index"
+  cargo "${test_target[@]}" -- ${test_options[@]+"${test_options[@]}"} --exact "${selected[@]}"
 }
 
 # True on the Windows test runner. Git Bash there always sets WINDIR, whatever
@@ -179,24 +245,24 @@ case "$suite" in
         done < <(nats_runtime_skips)
       fi
     fi
-    # The +-expansion keeps an empty array legal under set -u on bash 3.2
-    # (macOS), where a bare "${args[@]}" counts as unbound.
-    cargo test -p engram-module --bin ck-engram --locked -- ${args[@]+"${args[@]}"} ${skip_args[@]+"${skip_args[@]}"}
+    test_target=(test -p engram-module --bin ck-engram --locked)
+    run_module_tests ${args[@]+"${args[@]}"} ${skip_args[@]+"${skip_args[@]}"}
     ;;
   module-it)
     cargo build -p engram-module --locked
     cargo run -q -p engram-module --locked -- --version
-    if [ "$mode" = full ]; then
-      cargo test -p engram-module --test it --locked -- --test-threads=1
+    test_target=(test -p engram-module --test it --locked)
+    test_options=(--test-threads=1)
+    if [ "$mode" = fast ]; then
+      smoke_tests=(
+        skeleton_e2e::skeleton_round_trips_backup_status_over_the_wire
+        skeleton_e2e::enroll_and_backup_over_the_wire
+        cloud_v2::a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud
+        cloud_v2::worker_url_only_second_device_enrollment_completes_and_retries_chain_read
+      )
+      run_module_tests --skip cloud_v2:: --skip skeleton_e2e:: --skip launch_nonce_e2e::
     else
-      cargo test -p engram-module --test it --locked -- --skip cloud_v2:: --skip skeleton_e2e:: --skip launch_nonce_e2e:: --test-threads=1
-      for test in \
-        skeleton_e2e::skeleton_round_trips_backup_status_over_the_wire \
-        skeleton_e2e::enroll_and_backup_over_the_wire \
-        cloud_v2::a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud \
-        cloud_v2::worker_url_only_second_device_enrollment_completes_and_retries_chain_read; do
-        exact_test engram-module it "$test"
-      done
+      run_module_tests
     fi
     ;;
   module-targets)

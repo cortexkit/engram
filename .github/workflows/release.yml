@@ -74,7 +74,18 @@ jobs:
             # A green workflow can contain skipped jobs, so require every job of
             # ci.yml by name. scripts/test_release.py keeps this list equal to it.
             green=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json status,conclusion,jobs \
-              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["lint (native)", "lint (wasm)", "preflight (ubuntu-24.04)", "tests (core, false)", "tests (harness, true)", "tests (module-it, true)", "tests (module-targets, true)", "tests (module-unit, true)", "tests (store, false)", "tests (worker-real, true)", "tests (worker-unit, true)"]')
+              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == [
+                "lint (native)", "lint (wasm)", "preflight (ubuntu-24.04)",
+                "tests (core, false)", "tests (harness, true)",
+                "tests (module-it, true, 1/4)", "tests (module-it, true, 2/4)",
+                "tests (module-it, true, 3/4)", "tests (module-it, true, 4/4)",
+                "tests (module-targets, true)",
+                "tests (module-unit, true, 1/8)", "tests (module-unit, true, 2/8)",
+                "tests (module-unit, true, 3/8)", "tests (module-unit, true, 4/8)",
+                "tests (module-unit, true, 5/8)", "tests (module-unit, true, 6/8)",
+                "tests (module-unit, true, 7/8)", "tests (module-unit, true, 8/8)",
+                "tests (store, false)", "tests (worker-real, true)", "tests (worker-unit, true)"
+              ]')
             if [[ "$green" == true ]]; then
               echo "Verified push CI run $run for $REVISION"
               exit 0
