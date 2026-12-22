@@ -3,7 +3,10 @@ use crate::{capture::scheduler::capture_scheduler_tick, test_support::*, *};
 use engram_core::scheduler::HOURLY_MS;
 use engram_store::{BackupPause, BackupRun, BackupRunOutcome, BackupRunTrigger, GenerationTrigger};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{
+    sync::{Condvar, Mutex},
+    time::Duration,
+};
 use subc_protocol::{session::OperatorConfirmReply, FLAG_SUBSCRIPTION};
 
 const DAY: u64 = 24 * HOURLY_MS;
@@ -379,17 +382,27 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
 
     let (reading_tx, reading_rx) = thread_channel::sync_channel(0);
     let (release_reading, reading_release) = thread_channel::sync_channel(0);
-    let (upload_tx, upload_rx) = thread_channel::sync_channel(0);
-    let (release_upload, upload_release) = thread_channel::sync_channel(0);
-    let mut first_put = Some((upload_tx, upload_release));
+    // Uploads run side by side, so every reply is held until the progress has
+    // been read: one that got through would already count as uploaded.
+    let (upload_tx, upload_rx) = thread_channel::channel();
+    let uploads_released = Arc::new((Mutex::new(false), Condvar::new()));
+    let hold = Arc::clone(&uploads_released);
     proxy.hold_responses(Box::new(move |request| {
         if request.method != "PUT" || !request.path.starts_with("/o/") {
             return None;
         }
-        let (entered, release) = first_put.take()?;
+        let (entered, hold) = (upload_tx.clone(), Arc::clone(&hold));
         Some(Box::new(move || {
-            entered.send(()).unwrap();
-            release.recv_timeout(Duration::from_secs(8)).unwrap();
+            let _ = entered.send(());
+            let (released, changed) = &*hold;
+            let (_released, wait) = changed
+                .wait_timeout_while(
+                    released.lock().unwrap(),
+                    Duration::from_secs(8),
+                    |released| !*released,
+                )
+                .unwrap();
+            assert!(!wait.timed_out(), "the uploads were never released");
         }))
     }));
     let capture = {
@@ -427,8 +440,8 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
     assert_eq!(uploading["phase"], "uploading");
     assert_eq!(uploading["bytesUploaded"], 0);
     assert_eq!(uploading["entriesDone"], 1);
-    let mut requests = proxy.take_requests();
-    release_upload.send(()).unwrap();
+    *uploads_released.0.lock().unwrap() = true;
+    uploads_released.1.notify_all();
     let reply = capture.join().unwrap().unwrap();
     assert_eq!(reply["published"], true);
     count_generations_as_full(&state);
@@ -436,8 +449,8 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
         state.status(&json!({}))["progress"],
         json!({"phase":"idle"})
     );
-    requests.extend(proxy.take_requests());
-    let objects: BTreeMap<_, _> = requests
+    let objects: BTreeMap<_, _> = proxy
+        .take_requests()
         .into_iter()
         .filter(|r| r.method == "PUT" && r.path.starts_with("/o/"))
         .map(|r| (r.path, r.request_body_bytes))
