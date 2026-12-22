@@ -6,8 +6,8 @@
   `reserved:engram` cases. `callosum-provider-route-binds.json` and
   `callosum-fleet-share-relay.json` record daemon route stamps and share relay
   scenarios by Connected Devices.
-- `consent-requester-engram-v1/` is the subset of the Approvals pretag corpus
-  `consent-requester-engram-v1-pretag` used by the join tests (upstream
+- `consent-requester-engram-v1/` is the subset of the Approvals corpus of the same
+  tag (0.68.0, commit `3c32f8c`) used by the join tests (upstream
   `SHA256SUMS` SHA-256 `88bfdaa7df0707eaa4b0442cdddfec2c56727e906b1857fe332e9ff987c266bb`).
   The tests compare the filing exactly and use the served requester envelopes
   for approval, decline, expiry, withdrawal and lost filing replies.
