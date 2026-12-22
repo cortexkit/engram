@@ -805,6 +805,40 @@ mod tests {
         assert_eq!(mode("private"), 0o700);
     }
 
+    /// A backup does not record folder permissions, so a folder created here
+    /// gets the ones an ordinary restore gives it.
+    #[cfg(unix)]
+    #[test]
+    fn project_files_creates_folders_like_a_restore_and_leaves_existing_ones_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let mode = |name: &str| {
+            fs::metadata(f.target.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        fs::create_dir(f.target.join("mine")).unwrap();
+        fs::set_permissions(f.target.join("mine"), fs::Permissions::from_mode(0o700)).unwrap();
+        let brought = [("mine/new/file", "x"), ("new/deep/file", "x")];
+        f.bring(&brought);
+        let expected = 0o755 & !restore::restore_umask();
+        for created in ["mine/new", "new", "new/deep"] {
+            assert_eq!(mode(created), expected, "{created}");
+        }
+        assert_eq!(mode("mine"), 0o700);
+
+        // A folder an earlier bring created belongs to the person now.
+        fs::set_permissions(f.target.join("new"), fs::Permissions::from_mode(0o750)).unwrap();
+        f.bring(&[
+            ("mine/new/file", "y"),
+            ("new/deep/file", "y"),
+            ("new/more", "y"),
+        ]);
+        assert_eq!(mode("new"), 0o750);
+    }
+
     #[test]
     fn project_files_can_retry_after_rename_or_between_files() {
         for conflict in [false, true] {

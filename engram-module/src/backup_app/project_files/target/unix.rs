@@ -38,12 +38,20 @@ impl Root {
                 Ok(child) => child,
                 Err(Errno::NOENT) if !create => return Ok(None),
                 Err(Errno::NOENT) => {
-                    match fs::mkdirat(&dir, component, Mode::from_bits_truncate(0o700)) {
-                        Ok(()) => fs::fsync(&dir)?,
-                        Err(Errno::EXIST) => {}
-                        Err(error) => return Err(error.into()),
+                    let created =
+                        match fs::mkdirat(&dir, component, Mode::from_bits_truncate(0o700)) {
+                            Ok(()) => true,
+                            // Someone else just made it, so it keeps their permissions.
+                            Err(Errno::EXIST) => false,
+                            Err(error) => return Err(error.into()),
+                        };
+                    let child = open()?;
+                    if created {
+                        let mode = engram_core::restore::new_directory_mode();
+                        fs::fchmod(&child, Mode::from_bits_truncate(mode as _))?;
+                        fs::fsync(&dir)?;
                     }
-                    open()?
+                    child
                 }
                 Err(error) => return Err(error.into()),
             };

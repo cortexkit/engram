@@ -1443,11 +1443,18 @@ pub fn restore_umask() -> u32 {
     RESTORE_UMASK.get().copied().unwrap_or(0)
 }
 
+/// The permissions of a folder that a restore creates. Backups do not record
+/// folder permissions.
+#[cfg(unix)]
+pub fn new_directory_mode() -> u32 {
+    0o755 & !restore_umask()
+}
+
 #[cfg(unix)]
 fn restore_directory_modes(live: &Path, parked: Option<PathBuf>) -> std::io::Result<()> {
     use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
 
-    let default_mode = 0o755 & !restore_umask();
+    let default_mode = new_directory_mode();
     let mut pending = vec![(live.to_path_buf(), parked)];
     let mut modes = Vec::new();
     while let Some((path, mut parked)) = pending.pop() {
