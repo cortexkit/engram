@@ -836,8 +836,12 @@ Both return `generation` plus `newFiles`, `updated`, `unchanged`, `keptLocal`,
 `conflicts`, `removedOnSource`, and `skipped`, with a `Count` field for each
 list (for example `conflictsCount`). Items are relative paths, except conflicts
 which are `{path, copy}`. A conflict leaves the destination alone and puts the
-incoming content beside it. An existing copy is eligible for replacement only
-if an earlier bring recorded it and its bytes are unchanged. If a crash
+incoming content beside it. A file changed on both sides is a conflict. So is a
+file that differs from the incoming one and was last brought from another
+computer, even if nobody edited it here: the incoming one may be older. The
+computer it came from can still update it. `removedOnSource` lists only files
+last brought from this same computer. An existing copy is eligible for
+replacement only if an earlier bring recorded it and its bytes are unchanged. If a crash
 completed a copy's rename but not its record, the next bring leaves that copy
 alone and may add another at the next suffix. Source removals never delete
 local files. Preview does not modify files or take a restore pin. Preview also

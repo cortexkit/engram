@@ -44,6 +44,12 @@ A restore never writes module data over the live copy. It places the restored fi
 
 Project files can go back to their original checkout, if Agents and Projects still lists it, or to a folder you choose.
 
+### Bringing project files from another computer
+
+You can copy a project's backed-up files from another of your computers into its folder on this computer. Files you changed or deleted here are kept as they are. If the other computer has a different version, it is saved next to yours, with the other computer's name in the file name. The same happens to a file that a third computer brought here last, even if you didn't change it, because the version arriving now may be older.
+
+A file that is replaced keeps its permissions on this computer. A new file gets the permissions it was backed up with.
+
 ### Fonso session history
 
 Modules save their Fonsos' conversation logs through Backup and Restore. Each log is written on this computer first. With cloud backup on, new history uploads about every five minutes.

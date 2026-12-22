@@ -162,14 +162,22 @@ enum Decision {
     Conflict,
 }
 
-fn decide(incoming: [u8; 32], current: Local, last: Option<[u8; 32]>) -> Decision {
+/// `last` is what the last bring left here. Only the computer it came from
+/// may replace it: from any other one, an unedited local file can be newer than
+/// the incoming one.
+fn decide(
+    incoming: [u8; 32],
+    current: Local,
+    last: Option<[u8; 32]>,
+    same_source: bool,
+) -> Decision {
     if current == Local::File(incoming) {
         return Decision::Unchanged;
     }
     match last {
         None if current == Local::Missing => Decision::New,
         Some(last) if incoming == last => Decision::Keep,
-        Some(last) if current == Local::File(last) => Decision::Update,
+        Some(last) if same_source && current == Local::File(last) => Decision::Update,
         _ => Decision::Conflict,
     }
 }
@@ -411,7 +419,12 @@ pub(super) fn run(
         let dir = root.parent(parent, false).map_err(unsafe_path)?;
         let current = target::read(dir.as_ref(), name).map_err(io_error)?;
         let baseline = baselines.entry(path.clone()).or_default();
-        let decision = decide(item.digest, current, baseline.digest);
+        let decision = decide(
+            item.digest,
+            current,
+            baseline.digest,
+            baseline.computer == Some(record.computer),
+        );
         let conflict = Conflict {
             reserved: &reserved,
             baseline,
@@ -464,6 +477,7 @@ pub(super) fn run(
                 baseline.copies.insert(copy.clone(), item.digest);
             } else {
                 baseline.digest = Some(item.digest);
+                baseline.computer = Some(record.computer);
             }
             store
                 .record_project_file(record, path, baseline)
@@ -472,7 +486,10 @@ pub(super) fn run(
         report.push(list, path, copy.as_deref());
     }
     for (path, baseline) in baselines {
-        if baseline.digest.is_some() && !files.contains_key(&path) {
+        if baseline.digest.is_some()
+            && baseline.computer == Some(record.computer)
+            && !files.contains_key(&path)
+        {
             report.push("removedOnSource", &path, None);
         }
     }
@@ -569,6 +586,8 @@ mod tests {
         home: PathBuf,
         target: PathBuf,
         store: EngramStore,
+        /// The computer the files come from, and its name.
+        from: std::cell::Cell<(u8, &'static str)>,
     }
 
     impl Fixture {
@@ -580,6 +599,7 @@ mod tests {
                 home,
                 target,
                 store: state.store.unwrap(),
+                from: std::cell::Cell::new((3, "Other PC")),
             }
         }
 
@@ -629,9 +649,9 @@ mod tests {
             let record = ProjectFileSource {
                 target_root: self.target.to_string_lossy().into(),
                 project_id: "project".into(),
-                computer: [3; 16],
+                computer: [self.from.get().0; 16],
                 machine: None,
-                name: Some("Other PC".into()),
+                name: Some(self.from.get().1.into()),
                 path: "/other".into(),
                 generation: 1,
                 brought_at_ms: 100,
@@ -827,6 +847,66 @@ mod tests {
             "no partial or temporary file survives a failed read"
         );
         assert_eq!(f.bring(&inputs)["newFiles"], json!(["b"]));
+    }
+
+    /// A file nobody edited here is still someone's newer work if another
+    /// computer brought it.
+    #[test]
+    fn project_files_from_a_second_computer_never_replace_what_the_first_brought() {
+        let f = Fixture::new();
+        f.bring(&[
+            ("plan", "v1"),
+            ("edited", "old"),
+            ("deleted", "old"),
+            ("shared", "same"),
+            ("only-first", "x"),
+        ]);
+        f.bring(&[
+            ("plan", "v2"),
+            ("edited", "old"),
+            ("deleted", "old"),
+            ("shared", "same"),
+            ("only-first", "x"),
+        ]);
+        f.put("edited", "my edit");
+        fs::remove_file(f.target.join("deleted")).unwrap();
+
+        f.from.set((4, "Laptop"));
+        let second = [
+            ("plan", "v1"),
+            ("edited", "old"),
+            ("deleted", "theirs"),
+            ("shared", "same"),
+        ];
+        let conflicts = json!([
+            {"path":"deleted","copy":"deleted.from-Laptop"},
+            {"path":"plan","copy":"plan.from-Laptop"}
+        ]);
+        let preview = f.merge(&second, false, None, json!({})).unwrap();
+        // Bringing the same files again must not take the first conflict as a
+        // reason to replace the file.
+        for report in [preview, f.bring(&second), f.bring(&second)] {
+            assert_eq!(report["conflicts"], conflicts, "{report}");
+            assert_eq!(report["updated"], json!([]), "{report}");
+            assert_eq!(report["keptLocal"], json!(["edited"]), "{report}");
+            assert_eq!(report["unchanged"], json!(["shared"]), "{report}");
+            assert_eq!(
+                report["removedOnSource"],
+                json!([]),
+                "this computer never had that file: {report}"
+            );
+        }
+        assert_eq!(f.get("plan"), "v2");
+        assert_eq!(f.get("plan.from-Laptop"), "v1");
+        assert_eq!(f.get("edited"), "my edit");
+        assert!(!f.target.join("deleted").exists());
+
+        // The computer that brought the file can still update it.
+        f.from.set((3, "Other PC"));
+        let first = f.bring(&[("plan", "v3"), ("edited", "old"), ("deleted", "old")]);
+        assert_eq!(first["updated"], json!(["plan"]));
+        assert_eq!(first["removedOnSource"], json!(["only-first"]));
+        assert_eq!(f.get("plan"), "v3");
     }
 
     #[test]

@@ -52,7 +52,10 @@ pub(super) const MIGRATION: Migration = Migration {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FileBaseline {
+    /// The content the last bring left at this path, and the computer it came
+    /// from.
     pub digest: Option<[u8; 32]>,
+    pub computer: Option<[u8; 16]>,
     pub copies: BTreeMap<String, [u8; 32]>,
 }
 
@@ -76,19 +79,25 @@ impl EngramStore {
     ) -> Result<BTreeMap<String, FileBaseline>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let mut query = conn.prepare(
-                "SELECT relative_path,digest,copies FROM project_file_baselines WHERE target_root=?",
+                "SELECT relative_path,digest,copies,computer FROM project_file_baselines WHERE target_root=?",
             )?;
             let rows = query.query_map([root], |row| {
                 let copies: String = row.get(2)?;
                 let copies = serde_json::from_str(&copies).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error))
                 })?;
-                Ok((row.get(0)?, FileBaseline { digest: row.get(1)?, copies }))
+                let baseline =
+                    FileBaseline { digest: row.get(1)?, computer: row.get(3)?, copies };
+                Ok((row.get(0)?, baseline))
             })?;
             rows.collect()
         })
     }
 
+    /// Record a file after a bring from `source`. If its baseline came from
+    /// another computer, this bring only added a conflict copy, and the
+    /// baseline keeps naming that computer. Otherwise the next bring from
+    /// `source` would take the file for its own and replace it.
     pub fn record_project_file(
         &self,
         source: &ProjectFileSource,
@@ -100,6 +109,17 @@ impl EngramStore {
         let copies = serde_json::to_string(&file.copies)
             .map_err(|err| EngramStoreError::InvalidData(err.to_string()))?;
         self.with_conn_fenced(|conn| {
+            if file
+                .computer
+                .is_some_and(|computer| computer != source.computer)
+            {
+                conn.execute(
+                    "UPDATE project_file_baselines SET copies=?3
+                     WHERE target_root=?1 AND relative_path=?2",
+                    params![source.target_root, path, copies],
+                )?;
+                return Ok(());
+            }
             conn.execute(
                 "INSERT INTO project_file_baselines VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(target_root,relative_path) DO UPDATE SET
@@ -263,6 +283,7 @@ mod tests {
         };
         let baseline = FileBaseline {
             digest: Some([9; 32]),
+            computer: Some(source.computer),
             copies: [("x.from-Desktop".into(), [7; 32])].into(),
         };
         store.record_project_file(&source, "x", &baseline).unwrap();
