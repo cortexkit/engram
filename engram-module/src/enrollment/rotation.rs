@@ -330,7 +330,52 @@ fn settle_superseded_revoke(
     ))
 }
 
+type VerifiedChain = (
+    Vec<engram_core::control::ControlRecord>,
+    engram_core::control::RosterState,
+);
+
 impl EngramState {
+    /// Refuse a key change that would lock the recovery copy to a recovery key
+    /// the account has moved on from. This computer's record of the copy can be
+    /// behind, so the daily check runs once before that answer is final.
+    fn require_current_vault_key(
+        &self,
+        (target, kf, store): (
+            &cloud::CloudTarget,
+            &keystore::KeystoreFile,
+            &engram_store::EngramStore,
+        ),
+        ks: keystore::Keystore,
+        verified: VerifiedChain,
+        vault: [u8; 16],
+    ) -> Result<(keystore::Keystore, VerifiedChain), (String, String)> {
+        let outdated = |ks: &keystore::Keystore, (chain, roster): &VerifiedChain| {
+            let frame = super::recovery_seal::current_frame(target, chain, roster)?;
+            Ok::<_, (String, String)>(super::recovery_seal::vault_key_is_outdated(
+                vault,
+                CopySeal::from(&frame),
+                ks.recovery_renewal().last_matched_id,
+            ))
+        };
+        if !outdated(&ks, &verified)? {
+            return Ok((ks, verified));
+        }
+        let checked =
+            super::recovery_renewal::check(target, kf, store, ks, || self.recovery_seal_key());
+        let ks = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            "the keystore disappeared during the recovery key check".into(),
+        ))?;
+        let verified = super::revoke::read_revoke_chain(target, &ks)?;
+        if outdated(&ks, &verified)? {
+            return Err(checked
+                .err()
+                .unwrap_or_else(super::recovery_seal::outdated_key_refusal));
+        }
+        Ok((ks, verified))
+    }
+
     pub(crate) fn revoke(
         &self,
         params: &serde_json::Value,
@@ -345,6 +390,7 @@ impl EngramState {
     ) -> Result<serde_json::Value, (String, String)> {
         use super::revoke::{
             prepare_revoke, read_revoke_chain, reconcile_revoke_error, resume_revoke,
+            still_seals_a_copy,
         };
 
         if params["confirm"].as_bool() != Some(true) {
@@ -385,7 +431,15 @@ impl EngramState {
                 "not_enrolled".into(),
                 "the keystore disappeared during revoke sync".into(),
             ))?;
-            let verified = read_revoke_chain(&target, &ks).map_err(reconcile_revoke_error)?;
+            let mut ks = ks;
+            let mut verified = read_revoke_chain(&target, &ks).map_err(reconcile_revoke_error)?;
+            if journal.recovery_key_id.is_some()
+                && still_seals_a_copy(&ks, store, &journal, (&verified.0, &verified.1))?
+            {
+                let vault = self.recovery_seal_key()?.id;
+                (ks, verified) =
+                    self.require_current_vault_key((&target, kf, store), ks, verified, vault)?;
+            }
             return resume_revoke(self, &ks, kf, store, &target, journal, (verified, None));
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
@@ -448,6 +502,12 @@ impl EngramState {
                 .map(|frame| CopySeal::from(&frame))
         })?;
         check_plan(&plan)?;
+        let (ks, verified) = match &key {
+            Some(key) => {
+                self.require_current_vault_key((&target, kf, store), ks, verified, key.id)?
+            }
+            None => (ks, verified),
+        };
         if let Some(pending) = pending.as_ref() {
             let supersedes_code = match &plan {
                 RevokePlan::Remove {

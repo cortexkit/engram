@@ -131,6 +131,37 @@ fn committed_revoke<'a>(
     })
 }
 
+/// Whether a pending removal still has to put its own recovery copy in place.
+/// It does not once its rotation landed, once another computer rotated the
+/// keys after it or removed the target first, or while this computer lacks
+/// newer account keys. Those outcomes are settled without sealing anything.
+pub(super) fn still_seals_a_copy(
+    ks: &keystore::Keystore,
+    store: &EngramStore,
+    journal: &RevokeJournal,
+    (chain, roster): (&[ControlRecord], &RosterState),
+) -> Result<bool, Refusal> {
+    let landed = store
+        .rotation_wal()
+        .map_err(store_error)?
+        .is_some_and(|wal| {
+            chain
+                .iter()
+                .any(|record| control::record_to_bytes(record) == wal.control_record)
+        });
+    if landed || ks.require_bmks_through(roster.key_epoch).is_err() {
+        return Ok(false);
+    }
+    Ok(match committed_revoke(chain, journal) {
+        Some((revoke_seq, _)) => !chain
+            .iter()
+            .rev()
+            .take_while(|record| record.seq > revoke_seq)
+            .any(|record| matches!(record.body, RecordBody::KeyRotate { .. })),
+        None => roster_key(roster, journal.target).is_some(),
+    })
+}
+
 fn next_revoke_attempt(
     store: &EngramStore,
     journal: &mut RevokeJournal,

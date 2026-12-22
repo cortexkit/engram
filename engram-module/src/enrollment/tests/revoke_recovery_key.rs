@@ -255,6 +255,79 @@ fn is_renewal(body: &RecordBody) -> bool {
     matches!(body, RecordBody::RecoveryRenew { .. })
 }
 
+#[test]
+fn a_removal_is_refused_while_this_computer_has_an_outdated_recovery_key() {
+    let _kdf = kdf();
+    let a = Account::new();
+    a.peer_renews(2);
+    let before = a.cloud.state.lock().unwrap().chain.len();
+
+    let refusal = with_vault(1, || a.remove(&a.params(&a.victim))).unwrap_err();
+    assert_eq!(refusal.0, "recovery_key_outdated", "{refusal:?}");
+    assert!(
+        refusal.1.contains("Import the current recovery key"),
+        "{refusal:?}"
+    );
+    assert!(a.cloud.state.lock().unwrap().sent.is_empty());
+    assert!(a.journal().is_none());
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert_eq!(a.health(), Some(RecoveryHealth::DifferentKey));
+
+    // Keeping the account keys leaves the recovery copy alone.
+    let mut keep_keys = a.params(&a.victim);
+    keep_keys["declineRotation"] = json!(true);
+    assert_eq!(
+        with_vault(1, || a.remove(&keep_keys)).unwrap()["rotationDeclined"],
+        true
+    );
+    assert_eq!(a.cloud.state.lock().unwrap().chain.len(), before + 1);
+    assert_eq!(a.copy_key(), [2; 16]);
+
+    // Nothing has to run between the import and the next try.
+    assert_eq!(
+        with_vault(2, || a.remove(&a.params(&a.peer))).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [2; 16]);
+    a.clear();
+}
+
+#[test]
+fn a_newer_recovery_key_on_this_computer_does_not_block_a_removal() {
+    let _kdf = kdf();
+    let a = Account::new();
+    assert_eq!(
+        with_vault(2, || a.remove(&a.params(&a.victim))).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [2; 16]);
+    a.clear();
+}
+
+/// This computer's own renewal reached the account, but its reply was lost and
+/// the vault's key changed again before the daily check could record it.
+#[test]
+fn an_unrecorded_renewal_is_settled_before_a_key_is_called_outdated() {
+    let _kdf = kdf();
+    let a = Account::new();
+    a.cloud.state.lock().unwrap().drop_append_and_readback = true;
+    a.daily_check(2).unwrap_err();
+    a.cloud.state.lock().unwrap().unreadable = false;
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert_eq!(
+        a.load().recovery_renewal().last_matched_id,
+        Some([1; 16]),
+        "the renewal must still be unrecorded here"
+    );
+
+    assert_eq!(
+        with_vault(3, || a.remove(&a.params(&a.victim))).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [3; 16]);
+    a.clear();
+}
+
 /// A join installs the account's keys without its recovery copy, which this
 /// computer first reads at its next start or daily check.
 #[test]

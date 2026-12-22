@@ -49,6 +49,25 @@ impl From<&WrapperFrame> for CopySeal {
     }
 }
 
+/// Whether the account has moved on from `vault`, this computer's recovery key.
+/// A key that differs from the copy's is the newer one only on a computer
+/// whose key matched that copy before (`last_matched`). Anywhere else, sealing
+/// a copy with it would lock the account to a key the person has replaced.
+pub(super) fn vault_key_is_outdated(
+    vault: [u8; 16],
+    copy: CopySeal,
+    last_matched: Option<[u8; 16]>,
+) -> bool {
+    matches!(copy, CopySeal::Vault(copy) if copy != vault && last_matched != Some(copy))
+}
+
+pub(super) fn outdated_key_refusal() -> Refusal {
+    (
+        "recovery_key_outdated".into(),
+        "This computer's vault does not have the recovery key that protects your backups now. Import the current recovery key on this computer, then try again.".into(),
+    )
+}
+
 /// Retire the old code's metadata after caching the current recovery copy
 /// sealed with the vault's recovery key.
 /// Safe to retry if the daemon stops between the file write and SQLite cleanup.
