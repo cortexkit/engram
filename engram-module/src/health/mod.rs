@@ -1152,6 +1152,25 @@ pub(crate) fn install_health_refresh(
     }
 }
 
+/// Health members left out when they have nothing to report. `ck health` prints
+/// a null as "unknown", so a healthy module would seem to have unknown errors.
+/// The members about the last backup, upload and check stay null, because
+/// readers take that as "none so far".
+const LEFT_OUT_WHEN_NONE: &[&str] = &[
+    "activeRunCode",
+    "activeRunKind",
+    "captureFailureGateAgeMs",
+    "catalogWriteError",
+    "configError",
+    "journalWarningReason",
+    "keystoreError",
+    "lastPublishFailure",
+    "lastStagedRetirement",
+    "readinessRefused",
+    "storeRefreshError",
+    "sweepHalted",
+];
+
 impl EngramState {
     pub(crate) fn refresh_hub_cut_delete_count(&self) {
         if let Some(count) = self
@@ -1718,6 +1737,11 @@ impl EngramState {
             json!(snap.store_refresh_failure.as_ref().map(|f| &f.detail));
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         metrics["restoreCleanupPending"] = self.restore_cleanup_pending_json();
+        if let Some(members) = metrics.as_object_mut() {
+            members.retain(|name, value| {
+                !(value.is_null() && LEFT_OUT_WHEN_NONE.contains(&name.as_str()))
+            });
+        }
         let summary = if starting_up {
             STARTING_UP_HEALTH_SUMMARY.to_owned()
         } else if status == HealthStatus::Ok {

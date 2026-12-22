@@ -821,7 +821,26 @@ async fn continuous_store_refresh_failures_degrade_health_until_success() {
     state.refresh_health_cache();
     let (status, _, metrics) = state.health_report();
     assert_eq!(status, HealthStatus::Ok);
-    assert!(metrics["storeRefreshError"].is_null());
+    // Errors and runs that don't exist are left out. Only what is known about
+    // the last backup, upload and check is sent as null while there is none.
+    let nulls = metrics
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, value)| value.is_null())
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        nulls,
+        [
+            "lastJournal",
+            "lastPublishUnix",
+            "lastPublished",
+            "lastVerify",
+            "publishAgeSeconds"
+        ]
+    );
+    assert!(metrics.get("storeRefreshError").is_none());
 
     drop(raw);
     drop(state);
