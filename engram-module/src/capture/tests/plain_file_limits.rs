@@ -48,7 +48,7 @@ fn filetree_publishes_small_file_and_reports_oversized_file() {
     let status = state.status(&json!({}));
     assert_skip(&status, "configs/tree", "nested/large.bin");
 
-    state.refresh_health_cache();
+    count_generations_as_full(&state);
     let (health, detail, _) = state.health_report();
     assert_eq!(health, HealthStatus::Ok, "{detail}");
     assert!(
@@ -93,7 +93,7 @@ fn repo_publishes_small_file_and_reports_oversized_files() {
     assert_skip(&status, &dir_id, "large.bin");
     assert_skip(&status, &file_id, "standalone.bin");
 
-    state.refresh_health_cache();
+    count_generations_as_full(&state);
     let (health, detail, metrics) = state.health_report();
     assert_eq!(health, HealthStatus::Ok, "{detail}");
     assert!(
