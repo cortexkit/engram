@@ -1,0 +1,382 @@
+use crate::publication::uploaded_staging::*;
+use crate::test_support::*;
+use crate::*;
+use engram_core::envelope::{parse_header, ObjectType};
+use engram_worker_harness::proxy::{ProxiedRequest, ProxyFault, RecordingProxy};
+use engram_worker_harness::WorkerHarness;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn serial() -> (impl Drop, std::sync::MutexGuard<'static, ()>) {
+    (
+        crate::test_support::kdf(),
+        SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// A computer with cloud backup that backs up one folder, holding a file that
+/// is packed and one large enough to be chunked, and one page-db database.
+struct Fixture {
+    _worker: WorkerHarness,
+    proxy: RecordingProxy,
+    path: PathBuf,
+    state: Arc<EngramState>,
+    params: Value,
+    source: PathBuf,
+    database: rusqlite::Connection,
+}
+
+impl Fixture {
+    fn new(marker: u8) -> Option<Self> {
+        let (worker, path, state, mut params) = upload_retry_fixture([marker; 16])?;
+        let source = path.join("upload-source");
+        let mut large = Vec::new();
+        for block in 0..40_000u32 {
+            large.extend_from_slice(blake3::hash(&block.to_le_bytes()).as_bytes());
+        }
+        std::fs::write(source.join("tree/large.bin"), large).unwrap();
+        let (database, _) = page_db_fixture(&path);
+        std::fs::write(
+            path.join("upload-catalog.json"),
+            format!(
+                r#"{{"schema_version":1,"module_id":"configs","entries":[
+                    {{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}},
+                    {{"entry_id":"configs/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}}]}}"#
+            ),
+        )
+        .unwrap();
+        drop(database);
+        for file in ["state.db", "state.db-wal", "state.db-shm"] {
+            let from = path.join("page-source").join(file);
+            if from.exists() {
+                std::fs::rename(from, source.join(file)).unwrap();
+            }
+        }
+        let database = rusqlite::Connection::open(source.join("state.db")).unwrap();
+        touch_a_few_pages(&database, 1);
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = json!(proxy.url());
+        Some(Self {
+            _worker: worker,
+            proxy,
+            path,
+            state: Arc::new(state),
+            params,
+            source,
+            database,
+        })
+    }
+
+    fn with(&self, extra: Value) -> Value {
+        let mut params = self.params.clone();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        params
+    }
+
+    fn row(&self, seq: &Value) -> engram_store::GenerationRow {
+        self.state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(seq.as_u64())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Stage a generation, return it with a copy of its complete directory.
+    fn stage(&self) -> (engram_store::GenerationRow, Files) {
+        let run = self
+            .state
+            .backup_run_management(&self.with(json!({"stageOnly": true})))
+            .unwrap();
+        let row = self.row(&run["generation"]);
+        let files = files(&staging_dir_of(&self.state, &row));
+        (row, files)
+    }
+
+    fn publish(&self) -> engram_store::GenerationRow {
+        let reply = self.state.backup_publish(&self.params).unwrap();
+        assert_eq!(reply["published"], true, "{reply}");
+        self.row(&reply["generation"])
+    }
+
+    fn restore(&self, row: &engram_store::GenerationRow, name: &str) -> Result<(), String> {
+        let target = self.path.join(name);
+        let params = json!({"generation": row.device_seq, "targetRoot": target});
+        self.state
+            .restore_run(&self.with(params))
+            .map_err(|(code, detail)| format!("{code}: {detail}"))?;
+        let mut restored = BTreeSet::new();
+        contents(&target, &mut restored);
+        for file in ["tree/data.bin", "tree/large.bin", "state.db"] {
+            assert!(
+                restored.contains(&std::fs::read(self.source.join(file)).unwrap()),
+                "{file} came back different"
+            );
+        }
+        Ok(())
+    }
+
+    /// Every request the daemon makes fails, as it does without internet.
+    fn go_offline(&self) {
+        self.proxy
+            .set_fault(Some(Box::new(|_| Some(ProxyFault::DropRequest))));
+    }
+
+    fn run_startup_pass(&self) {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(delete_uploaded_staging_at_startup(Arc::clone(&self.state)));
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+type Files = BTreeMap<std::ffi::OsString, Vec<u8>>;
+
+fn files(dir: &Path) -> Files {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+        .collect()
+}
+
+fn write_files(dir: &Path, files: &Files) {
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+fn is_data(bytes: &[u8]) -> bool {
+    parse_header(bytes)
+        .is_ok_and(|header| matches!(header.object_type, ObjectType::Chunk | ObjectType::Slab))
+}
+
+fn without_data(files: &Files) -> Files {
+    let mut kept = files.clone();
+    kept.retain(|_, bytes| !is_data(bytes));
+    kept
+}
+
+fn contents(dir: &Path, into: &mut BTreeSet<Vec<u8>>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            contents(&path, into);
+        } else {
+            into.insert(std::fs::read(path).unwrap());
+        }
+    }
+}
+
+fn object_reads(requests: Vec<ProxiedRequest>) -> Vec<String> {
+    requests
+        .into_iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with("/o/"))
+        .map(|request| request.path)
+        .collect()
+}
+
+#[test]
+fn publishing_leaves_only_what_the_next_capture_reads() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe1) else { return };
+    let (staged, complete) = f.stage();
+    let types = complete
+        .values()
+        .filter_map(|bytes| parse_header(bytes).ok())
+        .map(|header| header.object_type as u8)
+        .collect::<BTreeSet<_>>();
+    let all = [
+        ObjectType::Chunk,
+        ObjectType::Slab,
+        ObjectType::Manifest,
+        ObjectType::PageMap,
+        ObjectType::IndexPiece,
+    ];
+    assert_eq!(types, all.map(|kind| kind as u8).into(), "fixture coverage");
+
+    let published = f.publish();
+    assert_eq!(published.pub_id, staged.pub_id);
+    let dir = staging_dir_of(&f.state, &published);
+    assert_eq!(files(&dir), without_data(&complete));
+
+    // Without the page-map cache, the capture needs the page maps as well.
+    std::fs::remove_dir_all(f.path.join("page-map-cache")).unwrap();
+    touch_a_few_pages(&f.database, 2);
+    f.proxy.take_requests();
+    let run = f
+        .state
+        .backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    assert_eq!(object_reads(f.proxy.take_requests()), Vec::<String>::new());
+    assert_eq!(run["pageDb"][0]["capture"], "patch");
+    assert_eq!(run["pageDb"][0]["headMapSource"], "staging");
+    let next = files(&staging_dir_of(&f.state, &f.row(&run["generation"])));
+    assert!(
+        !next.values().any(|bytes| {
+            parse_header(bytes).is_ok_and(|header| header.object_type == ObjectType::Chunk)
+        }),
+        "the unchanged file is reused, although its chunks left staging"
+    );
+    let second = f.publish();
+    f.restore(&second, "restored").unwrap();
+}
+
+#[test]
+fn restore_verify_and_export_of_a_published_backup_read_its_data_from_the_cloud() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe2) else { return };
+    f.stage();
+    let row = f.publish();
+    f.restore(&row, "restored").unwrap();
+
+    let generation = json!({"generation": row.device_seq});
+    let report = f.state.backup_verify(&f.with(generation.clone())).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["source"], "local");
+    assert!(report["reads"]["local"].as_u64().unwrap() > 0, "{report}");
+    assert!(report["reads"]["cloud"].as_u64().unwrap() > 0, "{report}");
+
+    let export = |name: &str| {
+        let dir = f.path.join(name);
+        let params = json!({"generationSeq": row.device_seq, "dir": dir});
+        f.state.export_generation(&f.with(params))
+    };
+    assert_eq!(export("exported").unwrap()["missing"], json!([]));
+
+    // Without the cloud each of them reports a failed read, not a damaged
+    // backup. The preview needs only what stayed in staging.
+    f.go_offline();
+    let error = f.restore(&row, "offline").unwrap_err();
+    assert!(error.starts_with("cloud_read_error"), "{error}");
+    let preview = json!({
+        "generation": row.device_seq, "targetRoot": f.path.join("offline"), "dryRun": true,
+    });
+    f.state.restore_run(&f.with(preview)).unwrap();
+    let report = f.state.backup_verify(&f.with(generation)).unwrap();
+    assert_eq!(report["ok"], false, "{report}");
+    let scope = report["scope"].as_str().unwrap();
+    assert!(
+        scope.starts_with("INCONCLUSIVE: cloud_read_error"),
+        "{scope}"
+    );
+    let (code, detail) = export("exported-offline").unwrap_err();
+    assert_eq!(code, "export_incomplete", "{detail}");
+    assert!(detail.contains("could not be read"), "{detail}");
+}
+
+#[test]
+fn a_lost_commit_reply_keeps_every_object_until_the_cloud_confirms() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe3) else { return };
+    let (staged, complete) = f.stage();
+    // The commit lands, then the connection stays down, so the daemon can't
+    // read back whether it did.
+    let mut down = false;
+    f.proxy.set_fault(Some(Box::new(move |request| {
+        let commit = request
+            .json_body
+            .as_ref()
+            .is_some_and(|body| body["operation"] == "v3.commit");
+        if commit && !down {
+            down = true;
+            return Some(ProxyFault::DropResponse);
+        }
+        down.then_some(ProxyFault::DropRequest)
+    })));
+    f.state.backup_publish(&f.params).unwrap_err();
+    assert!(!f.row(&json!(staged.device_seq)).published);
+    let dir = staging_dir_of(&f.state, &staged);
+    assert_eq!(files(&dir), complete);
+    f.run_startup_pass();
+    assert_eq!(files(&dir), complete);
+
+    f.proxy.set_fault(None);
+    let row = f.publish();
+    assert_eq!(row.device_seq, staged.device_seq);
+    assert_eq!(files(&dir), without_data(&complete));
+    f.restore(&row, "restored").unwrap();
+}
+
+#[test]
+fn an_interrupted_deletion_restores_and_is_finished_at_startup() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe4) else { return };
+    let (_, complete) = f.stage();
+    let row = f.publish();
+    let dir = staging_dir_of(&f.state, &row);
+    // Put back what a crash halfway would have left.
+    let mut data = complete.clone();
+    data.retain(|_, bytes| is_data(bytes));
+    assert!(data.len() > 1, "a deletion needs a middle");
+    let half = data.into_iter().step_by(2).collect::<Files>();
+    write_files(&dir, &half);
+
+    f.restore(&row, "restored").unwrap();
+    f.run_startup_pass();
+    assert_eq!(files(&dir), without_data(&complete));
+}
+
+#[test]
+fn startup_cleans_the_complete_folder_an_older_build_left() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe5) else { return };
+    let (_, complete) = f.stage();
+    let row = f.publish();
+    let dir = staging_dir_of(&f.state, &row);
+    write_files(&dir, &complete);
+    // A newer capture that only this computer holds stays whole beside it.
+    touch_a_few_pages(&f.database, 2);
+    let (unpublished, unpublished_files) = f.stage();
+
+    let data = complete
+        .iter()
+        .filter(|(_, bytes)| is_data(bytes))
+        .map(|(name, _)| dir.join(name))
+        .collect::<Vec<_>>();
+    {
+        let _restore = RunGuard::acquire(&f.state, RunKind::Restore).unwrap();
+        assert!(f.state.delete_uploaded_batch(&dir, &data).is_err());
+        assert_eq!(files(&dir), complete, "a running restore reads this folder");
+    }
+    f.run_startup_pass();
+    assert_eq!(files(&dir), without_data(&complete));
+    assert_eq!(
+        files(&staging_dir_of(&f.state, &unpublished)),
+        unpublished_files
+    );
+}
+
+#[test]
+fn a_computer_without_cloud_backup_keeps_every_object() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = ceremony_test_state();
+    enroll_local_only(&state);
+    let (_database, params) = page_db_fixture(&path);
+    let run = state.backup_run_management(&params).unwrap();
+    let store = state.store.as_ref().unwrap();
+    let seq = run["generation"].as_u64().unwrap();
+    let dir = staging_dir_of(&state, &store.generation(Some(seq)).unwrap().unwrap());
+    let complete = files(&dir);
+    assert!(complete.values().any(|bytes| is_data(bytes)));
+    state.delete_uploaded_staging();
+    assert_eq!(files(&dir), complete);
+
+    // Not even a row that claims a publication counts without an account.
+    store.complete_publication(seq, 0, 0, 1, [1; 16]).unwrap();
+    state.delete_uploaded_staging();
+    assert_eq!(files(&dir), complete);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}

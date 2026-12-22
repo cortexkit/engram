@@ -67,7 +67,8 @@ pub(crate) fn ordered_cloud_reads<I: Send, R: Send>(
 /// means a manifest may reference objects first staged by an EARLIER
 /// publication, so misses walk the sibling staging dirs; a configured
 /// cloud target then serves anything local staging no longer holds —
-/// which is the entire inventory on a fresh machine.
+/// which is the entire inventory on a fresh machine, and every data object
+/// of a published generation.
 ///
 /// A clone shares the pin, keystore and missing-object record, so the
 /// rolling read pool's threads read through the same source.
@@ -76,6 +77,10 @@ pub(crate) struct StagingSource {
     pub(crate) staging_dir: std::path::PathBuf,
     pub(crate) staging_root: SiblingDirs,
     pub(crate) cloud: Option<cloud::CloudTarget>,
+    /// Whether the cloud confirmed this generation. Its staging is incomplete
+    /// by design, so with no cloud to ask, a missing object is a failed read
+    /// and says nothing about the backup.
+    pub(crate) published: bool,
     pub(crate) restore_pin: Option<cloud::CloudRestorePin>,
     pub(crate) keystore: Arc<keystore::Keystore>,
     pub(crate) missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
@@ -339,6 +344,15 @@ impl StagingSource {
 
     fn find_cloud(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
         let Some(cloud) = self.cloud.as_ref() else {
+            if self.published {
+                return Err(ObjectReadError {
+                    from: ObjectReadSource::Cloud,
+                    object_id: *object_id,
+                    detail: "uploaded backup data is kept only in the cloud, which can't be \
+                             reached or isn't set up on this computer"
+                        .into(),
+                });
+            }
             return Ok(None);
         };
         // Cloud fallback — the AEAD open below authenticates; a

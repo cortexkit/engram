@@ -491,7 +491,9 @@ resume.
 `restore.run` returns these codes when an object it needs
 (an index piece, page-map object or data object) could not be read: a cloud
 transport, auth or restore-pin failure is `cloud_read_error`, and a local
-staging I/O failure is `local_read_error`. The backup is not known to be
+staging I/O failure is `local_read_error`. A data object of a published
+generation is kept only in the cloud, so needing one while the cloud can't be
+reached or isn't set up is `cloud_read_error` too. The backup is not known to be
 damaged. `detail.object` names the object (32 hex) and `detail.retryable` is
 `true`: run the same call again once the source is reachable. A
 `restore.run` refused this way has changed no live target.

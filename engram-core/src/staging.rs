@@ -2382,8 +2382,8 @@ impl Staging<'_> {
     /// whose journal is absent/incomplete (CAPTURING crashed: the §7
     /// crash table says discard, and the discard must happen even if
     /// no new capture ever runs). Sealed-object dirs with complete
-    /// journals are untouched (they are ciphertext, and the warm
-    /// restore cache). Returns the removed paths for the status log.
+    /// journals are untouched (they are ciphertext: an unpublished backup, or
+    /// the index the next capture reuses). Returns the removed paths for the status log.
     pub fn sweep_staging_root(
         staging_root: &Path,
         bmk: &[u8; 32],

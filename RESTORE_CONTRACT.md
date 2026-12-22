@@ -17,6 +17,10 @@ For a unit that spans modules, select every part from the same generation
 and ask each owner to import its part. The generation is the coherence
 anchor. Each owner defines its import operation, refusals and conflict policy.
 
+Once a generation is published, this computer keeps its index but not its data
+objects, so restoring one needs the cloud. A `dryRun` of the newest generation
+can still run without it.
+
 If Engram cannot read an object it needs from staging or the cloud, the call
 fails with `cloud_read_error` or `local_read_error`, with `detail.object` and
 `detail.retryable: true`. Neither code claims the backup is damaged; a missing

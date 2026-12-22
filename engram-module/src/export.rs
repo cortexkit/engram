@@ -35,6 +35,10 @@ pub struct ExportResult {
     pub objects: u64,
     pub bytes: u64,
     pub missing: Vec<String>,
+    /// How many of `missing` the cloud failed to serve. That is an outage,
+    /// not evidence that the backup lacks them.
+    #[serde(skip)]
+    pub unreadable: u64,
     #[serde(rename = "wrapperEpoch")]
     pub wrapper_epoch: u32,
     #[serde(rename = "wrapperSource")]
@@ -73,6 +77,10 @@ pub enum ExportError {
     },
     #[error("manifest for generation {generation} is invalid: {detail}")]
     ManifestInvalid { generation: u64, detail: String },
+    #[error(
+        "generation {generation} could not be read, which doesn't mean it is damaged: {detail}"
+    )]
+    ReadUnavailable { generation: u64, detail: String },
     #[error("no recovery wrapper can open generation {generation}: {detail}")]
     WrapperUnavailable { generation: u64, detail: String },
 }
@@ -386,15 +394,20 @@ pub(crate) fn export_generation_inner(
         keystore,
         target,
         job,
+        unreadable: Default::default(),
     };
     for entry in entries {
         for item in entry.items {
             export_boundary(job)?;
             if let Some(tip) = engram_core::restore::page_map_tip(&item) {
                 let map = engram_core::restore::fetch_page_map(&source, tip).map_err(|error| {
-                    ExportError::ManifestInvalid {
-                        generation: generation_seq,
-                        detail: format!("resolving page map for {}: {error:?}", entry.entry_id),
+                    let generation = generation_seq;
+                    let detail = format!("resolving page map for {}: {error:?}", entry.entry_id);
+                    match error {
+                        engram_core::restore::RestoreError::ObjectReadUnavailable(_) => {
+                            ExportError::ReadUnavailable { generation, detail }
+                        }
+                        _ => ExportError::ManifestInvalid { generation, detail },
                     }
                 })?;
                 for object in map.map_objects {
@@ -479,6 +492,7 @@ pub(crate) fn export_generation_inner(
     }
 
     unfinished.dir = None;
+    let unreadable = source.unreadable().len() as u64;
     Ok(ExportResult {
         objects: copied.objects + piece_objects + 1,
         bytes: copied
@@ -486,6 +500,7 @@ pub(crate) fn export_generation_inner(
             .saturating_add(piece_bytes)
             .saturating_add(manifest_wire.len() as u64),
         missing: copied.missing,
+        unreadable,
         wrapper_epoch: wrapper.epoch,
         wrapper_source: wrapper.source,
     })
@@ -646,6 +661,8 @@ struct ExportSource<'a, T> {
     keystore: &'a keystore::Keystore,
     target: &'a T,
     job: Option<&'a Job>,
+    /// Objects the cloud failed to serve, as opposed to ones it doesn't have.
+    unreadable: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
 }
 
 struct VerifiedObject {
@@ -654,6 +671,12 @@ struct VerifiedObject {
 }
 
 impl<T: CloudObjectReader> ExportSource<'_, T> {
+    fn unreadable(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<[u8; 16]>> {
+        self.unreadable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Return only a wire and plaintext that both match the authenticated
     /// reference. A damaged staged copy must not hide a healthy cloud copy.
     fn verified_object(
@@ -698,7 +721,10 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
                 eprintln!("engram export: cloud object {name} failed verification");
             }
             Ok(None) => {}
-            Err(error) => eprintln!("engram export: object {name} unavailable: {error:?}"),
+            Err(error) => {
+                eprintln!("engram export: object {name} unavailable: {error:?}");
+                self.unreadable().insert(object.object_id);
+            }
         }
         Ok(None)
     }
@@ -710,11 +736,20 @@ impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_
         object: &engram_core::commit::ObjRef,
         object_type: engram_core::envelope::ObjectType,
     ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
-        self.verified_object(object, object_type)?
-            .map(|verified| verified.plaintext)
-            .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
-                object.object_id,
-            ))
+        use engram_core::restore::{ObjectReadError, ObjectReadSource, RestoreError};
+        if let Some(verified) = self.verified_object(object, object_type)? {
+            return Ok(verified.plaintext);
+        }
+        let object_id = object.object_id;
+        Err(if self.unreadable().contains(&object_id) {
+            RestoreError::ObjectReadUnavailable(ObjectReadError {
+                from: ObjectReadSource::Cloud,
+                object_id,
+                detail: "cloud read failed".into(),
+            })
+        } else {
+            RestoreError::ObjectCorrupt(object_id)
+        })
     }
 }
 
@@ -1413,6 +1448,7 @@ mod transport_tests {
             dir: staging,
             keystore: &ks,
             target: &Offline,
+            unreadable: Default::default(),
         };
         engram_core::restore::fetch_page_map(&source, tip)
             .unwrap()
@@ -1615,6 +1651,7 @@ mod transport_tests {
             dir: &path,
             keystore: &ks,
             target: &Absent,
+            unreadable: Default::default(),
         };
         for kind in [ObjectType::Chunk, ObjectType::Slab, ObjectType::PageMap] {
             let object = seal_fixture_object(
@@ -1772,6 +1809,7 @@ mod transport_tests {
             dir: &staging,
             keystore: &ks,
             target: &Offline,
+            unreadable: Default::default(),
         };
         let mut base = PageMap::decode(&source.fetch(tip, ObjectType::PageMap).unwrap()).unwrap();
         let mut next = 0xAB00_u128;
@@ -2137,6 +2175,7 @@ mod transport_tests {
                     dir: &staging,
                     keystore: &ks,
                     target: &Offline,
+                    unreadable: Default::default(),
                 };
                 let map = engram_core::restore::fetch_page_map(&source, tip).unwrap();
                 map.rows
@@ -2178,7 +2217,7 @@ mod transport_tests {
     }
 
     #[test]
-    fn export_with_an_unavailable_page_map_fails_manifest_invalid() {
+    fn export_without_a_page_map_fails_and_calls_only_an_absent_one_damage() {
         let (path, state, generation) = fixture();
         let staging = path.join("staging").join(hex16(&generation.pub_id));
         let wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
@@ -2194,16 +2233,17 @@ mod transport_tests {
             .unwrap();
         fs::remove_file(staging.join(hex16(&tip.object_id))).unwrap();
         let output = path.join("export");
-        let result = export_generation(
-            state.store.as_ref().unwrap(),
-            state.keystore.as_ref().unwrap(),
-            &ks,
-            &Offline,
-            generation.device_seq,
-            &output,
-        );
+        let store = state.store.as_ref().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let absent = crate::test_support::ExportObjectReader::default();
+        let result = export_generation(store, kf, &ks, &absent, generation.device_seq, &output);
         assert!(
             matches!(result, Err(ExportError::ManifestInvalid { detail, .. }) if detail.contains("resolving page map"))
+        );
+        assert!(!output.exists());
+        let result = export_generation(store, kf, &ks, &Offline, generation.device_seq, &output);
+        assert!(
+            matches!(result, Err(ExportError::ReadUnavailable { detail, .. }) if detail.contains("resolving page map"))
         );
         assert!(!output.exists());
         drop(state);

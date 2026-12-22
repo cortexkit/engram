@@ -100,6 +100,8 @@ Run `ck health engram --verbose`. Its summary is one line, such as "Backed up 3 
 
 Choose a backup, or use the newest, and choose what to restore. A trial run prepares the restore without changing anything and needs no confirmation. A real restore needs the person at the computer to confirm.
 
+Restoring or exporting an uploaded backup needs an internet connection, because this computer doesn't keep a full copy of the uploaded data.
+
 When a restore replaces files, it keeps the originals for seven days unless you ask it not to.
 
 ### Fonso archive files
@@ -175,7 +177,7 @@ Checking status, running a backup, checking a backup and normal session saving n
 
 If another computer removed this one, sign in with the backup account again before leaving locally. Backup and Restore verifies the removal before it asks you to confirm local erasure. This does not purge the backup account or remove local session history. If this computer is still enrolled, signing in alone does not permit the erasure.
 
-An export prefers the account's current encrypted recovery copy even for an older backup. If the cloud is unavailable and a usable local recovery copy exists, it can use that copy instead. Check the recovery copy listed in the export result rather than assuming it matches the date or keys of the backup you selected.
+An export prefers the account's current encrypted recovery copy even for an older backup. If the cloud's recovery copy can't be read and a usable local one exists, it can use that copy instead. The backup's data still comes from the cloud. Check the recovery copy listed in the export result rather than assuming it matches the date or keys of the backup you selected.
 
 ### What it stores on this computer
 

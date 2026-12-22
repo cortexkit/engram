@@ -19,7 +19,7 @@ fn staged_objects(
 ) -> (BTreeMap<String, (PathBuf, PageMapHeader)>, BTreeSet<String>) {
     let bmk = bytes::<32>(&json!({"bmk": keys["bmks"][0][1]}), "bmk");
     let mut maps = BTreeMap::new();
-    let mut slabs = BTreeSet::new();
+    let mut index = BTreeSet::new();
     for generation in std::fs::read_dir(staging).unwrap() {
         let generation = generation.unwrap().path();
         if !generation.is_dir() {
@@ -34,8 +34,8 @@ fn staged_objects(
             let wire = std::fs::read(file.path()).unwrap();
             let header = parse_header(&wire).unwrap();
             match header.object_type {
-                ObjectType::Slab => {
-                    slabs.insert(name);
+                ObjectType::Manifest | ObjectType::IndexPiece => {
+                    index.insert(name);
                 }
                 ObjectType::PageMap => {
                     let mut object_id = [0; 16];
@@ -57,7 +57,7 @@ fn staged_objects(
             }
         }
     }
-    (maps, slabs)
+    (maps, index)
 }
 
 #[derive(Default)]
@@ -113,7 +113,7 @@ fn long_page_map_chain_to_first_cloud_slab() {
         let staging = daemon.temp_dir.join("data/cortexkit/engram/staging");
         let keys = read_keystore(&daemon.temp_dir);
         let mut maps = BTreeMap::new();
-        let mut slabs = BTreeSet::new();
+        let mut index = BTreeSet::new();
         for patch in 0..=PATCHES {
             if patch != 0 {
                 // Touch enough adjacent pages to split each patch, without
@@ -128,9 +128,11 @@ fn long_page_map_chain_to_first_cloud_slab() {
             generation = backup["result"]["generation"].clone();
             // Publication may remove older staging directories. Record the
             // authenticated references while each generation is still present.
-            let (staged_maps, staged_slabs) = staged_objects(&staging, &keys, account);
+            // Its slabs are already gone from staging, so what is neither a map
+            // nor part of the index is a slab.
+            let (staged_maps, staged_index) = staged_objects(&staging, &keys, account);
             maps.extend(staged_maps);
-            slabs.extend(staged_slabs);
+            index.extend(staged_index);
         }
         let expected = std::fs::read(db_path).unwrap();
         let children: BTreeSet<_> = maps.values().flat_map(|(_, header)| {
@@ -158,7 +160,7 @@ fn long_page_map_chain_to_first_cloud_slab() {
             let mut phase = observed.lock().unwrap();
             if map_ids.contains(id) {
                 phase.requests.push(Instant::now());
-            } else if slabs.contains(id) {
+            } else if !index.contains(id) {
                 phase.first_slab.get_or_insert_with(Instant::now);
             }
             Some(ProxyFault::DelayResponse(RTT))

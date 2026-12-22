@@ -211,8 +211,14 @@ fn cloud_page_db_restore_with_latency() {
             "restore.run",
             json!({"generation": generation, "targetRoot": local_target, "workerUrl": proxy.url(), "accountJwt": client.account_jwt()}),
         ).await;
-        eprintln!("page-db restore from staging without object GETs: {:.3} s", started.elapsed().as_secs_f64());
-        assert!(!proxy.take_requests().iter().any(object_read));
+        eprintln!("page-db restore with the published index in staging: {:.3} s", started.elapsed().as_secs_f64());
+        // Staging keeps the root, the index and the page maps of a published
+        // backup. Only its slabs come from the cloud.
+        let reads = proxy.take_requests().into_iter().filter(object_read).map(|r| r.path).collect::<BTreeSet<_>>();
+        assert!(slab_paths.iter().all(|slab| reads.contains(slab)), "{reads:?}");
+        for kept in names(&staging).iter().flat_map(|dir| names(&staging.join(dir))) {
+            assert!(!reads.contains(&format!("/o/{}", kept.to_string_lossy())), "{kept:?} is in staging");
+        }
         assert!(std::fs::read(local_target.join("configs_pages/configs/pages")).unwrap() == expected);
         drop(db);
     });

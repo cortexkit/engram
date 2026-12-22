@@ -157,6 +157,7 @@ pub(super) fn load(
             staging_dir: staging.join(dir),
             staging_root: staging.clone().into(),
             cloud: Some(cloud.clone()),
+            published: true,
             restore_pin: (bring && request.generation.is_some())
                 .then(|| pin(&cloud, &ks, &row))
                 .transpose()?,

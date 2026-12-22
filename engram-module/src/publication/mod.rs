@@ -1,5 +1,6 @@
 pub(crate) mod recovery;
 pub(crate) mod retention;
+pub(crate) mod uploaded_staging;
 pub(crate) mod waiting;
 
 pub(crate) use recovery::*;
@@ -317,8 +318,11 @@ impl EngramState {
             self.preflight_export_point(&keystore, generation_seq, Some(&target), false)?;
         }
         if let Err(error) = token {
-            // Staging may hold all the objects and a cached wrapper. The
-            // export can fall back to them on outage, not on credential refusal.
+            // An outage doesn't refuse the export yet: the cached recovery copy
+            // can stand in for the cloud's, and the cloud may answer again for
+            // the objects. Staging can't stand in for those, because it holds
+            // no data object that was already uploaded. A refused credential
+            // would refuse every object too, so it ends here.
             if !export::wrapper_cloud_unavailable(&error) {
                 return Err(("cloud_credential_failed".into(), format!("{error:?}")));
             }
@@ -345,14 +349,19 @@ impl EngramState {
         }
         .map_err(|error| ("export_failed".into(), error.to_string()))?;
         if !result.missing.is_empty() {
-            return Err((
-                "export_incomplete".into(),
-                format!(
-                    "export retained at {dir} for inspection, but {} objects are missing or invalid: {}",
-                    result.missing.len(),
-                    result.missing.join(", ")
-                ),
-            ));
+            let mut detail = format!(
+                "export retained at {dir} for inspection, but {} objects are missing or invalid: {}",
+                result.missing.len(),
+                result.missing.join(", ")
+            );
+            if result.unreadable > 0 {
+                detail.push_str(&format!(
+                    ". The cloud could not be read for {} of them, which doesn't mean the backup \
+                     is damaged; export again once it can be reached",
+                    result.unreadable
+                ));
+            }
+            return Err(("export_incomplete".into(), detail));
         }
         serde_json::to_value(result).map_err(|error| ("export_failed".into(), error.to_string()))
     }
@@ -1223,7 +1232,7 @@ impl EngramState {
         };
 
         // A published predecessor no longer needs its local cache. The newest
-        // published generation remains warm for restore.
+        // published generation keeps its index and page maps for the next capture.
         // The publish has landed, so a cleanup failure here costs disk, not
         // correctness: it is logged, and the next publish retries the sweep.
         match index_kept.then(|| store.published_pub_ids_before(generation.device_seq)) {
@@ -1246,6 +1255,9 @@ impl EngramState {
             // Some reused pieces may exist only in predecessor staging.
             None => {}
         }
+        // Every publisher holds the run guard, so nothing is reading these
+        // files. A predecessor kept above loses its data objects here too.
+        self.delete_uploaded_staging();
 
         // Post-publish hygiene (Bug 1): every OTHER unpublished generation is
         // re-evaluated against the new head. Captures and publishes are

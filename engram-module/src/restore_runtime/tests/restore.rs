@@ -413,6 +413,7 @@ fn mixed_epoch_deduplicated_generation_restores_and_verifies_after_rotation() {
         staging_dir: current,
         staging_root: staging_root.into(),
         cloud: None,
+        published: false,
         restore_pin: None,
         keystore: Arc::clone(&keystore),
         missing_cloud_objects: Default::default(),

@@ -46,8 +46,8 @@ impl From<cloud::CloudError> for CloudReadError {
 pub(crate) enum VerifyReadSource {
     /// Local staging first, the cloud for anything staging no longer holds:
     /// the order restore reads in. A pass says the generation is restorable
-    /// from this machine, not that the cloud copy is readable, because a
-    /// recent generation is served almost entirely from local disk.
+    /// from this machine. Staging holds no data object of an uploaded
+    /// generation, so for one of those the cloud serves most of the reads.
     Local,
     /// Every object, the manifest included, from the cloud. Local staging is
     /// never read, so a pass exercises the whole cloud read path.
@@ -161,7 +161,9 @@ impl VerifySource {
         let Some(cloud) = self.cloud.as_ref() else {
             return Err(unavailable(match self.read_source {
                 VerifyReadSource::Local => {
-                    "object is not staged locally and no cloud target is configured".into()
+                    "object is not staged locally, where uploaded data is not kept, and no \
+                     cloud target is configured"
+                        .into()
                 }
                 VerifyReadSource::Cloud => "no cloud target is configured".into(),
             }));
@@ -594,8 +596,8 @@ impl EngramState {
             "generation": generation.device_seq,
             "ok": ok,
             "source": read_source.as_str(),
-            // How many objects each place served. With source "local" a large
-            // local count means the pass said little about the cloud copy.
+            // How many objects each place served. With source "local" and an
+            // uploaded generation, the local count is mostly its index.
             "reads": source.reads_json(),
             "manifestVerified": true,
             // What authorized the manifest's signer: the verified control

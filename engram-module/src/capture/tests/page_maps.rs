@@ -665,6 +665,7 @@ fn pagedb_age_repack_expires_dead_versions_and_restores_exactly() {
             .join("staging")
             .into(),
         cloud: None,
+        published: false,
         restore_pin: None,
         keystore: Arc::new(state.enrollment().unwrap()),
         missing_cloud_objects: Default::default(),

@@ -276,6 +276,16 @@ then recorded in engram-store. A capture that runs offline still stages; its
 reuse is checked against the newest published head at publish time, and a stale
 base is recaptured once before claiming.
 
+Until the cloud confirms the commit, staging is the only copy and stays whole.
+Once the ledger says published, the generation's chunks and slabs are deleted
+from its directory (`publication/uploaded_staging.rs`). The root, the index
+pieces, the page maps and the journal stay, because the next capture and
+`backup.status` read them. An object missing from a published generation's
+staging therefore means "ask the cloud", never damage: without a cloud to ask,
+restore and local-source verify report `cloud_read_error`. A pass after startup
+finishes an interrupted deletion. It lists the files first and deletes them in
+short claims of the run guard. A computer without cloud backup deletes nothing.
+
 ## Manifest format
 
 `commit.rs`, `commit/pieced.rs`. Every capture writes a pieced index: a small
@@ -312,7 +322,8 @@ both forever.
   epoch, encoding, lengths, wire BLAKE3), with no re-seal and no upload. After
   publication, verified piece bytes are kept in the new head's staging
   directory before older staging is removed, so the next capture can read its
-  full index offline. An unpieced base seals every piece fresh.
+  full index offline. They stay there when the generation's data objects are
+  deleted. An unpieced base seals every piece fresh.
 - *Loading.* Readers authenticate the root (header, signature, commit hash,
   key epoch, control head, `entries_hash`, then the root tables, refusing
   `PieceLayoutMismatch`). They then call the one loader, `load_entries`, with
@@ -407,7 +418,8 @@ entry table before loading pieces. An unselected entry's
 unavailable piece does not block the restore. An all-entry load verifies the
 digest of the reconstructed entries against the manifest's `state_root`.
 Restore verifies and decrypts objects from staging or the cloud into a private
-temp tree. `restore.run` installs through `Prepared → Installing → Installed →
+temp tree. For a published generation the data objects come from the cloud.
+`restore.run` installs through `Prepared → Installing → Installed →
 ValidatedOffline → Committed`. Recovery rolls back only when the journal and
 filesystem prove the action is safe; an ambiguous entry is left intact and
 fences matching paths. See the [restore contract](RESTORE_CONTRACT.md#restore-install-and-recovery)
@@ -420,7 +432,9 @@ A module entry is restored beside the live store, never over it: the owner
 module imports it (`RESTORE_CONTRACT.md`). A repo entry may restore to
 its original checkout path, as described under Repos.
 
-`backup.verify` checks a published generation from staging or the cloud. Full
+`backup.verify` checks a published generation from staging or the cloud. The
+default local source reads the index from staging and asks the cloud for the
+data objects staging no longer holds; `reads` counts both. Full
 verify streams every multi-reference item in manifest order and compares its
 combined length and digest with the item metadata. An item with distinct
 whole chunks is hashed during its object checks; other layouts use a separate

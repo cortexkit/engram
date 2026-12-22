@@ -3070,7 +3070,8 @@ impl EngramStore {
     /// pub_ids of PUBLISHED generations strictly older than the given
     /// device_seq — the staged-dir retention sweep's input (staged
     /// objects are deletable once the cloud holds them; the newest
-    /// published generation's staging stays as a warm restore cache).
+    /// published generation keeps its index and page maps in staging for the
+    /// next capture).
     pub fn published_pub_ids_before(
         &self,
         device_seq: u64,

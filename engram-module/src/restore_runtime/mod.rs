@@ -559,6 +559,7 @@ impl EngramState {
             staging_dir,
             staging_root: kf.data_dir().join("staging").into(),
             cloud: cloud.clone(),
+            published: local.as_ref().is_none_or(|generation| generation.published),
             restore_pin,
             keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(

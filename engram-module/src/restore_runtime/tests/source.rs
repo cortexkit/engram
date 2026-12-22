@@ -46,6 +46,7 @@ fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
         staging_dir: path.clone(),
         staging_root: path.clone().into(),
         cloud: None,
+        published: false,
         restore_pin: None,
         keystore: Arc::new(keystore),
         missing_cloud_objects: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
