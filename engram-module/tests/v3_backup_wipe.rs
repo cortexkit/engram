@@ -984,10 +984,19 @@ fn second_device_keeps_a_generation_it_published_after_the_wipe() {
             2,
             "the post-wipe generation is kept"
         );
+        assert!(
+            second["result"]["cloud"]["reusedObjects"]
+                .as_u64()
+                .is_some_and(|reused| reused > 0),
+            "B still knows what it uploaded after the wipe: {second}"
+        );
         assert_eq!(
-            store_value(&db, "SELECT COUNT(*) FROM backup_wipe_journal"),
-            0,
-            "B adopted no wipe"
+            store_value(
+                &db,
+                "SELECT COUNT(*) FROM backup_wipe_journal WHERE phase='complete'"
+            ),
+            1,
+            "B notes the wipe as dealt with, although it had nothing to clear"
         );
         assert_eq!(cloud_generations(&worker, account), 2);
     });
@@ -1015,14 +1024,14 @@ fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     runtime().block_on(async {
         let (_a, mut b) = two_devices(&proxy.url(), &jwt, account).await;
-        let mut keystore: Value =
-            serde_json::from_slice(&crate::support::keystore_bytes(&b.keystore_path())).unwrap();
+        let read_keystore = |path: &std::path::Path| -> Value {
+            serde_json::from_slice(&crate::support::keystore_bytes(path)).unwrap()
+        };
         assert_eq!(
-            keystore["cloud_account"], true,
+            read_keystore(&b.keystore_path())["cloud_account"],
+            true,
             "a ceremony enrollment records its cloud account"
         );
-        keystore.as_object_mut().unwrap().remove("cloud_account");
-        crate::support::write_keystore(&b.keystore_path(), &serde_json::to_vec(&keystore).unwrap());
 
         let mut staged = b.backup.clone();
         staged["stageOnly"] = json!(true);
@@ -1042,10 +1051,22 @@ fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
                 .collect();
             std::fs::write(tree.join(format!("varied-{file}.bin")), bytes).unwrap();
         }
+        // The first capture stages the objects, the next one reuses them. The
+        // daemon marks the keystore again when it checks in with the cloud by
+        // itself, so remove the mark each time and allow one capture to miss it.
         let mut reply = Value::Null;
-        for _ in 0..2 {
+        for _ in 0..3 {
+            let mut keystore = read_keystore(&b.keystore_path());
+            keystore.as_object_mut().unwrap().remove("cloud_account");
+            crate::support::write_keystore(
+                &b.keystore_path(),
+                &serde_json::to_vec(&keystore).unwrap(),
+            );
             reply = b.run("backup.run", staged.clone(), true).await;
             assert_eq!(reply["result"]["published"], false, "{reply}");
+            if reply["result"]["pinnedObjects"].as_u64().unwrap() > 2 {
+                break;
+            }
         }
         assert!(
             reply["result"]["pinnedObjects"].as_u64().unwrap() > 2,
@@ -1067,10 +1088,9 @@ fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
             "no capture strike: {published}"
         );
         assert_eq!(cloud_generations(&worker, account), 2);
-        let keystore: Value =
-            serde_json::from_slice(&crate::support::keystore_bytes(&b.keystore_path())).unwrap();
         assert_eq!(
-            keystore["cloud_account"], true,
+            read_keystore(&b.keystore_path())["cloud_account"],
+            true,
             "the cloud's token mint marks the old keystore"
         );
 
