@@ -23,6 +23,32 @@ pub(crate) fn uses_vault_key(wire: &[u8]) -> bool {
     parse_wrapper_frame(wire).is_ok_and(|frame| frame.recovery_key_id.is_some())
 }
 
+/// What locks the account's current recovery copy, as far as this computer
+/// knows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CopySeal {
+    /// This computer has not read the current copy yet. A computer that just
+    /// joined reads it at its next start or daily check.
+    Unread,
+    Code,
+    Vault([u8; 16]),
+}
+
+impl CopySeal {
+    /// From this computer's own state, without asking the cloud.
+    pub(crate) fn cached(state: &keystore::PersistedState) -> Self {
+        state
+            .cached_recovery_frame()
+            .map_or(Self::Unread, |frame| Self::from(&frame))
+    }
+}
+
+impl From<&WrapperFrame> for CopySeal {
+    fn from(frame: &WrapperFrame) -> Self {
+        frame.recovery_key_id.map_or(Self::Code, Self::Vault)
+    }
+}
+
 /// Retire the old code's metadata after caching the current recovery copy
 /// sealed with the vault's recovery key.
 /// Safe to retry if the daemon stops between the file write and SQLite cleanup.

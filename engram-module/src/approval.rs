@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::{
-    enrollment::recovery_seal::SealPlan,
+    enrollment::recovery_seal::{CopySeal, SealPlan},
     operator_confirm::{quoted, summary},
     *,
 };
@@ -53,7 +53,9 @@ pub(crate) enum RevokePlan {
         decline_rotation: bool,
         journal: Option<[u8; 32]>,
         seal: Option<SealPlan>,
-        moves_recovery: bool,
+        /// `None` when this computer has not read the current recovery copy
+        /// yet, so it cannot tell whether the copy still uses the old code.
+        moves_recovery: Option<bool>,
     },
     FinishRotation([u8; 32], SealPlan),
     ShowRecoveryCode([u8; 32]),
@@ -76,10 +78,15 @@ impl RevokePlan {
                 };
                 if *decline_rotation {
                     format!("{effect} device {target}; account keys will not change")
-                } else if *moves_recovery {
+                } else if *moves_recovery == Some(true) {
                     format!("This revokes device {target}, rotates account keys and moves backup recovery to your vault's recovery key; the old backup code stops working")
                 } else if matches!(seal, Some(SealPlan::Vault(_))) {
-                    format!("{effect} device {target} and rotate account keys; backup recovery uses your vault's recovery key")
+                    let old_code = if moves_recovery.is_none() {
+                        "; any old backup code stops working"
+                    } else {
+                        ""
+                    };
+                    format!("{effect} device {target} and rotate account keys; backup recovery uses your vault's recovery key{old_code}")
                 } else {
                     format!("{effect} device {target}, rotate account keys and display the replacement recovery code for this unmoved account")
                 }
@@ -97,8 +104,41 @@ impl RevokePlan {
         }
     }
 
+    /// Whether an answer to this question also covers `current`. A question
+    /// asked before this computer had read the recovery copy already said that
+    /// an old backup code stops working, so either answer to that is covered.
+    fn covers(&self, current: &Self) -> bool {
+        match (self, current) {
+            (
+                Self::Remove {
+                    target,
+                    decline_rotation,
+                    journal,
+                    seal,
+                    moves_recovery: None,
+                },
+                Self::Remove {
+                    target: current_target,
+                    decline_rotation: current_decline,
+                    journal: current_journal,
+                    seal: current_seal,
+                    moves_recovery: _,
+                },
+            ) => {
+                (target, decline_rotation, journal, seal)
+                    == (
+                        current_target,
+                        current_decline,
+                        current_journal,
+                        current_seal,
+                    )
+            }
+            _ => self == current,
+        }
+    }
+
     pub(crate) fn require_unchanged(&self, current: &Self) -> Result<(), Refusal> {
-        if self == current {
+        if self.covers(current) {
             return Ok(());
         }
         let approved_effect = self.description();
@@ -139,7 +179,7 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
                 seal: (!journal.decline_rotation)
                     .then(|| SealPlan::from_journal(journal.seal_format, journal.recovery_key_id))
                     .transpose()?,
-                moves_recovery: false,
+                moves_recovery: Some(false),
             });
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
@@ -174,7 +214,7 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
         decline_rotation: optional_bool(params, "declineRotation")?,
         journal: None,
         seal: None,
-        moves_recovery: false,
+        moves_recovery: Some(false),
     })
 }
 
@@ -182,7 +222,7 @@ impl RevokePlan {
     pub(crate) fn resolve_seal(
         &mut self,
         state: &EngramState,
-        already_moved: impl FnOnce() -> Result<bool, Refusal>,
+        current_copy: impl FnOnce() -> Result<CopySeal, Refusal>,
     ) -> Result<Option<enrollment::recovery_seal::RecoverySealKey>, Refusal> {
         if let Self::Remove {
             journal: None,
@@ -192,9 +232,13 @@ impl RevokePlan {
             ..
         } = self
         {
-            let moved = already_moved()?;
-            let (plan, key) = state.choose_recovery_seal(moved)?;
-            *moves_recovery = !moved && matches!(plan, SealPlan::Vault(_));
+            let copy = current_copy()?;
+            let (plan, key) = state.choose_recovery_seal(matches!(copy, CopySeal::Vault(_)))?;
+            *moves_recovery = match (plan, copy) {
+                (SealPlan::Code, _) | (_, CopySeal::Vault(_)) => Some(false),
+                (_, CopySeal::Code) => Some(true),
+                (_, CopySeal::Unread) => None,
+            };
             *seal = Some(plan);
             if plan == SealPlan::Code {
                 if let Some(pending) = state
@@ -227,11 +271,7 @@ fn prepare_revoke_prompt(state: &EngramState, params: &Value) -> Result<RevokePl
         .map_err(crate::state::enrollment_load_failure)?
         .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
     preflight(state, REVOKE_OP, params)?;
-    drop(plan.resolve_seal(state, || {
-        Ok(enrollment::recovery_seal::uses_vault_key(
-            &enrollment.state.wrapper_wire,
-        ))
-    })?);
+    drop(plan.resolve_seal(state, || Ok(CopySeal::cached(&enrollment.state)))?);
     Ok(plan)
 }
 

@@ -1,4 +1,4 @@
-use super::recovery_seal::{RecoverySealKey, SealPlan};
+use super::recovery_seal::{CopySeal, RecoverySealKey, SealPlan};
 use super::{genesis_confirmation, has_recovery_witness};
 use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::*;
@@ -444,8 +444,8 @@ impl EngramState {
         let verified = read_revoke_chain(&target, &ks)?;
         require_verified_roster_bmks(&ks, kf, &verified.1)?;
         let key = plan.resolve_seal(self, || {
-            let frame = super::recovery_seal::current_frame(&target, &verified.0, &verified.1)?;
-            Ok(frame.recovery_key_id.is_some())
+            super::recovery_seal::current_frame(&target, &verified.0, &verified.1)
+                .map(|frame| CopySeal::from(&frame))
         })?;
         check_plan(&plan)?;
         if let Some(pending) = pending.as_ref() {

@@ -66,6 +66,15 @@ pub(crate) struct PersistedState {
 }
 
 impl PersistedState {
+    /// The recovery copy this computer last read, unless it already knows that
+    /// the account has another one now.
+    pub(crate) fn cached_recovery_frame(&self) -> Option<engram_core::wrapper::WrapperFrame> {
+        if self.unknown.verified_recovery_copy().is_some() {
+            return self.current_recovery_frame();
+        }
+        engram_core::wrapper::parse_wrapper_frame(&self.wrapper_wire).ok()
+    }
+
     pub(crate) fn current_recovery_frame(&self) -> Option<engram_core::wrapper::WrapperFrame> {
         use engram_core::control::{record_from_bytes, record_hash, RecordBody};
 

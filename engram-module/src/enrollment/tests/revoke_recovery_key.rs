@@ -1,0 +1,289 @@
+//! Removing a computer while the vault's recovery key, the account's recovery
+//! copy and a pending removal do not all name the same key.
+
+use super::test_cloud::TestCloud;
+use crate::approval::prepare_call;
+use crate::enrollment::recovery_renewal::{check, RecoveryHealth};
+use crate::enrollment::recovery_seal::{vault_genesis, with_test_reply, RecoverySealKey};
+use crate::test_support::{ceremony_test_state, ceremony_test_state_at, kdf};
+use crate::*;
+use ed25519_dalek::SigningKey;
+use engram_core::control::{self, RecordBody};
+use engram_core::wrapper::{open_wrapper_v2, parse_wrapper_frame, seal_wrapper_v2};
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+type Reply = Result<serde_json::Value, (String, String)>;
+
+fn key(tag: u8) -> RecoverySealKey {
+    RecoverySealKey {
+        id: [tag; 16],
+        key: Zeroizing::new([tag; 32]),
+    }
+}
+
+/// Run with a vault whose recovery key is `key(tag)`.
+fn with_vault<T>(tag: u8, run: impl FnOnce() -> T) -> T {
+    let reply = json!({"result": {
+        "key_b64url": engram_core::jwt::b64url_encode(&[tag; 32]),
+        "recovery_key_id": hex16(&[tag; 16]),
+    }});
+    with_test_reply(
+        Box::leak(reply.to_string().into_bytes().into_boxed_slice()),
+        run,
+    )
+}
+
+fn pseudonym(key: &SigningKey) -> [u8; 16] {
+    engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes())
+}
+
+/// This computer, two others, and a recovery copy sealed with `key(1)`.
+struct Account {
+    path: PathBuf,
+    state: EngramState,
+    cloud: TestCloud,
+    peer: SigningKey,
+    victim: SigningKey,
+}
+
+impl Account {
+    fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(change: impl FnOnce(&mut keystore::Keystore)) -> Self {
+        let (path, state) = ceremony_test_state();
+        let mut ks = vault_genesis([0x96; 16], Some(10_000_000), key(1)).unwrap();
+        ks.cloud_account = true;
+        let signer = SigningKey::from_bytes(&ks.device_seed);
+        let peer = SigningKey::from_bytes(&[0x72; 32]);
+        let victim = SigningKey::from_bytes(&[0x73; 32]);
+        let mut chain = vec![control::record_from_bytes(&ks.genesis_wire).unwrap()];
+        for key in [&peer, &victim] {
+            chain.push(control::sign_record(
+                control::record_hash(chain.last().unwrap()),
+                chain.len() as u64,
+                &signer,
+                RecordBody::RosterAdd {
+                    new_pubkey: key.verifying_key().to_bytes(),
+                    device_pseudonym: pseudonym(key),
+                    ts: 1,
+                },
+            ));
+        }
+        let cloud = TestCloud::start(chain, Some(signer.verifying_key().to_bytes()));
+        cloud
+            .state
+            .lock()
+            .unwrap()
+            .wrappers
+            .insert(hex32(&ks.wrapper_locator), ks.wrapper_wire.clone());
+        change(&mut ks);
+        state.keystore.as_ref().unwrap().install(&ks).unwrap();
+        Self {
+            path,
+            state,
+            cloud,
+            peer,
+            victim,
+        }
+    }
+
+    fn restart(self) -> Self {
+        let Self {
+            path,
+            state,
+            cloud,
+            peer,
+            victim,
+        } = self;
+        drop(state);
+        let (path, state) = ceremony_test_state_at(path);
+        Self {
+            path,
+            state,
+            cloud,
+            peer,
+            victim,
+        }
+    }
+
+    fn params(&self, target: &SigningKey) -> serde_json::Value {
+        json!({"confirm": true, "workerUrl": self.cloud.url, "devicePseudonym": hex16(&pseudonym(target))})
+    }
+
+    /// Show the question, then answer it with yes.
+    fn remove(&self, params: &serde_json::Value) -> Reply {
+        let approval = prepare_call(&self.state, REVOKE_OP, params)?;
+        self.state.revoke_prepared(params, approval.revoke.as_ref())
+    }
+
+    fn load(&self) -> keystore::Keystore {
+        self.state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn store(&self) -> &engram_store::EngramStore {
+        self.state.store.as_ref().unwrap()
+    }
+
+    fn journal(&self) -> Option<engram_store::RevokeJournal> {
+        self.store().revoke_journal().unwrap()
+    }
+
+    fn health(&self) -> Option<RecoveryHealth> {
+        self.state.refresh_health_cache();
+        self.state.health_cache.read().unwrap().recovery_health
+    }
+
+    /// The start-up and daily check.
+    fn daily_check(&self, tag: u8) -> Result<(), (String, String)> {
+        let kf = self.state.keystore.as_ref().unwrap();
+        let target = cloud::CloudTarget::new(self.cloud.url.clone(), String::new(), None);
+        ensure_worker_token_resyncing(&target, &self.load(), Some(kf)).unwrap();
+        check(&target, kf, self.store(), self.load(), || Ok(key(tag)))
+    }
+
+    fn sent(&self, wanted: fn(&RecordBody) -> bool) -> usize {
+        self.cloud
+            .state
+            .lock()
+            .unwrap()
+            .sent
+            .iter()
+            .filter(|wire| wanted(&control::record_from_bytes(wire).unwrap().body))
+            .count()
+    }
+
+    /// The key id of the current recovery copy, after checking that this key
+    /// opens it and that it holds this computer's keys.
+    fn copy_key(&self) -> [u8; 16] {
+        let ks = self.load();
+        let cloud = self.cloud.state.lock().unwrap();
+        let roster = control::verify_chain(&cloud.chain).unwrap();
+        let wire = &cloud.wrappers[&hex32(&roster.wrapper_locator)];
+        let id = parse_wrapper_frame(wire).unwrap().recovery_key_id.unwrap();
+        let (epoch, payload) =
+            open_wrapper_v2(&key(id[0]).key, &ks.account_id, &ks.keyset_id, wire).unwrap();
+        assert_eq!(epoch, roster.key_epoch);
+        assert_eq!(
+            engram_core::account::parse_wrapper_payload(&payload)
+                .unwrap()
+                .bmks,
+            ks.bmks
+        );
+        id
+    }
+
+    /// The other computer locks the recovery copy to `key(tag)`.
+    fn peer_renews(&self, tag: u8) {
+        let ks = self.load();
+        let mut cloud = self.cloud.state.lock().unwrap();
+        let roster = control::verify_chain(&cloud.chain).unwrap();
+        let recovery = SigningKey::from_bytes(&[tag ^ 0xA0; 32]);
+        let bmks: Vec<_> = ks
+            .bmks
+            .iter()
+            .filter(|(epoch, _)| *epoch <= roster.key_epoch)
+            .copied()
+            .collect();
+        let payload = engram_core::account::build_wrapper_payload(
+            &ks.keyset_id,
+            &bmks,
+            &recovery,
+            &control::record_hash(&cloud.chain[0]),
+        );
+        let wire = seal_wrapper_v2(
+            &key(tag).key,
+            &ks.account_id,
+            &ks.keyset_id,
+            roster.key_epoch,
+            key(tag).id,
+            [tag; 24],
+            &payload,
+        )
+        .unwrap();
+        let record = control::sign_record(
+            roster.head,
+            roster.head_seq + 1,
+            &self.peer,
+            RecordBody::RecoveryRenew {
+                new_recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                new_wrapper_locator: [tag ^ 0xB0; 32],
+                new_wrapper_ct_hash: *blake3::hash(&wire).as_bytes(),
+                wrapper_epoch: roster.key_epoch,
+                ts: 2,
+            },
+        );
+        cloud.wrappers.insert(hex32(&[tag ^ 0xB0; 32]), wire);
+        cloud.chain.push(record);
+        control::verify_chain(&cloud.chain).unwrap();
+    }
+
+    /// Start removing the third computer with `key(1)`, and lose the key
+    /// rotation that follows.
+    fn interrupted_removal() -> Self {
+        let a = Self::new();
+        a.cloud.state.lock().unwrap().refuse_rotation = true;
+        assert_eq!(
+            with_vault(1, || a.remove(&a.params(&a.victim)))
+                .unwrap_err()
+                .0,
+            "rotation_not_committed"
+        );
+        a.cloud.state.lock().unwrap().refuse_rotation = false;
+        a.restart()
+    }
+
+    fn clear(self) {
+        drop(self.state);
+        std::fs::remove_dir_all(self.path).unwrap();
+    }
+}
+
+fn is_rotation(body: &RecordBody) -> bool {
+    matches!(body, RecordBody::KeyRotate { .. })
+}
+
+fn is_renewal(body: &RecordBody) -> bool {
+    matches!(body, RecordBody::RecoveryRenew { .. })
+}
+
+/// A join installs the account's keys without its recovery copy, which this
+/// computer first reads at its next start or daily check.
+#[test]
+fn the_first_removal_from_a_computer_that_just_joined_matches_its_question() {
+    let _kdf = kdf();
+    let a = Account::with(|ks| {
+        ks.wrapper_wire = Vec::new();
+        ks.unknown = Default::default();
+    });
+    let params = a.params(&a.victim);
+    let state_file = std::fs::read(a.path.join("keystore.json")).unwrap();
+    let question = with_vault(1, || prepare_call(&a.state, REVOKE_OP, &params)).unwrap();
+    let text = question.summary.unwrap();
+    assert!(
+        !text.contains("moves backup recovery"),
+        "nothing moves here: {text}"
+    );
+    assert!(text.contains("your vault's recovery key"), "{text}");
+    assert!(a.cloud.state.lock().unwrap().requests.is_empty());
+    assert_eq!(
+        std::fs::read(a.path.join("keystore.json")).unwrap(),
+        state_file,
+        "asking must change nothing"
+    );
+    let reply = with_vault(1, || {
+        a.state.revoke_prepared(&params, question.revoke.as_ref())
+    })
+    .unwrap();
+    assert_eq!(reply["complete"], true);
+    assert_eq!(a.copy_key(), [1; 16]);
+    a.clear();
+}
