@@ -23,7 +23,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 # The one place that names the version of the shared step. It is a full commit
 # hash, so Git itself refuses any other content under it.
-PIN = "f2b7e501a87a7f6d119086b331c7743406807ded"
+PIN = "b8c9cef42b81dba891102af55617177ae4618d07"
 STEP = ".github/actions/third-party-notices"
 REPOSITORY = "https://github.com/cortexkit/commons"
 
