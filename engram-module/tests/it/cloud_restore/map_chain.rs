@@ -85,7 +85,12 @@ fn long_page_map_chain_to_first_cloud_slab() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (daemon, _module, mut stream, route) = open_engram_route_with_storage().await;
+        // Older builds closed every leaf at 2,048 rows, so their maps have more
+        // objects, and an index level, for the same pages. Those maps are in
+        // published backups and must stay restorable from the cloud.
+        let mut daemon = crate::support::start_daemon_with_storage().await;
+        daemon.write_page_maps_like_older_builds();
+        let (daemon, _module, mut stream, route) = crate::support::open_route_on(daemon).await;
         let enrolled = rpc(&mut stream, route, 1, "engram.enroll", json!({"accountJwt": client.account_jwt(), "quotaBytes": 8_u64 << 30})).await;
         crate::support::assert_vault_enrolled(&enrolled);
 
@@ -93,7 +98,8 @@ fn long_page_map_chain_to_first_cloud_slab() {
         std::fs::create_dir(&source).unwrap();
         let db_path = source.join("pages.db");
         let db = rusqlite::Connection::open(&db_path).unwrap();
-        // More than 64 × 2048 pages forces an index level above the base's leaves.
+        // More than 64 × 2,048 pages forces an index level above the base's
+        // leaves at that leaf size.
         // Small, mostly compressible pages keep publication and slab transfer cheap.
         db.execute_batch(
             "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); \

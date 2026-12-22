@@ -46,12 +46,49 @@ thread_local! {
     pub(super) static TEST_LEAF_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Tests that run the daemon as a process of its own set this to write maps
+/// with the leaves older builds wrote: 2,048 rows each, however few bytes that
+/// takes. Backups made by those builds are still restored and patched.
+///
+/// Only a debug build with the `test-support` feature contains the variable.
+/// The feature is enabled from dev-dependencies alone, so no build that is
+/// shipped has it.
+#[cfg(all(feature = "test-support", debug_assertions))]
+const TEST_LEAF_ROWS_ENV: &str = "ENGRAM_TEST_PAGE_MAP_LEAF_ROWS";
+
+/// The row count at which this process closes a leaf that still has room, or
+/// `None` to fill every leaf.
+fn process_leaf_rows() -> Option<usize> {
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    let requested = std::env::var(TEST_LEAF_ROWS_ENV).ok();
+    #[cfg(not(all(feature = "test-support", debug_assertions)))]
+    let requested: Option<String> = None;
+    leaf_rows_from(requested)
+}
+
+/// The row count for a requested override. Builds without the override ignore
+/// the request, whatever its value.
+fn leaf_rows_from(requested: Option<String>) -> Option<usize> {
+    if !cfg!(all(feature = "test-support", debug_assertions)) {
+        return None;
+    }
+    requested.map(|rows| {
+        rows.parse()
+            .ok()
+            .filter(|&rows| rows > 0)
+            .expect("the page-map leaf size for tests is a positive row count")
+    })
+}
+
 /// The bytes one map object may hold, and what its header takes of them before
 /// any slab reference.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LeafBudget {
     header: usize,
     limit: usize,
+    /// Close a leaf after this many rows even if more would fit. Only tests
+    /// set it ([`process_leaf_rows`]).
+    max_rows: Option<usize>,
 }
 
 impl LeafBudget {
@@ -82,6 +119,7 @@ impl LeafBudget {
                 .expect("a map header without rows always encodes")
                 .len(),
             limit,
+            max_rows: process_leaf_rows(),
         }
     }
 
@@ -141,8 +179,9 @@ pub fn page_map_objects_estimate(rows: u64) -> u64 {
 /// Slabs are numbered by the caller, densely from zero, in any order.
 pub(super) struct LeafPacker {
     budget: LeafBudget,
-    /// Bytes charged to the open leaf.
+    /// Bytes charged to the open leaf, and its rows.
     used: usize,
+    rows: usize,
     leaves: u32,
     /// For each slab number, the last leaf (counted from one) that names it.
     named_in: Vec<u32>,
@@ -153,6 +192,7 @@ impl LeafPacker {
         LeafPacker {
             budget,
             used: 0,
+            rows: 0,
             leaves: 0,
             named_in: Vec::new(),
         }
@@ -169,15 +209,19 @@ impl LeafPacker {
         }
         let names_new_slab = slab.is_some_and(|slab| self.named_in[slab] != self.leaves);
         let cost = PAGE_MAP_ROW_BYTES + usize::from(names_new_slab) * SLAB_REF_MAX_BYTES;
-        let starts_leaf = self.leaves == 0 || self.used + cost > self.budget.limit;
+        let starts_leaf = self.leaves == 0
+            || self.used + cost > self.budget.limit
+            || self.budget.max_rows == Some(self.rows);
         if starts_leaf {
             self.leaves += 1;
+            self.rows = 0;
             self.used = self.budget.header
                 + PAGE_MAP_ROW_BYTES
                 + usize::from(slab.is_some()) * SLAB_REF_MAX_BYTES;
         } else {
             self.used += cost;
         }
+        self.rows += 1;
         if let Some(slab) = slab {
             self.named_in[slab] = self.leaves;
         }
@@ -253,4 +297,38 @@ pub(super) fn consolidated_layout(
         packer.push(Some(slot / slab_pages as u32));
     }
     (slots.len(), packer.objects())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run this test in every build configuration. Only a debug build with
+    /// `test-support` honours a requested leaf size; a release build, and a
+    /// build without the feature, fill leaves whatever is requested.
+    #[test]
+    fn a_requested_leaf_size_is_honoured_only_by_debug_test_builds() {
+        let honoured = cfg!(all(feature = "test-support", debug_assertions));
+        assert_eq!(
+            leaf_rows_from(Some("2048".into())),
+            honoured.then_some(2048)
+        );
+        assert_eq!(leaf_rows_from(None), None);
+    }
+
+    /// With the leaf size older builds used, rows are cut exactly as they cut
+    /// them, and a map that needed index objects needs them again.
+    #[test]
+    fn fixed_leaves_hold_the_same_number_of_rows() {
+        let mut packer = LeafPacker::new(LeafBudget {
+            max_rows: Some(2048),
+            ..LeafBudget::new("db", 512)
+        });
+        let starts: Vec<u32> = (0..140_000)
+            .filter(|row| packer.push(Some(row / 1024)))
+            .collect();
+        assert!(starts.iter().copied().eq((0..140_000).step_by(2048)));
+        // 69 leaves under two index objects.
+        assert_eq!(packer.objects(), 69 + 2);
+    }
 }

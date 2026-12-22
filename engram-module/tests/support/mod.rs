@@ -248,6 +248,8 @@ pub(crate) struct TestDaemon {
     pub(crate) operator_events: PathBuf,
     /// The stand-in for claustrum that holds an enrolled engram's keys.
     pub(crate) vault: stub_vault::StubVault,
+    /// Extra environment for the Engram launched next for this daemon.
+    engram_env: Vec<(String, String)>,
     supervisor: subc_daemon::SupervisorHandle,
     forwarding: std::sync::Arc<subc_daemon::ForwardingTable>,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::ServerError>>,
@@ -266,6 +268,15 @@ impl TestDaemon {
     /// Call it before launching Engram; see [`dev_cloud_env`].
     pub(crate) fn use_dev_cloud(&self, url: &str) {
         use_dev_cloud(&self.temp_dir.join("config"), url);
+    }
+
+    /// Make the Engram launched next for this daemon close every page-map leaf
+    /// at 2,048 rows, as builds before the byte budget did. Published backups
+    /// still hold such maps, so restoring and patching them must keep working.
+    /// Call it before launching Engram.
+    pub(crate) fn write_page_maps_like_older_builds(&mut self) {
+        self.engram_env
+            .push(("ENGRAM_TEST_PAGE_MAP_LEAF_ROWS".into(), "2048".into()));
     }
 
     /// Share the router's control-channel (channel 0) request forwarding table.
@@ -400,6 +411,7 @@ pub(crate) async fn start_daemon_with_operator_script(
         temp_dir,
         operator_events,
         vault,
+        engram_env: Vec::new(),
         supervisor,
         forwarding,
         task,
@@ -1079,17 +1091,19 @@ pub(crate) fn spawn_supervised_engram(
     log: Option<&ModuleLog>,
 ) -> ModuleProcess {
     let logs = daemon.temp_dir.join("module-logs");
+    let mut env = vec![
+        (
+            "XDG_CONFIG_HOME".into(),
+            daemon.temp_dir.join("config").display().to_string(),
+        ),
+        dev_cloud_env(&daemon.temp_dir.join("config")),
+    ];
+    env.extend(daemon.engram_env.iter().cloned());
     let spec = subc_daemon::ModuleSpec {
         module_id: MODULE_ID.into(),
         program: cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
         args: vec![],
-        env: vec![
-            (
-                "XDG_CONFIG_HOME".into(),
-                daemon.temp_dir.join("config").display().to_string(),
-            ),
-            dev_cloud_env(&daemon.temp_dir.join("config")),
-        ],
+        env,
         reserved: true,
         reserved_prefixes: vec![],
         protocol: Default::default(),
