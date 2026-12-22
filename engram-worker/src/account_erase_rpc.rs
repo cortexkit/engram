@@ -3,9 +3,29 @@ use worker::Env;
 
 pub(crate) const PATH: &str = "/internal/account-erase";
 
-pub(crate) fn enabled(env: &Env) -> bool {
-    env.var("ENGRAM_ACCOUNT_ERASE")
-        .is_ok_and(|value| value.to_string() == "1")
+/// Whether the account service may order this account erased. An erase can't be
+/// undone, so while the deletion flow is being tested the switch says `listed`:
+/// then only the accounts in `ENGRAM_ACCOUNT_ERASE_LIST` can be erased, and none
+/// if that list isn't set.
+pub(crate) fn permitted(env: &Env, account_id: &str) -> bool {
+    let read = |name| {
+        env.var(name)
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    };
+    permits(
+        &read("ENGRAM_ACCOUNT_ERASE"),
+        &read("ENGRAM_ACCOUNT_ERASE_LIST"),
+        account_id,
+    )
+}
+
+fn permits(switch: &str, list: &str, account_id: &str) -> bool {
+    match switch {
+        "1" => true,
+        "listed" => list.split_whitespace().any(|id| id == account_id),
+        _ => false,
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,16 +76,16 @@ mod bridge {
     impl AccountEraseRpc {
         pub fn erase(order: JsValue, env: Env) -> Promise {
             future_to_promise(async move {
-                if !enabled(&env) {
-                    let error = JsError::new("account_erase_not_enabled");
-                    error.set_name("AccountEraseNotEnabled");
-                    return Err(error.into());
-                }
                 let invalid = || JsError::new("invalid_account_erase_order");
                 let order: Order = serde_json::from_str(
                     &JSON::stringify(&order)?.as_string().ok_or_else(invalid)?,
                 )
                 .map_err(|_| invalid())?;
+                if !permitted(&env, &order.account_id) {
+                    let error = JsError::new("account_erase_not_enabled");
+                    error.set_name("AccountEraseNotEnabled");
+                    return Err(error.into());
+                }
                 let account = order.account_hex().ok_or_else(invalid)?;
                 let response = dispatch(&order, &account, &env)
                     .await
@@ -92,5 +112,29 @@ mod bridge {
             )));
         }
         response.text().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::permits;
+
+    #[test]
+    fn a_listed_switch_erases_only_the_listed_accounts() {
+        let (one, two, other) = (
+            "01JTESTACCT000000000000001",
+            "01JTESTACCT000000000000002",
+            "01JTESTACCT000000000000003",
+        );
+        let list = format!("{one} {two}\n");
+        assert!(permits("listed", &list, one) && permits("listed", &list, two));
+        assert!(!permits("listed", &list, other));
+        for (list, account) in [("", one), ("", ""), (&list, ""), (&list, &one[..25])] {
+            assert!(!permits("listed", list, account), "{list:?} {account:?}");
+        }
+        assert!(permits("1", "", other));
+        for switch in ["0", "", "true"] {
+            assert!(!permits(switch, &list, one), "{switch:?}");
+        }
     }
 }

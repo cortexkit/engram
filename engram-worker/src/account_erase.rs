@@ -64,10 +64,10 @@ impl EngramAccountDo {
     }
 
     pub(super) async fn accept_account_erase(&self, req: &mut Request) -> Result<Response> {
-        if !account_erase_rpc::enabled(&self.env) {
+        let order: Order = req.json().await?;
+        if !account_erase_rpc::permitted(&self.env, &order.account_id) {
             return crate::typed_error(403, "account_erase_not_enabled");
         }
-        let order: Order = req.json().await?;
         let Some(account) = order.account_hex() else {
             return crate::typed_error(400, "invalid_account_erase_order");
         };

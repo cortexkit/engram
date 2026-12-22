@@ -71,9 +71,11 @@ entrypoint = "EngramUsageIngest"
 [vars]
 # Supply CF_ACCOUNT_ID as a deployment var and ENGRAM_ANALYTICS_TOKEN as a
 # secret with Account Analytics read permission for the read-meter cron.
-# Keep account erasure off until deletion of a test account has been verified
-# across all hosted services.
-ENGRAM_ACCOUNT_ERASE = "0"
+# Until the deletion of a test account has been verified across all hosted
+# services, only the accounts in the secret ENGRAM_ACCOUNT_ERASE_LIST (IDs
+# separated by spaces) can be erased. Without that secret, none can. "1" admits
+# every account that the account service orders erased.
+ENGRAM_ACCOUNT_ERASE = "listed"
 # Keep credit enforcement off until the account service and backup systems
 # have been verified together.
 ENGRAM_CREDIT = "0"

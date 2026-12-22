@@ -663,9 +663,10 @@ integer start time but keeps only whether erasure has finished for that account.
 An account with nothing stored is refused permanently and answers `erased`
 in the same call. Once complete, every retry answers `erased` with that call's
 `erased_at_ms`; the account service records the first answer. `ENGRAM_ACCOUNT_ERASE`
-stays off until the account service verifies the end-to-end deletion flow on
-a throwaway account. Pre-erase Worker builds can still open the
-database while the switch is off, but cannot enforce the refusal record;
+stays `listed` until the account service verifies the end-to-end deletion flow on
+throwaway accounts: only the accounts in the secret `ENGRAM_ACCOUNT_ERASE_LIST`
+can be erased, and none without it. Pre-erase Worker builds can still open the
+database, but cannot enforce the refusal record;
 do not roll back to those builds after accepting erase orders. Workers
 Analytics Engine retains `engram_reads` points (account ID, read count and body
 bytes) for up to three months. Engram cannot delete these points; the account
