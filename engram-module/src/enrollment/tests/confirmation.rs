@@ -302,11 +302,14 @@ fn recovery_confirmation_succeeds_when_worker_refuses_computer_name() {
     let _slot = crate::test_support::kdf();
     let recovery = Recovery::new(true);
     let cloud = TestCloud::start(recovery.chain.clone(), None);
+    recovery.state.settings.test_cloud_url(&cloud.url);
     recovery.prepare(&cloud);
     cloud.state.lock().unwrap().refuse_device_name = true;
 
     let completed = super::device_names::with_name("Recovered computer", || {
-        recovery.state.recovery_confirm(&recovery.params(&cloud))
+        recovery
+            .state
+            .recovery_confirm(&json!({"recoveryCode": recovery.code.as_str()}))
     })
     .unwrap();
     assert_eq!(completed["complete"], true);

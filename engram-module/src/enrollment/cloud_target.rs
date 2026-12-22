@@ -194,41 +194,23 @@ impl EngramState {
         let requested = params["workerUrl"]
             .as_str()
             .filter(|_| cloud_address::REQUEST_OVERRIDE_ALLOWED);
-        match (requested, params["accountJwt"].as_str()) {
-            (Some(base_url), jwt) => {
-                return Ok(Some(
-                    cloud::CloudTarget::new(
-                        base_url.trim_end_matches('/').to_string(),
-                        jwt.unwrap_or_default().to_string(),
-                        params["enableAttestation"].as_str().map(str::to_string),
-                    )
-                    .with_usage_observer(self.usage_observer())
-                    .with_sync_cleanup(self.sync_cleanup()),
-                ));
-            }
-            (None, None) => {}
-            _ => {
-                return Err((
-                    "cloud_config_invalid".into(),
-                    "accountJwt requires workerUrl".into(),
-                ));
-            }
-        }
         // Not enrolled yet still reaches the cloud: joining an account and
         // recovering one are ceremonies run before this computer has an
         // enrollment, and nothing runs in the background until it has one.
-        if !self.enrollment_uses_cloud(true) {
-            return Ok(None);
-        }
-        let Some(base_url) = self.cloud_address() else {
+        let base_url = match requested {
+            Some(url) => Some(url.trim_end_matches('/').to_owned()),
+            None if self.enrollment_uses_cloud(true) => self.cloud_address(),
+            None => None,
+        };
+        let Some(base_url) = base_url else {
             return Ok(None);
         };
-        // The address is enough: routine calls mint short-lived worker tokens
-        // from the device key, so no account token is needed here.
+        // Bootstrap uses the person's sign-in. Routine calls mint short-lived
+        // Worker tokens from the device key and need no account token.
         Ok(Some(
             cloud::CloudTarget::new(
                 base_url,
-                String::new(),
+                params["accountJwt"].as_str().unwrap_or_default().to_owned(),
                 params["enableAttestation"].as_str().map(str::to_string),
             )
             .with_usage_observer(self.usage_observer())
@@ -323,10 +305,7 @@ impl EngramState {
         let requested = params["workerUrl"]
             .as_str()
             .filter(|_| cloud_address::REQUEST_OVERRIDE_ALLOWED);
-        if requested.is_some() || params["accountJwt"].as_str().is_some() {
-            return requested.is_some();
-        }
-        self.enrollment_uses_cloud(false) && self.cloud_address().is_some()
+        requested.is_some() || (self.enrollment_uses_cloud(false) && self.cloud_address().is_some())
     }
 
     /// Whether this computer's enrollment uses the cloud, read from the

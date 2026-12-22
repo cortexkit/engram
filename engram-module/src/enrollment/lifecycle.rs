@@ -237,7 +237,7 @@ impl EngramState {
         let (keep_generations, keep_days) = retention_policy_params(params)?;
         let target = self.cloud_target(params).ok_or((
             "cloud_unconfigured".into(),
-            "a cloud worker URL is required to set retention policy".into(),
+            "setting retention policy requires a cloud enrollment and address".into(),
         ))?;
         // The act is device-signed and sent under this device's worker token,
         // so no account JWT is needed.

@@ -222,9 +222,12 @@ fn daemon_recover_vault_vector_replaces_the_bootstrap_key_on_the_real_worker() {
     .unwrap();
 
     let fresh = Fresh::new();
-    let mut params = key_request(&url, &encoded);
-    params["accountJwt"] = json!(jwt);
+    fresh.state.settings.test_cloud_url(&url);
+    let params = super::built_in_cloud::release_params(json!({
+        "accountId": hex16(&ACCOUNT), "accountJwt": jwt, "derivedKey": encoded,
+    }));
     let reply = fresh.state.recover(&params).unwrap();
+    assert!(fresh.state.cloud_configured(&params));
     let chain =
         decode_verified_chain(&target.get_chain_with_account_jwt(&ACCOUNT, 0).unwrap()).unwrap();
     assert_eq!(chain.len(), 3);

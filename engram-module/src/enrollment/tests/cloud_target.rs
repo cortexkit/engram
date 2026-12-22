@@ -11,28 +11,44 @@ fn the_cloud_target_follows_the_enrollment_not_a_setting() {
     let (path, state) = ceremony_test_state();
     let _home = crate::session::TestDirectory(path);
     state.settings.test_cloud_url("https://worker.example/");
-    let target = || {
+    let target = |params: &serde_json::Value| {
         state
-            .cloud_target_for_publish(&json!({}))
+            .cloud_target_for_publish(params)
             .unwrap()
-            .map(|target| (target.base_url.clone(), target.jwt.clone()))
+            .map(|target| (target.base_url, target.jwt, target.attestation))
     };
-    let cloud = Some(("https://worker.example".to_owned(), String::new()));
+    let cloud = Some(("https://worker.example".to_owned(), String::new(), None));
+    let no_credentials = json!({});
+    let credentials =
+        json!({"accountJwt": "fresh-account-token", "enableAttestation": "attestation"});
+    let authorized = Some((
+        "https://worker.example".to_owned(),
+        "fresh-account-token".to_owned(),
+        Some("attestation".to_owned()),
+    ));
 
     assert_eq!(
-        target(),
+        target(&no_credentials),
         cloud,
         "a ceremony before enrollment needs the cloud"
     );
-    assert!(!state.cloud_configured(&json!({})));
+    assert_eq!(target(&credentials), authorized);
+    assert!(!state.cloud_configured(&no_credentials));
+    assert!(!state.cloud_configured(&credentials));
 
     enroll_local_only(&state);
     assert_eq!(
-        target(),
+        target(&no_credentials),
         None,
         "a local-only enrollment makes no cloud requests"
     );
-    assert!(!state.cloud_configured(&json!({})));
+    assert_eq!(target(&credentials), None);
+    assert!(!state.cloud_configured(&credentials));
+    let refusal = state.unenroll(&json!({
+        "confirmPhrase": "delete my local engram enrollment", "accountJwt": credentials["accountJwt"],
+    })).unwrap_err();
+    assert_eq!(refusal.0, "account_still_live");
+    assert!(!refusal.1.contains("fresh-account-token"));
     let status = state.status(&json!({}));
     assert_eq!(status["enrolled"], json!(true), "{status}");
     assert_eq!(state.health_report().2["cloudConfigured"], json!(false));
@@ -44,8 +60,14 @@ fn the_cloud_target_follows_the_enrollment_not_a_setting() {
         .unwrap()
         .mark_cloud_account(ks.account_id)
         .unwrap();
-    assert_eq!(target(), cloud, "a cloud enrollment uses the cloud address");
-    assert!(state.cloud_configured(&json!({})));
+    assert_eq!(target(&credentials), authorized);
+    assert_eq!(
+        target(&no_credentials),
+        cloud,
+        "a call without credentials does not reuse an account JWT"
+    );
+    assert!(state.cloud_configured(&no_credentials));
+    assert!(state.cloud_configured(&credentials));
     assert_eq!(state.health_report().2["cloudConfigured"], json!(true));
     assert_eq!(
         state
@@ -57,8 +79,10 @@ fn the_cloud_target_follows_the_enrollment_not_a_setting() {
 }
 
 #[test]
-fn account_jwt_is_supplied_per_call_with_worker_url() {
+#[cfg(debug_assertions)]
+fn a_development_request_can_override_the_cloud_address() {
     let state = EngramState::default();
+    state.settings.test_cloud_url("https://default.example");
     let target = state
         .cloud_target_for_publish(&json!({
             "workerUrl": "https://worker.example/", "accountJwt": "fresh-account-token"
@@ -67,11 +91,6 @@ fn account_jwt_is_supplied_per_call_with_worker_url() {
         .unwrap();
     assert_eq!(target.base_url, "https://worker.example");
     assert_eq!(target.jwt, "fresh-account-token");
-    let error = state
-        .cloud_target_for_publish(&json!({"accountJwt": "fresh-account-token"}))
-        .err()
-        .expect("accountJwt without workerUrl must refuse");
-    assert_eq!(error.0, "cloud_config_invalid");
 }
 
 #[test]

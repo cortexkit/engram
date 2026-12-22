@@ -94,7 +94,7 @@ without a vault recovery key retains the format-1 fallback for compatibility.
 A removed device cannot mint its own worker token. To erase that device's
 local enrollment without purging the live account, call `engram.unenroll`
 with `confirmPhrase:"delete my local engram enrollment"`, a fresh
-and `accountJwt`. Before
+`accountJwt`, and no `workerUrl`. Before
 confirmation Engram verifies matching account history, including that the
 device was enrolled and is no longer active. Without a usable sign-in or if
 the device is still active, the refusal is `account_still_live`. This proof is
@@ -289,6 +289,13 @@ to a different server than the caller named. Development builds accept
 `workerUrl` per request and take their default address from the
 `ENGRAM_DEV_CLOUD_URL` environment variable (empty means no cloud address);
 release builds compile both out.
+
+A request can carry an `accountJwt` without naming a `workerUrl`. Engram sends
+the token to its configured cloud address only for that call. The first
+`backup.run` after creating a cloud account needs that sign-in for the recovery
+copy upload and to write the account's first control record. Later backups use
+the enrolled device's worker token.
+An `accountJwt` does not enable cloud calls for a local-only enrollment.
 
 ## Restore replies and refusals
 

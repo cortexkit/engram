@@ -648,6 +648,13 @@ pub(crate) fn backup_test_fixture() -> (
 ) {
     let (path, state) = ceremony_test_state();
     state.enroll(&json!({"localOnly": true})).unwrap();
+    let (source, descriptor) = backup_test_source(&path);
+    (path, state, source, descriptor)
+}
+
+pub(crate) fn backup_test_source(
+    path: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let source = path.join("capture-source");
     std::fs::create_dir_all(source.join("tree")).unwrap();
     std::fs::write(source.join("tree/data.bin"), vec![0x5a; 96_000]).unwrap();
@@ -659,7 +666,7 @@ pub(crate) fn backup_test_fixture() -> (
             ]}"#,
     )
     .unwrap();
-    (path, state, source, descriptor)
+    (source, descriptor)
 }
 
 /// Legacy metering samples paired with the v3 register/sweep projection.

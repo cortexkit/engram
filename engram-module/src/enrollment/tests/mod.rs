@@ -1,4 +1,5 @@
 mod approval_retention;
+mod built_in_cloud;
 mod ceremonies;
 mod chain;
 mod cloud_target;

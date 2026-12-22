@@ -1003,7 +1003,11 @@ mod project_desktop_tests {
         let recover = json!({"workerUrl": "https://elsewhere.example", "accountJwt": "token"});
         let refusal = cloud_address_override_refusal(&recover, false).unwrap();
         assert_eq!(refusal["detail"], json!({"field": "workerUrl"}));
-        assert!(cloud_address_override_refusal(&json!({"generation": 1}), false).is_none());
+        assert!(cloud_address_override_refusal(&json!({"accountJwt": "token"}), false).is_none());
+        assert_eq!(
+            cloud_address_override_refusal(&recover, cloud_address::REQUEST_OVERRIDE_ALLOWED),
+            (!cfg!(debug_assertions)).then_some(refusal),
+        );
         assert_eq!(
             cloud_address::REQUEST_OVERRIDE_ALLOWED,
             cfg!(debug_assertions),

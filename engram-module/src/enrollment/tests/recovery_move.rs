@@ -492,7 +492,9 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
     };
     let b = Local::wrap(ceremony_test_state());
     let url = worker.base_url();
-    let params = json!({"workerUrl": url});
+    a.state.settings.test_cloud_url(&url);
+    b.state.settings.test_cloud_url(&url);
+    let params = json!({});
     let target_a = cloud::CloudTarget::new(url.clone(), String::new(), None);
     let target_b = cloud::CloudTarget::new(url.clone(), String::new(), None);
     let old = a.load();
@@ -589,20 +591,15 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
 
         // It keeps backing up with its existing enrollment.
         let capture = capture_source(&b.path);
-        b.state.backup_run_management(&capture).unwrap();
-        let generation = b
+        let staged = b.state.backup_run_management(&capture).unwrap();
+        let published = b
             .state
-            .store
-            .as_ref()
-            .unwrap()
-            .unpublished_generation(None)
-            .unwrap()
+            .backup_publish(&json!({"generation": staged["generation"]}))
             .unwrap();
-        b.state
-            .publish_generation(&json!({"workerUrl": url}), &generation)
-            .unwrap();
+        assert_eq!(published["published"], true);
 
-        let revoke = json!({"confirm": true, "workerUrl": url, "devicePseudonym": hex16(&refreshed.device_pseudonym)});
+        let revoke =
+            json!({"confirm": true, "devicePseudonym": hex16(&refreshed.device_pseudonym)});
         let vault = include_bytes!("recovery-derived-key-v1/success.json");
         enrollment::recovery_seal::with_test_reply(vault, || {
             let approval = crate::approval::prepare_call(&a.state, REVOKE_OP, &revoke).unwrap();
