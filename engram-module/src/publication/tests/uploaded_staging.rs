@@ -40,11 +40,9 @@ impl Fixture {
         let (database, _) = page_db_fixture(&path);
         std::fs::write(
             path.join("upload-catalog.json"),
-            format!(
-                r#"{{"schema_version":1,"module_id":"configs","entries":[
-                    {{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}},
-                    {{"entry_id":"configs/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}}]}}"#
-            ),
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"configs/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}]}"#,
         )
         .unwrap();
         drop(database);
