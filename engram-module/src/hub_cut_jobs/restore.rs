@@ -232,8 +232,12 @@ fn open_account<R: Read + Seek>(
     reader.open(OpenKey::AccountKeys(key))
 }
 
+/// Not a stream: the place in a restore's delays for the account's keys, which
+/// every stream needs.
+const KEYS: usize = usize::MAX;
+
 enum Credentials {
-    Account,
+    Account(Option<Box<Keystore>>),
     Password(Arc<TicketKey>),
 }
 
@@ -317,6 +321,11 @@ pub(super) async fn import(
     context: &ImportContext<'_, impl Fn(&Path) -> io::Result<u64>>,
 ) -> Result<()> {
     live(store, job.id)?;
+    let keystore = state
+        .keystore
+        .as_ref()
+        .ok_or_else(|| Stop::code("verify_failed"))?
+        .clone();
     let credentials = match link.ticket_fingerprint {
         Some(fingerprint) => Credentials::Password(
             state
@@ -324,13 +333,29 @@ pub(super) async fn import(
                 .bound_key(fingerprint, job.id)
                 .map_err(|error| Stop::code(error.code()))?,
         ),
-        None => Credentials::Account,
+        None => {
+            let retries = &context.guard.active.retries;
+            if !retries.lock().unwrap().due(job.id, KEYS) {
+                return Ok(());
+            }
+            let loading = keystore.clone();
+            match tokio::task::spawn_blocking(move || loading.load())
+                .await
+                .map_err(|error| Stop::defer("archive key task", error))?
+            {
+                Ok(keys) => {
+                    retries.lock().unwrap().progress(job.id, KEYS);
+                    Credentials::Account(keys.map(Box::new))
+                }
+                Err(error) if crate::state::keys_can_load_later(&error) => {
+                    let (_, detail) = crate::enrollment_load_failure(error);
+                    eprintln!("archive restore deferred: {detail}");
+                    return context.guard.defer_stream(job.id, KEYS);
+                }
+                Err(_) => return Err(Stop::code("verify_failed")),
+            }
+        }
     };
-    let keystore = state
-        .keystore
-        .as_ref()
-        .ok_or_else(|| Stop::code("verify_failed"))?
-        .clone();
     let ids = ImportIds {
         job_id: job.id,
         frame_id: link.archive_id,
@@ -342,10 +367,7 @@ pub(super) async fn import(
         let reader =
             ArchiveReader::read_header(&mut file, Some(ids.frame_id)).map_err(verify_failed)?;
         let mut opened = match &credentials {
-            Credentials::Account => {
-                let keys = keystore.load().map_err(verify_failed)?;
-                open_account(reader, keys.as_ref())
-            }
+            Credentials::Account(keys) => open_account(reader, keys.as_deref()),
             Credentials::Password(key) => reader.open(OpenKey::PasswordKey(&key.wrap_key)),
         }
         .map_err(verify_failed)?;

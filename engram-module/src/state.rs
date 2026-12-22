@@ -502,6 +502,15 @@ pub(crate) fn enrollment_load_failure(error: keystore::KeystoreError) -> (String
     keystore::vault_failure(&error).unwrap_or_else(|| keystore_unreadable(error))
 }
 
+/// Whether a later load can succeed without anyone deciding what the keys
+/// are. A vault that starts late, a locked one, and a file that can't be read
+/// right now all pass; keys that are gone or disagree with this enrollment
+/// don't.
+pub(crate) fn keys_can_load_later(error: &keystore::KeystoreError) -> bool {
+    use keystore::KeystoreError::{KeysMissing, Malformed, VaultConflict};
+    !matches!(error, KeysMissing | Malformed | VaultConflict(_))
+}
+
 impl EngramState {
     /// Called by a restore, export or verify while it holds the run slot, once
     /// it knows the generation it is about to read.

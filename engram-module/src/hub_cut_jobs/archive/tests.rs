@@ -1197,6 +1197,82 @@ async fn restart_without_the_admitting_backup_account_neither_recovers_nor_rewri
     }
 }
 
+/// The computer restarts while two archives are being written, one of them
+/// already complete on disk, and the vault that holds the keys starts later.
+#[tokio::test(start_paused = true)]
+async fn a_restart_before_the_vault_answers_loses_no_archive() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    call(&state, "cut.seal", &request(ID, &[], None)).unwrap();
+    call(&state, "cut.seal", &request(OTHER, &[], None)).unwrap();
+    interrupt_after_link(&state, &dir, ID);
+    drop(state);
+    let complete = Paths::new(&dir.0, ID).published;
+    let bytes = fs::read(&complete).unwrap();
+
+    let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.simulate_vault_outage();
+    recover_startup(&state, state.store.as_ref().unwrap(), &dir.0).unwrap();
+    let state = Arc::new(state);
+    let writer = {
+        let (state, path) = (Arc::clone(&state), dir.0.clone());
+        tokio::spawn(async move { run(&state, &path).await })
+    };
+    let archive =
+        |id| call(&state, "cut.status", &request(id, &[], None)).unwrap()["archive"].take();
+    tokio::time::sleep(super::super::Duration::from_secs(1200)).await;
+    for id in [ID, OTHER] {
+        assert_eq!(archive(id), json!({"state":"writing"}));
+    }
+    assert_eq!(fs::read(&complete).unwrap(), bytes);
+    assert_eq!(state.hub_cuts.archive_writer.attempts(), 2 * 12);
+
+    state.keystore.as_ref().unwrap().end_vault_outage();
+    tokio::time::sleep(super::super::Duration::from_secs(600)).await;
+    for id in [ID, OTHER] {
+        assert_eq!(archive(id), json!({"state":"written"}));
+    }
+    assert_eq!(fs::read(&complete).unwrap(), bytes);
+    writer.abort();
+}
+
+/// Waiting can't bring these keys back, so the archive says so at once.
+#[test]
+fn missing_or_conflicting_keys_still_fail_an_archive() {
+    let _kdf_slot = test_support::kdf();
+    for conflict in [false, true] {
+        let (dir, state) = setup();
+        let accounts = state.keystore.as_ref().unwrap();
+        accounts.enroll_for_test();
+        accounts.mark_cloud_account([0xaa; 16]).unwrap();
+        let params = request(ID, &[], None);
+        call(&state, "cut.seal", &params).unwrap();
+        interrupt_after_link(&state, &dir, ID);
+        drop(state);
+
+        let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
+        let accounts = state.keystore.as_ref().unwrap();
+        recover_startup(&state, state.store.as_ref().unwrap(), &dir.0).unwrap();
+        accounts.forget_cached_keys();
+        let vault = accounts.test_vault();
+        if conflict {
+            vault.set_item("keys", 9, b"not a keys item".to_vec());
+        } else {
+            vault.remove_item("keys");
+        }
+        run_next_recovery(&state, &dir, |_| panic!("no file can be written"));
+        assert_eq!(
+            call(&state, "cut.status", &params).unwrap()["archive"],
+            json!({"state":"failed","code":"verify_failed","detail":"read_back"})
+        );
+        assert!(!Paths::new(&dir.0, ID).published.exists());
+    }
+}
+
 /// The stream's early history is only in the cloud, and the cloud can't be
 /// read: here the vault that holds its key is down.
 #[tokio::test(start_paused = true)]

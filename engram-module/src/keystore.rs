@@ -747,6 +747,14 @@ impl KeystoreFile {
         ));
     }
 
+    /// The vault runs again, and the module's retry has just found out.
+    #[cfg(test)]
+    pub(crate) fn end_vault_outage(&self) {
+        self.test_vault().state().unreachable = None;
+        self.custody.retry.expire_cooldown();
+        assert!(self.retry_keys());
+    }
+
     /// Put `ks` back in the file in the shape a build from before the keys
     /// moved wrote, secrets included, with the vault emptied as on this
     /// build's first start, so the next load migrates it.

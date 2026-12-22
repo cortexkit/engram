@@ -424,6 +424,82 @@ async fn account_restore_resumes_at_the_archive_epoch_after_restart() {
     assert_archived_read(&reopened, B, LONGER, ARCHIVE);
 }
 
+/// A computer that has restored the first of two streams of an archive sealed
+/// with its account's keys.
+async fn half_restored_account_archive() -> (TestDirectory, EngramState, Value) {
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    let account_id = [0xaa; 16];
+    accounts.mark_cloud_account(account_id).unwrap();
+    let (epoch, bmk) = state
+        .enrollment_checked()
+        .unwrap()
+        .unwrap()
+        .write_key()
+        .unwrap();
+    let bytes = archive_bytes(
+        ARCHIVE,
+        SealProtection::AccountKeys(AccountKey {
+            account_id,
+            epoch,
+            master_key: &bmk,
+        }),
+    );
+    import_copy(&dir.0, ARCHIVE, &bytes, "account_keys");
+    let params = request(RESTORE, ARCHIVE, None);
+    call(&state, "cut.takeover", &params).unwrap();
+    import_first_stream(&state, &dir.0, &params).await;
+    (dir, state, params)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_restore_waits_for_the_vault_and_then_finishes() {
+    let _slot = test_support::kdf();
+    let (dir, state, params) = half_restored_account_archive().await;
+    let takeover = || call(&state, "cut.status", &params).unwrap()["takeover"].take();
+    let halfway = takeover();
+
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.simulate_vault_outage();
+    let mut tries = 0;
+    // The driver looks at a running restore once a second.
+    for _ in 0..1200 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let retries = &state.hub_cuts.importing.retries;
+        tries += u32::from(retries.lock().unwrap().due(RESTORE, KEYS));
+        drive(&state, &dir.0, u64::MAX).await;
+    }
+    assert_eq!(takeover(), halfway);
+    // After 1, 2, 4, 8, 16, 32, 64, 128, 256 and 512 seconds, then every
+    // five minutes.
+    assert_eq!(tries, 12);
+
+    accounts.end_vault_outage();
+    for _ in 0..600 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drive(&state, &dir.0, u64::MAX).await;
+    }
+    assert_eq!(takeover()["state"], "taken");
+    assert_archived_read(&state, A, PAYLOAD, ARCHIVE);
+    assert_archived_read(&state, B, LONGER, ARCHIVE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_restore_fails_when_the_keys_are_gone_for_good() {
+    let _slot = test_support::kdf();
+    let (dir, state, params) = half_restored_account_archive().await;
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.forget_cached_keys();
+    accounts.test_vault().remove_item("keys");
+    // The second stream waits a second after its first try.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drive(&state, &dir.0, u64::MAX).await;
+    let takeover = call(&state, "cut.status", &params).unwrap()["takeover"].take();
+    assert_eq!(takeover["state"], "failed");
+    assert_eq!(takeover["code"], "verify_failed");
+}
+
 #[test]
 fn pruned_cloud_prefix_can_be_archived_and_restored_real_worker() {
     use crate::hub_cut_jobs::tests::{folded_source, FoldedSource};

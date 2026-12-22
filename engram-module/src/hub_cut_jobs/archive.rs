@@ -67,7 +67,8 @@ pub(super) struct Writer {
     attempts: std::sync::atomic::AtomicUsize,
 }
 
-/// Archives whose history could not be read, each waiting out its own delay.
+/// Archives whose history or keys could not be read, each waiting out its own
+/// delay.
 #[derive(Default)]
 struct Deferred {
     work: BTreeMap<Id, Work>,
@@ -406,8 +407,16 @@ fn archive_enrollment(
     step: &'static str,
 ) -> Result<Keystore, Failure> {
     state
-        .enrollment_checked()
-        .map_err(|_| Failure::Verify(step))?
+        .keystore
+        .as_ref()
+        .map_or(Ok(None), |keystore| keystore.load())
+        .map_err(|error| {
+            if crate::state::keys_can_load_later(&error) {
+                Failure::Retry(crate::enrollment_load_failure(error).1)
+            } else {
+                Failure::Verify(step)
+            }
+        })?
         .filter(|ks| ks.is_cloud_enrollment() && ks.account_id == account_id)
         .ok_or(Failure::Interrupted(Some("account")))
 }
@@ -447,7 +456,7 @@ impl Failure {
             Self::Verify(step) => ("verify_failed", Some(step)),
             Self::Interrupted(detail) => ("interrupted", detail),
             Self::Source(code) => (code, None),
-            Self::Retry(_) => unreachable!("retryable reads do not fail the archive"),
+            Self::Retry(_) => unreachable!("a read that can succeed later fails no archive"),
         }
     }
 }
@@ -691,9 +700,10 @@ impl Attempt {
         } else {
             Ok(())
         };
+        // A complete file that couldn't be checked yet stays for the next try.
         // After a lost race the ID may already belong to an import. Never
         // remove that owner's file, even if this job published the same name.
-        if self.published && !finished {
+        if self.published && !finished && !matches!(self.result, Err(Failure::Retry(_))) {
             cleanup::unlink_unowned(store, self.id, &self.paths.published)?;
         }
         Ok(temp?)
@@ -777,7 +787,7 @@ async fn run_work(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>, work: Work)
         return false;
     };
     let retry = if let Err(Failure::Retry(message)) = &attempt.result {
-        eprintln!("archive source read deferred: {message}");
+        eprintln!("archive deferred: {message}");
         true
     } else {
         false
