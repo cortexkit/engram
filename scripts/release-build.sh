@@ -67,7 +67,6 @@ remap . /engram
 # rustc uses the last matching prefix, and the output folder is often inside the checkout.
 remap "$target_dir" /target
 
-# --quiet, because cargo's progress lines print the checkout's full path.
 # aws-lc-sys renames its own C source paths everywhere except on Windows, where
 # they would name the build user. Microsoft's compiler cuts a prefix off with
 # -d1trimfile. ARM64 uses clang-cl, and there the crate passes short (8.3) paths.
@@ -85,6 +84,7 @@ if [[ "$binary" == *.exe ]]; then
 fi
 
 printf 'building ck-engram at %s for %s\n' "$revision" "$cargo_target"
+# --quiet, because cargo's progress lines print the checkout's full path.
 # Git Bash would rewrite the new folder names, such as /cargo, into Windows paths.
 CARGO_TARGET_DIR=$target_dir MSYS2_ARG_CONV_EXCL='*' cargo "${build[@]}" --quiet --locked --release --target "$cargo_target" \
     --config "target.$rust_target.rustflags=[${remap_flags%,}]" -p engram-module --bin ck-engram
