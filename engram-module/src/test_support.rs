@@ -2373,6 +2373,7 @@ pub(crate) fn ceremony_test_state_at(
             offsets_watches: Default::default(),
             session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),
+            journal_summaries: Default::default(),
             repo_piece_decode_count: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),
             readiness_refusal: Default::default(),

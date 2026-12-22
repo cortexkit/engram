@@ -382,6 +382,9 @@ pub(crate) struct EngramState {
     /// unchanged instead of reopening the manifest root and index pieces on
     /// every call.
     pub(crate) repo_listing_cache: std::sync::Mutex<Option<RepoListingCache>>,
+    /// The values `backup.status` shows from the latest and the published
+    /// generation's staging journals.
+    pub(crate) journal_summaries: JournalSummaries,
     /// Counts repo listing recomputations from the manifest and pieces.
     /// Test-only: two status calls on one generation must not increment the
     /// counter a second time, while a new generation must.
@@ -442,6 +445,7 @@ impl Default for EngramState {
             offsets_watches: Default::default(),
             session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),
+            journal_summaries: Default::default(),
             repo_piece_decode_count: std::sync::atomic::AtomicUsize::new(0),
             readiness_refusal: Default::default(),
             catalog_write_error: None,

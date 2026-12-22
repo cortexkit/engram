@@ -19,6 +19,11 @@ fn status_reads_each_distinct_generation_journal_once() {
         TEST_JOURNAL_RESUME_COUNT.with(std::cell::Cell::get) - before
     };
     assert_eq!(count_status_reads(published.device_seq), 2);
+    assert_eq!(
+        count_status_reads(published.device_seq),
+        0,
+        "a repeated status needs neither journal again"
+    );
 
     store
         .complete_publication(
@@ -31,10 +36,85 @@ fn status_reads_each_distinct_generation_journal_once() {
         .unwrap();
     assert_eq!(
         count_status_reads(latest.device_seq),
+        0,
+        "publishing a generation does not change its journal"
+    );
+    *state.journal_summaries.0.lock().unwrap() = Vec::new();
+    assert_eq!(
+        count_status_reads(latest.device_seq),
         1,
         "when the two views describe the same generation they need only one read"
     );
 
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The same generation number staged again has another publication id, and a
+/// journal can be replaced in place. Both must be read, as must one that failed.
+#[test]
+fn status_never_answers_for_a_restaged_generation_from_the_old_journal() {
+    let _kdf_slot = kdf();
+    let (path, state, row) = staged_local_publication();
+    let ks = state.enrollment().unwrap();
+    let bmk = ks.bmk_for_epoch(row.key_epoch).unwrap();
+    let (original, _) = state.resume_generation_journal(&row, &ks).unwrap();
+    let stage = |pub_id: [u8; 16], page_count: u32| {
+        let dir = path.join("staging").join(hex16(&pub_id));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The journal can only be committed beside the objects it names.
+        for file in std::fs::read_dir(path.join("staging").join(hex16(&row.pub_id))).unwrap() {
+            let file = file.unwrap();
+            let copy = dir.join(file.file_name());
+            if file.file_name() != "journal.bin" && !copy.exists() {
+                std::fs::copy(file.path(), copy).unwrap();
+            }
+        }
+        let mut journal = original.clone();
+        journal.page_db.insert(
+            "configs/database".into(),
+            serde_json::from_value(json!({"page_count": page_count, "seq": 0, "is_base": true}))
+                .unwrap(),
+        );
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: row.key_epoch,
+            dir,
+        };
+        let mut id = page_count as u8;
+        let mut mint = || {
+            id += 1;
+            [id; 16]
+        };
+        staging.write_journal(&journal, &mut mint, &[]).unwrap();
+    };
+    let shown = || {
+        let status = state.status(&json!({}));
+        status["pageDbFragmentation"]["entries"][0]["pageCount"].clone()
+    };
+    stage(row.pub_id, 11);
+    assert_eq!(shown(), 11);
+    assert_eq!(shown(), 11);
+
+    let restaged = [0x7c; 16];
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    db.execute(
+        "UPDATE generations SET pub_id=?1 WHERE device_seq=?2",
+        rusqlite::params![restaged, i64::try_from(row.device_seq).unwrap()],
+    )
+    .unwrap();
+    // Nothing is staged under the new id yet. The failure must not stick.
+    assert_eq!(shown(), serde_json::Value::Null);
+    stage(restaged, 22);
+    assert_eq!(shown(), 22);
+    stage(restaged, 333);
+    assert_eq!(shown(), 333);
+
+    drop(db);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

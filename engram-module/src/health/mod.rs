@@ -1,6 +1,8 @@
+pub(crate) mod journal_summary;
 pub(crate) mod repos;
 pub(crate) mod status;
 
+pub(crate) use journal_summary::*;
 pub(crate) use repos::*;
 pub(crate) use status::*;
 

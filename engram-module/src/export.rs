@@ -1337,6 +1337,7 @@ mod transport_tests {
             offsets_watches: Default::default(),
             session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),
+            journal_summaries: Default::default(),
             repo_piece_decode_count: Default::default(),
             readiness_refusal: Default::default(),
             catalog_write_error: None,

@@ -611,10 +611,10 @@ impl EngramState {
         ) {
             (Some(row), Some(kf), Some(ks)) => match ks.bmk_for_epoch(row.key_epoch) {
                 Some(_) => {
-                    let read = self.resume_generation_journal(row, ks);
+                    let read = self.journal_summary(row, ks);
                     let fragmentation = match &read {
-                        Ok((journal, sizes)) => {
-                            last_journal_sizes = Some(*sizes);
+                        Ok(journal) => {
+                            last_journal_sizes = Some(journal.sizes);
                             json!({
                                 "state": "observed",
                                 "generation": row.device_seq,
@@ -643,8 +643,8 @@ impl EngramState {
                             "error": format!("latest staging journal is unavailable: {error:?}"),
                         }),
                     };
-                    // Keep the decoded journal only if the published view can
-                    // use it too; distinct generations can each have a large journal.
+                    // The published view may show the same generation. Hand it
+                    // this read, so an unreadable journal is not tried twice.
                     if newest_published.as_ref().is_some_and(|published| {
                         published.device_seq == row.device_seq && published.pub_id == row.pub_id
                     }) {
@@ -664,17 +664,17 @@ impl EngramState {
         // not the latest capture's prospective map or fragmentation counters.
         let page_db_version_ages = match (newest_published.as_ref(), enrollment.as_ref(), store) {
             (Some(row), Some(ks), Some(store)) => {
-                match shared_journal.unwrap_or_else(|| self.resume_generation_journal(row, ks)) {
-                    Ok((journal, _)) => {
+                match shared_journal.unwrap_or_else(|| self.journal_summary(row, ks)) {
+                    Ok(journal) => {
                         let now = page_db_capture_time_ms();
-                        let entries = page_db_head_deaths(&journal)
-                            .entries
-                            .into_iter()
+                        let entries = journal
+                            .page_map_entries
+                            .iter()
                             .map(|entry_id| {
                                 let age = status_read(
                                     &mut read_errors,
                                     "page-db death times",
-                                    store.page_db_death_times(&entry_id),
+                                    store.page_db_death_times(entry_id),
                                 )
                                 .and_then(|times| times.values().min().copied())
                                 .and_then(|death| now.checked_sub(death))
