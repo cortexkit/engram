@@ -181,6 +181,13 @@ pub(crate) async fn put_object_v3(
         Ok(object.size() == length && metadata.iter().all(|(k, v)| stored.get(k) == Some(v)))
     };
     let response = async {
+        // Keep this HEAD before the PUT, although the conditional PUT alone
+        // already refuses to overwrite an object. In production, a conditional
+        // PUT onto a stored object of about 1.8 MB threw "Network connection
+        // lost" on every attempt, so a resumed backup could never re-send what
+        // it had already uploaded. The local runtime does not reproduce that.
+        // `resent_stored_object_is_answered_without_writing_r2_again` in
+        // tests/real_worker_e2e.rs checks that a re-send never reaches the PUT.
         operations.r2_class_b_ops += 1;
         match objects.head(&path.r2_key).await? {
             Some(object) if matching(&object)? => {}
