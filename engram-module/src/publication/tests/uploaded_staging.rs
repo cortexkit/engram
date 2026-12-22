@@ -131,7 +131,7 @@ impl Fixture {
     fn run_startup_pass(&self) {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(delete_uploaded_staging_at_startup(Arc::clone(&self.state)));
+            .block_on(free_disk_at_startup(Arc::clone(&self.state)));
     }
 }
 

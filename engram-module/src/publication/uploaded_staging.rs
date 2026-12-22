@@ -154,8 +154,9 @@ impl EngramState {
 /// Finish what an interrupted deletion left, and clean the directory an older
 /// build kept whole. Runs after startup, in short claims of the run guard: a
 /// large backup has tens of thousands of files, and neither the start nor a
-/// person's request should wait for them.
-pub(crate) async fn delete_uploaded_staging_at_startup(state: Arc<EngramState>) {
+/// person's request should wait for them. Then drop page maps cached for
+/// databases that are no longer backed up.
+pub(crate) async fn free_disk_at_startup(state: Arc<EngramState>) {
     let listing = Arc::clone(&state);
     let Ok(found) =
         tokio::task::spawn_blocking(move || listing.uploaded_objects_in_staging()).await
@@ -174,6 +175,18 @@ pub(crate) async fn delete_uploaded_staging_at_startup(state: Arc<EngramState>) 
             }
             tokio::time::sleep(BATCH_PAUSE).await;
         }
+    }
+    // The walk over every module's catalog runs before the claim, so a start
+    // with nothing to delete never makes another run wait.
+    let listing = Arc::clone(&state);
+    let unused = tokio::task::spawn_blocking(move || listing.unused_page_maps()).await;
+    if unused.is_ok_and(|unused| !unused.is_empty()) {
+        once_idle(&state, |state| {
+            let _guard = RunGuard::acquire(state, RunKind::GarbageCollection).map_err(|_| ())?;
+            state.delete_unused_page_maps();
+            Ok(())
+        })
+        .await;
     }
 }
 

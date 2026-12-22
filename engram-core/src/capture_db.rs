@@ -2747,6 +2747,41 @@ impl PageMapCache<'_> {
         ))
     }
 
+    /// The cache files in `dir`, maps and outcome records alike, that belong to
+    /// no entry in `used`. Files are named by a hash of the entry id, so a stale
+    /// one can only be recognised by comparing it with every id still in use.
+    /// Anything not named like a cache file is left out.
+    pub fn unused_files<'e>(
+        dir: &Path,
+        used: impl IntoIterator<Item = &'e str>,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        let used: HashSet<String> = used.into_iter().map(page_map_cache_file_stem).collect();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut unused = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|name| {
+                name.strip_suffix(".pagemap")
+                    .or_else(|| name.strip_suffix(".outcome.json"))
+            }) else {
+                continue;
+            };
+            let is_stem = stem.len() == 32
+                && stem
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+            if is_stem && !used.contains(stem) && entry.file_type()?.is_file() {
+                unused.push(entry.path());
+            }
+        }
+        Ok(unused)
+    }
+
     /// The last recorded write outcome for `entry_id` in the cache directory
     /// `dir`, or `None` if no write was ever attempted there. Needs no key:
     /// the record holds no map content.

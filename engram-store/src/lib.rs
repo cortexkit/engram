@@ -3917,6 +3917,19 @@ impl EngramStore {
         }).map_err(Into::into)
     }
 
+    /// The newest published generations that covered every module, newest
+    /// first. A partial one names only what it was asked to back up.
+    pub fn newest_published_full_generations(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<GenerationRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!("SELECT {GENERATION_COLUMNS} FROM generations WHERE published=1 AND full_backup=1 ORDER BY device_seq DESC LIMIT ?1"))?;
+            let rows = stmt.query_map(params![limit], decode_generation)?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).map_err(Into::into)
+    }
+
     /// Return publication IDs whose staging directories are still reachable
     /// from the ledger. Boot cleanup uses this membership evidence without
     /// decoding optional accounting fields or serialized generation metadata.

@@ -955,3 +955,81 @@ fn a_pagedb_capture_refuses_when_the_head_map_cannot_be_materialised() {
     drop(state);
     let _ = std::fs::remove_dir_all(data_home);
 }
+
+/// The names of the two cache files of one entry.
+fn cache_files(entry_id: &str) -> [String; 2] {
+    let stem = hex16(
+        &blake3::hash(entry_id.as_bytes()).as_bytes()[..16]
+            .try_into()
+            .unwrap(),
+    );
+    [format!("{stem}.pagemap"), format!("{stem}.outcome.json")]
+}
+
+fn file_names(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+#[test]
+fn page_map_cache_drops_only_databases_no_backup_and_no_catalog_names() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let full_backup = |entries: &[&str]| {
+        for module in ["alpha", "gone", "later"] {
+            let _ = std::fs::remove_dir_all(data_home.join(module));
+        }
+        for entry in entries {
+            write_fleet_module(&data_home, entry.split('/').next().unwrap(), entry, 1);
+        }
+        let run = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let seq = run["generation"].as_u64().unwrap();
+        let store = state.store.as_ref().unwrap();
+        store.complete_publication(seq, 0, 0, 1, [1; 16]).unwrap();
+        assert!(store.generation(Some(seq)).unwrap().unwrap().full_backup);
+    };
+    let cache = data_home.join("engram").join(PAGE_MAP_CACHE_DIR);
+    std::fs::create_dir_all(&cache).unwrap();
+    let foreign = ["notes.pagemap", "0123.outcome.json", "README"].map(String::from);
+    let mut expected = std::collections::BTreeSet::from(foreign);
+    for entry in ["alpha/db", "gone/db", "later/db"] {
+        expected.extend(cache_files(entry));
+    }
+    for name in &expected {
+        std::fs::write(cache.join(name), b"cached").unwrap();
+    }
+    let pruned = || {
+        state.delete_unused_page_maps();
+        file_names(&cache)
+    };
+
+    full_backup(&["alpha/db", "gone/db"]);
+    assert_eq!(pruned(), expected, "one full backup decides nothing");
+    full_backup(&["alpha/db"]);
+    write_fleet_module(&data_home, "later", "later/db", 1);
+    assert_eq!(
+        pruned(),
+        expected,
+        "one of the last two backups has gone/db"
+    );
+    std::fs::remove_dir_all(data_home.join("later")).unwrap();
+    full_backup(&["alpha/db"]);
+
+    // No backup has later/db yet, but its catalog is there.
+    write_fleet_module(&data_home, "later", "later/db", 1);
+    // An unreadable catalog could name any database.
+    write_fleet_descriptor(&data_home, "gone", "{");
+    assert_eq!(pruned(), expected, "discovery was incomplete");
+    std::fs::remove_dir_all(data_home.join("gone")).unwrap();
+
+    for file in cache_files("gone/db") {
+        expected.remove(&file);
+    }
+    assert_eq!(pruned(), expected);
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}

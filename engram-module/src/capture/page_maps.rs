@@ -352,6 +352,94 @@ pub(crate) fn refresh_page_map_cache_after_landing(
     }
 }
 
+/// How many full backups in a row must lack a database before its cached map
+/// goes. One night's backup can miss a module that is only being reinstalled.
+const FULL_BACKUPS_WITHOUT_ENTRY: usize = 2;
+
+impl EngramState {
+    /// Cache files of databases that are backed up no more: absent from the
+    /// newest full backups and from every catalog on this computer. Whatever
+    /// can't be read in full yields nothing, because an entry it might name
+    /// would look unused.
+    pub(crate) fn unused_page_maps(&self) -> Vec<std::path::PathBuf> {
+        let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
+            return Vec::new();
+        };
+        let cache_dir = kf.data_dir().join(PAGE_MAP_CACHE_DIR);
+        if !cache_dir.is_dir() {
+            return Vec::new();
+        }
+        let backups = match store
+            .newest_published_full_generations(FULL_BACKUPS_WITHOUT_ENTRY as u32)
+        {
+            Ok(backups) => backups,
+            Err(error) => {
+                eprintln!("engram: page-map cache not pruned: the ledger is unreadable: {error}");
+                return Vec::new();
+            }
+        };
+        if backups.len() < FULL_BACKUPS_WITHOUT_ENTRY {
+            return Vec::new();
+        }
+        let mut used = std::collections::BTreeSet::new();
+        for backup in backups {
+            // Rows from older builds don't record their entries.
+            let Some(entries) = backup.generation_closure_entries else {
+                return Vec::new();
+            };
+            used.extend(entries.into_keys());
+        }
+        let Some(data_home) = kf.data_dir().parent().map(Path::to_path_buf) else {
+            return Vec::new();
+        };
+        let discovery = fleet::discover(&data_home);
+        if let Some(error) = discovery.error {
+            eprintln!("engram: page-map cache not pruned: module discovery failed: {error}");
+            return Vec::new();
+        }
+        for module in discovery.modules {
+            match module {
+                fleet::ModuleCatalog::Enrolled { plan, .. } => {
+                    used.extend(plan.include.into_iter().map(|entry| entry.entry_id));
+                }
+                fleet::ModuleCatalog::Invalid { module_id, error } => {
+                    eprintln!(
+                        "engram: page-map cache not pruned: the catalog of {module_id} is \
+                         unreadable: {error}"
+                    );
+                    return Vec::new();
+                }
+                fleet::ModuleCatalog::NotEnrolled { .. }
+                | fleet::ModuleCatalog::SkippedCopy { .. } => {}
+            }
+        }
+        engram_core::capture_db::PageMapCache::unused_files(
+            &cache_dir,
+            used.iter().map(String::as_str),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("engram: page-map cache not pruned: listing it failed: {error}");
+            Vec::new()
+        })
+    }
+
+    /// Delete the cached maps nothing will patch against again. The caller holds
+    /// the run guard, so no capture is using the cache. A map deleted by mistake
+    /// costs a rebuild from the map objects.
+    pub(crate) fn delete_unused_page_maps(&self) {
+        for file in self.unused_page_maps() {
+            match std::fs::remove_file(&file) {
+                Ok(()) => eprintln!("engram: removed unused page-map cache {}", file.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!(
+                    "engram: unused page-map cache {} not removed: {error}",
+                    file.display()
+                ),
+            }
+        }
+    }
+}
+
 /// Warm filetree member rows for a local-only device from its newest local
 /// generation's manifest, read from local staging.
 ///

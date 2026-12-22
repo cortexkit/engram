@@ -496,7 +496,7 @@ where
                         // shares the run guard with manual runs.
                         if allow_work {
                             background_tasks.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(publication::uploaded_staging::delete_uploaded_staging_at_startup(Arc::clone(&state))));
+                            background_tasks.push(tokio::spawn(publication::uploaded_staging::free_disk_at_startup(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(enrollment::recovery_renewal::run(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(backup_join::run(Arc::clone(&state))));

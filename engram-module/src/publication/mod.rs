@@ -1258,6 +1258,7 @@ impl EngramState {
         // Every publisher holds the run guard, so nothing is reading these
         // files. A predecessor kept above loses its data objects here too.
         self.delete_uploaded_staging();
+        self.delete_unused_page_maps();
 
         // Post-publish hygiene (Bug 1): every OTHER unpublished generation is
         // re-evaluated against the new head. Captures and publishes are
