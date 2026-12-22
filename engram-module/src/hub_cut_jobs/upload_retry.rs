@@ -13,8 +13,9 @@ struct Retry {
     due: Instant,
 }
 
-/// How long each interrupted upload waits before its next attempt. Every cut
-/// has its own delay, so one that stays blocked never holds back another.
+/// How long each interrupted upload or archive waits before its next attempt.
+/// Every cut has its own delay, so one that stays blocked never holds back
+/// another.
 #[derive(Default)]
 pub(super) struct UploadRetries {
     waiting: BTreeMap<[u8; 16], Retry>,

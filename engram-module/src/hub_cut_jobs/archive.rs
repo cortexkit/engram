@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File},
     io::{self, Seek},
     path::{Path, PathBuf},
@@ -27,7 +27,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use super::{door_store, handoff, manifest_items, source_row, DoorResult, STEP_UNAVAILABLE};
+use super::{
+    door_store, handoff, manifest_items, source_row, upload_retry::UploadRetries, wait_at_most,
+    DoorResult, STEP_UNAVAILABLE,
+};
 use crate::{
     archive::{
         archive_seal_account,
@@ -47,15 +50,60 @@ enum Work {
     Resume(Id),
 }
 
+impl Work {
+    fn id(self) -> Id {
+        match self {
+            Self::Write(id) | Self::Resume(id) => id,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Writer {
     ready: Mutex<VecDeque<Work>>,
+    deferred: Mutex<Deferred>,
     wake: Notify,
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+/// Archives whose history could not be read, each waiting out its own delay.
+#[derive(Default)]
+struct Deferred {
+    work: BTreeMap<Id, Work>,
+    retries: UploadRetries,
+}
+
+impl Deferred {
+    fn take_due(&mut self) -> Option<Work> {
+        self.retries
+            .begin_pass(&self.work.keys().copied().collect());
+        let id = *self.work.keys().find(|id| self.retries.due(**id))?;
+        self.work.remove(&id)
+    }
 }
 
 impl Writer {
+    #[cfg(test)]
+    fn attempts(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn enqueue(&self, work: Work) {
         self.ready.lock().unwrap().push_back(work);
+        self.wake.notify_one();
+    }
+
+    fn defer(&self, work: Work) {
+        let mut deferred = self.deferred.lock().unwrap();
+        deferred.retries.defer(work.id());
+        deferred.work.insert(work.id(), work);
+    }
+
+    /// Someone asked for this archive again: try it without waiting out the
+    /// delay an earlier failure set.
+    fn retry_now(&self, id: Id) {
+        self.deferred.lock().unwrap().retries.retry_now(id);
         self.wake.notify_one();
     }
 
@@ -64,7 +112,17 @@ impl Writer {
             if let Some(work) = self.ready.lock().unwrap().pop_front() {
                 return work;
             }
-            self.wake.notified().await;
+            let delay = {
+                let mut deferred = self.deferred.lock().unwrap();
+                if let Some(work) = deferred.take_due() {
+                    return work;
+                }
+                deferred.retries.until_next()
+            };
+            match delay {
+                Some(delay) => wait_at_most(&self.wake, delay).await,
+                None => self.wake.notified().await,
+            }
         }
     }
 }
@@ -129,6 +187,7 @@ pub(crate) fn seal(
                     .map_err(door_store)?
                 {
                     cut_ops::row(outcome)?;
+                    state.hub_cuts.archive_writer.retry_now(id);
                     return Ok(cancelled_floors);
                 }
             }
@@ -455,9 +514,7 @@ impl Attempt {
         work: Work,
         hooks: WriteHooks<impl FnOnce(&File) -> io::Result<()>, impl FnOnce(&Path)>,
     ) -> Result<Option<Self>, EngramStoreError> {
-        let id = match work {
-            Work::Write(id) | Work::Resume(id) => id,
-        };
+        let id = work.id();
         let Some(source) = store.writing_archive_source(id)? else {
             return Ok(None);
         };
@@ -681,13 +738,18 @@ pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
     loop {
         let work = state.hub_cuts.archive_writer.next().await;
         if run_work(state, &data_dir, work).await {
-            tokio::time::sleep(super::ACTIVE_POLL).await;
-            state.hub_cuts.archive_writer.enqueue(work);
+            state.hub_cuts.archive_writer.defer(work);
         }
     }
 }
 
 async fn run_work(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>, work: Work) -> bool {
+    #[cfg(test)]
+    state
+        .hub_cuts
+        .archive_writer
+        .attempts
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let attempt = loop {
         let state = Arc::clone(state);
         let data_dir = Arc::clone(data_dir);

@@ -1196,3 +1196,85 @@ async fn restart_without_the_admitting_backup_account_neither_recovers_nor_rewri
         }
     }
 }
+
+/// The stream's early history is only in the cloud, and the cloud can't be
+/// read: here the vault that holds its key is down.
+#[tokio::test(start_paused = true)]
+async fn an_archive_whose_history_cannot_be_read_waits_longer_after_each_try() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let state = Arc::new(state);
+    let store = state.store.as_ref().unwrap();
+    let blocked = super::super::tests::append(store, "reserved:prefrontal", BYTES);
+    let session = blocked.session_ref;
+    let ticket = issue(&state, Purpose::Archive);
+    let wanted = request(ID, &[blocked], Some(&ticket));
+    call(&state, "cut.seal", &wanted).unwrap();
+    // The record was uploaded and then removed from this computer. The
+    // watermark says that the cloud holds it.
+    let sql = Connection::open(dir.0.join("store.db")).unwrap();
+    sql.execute("DELETE FROM session_wal_records", []).unwrap();
+    sql.execute(
+        "INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash)
+         VALUES(?1,2,2,1,?2)",
+        params![session, [0u8; 32]],
+    )
+    .unwrap();
+    drop(sql);
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    accounts.simulate_vault_outage();
+
+    let writer = {
+        let (state, path) = (Arc::clone(&state), dir.0.clone());
+        tokio::spawn(async move { run(&state, &path).await })
+    };
+    let attempts = |state: &EngramState| state.hub_cuts.archive_writer.attempts();
+    // Tries after 0, 1, 3, 7, 15, 31, 63, 127, 255 and 511 seconds, then every
+    // five minutes: 811 and 1111.
+    tokio::time::sleep(super::super::Duration::from_secs(1200)).await;
+    assert_eq!(attempts(&state), 12);
+    assert_eq!(
+        call(&state, "cut.status", &wanted).unwrap()["archive"]["state"],
+        "writing"
+    );
+
+    // Another archive does not wait for the blocked one. A normal request
+    // needs the vault, which is down, so this one is sealed in the store.
+    let ticket = issue(&state, Purpose::Archive);
+    let ticket_fingerprint = tickets::fingerprint(ticket.as_str().unwrap()).unwrap();
+    let sealed = ArchiveSealRequest {
+        protection: ArchiveSealProtection::Password { ticket_fingerprint },
+        label_json: &label().to_string(),
+        created_at: 1,
+    };
+    state
+        .archive_tickets
+        .admit(ticket_fingerprint, Purpose::Archive, OTHER, |_| {
+            store
+                .seal_archive_session_cut(OTHER, &[], ARCHIVE_NO_SENDING_BOX, &sealed)
+                .map(drop)
+                .map_err(|_| Refusal::Unavailable)
+        })
+        .unwrap();
+    state.hub_cuts.archive_writer.enqueue(Work::Write(OTHER));
+    tokio::time::sleep(super::super::Duration::from_secs(1)).await;
+    assert_eq!(status(store, OTHER).unwrap()["archive"]["state"], "written");
+    assert_eq!(attempts(&state), 13);
+
+    // Asking for the blocked one again tries it at once.
+    call(&state, "cut.seal", &wanted).unwrap();
+    tokio::time::sleep(super::super::Duration::from_millis(500)).await;
+    assert_eq!(attempts(&state), 14);
+
+    // An abort takes effect at once, and the delay is forgotten with it.
+    call(&state, "cut.abort", &wanted).unwrap();
+    assert_eq!(
+        call(&state, "cut.status", &wanted).unwrap()["state"],
+        "aborted"
+    );
+    tokio::time::sleep(super::super::Duration::from_secs(3600)).await;
+    assert_eq!(attempts(&state), 15, "one last look finds nothing to write");
+    writer.abort();
+}
