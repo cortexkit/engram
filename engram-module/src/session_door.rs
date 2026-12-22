@@ -188,8 +188,8 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_not_published",
         methods: &[READ],
-        meaning: "The hub cut is unknown on this computer or is not readable. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut.",
-        next: RefusalNext::Stop,
+        meaning: "This computer has no record of the cut yet, or the source is still preparing it. Retry within the caller's own limit; the door cannot tell an unknown cut from one that has not arrived.",
+        next: RefusalNext::Retry,
     },
     RetentionRefusal {
         code: "cut_import_pending",
@@ -200,7 +200,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_takeover_closed",
         methods: &[READ],
-        meaning: "The receiver's takeover failed permanently before importing this stream; do not retry this cut.",
+        meaning: "The cut is closed on this computer: the takeover failed for good, or the cut was aborted or released; do not retry this cut.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -3454,7 +3454,11 @@ mod tests {
                 row.next,
                 if matches!(
                     row.code,
-                    "unavailable" | "lease_acquiring" | "lease_unavailable" | "cut_import_pending"
+                    "unavailable"
+                        | "lease_acquiring"
+                        | "lease_unavailable"
+                        | "cut_not_published"
+                        | "cut_import_pending"
                 ) {
                     RefusalNext::Retry
                 } else {

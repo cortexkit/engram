@@ -247,13 +247,26 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
 }
 
 pub(crate) fn sealed_source(store: &EngramStore, id: [u8; 16]) -> DoorResult<HubSourceCut> {
+    // cut.read still reports closed source cuts as not published.
+    sealed_source_with_closed_refusal(store, id, "cut_not_published")
+}
+
+fn sealed_source_with_closed_refusal(
+    store: &EngramStore,
+    id: [u8; 16],
+    closed_refusal: &str,
+) -> DoorResult<HubSourceCut> {
     let cut = store
         .hub_source_cut(id)
         .map_err(door_store)?
         .ok_or_else(|| json!({"error":"not_found"}))?;
-    if cut.row.state != CutState::Published
+    if cut.row.state == CutState::Aborted
         || cut.row.abort_requested
         || cut.release_outcome.is_some()
+    {
+        return Err(json!({"error":closed_refusal}));
+    }
+    if cut.row.state != CutState::Published
         || cut.manifest_sha256.is_none()
         || cut.sealed_key.is_none()
     {
@@ -271,7 +284,7 @@ pub(crate) fn read_source(
     from: u64,
     limit: usize,
 ) -> DoorResult<Value> {
-    let cut = sealed_source(store, id)?;
+    let cut = sealed_source_with_closed_refusal(store, id, "cut_takeover_closed")?;
     let items = cut::decode_items(&cut.row.items).map_err(|_| json!({"error":"unavailable"}))?;
     let item = items
         .iter()

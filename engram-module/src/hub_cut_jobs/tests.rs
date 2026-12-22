@@ -403,7 +403,10 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
         before_cleanup[7],
         Ok(json!({"state":"aborted","handoff":{"state":"not_started"},"cancelledFloors":[]}))
     );
-    assert_eq!(before_cleanup[8], Err(json!({"error":"cut_not_published"})));
+    assert_eq!(
+        before_cleanup[8],
+        Err(json!({"error":"cut_takeover_closed"}))
+    );
     drop(state);
 
     let restarted = EngramState {

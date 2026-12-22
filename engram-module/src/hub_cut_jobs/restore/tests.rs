@@ -240,14 +240,19 @@ async fn write_source(state: &Arc<EngramState>, dir: &Path) -> Value {
     params
 }
 
-fn read(state: &EngramState, cut_id: Id, stream: &str) -> Value {
-    session_door::execute(state, stream, "session.read", &json!({
-        "sessionRef":crate::hex16(&SESSION),"cutId":crate::hex16(&cut_id),"fromOffset":0,"limit":100,
-    })).unwrap()
+fn read(state: &EngramState, cut_id: Id, stream: &str) -> DoorResult<Value> {
+    session_door::execute(
+        state,
+        stream,
+        "session.read",
+        &json!({
+            "sessionRef":crate::hex16(&SESSION),"cutId":crate::hex16(&cut_id),"fromOffset":0,"limit":100,
+        }),
+    )
 }
 
 fn assert_archived_read(state: &EngramState, stream: &str, content: &[u8], archive_id: Id) {
-    let reply = read(state, RESTORE, stream);
+    let reply = read(state, RESTORE, stream).unwrap();
     assert_eq!(reply["bytes"], crate::hex_bytes(content));
     assert_eq!(reply["digest"], crate::hex_bytes(&Sha256::digest(content)));
     assert_eq!(reply["sourceCutId"], crate::hex16(&archive_id));
@@ -306,6 +311,10 @@ async fn password_restore_imports_without_enrollment_and_replays_after_release()
     assert_eq!(
         call(&state, "cut.release", &params).unwrap(),
         json!({"outcome":"published","reservationDropped":true})
+    );
+    assert_eq!(
+        read(&state, RESTORE, A).unwrap_err(),
+        json!({"error":"cut_takeover_closed"})
     );
     assert_no_hub_objects(&dir.0, RESTORE);
     assert!(state
@@ -571,6 +580,10 @@ async fn password_restore_restart_refuses_reads_and_accept_until_abort() {
         call(&reopened, "cut.status", &params).unwrap()["takeover"]["state"],
         "aborted"
     );
+    assert_eq!(
+        read(&reopened, RESTORE, A).unwrap_err(),
+        json!({"error":"cut_takeover_closed"})
+    );
     assert!(!spool.exists());
     assert_no_hub_objects(&dir.0, RESTORE);
 }
@@ -642,7 +655,7 @@ async fn hub_cut_read_omits_source_cut_id() {
         .tick(store(&state), &FixtureHub::default())
         .await
         .unwrap();
-    let reply = read(&state, OTHER, A);
+    let reply = read(&state, OTHER, A).unwrap();
     assert_eq!(reply["bytes"], crate::hex_bytes(PAYLOAD));
     assert!(reply.get("sourceCutId").is_none());
 }

@@ -478,10 +478,12 @@ failure. The source reads held records from its WAL and verifies any pruned
 records it reads from its confirmed cloud history against the local index.
 History unavailable in both places refuses `cut_range_not_local`; temporary
 cloud failures refuse `unavailable`, and a record that disagrees with the
-index refuses `cut_digest_mismatch`. A hub cut that is not yet readable or no
-longer readable refuses `cut_not_published`.
+index refuses `cut_digest_mismatch`. If the local source or receiver aborted or
+released the cut, the read refuses `cut_takeover_closed`. This also applies to
+archive restore receivers.
 
-An unknown cut ID also refuses `cut_not_published`, not `not_found`. A
+An unknown cut ID or a source cut that is not yet sealed and recorded refuses
+`cut_not_published`, not `not_found`. The caller sets its own retry budget. A
 readable cut without an item for the caller's stream refuses `cut_item_missing`.
 On every cut-bound reply, `digest` is the lowercase hex encoding of the 32-byte
 SHA-256 digest of the caller's original stream bytes `[0, streamEnd)`, taken
@@ -635,9 +637,9 @@ both surfaces.
 | `cut_pending_handoff` | `session.admit` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences admission; stop this writer. A source can clear the fence with `cut.abort` before handoff starts; on the receiver it clears on `cut.accept` or `cut.abort`. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
 | `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |
-| `cut_not_published` | `session.read` | The hub cut is unknown on this computer or is not readable. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut. | Stop |
+| `cut_not_published` | `session.read` | This computer has no record of the cut yet, or the source is still preparing it. Retry within the caller's own limit; the door cannot tell an unknown cut from one that has not arrived. | Retry |
 | `cut_import_pending` | `session.read` | The receiver has not imported this stream yet, including after a retryable failure such as `receiver_disk_full`. | Retry |
-| `cut_takeover_closed` | `session.read` | The receiver's takeover failed permanently before importing this stream; do not retry this cut. | Stop |
+| `cut_takeover_closed` | `session.read` | The cut is closed on this computer: the takeover failed for good, or the cut was aborted or released; do not retry this cut. | Stop |
 | `cut_range_not_local` | `session.read` | The frozen history is missing from this computer's WAL and eligible cloud history; use the receiver once it has imported the cut. | Stop |
 | `cut_digest_mismatch` | `session.read` | A source record does not match the verified index for the frozen range; do not retry the read. | Stop |
 | `cut_item_missing` | `session.read` | The verified manifest has no item for this session and caller's stream; use a cut that includes it. | Stop |
@@ -879,8 +881,10 @@ On methods that need a readable cut, a known cut that is not sealed, not yet
 verified, or no longer readable is `cut_not_published`. A known cut can still
 report its progress through `cut.status`. Entorhinal drops a move-inbox entry
 for good only on `not_found`, not on `cut_not_published` or an outage.
-`session.read {cutId}` maps a miss to `cut_not_published` instead. A seal
-without `receiver` refuses `invalid_request` naming `detail.field: "receiver"`.
+`session.read {cutId}` maps a miss or a source still being prepared to
+`cut_not_published` (bounded retry), but refuses a locally aborted or released
+cut with `cut_takeover_closed` (stop). A seal without `receiver` refuses
+`invalid_request` naming `detail.field: "receiver"`.
 A hub takeover of an unknown cut without `sealedKey` likewise names
 `sealedKey`. These requirements do not apply to the `archive` forms.
 

@@ -37,6 +37,9 @@ const SOURCE_MISMATCH: u8 = 0x12;
 const SOURCE_MISSING: u8 = 0x13;
 const RECEIVER_PENDING: u8 = 0x14;
 const RECEIVER_CLOSED: u8 = 0x15;
+const RECEIVER_RELEASED: u8 = 0x18;
+const RECEIVER_ABORTED: u8 = 0x19;
+const SOURCE_ABORTED: u8 = 0x1a;
 
 fn cut_id(fixture: u8) -> [u8; 16] {
     [fixture; 16]
@@ -139,7 +142,7 @@ fn seed_cut_reads(data_home: &Path) {
     let receiver = [0x32; 16];
     let digest = Sha256::digest(CUT_PAYLOAD).into();
 
-    for fixture in [SOURCE_PAGE, SOURCE_MISMATCH, SOURCE_MISSING] {
+    for fixture in [SOURCE_PAGE, SOURCE_MISMATCH, SOURCE_MISSING, SOURCE_ABORTED] {
         let session = cut_session(fixture);
         let id = cut_id(fixture);
         let append = store
@@ -164,6 +167,11 @@ fn seed_cut_reads(data_home: &Path) {
             )
             .unwrap();
         assert!(matches!(seal.outcome, CutOutcome::Row(_)), "{seal:?}");
+        if fixture == SOURCE_ABORTED {
+            let abort = store.abort_hub_source(id, false).unwrap();
+            assert!(matches!(abort, CutOutcome::Row(_)), "{abort:?}");
+            continue;
+        }
         // The read uses the frozen index and WAL, not the uploaded objects.
         // Complete the fixture's upload without contacting a hub.
         assert_eq!(
@@ -199,9 +207,11 @@ fn seed_cut_reads(data_home: &Path) {
         assert_eq!(changed.unwrap(), 1);
     }
 
-    for (fixture, failure) in [
-        (RECEIVER_PENDING, "receiver_disk_full"),
-        (RECEIVER_CLOSED, "cut_object_missing"),
+    for fixture in [
+        RECEIVER_PENDING,
+        RECEIVER_CLOSED,
+        RECEIVER_RELEASED,
+        RECEIVER_ABORTED,
     ] {
         let id = cut_id(fixture);
         store
@@ -215,6 +225,24 @@ fn seed_cut_reads(data_home: &Path) {
                 receiver,
             )
             .unwrap();
+        let failure = match fixture {
+            RECEIVER_PENDING => "receiver_disk_full",
+            RECEIVER_CLOSED => "cut_object_missing",
+            RECEIVER_RELEASED => {
+                assert!(matches!(
+                    store.install_hub_manifest(id, &[], None).unwrap(),
+                    HubManifestInstall::Ready
+                ));
+                store.accept_hub_takeover(id).unwrap();
+                store.release_hub_takeover(id).unwrap();
+                continue;
+            }
+            RECEIVER_ABORTED => {
+                store.abort_hub_takeover(id).unwrap();
+                continue;
+            }
+            _ => unreachable!(),
+        };
         assert!(matches!(
             store
                 .install_hub_manifest(
@@ -295,6 +323,25 @@ async fn record_cut_reads(route: &mut Route, samples: &mut Samples) {
             json!({"method":"session.read", "params":params}),
             reply,
         );
+    }
+    for (cut, name) in [
+        (RECEIVER_RELEASED, "read-cut-closed-released"),
+        (RECEIVER_ABORTED, "read-cut-closed-aborted"),
+        (SOURCE_ABORTED, "read-cut-closed-source-aborted"),
+    ] {
+        let params = json!({
+            "cutId": hex(&cut_id(cut)), "sessionRef": hex(&cut_session(cut)),
+            "fromOffset": 2, "limit": 3,
+        });
+        route
+            .sample(
+                samples,
+                name,
+                "session.read",
+                params,
+                Some("cut_takeover_closed"),
+            )
+            .await;
     }
 }
 

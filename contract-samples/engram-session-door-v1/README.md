@@ -40,9 +40,12 @@ and Retry follow the [stream method refusals in the session writer contract](../
 | File | Recorded behavior | Next |
 | --- | --- | --- |
 | `read-cut-takeover-closed.json` | `cut_takeover_closed`: the receiver's takeover failed permanently before importing the stream. | Stop |
+| `read-cut-closed-released.json` | `cut_takeover_closed`: the receiver released the cut after accepting it. | Stop |
+| `read-cut-closed-aborted.json` | `cut_takeover_closed`: the receiver aborted the takeover. | Stop |
+| `read-cut-closed-source-aborted.json` | `cut_takeover_closed`: the source aborted the cut. | Stop |
 | `read-cut-digest-mismatch.json` | `cut_digest_mismatch`: a source record disagrees with the verified index for the frozen range. | Stop |
 | `read-cut-import-pending.json` | `cut_import_pending`: the receiver has not imported the stream and takeover can still complete. | Retry |
-| `read-cut-not-published.json` | `cut_not_published`: the cut ID is unknown. | Stop |
+| `read-cut-not-published.json` | `cut_not_published`: the cut ID is unknown. | Retry |
 | `read-cut-item-missing.json` | `cut_item_missing`: the cut is readable but has no item for this session and caller's stream. | Stop |
 | `read-cut-range-not-local.json` | `cut_range_not_local`: the source history is missing from both the WAL and eligible cloud history. | Stop |
 | `read-cut-page.json` | A successful page with `digest`, `floor` and `midstate`. | — |

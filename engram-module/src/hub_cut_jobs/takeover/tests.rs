@@ -635,7 +635,7 @@ async fn blocked_download_does_not_hold_the_store_and_aborted_job_commits_nothin
     );
     assert_eq!(
         read_session(&restarted, ID, A, 0).unwrap_err()["error"],
-        "cut_not_published"
+        "cut_takeover_closed"
     );
 }
 
@@ -1164,7 +1164,7 @@ async fn accept_and_cut_reads_follow_import_progress_and_abort_keeps_imported_ro
     );
     assert_eq!(
         read_session(&state, ID, B, 0).unwrap_err()["error"],
-        "cut_not_published"
+        "cut_takeover_closed"
     );
     assert!(!hub.objects.calls().iter().any(|op| matches!(
         op,
@@ -1219,7 +1219,7 @@ async fn receiver_release_after_restart_queues_exact_receipts_once_and_drops_res
     assert_eq!(count(&db, "session_accepted_hub_imports"), 1);
     assert_eq!(
         read_session(&state, ID, A, 3).unwrap_err()["error"],
-        "cut_not_published"
+        "cut_takeover_closed"
     );
     let deletes = store.hub_outstanding_deletes().unwrap();
     let mut receipts = db

@@ -118,6 +118,10 @@ async fn cut_failed_before_any_object_aborts_twice_without_hub() {
         status["failure"],
         json!({"code":"unavailable","detail":"receiver key"})
     );
+    assert_eq!(
+        read(&state, ID, A, 1).unwrap_err(),
+        json!({"error":"cut_not_published"})
+    );
 
     for _ in 0..2 {
         let reply = cut_ops::execute_with_identity(
@@ -134,6 +138,10 @@ async fn cut_failed_before_any_object_aborts_twice_without_hub() {
         assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
         assert_eq!(call(&state, "cut.status", ID).unwrap(), status);
     }
+    assert_eq!(
+        read(&state, ID, A, 1).unwrap_err(),
+        json!({"error":"cut_takeover_closed"})
+    );
 }
 
 #[tokio::test]
@@ -327,8 +335,12 @@ async fn release_after_handoff_preserves_latch_when_hub_is_down_and_replays_afte
         json!({"state":"released","handoff":{"state":"released"}})
     );
     assert_eq!(
+        call(&state, "cut.read", ID).unwrap_err(),
+        json!({"error":"cut_not_published"})
+    );
+    assert_eq!(
         read(&state, ID, A, 1).unwrap_err()["error"],
-        "cut_not_published"
+        "cut_takeover_closed"
     );
     delete_objects(store, &access).await.unwrap();
     assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);

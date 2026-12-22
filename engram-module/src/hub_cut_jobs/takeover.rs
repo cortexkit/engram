@@ -301,7 +301,7 @@ fn read_import(
     limit: usize,
 ) -> DoorResult<Value> {
     if !readable(job) {
-        return Err(json!({"error":"cut_not_published"}));
+        return Err(json!({"error":"cut_takeover_closed"}));
     }
     let pending = || {
         json!({"error":if job.incomplete_refusal() == "cut_takeover_closed" {
