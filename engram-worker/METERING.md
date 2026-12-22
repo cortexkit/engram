@@ -40,7 +40,7 @@ content-shaped dimension exists.
 
 Successful standalone `v3.device_lease_renew` requests are excluded from the
 durable `worker_requests`, `do_requests`, and `do_sql_rows_*` totals reported
-to CLOUD. They update only the deadline on the existing device lease row and
+to the account service. They update only the deadline on the existing device lease row and
 do not upsert the hourly usage buffer, insert a drain task, or re-arm its alarm.
 The invocation log still counts their physical SQL work. Acquire, release,
 takeover, refused renewals, and every other session route remain metered.
