@@ -153,8 +153,8 @@ retry after it finishes. `no_storage` means no managed store is available, and
 or `caller_forbidden`.
 
 `backup.overview` and `backup.overview_watch` are also available to paired apps
-when backup is off. Their `setup` is the same object; it does not replace the
-existing top-level backup state. It is omitted for a local-only enrollment and
+when backup is off; their top-level `state` is then `off`. Their `setup` is the
+same object. It is omitted for a local-only enrollment and
 is just `{state:"on"}` for any cloud enrollment, including existing ones.
 
 | `setup.state` | Meaning |
@@ -747,7 +747,10 @@ action result.
 
 ### Overview, usage, and progress
 
-- **`backup.overview {}`** returns `state`. The first applicable state wins:
+- **`backup.overview {}`** returns `state`. On a computer where backup is not
+  turned on it is `off`, with a `sentence` and the
+  [`setup`](#first-computer-backup-setup) object, unless an unfinished restore
+  makes it `failing`. Otherwise the first applicable state wins:
   `backing_up` while a capture or upload runs (including a manual one while
   paused); `failing` for a degraded backup check; `out_of_credit` for a prepaid
   account that ran out of credit; `paused` for an active local pause;
@@ -773,6 +776,9 @@ action result.
   available only after a successful cloud usage read for this account, and
   `fullBy` only when the forecast can compute it. A usage reading less than
   ten minutes old can be reused. `progress` is present while backing up.
+  `backing_up`, `behind` and `up_to_date` can come without a `sentence`; every
+  other state has one, and so will states added later, so an app can show it
+  for a state it does not know.
   `recoveryKey` is `{set:true, id}` for a format-2 recovery copy, with its
   32-character lowercase hexadecimal id from the current copy's frame.
   Format 1 and local-only accounts report `{set:false, id:null}`. If the
@@ -1136,7 +1142,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | --- | --- |
 | `invalid_request` | Invalid parameters, including a bad page limit, request key, job id, restore start with `dryRun:true`, an out-of-range pause time, or a watch without a subscription frame or available correlation. |
 | `invalid_cursor` | `backup.list`, `backup.browse`, or `backup.history`: invalid cursor or mismatched query. |
-| `not_enrolled` | No enrollment; on overview watch this can refuse the open. An already-open overview watch waits for enrollment instead of replaying the previous account's value. |
+| `not_enrolled` | Backup is not turned on for this computer. The overview and its watch don't refuse with it; they answer `state: "off"`. |
 | `no_storage`, `store_error` | Required local storage is unavailable or a local read/write failed. |
 | `cloud_config_invalid`, `publish_cloud_not_configured`, `cloud_read_error` | Invalid cloud settings, absent Worker configuration, or failed usage/generation reads. Overview reports cloud configuration problems as a failing value. An unreadable keystore also yields a failing overview; usage then returns `{}`. Missing peer summaries do not by themselves refuse `backup.computers`. |
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |

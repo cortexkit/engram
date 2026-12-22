@@ -219,13 +219,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "account_not_active",
             "requestKey": "example-setup",
             "state": "failed"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -234,13 +235,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "cloud_unavailable",
             "requestKey": "example-setup",
             "state": "failed"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -249,13 +251,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "internal",
             "requestKey": "example-setup",
             "state": "failed"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -264,13 +267,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "update_required",
             "requestKey": "example-setup",
             "state": "failed"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -279,13 +283,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "vault_unavailable",
             "requestKey": "example-setup",
             "state": "failed"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -294,12 +299,13 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "requestKey": "example-setup",
             "state": "needs_account"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -308,6 +314,7 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "firstComputer": {
               "name": "Study computer",
@@ -317,7 +324,7 @@
             "requestKey": "example-setup",
             "state": "needs_approval"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -326,12 +333,13 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "requestKey": "example-setup",
             "state": "needs_approval"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -340,12 +348,13 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "requestKey": "example-setup",
             "state": "needs_credit"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -354,12 +363,13 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "requestKey": "example-setup",
             "state": "needs_recovery_key"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -368,13 +378,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "cancelled",
             "requestKey": "example-setup",
             "state": "off"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -383,13 +394,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "declined",
             "requestKey": "example-setup",
             "state": "off"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -398,13 +410,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "interrupted",
             "requestKey": "example-setup",
             "state": "off"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -413,13 +426,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "nobody_can_confirm",
             "requestKey": "example-setup",
             "state": "off"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -428,13 +442,14 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "quotaBytes": 50000000000,
             "reason": "timed_out",
             "requestKey": "example-setup",
             "state": "off"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -443,10 +458,11 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "state": "off"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -455,6 +471,7 @@
       "method": "backup.overview",
       "reply": {
         "result": {
+          "sentence": "Backup is off on this computer.",
           "setup": {
             "offer": {
               "currency": "USD",
@@ -464,7 +481,7 @@
             "requestKey": "price-check",
             "state": "off"
           },
-          "state": "behind"
+          "state": "off"
         }
       }
     },
@@ -473,16 +490,15 @@
       "method": "backup.overview",
       "reply": {
         "result": {
-          "code": "publish_cloud_not_configured",
+          "nextBackupAt": 1797930000000,
           "recoveryKey": {
             "id": "04040404040404040404040404040404",
             "set": true
           },
-          "sentence": "This computer isn't set up for cloud backup.",
           "setup": {
             "state": "on"
           },
-          "state": "failing"
+          "state": "behind"
         }
       }
     },
@@ -490,34 +506,37 @@
       "frame": "stream_data",
       "method": "backup.overview_watch",
       "reply": {
+        "sentence": "Backup is off on this computer.",
         "setup": {
           "quotaBytes": 50000000000,
           "requestKey": "watch-setup",
           "state": "needs_recovery_key"
         },
-        "state": "behind"
+        "state": "off"
       }
     },
     "watch_off": {
       "frame": "stream_data",
       "method": "backup.overview_watch",
       "reply": {
+        "sentence": "Backup is off on this computer.",
         "setup": {
           "state": "off"
         },
-        "state": "behind"
+        "state": "off"
       }
     },
     "watch_setting_up": {
       "frame": "stream_data",
       "method": "backup.overview_watch",
       "reply": {
+        "sentence": "Backup is off on this computer.",
         "setup": {
           "quotaBytes": 50000000000,
           "requestKey": "watch-setup",
           "state": "setting_up"
         },
-        "state": "behind"
+        "state": "off"
       }
     }
   }

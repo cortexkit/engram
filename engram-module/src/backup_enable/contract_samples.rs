@@ -298,7 +298,13 @@ async fn backup_enable_samples_match_management_frames() {
     .unwrap();
     file.install(&keys).unwrap();
     replies.insert("enable_already_on", app.send(ENABLE, args).await);
-    replies.insert("overview_on", app.send(OVERVIEW, json!({})).await);
+    // The cloud address only makes the account count as set up; nobody listens
+    // there, so the reply has no usage figures.
+    replies.insert(
+        "overview_on",
+        app.send(OVERVIEW, json!({"workerUrl": "http://127.0.0.1:9"}))
+            .await,
+    );
 
     let (local_path, local) = ceremony_test_state();
     crate::test_support::enroll_local_only(&local);

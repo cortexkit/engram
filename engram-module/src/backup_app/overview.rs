@@ -131,11 +131,15 @@ impl EngramState {
             .restore_recovery_refusal()
             .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
         if matches!(self.reporting_enrollment(false), Ok(None)) {
-            let mut reply = OverviewInputs {
-                health_problem: recovery_problem,
-                ..OverviewInputs::default()
-            }
-            .render();
+            // "behind" would be wrong here: no backup is due while it is off.
+            let mut reply = match recovery_problem {
+                Some(problem) => OverviewInputs {
+                    health_problem: Some(problem),
+                    ..OverviewInputs::default()
+                }
+                .render(),
+                None => json!({"state": "off", "sentence": "Backup is off on this computer."}),
+            };
             reply["setup"] = json!(self.backup_setup.off_snapshot());
             return Ok((None, reply));
         }

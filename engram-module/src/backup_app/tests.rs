@@ -456,8 +456,12 @@ fn overview_reports_setup_off_until_a_local_only_enrollment_hides_it() {
         let unset = json!({"set": false, "id": null});
         assert_eq!(state.status(&json!({}))["recoveryKey"], unset);
         assert_eq!(
-            state.backup_overview(&json!({})).unwrap()["setup"],
-            json!({"state":"off"})
+            state.backup_overview(&json!({})).unwrap(),
+            json!({
+                "state": "off",
+                "sentence": "Backup is off on this computer.",
+                "setup": {"state": "off"},
+            })
         );
         crate::enrollment::recovery_seal::with_test_reply(vault_reply, || {
             state.enroll(&json!({"localOnly": true})).unwrap();
