@@ -319,6 +319,15 @@ async fn watch_prerequisite_then_recovery_key_added(connection: &Path, vault: &S
     drop(stream);
 }
 
+fn setup_item(params: &Value) -> Value {
+    use base64::Engine;
+    let value = params["value"].as_str().unwrap();
+    let wire = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .unwrap();
+    serde_json::from_slice(&wire).unwrap()
+}
+
 #[test]
 fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
     if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", DESKTOP)]) {
@@ -435,6 +444,18 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
         let confirmations = if expect_credit_refusal { 1 } else { 2 };
         assert_eq!(vault.calls.iter().filter(|call| call.method == "credential.account_token" && call.params["audience"] == "cortexkit-account:backup-enable" && call.own_claim).count(), confirmations);
         assert_eq!(account_service.exchanges(), confirmations);
+        // After a restart, only the noted end of the permission says how long the
+        // first record may still land. So it is in the vault before anything is
+        // sent, and the last step before sending is to read the recovery key again.
+        let confirmed = vault.calls.iter().rposition(|call| call.params["audience"] == "cortexkit-account:backup-enable").unwrap();
+        let after = &vault.calls[confirmed..];
+        let noted = after.iter().position(|call| {
+            call.method == "module_secret.put"
+                && call.params["name"] == "backup-setup"
+                && setup_item(&call.params)["attestation_expires_at_ms"].is_u64()
+        });
+        let key_read = after.iter().position(|call| call.method == "recovery.derived_key");
+        assert!(noted.is_some() && noted < key_read, "end noted at {noted:?}, key read at {key_read:?}");
         project_catalog.abort();
     });
     }

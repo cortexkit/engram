@@ -403,6 +403,42 @@ async fn restart_can_discard_an_unlanded_genesis_after_the_workers_grace_window(
 }
 
 #[tokio::test(start_paused = true)]
+async fn restart_waits_for_the_workers_grace_window_before_it_discards_the_keys() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let expiry = 1_797_930_300_000;
+    let pending = journal(&state, Some(expiry));
+    let cloud = setup_cloud(&pending, Vec::new());
+    let set_time = |now_ms| {
+        let mut cloud = cloud.state.lock().unwrap();
+        cloud.setup_permit.as_mut().unwrap().now_ms = now_ms;
+    };
+    let reads = || {
+        let cloud = cloud.state.lock().unwrap();
+        let is_read = |(method, path): &&(String, String)| {
+            method == "GET" && path.ends_with("/sync-challenge")
+        };
+        cloud.requests.iter().filter(is_read).count()
+    };
+    // Until the window ends, a genesis sent before the restart may still land.
+    // Discarding its keys then would lock the account's only backup.
+    set_time(expiry + EXPIRY_MARGIN_MS - 1_000);
+    state.settings.test_cloud_url(&cloud.url);
+    let time_passes = async {
+        while reads() == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        set_time(expiry + EXPIRY_MARGIN_MS);
+    };
+    let settled = async { tokio::join!(reconcile(&state), time_passes).0 };
+    let outcome = tokio::time::timeout(Duration::from_secs(600), settled).await;
+    assert_eq!(outcome.unwrap().unwrap().setup.reason, Some("interrupted"));
+    assert_eq!(reads(), 2, "the first answer came too early to decide");
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_can_drop_a_setup_waiting_to_retry_genesis() {
     let (sent, mut writes) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
