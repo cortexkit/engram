@@ -215,3 +215,48 @@ fn retired_cache_cleanup_does_not_remove_or_follow_a_link() {
 
     std::fs::remove_dir_all(data_dir).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_settles_an_adopted_wipe_before_the_history_is_read() {
+    use engram_core::control::{record_hash, record_to_bytes, sign_record};
+    use engram_core::control::{ControlRecord, LifecycleAct, RecordBody};
+
+    let (path, state) = crate::test_support::ceremony_test_state();
+    crate::test_support::enroll_local_only(&state);
+    let ks = state.enrollment().unwrap();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let genesis = engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap();
+    let wipe = |parent: &ControlRecord| {
+        let act = RecordBody::Lifecycle(LifecycleAct::BackupWipe);
+        sign_record(record_hash(parent), parent.seq + 1, &signer, act)
+    };
+    let adopted = wipe(&genesis);
+    let newer = wipe(&adopted);
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .adopt_backup_wipe(
+            ks.account_id,
+            &record_to_bytes(&adopted),
+            r#"{"wiped":true,"complete":true,"adopted":true}"#,
+            true,
+            &[],
+        )
+        .unwrap();
+    drop(state);
+
+    let descriptor = crate::test_support::ceremony_test_storage_descriptor(&path);
+    crate::test_support::drive_production_startup(&descriptor).await;
+
+    let (path, state) = crate::test_support::ceremony_test_state_at(path);
+    let waiting = |chain: &[ControlRecord]| {
+        let kf = state.keystore.as_ref().unwrap();
+        kf.observe_cloud_wipe(ks.account_id, ks.device_pseudonym, chain)
+            .unwrap()
+    };
+    assert!(!waiting(&[genesis.clone(), adopted.clone()]));
+    assert!(waiting(&[genesis, adopted, newer]));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}

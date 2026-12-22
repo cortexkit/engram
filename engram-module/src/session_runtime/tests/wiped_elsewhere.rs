@@ -1,9 +1,9 @@
-//! Another computer of the account wipes the cloud while this one keeps
-//! uploading conversations.
+//! The cloud is wiped, by another computer of the account or by this one, while
+//! this one keeps uploading conversations.
 
 use crate::test_support::*;
 use crate::*;
-use engram_worker_harness::{V2Credential, WorkerHarness};
+use engram_worker_harness::{proxy::RecordingProxy, V2Credential, WorkerHarness};
 use serde_json::Value;
 
 const OLD: [u8; 16] = [0xa1; 16];
@@ -119,12 +119,48 @@ impl Computers {
         session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
     }
 
-    /// One round of a build that took no notice of wipes.
-    fn older_build_round(&self) {
+    fn wipe_waiting(&self) -> bool {
+        self.state.keystore.as_ref().unwrap().cloud_wipe_waiting()
+    }
+
+    /// Leave this computer as a build did that took no notice of wipes.
+    fn forget_wipes(&self) {
         let kf = self.state.keystore.as_ref().unwrap();
         let mut ks = kf.load().unwrap().unwrap();
         ks.unknown.remove("cloud_wipe");
         kf.write_legacy_for_test(&ks);
+        kf.load().unwrap();
+        assert!(!self.wipe_waiting());
+    }
+
+    /// Start the daemon and read the signed history, then let the background
+    /// work run a few rounds. No wipe may wait, and the conversation must look
+    /// stored all the time. Returns how often the cloud was asked about a
+    /// conversation: every start does that, to get the leases back.
+    fn restart_unnoticed(&self, offsets: (u64, u64)) -> usize {
+        backup_wipe::settle_adopted_wipe(&self.state);
+        assert_eq!(self.offsets(OLD), offsets, "after the start");
+        self.daily_check();
+        assert!(!self.wipe_waiting());
+        assert_eq!(self.offsets(OLD), offsets, "after reading the history");
+        let proxy = RecordingProxy::start(self.worker.base_url()).unwrap();
+        let target = cloud::CloudTarget::new(proxy.url(), self.target.jwt.clone(), None);
+        for _ in 0..3 {
+            self.state
+                .session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+            assert_eq!(self.offsets(OLD), offsets, "after a round");
+        }
+        proxy
+            .take_requests()
+            .iter()
+            .filter_map(|request| request.json_body.as_ref())
+            .filter(|body| body["operation"] == "v3.container_read")
+            .count()
+    }
+
+    /// One round of a build that took no notice of wipes.
+    fn older_build_round(&self) {
+        self.forget_wipes();
         self.tick();
         let _ = self.upload(OLD);
     }
@@ -152,13 +188,21 @@ impl Computers {
     /// Sign the wipe on the other computer. Returns when the cloud reopens if
     /// it still waits for uploads that were allowed before the wipe.
     fn start_wipe(&self) -> Option<u64> {
+        self.start_wipe_on(&self.other)
+    }
+
+    fn start_wipe_on(&self, computer: &EngramState) -> Option<u64> {
         let mut params = self.params.clone();
         params["fresh"] = json!(true);
-        let reply = dispatch_management_op(&self.other, BACKUP_WIPE_OP, &params).unwrap();
+        let reply = dispatch_management_op(computer, BACKUP_WIPE_OP, &params).unwrap();
         (reply["complete"] != true).then(|| reply["readyAtMs"].as_u64().unwrap())
     }
 
     fn finish_wipe(&self, deadline: u64) {
+        self.finish_wipe_on(&self.other, deadline);
+    }
+
+    fn finish_wipe_on(&self, computer: &EngramState, deadline: u64) {
         let account = self.state.enrollment().unwrap().account_id;
         let client = self.worker.client_for_account(account).unwrap();
         assert!((0..16).any(|_| {
@@ -175,7 +219,7 @@ impl Computers {
             assert_eq!(reply.status, 200, "{}", reply.text());
             reply.json().unwrap()["drained"] == true
         }));
-        let reply = dispatch_management_op(&self.other, BACKUP_WIPE_OP, &self.params).unwrap();
+        let reply = dispatch_management_op(computer, BACKUP_WIPE_OP, &self.params).unwrap();
         assert_eq!(reply["complete"], true, "{reply}");
     }
 
@@ -346,5 +390,104 @@ fn a_conversation_an_older_build_left_stuck_after_a_wipe_uploads_again_real_work
     this.upload(OLD).unwrap();
     assert_eq!(this.in_cloud(OLD).unwrap().0, 5);
     assert_eq!(this.offsets(OLD), (18, 18));
+    this.close();
+}
+
+#[test]
+fn an_upgrade_does_not_check_a_wipe_that_an_older_build_adopted_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb5) else {
+        return;
+    };
+    this.back_up();
+    this.wipe();
+    this.daily_check();
+    this.tick_until(OLD, 2);
+    // Adopting the wipe clears the same records and leaves the same journal in
+    // every build. Only the note in the keystore is new.
+    this.forget_wipes();
+    let upgrade = this.restart_unnoticed((7, 7));
+    let ordinary = this.restart_unnoticed((7, 7));
+    assert_eq!(upgrade, ordinary, "container reads");
+
+    // The journal says nothing about a newer wipe.
+    this.wipe();
+    this.forget_wipes();
+    backup_wipe::settle_adopted_wipe(&this.state);
+    this.daily_check();
+    assert_eq!(this.offsets(OLD), (7, 0));
+    this.tick_until(OLD, 2);
+    assert_eq!(this.offsets(OLD), (7, 7));
+    this.close();
+}
+
+/// Such a wipe can have finished without clearing anything, because a backup
+/// had already reached the emptied cloud.
+#[test]
+fn a_wipe_run_here_that_kept_its_records_is_checked_once_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb6) else {
+        return;
+    };
+    this.wipe();
+    this.back_up();
+    let account = this.state.enrollment().unwrap().account_id;
+    let mut journal = this
+        .other
+        .store
+        .as_ref()
+        .unwrap()
+        .backup_wipe_journal()
+        .unwrap()
+        .unwrap();
+    this.store()
+        .prepare_backup_wipe(account, &journal.record_wire, true)
+        .unwrap();
+    journal.phase = "prepared".into();
+    this.store().advance_backup_wipe(&journal, None).unwrap();
+    let done = dispatch_management_op(&this.state, BACKUP_WIPE_OP, &this.params).unwrap();
+    assert_eq!(done["complete"], true, "{done}");
+    assert!(this
+        .store()
+        .newest_published_generation()
+        .unwrap()
+        .is_some());
+    assert_eq!(this.in_cloud(OLD), None);
+    assert_eq!(
+        this.offsets(OLD),
+        (7, 0),
+        "this build knows that it kept them"
+    );
+
+    // An older build left the same journal and said that all was stored.
+    this.forget_wipes();
+    assert_eq!(this.offsets(OLD), (7, 7));
+    backup_wipe::settle_adopted_wipe(&this.state);
+    this.daily_check();
+    assert_eq!(this.offsets(OLD), (7, 0));
+    this.tick_until(OLD, 2);
+    assert_eq!(this.offsets(OLD), (7, 7));
+    this.restart_unnoticed((7, 7));
+    this.close();
+}
+
+#[test]
+fn a_wipe_run_here_that_cleared_its_records_is_not_checked_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb7) else {
+        return;
+    };
+    this.back_up();
+    let deadline = this
+        .start_wipe_on(&this.state)
+        .expect("this computer just uploaded");
+    this.finish_wipe_on(&this.state, deadline);
+    assert!(!this.wipe_waiting());
+    assert_eq!(this.offsets(OLD), (7, 0), "not uploaded again yet");
+    this.tick_until(OLD, 2);
+    this.restart_unnoticed((7, 7));
     this.close();
 }

@@ -232,6 +232,8 @@ pub(crate) fn handle(
                 session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
                 Ok(())
             })?;
+            // Only here: records that were kept still have to be checked.
+            settle(kf, &journal);
         }
         journal.phase = "local_cleared".into();
     }
@@ -252,6 +254,48 @@ pub(crate) fn handle(
         .map_err(store_error)?;
     SESSION_WRITER_WAKE.notify_one();
     Ok(result)
+}
+
+/// Count a wipe that this computer adopted as dealt with. Runs at start-up,
+/// before anything reads the signed history: adopting a wipe cleared every
+/// record it made wrong together with writing the journal, also in builds that
+/// didn't note this in the keystore, and checking the conversations again would
+/// report all of them as not stored for a while.
+///
+/// A wipe that an older build ran on this computer itself is not counted. Its
+/// journal looks the same whether it cleared the records or kept them because a
+/// backup had been published after the wipe, so the cloud has to be asked.
+pub(crate) fn settle_adopted_wipe(state: &EngramState) {
+    let (Some(store), Some(kf)) = (&state.store, &state.keystore) else {
+        return;
+    };
+    let adopted = |journal: &engram_store::BackupWipeJournal| {
+        journal.phase == "complete"
+            && journal
+                .result_json
+                .as_deref()
+                .and_then(|result| serde_json::from_str::<serde_json::Value>(result).ok())
+                .is_some_and(|result| result["adopted"] == true)
+    };
+    match store.backup_wipe_journal() {
+        Ok(Some(journal)) if adopted(&journal) => settle(kf, &journal),
+        Ok(_) => {}
+        Err(error) => eprintln!("engram: reading the wipe journal at start-up: {error}"),
+    }
+}
+
+/// Note in the keystore that this computer's upload records take the wipe in
+/// `journal` into account. Without the note they are compared with the cloud
+/// once more, so a failure is only logged.
+fn settle(kf: &keystore::KeystoreFile, journal: &engram_store::BackupWipeJournal) {
+    let Some(act) = engram_core::control::record_from_bytes(&journal.record_wire) else {
+        eprintln!("engram: the recorded wipe act is undecodable");
+        return;
+    };
+    if let Err(error) = kf.settle_cloud_wipe(journal.account_id, act.seq) {
+        let (code, detail) = keystore::ceremony_failure(error);
+        eprintln!("engram: noting that a wipe is dealt with: [{code}] {detail}");
+    }
 }
 
 /// Clear this device's local backup state when another device of the account

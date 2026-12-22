@@ -395,7 +395,9 @@ cloud backups, this device reports zero for every session from the moment it
 reads the wipe in the signed control history until it has compared its records
 with the emptied cloud. After that, only the sessions the wipe removed stay at
 zero until they are uploaded again. An active device reads the history when it
-renews its token; an idle one reads it at start-up and once a day.
+renews its token; an idle one reads it at start-up and once a day. A device that
+wiped the backups itself with an older build goes through the same check once,
+after its update.
 
 `cloudBackup` is true when enrolled and false when unenrolled or purged. It is
 the only way to distinguish backup being off from having uploaded nothing yet.

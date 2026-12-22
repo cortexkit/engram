@@ -413,6 +413,7 @@ where
         consecutive_stale_dedup_self_heals: Default::default(),
         readiness_refusal: Default::default(),
     });
+    backup_wipe::settle_adopted_wipe(&state);
     if let Some(store) = &state.store {
         store
             .recover_hub_source_uploads()
