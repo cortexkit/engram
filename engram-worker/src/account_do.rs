@@ -157,6 +157,8 @@ pub struct EngramAccountDo {
     test_meter_delay_ms: Cell<u64>,
     test_wrapper_commit_pause: TestPause,
     test_wrapper_put_pause: TestPause,
+    test_wrapper_retirement_pause: TestPause,
+    test_legacy_genesis_commit_pause: TestPause,
     test_followup_delete_pause: TestPause,
     test_followup_capture_pause: TestPause,
     test_followup_drain_pause: TestPause,
@@ -505,6 +507,8 @@ impl DurableObject for EngramAccountDo {
             test_meter_delay_ms: Cell::new(0),
             test_wrapper_commit_pause: TestPause::default(),
             test_wrapper_put_pause: TestPause::default(),
+            test_wrapper_retirement_pause: TestPause::default(),
+            test_legacy_genesis_commit_pause: TestPause::default(),
             test_followup_delete_pause: TestPause::default(),
             test_followup_capture_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
@@ -891,8 +895,8 @@ impl EngramAccountDo {
             }
             // Enrollment uploads the wrapper before genesis. Only the edge's
             // authorized wrapper handler can call the internal wrapper bind;
-            // it may persist ownership metadata, but must not meter or arm an
-            // alarm until genesis establishes the account below.
+            // it may persist ownership metadata, but does not meter until
+            // genesis. Only a queued recovery-copy delete needs an alarm.
             let bootstrap_request = req.method() == Method::Post
                 && (req.path().ends_with("/lifecycle") || req.path().ends_with("/wrapper-bind"));
             if !bootstrap_request {
@@ -1122,6 +1126,8 @@ impl EngramAccountDo {
                 let pause = match body["stage"].as_str() {
                     Some("wrapper_commit") => &self.test_wrapper_commit_pause,
                     Some("wrapper_put") => &self.test_wrapper_put_pause,
+                    Some("wrapper_retirement") => &self.test_wrapper_retirement_pause,
+                    Some("legacy_genesis_commit") => &self.test_legacy_genesis_commit_pause,
                     Some("followup_delete") => &self.test_followup_delete_pause,
                     Some("followup_capture") => &self.test_followup_capture_pause,
                     Some("followup_drain") => &self.test_followup_drain_pause,
@@ -1432,7 +1438,7 @@ impl EngramAccountDo {
     }
 
     /// Caller holds the wrapper writer lock from selection through acknowledgement.
-    async fn delete_wrapper_page<B: rows_sql::SqlBackend + 'static>(
+    pub(super) async fn delete_wrapper_page<B: rows_sql::SqlBackend + 'static>(
         &self,
         rows: &rows_sql::SqlRows<B>,
         account: &str,
@@ -1573,6 +1579,54 @@ impl EngramAccountDo {
         Ok(true)
     }
 
+    async fn run_unenrolled_wrapper_retirement<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<Response> {
+        let _writer = self.wrapper_writer.lock().await;
+        // The account may have finished enrollment while this alarm waited for
+        // the upload or genesis that queued the delete. Keep its normal alarm.
+        let storage_error = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+        if self.purge_runtime_state().await?.0.is_some() || self.is_account_deleted()? {
+            return Response::ok("account purging");
+        }
+        if rows.account_exists().map_err(storage_error)? {
+            self.rearm_publish_alarm(rows).await?;
+            return Response::ok("account enrolled");
+        }
+        let locators = match rows.wrapper_delete_page(false) {
+            Ok(locators) => locators,
+            Err(rows_sql::RowsError::Storage(error))
+                if error.contains("no such table: v2_wrapper_deletes") =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(storage_error(error)),
+        };
+        if locators.is_empty() {
+            crate::do_rows::storage(&self.state).delete_alarm().await?;
+            return Response::ok("account not found");
+        }
+        let account = rows
+            .account_identity()
+            .map_err(storage_error)?
+            .ok_or_else(|| Error::RustError("missing bootstrap wrapper account identity".into()))?;
+        crate::do_rows::route("bootstrap-wrapper-retirement");
+        if let Err(error) = self.delete_wrapper_page(rows, &account, locators).await {
+            console_error!("retrying bootstrap wrapper retirement: {error}");
+            crate::bootstrap_wrappers::arm_retry(self).await?;
+            return Response::ok("bootstrap wrapper retirement retry");
+        }
+        if !rows
+            .wrapper_delete_page(false)
+            .map_err(storage_error)?
+            .is_empty()
+        {
+            crate::bootstrap_wrappers::arm(self).await?;
+        }
+        Response::ok("bootstrap wrapper retirement page")
+    }
+
     async fn alarm_inner(&self) -> Result<Response> {
         self.alarm_inner_at(self.maintenance_now()).await
     }
@@ -1673,10 +1727,7 @@ impl EngramAccountDo {
                 .await?
                 .is_none()
         {
-            if self.purge_runtime_state().await?.0.is_none() {
-                crate::do_rows::storage(&self.state).delete_alarm().await?;
-            }
-            return Response::ok("account not found");
+            return self.run_unenrolled_wrapper_retirement(&rows).await;
         }
         if account_state == Some(false) && self.run_wrapper_retirement(&rows).await? {
             crate::do_rows::route("wrapper-retirement");

@@ -1864,6 +1864,7 @@ impl<B: SqlBackend> SqlRows<B> {
                     SqlParam::Integer(sql_i64(row.wire_len)?),
                 ],
             ),
+            Effect::InsertChain(row) if row.seq == 0 => ("INSERT INTO v2_control_chain (seq,wire) VALUES (0,?)", vec![SqlParam::Blob(row.wire.clone())]),
             Effect::InsertChain(row) => ("INSERT OR REPLACE INTO v2_control_chain (seq,wire) VALUES (?,?)", vec![SqlParam::Integer(sql_i64(row.seq)?), SqlParam::Blob(row.wire.clone())]),
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetReseedPending(_) => unreachable!("handled above"),
@@ -1956,8 +1957,38 @@ impl<B: SqlBackend> SqlRows<B> {
         locators: Vec<[u8; 32]>,
         rotation: Option<u64>,
     ) -> R<()> {
-        if locators.is_empty() {
+        let bytes = self.queue_wrapper_deletion(locators, rotation)?;
+        if bytes == 0 {
             return Ok(());
+        }
+        let mut registers = self.registers()?;
+        let mismatch = (bytes > registers.used_bytes || bytes > registers.wrapper_bytes).then_some(
+            WrapperRefundMismatch {
+                retired_bytes: bytes,
+                used_bytes: registers.used_bytes,
+                wrapper_bytes: registers.wrapper_bytes,
+            },
+        );
+        // Drift in either counter must not veto a rotation. The caller reports
+        // the original values only if the transaction that fixes them commits.
+        registers.used_bytes = registers.used_bytes.saturating_sub(bytes);
+        registers.wrapper_bytes = registers.wrapper_bytes.saturating_sub(bytes);
+        self.apply_account_effect(&Effect::UpdateRegisters(registers))?;
+        if let Some(mismatch) = mismatch {
+            *self.wrapper_refund_mismatch.lock().unwrap() = Some(mismatch);
+        }
+        Ok(())
+    }
+
+    /// Remove ownership of copies and queue their R2 deletes. Before genesis
+    /// the copies are uncharged; the caller must not subtract their bytes.
+    pub(crate) fn queue_wrapper_deletion(
+        &self,
+        locators: Vec<[u8; 32]>,
+        rotation: Option<u64>,
+    ) -> R<u64> {
+        if locators.is_empty() {
+            return Ok(0);
         }
         #[derive(Deserialize)]
         struct Retired {
@@ -1975,7 +2006,7 @@ impl<B: SqlBackend> SqlRows<B> {
             )
             .map_err(RowsError::Storage)?;
         if retired.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let seq = rotation
             .map(sql_i64)
@@ -2001,23 +2032,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "",
             false,
         )?;
-        let mut registers = self.registers()?;
-        let mismatch = (bytes > registers.used_bytes || bytes > registers.wrapper_bytes).then_some(
-            WrapperRefundMismatch {
-                retired_bytes: bytes,
-                used_bytes: registers.used_bytes,
-                wrapper_bytes: registers.wrapper_bytes,
-            },
-        );
-        // Drift in either counter must not veto a rotation. The caller reports
-        // the original values only if the transaction that fixes them commits.
-        registers.used_bytes = registers.used_bytes.saturating_sub(bytes);
-        registers.wrapper_bytes = registers.wrapper_bytes.saturating_sub(bytes);
-        self.apply_account_effect(&Effect::UpdateRegisters(registers))?;
-        if let Some(mismatch) = mismatch {
-            *self.wrapper_refund_mismatch.lock().unwrap() = Some(mismatch);
-        }
-        Ok(())
+        Ok(bytes)
     }
 
     pub fn take_wrapper_refund_mismatch(&self) -> Option<WrapperRefundMismatch> {

@@ -304,13 +304,25 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         now = Some((roster.wrapper_locator, roster.key_epoch));
     }
     let mut admitted = wrapper_effects(rows, &account, &row, signed_epoch_allowed);
+    let mut bootstrap_eviction = None;
+    if matches!(&admitted, Err(RowsError::Conflict(code)) if code == COUNT_LIMIT)
+        && enable_deadline.is_some()
+    {
+        if crate::auth::enable_expired(enable_deadline) {
+            return typed_error(401, crate::auth::ENABLE_EXPIRED);
+        }
+        bootstrap_eviction =
+            crate::bootstrap_wrappers::oldest(rows, &account_do.env, &account).await?;
+    }
     if let (Err(RowsError::Conflict(code)), Some((named, epoch))) = (&admitted, now) {
         if code == COUNT_LIMIT && make_room(rows, account_do, &account, named, epoch).await? {
             admitted = wrapper_effects(rows, &account, &row, signed_epoch_allowed);
         }
     }
-    if let Err(error) = admitted {
-        return wrapper_error(error);
+    if bootstrap_eviction.is_none() {
+        if let Err(error) = admitted {
+            return wrapper_error(error);
+        }
     }
     if crate::auth::enable_expired(enable_deadline) {
         return typed_error(401, crate::auth::ENABLE_EXPIRED);
@@ -372,29 +384,46 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         account_do.test_wrapper_commit_pause.wait().await?;
     }
     let cache = std::rc::Rc::clone(&account_do.verified_fold);
-    let committed = account_do
-        .in_ownership_transaction(rows, move |page| {
-            if crate::auth::enable_expired(enable_deadline) {
-                return Err(RowsError::Conflict(crate::auth::ENABLE_EXPIRED.into()));
-            }
-            let signed_epoch_allowed =
-                if let Some((device, signed_by, epoch, frame_epoch)) = authorization {
-                    let fold = verified_fold(&*page, Some(&cache))?;
-                    let roster = fold.state();
-                    if active_signing_key(roster, &device)? != signed_by {
-                        return Err(RowsError::Conflict("wrapper_signature_invalid".into()));
+    let account_for_write = account.clone();
+    let committed = async {
+        if bootstrap_eviction.is_some() {
+            crate::bootstrap_wrappers::arm(account_do)
+                .await
+                .map_err(|error| RowsError::Storage(error.to_string()))?;
+        }
+        account_do
+            .in_ownership_transaction(rows, move |page| {
+                if crate::auth::enable_expired(enable_deadline) {
+                    return Err(RowsError::Conflict(crate::auth::ENABLE_EXPIRED.into()));
+                }
+                let signed_epoch_allowed =
+                    if let Some((device, signed_by, epoch, frame_epoch)) = authorization {
+                        let fold = verified_fold(&*page, Some(&cache))?;
+                        let roster = fold.state();
+                        if active_signing_key(roster, &device)? != signed_by {
+                            return Err(RowsError::Conflict("wrapper_signature_invalid".into()));
+                        }
+                        Some(upload_epoch_allowed(frame_epoch, epoch, roster.key_epoch))
+                    } else {
+                        None
+                    };
+                if let Some(oldest) = bootstrap_eviction {
+                    if page.account_exists()? {
+                        return Err(RowsError::Conflict(WRAPPER_SIGNATURE_REQUIRED.into()));
                     }
-                    Some(upload_epoch_allowed(frame_epoch, epoch, roster.key_epoch))
-                } else {
-                    None
-                };
-            let effects = wrapper_effects(&*page, &account, &row, signed_epoch_allowed)?;
-            page.apply(&effects)?;
-            // A new binding can reuse a locator whose old ownership was
-            // retired. The writer lock keeps an R2 delete from racing it.
-            page.ack_wrapper_deletes(&[row.locator])
-        })
-        .await;
+                    page.queue_wrapper_deletion(vec![oldest], None)?;
+                    page.record_account_identity(&account_for_write)?;
+                }
+                let effects =
+                    wrapper_effects(&*page, &account_for_write, &row, signed_epoch_allowed)?;
+                page.apply(&effects)?;
+                // A new binding can reuse a locator whose old ownership was
+                // retired. The writer lock keeps an R2 delete from racing it.
+                page.ack_wrapper_deletes(&[row.locator])
+            })
+            .await
+    }
+    .await;
     if let Err(error) = committed {
         if stored {
             let cleanup = if crate::test_hooks_enabled(&account_do.env)
@@ -414,6 +443,17 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
             }
         }
         return wrapper_error(error);
+    }
+    if let Some(oldest) = bootstrap_eviction {
+        if crate::test_hooks_enabled(&account_do.env) {
+            account_do.test_wrapper_retirement_pause.wait().await?;
+        }
+        if let Err(error) = account_do
+            .delete_wrapper_page(rows, &account, vec![oldest])
+            .await
+        {
+            worker::console_error!("deleting replaced bootstrap recovery copy: {error}");
+        }
     }
     Response::ok(if stored { "stored" } else { "exists" })
 }

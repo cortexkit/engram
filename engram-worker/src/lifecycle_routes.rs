@@ -240,8 +240,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(typed_error(403, code));
         }
         if let Some(deadline) = enable_deadline {
+            let Some(attestation) = attestation else {
+                return Some(typed_error(401, "engram_enable_attestation_required"));
+            };
             return Some(
-                enable_genesis::apply(rows, account_do, account_id, request, deadline).await,
+                enable_genesis::apply(rows, account_do, account_id, request, attestation, deadline)
+                    .await,
             );
         }
         if let Some(response) = genesis_credit_denial(&account_do.env, account_id).await {
@@ -293,8 +297,20 @@ async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
     effects: Vec<rows_sql::Effect>,
     bindings: Vec<rows_sql::RosterKeyBinding>,
 ) -> std::result::Result<(), RowsError> {
+    if crate::test_hooks_enabled(&account_do.env) {
+        account_do
+            .test_legacy_genesis_commit_pause
+            .wait()
+            .await
+            .map_err(|error| RowsError::Storage(error.to_string()))?;
+    }
     account_do
         .in_ownership_transaction(rows, move |write_rows| {
+            // The legacy request prepared its effects before entering this
+            // transaction. Another genesis may have committed in between.
+            if write_rows.account_exists()? {
+                return Err(RowsError::Conflict("genesis_exists".into()));
+            }
             commit_genesis(write_rows, &effects, &bindings)
         })
         .await
@@ -1419,6 +1435,27 @@ mod attestation_tests {
 mod bootstrap_usage_tests {
     use super::*;
     use rows_sql::MemRows;
+
+    #[test]
+    fn first_chain_row_cannot_be_replaced() {
+        use rows_sql::{ChainRow, CountingSql, InstanceGauge, RequestCounters, SqlRows};
+        use std::sync::Arc;
+
+        let mut rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("genesis".into()))),
+        ));
+        rows.prepare_unenrolled_schema().unwrap();
+        let insert = |byte| {
+            Effect::InsertChain(ChainRow {
+                seq: 0,
+                wire: vec![byte],
+            })
+        };
+        rows.apply(&[insert(1)]).unwrap();
+        assert!(rows.apply(&[insert(2)]).is_err());
+        assert_eq!(rows.chain_page(0, None).unwrap().rows[0].wire, [1]);
+    }
 
     #[test]
     fn identical_genesis_after_purge_mints_a_new_account_incarnation() {

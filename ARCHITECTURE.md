@@ -598,7 +598,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   permission. The initial storage ceiling must be 1–50 GB (decimal bytes).
   Retrying the identical record acknowledges the original commit without
   changing the account, even after the chain advances. Another first record
-  is refused with `409 genesis_exists`.
+  is refused with `409 genesis_exists`. Before committing a new record,
+  the account checks that it owns the named recovery copy with the attested
+  ciphertext hash; `409 recovery_copy_missing` means the copy must be uploaded
+  again. The same transaction removes other bootstrap copies from ownership
+  and queues their deletion, so only the named copy is charged.
 - **Signed acts.** Only `genesis_create` and the unsigned `quota_set` raise run
   on the account JWT alone. Purge, backup wipe, retention, entry-floor release,
   the reseed family and both quota directions (`QuotaLower`, `QuotaRaise`)
@@ -712,7 +716,9 @@ route and no implemented server reconstruction from R2 mirrors. See
   account, locator, ciphertext hash and next key epoch. A byte-identical
   retry at the same locator is allowed. Before genesis, the standalone
   attestation authorizes an unsigned PUT only for its own account, locator
-  and ciphertext hash. Account-JWT bootstrap PUTs retain their step-up path.
+  and ciphertext hash. If both bootstrap slots are occupied, an attestation-only
+  PUT replaces the oldest copy and durably queues its R2 deletion. Account-JWT
+  bootstrap PUTs retain their step-up path and refuse at the same cap.
   Once the account has a control head, any unsigned PUT is refused with
   `403 wrapper_signature_required`, including a byte-identical repeat.
 - **Out-of-date keys.** Rotation, revoke, approval and capture sealing refuse

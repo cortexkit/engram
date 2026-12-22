@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 #[path = "backup_enable/report.rs"]
 mod report;
+#[path = "backup_enable/wrappers.rs"]
+mod wrappers;
 
 const HEADER: &str = "x-engram-enable-attestation";
 const MIN_QUOTA: u64 = 1_000_000_000;

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::account_do::rows_sql::{self, AccountRows, RowsError, SqlRows};
 use crate::{account_do::EngramAccountDo, auth, typed_error};
+use engram_core::jwt::Attestation;
 use serde::Deserialize;
 use worker::{Response, Result};
 
@@ -24,6 +25,7 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
     account_id: [u8; 16],
     request: LifecycleRequest,
+    attestation: Attestation,
     deadline: u64,
 ) -> Result<Response> {
     let LifecycleRequest::GenesisCreate {
@@ -51,6 +53,24 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
         Ok(Some(_)) => false,
         Err(error) => return refusal(error),
     };
+    // Nothing may evict or delete a copy between checking its ownership and
+    // committing the record that names it. Purge still has its own write fence.
+    let _writer = account_do.wrapper_writer.lock().await;
+    let retired = if credit_checked {
+        match rows.wrapper_locators() {
+            Ok(locators) => locators
+                .into_iter()
+                .filter(|locator| *locator != attestation.wrapper_locator)
+                .collect::<Vec<_>>(),
+            Err(error) => return refusal(error),
+        }
+    } else {
+        Vec::new()
+    };
+    if !retired.is_empty() {
+        crate::bootstrap_wrappers::arm(account_do).await?;
+    }
+    let retired_in_transaction = retired.clone();
     let wire = control_record.clone();
     let applied = account_do
         .in_ownership_transaction(rows, move |page| {
@@ -71,6 +91,13 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
                 // The account was reset between the earlier read and this write.
                 return Err(RowsError::Conflict("purge_in_progress".into()));
             }
+            if !page
+                .wrapper(&attestation.wrapper_locator)?
+                .is_some_and(|row| row.wire_b3 == attestation.wrapper_ct_hash)
+            {
+                return Err(RowsError::Conflict("recovery_copy_missing".into()));
+            }
+            page.queue_wrapper_deletion(retired_in_transaction, Some(0))?;
             let bindings = genesis_bindings(&wire);
             let effects = lifecycle_effects(page, account_id, request)?;
             commit_genesis(page, &effects, &bindings)?;
@@ -81,6 +108,12 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
         Ok(pending) => {
             if let Some(pending) = pending {
                 pending.send_in_background(account_do, rows);
+                if let Err(error) = account_do
+                    .delete_retired_wrappers(rows, &crate::hex(&account_id), retired)
+                    .await
+                {
+                    worker::console_error!("retiring unnamed bootstrap recovery copies: {error}");
+                }
             }
             Response::from_json(&serde_json::json!({"applied": true}))
         }
