@@ -1425,8 +1425,9 @@ fn exhausted_upload_is_transient_does_not_halt_and_next_tick_retries() {
             *puts.entry(&request.path).or_default() += 1;
         }
     }
-    assert!(!puts.is_empty());
-    assert!(puts.values().all(|count| *count == 6), "{puts:?}");
+    // Objects upload side by side. The first one to use up its six attempts ends
+    // the publish, so the others may have been tried fewer times, never more.
+    assert_eq!(puts.values().max(), Some(&6), "{puts:?}");
     let state = Arc::new(state);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(drain_staged_backlog(Arc::clone(&state), params.clone()));
