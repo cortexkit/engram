@@ -1378,6 +1378,7 @@ impl EngramState {
             .get()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let archive_cleanup_pending = crate::hub_cut_jobs::archive::cleanup_pending(self);
         // A single old error is not evidence that reads continued to fail
         // while a long backup kept the scheduler from refreshing health.
         let store_unreadable = snap.store_refresh_failure.as_ref().is_some_and(|failure| {
@@ -1416,6 +1417,7 @@ impl EngramState {
             && readiness_refusal.is_none()
             && config_error.is_none()
             && retired_cache_warnings.is_empty()
+            && !archive_cleanup_pending
             && !store_unreadable
             && self.catalog_write_error.is_none();
         let recovering = snap.session_phases.keys().any(|phase| {
@@ -1498,6 +1500,11 @@ impl EngramState {
                 "An old backup cache must be moved aside before restarting Backup and Restore."
                     .into(),
             );
+        }
+        if archive_cleanup_pending {
+            let sentence = crate::hub_cut_jobs::archive::CLEANUP_SENTENCE;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
         }
         if store_unreadable {
             detail = format!(
@@ -1604,6 +1611,7 @@ impl EngramState {
             || !snap.repo_root_skips.is_empty()
             || readiness_refusal.is_some()
             || !retired_cache_warnings.is_empty()
+            || archive_cleanup_pending
             || self.catalog_write_error.is_some()
         {
             Some(("backup_health_degraded", detail.as_str()))

@@ -159,6 +159,14 @@ pub(crate) fn execute_with_identity(
 ) -> Result<Value> {
     require_entorhinal(stream)?;
     let id = id(params)?;
+    if matches!(method, "cut.seal" | "cut.takeover")
+        && params.get("archive").is_some()
+        && hub_cut_jobs::archive::cleanup_pending(state)
+    {
+        return Err(
+            json!({"error":"unavailable","message":hub_cut_jobs::archive::CLEANUP_SENTENCE}),
+        );
+    }
     if method == "cut.takeover" && params.get("archive").is_some() {
         return hub_cut_jobs::takeover::start_restore(state, store(state)?, id, params);
     }

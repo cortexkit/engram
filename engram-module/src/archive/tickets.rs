@@ -284,6 +284,7 @@ pub(crate) async fn handle(
     params: Value,
     password: Option<Zeroizing<String>>,
 ) -> std::result::Result<Value, (String, String)> {
+    super::require_cleanup(&state, TICKET_OP)?;
     let result = match Request::parse(params, password) {
         Err(refusal) => Err(refusal),
         Ok(request) => tokio::task::spawn_blocking(move || {

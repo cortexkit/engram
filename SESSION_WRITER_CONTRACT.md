@@ -953,6 +953,7 @@ build with `ck app trust`, then reconnect and open a new route.
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
 | `operator_carrier_required` | `archive.ticket`, `archive.list`, `archive.read`, `archive.delete`, `archive.import_begin`, `archive.import_append`, `archive.import_status`, `archive.import_commit` | The caller is not the trusted desktop app. | Stop |
+| `unavailable` | `archive.ticket`, `archive.delete`, `archive.import_begin`, `archive.import_append`, `archive.import_commit` | Files left over from an interrupted archive aren't cleaned up yet. The daemon keeps trying. | Retry |
 | `archive_not_found` | `archive.ticket`, `archive.read`, `archive.delete` | The archive is absent or not yet available to the requested operation. | Stop |
 | `archive_unreadable` | `archive.ticket`, `archive.read`, `archive.import_commit` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. A read whose file size differs from the archive record refuses `damaged`. | Stop |
 | `archive_protection_unavailable` | `archive.ticket` | A computer with backup cannot request a password archive ticket; a computer without backup cannot open an account-key archive. | Stop |
@@ -961,6 +962,13 @@ build with `ck app trust`, then reconnect and open a new route.
 | `not_found` | `archive.import_append`, `archive.import_status`, `archive.import_commit` | The upload ID is unknown or has expired. | Stop |
 | `receiver_disk_full` | `archive.import_begin`, `archive.import_append` | There is not enough space to stage the archive. Free space and retry. | Retry |
 | `invalid_request` | `archive.import_begin`, `archive.import_append`, `archive.import_status`, `archive.import_commit` | Invalid arguments, or an import failed the check named in `detail.reason`: `too_large`, `past_size`, `gap`, `conflict`, `committed`, `incomplete` or `digest`. | Stop |
+
+The daemon cleans up after an interrupted archive when it starts. If a leftover
+file can't be removed or read, the daemon starts anyway, health says so, and it
+tries again after one second, then less often, up to every five minutes. Until
+that works, the operations in the `unavailable` row refuse, and so do `cut.seal`
+and `cut.takeover` with an `archive`. Everything else goes on, including
+`archive.list` and `archive.read` and the cuts that already exist.
 
 The table lists archive-specific errors. `archive.read`, `archive.delete` and
 `archive.ticket` also return `invalid_request` for bad arguments (Stop; fix the

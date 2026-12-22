@@ -521,40 +521,16 @@ pub(crate) fn recover(
     data_dir: &Path,
 ) -> std::result::Result<(), CleanupError> {
     for upload in store.archive_uploads()? {
-        let lock = state
-            .hub_cuts
-            .archive_uploads
-            .parts
-            .for_id(upload.upload_id);
-        let _guard = lock.lock().unwrap();
         let path = part(data_dir, upload.upload_id);
-        match upload.state {
-            ArchiveUploadState::Open => match private_fs::open_options().write(true).open(&path) {
-                Ok(file) if file.metadata()?.len() >= upload.landed => {
-                    truncate_part(&file, upload.landed)?;
-                }
-                Ok(_) => {
-                    store.retire_archive_upload(upload)?;
-                    cleanup::unlink(&path)?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    store.retire_archive_upload(upload)?;
-                }
-                Err(error) => return Err(error.into()),
-            },
-            ArchiveUploadState::Publishing { archive_id, sha256 } => {
-                finish_publishing(state, store, data_dir, upload, archive_id, sha256, true)?;
-                cleanup::unlink(&path)?;
-            }
-            ArchiveUploadState::Committed { .. } => cleanup::unlink(&path)?,
-        }
+        recover_upload(state, store, data_dir, upload, &path).map_err(CleanupError::at(&path))?;
     }
 
     // Begin makes the part durable before inserting the row; expiry removes
     // the row before unlinking the part. Reclaim parts stranded in either gap.
-    let entries = match fs::read_dir(imports(data_dir)) {
+    let folder = imports(data_dir);
+    let entries = match fs::read_dir(&folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        result => result?,
+        result => result.map_err(|error| CleanupError::at(&folder)(error.into()))?,
     };
     for entry in entries {
         let entry = entry?;
@@ -570,9 +546,46 @@ pub(crate) fn recover(
             let lock = state.hub_cuts.archive_uploads.parts.for_id(id);
             let _guard = lock.lock().unwrap();
             if store.archive_upload(id)?.is_none() {
-                cleanup::unlink(&entry.path())?;
+                let path = entry.path();
+                cleanup::unlink(&path).map_err(|error| CleanupError::at(&path)(error.into()))?;
             }
         }
+    }
+    Ok(())
+}
+
+fn recover_upload(
+    state: &EngramState,
+    store: &EngramStore,
+    data_dir: &Path,
+    upload: ArchiveUpload,
+    path: &Path,
+) -> std::result::Result<(), CleanupError> {
+    let lock = state
+        .hub_cuts
+        .archive_uploads
+        .parts
+        .for_id(upload.upload_id);
+    let _guard = lock.lock().unwrap();
+    match upload.state {
+        ArchiveUploadState::Open => match private_fs::open_options().write(true).open(path) {
+            Ok(file) if file.metadata()?.len() >= upload.landed => {
+                truncate_part(&file, upload.landed)?;
+            }
+            Ok(_) => {
+                store.retire_archive_upload(upload)?;
+                cleanup::unlink(path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                store.retire_archive_upload(upload)?;
+            }
+            Err(error) => return Err(error.into()),
+        },
+        ArchiveUploadState::Publishing { archive_id, sha256 } => {
+            finish_publishing(state, store, data_dir, upload, archive_id, sha256, true)?;
+            cleanup::unlink(path)?;
+        }
+        ArchiveUploadState::Committed { .. } => cleanup::unlink(path)?,
     }
     Ok(())
 }

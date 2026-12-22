@@ -13,6 +13,23 @@ pub(crate) enum CleanupError {
     Store(#[from] EngramStoreError),
     #[error("archive cleanup: {0}")]
     Io(#[from] io::Error),
+    /// Only the log may show this: a reply or a health text must not name a
+    /// path.
+    #[error("archive cleanup: {path}: {error}")]
+    File { path: String, error: io::Error },
+}
+
+impl CleanupError {
+    /// Say which file an error belongs to.
+    pub(crate) fn at(path: &Path) -> impl FnOnce(Self) -> Self + '_ {
+        move |error| match error {
+            Self::Io(error) => Self::File {
+                path: path.display().to_string(),
+                error,
+            },
+            error => error,
+        }
+    }
 }
 
 /// Serialize final-name ownership changes and file operations for each ID.
@@ -71,7 +88,7 @@ pub(crate) fn unlink_unowned(
     Ok(())
 }
 
-pub(crate) fn sweep_temps(data_dir: &Path, locks: &Locks) -> io::Result<()> {
+pub(crate) fn sweep_temps(data_dir: &Path, locks: &Locks) -> Result<(), CleanupError> {
     for_file_name(&data_dir.join("archives/.tmp"), |path, name| {
         if let Some(stem) = name.strip_suffix(".tmp") {
             let lock = engram_core::wire_hex::decode(stem).map(|id| locks.for_id(id));
@@ -100,13 +117,13 @@ pub(crate) fn sweep_orphans(
     })
 }
 
-fn for_file_name<E: From<io::Error>>(
+fn for_file_name(
     folder: &Path,
-    mut action: impl FnMut(&Path, &str) -> Result<(), E>,
-) -> Result<(), E> {
+    mut action: impl FnMut(&Path, &str) -> Result<(), CleanupError>,
+) -> Result<(), CleanupError> {
     let entries = match fs::read_dir(folder) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        result => result?,
+        result => result.map_err(|error| CleanupError::at(folder)(error.into()))?,
     };
     for entry in entries {
         let entry = entry?;
@@ -114,7 +131,8 @@ fn for_file_name<E: From<io::Error>>(
             continue;
         }
         if let Some(name) = entry.file_name().to_str() {
-            action(&entry.path(), name)?;
+            let path = entry.path();
+            action(&path, name).map_err(CleanupError::at(&path))?;
         }
     }
     Ok(())

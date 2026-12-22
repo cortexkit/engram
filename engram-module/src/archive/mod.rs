@@ -8,6 +8,25 @@ mod secrets_tests;
 
 use crate::{keystore::PersistedState, state::enrollment_load_failure, EngramState};
 
+/// The operations that begin, change or remove an archive. They wait until
+/// what an interrupted one left behind is cleaned up. Listing and reading
+/// finished archives goes on.
+pub(crate) const WAIT_FOR_CLEANUP: [&str; 5] = [
+    tickets::TICKET_OP,
+    ops::DELETE_OP,
+    import::BEGIN_OP,
+    import::APPEND_OP,
+    import::COMMIT_OP,
+];
+
+pub(crate) fn require_cleanup(state: &EngramState, method: &str) -> Result<(), (String, String)> {
+    use crate::hub_cut_jobs::archive::{cleanup_pending, CLEANUP_SENTENCE};
+    if WAIT_FOR_CLEANUP.contains(&method) && cleanup_pending(state) {
+        return Err(("unavailable".into(), CLEANUP_SENTENCE.into()));
+    }
+    Ok(())
+}
+
 /// Local-only enrollments have no cloud recovery copy of their backup keys.
 fn backs_up_to_cloud(state: &PersistedState) -> bool {
     state.cloud_account || state.cloud_quota_bytes.is_some()

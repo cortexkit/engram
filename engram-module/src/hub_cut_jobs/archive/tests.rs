@@ -1354,3 +1354,108 @@ async fn an_archive_whose_history_cannot_be_read_waits_longer_after_each_try() {
     assert_eq!(attempts(&state), 15, "one last look finds nothing to write");
     writer.abort();
 }
+
+/// A leftover file that this user can't delete, as after a crash while a
+/// scanner held it. The folder is writable again when this is dropped.
+#[cfg(unix)]
+struct Leftover {
+    folder: PathBuf,
+    file: PathBuf,
+}
+
+#[cfg(unix)]
+impl Leftover {
+    fn new(data_dir: &Path) -> Self {
+        let folder = data_dir.join("archives/.tmp");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("{}.tmp", crate::hex16(&OTHER)));
+        fs::write(&file, b"left behind").unwrap();
+        let leftover = Self { folder, file };
+        leftover.set_mode(0o500);
+        leftover
+    }
+
+    fn set_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&self.folder, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        self.set_mode(0o700);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_leftover_archive_file_does_not_stop_the_module_from_starting() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    drop(state);
+    let leftover = Leftover::new(&dir.0);
+    let descriptor = test_support::ceremony_test_storage_descriptor(&dir.0);
+    test_support::production_startup_result(&descriptor)
+        .await
+        .unwrap();
+    assert!(leftover.file.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn archives_wait_for_a_cleanup_that_is_retried_by_itself() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    call(&state, "cut.seal", &request(ID, &[], None)).unwrap();
+    drop(state);
+    let leftover = Leftover::new(&dir.0);
+
+    let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
+    let state = Arc::new(state);
+    clean_up_at_startup(&state, state.store.as_ref().unwrap(), &dir.0);
+    let writer = {
+        let (state, path) = (Arc::clone(&state), dir.0.clone());
+        tokio::spawn(async move { run(&state, &path).await })
+    };
+    tokio::time::sleep(super::super::Duration::from_secs(60)).await;
+
+    let new = [0x75; 16];
+    let seal = request(new, &[], None);
+    let restore = json!({
+        "cutId": crate::hex16(&new), "archive": {"archiveId": crate::hex16(&ID)},
+    });
+    for (method, params) in [("cut.seal", &seal), ("cut.takeover", &restore)] {
+        let refusal = call(&state, method, params).unwrap_err();
+        assert_eq!(refusal["error"], "unavailable", "{method}");
+    }
+    for method in crate::archive::WAIT_FOR_CLEANUP {
+        let refusal = if method == crate::archive::tickets::TICKET_OP {
+            crate::archive::tickets::handle(Arc::clone(&state), json!({}), None).await
+        } else {
+            crate::dispatch_management_op(&state, method, &json!({}))
+        };
+        assert_eq!(refusal.unwrap_err().0, "unavailable", "{method}");
+    }
+    crate::dispatch_management_op(&state, crate::archive::ops::LIST_OP, &json!({})).unwrap();
+    let archive =
+        || call(&state, "cut.status", &request(ID, &[], None)).unwrap()["archive"]["state"].take();
+    assert_eq!(archive(), "writing");
+    state.refresh_health_cache();
+    let (_, detail, _) = state.health_report();
+    assert!(detail.contains(CLEANUP_SENTENCE), "{detail}");
+    assert!(!detail.contains(&dir.0.display().to_string()), "{detail}");
+
+    leftover.set_mode(0o700);
+    tokio::time::sleep(super::super::Duration::from_secs(300)).await;
+    assert!(!leftover.file.exists());
+    assert_eq!(archive(), "written");
+    call(&state, "cut.seal", &seal).unwrap();
+    state.refresh_health_cache();
+    let (_, detail, _) = state.health_report();
+    assert!(!detail.contains(CLEANUP_SENTENCE));
+    writer.abort();
+}

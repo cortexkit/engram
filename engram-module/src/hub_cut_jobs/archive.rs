@@ -3,7 +3,7 @@ use std::{
     fs::{self, File},
     io::{self, Seek},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 
 use engram_core::{
@@ -87,7 +87,7 @@ impl Deferred {
 impl Writer {
     #[cfg(test)]
     fn attempts(&self) -> usize {
-        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+        self.attempts.load(Ordering::SeqCst)
     }
 
     fn enqueue(&self, work: Work) {
@@ -312,6 +312,55 @@ fn remove_archive_files(store: &EngramStore, id: Id, paths: &Paths) -> Result<()
     Ok(temp?)
 }
 
+/// Why no archive can be saved, restored, imported or deleted right now.
+pub(crate) const CLEANUP_SENTENCE: &str = "Files left over from an interrupted archive couldn't be cleaned up, so archives can't be saved, restored or deleted yet. Backup and Restore keeps trying.";
+
+/// Clean up what an earlier process left behind, before the daemon takes its
+/// first request. If a file can't be removed or read, everything else starts
+/// anyway: archive requests are refused, and `run` tries again.
+pub(crate) fn clean_up_at_startup(state: &EngramState, store: &EngramStore, data_dir: &Path) {
+    if let Err(error) = recover_startup(state, store, data_dir) {
+        eprintln!("engram: archives wait for a cleanup that failed: {error}");
+        state
+            .hub_cuts
+            .archive_cleanup_pending
+            .store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn cleanup_pending(state: &EngramState) -> bool {
+    state
+        .hub_cuts
+        .archive_cleanup_pending
+        .load(Ordering::Acquire)
+}
+
+async fn finish_cleanup(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>) {
+    const CLEANUP: Id = [0; 16];
+    let mut retries = UploadRetries::default();
+    while cleanup_pending(state) {
+        retries.defer(CLEANUP);
+        tokio::time::sleep(retries.until_next().unwrap_or_default()).await;
+        let (task, data_dir) = (Arc::clone(state), Arc::clone(data_dir));
+        let cleaned = tokio::task::spawn_blocking(move || {
+            recover_startup(&task, task.store.as_ref().unwrap(), &data_dir)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        match cleaned {
+            Ok(()) => {
+                eprintln!("engram: the archive cleanup succeeded");
+                state
+                    .hub_cuts
+                    .archive_cleanup_pending
+                    .store(false, Ordering::Release);
+            }
+            Err(error) => eprintln!("engram: archives still wait for their cleanup: {error}"),
+        }
+    }
+}
+
 pub(crate) fn recover_startup(
     state: &EngramState,
     store: &EngramStore,
@@ -321,6 +370,7 @@ pub(crate) fn recover_startup(
     cleanup::sweep_temps(data_dir, locks)?;
     crate::archive::import::recover(state, store, data_dir)?;
     cleanup::sweep_orphans(data_dir, locks, store)?;
+    let mut resume = Vec::new();
     for id in store.writing_archive_ids()? {
         let lock = locks.for_id(id);
         let _guard = lock.lock().unwrap();
@@ -330,12 +380,16 @@ pub(crate) fn recover_startup(
         match source.job.protection {
             ArchiveSealProtection::Password { .. } => {
                 store.fail_archive_write(id, "interrupted", None)?;
-                remove_archive_files(store, id, &Paths::new(data_dir, id))?;
+                let paths = Paths::new(data_dir, id);
+                remove_archive_files(store, id, &paths).map_err(CleanupError::at(&paths.folder))?;
             }
-            ArchiveSealProtection::AccountKeys { .. } => {
-                state.hub_cuts.archive_writer.enqueue(Work::Resume(id));
-            }
+            ArchiveSealProtection::AccountKeys { .. } => resume.push(id),
         }
+    }
+    // Only now: after an error above, a later run goes through all of them
+    // again.
+    for id in resume {
+        state.hub_cuts.archive_writer.enqueue(Work::Resume(id));
     }
     Ok(())
 }
@@ -745,6 +799,7 @@ pub(crate) fn write_and_observe_temp_for_test(
 
 pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
     let data_dir = Arc::new(PathBuf::from(data_dir));
+    finish_cleanup(state, &data_dir).await;
     loop {
         let work = state.hub_cuts.archive_writer.next().await;
         if run_work(state, &data_dir, work).await {
@@ -759,7 +814,7 @@ async fn run_work(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>, work: Work)
         .hub_cuts
         .archive_writer
         .attempts
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        .fetch_add(1, Ordering::SeqCst);
     let attempt = loop {
         let state = Arc::clone(state);
         let data_dir = Arc::clone(data_dir);

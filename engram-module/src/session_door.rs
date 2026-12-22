@@ -600,6 +600,12 @@ pub const ARCHIVE_MANAGEMENT_REFUSALS: &[RetentionRefusal] = &[
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
+        code: "unavailable",
+        methods: &crate::archive::WAIT_FOR_CLEANUP,
+        meaning: "Files left over from an interrupted archive aren't cleaned up yet. The daemon keeps trying.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
         code: "archive_not_found",
         methods: &[crate::archive::tickets::TICKET_OP, crate::archive::ops::READ_OP, crate::archive::ops::DELETE_OP],
         meaning: "The archive is absent or not yet available to the requested operation.",

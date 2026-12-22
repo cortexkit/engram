@@ -279,6 +279,7 @@ The health summary is one line. It may show these sentences:
 - **"The vault's backup keys do not match the keystore."** The keys in the vault and the setup file disagree.
 - **"The vault has no backup keys. Recover this computer or add it again from another computer that already backs up."** This computer is set up for backup, but its backup keys are gone from the Credential Vault. See [Recover after losing every computer](#recover-after-losing-every-computer) if no other computer backs up.
 - **"The backup keystore could not be read."** The setup file in the data folder can't be read. The verbose output gives the reason.
+- **"Files left over from an interrupted archive couldn't be cleaned up, so archives can't be saved, restored or deleted yet."** Backup and Restore keeps trying, and everything else goes on. If the sentence stays, another program may hold the file, or it belongs to another user. The log names the file.
 - **"Settings are invalid: …"** A setting is wrong. Backup and Restore keeps using the last valid settings. Fix the setting named in the sentence.
 - **"The backup store could not be read for at least 10 minutes. Backup status may be out of date."** Check local store access before relying on the reported backup state.
 - **"… restore runs need recovery before backups can run …"** A restore was interrupted, and backups wait until it is repaired. Look at the restore named in the sentence, then restart.

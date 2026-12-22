@@ -68,6 +68,8 @@ pub(crate) struct Runtime {
     handoff_defects: Mutex<HandoffDefects>,
     handoff_retries: Mutex<handoff::RetrySchedule>,
     archive_writer: archive::Writer,
+    /// Files an earlier process left behind are not cleaned up yet.
+    archive_cleanup_pending: std::sync::atomic::AtomicBool,
     pub(crate) archive_locks: crate::archive::cleanup::Locks,
     pub(crate) archive_uploads: crate::archive::import::Uploads,
 }

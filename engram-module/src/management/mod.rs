@@ -921,6 +921,7 @@ pub(crate) fn dispatch_management_op(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (String, String)> {
+    archive::require_cleanup(state, method)?;
     match method {
         archive::ops::LIST_OP => archive::ops::list(state),
         archive::ops::READ_OP => archive::ops::read(state, params),
