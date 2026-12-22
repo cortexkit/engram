@@ -28,11 +28,18 @@ fn rotate(recovery: &SigningKey) -> RecordBody {
     RecordBody::KeyRotate {
         new_key_epoch: 1,
         new_wrapper_locator: [8; 32],
-        new_wrapper_ct_hash: [9; 32],
+        new_wrapper_ct_hash: *blake3::hash(&rotation_copy()).as_bytes(),
         new_recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
         bmk_commitment: [10; 32],
         ts: 4,
     }
+}
+
+/// The recovery copy that `rotate` names.
+fn rotation_copy() -> Vec<u8> {
+    let mut wire = vec![7; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    wire
 }
 
 fn gc_plan() -> RecordBody {
@@ -188,6 +195,14 @@ fn control_roster_accepts_device_kinds_but_recovery_requires_its_jwt_route() {
     let added = next(&genesis, &owner, add(&second));
     let revoked = next(&added, &owner, revoke(&second));
     let rotated = next(&revoked, &owner, rotate(&authority));
+    expect(
+        client
+            .put_device_wrapper(ACCOUNT, &owner, &[8; 32], &rotation_copy(), 1)
+            .unwrap(),
+        200,
+        "",
+        "the rotation's recovery copy",
+    );
     for (record, roster, kind) in [
         (
             &added,

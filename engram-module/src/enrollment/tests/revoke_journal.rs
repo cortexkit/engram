@@ -933,6 +933,35 @@ fn competing_rotation_settles_on_revoke_and_rotation_readback() {
 }
 
 #[test]
+fn a_rotation_whose_copy_is_gone_uploads_it_again() {
+    let _kdf = kdf();
+    let uploads = |f: &Fixture| {
+        let cloud = f.cloud.state.lock().unwrap();
+        cloud
+            .requests
+            .iter()
+            .filter(|(method, path)| method == "PUT" && path.starts_with("/wrapper/"))
+            .count()
+    };
+    let f = Fixture::new(3);
+    f.cloud.state.lock().unwrap().lose_copies = 1;
+    assert_eq!(f.revoke().unwrap()["rotation"], "landed");
+    // One before the removal, one before the rotation, one after the refusal.
+    assert_eq!(uploads(&f), 3);
+    f.finish();
+
+    // It doesn't go on for ever, and the next call finishes the removal.
+    let f = Fixture::new(3);
+    f.cloud.state.lock().unwrap().lose_copies = 2;
+    assert_eq!(f.revoke().unwrap_err().0, "rotation_not_committed");
+    assert_eq!(uploads(&f), 3);
+    assert!(f.journal().is_some());
+    assert_eq!(f.revoke().unwrap()["rotation"], "landed");
+    assert!(f.journal().is_none());
+    f.finish();
+}
+
+#[test]
 fn revoke_capacity_refuses_before_writing_and_completes_at_last_ordinary_slot() {
     let _kdf = kdf();
     let f = Fixture::new(4_088);

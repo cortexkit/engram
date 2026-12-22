@@ -38,11 +38,18 @@ fn rotate(epoch: u32) -> RecordBody {
     RecordBody::KeyRotate {
         new_key_epoch: epoch,
         new_wrapper_locator: [8; 32],
-        new_wrapper_ct_hash: [9; 32],
+        new_wrapper_ct_hash: *blake3::hash(&rotation_copy()).as_bytes(),
         new_recovery_authority_pubkey: key(0).verifying_key().to_bytes(),
         bmk_commitment: [10; 32],
         ts: 3,
     }
+}
+
+/// The recovery copy that every `rotate` names.
+fn rotation_copy() -> Vec<u8> {
+    let mut wire = vec![7; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    wire
 }
 
 fn gc_plan() -> RecordBody {
@@ -300,6 +307,14 @@ fn control_chain_reserves_eight_slots_for_active_revokers_and_remains_readable()
     // Leave these slots free to check that all eight revokers can rotate.
     assert_chain_bytes(&owner, &chain);
 
+    status(
+        owner
+            .put_device_wrapper(ACCOUNT, &key(2), &[8; 32], &rotation_copy(), 1)
+            .unwrap(),
+        200,
+        "",
+        "the rotations' recovery copy",
+    );
     for (epoch, seed) in (1..=8).zip(2..=9) {
         let revoker = key(seed);
         let record = next(&chain, &revoker, rotate(epoch));

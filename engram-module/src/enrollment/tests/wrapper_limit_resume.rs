@@ -20,8 +20,18 @@ fn owned_wrappers(worker: &mut WorkerHarness, account: [u8; 16]) -> i64 {
 
 #[test]
 fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
+    revoke_on_a_full_account([0x9d; 16], false);
+}
+
+#[test]
+fn a_revoke_on_an_account_full_of_old_copies_completes_at_once() {
+    revoke_on_a_full_account([0x9e; 16], true);
+}
+
+/// `readable` says whether the Worker can tell from their headers that the
+/// copies filling the account belong to past key epochs.
+fn revoke_on_a_full_account(account: [u8; 16], readable: bool) {
     let _kdf = kdf();
-    let account = [0x9d; 16];
     let Some((mut worker, path, state, code)) = enrolled_worker(account) else {
         return;
     };
@@ -66,13 +76,31 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
     client
         .mint_worker_token(account, &signer, ks.control_head, ks.account_generation)
         .unwrap();
+    let mut old_copy = ks.wrapper_wire.clone();
+    if !readable {
+        // A format from a newer release. The Worker leaves such a copy alone
+        // unless the history names it, so an upload can't make room and the
+        // account stays full until the background scan of the history.
+        old_copy[4] = 0xff;
+        worker
+            .with_worker_stopped(|persist| {
+                let (db, _) = engram_worker_harness::open_account_do(persist, account)?;
+                db.execute("DELETE FROM v2_wrappers", [])
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let reply = client
+            .put_device_wrapper(account, &signer, &[0xee; 32], &old_copy, 1)
+            .unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
     for epoch in 1..=63u8 {
         let locator = [epoch; 32];
         assert_ne!(locator, ks.wrapper_locator);
         let wrapper = if epoch == 63 {
             &current_copy
         } else {
-            &ks.wrapper_wire
+            &old_copy
         };
         let reply = client
             .put_device_wrapper(account, &signer, &locator, wrapper, 1)
@@ -130,6 +158,17 @@ fn stranded_revoke_resumes_when_first_alarm_frees_a_wrapper_slot() {
             seed().map_err(|error| error.to_string())
         })
         .unwrap();
+
+    if readable {
+        assert_eq!(owned_wrappers(&mut worker, account), 64);
+        let done = state.revoke(&params).unwrap();
+        assert_eq!(done["rotation"], "landed");
+        assert_eq!(done["keyEpoch"], 64);
+        assert_eq!(owned_wrappers(&mut worker, account), 1);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        return;
+    }
 
     // Land only the journaled revoke, as a daemon that reserved no wrapper
     // slot could do. Its first rotation attempt must hit the full account.

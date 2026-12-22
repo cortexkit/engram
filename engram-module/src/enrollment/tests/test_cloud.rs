@@ -22,6 +22,8 @@ pub(super) struct CloudState {
     pub before_rotation: Option<CompetingRotation>,
     pub after_reset: Option<control::ControlRecord>,
     pub wrappers: std::collections::BTreeMap<String, Vec<u8>>,
+    /// How many of the next rotations find the copy they name gone.
+    pub lose_copies: u32,
     pub drop_append_and_readback: bool,
     pub drop_rekey_and_readback: bool,
     pub enforce_capacity: bool,
@@ -64,6 +66,7 @@ impl TestCloud {
             before_rotation: None,
             after_reset: None,
             wrappers: Default::default(),
+            lose_copies: 0,
             drop_append_and_readback: false,
             drop_rekey_and_readback: false,
             enforce_capacity: false,
@@ -337,6 +340,24 @@ fn serve(
                     )
                     .unwrap();
                 return;
+            }
+            if let control::RecordBody::KeyRotate {
+                new_wrapper_locator,
+                new_wrapper_ct_hash,
+                ..
+            } = &record.body
+            {
+                if state.lose_copies > 0 {
+                    state.lose_copies -= 1;
+                    state.wrappers.remove(&crate::hex32(new_wrapper_locator));
+                }
+                match state.wrappers.get(&crate::hex32(new_wrapper_locator)) {
+                    None => return reject(stream, 409, "wrapper_missing"),
+                    Some(wire) if blake3::hash(wire).as_bytes() != new_wrapper_ct_hash => {
+                        return reject(stream, 409, "wrapper_hash_mismatch");
+                    }
+                    Some(_) => {}
+                }
             }
             let drop_rekey = state.drop_rekey_and_readback
                 && matches!(record.body, control::RecordBody::RosterRekey { .. });

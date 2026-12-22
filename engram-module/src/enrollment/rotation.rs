@@ -1081,23 +1081,33 @@ impl EngramState {
                 }
                 return Err(refusal);
             }
-            target
-                .put_rotation_wrapper(
-                    &ks.account_id,
-                    &signer,
-                    &material.wrapper_locator,
-                    &material.wrapper_wire,
-                    u64::from(wal.new_epoch),
+            let upload_and_append = || {
+                target
+                    .put_rotation_wrapper(
+                        &ks.account_id,
+                        &signer,
+                        &material.wrapper_locator,
+                        &material.wrapper_wire,
+                        u64::from(wal.new_epoch),
+                    )
+                    .map_err(cloud_route_error)?;
+                Ok::<_, (String, String)>(
+                    target
+                        .control_append(
+                            ks.account_id,
+                            &signer,
+                            stored.parent,
+                            material.control_record.clone(),
+                        )
+                        .err(),
                 )
-                .map_err(cloud_route_error)?;
-            let append_error = target
-                .control_append(
-                    ks.account_id,
-                    &signer,
-                    stored.parent,
-                    material.control_record.clone(),
-                )
-                .err();
+            };
+            let mut append_error = upload_and_append()?;
+            // The cloud takes a rotation only while it has the copy that the
+            // record names. Nothing landed, so the same record can go again.
+            if append_error.as_ref().is_some_and(is_recovery_copy_missing) {
+                append_error = upload_and_append()?;
+            }
 
             (chain, roster) = super::revoke::read_revoke_chain(target, ks).map_err(|(code, detail)| {
                 if code == "chain_rollback_detected" || (revoke_id.is_none() && code == "chain_invalid") {

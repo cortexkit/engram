@@ -176,6 +176,10 @@ pub struct EngramAccountDo {
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
     wrapper_wake: Cell<Option<bool>>,
+    /// The key epoch in the header of stored recovery copies that a full
+    /// account's uploads have read, `None` if the header has none. A copy
+    /// never changes, so none is read twice while this instance lives.
+    pub(super) wrapper_epochs: RefCell<std::collections::BTreeMap<[u8; 32], Option<u32>>>,
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
     usage_writer: futures_util::lock::Mutex<()>,
     /// Window start and count of verified `POST /sync` requests this minute
@@ -520,6 +524,7 @@ impl DurableObject for EngramAccountDo {
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
             wrapper_wake: Cell::new(None),
+            wrapper_epochs: RefCell::default(),
             purge_finish_writer: futures_util::lock::Mutex::new(()),
             usage_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0)),
@@ -1468,6 +1473,18 @@ impl EngramAccountDo {
         let locators = rows
             .wrapper_delete_page(true)
             .map_err(|error| Error::RustError(error.to_string()))?;
+        self.delete_retired_wrappers(rows, &hex(&account), locators)
+            .await
+    }
+
+    /// Delete the bytes of copies whose ownership a committed transaction
+    /// ended. The caller holds the wrapper writer lock since before then.
+    pub(super) async fn delete_retired_wrappers<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        account: &str,
+        locators: Vec<[u8; 32]>,
+    ) -> Result<()> {
         if locators.is_empty() {
             return Ok(());
         }
@@ -1477,8 +1494,7 @@ impl EngramAccountDo {
         if let Err(error) = self.rearm_publish_alarm(rows).await {
             console_error!("arming wrapper delete retry: {error}");
         }
-        self.delete_wrapper_page(rows, &hex(&account), locators)
-            .await?;
+        self.delete_wrapper_page(rows, account, locators).await?;
         self.refresh_wrapper_wake(rows)?;
         Ok(())
     }

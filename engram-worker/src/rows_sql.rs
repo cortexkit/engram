@@ -1880,41 +1880,59 @@ impl<B: SqlBackend> SqlRows<B> {
         if let Effect::InsertChain(row) = effect {
             // The roster route has verified the record before applying it.
             // Retire ownership in the append transaction, never in the R2 step.
-            if let Some(engram_core::control::ControlRecord {
-                body:
-                    engram_core::control::RecordBody::KeyRotate {
-                        new_wrapper_locator,
-                        ..
-                    }
-                    | engram_core::control::RecordBody::RecoveryRenew {
-                        new_wrapper_locator,
-                        ..
-                    },
-                ..
-            }) = engram_core::control::record_from_bytes(&row.wire)
-            {
-                self.retire_superseded_wrappers(row.seq, new_wrapper_locator)?;
+            use engram_core::control::RecordBody;
+            match engram_core::control::record_from_bytes(&row.wire).map(|record| record.body) {
+                Some(RecordBody::KeyRotate {
+                    new_wrapper_locator,
+                    ..
+                }) => self.retire_other_wrappers(row.seq, new_wrapper_locator)?,
+                Some(RecordBody::RecoveryRenew {
+                    new_wrapper_locator,
+                    ..
+                }) => self.retire_superseded_wrappers(row.seq, new_wrapper_locator)?,
+                _ => {}
             }
         }
         Ok(())
     }
 
-    fn retire_superseded_wrappers(&self, seq: u64, current: [u8; 32]) -> R<()> {
-        self.ack_wrapper_deletes(&[current])?;
-        let owned = self
-            .counting
+    /// The stored recovery copies, at most as many as an account may have.
+    pub(crate) fn wrapper_locators(&self) -> R<Vec<[u8; 32]>> {
+        self.counting
             .query_typed::<WrapperLocatorSql>(
                 "SELECT locator FROM v2_wrappers ORDER BY locator LIMIT ?",
                 &[SqlParam::Integer(WRAPPER_CLEANUP_PAGE as i64)],
             )
-            .map_err(RowsError::Storage)?;
-        let mut older = std::collections::BTreeSet::new();
-        for row in owned {
-            let locator = fixed(row.locator.clone(), "wrapper locator")?;
-            if locator != current {
-                older.insert(locator);
-            }
-        }
+            .map_err(RowsError::Storage)?
+            .into_iter()
+            .map(|row| fixed(row.locator.clone(), "wrapper locator"))
+            .collect()
+    }
+
+    /// A rotation moved the account to a new key epoch, so no later record can
+    /// name any other stored copy: a rotation to this epoch or an earlier one
+    /// is refused, and nobody could upload a copy for the epoch after it yet.
+    fn retire_other_wrappers(&self, seq: u64, current: [u8; 32]) -> R<()> {
+        self.ack_wrapper_deletes(&[current])?;
+        let others = self
+            .wrapper_locators()?
+            .into_iter()
+            .filter(|locator| *locator != current)
+            .collect();
+        self.retire_wrapper_rows(others, Some(seq))?;
+        // Nothing older is left for the background scan of the history.
+        self.save_wrapper_backfill(0, Some(current))
+    }
+
+    /// A renewal stays at its key epoch, so another computer's copy for the
+    /// next rotation may be waiting. Retire only what a record named before.
+    fn retire_superseded_wrappers(&self, seq: u64, current: [u8; 32]) -> R<()> {
+        self.ack_wrapper_deletes(&[current])?;
+        let mut older: std::collections::BTreeSet<_> = self
+            .wrapper_locators()?
+            .into_iter()
+            .filter(|locator| *locator != current)
+            .collect();
         if !older.is_empty() {
             // A live replacement must retire even the old locators that the
             // background scan has not reached yet. The chain and owned set
@@ -1930,7 +1948,13 @@ impl<B: SqlBackend> SqlRows<B> {
         self.save_wrapper_backfill(0, Some(current))
     }
 
-    fn retire_wrapper_rows(&self, locators: Vec<[u8; 32]>, rotation: Option<u64>) -> R<()> {
+    /// Remove ownership and refund the bytes. `rotation` is the record that
+    /// superseded the copies, if one did.
+    pub(crate) fn retire_wrapper_rows(
+        &self,
+        locators: Vec<[u8; 32]>,
+        rotation: Option<u64>,
+    ) -> R<()> {
         if locators.is_empty() {
             return Ok(());
         }

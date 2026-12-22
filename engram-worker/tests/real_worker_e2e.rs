@@ -1718,11 +1718,20 @@ fn v3_publish_control_change(
     account.send_declaration_page(page)?;
 
     let mut devices = vec![account.pseudonym];
+    let mut copy = vec![0x74; 96];
+    copy[..4].copy_from_slice(b"ENGW");
+    if rotate {
+        assert_response(
+            &account.put_device_wrapper(&[0x71; 32], &copy)?,
+            200,
+            "the rotation's recovery copy",
+        )?;
+    }
     let change = if rotate {
         RecordBody::KeyRotate {
             new_key_epoch: 1,
             new_wrapper_locator: [0x71; 32],
-            new_wrapper_ct_hash: [0x74; 32],
+            new_wrapper_ct_hash: *blake3::hash(&copy).as_bytes(),
             new_recovery_authority_pubkey: peer.verifying_key().to_bytes(),
             bmk_commitment: [0x72; 32],
             ts: 2,

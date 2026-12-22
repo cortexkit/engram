@@ -12,6 +12,11 @@ const ENROLLED_WRAPPERS: u64 = 64;
 /// The refusal for an unsigned wrapper upload to an account that has a
 /// control head.
 const WRAPPER_SIGNATURE_REQUIRED: &str = "wrapper_signature_required";
+const COUNT_LIMIT: &str = "wrapper_count_limit";
+/// How many stored headers one upload to a full account reads at most.
+const HEADERS_PER_UPLOAD: usize = 16;
+/// Enough of a copy to parse its header, in either format.
+const HEADER_BYTES: u64 = 64;
 
 /// `signed_epoch_allowed` is `None` for an unsigned account sign-in upload.
 fn wrapper_effects(
@@ -57,7 +62,7 @@ fn wrapper_effects(
             BOOTSTRAP_WRAPPERS
         }
     {
-        return Err(RowsError::Conflict("wrapper_count_limit".into()));
+        return Err(RowsError::Conflict(COUNT_LIMIT.into()));
     }
     let mut effects = vec![Effect::UpsertWrapper(row.clone())];
     if enrolled {
@@ -87,6 +92,101 @@ fn upload_epoch_allowed(format_2_epoch: Option<u32>, requested: u64, current: u3
     // current epoch is only for renewal and must say so in its format-2 frame.
     requested == u64::from(current) + 1
         || (requested == u64::from(current) && format_2_epoch == Some(current))
+}
+
+/// Free slots in a full account from copies that no record names. Returns
+/// whether it freed any. The caller holds the wrapper writer lock, which every
+/// append of a control record takes too.
+///
+/// A landed rotation leaves no such copy behind. These come from before it did
+/// that, or from rotations and renewals that never landed at this key epoch.
+/// Copies of past epochs go first: nothing can name them any more. One of the
+/// current epoch could only be named by a renewal, which is refused without its
+/// copy and then uploads it again. One for the next epoch always stays, since
+/// another computer's rotation may be about to name it.
+async fn make_room<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    account: &str,
+    named: [u8; 32],
+    epoch: u32,
+) -> Result<bool> {
+    let storage = |error: RowsError| worker::Error::RustError(error.to_string());
+    let bucket = account_do.env.bucket("ENGRAM_OBJECTS")?;
+    let mut stored = rows.wrapper_locators().map_err(storage)?;
+    // Headers known from earlier uploads are lost when this instance ends, and
+    // a renewal tries only once a day. Starting anywhere lets such uploads get
+    // past any number of copies that must stay.
+    let mut start = [0; 8];
+    getrandom::getrandom(&mut start)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let start = u64::from_le_bytes(start) % stored.len().max(1) as u64;
+    stored.rotate_left(start as usize);
+    account_do
+        .wrapper_epochs
+        .borrow_mut()
+        .retain(|locator, _| stored.contains(locator));
+    let (mut past, mut current) = (Vec::new(), Vec::new());
+    let mut reads = 0;
+    for locator in stored.into_iter().filter(|locator| *locator != named) {
+        let known = account_do.wrapper_epochs.borrow().get(&locator).copied();
+        let sealed_for = match known {
+            Some(sealed_for) => sealed_for,
+            None if reads == HEADERS_PER_UPLOAD => continue,
+            None => {
+                reads += 1;
+                rows.counting()
+                    .counters()
+                    .add_usage(crate::metering::MeterDelta {
+                        r2_class_b_ops: 1,
+                        ..Default::default()
+                    });
+                let object = bucket
+                    .get(wrapper_routes::key(account, &hex(&locator)))
+                    .range(worker::Range::OffsetWithLength {
+                        offset: 0,
+                        length: HEADER_BYTES,
+                    })
+                    .execute()
+                    .await?;
+                let Some(body) = object.as_ref().and_then(|object| object.body()) else {
+                    // A row without bytes protects nothing.
+                    past.push(locator);
+                    continue;
+                };
+                let sealed_for = engram_core::wrapper::parse_wrapper_frame(&body.bytes().await?)
+                    .ok()
+                    .map(|frame| frame.wrapper_epoch);
+                account_do
+                    .wrapper_epochs
+                    .borrow_mut()
+                    .insert(locator, sealed_for);
+                sealed_for
+            }
+        };
+        match sealed_for {
+            Some(sealed_for) if sealed_for < epoch => past.push(locator),
+            Some(sealed_for) if sealed_for == epoch => current.push(locator),
+            _ => {}
+        }
+    }
+    let retired = if past.is_empty() { current } else { past };
+    if retired.is_empty() {
+        return Ok(false);
+    }
+    let locators = retired.clone();
+    account_do
+        .in_ownership_transaction(rows, move |page| page.retire_wrapper_rows(locators, None))
+        .await
+        .map_err(storage)?;
+    if let Err(error) = account_do
+        .delete_retired_wrappers(rows, account, retired)
+        .await
+    {
+        // The alarm finishes the committed batch.
+        worker::console_error!("deleting unnamed recovery copies: {error}");
+    }
+    Ok(true)
 }
 
 fn active_signing_key(
@@ -161,6 +261,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         .to_owned();
     let mut authorization = None;
     let mut signed_epoch_allowed = None;
+    let mut now = None;
     if let Some(device) = signed_device {
         let Some(device) = crate::decode_hex::<16>(&device) else {
             return typed_error(400, "malformed_wrapper_binding");
@@ -199,8 +300,15 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
             headers.epoch,
             roster.key_epoch,
         ));
+        now = Some((roster.wrapper_locator, roster.key_epoch));
     }
-    if let Err(error) = wrapper_effects(rows, &account, &row, signed_epoch_allowed) {
+    let mut admitted = wrapper_effects(rows, &account, &row, signed_epoch_allowed);
+    if let (Err(RowsError::Conflict(code)), Some((named, epoch))) = (&admitted, now) {
+        if code == COUNT_LIMIT && make_room(rows, account_do, &account, named, epoch).await? {
+            admitted = wrapper_effects(rows, &account, &row, signed_epoch_allowed);
+        }
+    }
+    if let Err(error) = admitted {
         return wrapper_error(error);
     }
     let key = wrapper_routes::key(&account, &hex(&locator));

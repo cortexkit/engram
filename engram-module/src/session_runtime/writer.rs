@@ -1879,6 +1879,12 @@ mod tests {
         proxy.take_requests();
 
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut copy = vec![27; 96];
+        copy[..4].copy_from_slice(b"ENGW");
+        rotation_target.ensure_worker_token(&ks).unwrap();
+        rotation_target
+            .put_rotation_wrapper(&ks.account_id, &signer, &[26; 32], &copy, 1)
+            .unwrap();
         let rotation = control::sign_record(
             ks.control_head,
             ks.control_seq + 1,
@@ -1886,7 +1892,7 @@ mod tests {
             RecordBody::KeyRotate {
                 new_key_epoch: 1,
                 new_wrapper_locator: [26; 32],
-                new_wrapper_ct_hash: [27; 32],
+                new_wrapper_ct_hash: *blake3::hash(&copy).as_bytes(),
                 new_recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[23; 32])
                     .verifying_key()
                     .to_bytes(),

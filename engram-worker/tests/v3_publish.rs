@@ -620,6 +620,13 @@ fn staged_publish_cannot_restage_after_backup_key_rotation() {
     let (begin, _) = a.staged(1, 1, [5; 16], None, vec![], uploads);
 
     let signing_key = SigningKey::from_bytes(&[0x32; 32]);
+    let mut copy = vec![0x38; 96];
+    copy[..4].copy_from_slice(b"ENGW");
+    let uploaded = a
+        .client
+        .put_device_wrapper(a.id, &signing_key, &[0x37; 32], &copy, 1)
+        .unwrap();
+    assert_eq!(uploaded.status, 200, "{}", uploaded.text());
     let rotation = sign_record(
         a.head,
         1,
@@ -627,7 +634,7 @@ fn staged_publish_cannot_restage_after_backup_key_rotation() {
         RecordBody::KeyRotate {
             new_key_epoch: 1,
             new_wrapper_locator: [0x37; 32],
-            new_wrapper_ct_hash: [0x38; 32],
+            new_wrapper_ct_hash: *blake3::hash(&copy).as_bytes(),
             new_recovery_authority_pubkey: SigningKey::from_bytes(&[0x39; 32])
                 .verifying_key()
                 .to_bytes(),

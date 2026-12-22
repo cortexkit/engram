@@ -63,8 +63,17 @@ pub(crate) fn admit_control_record(
 }
 
 pub(crate) fn is_control_chain_full(error: &cloud::CloudError) -> bool {
+    is_append_refusal(error, "control_chain_full")
+}
+
+/// The cloud has no stored copy at the locator that the record names.
+pub(crate) fn is_recovery_copy_missing(error: &cloud::CloudError) -> bool {
+    is_append_refusal(error, "wrapper_missing")
+}
+
+fn is_append_refusal(error: &cloud::CloudError, code: &str) -> bool {
     matches!(error, cloud::CloudError::Rejected(409, body)
-        if cloud::typed_refusal_code(body).as_deref() == Some("control_chain_full"))
+        if cloud::typed_refusal_code(body).as_deref() == Some(code))
 }
 
 pub(crate) fn cloud_route_error(error: cloud::CloudError) -> (String, String) {

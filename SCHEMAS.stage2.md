@@ -167,9 +167,19 @@ uses ordinary capacity, not the recovery or rotation reserve.
 
 By default, `engram.revoke` uploads the next epoch's recovery copy before it
 appends the revoke, so the key rotation that follows never waits for a free copy slot.
-The rotation's own upload is then a byte-identical retry. When the rotation
-commits, the Worker deletes recovery copies that no current control record
-names and refunds their bytes, clamping at zero and logging any mismatch.
+The rotation's own upload is then a byte-identical retry. The Worker accepts a
+rotation only while it holds the copy that the record names. When the rotation
+commits, it deletes every other recovery copy, whether a record ever named it or
+not, and refunds their bytes, clamping at zero and logging any mismatch. A
+renewal deletes only copies that an earlier record named, because another
+computer's copy for the next rotation may be waiting.
+
+An account holds at most 64 copies. An upload to a full account first makes room
+from copies that no record names: those of past key epochs, then those of the
+current one. A copy for the next epoch always stays. One upload reads at most 16
+stored headers, starting at a random copy, so a full account can need several
+uploads until one fits.
+
 Rotation seals format 2 under the vault's recovery key and returns no code. On
 an unmoved account, approving a vault-key rotation also moves backup recovery;
 the old backup code stops working when rotation commits. Only when an unmoved
@@ -231,7 +241,9 @@ derived key. See the [vault recovery samples](engram-module/contract-samples/eng
 | `recovery_key_changed` | `engram.revoke` | The vault's recovery key changed again while the confirmed call ran. Ask for a new confirmation. |
 | `revoke_changed` | `engram.revoke` | The removal, or the recovery key it would use, is no longer what the person confirmed. Ask for a new confirmation. |
 | `rotation_unsettled` | `engram.revoke` | The key rotation prepared for this removal may still reach the account, so it was kept. Nothing changed. Try again later. |
-| `wrapper_count_limit` | recovery copy upload | The Worker's typed refusal for a recovery copy PUT when the account already holds the maximum number of copies. |
+| `wrapper_count_limit` | recovery copy upload | The Worker refuses a recovery copy PUT with this code when the account already holds the maximum number of copies and this upload found none to give up. |
+| `wrapper_missing` | rotation or renewal append | The Worker does not hold the recovery copy that the record names. Nothing landed. The daemon uploads the copy again and sends the same record once more; a later call or check goes on from there. |
+| `wrapper_hash_mismatch` | rotation or renewal append | The stored copy is not the one the record was signed for. Nothing landed. |
 | `recovery_input_mismatch` | `engram.recover` | The credential kind does not match the current copy's format. Nothing is written. |
 | `recovery_key_wrong` | `engram.recover` | The supplied credential did not open the current copy. Nothing is written. |
 | `recovery_epoch_advanced` | `engram.recover` | Another computer changed the account keys while recovery ran. Recovery stops before it installs older keys under the newer roster. Add this computer from that computer through normal enrollment; the unfinished recovery entry can be removed from there. |

@@ -78,6 +78,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ),
         _ => None,
     };
+    let rotation = match candidate.as_ref().map(|record| &record.body) {
+        Some(RecordBody::KeyRotate {
+            new_wrapper_locator,
+            new_wrapper_ct_hash,
+            ..
+        }) => Some((*new_wrapper_locator, *new_wrapper_ct_hash)),
+        _ => None,
+    };
     let cache = std::rc::Rc::clone(&account_do.verified_fold);
     Some(
         match account_do
@@ -85,6 +93,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 require_enrolled(&*page, &caller)?;
                 let (effects, bindings) =
                     roster_effects_cached(&*page, request, candidate, Some(&cache))?;
+                // A rotation deletes every other copy, so landing without its
+                // own would leave the account with none. The row exists only
+                // after storage accepted the bytes.
+                if let Some((locator, hash)) = rotation {
+                    stored_copy(&*page, &locator, &hash)?;
+                }
                 if let Some(copy) = copy {
                     let devices = page.devices_below_control_reader(
                         rows_sql::control_reader::RECOVERY_RENEW_CONTROL_READER,
@@ -118,6 +132,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     )
 }
 
+/// The stored copy that a record names, if its bytes are the signed ones. The
+/// daemon answers `wrapper_missing` by uploading its copy again.
+fn stored_copy(
+    rows: &impl AccountRows,
+    locator: &[u8; 32],
+    hash: &[u8; 32],
+) -> rows_sql::R<rows_sql::WrapperRow> {
+    let row = rows
+        .wrapper(locator)?
+        .ok_or_else(|| RowsError::Conflict("wrapper_missing".into()))?;
+    if row.wire_b3 != *hash {
+        return Err(RowsError::Conflict("wrapper_hash_mismatch".into()));
+    }
+    Ok(row)
+}
+
 async fn check_renewal_copy<B: rows_sql::SqlBackend>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
@@ -131,10 +161,7 @@ async fn check_renewal_copy<B: rows_sql::SqlBackend>(
     let storage_error = |error: worker::Error| RowsError::Storage(error.to_string());
     // The account dispatcher holds the wrapper-writer lock until the append
     // commits. A bound row alone cannot prove the replacement bytes exist.
-    let row = rows.wrapper(locator)?.ok_or_else(missing)?;
-    if row.wire_b3 != *hash {
-        return Err(mismatch());
-    }
+    let row = stored_copy(rows, locator, hash)?;
     let account = path.split('/').nth(2).unwrap_or_default();
     let key = crate::wrapper_routes::key(account, &hex(locator));
     let bucket = account_do

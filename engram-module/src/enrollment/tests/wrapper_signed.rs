@@ -315,11 +315,14 @@ fn rotating_revoke_at_wrapper_limit_does_not_append_or_leave_a_journal() {
     client
         .mint_worker_token(account, &signer, ks.control_head, ks.account_generation)
         .unwrap();
+    // Their headers must say so as well, or the Worker makes room from them.
+    let mut next_copy = ks.wrapper_wire.clone();
+    next_copy[5..9].copy_from_slice(&1u32.to_le_bytes());
     for i in 1..=63 {
         let locator = [i; 32];
         assert_ne!(locator, ks.wrapper_locator);
         let reply = client
-            .put_device_wrapper(account, &signer, &locator, &ks.wrapper_wire, 1)
+            .put_device_wrapper(account, &signer, &locator, &next_copy, 1)
             .unwrap();
         assert_eq!(reply.status, 200, "{}", reply.text());
     }

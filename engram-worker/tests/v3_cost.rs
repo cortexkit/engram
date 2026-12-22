@@ -37,6 +37,8 @@ mod nonces;
 mod pin_renewal;
 #[path = "v3_cost/pinned_read_meter.rs"]
 mod pinned_read_meter;
+#[path = "v3_cost/recovery_copies.rs"]
+mod recovery_copies;
 #[path = "v3_cost/recovery_renew.rs"]
 mod recovery_renew;
 #[path = "v3_cost/request_history.rs"]
@@ -359,6 +361,7 @@ fn wrapper_rotate(
     seq: u64,
     epoch: u32,
     locator: [u8; 32],
+    wire: &[u8],
 ) -> control::ControlRecord {
     control::sign_record(
         head,
@@ -367,7 +370,7 @@ fn wrapper_rotate(
         RecordBody::KeyRotate {
             new_key_epoch: epoch,
             new_wrapper_locator: locator,
-            new_wrapper_ct_hash: [0x55; 32],
+            new_wrapper_ct_hash: *blake3::hash(wire).as_bytes(),
             new_recovery_authority_pubkey: SigningKey::from_bytes(&[0x25; 32])
                 .verifying_key()
                 .to_bytes(),
@@ -420,13 +423,12 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
     let first = [0x61; 32];
     let current = [0x62; 32];
     let unnamed = [0x63; 32];
+    let first_wire = wrapper_wire(103);
     let current_wire = wrapper_wire(110);
-    let unnamed_wire = wrapper_wire(96);
     for (locator, wire) in [
         (genesis, wrapper_wire(81)),
-        (first, wrapper_wire(103)),
-        (current, current_wire.clone()),
-        (unnamed, unnamed_wire.clone()),
+        (first, first_wire.clone()),
+        (unnamed, wrapper_wire(96)),
     ] {
         let response = wrapper_put(&acct, locator, &wire);
         assert_eq!(response.status(), 200, "{}", response.text().unwrap());
@@ -441,20 +443,24 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
             .unwrap()
     };
     let before = class_a(&acct);
-    let rotate = wrapper_rotate(&acct, acct.head, 1, 1, first);
+    let rotate = wrapper_rotate(&acct, acct.head, 1, 1, first, &first_wire);
     append_wrapper_rotation(&mut acct, &rotate);
-    assert_eq!(
-        wrapper_get(&acct, genesis).status(),
-        404,
-        "the completed rotation must delete genesis from R2"
-    );
+    for (locator, name) in [(genesis, "named by genesis"), (unnamed, "never named")] {
+        assert_eq!(
+            wrapper_get(&acct, locator).status(),
+            404,
+            "the completed rotation must delete the copy {name} from R2"
+        );
+    }
     assert_eq!(class_a(&acct), before, "recovery-copy deletion is free");
     assert_eq!(wrapper_get(&acct, first).status(), 200);
-    assert_eq!(wrapper_sql(&mut harness, &acct), (309, 309, 3, 0));
+    assert_eq!(wrapper_sql(&mut harness, &acct), (103, 103, 1, 0));
 
+    let uploaded = wrapper_put_at(&acct, current, &current_wire, 2);
+    assert_eq!(uploaded.status(), 200, "{}", uploaded.text().unwrap());
     let armed = acct.post_json("test-usage", &json!({"op":"wrapper_delete_fail_once"}));
     assert_eq!(armed.status(), 200, "{}", armed.text().unwrap());
-    let rotate = wrapper_rotate(&acct, acct.head, 2, 2, current);
+    let rotate = wrapper_rotate(&acct, acct.head, 2, 2, current, &current_wire);
     append_wrapper_rotation(&mut acct, &rotate);
     assert_eq!(
         wrapper_get(&acct, first).status(),
@@ -462,7 +468,7 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
         "the injected R2 failure must leave the object until retry"
     );
     // Inspect the committed rows and restart the instance before the retry.
-    assert_eq!(wrapper_sql(&mut harness, &acct), (206, 206, 2, 1));
+    assert_eq!(wrapper_sql(&mut harness, &acct), (110, 110, 1, 1));
     let before = class_a(&acct);
     wrapper_alarm(&acct);
     assert_eq!(wrapper_get(&acct, first).status(), 404);
@@ -471,12 +477,8 @@ fn wrapper_retirement_commits_refund_and_retries_r2_after_restart() {
         wrapper_get(&acct, current).bytes().unwrap().as_ref(),
         current_wire
     );
-    assert_eq!(
-        wrapper_get(&acct, unnamed).bytes().unwrap().as_ref(),
-        unnamed_wire
-    );
     wrapper_alarm(&acct);
-    assert_eq!(wrapper_sql(&mut harness, &acct), (206, 206, 2, 0));
+    assert_eq!(wrapper_sql(&mut harness, &acct), (110, 110, 1, 0));
 }
 
 #[test]
@@ -504,7 +506,7 @@ fn wrapper_retirement_clamps_underfunded_refund_and_logs_once() {
         })
         .unwrap();
 
-    let rotation = wrapper_rotate(&acct, acct.head, 1, 1, current);
+    let rotation = wrapper_rotate(&acct, acct.head, 1, 1, current, &wrapper_wire(110));
     append_wrapper_rotation(&mut acct, &rotation);
     assert_eq!(wrapper_get(&acct, genesis).status(), 404);
     assert_eq!(wrapper_get(&acct, current).status(), 200);
@@ -549,7 +551,7 @@ fn wrapper_retirement_backfills_fenced_pages_and_keeps_a_reused_current_locator(
     let mut head = acct.head;
     for (index, locator) in old.iter().copied().enumerate() {
         let epoch = index as u32 + 1;
-        let record = wrapper_rotate(&acct, head, u64::from(epoch), epoch, locator);
+        let record = wrapper_rotate(&acct, head, u64::from(epoch), epoch, locator, &wire);
         head = control::record_hash(&record);
         history.push(record);
     }
@@ -567,7 +569,7 @@ fn wrapper_retirement_backfills_fenced_pages_and_keeps_a_reused_current_locator(
         head = control::record_hash(&record);
         history.push(record);
     }
-    let latest = wrapper_rotate(&acct, head, 69, 63, current);
+    let latest = wrapper_rotate(&acct, head, 69, 63, current, &wire);
     let head = control::record_hash(&latest);
     history.push(latest);
     harness
@@ -622,10 +624,10 @@ fn wrapper_retirement_backfills_fenced_pages_and_keeps_a_reused_current_locator(
         "the full account can now stage a wrapper"
     );
     // A later append can also name the same wrapper as the previous epoch.
-    let repeated = wrapper_rotate(&acct, acct.head, 70, 64, current);
+    let repeated = wrapper_rotate(&acct, acct.head, 70, 64, current, &wire);
     append_wrapper_rotation(&mut acct, &repeated);
     assert_eq!(wrapper_get(&acct, current).bytes().unwrap().as_ref(), wire);
-    assert_eq!(wrapper_sql(&mut harness, &acct), (288, 288, 3, 0));
+    assert_eq!(wrapper_sql(&mut harness, &acct), (96, 96, 1, 0));
 }
 
 fn total(name: &str, cells: &[Cell]) -> Cell {
