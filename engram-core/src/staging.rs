@@ -367,9 +367,9 @@ pub struct CapEscalationStatus {
     pub unescalated_closure: u64,
     /// Projected closure with the selection the capture used.
     pub projected_closure: u64,
-    /// Whether the selection was extended past the `2C` rule.
+    /// Whether the ordinary rules missed `target`, so escalation acted.
     pub fired: bool,
-    /// Slabs repacked only because of escalation.
+    /// Slabs repacked only because of escalation; zero when a Base alone fit.
     pub slabs_repacked: usize,
     /// Pages written into new slabs only because of escalation.
     pub pages_moved: usize,

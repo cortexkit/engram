@@ -26,7 +26,25 @@ fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_
         page_db_capture_log_line("astrocyte/store", &status, None),
         "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
              zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
-             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 age_repacked_slabs=2"
+             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 age_repacked_slabs=2 \
+             base=false escalated_slabs=0 escalated_pages=0"
+    );
+    let escalated = engram_core::staging::PageDbStatus {
+        is_base: true,
+        cap_escalation: Some(engram_core::staging::CapEscalationStatus {
+            target: 9_000,
+            limit: 9_100,
+            unescalated_closure: 9_400,
+            projected_closure: 8_990,
+            fired: true,
+            slabs_repacked: 12,
+            pages_moved: 3_456,
+        }),
+        ..status
+    };
+    assert!(
+        page_db_capture_log_line("astrocyte/store", &escalated, None)
+            .ends_with(" age_repacked_slabs=2 base=true escalated_slabs=12 escalated_pages=3456")
     );
     let exclusion = engram_core::staging::PageDbExclusionStatus {
         tables: vec!["room_events".into(), "bus_outbox".into()],
@@ -45,6 +63,7 @@ fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_
         "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
              zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
              read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 age_repacked_slabs=2 \
+             base=false escalated_slabs=0 escalated_pages=0 \
              excluded_tables=room_events,bus_outbox excluded_trees=3 \
              excluded_tree_pages=60311 free_pages=60340 warnings=1 \
              warning=\"trigger t on rooms writes room_events: why\""
@@ -757,10 +776,21 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
         natural_closure > minimum + 4,
         "the fixture must leave room to escalate: {natural_closure} vs minimum {minimum}"
     );
+    // The closure of a Base that names the same slabs: what is left once
+    // escalation has dropped every predecessor map and moved no page.
+    assert_eq!(page["isBase"], json!(false), "{page}");
+    let base_alone = page["slabsWritten"].as_u64().unwrap()
+        + page["slabsReused"].as_u64().unwrap()
+        + 1
+        + engram_core::capture_db::page_map_split_objects(page["pageCount"].as_u64().unwrap());
+    assert!(
+        minimum < base_alone && base_alone < natural_closure,
+        "a Base alone takes {base_alone}, between {minimum} and {natural_closure}"
+    );
 
-    // Halfway between full consolidation and the ordinary rule: without
-    // escalation the generation gate would refuse this capture.
-    let limit = minimum + (natural_closure - minimum) / 2 + 1; // Includes the root manifest.
+    // One object less for the database than a Base alone takes, plus one
+    // index piece and the root manifest: escalation must also move pages.
+    let limit = base_alone - 1 + 2;
     let mut pressured = params.clone();
     pressured["testGenerationClosureLimit"] = json!(limit);
     let run = state

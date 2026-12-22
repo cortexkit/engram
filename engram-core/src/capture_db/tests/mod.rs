@@ -1272,8 +1272,9 @@ fn page_version_age_excludes_cap_escalation_reuse_fallbacks() {
         map_objects: Vec::new(),
         map_object_count: 10,
     };
-    // Both changed pages initially reuse the full slab. Consolidating it
-    // to shed the long map chain must not fall back into the expired slab.
+    // Both changed pages initially reuse the full slab. The target is below
+    // what a Base alone reaches, so escalation repacks that slab too, and
+    // its pages must not fall back into the expired slab.
     let selection = plan_repack_selection_with_age(
         &head,
         &BTreeSet::from([4, 5]),
@@ -1281,7 +1282,7 @@ fn page_version_age_excludes_cap_escalation_reuse_fallbacks() {
         6,
         4096,
         4,
-        Some(4),
+        Some(1),
         PageVersionAge {
             death_times: &BTreeMap::from([(expired, 0)]),
             capture_time_ms: PAGE_VERSION_MAX_AGE_MS,
@@ -3567,4 +3568,5 @@ fn a_refused_exclusion_stages_nothing_and_names_the_refusal() {
 include!("dedup.rs");
 include!("slab_target.rs");
 
+mod escalation;
 mod map_shape;

@@ -614,7 +614,8 @@ fn model_matches_emission_on_random_heads() {
     let tip = shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref();
     let mut rng = Xorshift(0x243F_6A88_85A3_08D3);
     let (mut escalated, mut aged, mut bases, mut patches, mut written) = (0, 0, 0, 0, 0);
-    for case in 0..64u8 {
+    let (mut base_alone, mut base_and_moves, mut patch_and_moves) = (0, 0, 0);
+    for case in 0..128u8 {
         let head_pages = (n + rng.below(17)).saturating_sub(8).max(1);
         let slab_count = (2 + rng.below(10)).max(head_pages.div_ceil(256) + 1);
         let fresh: Vec<[u8; 32]> = (0..4u8)
@@ -627,6 +628,9 @@ fn model_matches_emission_on_random_heads() {
             .collect();
         let keep = [100, 97, 70, 30][rng.below(4)];
         let orphans = [0, 2][rng.below(2)];
+        // The first slabs hold only a page or so each in some heads, so
+        // moving them can cost less than a new Base map.
+        let sparse = [0, slab_count / 2][rng.below(2)];
         let mut slots: Vec<Vec<[u8; 32]>> = vec![Vec::new(); slab_count];
         // Each head row: page index, digest, and (slab, offset) or none.
         type PlacedRow = (u32, [u8; 32], Option<(usize, u16)>);
@@ -643,6 +647,9 @@ fn model_matches_emission_on_random_heads() {
                 None
             } else {
                 let mut slab = rng.below(slab_count);
+                if slab < sparse && rng.below(40) != 0 {
+                    slab = sparse + rng.below(slab_count - sparse);
+                }
                 let existing = slots[slab].iter().position(|held| *held == digest);
                 let offset = match existing {
                     Some(offset) if rng.below(2) == 0 => offset,
@@ -721,13 +728,40 @@ fn model_matches_emission_on_random_heads() {
             .filter(|_| rng.below(3) == 0)
             .map(|slab| (slab.object_id, 0))
             .collect();
-        let cap = match rng.below(3) {
-            0 => None,
-            _ => Some(PageDbClosureCap {
-                target: 1 + rng.below(30) as u64,
-                limit: u64::MAX,
-            }),
+        let age = PageVersionAge {
+            death_times: &deaths,
+            capture_time_ms: PAGE_VERSION_MAX_AGE_MS,
         };
+        // Some caps lie anywhere, others just below what the ordinary rules
+        // reach, where moving a page or two can be enough.
+        let target = match rng.below(4) {
+            0 => None,
+            1 => Some(1 + rng.below(30) as u64),
+            _ => {
+                let changed = (0..n as u32)
+                    .filter(|page| {
+                        head.rows
+                            .get(page)
+                            .is_none_or(|row| row.page_digest != current[*page as usize])
+                    })
+                    .collect();
+                let natural = plan_repack_selection_with_age(
+                    &head,
+                    &changed,
+                    Some(&current),
+                    n as u32,
+                    4096,
+                    slab_pages_for(4096),
+                    None,
+                    age,
+                );
+                Some(natural.projected_closure - 1 - rng.below(2) as u64)
+            }
+        };
+        let cap = target.map(|target| PageDbClosureCap {
+            target,
+            limit: u64::MAX,
+        });
         let capture = st
             .capture_page_db_excluding_with_age(
                 "db",
@@ -736,10 +770,7 @@ fn model_matches_emission_on_random_heads() {
                 Some(&head),
                 cap,
                 &[],
-                PageVersionAge {
-                    death_times: &deaths,
-                    capture_time_ms: PAGE_VERSION_MAX_AGE_MS,
-                },
+                age,
             )
             .unwrap_or_else(|error| panic!("case {case}: {error:?}"));
         let status = &capture.status;
@@ -749,6 +780,20 @@ fn model_matches_emission_on_random_heads() {
                 "case {case}"
             );
             escalated += usize::from(escalation.fired);
+            // What escalation did to a capture that was a Patch without it.
+            // `forced` is every condition that makes a Base whatever it does.
+            let changed = (0..n.min(head_pages))
+                .filter(|&page| head.rows[&(page as u32)].page_digest != current[page])
+                .count()
+                + n.saturating_sub(head_pages);
+            let forced = seq >= 30 || changed >= n / 2 || capture.redundancy.fired;
+            if escalation.fired && !forced {
+                match (status.is_base, escalation.slabs_repacked) {
+                    (true, 0) => base_alone += 1,
+                    (true, _) => base_and_moves += 1,
+                    (false, _) => patch_and_moves += 1,
+                }
+            }
         }
         let item = &capture.items[0];
         let staged: HashSet<[u8; 16]> = item
@@ -769,6 +814,11 @@ fn model_matches_emission_on_random_heads() {
         escalated > 0 && aged > 0 && bases > 0 && patches > 0 && written > 0,
         "escalated {escalated}, aged {aged}, bases {bases}, patches {patches}, slabs \
          written {written}"
+    );
+    assert!(
+        base_alone > 0 && base_and_moves > 0 && patch_and_moves > 0,
+        "escalations of a Patch: Base alone {base_alone}, Base and moved pages \
+         {base_and_moves}, Patch and moved pages {patch_and_moves}"
     );
     drop(source);
     fs::remove_dir_all(tmp).unwrap();

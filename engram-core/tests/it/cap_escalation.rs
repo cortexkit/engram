@@ -486,7 +486,8 @@ fn fleet_over_the_limit_fits_by_escalation_and_restores_byte_exact() {
         );
         if escalation.fired {
             fired += 1;
-            assert!(escalation.slabs_repacked > 0 && escalation.pages_moved > 0);
+            // A Base that drops the predecessor maps can fit on its own.
+            assert!(escalation.slabs_repacked > 0 || status.is_base);
         }
         eprintln!(
             "{entry_id}: closure {} -> {} (target {}, limit {}), escalation repacked {} slabs \

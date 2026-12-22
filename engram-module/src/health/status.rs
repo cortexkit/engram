@@ -156,6 +156,10 @@ pub(crate) fn cap_escalation_json(
 /// instead of their leftover deleted bytes, and how long that hold lasted. A
 /// module owner asks these to judge what a capture costs their database.
 ///
+/// `base` says whether the capture wrote a whole new page map. With no slab
+/// or page escalated, a Base may still have been cap escalation's choice: it
+/// drops the predecessor maps from the closure without moving a page.
+///
 /// For an entry with `exclude_tables` it also names the excluded tables, how
 /// many b-trees and pages were emptied, and every trigger that writes across
 /// the exclusion boundary, so the owner sees what a restore will need.
@@ -164,9 +168,13 @@ pub(crate) fn page_db_capture_log_line(
     status: &engram_core::staging::PageDbStatus,
     exclusion: Option<&engram_core::staging::PageDbExclusionStatus>,
 ) -> String {
+    let (escalated_slabs, escalated_pages) = status
+        .cap_escalation
+        .map_or((0, 0), |cap| (cap.slabs_repacked, cap.pages_moved));
     let mut line = format!(
         "engram: page-db capture {entry_id} pages={} copied={} ranges={} zeroed={} \
-         read_began={} read_ended={} read_hold_ms={:.3} age_repacked_slabs={}",
+         read_began={} read_ended={} read_hold_ms={:.3} age_repacked_slabs={} \
+         base={} escalated_slabs={escalated_slabs} escalated_pages={escalated_pages}",
         status.page_count,
         status.selected_pages,
         status.selected_ranges,
@@ -175,6 +183,7 @@ pub(crate) fn page_db_capture_log_line(
         page_db_timestamp(status.read_ended),
         status.read_transaction_hold.as_secs_f64() * 1000.0,
         status.age_repacked_slabs,
+        status.is_base,
     );
     if let Some(exclusion) = exclusion {
         line.push_str(&format!(

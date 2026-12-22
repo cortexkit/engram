@@ -1270,8 +1270,8 @@ pub struct RepackSelection {
     /// make (the `2C` rule, the page-version age rule and the redundancy
     /// rule, in that order).
     pub unescalated_closure: u64,
-    /// Whether the selection was extended past the `2C` rule to meet a
-    /// closure target (cap escalation).
+    /// Whether the ordinary rules left the closure over its target, so cap
+    /// escalation acted: it took a Base, repacked more slabs, or both.
     pub escalated: bool,
     /// Slabs selected only because of cap escalation.
     pub escalation_slabs: usize,
@@ -1692,8 +1692,9 @@ struct CaptureClosureModel<'a> {
     /// Rows that leave their head slot without changing: the surviving rows
     /// of selected slabs, plus any unchanged page the head names no slab for.
     moved: usize,
-    /// Set when the redundancy rule selected slabs: the capture then emits a
-    /// Base whatever the other Base conditions say.
+    /// Set when the redundancy rule selected slabs, or cap escalation chose
+    /// to drop the predecessor maps: the capture then emits a Base whatever
+    /// the other Base conditions say.
     force_base: bool,
 }
 
@@ -1912,8 +1913,11 @@ impl<'a> CaptureClosureModel<'a> {
     /// a Patch that rewrites most rows costs as many map objects as a Base and
     /// keeps the whole predecessor chain in the closure as well. This matters
     /// for any rule, because one slot can carry millions of rows: repacking
-    /// the slab that holds it moves them all. A capture whose redundancy rule
-    /// fired always takes a Base (`force_base`).
+    /// the slab that holds it moves them all.
+    ///
+    /// `force_base` takes a Base below that share. The redundancy rule sets it
+    /// whenever it fires. Cap escalation sets it when dropping the predecessor
+    /// maps is the cheaper way to fit the target (see [`escalate`]).
     fn is_base(&self, escalated: bool) -> bool {
         self.head.header.seq >= 30
             || self.dirty >= self.new_page_count / 2
@@ -1924,7 +1928,12 @@ impl<'a> CaptureClosureModel<'a> {
     }
 
     fn project(&self, escalated: bool) -> ClosureProjection {
-        let is_base = self.is_base(escalated);
+        self.project_as(self.is_base(escalated))
+    }
+
+    /// The projection for a capture that emits a Base when `is_base` is set
+    /// and a Patch otherwise.
+    fn project_as(&self, is_base: bool) -> ClosureProjection {
         let changed_rows = self.changed_rows();
         let map_objects = if is_base {
             1 + page_map_split_objects(self.new_page_count as u64)
@@ -1958,11 +1967,12 @@ impl<'a> CaptureClosureModel<'a> {
 /// When no run does both, it selects nothing.
 ///
 /// Then cap escalation, only when `closure_target` is given and the
-/// projected closure exceeds it: keep selecting surviving slabs, fewest pages
-/// to move first, and then slabs kept alive only by reused pages, until the
-/// projection fits or nothing is left to select. With everything selected the
-/// projection is [`page_db_content_minimum`]; the caller checks a projection
-/// still over target against its hard limit and refuses the capture above it.
+/// projected closure exceeds it. It can shrink the closure in two ways: emit
+/// a Base, which drops every predecessor map and moves no page, or repack
+/// more slabs, which copies their live pages. It takes whichever mix uploads
+/// less (see [`escalate`]). With everything selected the projection is
+/// [`page_db_content_minimum`]; the caller checks a projection still over
+/// target against its hard limit and refuses the capture above it.
 ///
 /// `page_digests` are the swept digests of the capture, indexed by page; with
 /// them the projection is exact, because it resolves every changed and moved
@@ -2081,42 +2091,7 @@ fn plan_repack_selection_with_holders(
     let mut escalated = false;
     if let Some(target) = closure_target.filter(|&target| unescalated.total() > target) {
         escalated = true;
-        // Surviving slabs first, cheapest first: each costs its live pages
-        // plus any changed pages that would have been reused from it.
-        let mut survivors: Vec<([u8; 16], usize)> = model
-            .live_after
-            .iter()
-            .filter(|(slab, _)| !model.selected.contains(*slab))
-            .map(|(&slab, &live)| {
-                (
-                    slab,
-                    live + model.chosen_pages.get(&slab).copied().unwrap_or(0),
-                )
-            })
-            .collect();
-        survivors.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        for (slab, _) in survivors {
-            if model.project(true).total() <= target {
-                break;
-            }
-            model.select(slab);
-        }
-        // Then slabs named only through reuse. Excluding one sends its
-        // reusing pages to their next candidate, which may revive another
-        // slab, so the cheapest is re-chosen after every step.
-        while model.project(true).total() > target {
-            // Excluding a reuse-only slab changes which candidate serves each
-            // digest. Re-evaluate the minimum after that dependency changes;
-            // a static sorted order could repack a now-expensive revived slab.
-            let next = model
-                .chosen_pages
-                .iter()
-                .filter(|(slab, _)| !model.live_after.contains_key(*slab))
-                .min_by_key(|(slab, pages)| (**pages, **slab))
-                .map(|(slab, _)| *slab);
-            let Some(next) = next else { break };
-            model.select(next);
-        }
+        escalate(&mut model, target, page_bytes);
     }
 
     let projection = model.project(escalated);
@@ -2135,6 +2110,116 @@ fn plan_repack_selection_with_holders(
         is_base: projection.is_base,
         redundancy,
     }
+}
+
+/// The order cap escalation repacks slabs in: surviving slabs, cheapest
+/// first, then slabs named only through reuse. The order depends only on the
+/// model's state, so a Base and a Patch walk the same one.
+struct EscalationOrder {
+    survivors: std::vec::IntoIter<[u8; 16]>,
+}
+
+impl EscalationOrder {
+    fn new(model: &CaptureClosureModel<'_>) -> Self {
+        // Each surviving slab costs its live pages plus any changed pages
+        // that would have been reused from it.
+        let mut survivors: Vec<(usize, [u8; 16])> = model
+            .live_after
+            .iter()
+            .filter(|(slab, _)| !model.selected.contains(*slab))
+            .map(|(&slab, &live)| {
+                (
+                    live + model.chosen_pages.get(&slab).copied().unwrap_or(0),
+                    slab,
+                )
+            })
+            .collect();
+        survivors.sort_unstable();
+        let survivors: Vec<[u8; 16]> = survivors.into_iter().map(|(_, slab)| slab).collect();
+        EscalationOrder {
+            survivors: survivors.into_iter(),
+        }
+    }
+
+    /// Select the next slab; false when none is left.
+    fn select_next(&mut self, model: &mut CaptureClosureModel<'_>) -> bool {
+        let next = self.survivors.next().or_else(|| {
+            // Excluding a slab named only through reuse sends its pages to
+            // their next candidate, which may revive another slab. The
+            // cheapest is therefore looked up afresh at every step: a static
+            // order could repack a slab that has become expensive.
+            model
+                .chosen_pages
+                .iter()
+                .filter(|(slab, _)| !model.live_after.contains_key(*slab))
+                .min_by_key(|(slab, pages)| (**pages, **slab))
+                .map(|(slab, _)| *slab)
+        });
+        let Some(next) = next else { return false };
+        model.select(next);
+        true
+    }
+}
+
+/// Bring the projected closure down to `target` for the fewest uploaded bytes.
+///
+/// Two plans can do it, and both repack slabs in the same order
+/// ([`EscalationOrder`]):
+/// - the Base plan drops every predecessor map from the closure and repacks
+///   slabs only while that is not enough. It uploads a whole new page map,
+///   [`PAGE_MAP_ROW_BYTES`] per page of the database, plus the pages it moves;
+/// - the Patch plan keeps the chain and only repacks. It uploads the pages it
+///   moves.
+///
+/// A 4 KiB page costs some seventy times its map row, so for an entry with a
+/// long chain the Base is usually cheaper by far. The Patch wins when the entry is
+/// only a few nearly empty slabs over; a tie goes to it, because it leaves the
+/// published maps in use. The changed pages and their rows are uploaded by
+/// both plans and left out of the comparison.
+///
+/// Both plans are walked together. If the Patch fits no later than the Base,
+/// it has moved no more pages and needs no new map, so it wins. Otherwise,
+/// from the point where the Base fits, the Patch may still move as many bytes
+/// as the Base map takes. That trial runs on a clone, the only one alive, and
+/// ends when the bytes are spent or the moved rows make the Patch a Base by
+/// themselves.
+///
+/// When the capture is a Base whatever escalation does, the two plans are one
+/// and the walk stops where it fits. When nothing fits, every slab is
+/// selected, and the projection is [`page_db_content_minimum`].
+fn escalate(model: &mut CaptureClosureModel<'_>, target: u64, page_bytes: u32) {
+    let mut order = EscalationOrder::new(model);
+    loop {
+        if model.project(true).total() <= target {
+            return;
+        }
+        if model.project_as(true).total() <= target {
+            break;
+        }
+        if !order.select_next(model) {
+            model.force_base = true;
+            return;
+        }
+    }
+
+    let base_map_bytes = model.new_page_count as u64 * PAGE_MAP_ROW_BYTES as u64;
+    let mut patch = model.clone();
+    while order.select_next(&mut patch) {
+        let extra_pages = (patch.stream_pages - model.stream_pages) as u64;
+        let extra_bytes = extra_pages * u64::from(page_bytes);
+        let projection = patch.project(true);
+        if projection.is_base || extra_bytes > base_map_bytes {
+            break;
+        }
+        if projection.total() <= target {
+            *model = patch;
+            return;
+        }
+        if extra_bytes == base_map_bytes {
+            break;
+        }
+    }
+    model.force_base = true;
 }
 
 /// The `2C` rule, counted in slots. Returns whether it fired.

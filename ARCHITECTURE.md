@@ -205,6 +205,9 @@ capture-hold call, `capture_hold.rs`).
   repack rules, a capture repacks live slabs whose dead slots were first seen
   at least 14 days ago (`PAGE_VERSION_MAX_AGE_MS`); unknown death times start
   at the current capture, so upgrades and restores do not cause mass repacks.
+  An entry over its closure share either takes a new `Base`, which drops the
+  predecessor maps and moves pages only if that is not enough, or stays a
+  `Patch` and moves pages, whichever uploads less.
   Status reports the oldest known dead page-version age, or null.
 
 Both database mechanisms back up free leaf pages as zeros, so bytes of deleted
