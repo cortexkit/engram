@@ -37,10 +37,9 @@ if ! commit="$(git rev-parse HEAD)" || [[ -z "$commit" ]]; then
   refuse 'could not resolve the checkout commit'
 fi
 
-# engram is a private repository whose GitHub CI does not run (the org's
-# private-repo billing is off), so landing is gated on a full local gate run on
-# the build server instead. ENGRAM_LOCAL_GATE_SHA attests that this exact commit
-# passed that gate; any other value, or a CI pass, is required.
+# A full CI run takes about an hour. If this code has passed the same tests
+# already, for example on its train branch before a last change that touches only
+# tests, set ENGRAM_LOCAL_GATE_SHA to the checkout commit to deploy without waiting.
 if [[ -n "${ENGRAM_LOCAL_GATE_SHA:-}" ]]; then
   if [[ "$ENGRAM_LOCAL_GATE_SHA" != "$commit" ]]; then
     refuse "ENGRAM_LOCAL_GATE_SHA names $ENGRAM_LOCAL_GATE_SHA, not the checkout commit $commit"

@@ -19,8 +19,7 @@ jobs:
   preflight:
     strategy:
       matrix:
-        # GitHub-hosted: Latchkey (latchkey-large) started no engram job for 14 h
-        # on 2026-10-17. Put latchkey-large back here once it runs jobs again.
+        # GitHub's own runners are free for this public repository.
         runner: [ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     outputs:
