@@ -754,10 +754,11 @@ impl Attempt {
         } else {
             Ok(())
         };
-        // A complete file that couldn't be checked yet stays for the next try.
+        // Only a file that nobody owns goes. An attempt that will be tried
+        // again leaves its job writing, and that job owns the complete file.
         // After a lost race the ID may already belong to an import. Never
         // remove that owner's file, even if this job published the same name.
-        if self.published && !finished && !matches!(self.result, Err(Failure::Retry(_))) {
+        if self.published && !finished {
             cleanup::unlink_unowned(store, self.id, &self.paths.published)?;
         }
         Ok(temp?)

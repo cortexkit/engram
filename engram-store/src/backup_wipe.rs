@@ -226,6 +226,74 @@ impl EngramStore {
 mod tests {
     use super::*;
 
+    /// A conversation can upload between the comparison with the cloud and the
+    /// clear. Its new records describe a copy that the wipe did not remove.
+    #[test]
+    fn adopting_a_wipe_clears_nothing_if_a_conversation_uploaded_meanwhile() {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        // The second one changes, after the first one's turn to be cleared.
+        let (first, second) = ([1; 16], [2; 16]);
+        let upload = |session, token, seq| {
+            store
+                .complete_session_cas_v3(session, b"request", [token; 16], seq, &[], b"{}")
+                .unwrap();
+        };
+        let compare = || -> Vec<WipedSession> {
+            store
+                .session_cloud_records()
+                .unwrap()
+                .into_iter()
+                .map(|record| WipedSession {
+                    record,
+                    held_here: true,
+                })
+                .collect()
+        };
+        upload(first, 1, 4);
+        upload(second, 2, 5);
+        let generation = store
+            .record_generation_full(
+                store.reserve_generation().unwrap(),
+                [3; 16],
+                [4; 32],
+                [5; 16],
+                0,
+                crate::ChunkPolicy::ContentDefined,
+                1,
+                1,
+                &[],
+                None,
+            )
+            .unwrap();
+        let compared = compare();
+        assert_eq!(
+            compared
+                .iter()
+                .map(|wiped| (wiped.record.session, wiped.record.confirmed))
+                .collect::<Vec<_>>(),
+            [(first, Some(([1; 16], 4))), (second, Some(([2; 16], 5)))]
+        );
+
+        upload(second, 6, 6);
+        let changed = compare();
+        assert_eq!(changed[1].record.confirmed, Some(([6; 16], 6)));
+        assert!(store
+            .adopt_backup_wipe([9; 16], b"act", "{}", true, &compared)
+            .is_err());
+        assert_eq!(compare(), changed);
+        assert!(store.generation(Some(generation)).unwrap().is_some());
+        assert_eq!(store.backup_wipe_journal().unwrap(), None);
+
+        assert!(store
+            .adopt_backup_wipe([9; 16], b"act", "{}", true, &changed)
+            .unwrap());
+        assert_eq!(compare(), []);
+        assert!(store.generation(Some(generation)).unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn credit_wipe_marker_is_idempotent_and_previous_store_still_opens() {
         let directory = crate::tests::store_dir();
