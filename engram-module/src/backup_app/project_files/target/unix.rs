@@ -69,6 +69,11 @@ fn same_directory(first: &OwnedFd, second: &OwnedFd) -> io::Result<bool> {
     Ok(first.st_dev == second.st_dev && first.st_ino == second.st_ino)
 }
 
+/// macOS and Linux give file modes different integer types.
+fn widen(mode: impl Into<u32>) -> u32 {
+    mode.into()
+}
+
 impl Directory {
     pub(in super::super) fn read(&self, name: &str) -> io::Result<Local> {
         match fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -90,6 +95,15 @@ impl Directory {
             Ok(file) => fingerprint(File::from(file)),
             Err(Errno::NOENT) => Ok(Local::Missing),
             Err(Errno::LOOP) => Ok(Local::Other),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The permission bits of the entry called `name`, or `None` if there is none.
+    pub(super) fn mode(&self, name: &str) -> io::Result<Option<u32>> {
+        match fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(widen(stat.st_mode) & 0o777)),
+            Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }

@@ -311,6 +311,8 @@ fn verified_copy(
     source: &dyn ChunkSource,
     item: &Item,
     mut file: File,
+    dir: &target::Directory,
+    name: &str,
 ) -> Result<(), Error> {
     reader
         .copy(source, item, &mut file)
@@ -323,7 +325,7 @@ fn verified_copy(
                 format!("restore {}: {error:?}", item.path),
             ),
         })?;
-    target::set_mode(&file, item.mode).map_err(io_error)?;
+    target::set_mode(dir, name, &file, item.mode).map_err(io_error)?;
     file.sync_all().map_err(io_error)
 }
 
@@ -493,7 +495,7 @@ fn install(
 ) -> Result<(&'static str, Option<String>), Error> {
     let mut temp = if decision != Decision::Conflict {
         let (temp, file) = Temp::create(dir).map_err(io_error)?;
-        verified_copy(reader, source, item, file)?;
+        verified_copy(reader, source, item, file, dir, conflict.name)?;
         #[cfg(test)]
         BEFORE_INSTALL.with(|slot| {
             if let Some(hook) = slot.borrow_mut().take() {
@@ -533,7 +535,7 @@ fn install(
         }
         if temp.is_none() {
             let (new, file) = Temp::create(dir).map_err(io_error)?;
-            verified_copy(reader, source, item, file)?;
+            verified_copy(reader, source, item, file, dir, &name)?;
             temp = Some(new);
         }
         if !root
@@ -755,6 +757,32 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_files_keeps_local_permissions_and_gives_new_files_the_backed_up_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let mode = |name: &str| {
+            fs::metadata(f.target.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        // The fixture's incoming files are all mode 0755.
+        f.bring(&[("shared", "old"), ("private", "old")]);
+        assert_eq!(mode("shared"), 0o755);
+        for (name, before) in [("shared", 0o644), ("private", 0o600)] {
+            let path = f.target.join(name);
+            fs::set_permissions(path, fs::Permissions::from_mode(before)).unwrap();
+        }
+        let report = f.bring(&[("shared", "new"), ("private", "new")]);
+        assert_eq!(report["updatedCount"], 2);
+        // Execute is added only for those who may read the local file.
+        assert_eq!(mode("shared"), 0o755);
+        assert_eq!(mode("private"), 0o700);
     }
 
     #[test]

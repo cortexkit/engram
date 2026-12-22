@@ -74,13 +74,27 @@ impl Drop for Temp<'_> {
     }
 }
 
-pub(super) fn set_mode(file: &File, mode: u16) -> io::Result<()> {
+/// Give `file` the permissions it should have once it is installed as `name`.
+/// A file being replaced keeps the ones it has here, plus execute, for those
+/// who may read it, where the backed-up file is executable. A new file gets the
+/// backed-up permissions, limited by the process umask.
+pub(super) fn set_mode(
+    dir: &native::Directory,
+    name: &str,
+    file: &File,
+    mode: u16,
+) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-        file.set_permissions(Permissions::from_mode(0o600 | (u32::from(mode) & 0o111)))?;
+        let backed_up = u32::from(mode) & 0o777;
+        let mode = match dir.mode(name)? {
+            Some(local) => local | (backed_up & 0o111 & (local >> 2)),
+            None => backed_up & !engram_core::restore::restore_umask(),
+        };
+        file.set_permissions(Permissions::from_mode(mode))?;
     }
     #[cfg(windows)]
-    let _ = (file, mode);
+    let _ = (dir, name, file, mode);
     Ok(())
 }

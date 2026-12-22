@@ -1437,11 +1437,17 @@ pub fn cache_restore_umask(mask: impl Into<u32>) {
     let _ = RESTORE_UMASK.set(mask.into());
 }
 
+/// The process umask recorded at startup, or 0 if nothing recorded one.
+#[cfg(unix)]
+pub fn restore_umask() -> u32 {
+    RESTORE_UMASK.get().copied().unwrap_or(0)
+}
+
 #[cfg(unix)]
 fn restore_directory_modes(live: &Path, parked: Option<PathBuf>) -> std::io::Result<()> {
     use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
 
-    let default_mode = 0o755 & !RESTORE_UMASK.get().copied().unwrap_or(0);
+    let default_mode = 0o755 & !restore_umask();
     let mut pending = vec![(live.to_path_buf(), parked)];
     let mut modes = Vec::new();
     while let Some((path, mut parked)) = pending.pop() {
