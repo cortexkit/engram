@@ -37,3 +37,60 @@ is allowed.
 When inspecting native libraries with `dumpbin /DIRECTIVES`, ARM64 `ring_core`
 is built with Clang and has no CRT `/DEFAULTLIB` directive. It does not select
 a runtime; `ck-engram.exe`'s import tables show what the final link requires.
+
+## Releases
+
+Pushing a tag `v<version>` runs `.github/workflows/release.yml`, which builds one
+archive for each of darwin-arm64, linux-x64, linux-arm64, windows-x64 and
+windows-arm64. Each `ck-engram-<target>.zip` holds the program and
+`THIRD-PARTY-NOTICES.md`, the license texts of everything in it. The release
+also carries a `.sha256` file per archive, the module page and
+`release-manifest.json`, which the CortexKit installer reads.
+
+A tag is published only when all of this holds:
+
+- The tag equals the version in `Cargo.toml`, and its commit is on `master` with
+  a green CI run in which every job passed. A newer push cancels the CI run of
+  an older commit, so tag a commit whose own run finished.
+- `ENGRAM_REQUIRES_CORE` in the workflow names the oldest CortexKit core that
+  accepts this version.
+- The license step is complete. Its version is pinned in
+  `scripts/release/third_party_notices.py`, and a pin listed there under
+  `INCOMPLETE_PINS` refuses a tagged release.
+- Every program reports exactly this version and commit, contains no path of the
+  build machine, and passes its system's check: at most glibc 2.28 on Linux, no
+  Visual C++ runtime imports on Windows, a notarized Developer ID signature with
+  the hardened runtime on macOS.
+- The files downloaded back from the draft release equal the ones that were built.
+
+A manual run of the workflow does the same without publishing, and works while
+`ENGRAM_REQUIRES_CORE` is empty.
+
+To build archives by hand, commit first and run this on the system you build
+for (Git Bash on Windows):
+
+```sh
+scripts/release/rehearse.sh <output-dir> <target>...
+```
+
+It needs Rust, Git and Python 3.11 or newer, and it never publishes. Linux arm64
+also builds on an x64 computer; the finished program is then checked under
+QEMU. Windows arm64 also builds on Windows x64, which can't run the program, so
+there only its commit stamp, imports and paths are checked. GitHub builds every
+target on its own kind of processor and always runs the program.
+macOS archives built by hand get an ad hoc signature and are for testing only.
+While the license pin is incomplete, add `--rehearsal-incomplete` before the
+output folder; such an archive must not be published.
+
+The license step needs network access. On a computer without it, such as our
+Windows build server, build only the program, then package it elsewhere:
+
+```sh
+# On the Windows build server:
+RUST_TARGET=x86_64-pc-windows-msvc bash scripts/release-build.sh
+# On Linux, with the program copied to programs/windows-x64/ck-engram.exe:
+RUSTUP_TOOLCHAIN=<version used on Windows> RELEASE_REVISION=<commit> \
+  scripts/release/rehearse.sh --programs programs <output-dir> windows-x64
+```
+
+A Windows arm64 build on Windows x64 also needs `RELEASE_RUNNER=cannot-run`.

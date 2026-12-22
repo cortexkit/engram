@@ -1,0 +1,16 @@
+[
+  {
+    "name": "Unicode Character Database, as tables in caseless and regex-syntax",
+    "version": "16.0.0",
+    "license": "Unicode-3.0",
+    "source": "https://www.unicode.org/Public/16.0.0/ucd/",
+    "text_file": "unicode-3.0.txt"
+  },
+  {
+    "name": "Unicode Character Database, as tables in unicode-normalization",
+    "version": "17.0.0",
+    "license": "Unicode-3.0",
+    "source": "https://www.unicode.org/Public/17.0.0/ucd/",
+    "text_file": "unicode-3.0.txt"
+  }
+]

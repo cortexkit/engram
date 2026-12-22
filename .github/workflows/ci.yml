@@ -53,7 +53,7 @@ jobs:
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Tooling regression tests
-        run: python3 -m unittest scripts/test_audit_tooling.py scripts/test_ci.py scripts/test_check_windows_imports.py -v
+        run: python3 -m unittest scripts/test_audit_tooling.py scripts/test_ci.py scripts/test_check_windows_imports.py scripts/test_release.py -v
       - name: Lock file matches the manifests
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Windows all-targets lint

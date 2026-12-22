@@ -55,6 +55,7 @@ fn main() {
     // Remote build servers copy the tree without `.git`, so git has no answer
     // there. Re-run when the fallback changes, whatever git says.
     println!("cargo:rerun-if-env-changed=CK_REMOTE_SOURCE_COMMIT");
+    println!("cargo:rerun-if-env-changed=CK_REMOTE_SOURCE_CLEAN");
     let git_revision = git(&manifest_dir, &["rev-parse", "HEAD"])
         .filter(|revision| revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
     if let Some(revision) = git_revision {
@@ -74,23 +75,24 @@ fn main() {
         return;
     }
     // Fall back to the source commit the `.git`-less copy was taken from. The
-    // tree state there is unknown and `git status` has no repository to ask,
-    // so no `ENGRAM_BUILD_TREE` is stamped: the existing mapping already
-    // treats any state other than `clean` as dirty, which declines the commit
-    // in provenance while `--version` still names it with a `-dirty` mark. A
-    // missing or malformed value leaves the build unstamped rather than
-    // attesting a commit the binary was not built from.
+    // server compares the copy's tracked files with that commit and sets
+    // `CK_REMOTE_SOURCE_CLEAN` to `1` when they are equal, which stamps the
+    // build clean. With any other value the copy may carry edits the commit
+    // does not describe, so no `ENGRAM_BUILD_TREE` is stamped: the existing
+    // mapping treats any state other than `clean` as dirty, which declines the
+    // commit in provenance while `--version` still names it with a `-dirty`
+    // mark. A missing or malformed commit leaves the build unstamped rather
+    // than attesting a commit the binary was not built from.
     if let Some(revision) = remote_source_commit() {
         println!("cargo:rustc-env=ENGRAM_BUILD_REV={revision}");
+        if std::env::var("CK_REMOTE_SOURCE_CLEAN").as_deref() == Ok("1") {
+            println!("cargo:rustc-env=ENGRAM_BUILD_TREE=clean");
+        }
     }
 }
 
 /// The source commit a remote build server took its `.git`-less tree copy
-/// from. The tree state there is unknown (the copy may carry edits the commit
-/// does not describe), so no `ENGRAM_BUILD_TREE` is stamped alongside it: the
-/// existing mapping already treats any state other than `clean` as dirty,
-/// which declines the commit in provenance while `--version` still names it
-/// with a `-dirty` mark.
+/// from.
 fn remote_source_commit() -> Option<String> {
     let value = std::env::var("CK_REMOTE_SOURCE_COMMIT").ok()?;
     let commit = value.trim().to_ascii_lowercase();

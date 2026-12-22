@@ -1,0 +1,576 @@
+"""Exercise the release scripts and workflow without compiling Rust or using the network.
+
+Every test works in a scratch Git repository with stand-ins for cargo, readelf,
+codesign and gh, and checks what the scripts refuse. Needs Python 3.11 or newer.
+"""
+
+import contextlib
+import importlib.util
+import io
+import itertools
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = "1.2.3"
+LINUX = {"linux-x64": "x86_64-unknown-linux-gnu", "linux-arm64": "aarch64-unknown-linux-gnu"}
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts/release" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+assets = load("assets")
+notices = load("third_party_notices")
+
+
+def executable(path, script):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def program(path, revision, version=VERSION, mark="", manifest_revision=None):
+    """Write a stand-in for ck-engram that reports this version and commit."""
+    provenance = {"build_git_sha": manifest_revision or revision}
+    if mark:
+        provenance = {"build_git_sha_absence_reason": "declined_dirty"}
+    executable(path, f"""case "$1" in
+  --version) echo 'ck-engram {version} ({revision[:12]}{mark})' ;;
+  --manifest) echo '{json.dumps({"module": "engram", "provenance": provenance})}' ;;
+  *) exit 90 ;;
+esac
+""")
+
+
+class ScratchRepository(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        # macOS reaches its temporary folder through a symbolic link.
+        self.base = Path(fixture.name).resolve()
+        self.root = self.base / "engram"
+        self.tools = self.base / "bin"
+        self.tools.mkdir()
+        shutil.copytree(ROOT / "scripts", self.root / "scripts",
+                        ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        (self.root / ".gitignore").write_text("/target\n", encoding="utf-8")
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(("GITHUB_", "CK_REMOTE_", "CARGO_", "RELEASE_", "GIT_", "ENGRAM_"))}
+        self.env.update(PATH=f"{self.tools}{os.pathsep}{os.environ['PATH']}", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                        GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+        self.git("init", "--quiet", "--initial-branch", "master")
+        self.revision = self.commit("release scripts")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--allow-empty", "--message", message)
+        return self.git("rev-parse", "HEAD")
+
+    def run_script(self, *command, **env):
+        return subprocess.run([str(part) for part in command], cwd=self.root, env={**self.env, **env},
+                              capture_output=True, text=True, check=False, timeout=60)
+
+    def assets(self, *arguments, **env):
+        return self.run_script(sys.executable, "scripts/release/assets.py", *arguments, **env)
+
+    def assertRefused(self, result, reason):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(reason, result.stderr + result.stdout)
+
+
+class LinuxReleaseBuildTest(ScratchRepository):
+    def setUp(self):
+        super().setUp()
+        executable(self.tools / "cargo", """printf '%s\\n' "$@" > "$CALLS"
+[ "$1 $2 $3 $4 $5 $6" = "zigbuild --quiet --locked --release --target $RUST_TARGET.2.28" ] || exit 92
+mkdir -p "target/$RUST_TARGET/release" && cp "$MOCK_PROGRAM" "target/$RUST_TARGET/release/ck-engram"
+[ -z "$MOCK_EDIT" ] || echo edited > scripts/edited-during-the-build
+""")
+        executable(self.tools / "readelf", """[ "$1 $2 $3" = '--wide --version-info --' ] || exit 91
+printf '%s\\n' '  000000: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: GLIBC_2.40'
+printf '  0x0010: Name: GLIBC_%s  Flags: WEAK  Version: 2\\n' "$MOCK_GLIBC"
+printf '%s\\n' '  0x0020: Name: GLIBC_2.9  Flags: none  Version: 3'
+exit "$MOCK_READELF_STATUS"
+""")
+        self.program = self.base / "built"
+        self.calls = self.base / "calls"
+
+    def build(self, target=LINUX["linux-x64"], **env):
+        if not self.program.exists():
+            program(self.program, self.revision)
+        return self.run_script("bash", "scripts/release-build.sh", **{
+            "RUST_TARGET": target, "RELEASE_REVISION": self.revision, "RELEASE_VERSION": VERSION,
+            "MOCK_PROGRAM": str(self.program), "MOCK_GLIBC": "2.28", "MOCK_READELF_STATUS": "0",
+            "MOCK_EDIT": "", "CALLS": str(self.calls), **env})
+
+    def assertBuildRefused(self, result, reason):
+        self.assertRefused(result, reason)
+        self.assertNotIn("sha256:", result.stdout)
+
+    def test_builds_both_linux_targets_and_accepts_glibc_2_28(self):
+        for target in LINUX.values():
+            with self.subTest(target=target):
+                result = self.build(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("requires GLIBC_2.28 (limit GLIBC_2.28)", result.stdout)
+                self.assertIn(f"ck-engram {VERSION} ({self.revision[:12]})", result.stdout)
+                self.assertIn("sha256:", result.stdout)
+
+    def test_source_folders_are_renamed_without_dropping_the_repository_flags(self):
+        self.assertEqual(self.build(RUSTFLAGS="-Cdebuginfo=2").returncode, 0)
+        arguments = self.calls.read_text(encoding="utf-8").splitlines()
+        config = arguments[arguments.index("--config") + 1]
+        self.assertTrue(config.startswith(f"target.{LINUX['linux-x64']}.rustflags=["), config)
+        self.assertIn(f"--remap-path-prefix={self.root}=/engram", config)
+
+    def test_rejects_weak_glibc_2_29_requirement(self):
+        self.assertBuildRefused(self.build(MOCK_GLIBC="2.29"), "requires GLIBC_2.29, exceeds GLIBC_2.28")
+
+    def test_rejects_failed_readelf_even_with_version_output(self):
+        self.assertBuildRefused(self.build(MOCK_READELF_STATUS="1"), "readelf version inspection failed")
+
+    def test_rejects_a_binary_stamped_dirty(self):
+        program(self.program, self.revision, mark="-dirty")
+        self.assertBuildRefused(self.build(), f"({self.revision[:12]}-dirty)")
+
+    def test_rejects_a_binary_of_another_commit(self):
+        program(self.program, "f" * 40)
+        self.assertBuildRefused(self.build(), "(ffffffffffff)")
+
+    def test_rejects_a_commit_that_only_shares_the_short_form(self):
+        program(self.program, self.revision, manifest_revision=self.revision[:12] + "0" * 28)
+        self.assertBuildRefused(self.build(), "--manifest names commit")
+
+    def test_rejects_a_binary_of_another_version(self):
+        program(self.program, self.revision, version="1.2.4")
+        self.assertBuildRefused(self.build(), "ck-engram 1.2.4")
+
+    def test_rejects_an_uncommitted_tree_and_edits_during_the_build(self):
+        self.assertBuildRefused(self.build(MOCK_EDIT="1"), "checkout changed during the build")
+        self.calls.unlink()
+        self.assertBuildRefused(self.build(), "refusing to build a dirty tree")
+        self.assertFalse(self.calls.exists(), "a dirty tree must be refused before the build")
+
+    def test_rejects_another_revision(self):
+        self.assertBuildRefused(self.build(RELEASE_REVISION="f" * 40), "expected " + "f" * 40)
+
+    def test_a_copy_without_git_needs_the_servers_word_that_it_is_clean(self):
+        shutil.rmtree(self.root / ".git")
+        copy = {"CK_REMOTE_SOURCE_COMMIT": self.revision}
+        self.assertBuildRefused(self.build(), "expected a full Git commit SHA")
+        self.assertBuildRefused(self.build(**copy), "refusing to build a dirty tree")
+        self.assertBuildRefused(self.build(**copy, CK_REMOTE_SOURCE_CLEAN="0"), "refusing to build a dirty tree")
+        result = self.build(**copy, CK_REMOTE_SOURCE_CLEAN="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class ArchiveTest(ScratchRepository):
+    def setUp(self):
+        super().setUp()
+        executable(self.tools / "readelf", "echo '  0x0010: Name: GLIBC_2.17  Flags: none  Version: 2'\n")
+        self.source = self.base / "build"
+        self.program = self.source / "ck-engram"
+        program(self.program, self.revision)
+        shutil.copyfile(self.program, self.source / "ck-engram.exe")
+        self.notices = self.base / "notices.md"
+        self.notices.write_text("license texts\n", encoding="utf-8")
+        self.built = self.base / "built"
+        self.output = self.base / "release"
+        self.page = self.base / "page.md"
+        self.page.write_text("# Backup and Restore\n", encoding="utf-8")
+
+    def archive(self, target="linux-x64"):
+        return self.built / f"ck-engram-{target}.zip"
+
+    def pack(self, target="linux-x64"):
+        return self.assets("pack", self.source, self.built, target, "--notices", self.notices)
+
+    def verify(self, **env):
+        return self.assets("verify-target", self.built, "linux-x64", VERSION, self.revision, **env)
+
+    def pack_all(self):
+        # Only the Linux archive can be run here. The others get their checksum
+        # the way verify-target writes it.
+        for target in assets.TARGETS:
+            result = self.pack(target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path = self.archive(target)
+            path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+
+    def assemble(self, *arguments, **env):
+        shutil.rmtree(self.output, ignore_errors=True)
+        return self.assets("assemble", self.built, self.output, self.revision, "--page", self.page, *arguments, **env)
+
+    def test_archive_holds_the_program_and_its_license_texts(self):
+        self.assertEqual(self.pack().returncode, 0)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.archive()) as archive:
+            self.assertEqual(archive.namelist(), ["ck-engram", "THIRD-PARTY-NOTICES.md"])
+        self.assertEqual(self.archive().with_suffix(".zip.sha256").read_bytes(), assets.checksum(self.archive()))
+
+    def test_missing_or_empty_license_texts_are_refused(self):
+        self.notices.unlink()
+        self.assertRefused(self.pack(), "notices.md is missing")
+        self.assertFalse(self.archive().exists())
+        self.notices.write_text("", encoding="utf-8")
+        self.assertEqual(self.pack().returncode, 0)
+        self.assertRefused(self.verify(), "THIRD-PARTY-NOTICES.md")
+        self.archive().unlink()
+        with ZipFile(self.archive(), "x") as archive:
+            archive.write(self.program, arcname="ck-engram")
+        self.assertRefused(self.verify(), "THIRD-PARTY-NOTICES.md")
+
+    def test_any_other_file_in_the_archive_is_refused(self):
+        self.pack()
+        with ZipFile(self.archive(), "a") as archive:
+            archive.writestr("DESIGN.md", "internal")
+        self.assertRefused(self.verify(), "expected only")
+
+    def test_packaged_binaries_of_another_build_are_refused(self):
+        for name, stamp in {
+            "dirty": {"revision": self.revision, "mark": "-dirty"},
+            "version": {"revision": self.revision, "version": "1.2.4"},
+            "commit": {"revision": "f" * 40},
+        }.items():
+            with self.subTest(name):
+                program(self.program, **stamp)
+                self.pack()
+                self.assertRefused(self.verify(), "--version reports")
+                self.assertFalse(self.archive().with_suffix(".zip.sha256").exists())
+                self.archive().unlink()
+
+    def test_a_path_of_the_build_machine_is_refused_and_not_printed(self):
+        home = self.base / "home-of-someone"
+        with self.program.open("a", encoding="utf-8") as script:
+            script.write(f"# {home}/.cargo/registry/src/lib.rs\n")
+        self.pack()
+        result = self.verify(HOME=str(home))
+        self.assertRefused(result, "contains a path under the home folder")
+        self.assertNotIn(str(home), result.stderr + result.stdout)
+
+    def test_a_program_that_cannot_run_here_is_checked_by_its_bytes(self):
+        cannot_run = {"RELEASE_RUNNER": assets.CANNOT_RUN}
+        for content, reason in (
+            (self.revision, None),
+            (self.revision[:12], "does not contain commit"),
+            (f"{self.revision} (%-dirty)", "uncommitted tree"),
+        ):
+            with self.subTest(content=content):
+                self.program.write_text(content, encoding="utf-8")
+                self.pack()
+                result = self.verify(**cannot_run)
+                if reason:
+                    self.assertRefused(result, reason)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("NOT RUN", result.stdout)
+                self.assertRefused(self.verify(**cannot_run, GITHUB_ACTIONS="true"), "must be built where")
+                self.archive().unlink()
+
+    def test_windows_spellings_of_a_build_path_are_found(self):
+        content = rb"panicked at c:\Users\Someone\.cargo\registry/src/lib.rs"
+        with patch.object(assets.os.path, "abspath", str), patch.object(assets.os.path, "realpath", str):
+            with self.assertRaisesRegex(ValueError, "Cargo's home"):
+                assets.check_no_build_paths("ck-engram.exe", content, {"Cargo's home": r"C:\Users\Someone\.cargo"})
+            assets.check_no_build_paths("ck-engram.exe", content, {"Cargo's home": r"C:\Users\Some"})
+
+    def test_any_home_folder_in_the_program_is_refused(self):
+        for path in ("/Users/someone/src/lib.rs", "/home/someone/src/lib.rs", r"c:\users\SOMEON~1\CARGO~1\rsa.c"):
+            with self.subTest(path=path):
+                program(self.program, self.revision)
+                with self.program.open("a", encoding="utf-8") as script:
+                    script.write(f"# {path}\n")
+                self.pack()
+                result = self.verify()
+                self.assertRefused(result, "contains a path in someone's home folder")
+                self.assertNotIn("omeon", result.stderr + result.stdout)
+                self.archive().unlink()
+        assets.check_no_home_folder("ck-engram", b"https://example.com/users/someone/ and /cargo/registry/src/")
+
+    def test_a_complete_release_is_assembled(self):
+        self.pack_all()
+        result = self.assemble(ENGRAM_REQUIRES_CORE="0.25.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads((self.output / "release-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest, {"binaries": {"ck-engram": {"reports": self.revision[:12]}},
+                                    "requires_core": "0.25.0"})
+        # The installer refuses a program whose --version lacks this text.
+        version = subprocess.check_output([self.program, "--version"], text=True)
+        self.assertIn(manifest["binaries"]["ck-engram"]["reports"], version)
+        self.assertEqual(len(list(self.output.iterdir())), 2 * len(assets.TARGETS) + 3)
+
+    def test_an_empty_core_floor_refuses_a_release_and_allows_a_rehearsal(self):
+        self.pack_all()
+        for floor in ("", "0.25", "v0.25.0"):
+            with self.subTest(floor=floor):
+                self.assertRefused(self.assemble(ENGRAM_REQUIRES_CORE=floor), "ENGRAM_REQUIRES_CORE must be set")
+                self.assertRefused(self.assets("check-floor", ENGRAM_REQUIRES_CORE=floor), "ENGRAM_REQUIRES_CORE")
+                self.assertFalse(self.output.exists())
+        result = self.assemble("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("requires_core", (self.output / "release-manifest.json").read_text(encoding="utf-8"))
+
+    def test_a_missing_archive_is_refused(self):
+        self.pack_all()
+        self.archive("windows-arm64").unlink()
+        self.archive("windows-arm64").with_suffix(".zip.sha256").unlink()
+        missing = "missing ['ck-engram-windows-arm64.zip', 'ck-engram-windows-arm64.zip.sha256']"
+        self.assertRefused(self.assemble(ENGRAM_REQUIRES_CORE="0.25.0"), missing)
+        self.assertRefused(self.assemble("--dry-run"), missing)
+        without = ("--without", "windows-arm64")
+        self.assertRefused(self.assemble(*without, ENGRAM_REQUIRES_CORE="0.25.0"), "a release needs every archive")
+        result = self.assemble("--dry-run", *without)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("REHEARSAL: built without windows-arm64", result.stdout)
+
+    def test_a_changed_byte_is_refused(self):
+        self.pack_all()
+        content = bytearray(self.archive().read_bytes())
+        content[len(content) // 2] ^= 1
+        self.archive().write_bytes(content)
+        self.assertRefused(self.assemble(ENGRAM_REQUIRES_CORE="0.25.0"), "checksum does not match the ZIP")
+        self.assertRefused(self.assemble("--dry-run"), "checksum does not match the ZIP")
+
+
+class MacSigningTest(ScratchRepository):
+    def setUp(self):
+        super().setUp()
+        self.calls = self.base / "calls"
+        for tool in ("codesign", "xcrun"):
+            executable(self.tools / tool, f'echo "{tool} $*" >> "$CALLS"\n')
+        executable(self.tools / "security", "echo '  1) 0123 \"Apple Development: Someone\"'\n")
+        program(self.base / "build/ck-engram", self.revision)
+        (self.base / "notices.md").write_text("license texts\n", encoding="utf-8")
+
+    def sign(self, *flags, **env):
+        return self.run_script("bash", "scripts/release/macos-sign-notarize.sh", *flags, self.base / "build",
+                               self.base / "assets", "darwin-arm64", self.base / "notices.md",
+                               CALLS=str(self.calls), **env)
+
+    def test_missing_credentials_never_fall_back_to_an_ad_hoc_signature(self):
+        self.assertRefused(self.sign(), "App Store Connect API key path is required")
+        key = self.base / "key"
+        key.write_text("not a key", encoding="utf-8")
+        self.assertRefused(self.sign(APP_STORE_CONNECT_API_KEY_PATH=str(key), APP_STORE_CONNECT_API_KEY_ID="id",
+                                     APP_STORE_CONNECT_API_ISSUER_ID="issuer"),
+                           "exactly one valid Developer ID Application")
+        self.assertFalse(self.calls.exists())
+
+    def test_ad_hoc_signature_is_announced_and_refused_on_github(self):
+        self.assertRefused(self.sign("--ad-hoc", GITHUB_ACTIONS="true"), "refused on GitHub")
+        self.assertFalse(self.calls.exists())
+        result = self.sign("--ad-hoc")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("AD HOC SIGNED", result.stdout)
+        self.assertIn("codesign --force --sign - --identifier ck-engram --options runtime", self.calls.read_text())
+
+
+class LinuxToolsTest(ScratchRepository):
+    def test_a_download_with_another_checksum_is_refused(self):
+        executable(self.tools / "uname", "echo x86_64\n")
+        executable(self.tools / "curl", """while [ "$1" != -o ]; do shift; done
+echo 'something else' > "$2"
+""")
+        if shutil.which("sha256sum") is None:
+            executable(self.tools / "sha256sum", 'exec shasum -a 256 -c -s\n')
+        tools = self.base / "tools"
+        result = self.run_script("bash", "scripts/release/install-linux-tools.sh", tools, LINUX["linux-x64"])
+        self.assertRefused(result, "wrong SHA-256 for zig-x86_64-linux-0.15.2.tar.xz")
+        self.assertEqual(list(tools.glob("*.tar.xz")), [])
+
+
+class NoticesTest(ScratchRepository):
+    """Run the wrapper against a scratch copy of the shared step."""
+
+    def setUp(self):
+        super().setUp()
+        for crate in ("engram-core", "engram-module", "engram-store"):
+            (self.root / crate).mkdir()
+            (self.root / crate / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+        self.commit("crates")
+        self.commons = self.base / "commons"
+        step = self.commons / notices.STEP
+        step.mkdir(parents=True)
+        (step / "cargo-about.tar.gz").write_text("downloaded", encoding="utf-8")
+        (step / "about.toml").write_text("accepted = []\n", encoding="utf-8")
+        (step / "notices.py").write_text(
+            "import pathlib, sys\n"
+            "here = pathlib.Path(__file__).parent\n"
+            "def install_cargo_about(directory, archive_cache=None):\n"
+            "    return ((archive_cache or here) / 'cargo-about.tar.gz').read_text()\n"
+            "def main(argv):\n"
+            "    output = argv[argv.index('--output') + 1]\n"
+            "    text = [*argv, 'cargo-about:', install_cargo_about(here, archive_cache=None), (here / 'about.toml').read_text()]\n"
+            "    pathlib.Path(output).write_text(' '.join(text))\n"
+            "if __name__ == '__main__':\n"
+            "    sys.exit(main(sys.argv[1:]))\n", encoding="utf-8")
+        for command in (["init", "--quiet"], ["add", "--all"], ["commit", "--quiet", "--message", "step"]):
+            subprocess.run(["git", *command], cwd=self.commons, env=self.env, check=True)
+        self.pin = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.commons, env=self.env,
+                                           text=True).strip()
+        self.output = self.base / "notices.md"
+
+    def generate(self, *flags, pin=None, incomplete=None, **env):
+        stderr = io.StringIO()
+        command = ["third_party_notices.py", "generate", "--target", LINUX["linux-x64"],
+                   "--output", str(self.output), *flags]
+        env = {**self.env, "CORTEXKIT_COMMONS_REPOSITORY": str(self.commons), **env}
+        with patch.object(notices, "PIN", pin or self.pin), patch.object(notices, "ROOT", self.root), \
+                patch.object(notices, "INCOMPLETE_PINS", incomplete or {}), patch.object(sys, "argv", command), \
+                patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(stderr):
+            try:
+                notices.main()
+                return 0, stderr.getvalue()
+            except SystemExit as stop:
+                return stop.code, stderr.getvalue()
+
+    def test_runs_the_step_at_the_pin(self):
+        self.assertEqual(self.generate(), (0, ""))
+        written = self.output.read_text(encoding="utf-8")
+        self.assertIn(f"--target {LINUX['linux-x64']} --program-name Backup and Restore", written)
+        self.assertIn("cargo-about: downloaded", written)
+        self.assertNotIn("engram-core.clarify", written)
+
+    def test_reads_cargo_about_from_a_folder_when_there_is_no_network(self):
+        archives = self.base / "archives"
+        archives.mkdir()
+        (archives / "cargo-about.tar.gz").write_text("prepared", encoding="utf-8")
+        self.assertEqual(self.generate(CARGO_ABOUT_ARCHIVES=str(archives)), (0, ""))
+        self.assertIn("cargo-about: prepared", self.output.read_text(encoding="utf-8"))
+
+    def test_a_source_without_the_pinned_commit_is_refused(self):
+        code, _ = self.generate(pin="f" * 40)
+        self.assertEqual(code, 1)
+        self.assertFalse(self.output.exists())
+
+    def test_an_incomplete_pin_needs_the_rehearsal_switch(self):
+        incomplete = {self.pin: "it leaves texts out"}
+        code, message = self.generate(incomplete=incomplete)
+        self.assertEqual(code, 1)
+        self.assertIn("it leaves texts out", message)
+        code, message = self.generate("--rehearsal-incomplete", incomplete=incomplete)
+        self.assertEqual(code, 0, message)
+        self.assertIn("INCOMPLETE. Do not publish", message)
+        self.assertIn("engram-core.clarify", self.output.read_text(encoding="utf-8"))
+        # With a complete pin the switch changes nothing.
+        self.assertEqual(self.generate("--rehearsal-incomplete"), (0, ""))
+        self.assertNotIn("engram-core.clarify", self.output.read_text(encoding="utf-8"))
+
+    def test_the_rehearsal_switch_is_refused_in_a_tagged_release(self):
+        for env in ({"GITHUB_REF_TYPE": "tag"}, {"GITHUB_EVENT_NAME": "push"}):
+            with self.subTest(env=env):
+                code, message = self.generate("--rehearsal-incomplete", **env)
+                self.assertEqual(code, 1)
+                self.assertIn("refused in a tagged release", message)
+        self.git("tag", f"v{VERSION}")
+        code, message = self.generate("--rehearsal-incomplete")
+        self.assertEqual(code, 1)
+        self.assertIn("refused in a tagged release", message)
+        self.assertFalse(self.output.exists())
+
+
+class WorkflowTest(ScratchRepository):
+    """Run the workflow's own tag checks, and compare it with the scripts and CI."""
+
+    def setUp(self):
+        super().setUp()
+        self.text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.workflow = yaml.safe_load(self.text)
+        self.steps = {step.get("name"): step for step in self.workflow["jobs"]["verify"]["steps"]}
+
+    @staticmethod
+    def ci_jobs():
+        """Every job name GitHub shows for a ci.yml run, made the way GitHub makes it."""
+        names = []
+        for job, definition in yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"].items():
+            matrix = definition["strategy"]["matrix"]
+            rows = matrix["include"] if "include" in matrix else [
+                dict(zip(matrix, values)) for values in itertools.product(*matrix.values())]
+            names += [f"{job} ({', '.join(str(value) for value in row.values())})" for row in rows]
+        return sorted(names)
+
+    def run_step(self, name, **env):
+        return self.run_script("bash", "-e", "-c", self.steps[name]["run"], **env)
+
+    def test_release_targets_match_the_packaging_script(self):
+        rows = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
+        self.assertEqual([row["target"] for row in rows], list(assets.TARGETS))
+
+    def test_only_a_tag_publishes_and_only_a_manual_run_may_be_incomplete(self):
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
+        self.assertEqual(jobs["publish"]["needs"], ["verify", "assemble"])
+        self.assertEqual(self.workflow["env"]["ENGRAM_REQUIRES_CORE"], "")
+        self.assertNotIn("--ad-hoc", self.text)
+        switch = "${{ github.event_name == 'workflow_dispatch' && '--rehearsal-incomplete' || '' }}"
+        self.assertEqual(self.text.count("--rehearsal-incomplete"), self.text.count(switch))
+
+    def test_the_tag_must_equal_the_crate_version(self):
+        executable(self.tools / "cargo", f"""echo '{json.dumps({"packages": [
+            {"name": "engram-core", "version": "9.9.9"}, {"name": "engram-module", "version": VERSION}]})}'
+""")
+        step = "Compare the tag against the ck-engram crate version"
+        output = self.base / "output"
+        env = {"GITHUB_SHA": self.revision, "GITHUB_EVENT_NAME": "push", "GITHUB_OUTPUT": str(output)}
+        for tag in ("v1.2.4", VERSION, "v9.9.9"):
+            with self.subTest(tag=tag):
+                self.assertRefused(self.run_step(step, GITHUB_REF_NAME=tag, **env), "does not match")
+                self.assertFalse(output.exists())
+        result = self.run_step(step, GITHUB_REF_NAME=f"v{VERSION}", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_text(), f"revision={self.revision}\nversion={VERSION}\n")
+
+    @unittest.skipUnless(shutil.which("jq"), "gh's --jq filters need jq to run here")
+    def test_a_tag_needs_a_core_floor_the_main_branch_and_every_ci_job(self):
+        executable(self.tools / "python3", f'exec {sys.executable} "$@"\n')
+        executable(self.tools / "gh", """shift; command=$1
+while [ "$1" != --jq ]; do shift; done
+if [ "$command" = list ]; then file=$MOCK_RUNS; else file=$MOCK_JOBS; fi
+jq -r "$2" "$file"
+""")
+        runs, jobs = self.base / "runs.json", self.base / "jobs.json"
+        runs.write_text(json.dumps([{"databaseId": 7, "headBranch": "master"}]))
+        green = [{"name": name, "conclusion": "success"} for name in self.ci_jobs()]
+
+        def check(listed=green, floor="0.25.0"):
+            jobs.write_text(json.dumps({"status": "completed", "conclusion": "success", "jobs": listed}))
+            return self.run_step("Require a core floor and green push CI for a publishable tag", REVISION=self.revision,
+                                 ENGRAM_REQUIRES_CORE=floor, GITHUB_REPOSITORY="cortexkit/engram",
+                                 MOCK_RUNS=str(runs), MOCK_JOBS=str(jobs))
+
+        self.assertRefused(check(), "has not landed on origin/master")
+        self.git("update-ref", "refs/remotes/origin/master", self.revision)
+        result = check()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertRefused(check(floor=""), "ENGRAM_REQUIRES_CORE must be set")
+        for index, job in enumerate(green):
+            with self.subTest(job=job["name"]):
+                skipped = [*green[:index], {**job, "conclusion": "skipped"}, *green[index + 1:]]
+                self.assertRefused(check(skipped), "passed every job")
+        runs.write_text(json.dumps([{"databaseId": 7, "headBranch": "train/next"}]))
+        self.assertRefused(check(), "passed every job")
+
+
+if __name__ == "__main__":
+    unittest.main()

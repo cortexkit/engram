@@ -1,4 +1,6 @@
 /target
+# Release archives built by hand (scripts/release/rehearse.sh).
+/scratch/
 /node_modules
 /engram-worker/node_modules
 /engram-worker/.wrangler/tmp
