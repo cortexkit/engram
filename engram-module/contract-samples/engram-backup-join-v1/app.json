@@ -22,7 +22,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
-            "name": "Computer"
+            "name": "Home Desk"
           }
         }
       }
@@ -102,7 +102,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
-            "name": "Computer"
+            "name": "Home Desk"
           }
         }
       },
@@ -215,7 +215,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
-            "name": "Computer"
+            "name": "Home Desk"
           }
         }
       }
@@ -451,7 +451,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
-            "name": "Computer"
+            "name": "Home Desk"
           }
         },
         "state": "off"
