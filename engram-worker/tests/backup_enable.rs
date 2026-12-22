@@ -80,7 +80,8 @@ impl Setup {
     }
 
     fn permission(&self, issued: u64, nonce: &str) -> String {
-        // The real-Worker harness serves this deterministic test key in its JWKS.
+        // The harness publishes the public half of this fixed test key as one of
+        // the account service's signing keys, so the Worker accepts the token.
         let key = SigningKey::from_bytes(&[0xA5; 32]);
         let header = br#"{"alg":"EdDSA","kid":"engram-real-worker-e2e"}"#;
         let account = engram_core::ulid::encode(self.account);

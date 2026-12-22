@@ -592,8 +592,8 @@ route and no implemented server reconstruction from R2 mirrors. See
 ## Lifecycle, enrollment, recovery
 
 - **Genesis.** `POST /a/:id/lifecycle` `genesis_create` carries a device-signed
-  genesis record. The ordinary account-JWT path requires a step-up attestation
-  when `ENGRAM_ENFORCE_ATTESTATION=1`. With the attestation alone, the Worker
+  genesis record. The ordinary account-JWT path also requires the `engram-enable`
+  attestation from a fresh sign-in when `ENGRAM_ENFORCE_ATTESTATION=1`. With the attestation alone, the Worker
   always checks the URL account, genesis hash and wrapper locator against the
   permission. The initial storage ceiling must be 1–50 GB (decimal bytes).
   Retrying the identical record acknowledges the original commit without
@@ -736,7 +736,7 @@ route and no implemented server reconstruction from R2 mirrors. See
   attestation authorizes an unsigned PUT only for its own account, locator
   and ciphertext hash. If both bootstrap slots are occupied, an attestation-only
   PUT replaces the oldest copy and durably queues its R2 deletion. Account-JWT
-  bootstrap PUTs retain their step-up path and refuse at the same cap.
+  bootstrap PUTs keep requiring that attestation and refuse at the same cap.
   Once the account has a control head, any unsigned PUT is refused with
   `403 wrapper_signature_required`, including a byte-identical repeat.
 - **Out-of-date keys.** Rotation, revoke, approval and capture sealing refuse

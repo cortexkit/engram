@@ -390,8 +390,9 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
         let project_catalog = project_catalog(&connection, projects).await;
         if !expect_credit_refusal {
             watch_prerequisite_then_recovery_key_added(&connection, &vault).await;
-            // Replace the sealing key after the first question. The first
-            // binding must be discarded and a second confirmation obtained.
+            // The recovery key changes while the person confirms. The copy sealed
+            // with the old key must not be uploaded, so the daemon seals a new
+            // one and asks the person again.
             vault.state().rotate_on_backup_confirmation = Some((next_token, serde_json::to_vec(&json!({"result": {
                 "key_b64url":engram_core::jwt::b64url_encode(&[0x42; 32]), "recovery_key_id":"01010101010101010101010101010101",
             }})).unwrap()));
