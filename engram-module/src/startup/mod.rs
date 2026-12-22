@@ -159,7 +159,7 @@ pub(crate) fn remove_retired_claim_cache(data_dir: &Path) -> Option<String> {
     remove_retired_cache(data_dir, "claims")
 }
 
-/// Agent identity and record data now live in the shared hub. Returns a warning
+/// Remove a cache folder that older builds used. Returns a warning
 /// if the old folder is still there: nothing reads it any more, so it must not
 /// keep the daemon from starting.
 fn remove_retired_cache(data_dir: &Path, name: &str) -> Option<String> {

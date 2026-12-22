@@ -120,8 +120,8 @@ impl KeystoreFile {
     }
 
     /// Whether a wipe is waiting, as of the last time this process read or
-    /// wrote the keystore file. Reading the file again for every message of a
-    /// conversation would be wasteful, and each of them reads it once anyway.
+    /// wrote the keystore file. A request that needs the answer has just read
+    /// the file to check the enrollment, so it isn't read a second time.
     pub(crate) fn cloud_wipe_waiting(&self) -> bool {
         self.cloud_wipe_waiting.load(Ordering::Acquire)
     }
