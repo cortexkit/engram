@@ -385,7 +385,7 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "caller_forbidden",
         methods: CUT_METHODS,
-        meaning: "The caller must be Entorhinal on an unscoped route with a daemon-attested module principal.",
+        meaning: "The caller must be Agents and Projects (`reserved:entorhinal`) on an unscoped route with a daemon-attested module principal.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
