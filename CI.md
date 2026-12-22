@@ -94,18 +94,20 @@ Minutes per job on GitHub's `ubuntu-24.04` runners on 22 December 2026, from the
 last run before the suites were split
 ([51063032222](https://github.com/cortexkit/engram/actions/runs/51063032222))
 and a green run with parts
-([51107391482](https://github.com/cortexkit/engram/actions/runs/51107391482)).
+([51115205212](https://github.com/cortexkit/engram/actions/runs/51115205212)).
 The jobs run side by side after the preflight, so the longest one decides when CI
-is done: 60 minutes before, 24 with parts.
+is done.
 
 | Job | One job | In parts |
 | --- | ---: | ---: |
-| preflight, all lint jobs, store | 1 to 2 | |
-| core, harness, worker-real | 7 to 10 | |
-| worker-unit | 9 to 11 | |
-| module-targets | 18 to 22 | 2 parts, not measured yet |
-| module-it | 34 for half of the tests, 64 for all | 9 to 17 (8 parts, all tests) |
-| module-unit | 58 | 8 to 15 (8 parts) |
+| preflight, native and wasm lint, store | 1 to 2 | |
+| core, harness, worker-real | 4 to 10 | |
+| worker-unit | 8 to 11 | |
+| module-targets | 18 to 22 | 9 and 17 (2 parts) |
+| module-it | 34 for half of the tests, 64 for all | 9 to 16 (8 parts, all tests) |
+| module-unit | 58 | 9 to 14 (8 parts) |
 
 A part spends about four minutes on its build and setup before the first test
-runs, so many more parts would not make CI much faster.
+runs, so many more parts would not make CI much faster. The Windows lint takes
+under a minute once its compiler is installed, but Ubuntu's mirror has needed 14
+minutes to deliver that. This is why it is a job of its own.
