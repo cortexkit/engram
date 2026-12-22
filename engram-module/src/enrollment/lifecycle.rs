@@ -650,6 +650,12 @@ impl EngramState {
             None,
         );
         let ceremony_guard = ceremony_lock();
+        if self.backup_setup.joining() {
+            return Err((
+                "busy".into(),
+                "Backup join is running on this computer".into(),
+            ));
+        }
         let store = self
             .store
             .as_ref()

@@ -1,7 +1,7 @@
 mod ceremony;
 mod consent;
 mod incoming;
-mod ports;
+pub(crate) mod ports;
 
 pub(crate) use ceremony::scrub_reply;
 pub(crate) use incoming::{handle, run};

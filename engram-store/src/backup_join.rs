@@ -237,7 +237,7 @@ impl EngramStore {
     pub fn prune_backup_join_offers(&self, before_ms: u64) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM backup_join_offers WHERE finished_at_ms<=?1",
+                "DELETE FROM backup_join_offers WHERE phase<>'authorized' AND finished_at_ms<=?1",
                 [sql_u64(before_ms)?],
             )?;
             Ok(())

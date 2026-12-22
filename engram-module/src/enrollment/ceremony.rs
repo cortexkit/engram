@@ -37,13 +37,17 @@ pub(super) fn promote_request(
     // durable and its SQLite witness has been removed.
     kf.store_recovered(ks).map_err(ceremony_failure)?;
     store
-        .prune_backup_app_accounts(ks.account_id)
+        .prune_backup_app_accounts_preserving_setup(
+            ks.account_id,
+            crate::backup_enable::setup_scope(kf),
+        )
         .map_err(store_error)?;
     store.put_root_set(roots).map_err(store_error)?;
     finish_request(store, ceremonies, digest)
 }
 
 pub(super) fn resume_promoted_request(
+    kf: &KeystoreFile,
     store: &EngramStore,
     ceremonies: &mut Ceremonies<'_>,
     roots: &[u8],
@@ -51,7 +55,10 @@ pub(super) fn resume_promoted_request(
     account_id: [u8; 16],
 ) -> Result<(), Refusal> {
     store
-        .prune_backup_app_accounts(account_id)
+        .prune_backup_app_accounts_preserving_setup(
+            account_id,
+            crate::backup_enable::setup_scope(kf),
+        )
         .map_err(store_error)?;
     store.resume_enrollment_roots(roots).map_err(store_error)?;
     finish_request(store, ceremonies, digest)
@@ -77,6 +84,22 @@ pub(super) fn open<'a>(
     kf: &KeystoreFile,
     params: &Value,
 ) -> Result<Ceremonies<'a>, Refusal> {
+    if state.backup_setup.joining() {
+        return Err((
+            "busy".into(),
+            "Backup join is running on this computer".into(),
+        ));
+    }
+    open_shared(state, guard, store, kf, params)
+}
+
+pub(super) fn open_shared<'a>(
+    state: &EngramState,
+    guard: &'a CeremonyGuard,
+    store: &EngramStore,
+    kf: &KeystoreFile,
+    params: &Value,
+) -> Result<Ceremonies<'a>, Refusal> {
     kf.require_no_erasure().map_err(ceremony_failure)?;
     if state.backup_setup.busy() {
         kf.require_no_backup_setup()?;
@@ -87,6 +110,27 @@ pub(super) fn open<'a>(
     let mut ceremonies = guard.open(kf).map_err(ceremony_failure)?;
     remove_orphans(store, &mut ceremonies)?;
     Ok(ceremonies)
+}
+
+impl EngramState {
+    pub(crate) fn cancel_join_ceremony(&self, account: [u8; 16]) -> Result<(), Refusal> {
+        let guard = crate::keystore::ceremony::lock();
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "No managed storage".into()))?;
+        let file = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "No keystore".into()))?;
+        if let Some(request) = store.pending_enrollment().map_err(store_error)? {
+            if request.account_id == account {
+                let mut ceremonies = guard.open(file).map_err(ceremony_failure)?;
+                finish_request(store, &mut ceremonies, request.request_digest)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(PartialEq, Eq)]

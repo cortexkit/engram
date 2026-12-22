@@ -937,11 +937,12 @@ pub(crate) async fn send_route_result(
             return send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
         }
     };
-    let mut reply = json!({ "result": value });
+    let mut reply =
+        serde_json::Value::Object(serde_json::Map::from_iter([("result".into(), value)]));
     let serialized = reply::body(FrameType::Response, &reply);
-    // A reply that returns a recovery code (enable, rotation, revoke) must not
-    // leave the code in freed memory: wipe the value now, and have the writer
-    // wipe the framed body once it is sent.
+    // Recovery codes and the blobs returned by operator enrollment and paired
+    // joins must not linger in freed memory. Wipe the value now and have the
+    // writer wipe the framed body after sending it.
     let secret =
         scrub_recovery_code(&mut reply["result"]) | backup_join::scrub_reply(&mut reply["result"]);
     let (ty, body) = serialized?;
@@ -1127,7 +1128,8 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
           {"surface":"management", "name":BACKUP_OVERVIEW_OP, "audience":["app"]},
           {"surface":"management", "name":backup_app::watch::WATCH, "audience":["app"]},
           {"surface":"management", "name":backup_enable::ENABLE, "audience":["app"]},
-          {"surface":"management", "name":backup_enable::CANCEL, "audience":["app"]}
+          {"surface":"management", "name":backup_enable::CANCEL, "audience":["app"]},
+          {"surface":"management", "name":backup_enable::JOIN, "audience":["app"]}
          ]}).as_object().expect("static Callosum declaration is an object").clone(),
       ), (
           "claustrum".into(),
@@ -1372,6 +1374,11 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Cancel turning on backup before the first upload starts.".into()),
                 },
                 ManagementOperation {
+                    name: backup_enable::JOIN.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Use a paired computer's backup on this computer.".into()),
+                },
+                ManagementOperation {
                     name: RECOVER_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Recover account access and install this computer's operational key in one call. Supply `accountId`, `accountJwt` and `derivedKey` from the Credential Vault, or `recoveryCode` only for an unmoved account.".to_string()),
@@ -1508,6 +1515,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
             // Backup and Restore is installed on this computer.
             "backup/v1".to_string(),
             "engram-backup-enable/v1".to_string(),
+            "engram-backup-join/v1".to_string(),
             "doctor/v1".to_string(),
             BIND_NO_PROJECT_CAPABILITY.to_string(),
             "engram-hub-cuts/v1".to_string(),

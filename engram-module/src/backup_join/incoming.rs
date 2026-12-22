@@ -1,5 +1,5 @@
 use super::{
-    ceremony::{check_request, ApprovalError, Ceremony},
+    ceremony::{check_request, is_permanent, ApprovalError, Ceremony},
     consent,
     ports::{refusal, unavailable, LiveModules, Modules, Refusal},
     Computer, DAY_MS, REQUEST, RETENTION_MS, STATUS,
@@ -32,10 +32,9 @@ fn waiting(offer: &Offer) -> Value {
     json!({"state": "waiting_for_person", "expiresAtMs": offer.expires_at_ms})
 }
 
-fn state_reply(offer: &Offer, is_status: bool) -> Value {
+fn state_reply(offer: &Offer) -> Value {
     match offer.phase {
         Phase::Pending => waiting(offer),
-        Phase::Authorized if is_status => waiting(offer),
         Phase::Authorized | Phase::Approved => json!({"state": "approved"}),
         Phase::Declined => json!({"state": "declined"}),
         Phase::TimedOut => json!({"state": "timed_out"}),
@@ -109,7 +108,7 @@ impl Incoming<'_> {
                 return Ok(json!({"state": "not_found"}));
             };
             self.withdraw(&mut offer).await?;
-            return Ok(state_reply(&offer, false));
+            return Ok(state_reply(&offer));
         }
         let blob = params
             .get("requestBlob")
@@ -129,7 +128,7 @@ impl Incoming<'_> {
             if offer.phase == Phase::Pending && offer.card_id.is_none() {
                 consent::recover_filing(self.modules, self.store, &mut offer, self.now).await?;
             }
-            return Ok(state_reply(&offer, false));
+            return Ok(state_reply(&offer));
         }
 
         consent::require_capability(self.modules).await?;
@@ -178,7 +177,7 @@ impl Incoming<'_> {
             return Err(unavailable().into());
         }
         consent::recover_filing(self.modules, self.store, &mut offer, self.now).await?;
-        Ok(state_reply(&offer, false))
+        Ok(state_reply(&offer))
     }
 
     async fn withdraw(&self, offer: &mut Offer) -> Result<(), Refusal> {
@@ -204,7 +203,7 @@ impl Incoming<'_> {
             return Ok(json!({"state": "not_found"}));
         };
         if offer.phase != Phase::Approved {
-            return Ok(state_reply(&offer, true));
+            return Ok(state_reply(&offer));
         }
         let id = offer.challenge_id.as_deref().ok_or_else(unavailable)?;
         match self.ceremony.approve(id).await {
@@ -238,7 +237,10 @@ impl Incoming<'_> {
         {
             let _ = consent::withdraw_duplicate(self.modules, self.store, &mut offer).await;
             match offer.phase {
-                Phase::Pending if read_answers && read_at >= offer.expires_at_ms => {
+                Phase::Pending
+                    if (read_answers && read_at >= offer.expires_at_ms)
+                        || read_at >= offer.expires_at_ms.saturating_add(DAY_MS) =>
+                {
                     // This includes unknown ids whose answers have aged out.
                     // No binding survives long enough to authorize such a row.
                     finished(&mut offer, Phase::TimedOut, (self.now)());
@@ -265,12 +267,22 @@ impl Incoming<'_> {
     }
 
     async fn authorize(&self, offer: &mut Offer) -> Result<(), Refusal> {
+        if offer
+            .finished_at_ms
+            .is_some_and(|yes_at| (self.now)() >= yes_at.saturating_add(DAY_MS))
+        {
+            return self.fail(offer, "unavailable".into());
+        }
         let err = match self.modules.computers().await {
             Ok(computers) => computers.require(&owner(offer)).err(),
             Err(_) => return Ok(()),
         };
         if let Some((code, _)) = err {
-            return self.fail(offer, code);
+            return if code == "not_paired" {
+                self.fail(offer, code)
+            } else {
+                Ok(())
+            };
         }
         let account = match self.ceremony.account().await {
             Ok(Some(account)) => account,
@@ -286,14 +298,18 @@ impl Incoming<'_> {
             }
             let id = match self.ceremony.challenge(&offer.request_blob).await {
                 Ok(id) => id,
-                Err((code, _)) if matches!(code.as_str(), "unavailable" | "cloud_unreachable") => {
-                    return Ok(())
-                }
-                Err((code, _)) => return self.fail(offer, code),
+                Err((code, _)) if is_permanent(&code) => return self.fail(offer, code),
+                Err(_) => return Ok(()),
             };
             offer.challenge_id = Some(id);
             offer.attempts += 1;
             save(self.store, offer)?;
+        }
+        if offer
+            .finished_at_ms
+            .is_some_and(|yes_at| (self.now)() >= yes_at.saturating_add(DAY_MS))
+        {
+            return self.fail(offer, "unavailable".into());
         }
         match self
             .ceremony

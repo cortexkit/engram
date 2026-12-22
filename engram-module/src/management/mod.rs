@@ -119,6 +119,7 @@ fn paired_desktop_method(method: &str) -> bool {
             | backup_app::watch::WATCH
             | crate::backup_enable::ENABLE
             | crate::backup_enable::CANCEL
+            | crate::backup_enable::JOIN
     ) || desktop_project_method(method)
 }
 
@@ -557,7 +558,7 @@ pub(crate) async fn handle_management_request_from(
     let paired = paired && paired_desktop_method(&request.method);
     let setup_op = matches!(
         request.method.as_str(),
-        crate::backup_enable::ENABLE | crate::backup_enable::CANCEL
+        crate::backup_enable::ENABLE | crate::backup_enable::CANCEL | crate::backup_enable::JOIN
     );
     let caller_forbidden = || {
         send_route_error(
@@ -870,6 +871,9 @@ fn cloud_address_override_refusal(
 pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     crate::backup_enable::ENABLE,
     crate::backup_enable::CANCEL,
+    crate::backup_enable::JOIN,
+    backup_join::REQUEST,
+    backup_join::STATUS,
     backup_app::delete_restore_points::OPERATION,
     crate::backup_app::jobs::RESTORE_START,
     crate::backup_app::jobs::RESTORE_STATUS,
@@ -1195,7 +1199,11 @@ mod project_desktop_tests {
             let (tx, mut rx) = mpsc::channel(2);
             handle_frame(binding, &tx, &state).await.unwrap();
             assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
-            for method in [crate::backup_enable::ENABLE, crate::backup_enable::CANCEL] {
+            for method in [
+                crate::backup_enable::ENABLE,
+                crate::backup_enable::CANCEL,
+                crate::backup_enable::JOIN,
+            ] {
                 assert_eq!(call(&tx, &mut rx, &state, method).await["code"], expected);
             }
         }

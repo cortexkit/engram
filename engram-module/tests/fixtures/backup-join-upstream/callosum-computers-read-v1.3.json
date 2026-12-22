@@ -136,6 +136,94 @@
         "method": "callosum.computers_read",
         "params": {}
       }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "engram_account",
+      "reply": {
+        "computers": [
+          {
+            "connected": true,
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "last_seen_ms": 1790000000000,
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Work Desk",
+            "same_account": true,
+            "verified_by_person": true
+          },
+          {
+            "connected": false,
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "machine_id": "33333333333333333333333333333333",
+            "same_account": false,
+            "verified_by_person": true
+          }
+        ],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111",
+          "name": "Home Desk"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "engram_org_grant",
+      "reply": {
+        "computers": [
+          {
+            "connected": false,
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "last_seen_ms": 1790000000000,
+            "machine_id": "33333333333333333333333333333333",
+            "same_account": false,
+            "verified_by_person": false
+          }
+        ],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111",
+          "name": "Home Desk"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {
+          "machine_ids": [
+            "33333333333333333333333333333333"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "engram_no_signed_list",
+      "reply": {
+        "computers": [
+          {
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Work Desk",
+            "verified_by_person": true
+          }
+        ],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {
+          "machine_ids": [
+            "22222222222222222222222222222222"
+          ]
+        }
+      }
     }
   ],
   "version": 1

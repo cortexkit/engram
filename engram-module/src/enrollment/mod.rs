@@ -438,6 +438,21 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_request_inner(params, false)
+    }
+
+    pub(crate) fn enroll_join_request(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_request_inner(params, true)
+    }
+
+    fn enroll_request_inner(
+        &self,
+        params: &serde_json::Value,
+        app_join: bool,
+    ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let store = self
             .store
@@ -447,7 +462,11 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
+        let mut ceremonies = if app_join {
+            ceremony::open_shared(self, &guard, store, kf, params)?
+        } else {
+            ceremony::open(self, &guard, store, kf, params)?
+        };
         if self.enrollment_checked()?.is_some() {
             return Err((
                 "already_enrolled".into(),
@@ -920,6 +939,21 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_complete_inner(params, false)
+    }
+
+    pub(crate) fn enroll_join_complete(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_complete_inner(params, true)
+    }
+
+    fn enroll_complete_inner(
+        &self,
+        params: &serde_json::Value,
+        app_join: bool,
+    ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let already_enrolled = || {
             (
@@ -937,7 +971,11 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         // Opening the map sweeps a requester left behind after its row was
         // deleted, before returning already_enrolled for a finished promotion.
-        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
+        let mut ceremonies = if app_join {
+            ceremony::open_shared(self, &guard, store, kf, params)?
+        } else {
+            ceremony::open(self, &guard, store, kf, params)?
+        };
         let installed = self.enrollment_checked()?;
         let Some(pending) = store.pending_enrollment().map_err(store_error)? else {
             return Err(if installed.is_some() {
@@ -1087,6 +1125,7 @@ impl EngramState {
             // passed. Finish the remaining writes offline without reinstalling
             // keys that the device may have updated since then.
             ceremony::resume_promoted_request(
+                kf,
                 store,
                 &mut ceremonies,
                 &transfer.last_data_root,

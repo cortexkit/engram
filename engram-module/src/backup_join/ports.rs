@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 pub(super) const CAPABILITY: &str = "card-requester-engram/v1";
 
-pub(super) type Refusal = (String, String);
+pub(crate) type Refusal = (String, String);
 
 pub(super) fn refusal(code: &str, message: &str) -> Refusal {
     (code.into(), message.into())
@@ -18,15 +18,15 @@ pub(super) fn unavailable() -> Refusal {
 }
 
 #[derive(Deserialize)]
-pub(super) struct ComputerList {
+pub(crate) struct ComputerList {
     #[serde(rename = "self")]
     pub(super) here: ListedComputer,
-    pub(super) computers: Vec<ListedComputer>,
+    pub(crate) computers: Vec<ListedComputer>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct ListedComputer {
-    pub(super) machine_id: String,
+pub(crate) struct ListedComputer {
+    pub(crate) machine_id: String,
     pub(super) fingerprint: String,
     pub(super) name: Option<String>,
     #[serde(default)]
@@ -34,20 +34,37 @@ pub(super) struct ListedComputer {
     same_account: Option<bool>,
     #[serde(default)]
     removed: bool,
+    pub(crate) connected: Option<bool>,
+    pub(crate) last_seen_ms: Option<u64>,
 }
 
 impl ListedComputer {
-    pub(super) fn eligible(&self) -> bool {
-        self.verified_by_person && self.same_account == Some(true) && !self.removed
+    pub(crate) fn eligible(&self) -> bool {
+        self.require_pairing().is_ok()
     }
 
-    pub(super) fn display_name(&self) -> String {
+    pub(crate) fn require_pairing(&self) -> Result<(), Refusal> {
+        if !self.verified_by_person || self.removed || self.same_account == Some(false) {
+            return Err(not_paired());
+        }
+        if self.same_account.is_none() {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn display_name(&self) -> String {
         self.name.as_deref().map_or_else(
             || "Computer".into(),
             |name| {
                 let name: String = name
                     .chars()
-                    .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+                    .filter(|c| {
+                        !c.is_control()
+                            && !matches!(c,
+                    '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+                    '\u{2060}'..='\u{2069}' | '\u{feff}')
+                    })
                     .take(64)
                     .collect();
                 let name = name.trim();
@@ -63,36 +80,37 @@ impl ListedComputer {
 
 impl ComputerList {
     pub(super) fn require(&self, computer: &Computer) -> Result<&ListedComputer, Refusal> {
-        self.computers
+        let computer = self
+            .computers
             .iter()
-            .find(|row| {
-                row.machine_id == computer.id
-                    && row.fingerprint == computer.fingerprint
-                    && row.eligible()
-            })
-            .ok_or_else(|| {
-                refusal(
-                    "not_paired",
-                    "This computer is not paired and verified on the same account.",
-                )
-            })
+            .find(|row| row.machine_id == computer.id && row.fingerprint == computer.fingerprint)
+            .ok_or_else(not_paired)?;
+        computer.require_pairing()?;
+        Ok(computer)
     }
 }
 
+fn not_paired() -> Refusal {
+    refusal(
+        "not_paired",
+        "This computer is not paired and verified on the same account.",
+    )
+}
+
 #[async_trait::async_trait]
-pub(super) trait Modules: Sync {
+pub(crate) trait Modules: Sync {
     async fn computers(&self) -> Result<ComputerList, Refusal>;
     async fn can_file(&self) -> Result<bool, Refusal>;
     async fn consent(&self, method: &str, params: Value) -> Result<Value, Refusal>;
 }
 
-pub(super) struct LiveModules<'a> {
+pub(crate) struct LiveModules<'a> {
     state: &'a EngramState,
     consumer: tokio::sync::OnceCell<std::sync::Arc<SubcConsumer>>,
 }
 
 impl<'a> LiveModules<'a> {
-    pub(super) fn new(state: &'a EngramState) -> Self {
+    pub(crate) fn new(state: &'a EngramState) -> Self {
         Self {
             state,
             consumer: Default::default(),
@@ -107,7 +125,7 @@ impl<'a> LiveModules<'a> {
             .map_err(|_| unavailable())
     }
 
-    pub(super) async fn call(
+    pub(crate) async fn call(
         &self,
         target: &str,
         method: &str,

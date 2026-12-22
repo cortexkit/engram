@@ -683,6 +683,40 @@ fn account_adoption_prunes_every_foreign_table_and_unenroll_clears_the_rest() {
 }
 
 #[test]
+fn backup_join_prunes_foreign_rows_but_preserves_the_computers_setup_request_keys() {
+    let (_directory, store) = store();
+    let setup = [0x53; 16];
+    let pending = BackupRequestPending {
+        params_hash: [1; 32],
+        journal: vec![2],
+    };
+    store
+        .with_backup_app_write(setup, |tx| {
+            tx.record_request_answer("engram.backup_enable", "enable", &answer(), 11)?;
+            tx.record_request_pending("engram.backup_join", "join", &pending, 12)
+        })
+        .unwrap();
+    store
+        .with_backup_app_write(FOREIGN, |tx| {
+            tx.record_request_answer("engram.backup_join", "join", &answer(), 12)
+        })
+        .unwrap();
+    store
+        .prune_backup_app_accounts_preserving_setup(ACCOUNT, Some(setup))
+        .unwrap();
+    assert_eq!(count(&store, "request_keys", FOREIGN), 0);
+    assert_eq!(count(&store, "request_keys", setup), 2);
+    assert_eq!(
+        store
+            .pending_backup_join_request(setup)
+            .unwrap()
+            .unwrap()
+            .journal,
+        vec![2]
+    );
+}
+
+#[test]
 fn same_account_backup_wipe_clears_usage_and_history_but_keeps_account_state() {
     let (_dir, store) = store();
     store

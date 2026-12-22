@@ -37,6 +37,7 @@ impl Cards {
         answer["binding"] = binding.unwrap_or_else(|| live["binding"].clone());
         answer["expires_at_ms"] = live["expires_at_ms"].clone();
         answer["answered_choice_id"] = json!(choice);
+        answer["answered_at_ms"] = json!(now());
         if let Some(presence) = presence {
             answer["presence"] = json!(presence);
         } else {
@@ -53,28 +54,78 @@ struct Fake {
     challenges: AtomicUsize,
     approvals: AtomicUsize,
     displacements: AtomicUsize,
+    challenge_error: Mutex<Option<&'static str>>,
+    approval_retry: AtomicUsize,
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 impl Fake {
     fn new() -> Self {
-        let mut upstream: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/backup-join-upstream/callosum-computers-read-v1.2.json"
-        ))
-        .unwrap();
-        let mut roster = upstream["cases"][0]["reply"].take();
-        roster["computers"][0]["verified_by_person"] = json!(true);
-        roster["computers"][0]["same_account"] = json!(true);
         Self {
-            roster: Mutex::new(roster),
+            roster: Mutex::new(recorded_roster("engram_account")),
             files: true,
             cards: Default::default(),
             challenges: Default::default(),
             approvals: Default::default(),
             displacements: Default::default(),
+            challenge_error: Default::default(),
+            approval_retry: Default::default(),
         }
     }
+}
+
+fn recorded_roster(name: &str) -> Value {
+    let upstream: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/backup-join-upstream/callosum-computers-read-v1.3.json"
+    ))
+    .unwrap();
+    upstream["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["caller"] == "reserved:engram" && case["name"] == name)
+        .unwrap()["reply"]
+        .clone()
+}
+
+#[tokio::test]
+async fn backup_join_decodes_the_recorded_engram_computer_inventory() {
+    let f = Fixture::new();
+    *f.double.roster.lock().unwrap() = recorded_roster("engram_no_signed_list");
+    assert_eq!(f.file("r").await.unwrap_err().code, "unavailable");
+    *f.double.roster.lock().unwrap() = recorded_roster("engram_org_grant");
+    let listed = f.double.computers().await.unwrap();
+    let row = &listed.computers[0];
+    assert!(!row.eligible());
+    let other = Computer {
+        id: row.machine_id.clone(),
+        fingerprint: "648aa5c579fb30f38af744d97d6ec840".into(),
+    };
+    assert_eq!(
+        f.incoming()
+            .dispatch(other, STATUS, json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        "not_paired"
+    );
+    *f.double.roster.lock().unwrap() = recorded_roster("engram_account");
+    assert_eq!(
+        f.send(STATUS, json!({})).await.unwrap(),
+        json!({"inBackup":true})
+    );
+    assert_eq!(
+        f.double
+            .computers()
+            .await
+            .unwrap()
+            .computers
+            .iter()
+            .filter(|row| row.eligible())
+            .count(),
+        1
+    );
 }
 
 #[async_trait::async_trait]
@@ -177,6 +228,9 @@ impl Ceremony for Fake {
     }
 
     async fn challenge(&self, _: &str) -> Result<String, Refusal> {
+        if let Some(code) = *self.challenge_error.lock().unwrap() {
+            return Err(refusal(code, "Challenge stopped"));
+        }
         Ok(format!(
             "challenge-{}",
             self.challenges.fetch_add(1, SeqCst) + 1
@@ -184,6 +238,9 @@ impl Ceremony for Fake {
     }
 
     async fn approve(&self, id: &str) -> Result<SealedAnswer, ApprovalError> {
+        if self.approval_retry.load(SeqCst) != 0 {
+            return Err(ApprovalError::Retry);
+        }
         if self.approvals.fetch_add(1, SeqCst) < self.displacements.load(SeqCst) {
             return Err(ApprovalError::FreshChallenge);
         }
@@ -275,15 +332,17 @@ async fn backup_join_checks_roster_blob_account_and_live_approval_capability_bef
         } else {
             f.double.roster.lock().unwrap()["computers"][0][field] = json!(field == "removed");
         }
+        let expected = if field == "same_account" && missing {
+            "unavailable"
+        } else {
+            "not_paired"
+        };
         assert_eq!(
             f.file("r").await.unwrap_err().code,
-            "not_paired",
+            expected,
             "{field}, missing={missing}"
         );
-        assert_eq!(
-            f.send(STATUS, json!({})).await.unwrap_err().code,
-            "not_paired"
-        );
+        assert_eq!(f.send(STATUS, json!({})).await.unwrap_err().code, expected);
         *f.double.roster.lock().unwrap() = original;
     }
     for (blob, code) in [
@@ -307,8 +366,10 @@ async fn backup_join_checks_roster_blob_account_and_live_approval_capability_bef
 #[tokio::test]
 async fn backup_join_files_the_exact_card_and_only_status_can_return_a_verified_approval() {
     let f = Fixture::new();
-    f.double.roster.lock().unwrap()["computers"][0]["name"] =
-        json!(format!("\n{}\u{2028}extra", "B".repeat(64)));
+    f.double.roster.lock().unwrap()["computers"][0]["name"] = json!(format!(
+        "\n\u{200b}\u{200e}\u{202e}\u{2066}\u{feff}{}\u{2028}extra",
+        "B".repeat(64)
+    ));
     let pending = json!({"state": "waiting_for_person", "expiresAtMs": NOW + DAY_MS});
     assert_eq!(f.file("r").await.unwrap(), pending);
     assert_eq!(f.file("r").await.unwrap(), pending);
@@ -387,7 +448,7 @@ async fn backup_join_validates_binding_presence_and_pairing_after_the_answer() {
         }
         f.incoming().tick().await.unwrap();
         assert_eq!(
-            state_reply(&f.store.backup_join_offer("r").unwrap().unwrap(), true)["state"],
+            state_reply(&f.store.backup_join_offer("r").unwrap().unwrap())["state"],
             expected
         );
         assert_eq!(f.double.challenges.load(SeqCst), 0);
@@ -557,6 +618,71 @@ async fn backup_join_reuses_the_yes_but_caps_fresh_challenges() {
     }
 }
 
+#[tokio::test]
+async fn backup_join_preserves_a_yes_when_account_facts_or_custody_are_temporarily_unavailable() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.double.roster.lock().unwrap()["computers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("same_account");
+    f.incoming().tick().await.unwrap();
+    assert_eq!(f.double.challenges.load(SeqCst), 0);
+    f.double.roster.lock().unwrap()["computers"][0]["same_account"] = json!(true);
+    assert_eq!(f.status("r").await, json!({"state":"approved"}));
+    for code in ["busy", "store_error", "key_vault_locked", "gateway_refused"] {
+        *f.double.challenge_error.lock().unwrap() = Some(code);
+        f.incoming().tick().await.unwrap();
+        assert_eq!(f.status("r").await, json!({"state":"approved"}));
+    }
+    *f.double.challenge_error.lock().unwrap() = None;
+    f.incoming().tick().await.unwrap();
+    assert_eq!(f.status("r").await["approveBlob"], "sealed");
+}
+
+#[tokio::test]
+async fn backup_join_stops_retrying_a_yes_after_one_day() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.double.approval_retry.store(1, SeqCst);
+    f.incoming().tick().await.unwrap();
+    assert_eq!(f.status("r").await, json!({"state":"approved"}));
+    CLOCK.set(NOW + DAY_MS);
+    f.double.approval_retry.store(0, SeqCst);
+    f.incoming().tick().await.unwrap();
+    assert_eq!(f.double.approvals.load(SeqCst), 0);
+    assert_eq!(
+        f.status("r").await,
+        json!({"state":"failed", "code":"unavailable"})
+    );
+}
+
+#[tokio::test]
+async fn backup_join_does_not_block_the_feed_on_an_unrecognized_settlement() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.double.cards.lock().unwrap().settled[0]["state"] = json!("unrecognized");
+    f.incoming().tick().await.unwrap();
+    assert_eq!(f.store.backup_join_consent_cursor().unwrap(), 1);
+    assert_eq!(f.status("r").await, json!({"state":"declined"}));
+    assert_eq!(f.double.challenges.load(SeqCst), 0);
+}
+
 #[test]
 fn backup_join_waiting_deadline_comes_from_the_offer() {
     let offer = Offer {
@@ -577,7 +703,7 @@ fn backup_join_waiting_deadline_comes_from_the_offer() {
         finished_at_ms: None,
     };
     assert_eq!(
-        state_reply(&offer, true),
+        state_reply(&offer),
         json!({"state": "waiting_for_person", "expiresAtMs": 100})
     );
 }

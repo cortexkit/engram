@@ -67,6 +67,7 @@ fn apply_record(
     offer: &mut BackupJoinOffer,
     record: &Value,
     now: u64,
+    is_card_read: bool,
 ) -> Result<(), Refusal> {
     if offer.phase != Phase::Pending {
         return Ok(());
@@ -87,17 +88,18 @@ fn apply_record(
         Some("answered") => Phase::Declined,
         Some("expired") => Phase::TimedOut,
         Some("withdrawn") => Phase::Withdrawn,
-        Some("pending") if bound => {
+        Some("pending") if is_card_read && bound => {
             offer.expires_at_ms = record["expires_at_ms"].as_u64().ok_or_else(unavailable)?;
             return save(store, offer);
         }
-        _ => return Err(unavailable()),
+        _ => Phase::Declined,
     };
     offer.answer_id = Some(id.into());
     if let Some(expires_at_ms) = record["expires_at_ms"].as_u64() {
         offer.expires_at_ms = expires_at_ms;
     }
-    finished(offer, phase, now);
+    let settled_at = record["answered_at_ms"].as_u64().unwrap_or(now).min(now);
+    finished(offer, phase, settled_at);
     save(store, offer)
 }
 
@@ -143,7 +145,7 @@ pub(super) async fn answers(
                     .map_err(crate::store_error)?;
             }
             if let Some(mut offer) = offer {
-                apply_record(store, &mut offer, record, now)?;
+                apply_record(store, &mut offer, record, now, false)?;
             }
         }
         store
@@ -200,7 +202,7 @@ pub(super) async fn recover_filing(
             .consent("consent.get", json!({"elicitation_id": &offer.card_id}))
             .await;
         match record {
-            Ok(record) => apply_record(store, offer, &record, now())?,
+            Ok(record) => apply_record(store, offer, &record, now(), true)?,
             Err(error) if error.0 == "elicitation_not_found" => {
                 // The record may have settled and been consumed by the feed.
                 // Re-read before treating a missing record as expiry.
@@ -261,7 +263,7 @@ pub(super) async fn withdraw(
     let record = modules
         .consent("consent.withdraw", json!({"elicitation_id": card}))
         .await?;
-    apply_record(store, offer, &record, now)?;
+    apply_record(store, offer, &record, now, false)?;
     if offer.phase == Phase::Pending {
         return Err(unavailable());
     }

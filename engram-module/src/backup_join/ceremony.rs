@@ -25,6 +25,8 @@ fn take_string(value: &mut Value, field: &str) -> Option<String> {
     })
 }
 
+// Operator enrollment replies and paired-computer joins carry the same blobs.
+// Scrub both after their management replies have been serialized.
 pub(crate) fn scrub_reply(value: &mut Value) -> bool {
     let fields = ["challengeBlob", "approveBlob"];
     let mut found = false;
@@ -46,6 +48,24 @@ pub(super) enum ApprovalError {
     FreshChallenge,
     Retry,
     Failed(String),
+}
+
+pub(super) fn is_permanent(code: &str) -> bool {
+    // Transport, storage and vault failures say nothing about the validity of
+    // the request. Retry unless the ceremony rejected the request or the keys.
+    matches!(
+        code,
+        "invalid_request"
+            | "not_enrolled"
+            | "account_mismatch"
+            | "challenge_invalid"
+            | "challenge_rejected"
+            | "intent_invalid"
+            | "already_enrolled"
+            | "new_key_refused"
+            | "control_chain_full"
+            | "enrollment_recipient_revoked"
+    )
 }
 
 #[async_trait::async_trait]
@@ -94,7 +114,7 @@ impl Ceremony for Arc<EngramState> {
                     Ok(answer) => answer,
                     Err((code, _)) => {
                         return Err(match code.as_str() {
-                            "displaced" | "enrollment_conflict" | "enrollment_expired" => {
+                            "enrollment_conflict" | "enrollment_expired" => {
                                 // Do not discard an intent whose signed roster addition
                                 // might already have landed. The ceremony retires a
                                 // displaced intent only after checking the chain.
@@ -103,8 +123,8 @@ impl Ceremony for Arc<EngramState> {
                                     _ => ApprovalError::Retry,
                                 }
                             }
-                            "cloud_unreachable" | "unavailable" => ApprovalError::Retry,
-                            _ => ApprovalError::Failed(code),
+                            _ if is_permanent(&code) => ApprovalError::Failed(code),
+                            _ => ApprovalError::Retry,
                         });
                     }
                 };

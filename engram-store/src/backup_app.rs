@@ -127,8 +127,24 @@ impl EngramStore {
     /// Prune operational state from every account other than the one the
     /// keystore just adopted. Unenrollment also clears these tables.
     pub fn prune_backup_app_accounts(&self, account_id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.prune_backup_app_accounts_preserving_setup(account_id, None)
+    }
+
+    /// Setup request keys are scoped to a computer, not to an old account.
+    pub fn prune_backup_app_accounts_preserving_setup(
+        &self,
+        account_id: [u8; 16],
+        setup_scope: Option<[u8; 16]>,
+    ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             for table in TABLES {
+                if table == "request_keys" {
+                    conn.execute(
+                        "DELETE FROM request_keys WHERE account_id != ?1 AND account_id IS NOT ?2",
+                        params![account_id, setup_scope],
+                    )?;
+                    continue;
+                }
                 conn.execute(
                     &format!("DELETE FROM {table} WHERE account_id != ?1"),
                     params![account_id],
@@ -233,6 +249,29 @@ impl EngramStore {
                 .optional()
             })
             .map_err(Into::into)
+    }
+
+    /// Recover the one setup attempt, even if its ordinary replay window
+    /// elapsed while this computer was off and the ceremony still needs cleanup.
+    pub fn pending_backup_join_request(
+        &self,
+        setup_scope: [u8; 16],
+    ) -> Result<Option<BackupRequestPending>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.query_row(
+                "SELECT params_hash, pending FROM request_keys
+                 WHERE account_id=?1 AND operation='engram.backup_join' AND pending IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                [setup_scope],
+                |row| {
+                    Ok(BackupRequestPending {
+                        params_hash: fixed_bytes(row.get(0)?, "invalid request parameter hash")?,
+                        journal: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+        })
     }
 
     pub fn restore_point_marked_deleted(
@@ -508,7 +547,7 @@ impl BackupAppWrite<'_> {
         let changed = self.conn.execute(
             "UPDATE request_keys SET pending=?1, answer=?2
              WHERE account_id=?3 AND operation=?4 AND request_key=?5 AND params_hash=?6
-               AND pending=?7 AND created_at_ms>?8",
+                AND pending=?7 AND (created_at_ms>?8 OR operation='engram.backup_join')",
             params![
                 pending,
                 answer,

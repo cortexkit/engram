@@ -36,6 +36,10 @@ pub(crate) struct Setup {
     pub(super) first_computer: Option<Box<FirstComputer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) offer: Option<Box<Offer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) computers: Option<Vec<super::join::Computer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) waiting_for: Option<super::join::WaitingFor>,
 }
 
 impl Setup {
@@ -48,6 +52,8 @@ impl Setup {
             confirm_by_ms: None,
             first_computer: None,
             offer: None,
+            computers: (state == State::NeedsApproval).then(Vec::new),
+            waiting_for: None,
         }
     }
 
@@ -83,6 +89,9 @@ struct Current {
     recovering: bool,
     blocked: bool,
     attempt_result: bool,
+    joining: bool,
+    join_read_at: Option<Instant>,
+    join_reading: bool,
 }
 
 pub(crate) struct SetupCoordinator {
@@ -90,6 +99,7 @@ pub(crate) struct SetupCoordinator {
     changes: broadcast::Sender<Setup>,
     pub(super) admission: tokio::sync::Mutex<()>,
     pub(super) tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    pub(super) join_wake: tokio::sync::Notify,
 }
 
 impl Default for SetupCoordinator {
@@ -104,10 +114,14 @@ impl Default for SetupCoordinator {
                 recovering: false,
                 blocked: false,
                 attempt_result: false,
+                joining: false,
+                join_read_at: None,
+                join_reading: false,
             }),
             changes: broadcast::channel(32).0,
             admission: Default::default(),
             tasks: Default::default(),
+            join_wake: Default::default(),
         }
     }
 }
@@ -124,6 +138,53 @@ impl SetupCoordinator {
         current.recovering || current.active.is_some() || current.blocked
     }
 
+    pub(crate) fn joining(&self) -> bool {
+        self.current.lock().unwrap().joining
+    }
+
+    pub(super) fn begin_join(&self, key: &str, recovering: bool) -> Result<(), Setup> {
+        let mut current = self.current.lock().unwrap();
+        if current.active.is_some() || current.blocked || (current.recovering && !recovering) {
+            return Err(current.setup.clone());
+        }
+        current.recovering = false;
+        current.joining = true;
+        current.attempt_result = false;
+        current.active = Some(CancellationToken::new());
+        let mut setup = Setup::new(State::SettingUp);
+        setup.request_key = Some(key.into());
+        setup
+            .first_computer
+            .clone_from(&current.setup.first_computer);
+        self.broadcast(&mut current, setup);
+        Ok(())
+    }
+
+    pub(super) fn start_computers_read(&self) -> bool {
+        let mut current = self.current.lock().unwrap();
+        if current.setup.state != State::NeedsApproval
+            || current.join_reading
+            || current
+                .join_read_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        {
+            return false;
+        }
+        current.join_reading = true;
+        current.join_read_at = Some(Instant::now());
+        true
+    }
+
+    pub(super) fn finish_computers_read(&self, computers: Option<Vec<super::join::Computer>>) {
+        let mut current = self.current.lock().unwrap();
+        current.join_reading = false;
+        if let (State::NeedsApproval, Some(computers)) = (current.setup.state, computers) {
+            let mut setup = current.setup.clone();
+            setup.computers = Some(computers);
+            self.broadcast(&mut current, setup);
+        }
+    }
+
     pub(super) fn blocked(&self) -> bool {
         self.current.lock().unwrap().blocked
     }
@@ -133,6 +194,7 @@ impl SetupCoordinator {
         current.active = None;
         current.uploading = false;
         current.recovering = false;
+        current.joining = false;
         current.blocked = true;
         self.broadcast(&mut current, Setup::failure("internal"));
     }
@@ -172,6 +234,11 @@ impl SetupCoordinator {
         }
         if let (Some(key), Some(quota)) = (&current.setup.request_key, current.setup.quota_bytes) {
             setup = setup.request(key, quota);
+        } else if current.joining && setup.state != State::On {
+            setup.request_key.clone_from(&current.setup.request_key);
+            setup
+                .first_computer
+                .clone_from(&current.setup.first_computer);
         }
         if setup.state != State::On && setup.offer.is_none() {
             setup.offer.clone_from(&current.setup.offer);
@@ -247,6 +314,7 @@ impl SetupCoordinator {
         current.active = None;
         current.uploading = false;
         current.recovering = false;
+        current.joining = false;
         self.broadcast(&mut current, setup);
     }
 
@@ -278,7 +346,11 @@ impl SetupCoordinator {
         if current.active.is_some() || current.recovering || current.blocked {
             return;
         }
-        if current.attempt_result && matches!(setup.state, State::Off | State::Failed) {
+        if current.attempt_result
+            && (matches!(setup.state, State::Off | State::Failed)
+                || (setup.state == State::NeedsApproval
+                    && current.setup.state == State::NeedsApproval))
+        {
             // A fresh offer is useful, but a quiet recheck is not a new
             // attempt and must not hide why the last one ended.
             let offer = setup.offer;
@@ -288,6 +360,9 @@ impl SetupCoordinator {
             current.attempt_result = false;
             setup.request_key.clone_from(&current.setup.request_key);
             setup.quota_bytes = current.setup.quota_bytes;
+        }
+        if setup.state == State::NeedsApproval && current.setup.computers.is_some() {
+            setup.computers.clone_from(&current.setup.computers);
         }
         self.broadcast(&mut current, setup);
     }

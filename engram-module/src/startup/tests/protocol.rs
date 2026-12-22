@@ -56,6 +56,7 @@ fn manifest_declares_exact_capabilities() {
         json!([
             "backup/v1",
             "engram-backup-enable/v1",
+            "engram-backup-join/v1",
             "doctor/v1",
             BIND_NO_PROJECT_CAPABILITY,
             "engram-hub-cuts/v1",
@@ -95,7 +96,8 @@ fn manifest_limits_paired_apps_to_projects_computers_and_backup_setup() {
                 {"surface":"management", "name":"backup.overview", "audience":["app"]},
                 {"surface":"management", "name":"backup.overview_watch", "audience":["app"]},
                 {"surface":"management", "name":"engram.backup_enable", "audience":["app"]},
-                {"surface":"management", "name":"engram.backup_enable_cancel", "audience":["app"]}
+                 {"surface":"management", "name":"engram.backup_enable_cancel", "audience":["app"]},
+                 {"surface":"management", "name":"engram.backup_join", "audience":["app"]}
             ],
         })
     );

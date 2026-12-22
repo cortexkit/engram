@@ -60,11 +60,11 @@ fn cancel_params(params: &Value) -> Result<Option<&str>, Refusal> {
     obj.get("requestKey").map(key).transpose()
 }
 
-fn reply(setup: Setup) -> Value {
+pub(super) fn reply(setup: Setup) -> Value {
     json!({"setup": setup})
 }
 
-fn with_setup(code: &str, message: &str, setup: Setup) -> Refusal {
+pub(super) fn with_setup(code: &str, message: &str, setup: Setup) -> Refusal {
     Refusal {
         code: code.into(),
         detail: json!({"message": message, "setup": setup}),
@@ -72,13 +72,13 @@ fn with_setup(code: &str, message: &str, setup: Setup) -> Refusal {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Off,
     Local,
     Cloud,
 }
 
-fn enrollment(state: &EngramState) -> Result<Mode, Refusal> {
+pub(super) fn enrollment(state: &EngramState) -> Result<Mode, Refusal> {
     Ok(
         match state
             .reporting_enrollment(false)
@@ -93,26 +93,27 @@ fn enrollment(state: &EngramState) -> Result<Mode, Refusal> {
     )
 }
 
-fn ledger(state: &EngramState) -> Result<Scope, Refusal> {
-    let machine = state
+pub(crate) fn setup_scope(file: &crate::keystore::KeystoreFile) -> Option<[u8; 16]> {
+    let machine = file.machine.as_ref()?;
+    // Setup replay belongs to the computer, including before sign-in.
+    let scope = blake3::derive_key(
+        "engram/backup-enable/request-keys/v1",
+        machine.as_str().as_bytes(),
+    );
+    Some(scope[..16].try_into().unwrap())
+}
+
+pub(super) fn ledger(state: &EngramState) -> Result<Scope, Refusal> {
+    let account = state
         .keystore
         .as_ref()
-        .and_then(|file| file.machine.as_ref())
+        .and_then(setup_scope)
         .ok_or_else(|| Refusal::new("internal", "This computer's identity is not available"))?;
     let store = state
         .store
         .clone()
         .ok_or_else(|| Refusal::new("no_storage", "No managed storage"))?;
-    // A replay after a lost reply must not ask the person again, even if the
-    // daemon restarted or no account has signed in on this computer yet.
-    let scope = blake3::derive_key(
-        "engram/backup-enable/request-keys/v1",
-        machine.as_str().as_bytes(),
-    );
-    Ok(Scope {
-        store,
-        account: scope[..16].try_into().unwrap(),
-    })
+    Ok(Scope { store, account })
 }
 
 fn binding(request_key: &str, quota: u64) -> Result<RequestKey, Refusal> {
@@ -134,8 +135,15 @@ fn binding_error(error: Refusal) -> Refusal {
 }
 
 pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value) -> Answer {
+    if method == super::join::JOIN {
+        return super::join::start(state, params).await;
+    }
     if method == CANCEL {
         let key = cancel_params(&params)?.map(str::to_owned);
+        let _admission = state.backup_setup.admission.lock().await;
+        if state.backup_setup.joining() {
+            return super::join::cancel(state, key.as_deref()).await;
+        }
         return jobs::blocking(state, move |state| {
             if enrollment(state)? == Mode::Cloud {
                 return Ok(reply(Setup::new(State::On)));
@@ -244,6 +252,9 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
 }
 
 pub(crate) fn overview_setup(state: &EngramState) -> Option<Setup> {
+    if state.backup_setup.joining() {
+        return Some(state.backup_setup.snapshot());
+    }
     match enrollment(state) {
         Ok(Mode::Cloud) => Some(Setup::new(State::On)),
         Ok(Mode::Local) => None,
@@ -259,6 +270,7 @@ pub(crate) fn observe(state: &Arc<EngramState>) {
         let task = tokio::spawn(flow::early_read(Arc::clone(state)));
         state.backup_setup.track(task.abort_handle());
     }
+    super::join::observe_computers(state);
 }
 
 pub(crate) fn start_recovery(state: &Arc<EngramState>) -> tokio::task::JoinHandle<()> {
@@ -267,7 +279,7 @@ pub(crate) fn start_recovery(state: &Arc<EngramState>) -> tokio::task::JoinHandl
     tokio::spawn(async move {
         if let Some(outcome) = flow::reconcile(&state).await {
             finish(&state, outcome).await;
-        } else if !state.backup_setup.blocked() {
+        } else if !state.backup_setup.blocked() && !super::join::resume(&state) {
             state
                 .backup_setup
                 .finished(overview_setup(&state).unwrap_or_else(|| Setup::new(State::Off)));
@@ -316,13 +328,17 @@ async fn finish(state: &Arc<EngramState>, mut outcome: flow::Outcome) {
     let on = outcome.setup.state == State::On;
     state.backup_setup.finished(outcome.setup);
     if on {
-        loop {
-            let run = jobs::blocking(state, |state| state.backup_run_management(&json!({}))).await;
-            if !matches!(run, Ok(Err((code, _))) if code == "busy") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        first_backup(state).await;
+    }
+}
+
+pub(super) async fn first_backup(state: &Arc<EngramState>) {
+    loop {
+        let run = jobs::blocking(state, |state| state.backup_run_management(&json!({}))).await;
+        if !matches!(run, Ok(Err((code, _))) if code == "busy") {
+            break;
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
