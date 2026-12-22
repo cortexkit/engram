@@ -388,6 +388,151 @@ fn a_base_taken_to_fit_the_cap_restores_and_is_patched_next() {
     fs::remove_dir_all(tmp).unwrap();
 }
 
+/// Repacking a slab saves one object, but the pages it moves add rows to the
+/// Patch. Once those rows fill further leaves, part of the saving is gone. The
+/// planner has to foresee that: stopping at the slab count alone would leave
+/// the closure over its target.
+#[test]
+fn escalation_repacks_enough_to_pay_for_the_leaves_its_moves_add() {
+    // Repacked slabs hold just under half their slots, so two of them make
+    // about one new slab, and no other rule repacks them.
+    let mut live = vec![SLAB_PAGES; 300];
+    live.extend([500; 100]);
+    // A head map of one object keeps the Patch cheaper than any Base.
+    let fixture = FragmentedHead::new(live, 1_000, 1);
+    let target = fixture.plan(None).projected_closure - 30;
+    let plan = fixture.plan(Some(target));
+    assert!(plan.escalated && !plan.is_base);
+
+    let maps = |moved: usize| {
+        let rows = (fixture.dirty.len() + moved) as u64;
+        1 + fixture.head.map_object_count + page_map_objects_estimate(rows)
+    };
+    let without_new_leaves = fixture.repack_until(|slabs, _| slabs as u64 + maps(0) <= target);
+    let needed = fixture.repack_until(|slabs, moved| slabs as u64 + maps(moved) <= target);
+    assert!(
+        maps(without_new_leaves.1) > maps(0) && needed.0 > without_new_leaves.0,
+        "the moved pages must add leaves: {needed:?}, {without_new_leaves:?} without them"
+    );
+    assert_eq!((plan.escalation_slabs, plan.escalation_pages), needed);
+    assert!(plan.projected_closure <= target);
+}
+
+/// A database whose published head keeps only `per_slab` pages in each slab,
+/// captured with maps split into leaves of about 25 rows.
+///
+/// The planner estimates that no number of moved pages here adds a leaf, while
+/// each repacked slab adds `per_slab` rows to the Patch. So escalation stops
+/// too early by estimate, and only the exact count shows that the closure is
+/// still over the limit.
+struct SparseSlabs {
+    tmp: PathBuf,
+    db: PathBuf,
+    source: Connection,
+    pages: Vec<Vec<u8>>,
+    head: MaterializedPageMap,
+    slabs: usize,
+    ids: Box<dyn FnMut() -> [u8; 16]>,
+    /// The closure without a cap, and with every page rewritten.
+    natural: u64,
+    minimum: u64,
+    _leaves: leaf_packing::SmallLeaves,
+}
+
+impl SparseSlabs {
+    const KEY: [u8; 32] = [0x94; 32];
+
+    fn new(label: &str, rows: u32, per_slab: usize) -> Self {
+        let tmp = tempdir(label);
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, rows);
+        let pages = backed_up_pages(&source, &db, &[]);
+        let st = staging(&Self::KEY, &tmp.join("stage"));
+        let mut ids: Box<dyn FnMut() -> [u8; 16]> = Box::new(seq_ids());
+        let order: Vec<usize> = (0..pages.len()).collect();
+        let layout: Vec<Vec<usize>> = order.chunks(per_slab).map(<[usize]>::to_vec).collect();
+        let head = seal_old_writer_head(&st, &mut ids, &pages, &layout, &[]);
+        assert_eq!(head.map_object_count, 1);
+        let _leaves = leaf_packing::SmallLeaves::new(2_500);
+        let natural = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        SparseSlabs {
+            natural: natural.status.closure_objects,
+            minimum: page_db_content_minimum("db", &natural.page_digests, 4096),
+            slabs: layout.len(),
+            tmp,
+            db,
+            source,
+            pages,
+            head,
+            ids,
+            _leaves,
+        }
+    }
+
+    /// Capture with `limit` as both target and limit, and restore it.
+    fn capture_within(mut self, limit: u64) -> PageDbStatus {
+        assert!(self.minimum <= limit && limit < self.natural);
+        let st = staging(&Self::KEY, &self.tmp.join("stage"));
+        let capture = st
+            .capture_page_db_within(
+                "db",
+                &self.db,
+                &mut self.ids,
+                Some(&self.head),
+                Some(PageDbClosureCap {
+                    target: limit,
+                    limit,
+                }),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "limit {limit}, content minimum {}, closure without a cap {}: {error:?}",
+                    self.minimum, self.natural
+                )
+            });
+        let escalation = capture.status.cap_escalation.unwrap();
+        assert!(escalation.fired);
+        assert_eq!(escalation.projected_closure, capture.status.closure_objects);
+        assert!(capture.status.closure_objects <= limit);
+        assert_restored_image(
+            &st,
+            &capture.map_tip,
+            &self.pages.concat(),
+            &self.tmp.join("restored.db"),
+        );
+        drop(self.source);
+        fs::remove_dir_all(&self.tmp).unwrap();
+        capture.status
+    }
+}
+
+/// The limit is hard: when the exact count is over it, escalation goes on from
+/// that count instead of leaving a capture that fits to be refused.
+#[test]
+fn escalation_corrects_an_estimate_that_leaves_the_closure_over_the_limit() {
+    let sparse = SparseSlabs::new("escalation-corrects", 3_200, 8);
+    let (slabs, minimum) = (sparse.slabs, sparse.minimum);
+    let status = sparse.capture_within(minimum + 25);
+    // Corrected by estimate, not by rewriting the whole database.
+    assert!(status.repacked_slabs < slabs, "{status:?}");
+}
+
+/// With 20 pages in a slab and about 25 rows in a leaf, the leaves the moves
+/// add use up most of what they save, so correcting the estimate a few times
+/// is not enough. Escalation then repacks every slab and lands on the content
+/// minimum.
+#[test]
+fn escalation_repacks_everything_rather_than_exceed_a_limit_the_content_fits() {
+    let sparse = SparseSlabs::new("escalation-everything", 8_000, 20);
+    let (slabs, minimum) = (sparse.slabs, sparse.minimum);
+    let status = sparse.capture_within(minimum + 4);
+    assert_eq!(status.repacked_slabs, slabs);
+    assert!(status.is_base);
+    assert_eq!(status.closure_objects, minimum);
+}
+
 /// Plans three heads of three to five million pages shaped like large live
 /// databases, and prints what escalation does, how long planning takes and
 /// its peak Rust heap. Each is planned over a chain of maps with the 2,048-row
