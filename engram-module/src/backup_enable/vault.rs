@@ -172,6 +172,7 @@ fn decode(body: &[u8], audience: Audience, since_start: Duration) -> Result<Acco
 
 fn refusal(code: &str, detail: Option<&Value>, since_start: Duration) -> Error {
     match code {
+        "cancelled" => Error::Cancelled,
         "not_found" if since_start < REGISTRATION_GRACE => Error::Registering,
         "not_found" | "unknown_method" => Error::UpdateRequired,
         code => Error::Refused {
@@ -198,3 +199,5 @@ pub(super) fn test_token() -> AccountToken {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vectors;

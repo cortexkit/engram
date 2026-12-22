@@ -447,11 +447,15 @@ async fn drive_upload<
     mut readback: impl FnMut() -> L,
 ) -> Upload {
     let mut wrapper = true;
+    let mut copy_attempts = 0;
     let mut ambiguous_genesis = false;
     let mut missing_copy = 0;
     // The local wall clock may be minutes ahead. Try the upload and let
     // the server enforce expiry; only use elapsed time to bound retransmits.
     loop {
+        if wrapper {
+            copy_attempts += 1;
+        }
         match send(wrapper).await {
             WriteVerdict::Written if wrapper => wrapper = false,
             WriteVerdict::Written => return Upload::Applied,
@@ -471,8 +475,9 @@ async fn drive_upload<
                 }
                 ambiguous_genesis = false;
                 wrapper = true;
+                copy_attempts = 0;
             }
-            WriteVerdict::Unanswered if wrapper && !ambiguous_genesis => return Upload::Refused,
+            WriteVerdict::Unanswered if wrapper && copy_attempts == 4 => return Upload::Refused,
             WriteVerdict::Unanswered => {
                 ambiguous_genesis |= !wrapper;
                 if received_at.elapsed() >= TOKEN_LIFETIME {
@@ -486,7 +491,7 @@ async fn drive_upload<
                 }
                 tokio::time::sleep(SHORT_RETRY).await;
             }
-            WriteVerdict::ExpiredOrInvalid if !wrapper => return Upload::Unknown,
+            WriteVerdict::ExpiredOrInvalid if ambiguous_genesis => return Upload::Unknown,
             WriteVerdict::NeedsCredit if !ambiguous_genesis => return Upload::NeedsCredit,
             WriteVerdict::AccountInactive if !ambiguous_genesis => return Upload::AccountInactive,
             WriteVerdict::Internal if !ambiguous_genesis => return Upload::Internal,
@@ -697,7 +702,7 @@ pub(super) fn block(state: &EngramState) -> Setup {
     Setup::failure("internal")
 }
 
-fn retry_confirmation(error: &vault::Error) -> bool {
+pub(super) fn retry_confirmation(error: &vault::Error) -> bool {
     matches!(
         error,
         vault::Error::Registering | vault::Error::ConnectUnavailable

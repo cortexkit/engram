@@ -30,12 +30,14 @@ use tokio::{net::TcpStream, task::JoinHandle};
 pub(crate) const VAULT_MODULE_ID: &str = "claustrum";
 
 const RECOVERY_DERIVED_KEY: &str = "recovery.derived_key";
-const METHODS: [&str; 5] = [
+const ACCOUNT_TOKEN: &str = "credential.account_token";
+const METHODS: [&str; 6] = [
     "module_secret.put",
     "module_secret.get",
     "module_secret.delete",
     "module_secret.list",
     RECOVERY_DERIVED_KEY,
+    ACCOUNT_TOKEN,
 ];
 
 /// The `updated_at_ms` every listed item reports, as in the pinned samples.
@@ -79,6 +81,17 @@ pub(crate) struct VaultState {
     pub(crate) item_limit: Option<usize>,
     pub(crate) calls: Vec<VaultCall>,
     pub(crate) no_recovery_key: bool,
+    pub(crate) backup_tokens: Option<BackupTokens>,
+    pub(crate) rotate_on_backup_confirmation: Option<(String, Vec<u8>)>,
+    pub(crate) recovery_reply: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BackupTokens {
+    pub(crate) account: String,
+    pub(crate) read: String,
+    pub(crate) enable: String,
+    pub(crate) expires_at_ms: u64,
 }
 
 /// What the stub answers one request with.
@@ -90,6 +103,26 @@ pub(crate) enum StubReply {
 
 fn result(value: Value) -> StubReply {
     StubReply::Response(serde_json::to_vec(&json!({ "result": value })).unwrap())
+}
+
+fn recorded_account_reply(name: &str) -> Value {
+    static CASES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_slice(include_bytes!(
+            "../fixtures/backup-enable-token-v1-pretag/cases.json"
+        ))
+        .unwrap()
+    });
+    let reply = CASES["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap();
+    serde_json::from_str(reply["reply_utf8"].as_str().unwrap()).unwrap()
+}
+
+fn recorded_account_refusal(name: &str) -> StubReply {
+    StubReply::Response(serde_json::to_vec(&recorded_account_reply(name)).unwrap())
 }
 
 /// A module-secret refusal with the class claustrum gives the code.
@@ -132,11 +165,52 @@ pub(crate) fn handle(state: &mut VaultState, request: &Value) -> StubReply {
         } else if state.no_recovery_key {
             refusal("no_recovery_key")
         } else {
-            StubReply::Response(
+            StubReply::Response(state.recovery_reply.clone().unwrap_or_else(|| {
                 include_bytes!("../../src/enrollment/tests/recovery-derived-key-v1/success.json")
-                    .to_vec(),
-            )
+                    .to_vec()
+            }))
         };
+    }
+    if method == ACCOUNT_TOKEN {
+        let Some(audience) = request["params"]["audience"]
+            .as_str()
+            .filter(|_| params.len() == 1)
+        else {
+            return refusal("invalid_params");
+        };
+        let Some(tokens) = &mut state.backup_tokens else {
+            return recorded_account_refusal("not_signed_in");
+        };
+        let jwt = match audience {
+            "cortexkit-account:backup-read" => tokens.read.clone(),
+            "cortexkit-account:backup-enable" => {
+                assert!(
+                    state.items.contains_key("backup-setup"),
+                    "persist setup before opening confirmation"
+                );
+                if let Some((replacement_token, recovery_reply)) =
+                    state.rotate_on_backup_confirmation.take()
+                {
+                    state.recovery_reply = Some(recovery_reply);
+                    std::mem::replace(&mut tokens.enable, replacement_token)
+                } else {
+                    tokens.enable.clone()
+                }
+            }
+            _ => return recorded_account_refusal("permission_missing"),
+        };
+        let case = if audience.ends_with(":backup-read") {
+            "backup_read_success"
+        } else {
+            "success_with_name"
+        };
+        let mut reply = recorded_account_reply(case);
+        // Keep the recorded envelope; its synthetic token cannot authorize
+        // the independently signed fixture that the local Worker accepts.
+        reply["result"]["jwt"] = jwt.into();
+        reply["result"]["expires_at_ms"] = tokens.expires_at_ms.into();
+        reply["result"]["account"] = tokens.account.clone().into();
+        return StubReply::Response(serde_json::to_vec(&reply).unwrap());
     }
     // The params objects are closed.
     let allowed: &[&str] = match method {
@@ -495,14 +569,19 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<VaultState>>) {
                     });
                     // The vault serves only the caller's own space; a caller
                     // it cannot place is told the item does not exist.
-                    if request["method"] == RECOVERY_DERIVED_KEY
+                    if (request["method"] == RECOVERY_DERIVED_KEY
+                        || request["method"] == ACCOUNT_TOKEN)
                         && (!own_claim
                             || principal
                                 != Some(Principal::Reserved {
                                     module_id: "engram".into(),
                                 }))
                     {
-                        refusal("not_found")
+                        if request["method"] == ACCOUNT_TOKEN {
+                            recorded_account_refusal("other_module_with_grant")
+                        } else {
+                            refusal("not_found")
+                        }
                     } else if own_claim || state.script.is_some() {
                         handle(&mut state, &request)
                     } else {

@@ -1,6 +1,13 @@
 use super::*;
 
 #[test]
+fn cancellation_from_the_vault_route_is_not_retried() {
+    let error = refusal("cancelled", None, Duration::ZERO);
+    assert_eq!(error, Error::Cancelled);
+    assert!(!crate::backup_enable::flow::retry_confirmation(&error));
+}
+
+#[test]
 fn vault_token_uses_exact_audience_and_reads_account_from_the_reply() {
     assert_eq!(
         serde_json::from_slice::<Value>(&request_body(Audience::Enable)).unwrap(),

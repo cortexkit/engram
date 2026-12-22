@@ -85,13 +85,15 @@ An enrolled device needs no account JWT for `engram.backup_wipe`,
 each sends a record signed by this device, under this device's own worker
 token, and reads `/chain` with that token. Account credentials are
 never read from disk: every call, including session renewal and uploads, goes
-to the built-in cloud address (see [Cloud address](#cloud-address)). Enrollment (`engram.enroll`), unsigned quota changes and
-total-loss recovery (`engram.recover`) take a fresh `accountJwt` in the call.
-Cloud enrollment without it refuses with `account_jwt_required`. Cloud
-enrollment also requires a Credential Vault recovery key (`recovery_key_missing`
-otherwise), seals a format-2 recovery copy and returns no code. `localOnly:true`
-enrolls without an account token or cloud recovery copy. Local-only enrollment
-without a vault recovery key retains the format-1 fallback for compatibility.
+to the built-in cloud address (see [Cloud address](#cloud-address)). Unsigned
+quota changes and total-loss recovery (`engram.recover`) take a fresh
+`accountJwt` in the call. First-computer setup uses [`engram.backup_enable`](#first-computer-backup-setup)
+and takes no caller credential. `engram.enroll` is development-only; release
+builds refuse it with `backup_enable_required`, including `localOnly:true`.
+In development it takes `accountJwt` and requires a Credential Vault recovery
+key when enrolling for cloud backup, seals a format-2 recovery copy, and returns
+no code. `localOnly:true` in development does not need an account token or
+cloud recovery copy. Older local-only enrollments keep working.
 
 A removed device cannot mint its own worker token. To erase that device's
 local enrollment without purging the live account, call `engram.unenroll`
@@ -122,6 +124,67 @@ because the person already approved that exact recorded act and the resume
 sends no new one. A fresh operation asks again. Long or unsafe summaries
 are refused with `invalid_request`, never truncated. Caller-provided values
 are quoted and control, invisible and non-ASCII characters are escaped.
+
+## First-computer backup setup
+
+Capability: `engram-backup-enable/v1`. The two setup calls are only for the
+trusted CortexKit app on this computer or a paired CortexKit app. The Credential
+Vault opens and withdraws the confirmation; the module never requests an
+operator prompt or accepts credentials from the app.
+
+- `engram.backup_enable {requestKey, quotaBytes}` starts setup asynchronously.
+  `requestKey` is a string of 1–128 characters; `quotaBytes` is an integer from
+  1,000,000,000 through 50,000,000,000 inclusive. The same key and limit replay
+  without opening another question, including after a lost reply and restart.
+  Use a new key after a refusal, a timeout or cancellation. If backup is
+  already on, the call succeeds without changing it.
+- `engram.backup_enable_cancel {requestKey?}` cancels before the first upload.
+  Omit the key to cancel the current attempt. If the key names a different
+  attempt or no attempt is running, the call succeeds without changing setup.
+  During the upload or its reconciliation, the call refuses `too_late`.
+
+Both success bodies are `{setup}` inside the management `result`. An
+`invalid_request` includes bad parameters or reuse of a key with a different
+limit. `already_running` and `too_late` include `detail.setup` with the current
+setup. `local_only_enrollment` refuses to replace an existing local-only
+enrollment. `busy` means a recovery or join is already pending on this computer;
+retry after it finishes. `no_storage` means no managed store is available, and
+`internal` can mean the target's machine identity is unavailable. Unauthorized callers receive `operator_carrier_required`
+or `caller_forbidden`.
+
+`backup.overview` and `backup.overview_watch` are also available to paired apps
+when backup is off. Their `setup` is the same object; it does not replace the
+existing top-level backup state. It is omitted for a local-only enrollment and
+is just `{state:"on"}` for any cloud enrollment, including existing ones.
+
+| `setup.state` | Meaning |
+| --- | --- |
+| `off` | Backup is off. |
+| `needs_credit` | The account needs credit. |
+| `needs_account` | Sign in to CortexKit on the target computer. |
+| `needs_recovery_key` | Create the target computer's Credential Vault recovery key. |
+| `waiting_for_person` | The vault is asking for confirmation. `confirmByMs` is its 290-second deadline in Unix milliseconds. |
+| `setting_up` | Checking the prerequisites, uploading, or resolving the outcome of an upload. |
+| `on` | Backup is enabled; a newly enabled computer starts its first backup immediately. |
+| `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name` and `sinceMs` (Unix milliseconds); omit unknown values. |
+| `failed` | Setup could not finish. |
+
+`requestKey` and `quotaBytes` identify the running or last attempt when known.
+`off` can carry `reason`: `declined`, `timed_out`, `nobody_can_confirm`,
+`cancelled` or `interrupted`. `failed` can carry `update_required`,
+`account_not_active`, `vault_unavailable`, `cloud_unavailable` or `internal`.
+Other values should use a general message. Before enrollment the target reads
+eligibility in the background when a page reads or watches the overview:
+at most every five minutes while `off`, or every 15 seconds while showing a
+prerequisite or failure. Pressing Turn on backup rechecks the prerequisites.
+An attempt's outcome remains on the page until another press, unless a
+background check finds a prerequisite that now needs attention.
+
+`offer`, when prices are available, is `{currency:"USD", storagePerGbMonthNanos,
+creditNanos?}`. Amounts are decimal strings in billionths of a dollar. The
+storage price uses the current account service price, including markup, for
+one billion bytes stored for 730 hours; usage charges are additional.
+`creditNanos` is shown only for prepaid credit and may be zero or negative.
 
 ## Join completion
 

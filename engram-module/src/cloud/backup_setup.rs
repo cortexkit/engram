@@ -86,7 +86,10 @@ impl CloudTarget {
     ) -> WriteVerdict {
         let url = format!("{}/wrapper/{}", self.base_url, hex(&keys.wrapper_locator));
         setup_write(
-            self.client().put(url).body(keys.wrapper_wire.clone()),
+            self.client()
+                .put(url)
+                .timeout(std::time::Duration::from_secs(6))
+                .body(keys.wrapper_wire.clone()),
             jwt,
             |status, code| status == 403 && code == Some("wrapper_signature_required"),
             |_| true,

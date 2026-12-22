@@ -117,7 +117,53 @@ async fn unanswered_wrapper_put_never_needs_genesis_readback() {
     )
     .await;
     assert_eq!(result, Upload::Refused);
-    assert_eq!(writes, 1);
+    assert_eq!(writes, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_copy_reply_retries_the_put_before_genesis() {
+    let mut writes = Vec::new();
+    let result = drive_upload(
+        tokio::time::Instant::now(),
+        |wrapper| {
+            writes.push(wrapper);
+            std::future::ready(if writes.len() == 1 {
+                WriteVerdict::Unanswered
+            } else {
+                WriteVerdict::Written
+            })
+        },
+        || std::future::ready(SetupLanding::Unknown),
+    )
+    .await;
+    assert_eq!(result, Upload::Applied);
+    assert_eq!(writes, [true, true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_genesis_expiry_only_settles_if_a_previous_reply_was_lost() {
+    for (genesis_replies, expected) in [
+        (vec![WriteVerdict::ExpiredOrInvalid], Upload::Refused),
+        (
+            vec![WriteVerdict::Unanswered, WriteVerdict::ExpiredOrInvalid],
+            Upload::Unknown,
+        ),
+    ] {
+        let mut replies = genesis_replies.into_iter();
+        let result = drive_upload(
+            tokio::time::Instant::now(),
+            |wrapper| {
+                std::future::ready(if wrapper {
+                    WriteVerdict::Written
+                } else {
+                    replies.next().unwrap()
+                })
+            },
+            || std::future::ready(SetupLanding::Unknown),
+        )
+        .await;
+        assert_eq!(result, expected);
+    }
 }
 
 #[tokio::test(start_paused = true)]

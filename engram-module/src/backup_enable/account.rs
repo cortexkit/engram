@@ -266,3 +266,20 @@ async fn send(request: reqwest::RequestBuilder) -> Result<Zeroizing<Vec<u8>>, Er
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vectors;
+
+#[cfg(test)]
+pub(super) fn recorded_offer() -> Offer {
+    let vectors: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/account-backup-enable-v1/samples.json"
+    ))
+    .unwrap();
+    let body = vectors["cases"]["machine_credit"]["reply"]["body"]
+        .as_str()
+        .unwrap();
+    serde_json::from_str::<Credit>(body)
+        .unwrap()
+        .offer(vectors["clock_ms"].as_u64().unwrap())
+        .unwrap()
+}

@@ -82,6 +82,7 @@ struct Current {
     reading: bool,
     recovering: bool,
     blocked: bool,
+    attempt_result: bool,
 }
 
 pub(crate) struct SetupCoordinator {
@@ -102,6 +103,7 @@ impl Default for SetupCoordinator {
                 reading: false,
                 recovering: false,
                 blocked: false,
+                attempt_result: false,
             }),
             changes: broadcast::channel(32).0,
             admission: Default::default(),
@@ -183,6 +185,7 @@ impl SetupCoordinator {
             return Err(current.setup.clone());
         }
         let token = CancellationToken::new();
+        current.attempt_result = false;
         current.active = Some(token.clone());
         let mut setup = Setup::new(State::SettingUp).request(key, quota);
         setup.offer.clone_from(&current.setup.offer);
@@ -237,6 +240,7 @@ impl SetupCoordinator {
 
     pub(super) fn finished(&self, mut setup: Setup) {
         let mut current = self.current.lock().unwrap();
+        current.attempt_result = setup.request_key.is_some() && setup.reason.is_some();
         if setup.state != State::On && setup.offer.is_none() {
             setup.offer.clone_from(&current.setup.offer);
         }
@@ -274,11 +278,16 @@ impl SetupCoordinator {
         if current.active.is_some() || current.recovering || current.blocked {
             return;
         }
-        setup.request_key.clone_from(&current.setup.request_key);
-        setup.quota_bytes = current.setup.quota_bytes;
-        if setup.state == State::Off && setup.reason.is_none() && current.setup.state == State::Off
-        {
-            setup.reason = current.setup.reason;
+        if current.attempt_result && matches!(setup.state, State::Off | State::Failed) {
+            // A fresh offer is useful, but a quiet recheck is not a new
+            // attempt and must not hide why the last one ended.
+            let offer = setup.offer;
+            setup = current.setup.clone();
+            setup.offer = offer;
+        } else {
+            current.attempt_result = false;
+            setup.request_key.clone_from(&current.setup.request_key);
+            setup.quota_bytes = current.setup.quota_bytes;
         }
         self.broadcast(&mut current, setup);
     }
@@ -287,6 +296,30 @@ impl SetupCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_read_keeps_an_attempt_failure_but_can_replace_its_own_or_find_a_prerequisite() {
+        let state = SetupCoordinator::default();
+        state.finish_read(Setup::failure("update_required"));
+        state.finish_read(Setup::new(State::Off));
+        assert!(state.snapshot().state == State::Off);
+        for terminal in [
+            Setup::failure("cloud_unavailable"),
+            Setup::stopped("declined"),
+        ] {
+            assert!(state.begin("first", 1_000_000_000).is_ok());
+            state.finished(terminal.clone().request("first", 1_000_000_000));
+            state.finish_read(Setup {
+                offer: Some(Box::new(super::super::account::recorded_offer())),
+                ..Setup::new(State::Off)
+            });
+            assert!(state.snapshot().state == terminal.state);
+            assert_eq!(state.snapshot().reason, terminal.reason);
+            assert!(state.snapshot().offer.is_some());
+            state.finish_read(Setup::new(State::NeedsCredit));
+            assert!(state.snapshot().state == State::NeedsCredit);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_needs_recovery_key_overview_rechecks_when_the_vault_gets_a_key() {

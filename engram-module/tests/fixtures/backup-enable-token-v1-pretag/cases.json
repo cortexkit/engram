@@ -1,0 +1,130 @@
+{
+  "cases": [
+    {
+      "name": "success_with_name",
+      "prompt_count": 1,
+      "prompts": [
+        "Turn on backup of Test Mac for your CortexKit account owner@example.com."
+      ],
+      "reply_utf8": "{\"result\":{\"account\":\"01K00000000000000000000080\",\"audience\":\"cortexkit-account:backup-enable\",\"expires_at_ms\":1800000300000,\"jwt\":\"e30.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpiYWNrdXAtZW5hYmxlIiwiZGV2aWNlIjoiMDFNQ0M1Uk0wMDZOREswMVhEMVdUQjdaMVAiLCJleHAiOjE4MDAwMDAzMDAsImlhdCI6MTgwMDAwMDAwMCwibm9uY2UiOjF9.test\"}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "success_without_name",
+      "prompt_count": 1,
+      "prompts": [
+        "Turn on backup of Test Mac for your CortexKit account."
+      ],
+      "reply_utf8": "{\"result\":{\"account\":\"01K00000000000000000000080\",\"audience\":\"cortexkit-account:backup-enable\",\"expires_at_ms\":1800000300000,\"jwt\":\"e30.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpiYWNrdXAtZW5hYmxlIiwiZGV2aWNlIjoiMDFNQ0M1Uk0wMDZOREswMVhEMVdUQjdaMVAiLCJleHAiOjE4MDAwMDAzMDAsImlhdCI6MTgwMDAwMDAwMCwibm9uY2UiOjF9.test\"}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "declined",
+      "prompt_count": 1,
+      "prompts": [
+        "Turn on backup of Test Mac for your CortexKit account owner@example.com."
+      ],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"approval_declined\",\"reason\":\"person\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "backoff",
+      "prompt_count": 1,
+      "prompts": [
+        "Turn on backup of Test Mac for your CortexKit account owner@example.com."
+      ],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"approval_declined\",\"reason\":\"backoff\",\"retry_after_ms\":4200}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "timeout",
+      "prompt_count": 1,
+      "prompts": [
+        "Turn on backup of Test Mac for your CortexKit account owner@example.com."
+      ],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"approval_unavailable\",\"reason\":\"timeout\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "no_presence",
+      "prompt_count": 1,
+      "prompts": [
+        "Turn on backup of Test Mac for your CortexKit account owner@example.com."
+      ],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"approval_unavailable\",\"reason\":\"no_presence\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "unsupported_platform",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"approval_unavailable\",\"reason\":\"unsupported_platform\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "confirmation_in_progress",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"confirmation_in_progress\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "permission_missing",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"not_found\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "not_signed_in",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"auth_required\",\"code\":\"account_login_required\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "other_module_with_grant",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"not_found\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "backup_read_other_module_with_grant",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"not_found\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-read\"}}"
+    },
+    {
+      "name": "machine_revoked_at_challenge",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"auth_required\",\"code\":\"machine_revoked\"}}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "expired_then_success",
+      "prompt_count": 1,
+      "prompts": [
+        "Turn on backup of Test Mac for your CortexKit account owner@example.com."
+      ],
+      "reply_utf8": "{\"result\":{\"account\":\"01K00000000000000000000080\",\"audience\":\"cortexkit-account:backup-enable\",\"expires_at_ms\":1800000300000,\"jwt\":\"e30.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpiYWNrdXAtZW5hYmxlIiwiZGV2aWNlIjoiMDFNQ0M1Uk0wMDZOREswMVhEMVdUQjdaMVAiLCJleHAiOjE4MDAwMDAzMDAsImlhdCI6MTgwMDAwMDAwMCwibm9uY2UiOjJ9.test\"}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-enable\"}}"
+    },
+    {
+      "name": "backup_read_success",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"account\":\"01K00000000000000000000080\",\"audience\":\"cortexkit-account:backup-read\",\"expires_at_ms\":1800000900000,\"jwt\":\"e30.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpiYWNrdXAtcmVhZCIsImRldmljZSI6IjAxTUNDNVJNMDA2TkRLMDFYRDFXVEI3WjFQIiwiZXhwIjoxODAwMDAwOTAwLCJpYXQiOjE4MDAwMDAwMDAsIm5vbmNlIjoxfQ.test\"}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-read\"}}"
+    },
+    {
+      "name": "backup_read_cache_hit",
+      "prompt_count": 0,
+      "prompts": [],
+      "reply_utf8": "{\"result\":{\"account\":\"01K00000000000000000000080\",\"audience\":\"cortexkit-account:backup-read\",\"expires_at_ms\":1800000900000,\"jwt\":\"e30.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpiYWNrdXAtcmVhZCIsImRldmljZSI6IjAxTUNDNVJNMDA2TkRLMDFYRDFXVEI3WjFQIiwiZXhwIjoxODAwMDAwOTAwLCJpYXQiOjE4MDAwMDAwMDAsIm5vbmNlIjoxfQ.test\"}}",
+      "request_utf8": "{\"method\":\"credential.account_token\",\"params\":{\"audience\":\"cortexkit-account:backup-read\"}}"
+    }
+  ]
+}

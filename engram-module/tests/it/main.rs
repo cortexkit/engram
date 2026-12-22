@@ -1,6 +1,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod backup_enable;
 mod ckdev_names;
 mod cloud_v2;
 #[cfg(unix)]

@@ -66,9 +66,11 @@ Without cloud backup, Backup and Restore makes no daily backups, not even on thi
 
 ### Turn on cloud backup
 
-Turning on cloud backup needs the person at the computer to confirm. It uses your CortexKit account and a storage size you choose. A computer with cloud backup uploads to CortexKit's cloud backup service; there is no address to set.
+Sign in to CortexKit on the computer you want to back up. Open its Backup and Restore page, choose a storage limit, then select **Turn on backup**. You can do this from that computer or from a paired CortexKit app. The Credential Vault asks you to verify it's you. After confirmation, the first backup starts automatically. There is no cloud address to set.
 
-Create a recovery key in the Credential Vault before turning on cloud backup. Your vault's recovery key protects the cloud recovery copy, which is created with the first upload. Backup and Restore does not issue a separate code for cloud setup.
+If the page asks for a recovery key, create one in the Credential Vault first. That key protects the recovery copy; Backup and Restore does not issue separate recovery words. Keep your recovery words somewhere safe: you will need them if you lose every enrolled computer.
+
+The storage limit is a ceiling, not a bill. The page shows the current storage price when available; requests cost extra and depend on use. If backup is already on for your account, add the new computer by approval or use your recovery key if you no longer have the first computer.
 
 ### Add a second computer
 

@@ -1,0 +1,335 @@
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
+use serde_json::{json, Value};
+use subc_protocol::{Frame, FrameType};
+use tokio::sync::mpsc;
+
+use crate::{
+    handle_frame,
+    test_support::{ceremony_test_state, desktop_management_bind_frame, management_bind_frame},
+    EngramState,
+};
+
+use super::{
+    calls,
+    coordinator::{Setup, State},
+    flow, vault,
+};
+
+const QUOTA: u64 = 50_000_000_000;
+const ENABLE: &str = calls::ENABLE;
+const CANCEL: &str = calls::CANCEL;
+const OVERVIEW: &str = "backup.overview";
+const WATCH: &str = "backup.overview_watch";
+
+struct Route {
+    state: Arc<EngramState>,
+    tx: mpsc::Sender<Frame>,
+    rx: mpsc::Receiver<Frame>,
+    corr: u64,
+}
+
+impl Route {
+    async fn new(state: EngramState, binding: Frame) -> Self {
+        let state = Arc::new(state);
+        let (tx, mut rx) = mpsc::channel(16);
+        handle_frame(binding, &tx, &state).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+        Self {
+            state,
+            tx,
+            rx,
+            corr: 100,
+        }
+    }
+
+    async fn send(&mut self, method: &str, params: Value) -> Value {
+        self.corr += 1;
+        let mut flags = crate::control_flags();
+        if method == WATCH {
+            flags.0 |= subc_protocol::FLAG_SUBSCRIPTION;
+        }
+        let frame = Frame::build(
+            FrameType::Request,
+            flags,
+            9,
+            3,
+            self.corr,
+            serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+        )
+        .unwrap();
+        handle_frame(frame, &self.tx, &self.state).await.unwrap();
+        self.next(method).await
+    }
+
+    async fn next(&mut self, method: &str) -> Value {
+        let reply = tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.header.corr, self.corr);
+        let frame = match reply.header.ty {
+            FrameType::Response => "response",
+            FrameType::Error => "error",
+            FrameType::StreamData => "stream_data",
+            FrameType::StreamEnd => "stream_end",
+            _ => panic!("a setup reply never opens an operator prompt"),
+        };
+        let mut body: Value = serde_json::from_slice(&reply.body).unwrap();
+        // The schedule depends on the wall clock, not on the setup shape.
+        if let Some(next) = body.pointer_mut("/result/nextBackupAt") {
+            assert!(next.is_u64());
+            *next = json!(1_797_930_000_000_u64);
+        }
+        json!({"method":method,"frame":frame,"reply":body})
+    }
+}
+
+fn vault_refused(code: &str, reason: Option<&str>) -> Setup {
+    flow::vault_failure(vault::Error::Refused {
+        code: code.into(),
+        reason: reason.map(str::to_owned),
+        retry_after_ms: None,
+    })
+}
+
+#[tokio::test]
+async fn backup_enable_samples_match_management_frames() {
+    let mut replies = BTreeMap::new();
+    let mut untrusted = Route::new(
+        EngramState::default(),
+        management_bind_frame(json!({"kind":"direct"}), Value::Null),
+    )
+    .await;
+    for (name, method) in [("enable_untrusted", ENABLE), ("cancel_untrusted", CANCEL)] {
+        replies.insert(name, untrusted.send(method, json!({})).await);
+    }
+    let mut module = Route::new(
+        EngramState::default(),
+        management_bind_frame(
+            json!({"kind":"reserved","module_id":"callosum"}),
+            Value::Null,
+        ),
+    )
+    .await;
+    replies.insert(
+        "enable_module_forbidden",
+        module.send(ENABLE, json!({})).await,
+    );
+
+    let mut off = Route::new(EngramState::default(), desktop_management_bind_frame()).await;
+    replies.insert("overview_off", off.send(OVERVIEW, json!({})).await);
+    replies.insert("watch_off", off.send(WATCH, json!({})).await);
+    assert!(off.state.backup_setup.begin("watch-setup", QUOTA).is_ok());
+    replies.insert("watch_setting_up", off.next(WATCH).await);
+    off.state
+        .backup_setup
+        .transition(Setup::new(State::NeedsRecoveryKey));
+    replies.insert("watch_needs_recovery_key", off.next(WATCH).await);
+    off.state.backup_setup.stop();
+    drop(off);
+
+    let (path, mut state) = ceremony_test_state();
+    let args = json!({"requestKey":"example-setup","quotaBytes":QUOTA});
+    let mut no_identity = Route::new(EngramState::default(), desktop_management_bind_frame()).await;
+    replies.insert(
+        "enable_no_identity",
+        no_identity.send(ENABLE, args.clone()).await,
+    );
+    state.keystore.as_mut().unwrap().machine =
+        Some("0123456789abcdef0123456789abcdef".parse().unwrap());
+    let mut no_store = Route::new(
+        EngramState {
+            keystore: state.keystore.clone(),
+            ..EngramState::default()
+        },
+        desktop_management_bind_frame(),
+    )
+    .await;
+    replies.insert(
+        "enable_no_storage",
+        no_store.send(ENABLE, args.clone()).await,
+    );
+    let mut app = Route::new(state, desktop_management_bind_frame()).await;
+    let (release, locked) = std::sync::mpsc::channel();
+    let (ready, claimed) = tokio::sync::oneshot::channel();
+    let ceremony = std::thread::spawn(move || {
+        let _guard = crate::keystore::ceremony::lock();
+        let _ = ready.send(());
+        let _ = locked.recv();
+    });
+    claimed.await.unwrap();
+    replies.insert("enable_busy", app.send(ENABLE, args.clone()).await);
+    let _ = release.send(());
+    ceremony.join().unwrap();
+    assert!(app.state.backup_setup.begin("price-check", QUOTA).is_ok());
+    app.state.backup_setup.transition(Setup {
+        offer: Some(Box::new(super::account::recorded_offer())),
+        ..Setup::new(State::Off)
+    });
+    replies.insert("overview_offer", app.send(OVERVIEW, json!({})).await);
+    app.state.backup_setup.finished(Setup::new(State::On));
+    for (name, setup) in [
+        ("needs_credit", vault_refused("out_of_credit", None)),
+        (
+            "needs_account",
+            vault_refused("account_login_required", None),
+        ),
+        ("needs_recovery_key", Setup::new(State::NeedsRecoveryKey)),
+        (
+            "needs_approval",
+            Setup {
+                first_computer: Some(Box::new(super::account::FirstComputer {
+                    name: Some("Study computer".into()),
+                    since_ms: Some(1_797_930_000_000),
+                })),
+                ..vault_refused("backup_exists", None)
+            },
+        ),
+        (
+            "needs_approval_unknown",
+            vault_refused("backup_exists", None),
+        ),
+        (
+            "off_declined",
+            vault_refused("approval_declined", Some("person")),
+        ),
+        (
+            "off_timed_out",
+            vault_refused("approval_unavailable", Some("timeout")),
+        ),
+        (
+            "off_nobody_can_confirm",
+            vault_refused("approval_unavailable", Some("no_presence")),
+        ),
+        (
+            "off_cancelled",
+            flow::vault_failure(vault::Error::Cancelled),
+        ),
+        ("off_interrupted", Setup::stopped("interrupted")),
+        (
+            "failed_update_required",
+            flow::vault_failure(vault::Error::UpdateRequired),
+        ),
+        (
+            "failed_account_not_active",
+            vault_refused("account_not_active", None),
+        ),
+        (
+            "failed_vault_unavailable",
+            flow::vault_failure(vault::Error::Unavailable),
+        ),
+        (
+            "failed_cloud_unavailable",
+            flow::account_failure(super::account::Error::Unavailable),
+        ),
+        ("failed_internal", Setup::failure("internal")),
+    ] {
+        // Use the same state transitions that the background setup task uses.
+        // An in-flight attempt prevents an unrelated eligibility refresh.
+        assert!(app.state.backup_setup.begin("example-setup", QUOTA).is_ok());
+        app.state.backup_setup.transition(setup);
+        replies.insert(name, app.send(OVERVIEW, json!({})).await);
+        app.state.backup_setup.finished(Setup::new(State::Off));
+    }
+
+    assert!(app.state.backup_setup.begin("example-setup", QUOTA).is_ok());
+    replies.insert("enable_setting_up", app.send(ENABLE, args.clone()).await);
+    replies.insert(
+        "enable_invalid_limit",
+        app.send(
+            ENABLE,
+            json!({"requestKey":"example-setup","quotaBytes":50000000001_u64}),
+        )
+        .await,
+    );
+    replies.insert(
+        "enable_reused_key_different_limit",
+        app.send(
+            ENABLE,
+            json!({"requestKey":"example-setup","quotaBytes":1000000000}),
+        )
+        .await,
+    );
+    replies.insert(
+        "enable_already_running",
+        app.send(ENABLE, json!({"requestKey":"other-key","quotaBytes":QUOTA}))
+            .await,
+    );
+    app.state.backup_setup.transition(Setup {
+        confirm_by_ms: Some(1_797_930_290_000),
+        ..Setup::new(State::WaitingForPerson)
+    });
+    replies.insert(
+        "enable_waiting_for_person",
+        app.send(ENABLE, args.clone()).await,
+    );
+    replies.insert(
+        "cancel_other_key",
+        app.send(CANCEL, json!({"requestKey":"other-key"})).await,
+    );
+    replies.insert("cancel_valid", app.send(CANCEL, json!({})).await);
+    replies.insert(
+        "cancel_invalid_request",
+        app.send(CANCEL, json!({"requestKey":7})).await,
+    );
+    app.state
+        .backup_setup
+        .finished(Setup::stopped("cancelled").request("example-setup", QUOTA));
+    replies.insert("cancel_idle", app.send(CANCEL, json!({})).await);
+    assert!(app
+        .state
+        .backup_setup
+        .begin("not-cancellable", QUOTA)
+        .is_ok());
+    assert!(app.state.backup_setup.mark_uploading());
+    replies.insert("cancel_too_late", app.send(CANCEL, json!({})).await);
+    app.state.backup_setup.finished(Setup::new(State::Off));
+
+    let file = app.state.keystore.as_ref().unwrap();
+    let keys = crate::enrollment::recovery_seal::vault_genesis(
+        [2; 16],
+        Some(QUOTA),
+        crate::enrollment::recovery_seal::RecoverySealKey {
+            id: [4; 16],
+            key: zeroize::Zeroizing::new([5; 32]),
+        },
+    )
+    .unwrap();
+    file.install(&keys).unwrap();
+    replies.insert("enable_already_on", app.send(ENABLE, args).await);
+    replies.insert("overview_on", app.send(OVERVIEW, json!({})).await);
+
+    let (local_path, local) = ceremony_test_state();
+    crate::test_support::enroll_local_only(&local);
+    let mut local = Route::new(local, desktop_management_bind_frame()).await;
+    replies.insert(
+        "enable_local_only",
+        local
+            .send(
+                ENABLE,
+                json!({"requestKey":"example-setup","quotaBytes":QUOTA}),
+            )
+            .await,
+    );
+
+    let output = serde_json::to_string_pretty(
+        &json!({"contract":"engram-backup-enable-v1","replies":replies}),
+    )
+    .unwrap()
+        + "\n";
+    let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("contract-samples/engram-backup-enable-v1/replies.json");
+    if std::env::var_os("UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES").is_some() {
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, output.as_bytes()).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(dest).unwrap(), output);
+
+    app.state.backup_setup.stop();
+    drop(local);
+    drop(no_store);
+    drop(app);
+    let _ = std::fs::remove_dir_all(local_path);
+    let _ = std::fs::remove_dir_all(path);
+}

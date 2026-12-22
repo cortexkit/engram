@@ -603,8 +603,26 @@ route and no implemented server reconstruction from R2 mirrors. See
   ciphertext hash; `409 recovery_copy_missing` means the copy must be uploaded
   again. The same transaction removes other bootstrap copies from ownership
   and queues their deletion, so only the named copy is charged.
-- **Signed acts.** Only `genesis_create` and the unsigned `quota_set` raise run
-  on the account JWT alone. Purge, backup wipe, retention, entry-floor release,
+- **First computer.** A trusted local or paired app calls `engram.backup_enable`.
+  The target reads eligibility with a non-interactive vault token. It seals a
+  recovery copy using the vault's recovery key and saves the draft keys, copy
+  and signed genesis in the vault before opening the confirmation route.
+  Only the vault asks the person. The daemon exchanges its one-use enable
+  token with the account service for an attestation tied to the account,
+  copy locator and hash, and genesis hash. The daemon sends only that
+  attestation, first to `PUT /wrapper/:locator`, then to
+  `POST /a/:id/lifecycle` (`genesis_create`). No account JWT reaches the app or
+  is used for these writes.
+- **Setup recovery.** The pending vault item belongs to the target computer.
+  It holds the attestation's expiry before any upload, but never the attestation
+  or either token. After an uncertain genesis reply, sealed sync with the
+  pending device key proves enrollment. Without it, an unavailable or undated
+  reply leaves the setup pending; only a negative reply with server time past
+  the expiry and grace interval proves it can no longer land. The daemon
+  installs the final keys before erasing the pending item and launching an
+  ordinary backup run. Retry keys in SQLite contain no credentials.
+- **Signed acts.** An unsigned `quota_set` raise uses an account JWT.
+  Purge, backup wipe, retention, entry-floor release,
   the reseed family and both quota directions (`QuotaLower`, `QuotaRaise`)
   arrive as `signed_act`: a control-chain record (`RecordBody::Lifecycle`)
   signed by a roster device (the recovery authority for reseed override),

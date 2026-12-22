@@ -447,7 +447,7 @@ fn overview_explains_no_cloud_without_degrading_local_health() {
 }
 
 #[test]
-fn overview_reports_no_cloud_recovery_key_for_local_only_accounts() {
+fn overview_reports_setup_off_until_a_local_only_enrollment_hides_it() {
     let _kdf = kdf();
     let vault = include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
     let no_key = include_bytes!("../enrollment/tests/recovery-derived-key-v1/no_recovery_key.json");
@@ -456,8 +456,8 @@ fn overview_reports_no_cloud_recovery_key_for_local_only_accounts() {
         let unset = json!({"set": false, "id": null});
         assert_eq!(state.status(&json!({}))["recoveryKey"], unset);
         assert_eq!(
-            state.backup_overview(&json!({})).unwrap_err().0,
-            "not_enrolled"
+            state.backup_overview(&json!({})).unwrap()["setup"],
+            json!({"state":"off"})
         );
         crate::enrollment::recovery_seal::with_test_reply(vault_reply, || {
             state.enroll(&json!({"localOnly": true})).unwrap();
@@ -471,6 +471,7 @@ fn overview_reports_no_cloud_recovery_key_for_local_only_accounts() {
         ] {
             assert_eq!(reply["recoveryKey"], unset);
             assert!(reply.get("recoveryCode").is_none());
+            assert!(reply.get("setup").is_none());
         }
 
         std::fs::write(path.join("keystore.json"), b"malformed").unwrap();

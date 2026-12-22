@@ -155,6 +155,16 @@ impl Samples<'_> {
             self.ids.entry(id.into()).or_insert(fixture);
         }
         let mut reply = observed.clone();
+        // The backup-app tags predate setup; its additive member has its own
+        // contract set. Keep recording the frames those tags describe.
+        let overview = match (method, ty) {
+            ("backup.overview", FrameType::Response) => reply["result"].as_object_mut(),
+            ("backup.overview_watch", FrameType::StreamData) => reply.as_object_mut(),
+            _ => None,
+        };
+        if let Some(overview) = overview {
+            overview.remove("setup");
+        }
         if method == "backup.computers" {
             for row in reply["result"]["items"].as_array_mut().unwrap() {
                 let own = row["thisComputer"] == true;
