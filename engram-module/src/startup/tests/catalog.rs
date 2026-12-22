@@ -123,9 +123,9 @@ fn startup_removes_retired_claim_cache() {
     std::fs::create_dir_all(&cache).unwrap();
     std::fs::write(cache.join("old-private-row.json"), b"private").unwrap();
 
-    remove_retired_claim_cache(&root).unwrap();
+    assert_eq!(remove_retired_claim_cache(&root), None);
     assert!(!cache.exists(), "retired private rows must be removed");
-    remove_retired_claim_cache(&root).unwrap();
+    assert_eq!(remove_retired_claim_cache(&root), None);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -173,6 +173,34 @@ fn startup_keeps_regular_files_at_both_retired_cache_paths() {
 
 #[cfg(unix)]
 #[test]
+fn a_retired_cache_that_cannot_be_removed_does_not_stop_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    let (data_dir, state) = ceremony_test_state();
+    let mode = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for name in ["claims", "records"] {
+        std::fs::create_dir(data_dir.join(name)).unwrap();
+        std::fs::write(data_dir.join(name).join("row"), b"old").unwrap();
+        mode(&data_dir.join(name), 0o500);
+    }
+
+    let allowed = boot_recovery_allows_work(&state, boot_recovery(&state));
+    for name in ["claims", "records"] {
+        mode(&data_dir.join(name), 0o700);
+    }
+    assert!(allowed.unwrap());
+    state.refresh_health_cache();
+    let (status, _, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(metrics["retiredCacheWarnings"].as_array().unwrap().len(), 2);
+
+    drop(state);
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn retired_cache_cleanup_does_not_remove_or_follow_a_link() {
     let data_dir = ceremony_test_dir();
     let target = data_dir.join("other");
@@ -181,7 +209,7 @@ fn retired_cache_cleanup_does_not_remove_or_follow_a_link() {
     let link = data_dir.join("claims");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    assert!(remove_retired_claim_cache(&data_dir).unwrap().is_some());
+    assert!(remove_retired_claim_cache(&data_dir).is_some());
     assert_eq!(std::fs::read_link(link).unwrap(), target);
     assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"unrelated");
 

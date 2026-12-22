@@ -24,7 +24,18 @@ fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
         .backup_jobs(scope.account, now)
         .map_err(storage)?;
     for row in rows {
-        let mut status: Status = serde_json::from_slice(&row.status).map_err(storage)?;
+        // A newer build may have written it, before this older one was put
+        // back. Leave it as it is, so that build still finds it.
+        let mut status: Status = match serde_json::from_slice(&row.status) {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!(
+                    "engram: this build can't read backup job {}; left unchanged: {error}",
+                    crate::hex16(&row.job_id)
+                );
+                continue;
+            }
+        };
         if status.phase.terminal() {
             continue;
         }

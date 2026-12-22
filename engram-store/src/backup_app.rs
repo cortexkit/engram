@@ -274,6 +274,8 @@ impl EngramStore {
     }
 
     /// Unexpired jobs, newest first. Startup uses this bounded set for recovery.
+    /// Leaves out a job this build can't read, such as one of a kind that
+    /// only a newer build knows. Its row stays as it is.
     pub fn backup_jobs(
         &self,
         account_id: [u8; 16],
@@ -288,8 +290,17 @@ impl EngramStore {
                 let jobs = query
                     .query_map(
                         params![account_id, sql_u64(now_ms)? - KEY_JOB_TTL_MS],
-                        decode_job,
+                        |row| {
+                            Ok(decode_job(row)
+                                .inspect_err(|error| {
+                                    eprintln!(
+                                        "engram store: left out an unreadable backup job: {error}"
+                                    );
+                                })
+                                .ok())
+                        },
                     )?
+                    .filter_map(Result::transpose)
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(jobs)
             })

@@ -478,3 +478,48 @@ fn cancelled_export_removes_the_new_directory() {
     );
     assert!(!dir.exists());
 }
+
+/// A newer build may have written job rows that this one can't read. They
+/// stay as they are, so that build still finds them after the next update.
+#[test]
+fn a_job_row_this_build_cannot_read_neither_stops_startup_nor_changes() {
+    let (path, state) = crate::test_support::ceremony_test_state();
+    crate::test_support::enroll_local_only(&state);
+    let account = Scope::read(&state).unwrap().account;
+    let now = now_ms();
+    let interrupted = Status::planning(now).encode();
+    let newer = br#"{"phase":"resuming","startedAt":1}"#;
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    db.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    let rows = [
+        ([1u8; 16], "export", newer.as_slice()),
+        ([2; 16], "transfer", interrupted.as_slice()),
+        ([3; 16], "export", interrupted.as_slice()),
+    ];
+    for (id, kind, status) in rows {
+        db.execute(
+            "INSERT INTO backup_jobs(account_id,job_id,kind,started_at_ms,status) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![account, id, kind, i64::try_from(now).unwrap(), status],
+        )
+        .unwrap();
+    }
+
+    crate::boot_recovery(&state).unwrap();
+    let stored = |id: [u8; 16]| {
+        db.query_row(
+            "SELECT kind,status FROM backup_jobs WHERE job_id=?1",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .unwrap()
+    };
+    for (id, kind, status) in &rows[..2] {
+        assert_eq!(stored(*id), (kind.to_string(), status.to_vec()));
+    }
+    let closed: Status = serde_json::from_slice(&stored(rows[2].0).1).unwrap();
+    assert_eq!(closed.phase, Phase::Failed);
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
