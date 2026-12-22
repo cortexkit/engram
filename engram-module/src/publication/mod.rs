@@ -1,5 +1,6 @@
 pub(crate) mod recovery;
 pub(crate) mod retention;
+pub(crate) mod waiting;
 
 pub(crate) use recovery::*;
 
@@ -120,7 +121,7 @@ pub(crate) fn log_cloud_quota(state: &EngramState) {
     }
 }
 
-/// Publish at most one healthy staged generation, preferring the freshest
+/// Publish at most one healthy staged generation, preferring the freshest full
 /// snapshot while continuing past plans that delete themselves as unpublishable.
 /// Keeping the walk here makes the queue progress rule directly testable without
 /// waiting for the five-minute ticker.
@@ -128,23 +129,23 @@ pub(crate) async fn drain_staged_backlog(
     state: Arc<EngramState>,
     publish_params: serde_json::Value,
 ) -> bool {
-    // The listing is a SQLite read, so it runs on the blocking pool like
-    // every other store access from this loop. A failed read is logged and
-    // drains nothing this tick; it is not an empty backlog.
+    // The listing reads SQLite and staging journals, so it runs on the blocking
+    // pool like every other store access from this loop. A failed read is
+    // logged and drains nothing this tick; it is not an empty backlog.
     let list_state = Arc::clone(&state);
     let unpublished = match tokio::task::spawn_blocking(move || {
         list_state
             .store
             .as_ref()
-            .map(engram_store::EngramStore::list_unpublished_generations)
+            .map(|store| list_state.staged_upload_order(store))
     })
     .await
     {
         Ok(None) => Vec::new(),
         Ok(Some(Ok(rows))) => rows,
-        Ok(Some(Err(error))) => {
+        Ok(Some(Err((code, error)))) => {
             eprintln!(
-                "engram scheduler: backlog drain skipped, staged generations unreadable: {error}"
+                "engram scheduler: backlog drain skipped, staged generations unreadable [{code}]: {error}"
             );
             return false;
         }
@@ -153,11 +154,10 @@ pub(crate) async fn drain_staged_backlog(
             return false;
         }
     };
-    // The store API stays oldest-first for its sweep and inspection callers.
-    // Reverse only this recovery walk so a successful publish preserves the
-    // freshest sibling, while typed self-healing failures still expose older
-    // viable work instead of pinning the backpressure gate.
-    for row in unpublished.into_iter().rev() {
+    // Newest first, so a successful publish preserves the freshest sibling. A
+    // failure that retires an unusable generation moves on to an older one,
+    // so one bad generation cannot block the queue.
+    for row in unpublished {
         let drain_state = Arc::clone(&state);
         let seq = row.device_seq;
         let mut params = publish_params.clone();
@@ -406,9 +406,20 @@ impl EngramState {
                     backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
                 }
             }
-            let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
             let mut retry = params.clone();
             retry["stalePublicationBaseRetry"] = json!(true);
+            let environment = capture_environment(self, &retry);
+            // A full backup overtaken by a partial one stays staged until the
+            // recapture is published, so the scheduler comes back here on every
+            // sample. Repeated failures must stop that as they stop its own
+            // captures.
+            if caller == engram_store::CaptureCaller::Scheduler
+                && capture_failure_gate_holds(self, &environment) != Some(false)
+            {
+                self.refresh_health_cache();
+                return result;
+            }
+            let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
             let mut cost = None;
             result = self.backup_run_inner(&retry, &mut cost, caller);
             if let (Some((store, account)), Some(activity)) = (scope, &activity) {
@@ -434,7 +445,7 @@ impl EngramState {
                             bytes_read: cost.source_bytes_read,
                             bytes_written: cost.local_bytes_written,
                         }),
-                        Some(capture_environment_token(self, &retry)),
+                        Some(environment.token()),
                         caller,
                     )
                     .map_err(store_error)?;
@@ -464,13 +475,16 @@ impl EngramState {
             ))?),
             _ => None,
         };
-        let generation = store
-            .unpublished_generation(requested)
-            .map_err(store_error)?
-            .ok_or((
-                "nothing_to_publish".into(),
-                "no staged unpublished generation is available".into(),
-            ))?;
+        let generation = match requested {
+            Some(_) => store
+                .unpublished_generation(requested)
+                .map_err(store_error)?,
+            None => self.staged_upload_order(store)?.into_iter().next(),
+        };
+        let generation = generation.ok_or((
+            "nothing_to_publish".into(),
+            "no staged unpublished generation is available".into(),
+        ))?;
         self.backup_activity.generation(generation.device_seq);
         let cloud = match self.publish_generation(params, &generation) {
             Ok(cloud) => cloud.ok_or((
@@ -712,6 +726,9 @@ impl EngramState {
         }
         let newest = store.newest_publication_head().map_err(store_error)?;
         if Self::generation_is_stale(Some(&journal), newest.as_ref()) {
+            if self.superseded_only_by_a_partial_backup(store, &ks, generation, newest.as_ref()) {
+                return Err(("stale_publication_base".into(), "a partial backup was published after this full one was staged; the full one is kept until a new full backup is published".into()));
+            }
             // The retention floor protects the newest head's complete support
             // closure, so one recapture from that head replaces every obsolete
             // reuse source without discovering condemned ids one at a time.

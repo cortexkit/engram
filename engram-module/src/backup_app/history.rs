@@ -130,6 +130,33 @@ pub(crate) fn record_skip(store: &EngramStore, account: [u8; 16], code: &str, re
     );
 }
 
+/// A run that was refused before it captured anything. `sentence` is stored as
+/// written, so it must not quote a cloud reply or a local path.
+pub(crate) fn record_refusal(
+    store: &EngramStore,
+    account: [u8; 16],
+    trigger: BackupRunTrigger,
+    code: &str,
+    sentence: &str,
+) {
+    let started_at_ms = now_ms();
+    record(
+        store,
+        account,
+        BackupRun {
+            started_at_ms,
+            ended_at_ms: started_at_ms,
+            trigger,
+            outcome: BackupRunOutcome::Failed,
+            generation: None,
+            bytes_uploaded: 0,
+            objects_uploaded: 0,
+            code: Some(code.into()),
+            reason: Some(sentence.into()),
+        },
+    );
+}
+
 pub(crate) fn completed(
     activity: &super::progress::ActiveBackup<'_>,
     store: &EngramStore,
@@ -169,6 +196,13 @@ pub(crate) fn completed(
             BackupRunOutcome::Skipped,
             Some(code.clone()),
             Some("There was nothing to capture.".into()),
+        ),
+        // The credit notice is a sentence this module wrote itself.
+        Err((code, sentence)) if code == super::credit::PAUSED => (
+            trigger,
+            BackupRunOutcome::Failed,
+            Some(code.clone()),
+            Some(sentence.clone()),
         ),
         // Use the health sentence rather than persist raw paths or replies from
         // the cloud, which can contain credentials supplied by the caller.

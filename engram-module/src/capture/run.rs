@@ -1,6 +1,7 @@
 use super::project::ProjectCapture;
+use crate::publication::waiting::PARTIAL_JOURNAL;
 use crate::*;
-use engram_store::{BackupRunTrigger, CaptureCaller, GenerationTrigger};
+use engram_store::{BackupRunTrigger, CaptureCaller, GenerationScope, GenerationTrigger};
 
 /// Record which phase a running capture is in. The phase is a progress
 /// readout for status; a failed write is logged and the capture continues,
@@ -93,6 +94,24 @@ impl EngramState {
                 backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
             }
         }
+        if let (Some((store, account)), Some(waiting)) =
+            (scope, self.full_backup_to_upload_first(params, project)?)
+        {
+            if let Err((code, sentence)) =
+                self.upload_waiting_full_backup(store, account, params, &waiting)
+            {
+                // Nothing was captured, so neither the capture latch nor the
+                // nightly clock moves.
+                backup_app::history::record_refusal(
+                    store,
+                    account,
+                    BackupRunTrigger::Capture(generation_trigger(caller)),
+                    &code,
+                    &sentence,
+                );
+                return Err((code, sentence));
+            }
+        }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
         let mut capture_cost = None;
         let result = self.backup_run_selected_inner(
@@ -112,7 +131,7 @@ impl EngramState {
                 &result,
             );
         }
-        // Every capture that acquired the guard is latched HERE, at the one line
+        // Every fleet or module capture that acquired the guard is latched HERE, at the one line
         // all `_inner` exits return through, rather than at the sites that happen
         // to be about failure. The predecessor alarm (a "capture refusal" latch,
         // now the descriptor rejection record) had a single writer, invalid
@@ -126,7 +145,15 @@ impl EngramState {
         // failure" -- it was that a stale generation count could not separate
         // IDLE from HALTED from LOOP-DEAD. A recorded attempt is the positive
         // signal that the loop RAN, so silence becomes the loudest state.
-        if let Some(store) = self.store.as_ref() {
+        //
+        // A project backup is the exception. The latch and its failure streak
+        // decide whether the nightly backup may run, and one project's outcome
+        // is no evidence about that in either direction.
+        if project.is_some() {
+            if let Some(Err(error)) = self.store.as_ref().map(|store| store.end_capture_phase()) {
+                eprintln!("engram: capture phase not cleared: {error}");
+            }
+        } else if let Some(store) = self.store.as_ref() {
             let (code, detail) = match &result {
                 Ok(_) => (None, None),
                 Err((code, message)) => (Some(code.as_str()), Some(message.as_str())),
@@ -160,6 +187,32 @@ impl EngramState {
         drop(activity);
         drop(guard);
         result
+    }
+
+    /// The full backup that must upload before this run, if the run publishes
+    /// a partial one and would overtake it. A run that is going to be refused
+    /// anyway has none, so its refusal does not wait for an upload.
+    fn full_backup_to_upload_first(
+        &self,
+        params: &serde_json::Value,
+        project: Option<ProjectCapture<'_>>,
+    ) -> Result<Option<engram_store::GenerationRow>, (String, String)> {
+        let publishes_one_module = !params["descriptorPath"].is_null()
+            && params["captureOnly"] != true
+            && params["stageOnly"] != true
+            && self.cloud_configured(params);
+        if project.is_none() && !publishes_one_module {
+            return Ok(None);
+        }
+        let Some(waiting) = self.waiting_full_backup()? else {
+            return Ok(None);
+        };
+        if self.check_global_restore_recovery().is_err()
+            || project.is_some_and(|project| self.discover_project(project.id).is_err())
+        {
+            return Ok(None);
+        }
+        Ok(Some(waiting))
     }
 
     /// Entry point for a capture somebody ASKED for: the `backup.run`
@@ -461,6 +514,11 @@ impl EngramState {
         // that module.
         let config_home = config::config_home();
         let fleet_mode = params["descriptorPath"].is_null();
+        let scope = if fleet_mode && project.is_none() {
+            GenerationScope::Full
+        } else {
+            GenerationScope::Partial
+        };
         let mut absent_sources: Vec<AbsentPortableSource> = Vec::new();
         for (module_id, plan, source_root) in &mut capture_set {
             let roots =
@@ -920,7 +978,11 @@ impl EngramState {
         // module-prefixed by the descriptor convention). The combined
         // journal is re-written last, making it the resume authority.
         let mut journal = engram_core::staging::Journal {
-            module_id: "fleet".to_string(),
+            module_id: match scope {
+                GenerationScope::Full => "fleet",
+                GenerationScope::Partial => PARTIAL_JOURNAL,
+            }
+            .to_string(),
             ..Default::default()
         };
         for (entry_id, reason) in absent_settings {
@@ -1902,6 +1964,7 @@ impl EngramState {
                         CaptureCaller::Management => Some(GenerationTrigger::Manual),
                         CaptureCaller::Unknown => None,
                     },
+                    scope,
                 )
             },
         )?;

@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 mod backup_app;
 pub use backup_app::*;
 mod generation_capture;
-pub use generation_capture::GenerationTrigger;
+pub use generation_capture::{GenerationScope, GenerationTrigger};
 mod retention;
 mod revoke_journal;
 pub use retention::*;
@@ -2060,8 +2060,9 @@ pub struct DescriptorRejectionStatus {
 
 impl DescriptorRejectionStatus {
     /// True until a generation newer than the latest rejected one exists.
-    /// Such a generation was captured without recording a rejection, which
-    /// only happens when every descriptor parsed.
+    /// Such a generation is a full capture that recorded no rejection, which
+    /// only happens when every descriptor parsed: recording a partial
+    /// generation moves an active rejection along with it.
     pub fn active(&self) -> bool {
         match (self.rejected_generation, self.newest_generation) {
             (Some(rejected), Some(newest)) => newest <= rejected,
@@ -3539,6 +3540,25 @@ impl EngramStore {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// End the phase readout of a run that must not touch the capture failure
+    /// streak. The streak describes full captures: a project backup that works
+    /// does not show that a failing full capture was repaired, and one that
+    /// fails must not stop the nightly backup.
+    pub fn end_capture_phase(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            // A row that has only ever recorded a phase describes no attempt.
+            conn.execute(
+                "DELETE FROM capture_attempt_latch WHERE id = 1 AND outcome_code = 'running'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE capture_attempt_latch SET phase = NULL, phase_at = NULL WHERE id = 1",
+                [],
+            )?;
+            Ok(())
+        })
     }
 
     /// The latest capture attempt, or `None` when none has been recorded since

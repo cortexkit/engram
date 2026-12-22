@@ -54,6 +54,10 @@ fn not_enrolled() -> Refusal {
 pub(crate) const NO_CLOUD_CODE: &str = "publish_cloud_not_configured";
 pub(crate) const NO_CLOUD_SENTENCE: &str = "This computer isn't set up for cloud backup.";
 
+/// Why nothing uploads while the network is metered and the setting that would
+/// allow it is off.
+pub(crate) const METERED_SENTENCE: &str = "Backups are waiting because this network is metered. Connect to another network, or turn on Upload on metered networks.";
+
 fn no_cloud() -> Refusal {
     (NO_CLOUD_CODE.into(), NO_CLOUD_SENTENCE.into())
 }

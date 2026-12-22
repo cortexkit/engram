@@ -1,0 +1,351 @@
+use crate::backup_app::{request_keys::Refusal, METERED_SENTENCE};
+use crate::capture::project;
+use crate::publication::waiting::WAITING_BACKUP_CODE;
+use crate::test_support::*;
+use crate::*;
+use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+use engram_worker_harness::WorkerHarness;
+use serde_json::Value;
+
+/// A computer with one module and one plain project folder, one published
+/// full backup, and a newer full backup that is only staged. The staged one
+/// holds the only copy of the module's newer data.
+struct Fixture {
+    worker: WorkerHarness,
+    home: PathBuf,
+    state: Arc<EngramState>,
+    params: Value,
+}
+
+impl Fixture {
+    fn new(marker: u8) -> Option<Self> {
+        let (worker, home, state, params) = fleet_worker_fixture([marker; 16])?;
+        write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+        let root = repos::tests::unlinked_dir(&home).join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note"), b"project").unwrap();
+        register_test_roots(&state, vec![root]);
+        let fixture = Self {
+            worker,
+            home,
+            state: Arc::new(state),
+            params,
+        };
+        let first = fixture.run(json!({})).unwrap();
+        assert_eq!(first["published"], true, "{first}");
+        fixture.write_module(200_000);
+        assert_eq!(
+            fixture.run(json!({"captureOnly": true})).unwrap()["published"],
+            false
+        );
+        assert_eq!(fixture.ledger(), [(1, true), (2, false)]);
+        Some(fixture)
+    }
+
+    fn write_module(&self, len: usize) {
+        std::fs::write(self.home.join("mod-a/tree/data.bin"), vec![7; len]).unwrap();
+    }
+
+    fn run(&self, extra: Value) -> Result<Value, (String, String)> {
+        self.state.backup_run_management(&self.with(extra))
+    }
+
+    fn with(&self, extra: Value) -> Value {
+        let mut params = self.params.clone();
+        for (name, value) in extra.as_object().unwrap() {
+            params[name] = value.clone();
+        }
+        params
+    }
+
+    /// Parameters that capture one named module, not the fleet.
+    fn one_module(&self) -> Value {
+        let source = self.home.join("elsewhere");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/note"), b"other").unwrap();
+        let descriptor = self.home.join("other.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"other","entries":[{"entry_id":"other/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        json!({"descriptorPath": descriptor, "sourceRoot": source})
+    }
+
+    fn project_run(&self, key: &str) -> Result<Value, Refusal> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(project::handle(
+                &self.state,
+                json!({"projectId": "project", "requestKey": key}),
+            ))
+    }
+
+    fn store(&self) -> &engram_store::EngramStore {
+        self.state.store.as_ref().unwrap()
+    }
+
+    /// Every generation this computer still knows, with its published flag.
+    fn ledger(&self) -> Vec<(u64, bool)> {
+        (1..=10)
+            .filter_map(|seq| self.store().generation(Some(seq)).unwrap())
+            .map(|row| (row.device_seq, row.published))
+            .collect()
+    }
+
+    fn module_bytes(&self, generation: u64) -> Option<u64> {
+        let row = self.store().generation(Some(generation)).unwrap().unwrap();
+        let ks = self.state.enrollment().unwrap();
+        let (journal, _) = self.state.resume_generation_journal(&row, &ks).unwrap();
+        journal
+            .entries
+            .get("mod-a/tree")
+            .map(|items| items.iter().map(|item| item.raw_len).sum())
+    }
+
+    fn history(&self) -> Vec<Value> {
+        self.state.backup_history(&json!({})).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn account(&self) -> [u8; 16] {
+        self.state.enrollment().unwrap().account_id
+    }
+
+    fn metered(&self) {
+        self.state.signals.record(
+            1,
+            signals::Sourced {
+                value: signals::Power::Ac,
+                source: None,
+            },
+            signals::Sourced {
+                value: signals::Network::Metered,
+                source: None,
+            },
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn serial() -> (impl Drop, std::sync::MutexGuard<'static, ()>) {
+    (
+        crate::test_support::kdf(),
+        SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+#[test]
+fn a_project_run_uploads_the_waiting_full_backup_first() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc1) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (state, account, record) = (Arc::downgrade(&f.state), f.account(), Arc::clone(&seen));
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.method == "PUT" && request.path.starts_with("/o/") {
+            let progress = state.upgrade()?.backup_activity.snapshot(Some(account))?;
+            record.lock().unwrap().push(progress);
+        }
+        None
+    })));
+
+    let reply = f.project_run("first").unwrap();
+
+    assert_eq!(reply["generation"], 3);
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, true)]);
+    assert_eq!(
+        f.module_bytes(3),
+        Some(200_000),
+        "the project backup must carry the module data the waiting backup held"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.first().unwrap()["phase"], "uploading");
+    assert_eq!(seen.first().unwrap()["waitingBackup"], true);
+    assert!(
+        seen.last().unwrap().get("waitingBackup").is_none(),
+        "the project's own upload is not the waiting backup"
+    );
+    let history = f.history();
+    assert_eq!(history[0]["generation"], 3);
+    assert_eq!(history[0]["trigger"], "manual");
+    assert_eq!(history[1]["generation"], 2);
+    assert_eq!(history[1]["trigger"], "retry");
+    assert_eq!(history[1]["outcome"], "published");
+    assert!(history[1]["bytesUploaded"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn a_project_run_changes_nothing_when_the_waiting_backup_cannot_upload() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc2) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    // Leave the waiting backup partly uploaded.
+    let interrupt = f.with(json!({
+        "testStopAfterFirstUpload": true, "workerUrl": proxy.url(),
+    }));
+    assert!(f.state.backup_publish(&interrupt).is_err());
+    let store = f.store();
+    let waiting = store.generation(Some(2)).unwrap().unwrap();
+    let evidence = || {
+        let attempt = store.publication_attempt(2).unwrap().unwrap();
+        (
+            f.ledger(),
+            store.latest_capture_unix().unwrap(),
+            store.capture_attempt().unwrap(),
+            store.publication_upload_receipts(attempt.pub_id).unwrap(),
+            staging_dir_of(&f.state, &waiting).is_dir(),
+        )
+    };
+    let before = evidence();
+    assert!(!before.3.is_empty(), "some of the upload must have landed");
+    let rows = f.history().len();
+
+    proxy.set_fault(Some(Box::new(|request| {
+        request
+            .path
+            .split('?')
+            .next()
+            .unwrap()
+            .ends_with("/state")
+            .then_some(ProxyFault::InternalError)
+    })));
+    let refusal = f.project_run("same-key").unwrap_err();
+    assert_eq!(refusal.code, WAITING_BACKUP_CODE);
+    assert_eq!(refusal.detail["retryable"], true);
+    assert_eq!(
+        refusal.detail["message"],
+        "The last full backup is still waiting to upload, so this backup didn't start. \
+         Cloud backup failing: the cloud could not be reached."
+    );
+    assert!(evidence() == before, "the refusal must change nothing");
+    let history = f.history();
+    assert_eq!(history.len(), rows + 2);
+    assert_eq!(history[0]["code"], WAITING_BACKUP_CODE);
+    assert_eq!(history[0]["reason"], refusal.detail["message"]);
+    assert_eq!(history[1]["trigger"], "retry");
+    assert_eq!(history[1]["generation"], 2);
+    assert_eq!(history[1]["outcome"], "failed");
+
+    proxy.set_fault(None);
+    f.metered();
+    proxy.take_requests();
+    let refusal = f.project_run("same-key").unwrap_err();
+    assert_eq!(refusal.code, WAITING_BACKUP_CODE);
+    assert_eq!(refusal.detail["message"], METERED_SENTENCE);
+    assert!(evidence() == before);
+    assert!(
+        proxy.take_requests().is_empty(),
+        "nothing uploads on a metered network"
+    );
+
+    f.state.signals.last.lock().unwrap().take();
+    let reply = f.project_run("same-key").unwrap();
+    assert_eq!(
+        reply["generation"], 3,
+        "a refused key must stay usable for the retry"
+    );
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, true)]);
+}
+
+#[test]
+fn backing_up_one_module_uploads_the_waiting_full_backup_first() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc3) else { return };
+    f.metered();
+    let (code, _) = f.run(f.one_module()).unwrap_err();
+    assert_eq!(code, WAITING_BACKUP_CODE);
+    assert_eq!(f.ledger(), [(1, true), (2, false)]);
+    f.state.signals.last.lock().unwrap().take();
+    assert_eq!(f.run(f.one_module()).unwrap()["generation"], 3);
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, true)]);
+}
+
+#[test]
+fn a_published_partial_backup_never_deletes_a_waiting_full_one() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc4) else { return };
+    let mut stage = f.one_module();
+    stage["captureOnly"] = json!(true);
+    assert_eq!(f.run(stage).unwrap()["generation"], 3);
+
+    // Name the partial one, so that it overtakes the waiting full backup.
+    let published = f
+        .state
+        .backup_publish(&f.with(json!({"generation": 3})))
+        .unwrap();
+    assert_eq!(published["generation"], 3);
+    assert_eq!(f.ledger(), [(1, true), (2, false), (3, true)]);
+    assert_eq!(f.module_bytes(2), Some(200_000));
+
+    // The full backup can no longer extend the head, so the drain takes a new
+    // one. The old one must outlive a recapture that fails.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let drain =
+        |params| runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), f.with(params)));
+    assert!(!drain(json!({"testGenerationClosureLimit": 1})));
+    assert_eq!(f.ledger(), [(1, true), (2, false), (3, true)]);
+    f.write_module(200_001);
+    assert!(drain(json!({})));
+    assert_eq!(
+        f.ledger(),
+        [(1, true), (3, true), (4, true)],
+        "the new full backup replaces the one that could not upload"
+    );
+    assert_eq!(f.module_bytes(4), Some(200_001));
+}
+
+#[test]
+fn a_waiting_full_backup_uploads_before_a_newer_partial_one() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc5) else { return };
+    let mut stage = f.one_module();
+    stage["captureOnly"] = json!(true);
+    assert_eq!(f.run(stage).unwrap()["generation"], 3);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), f.params.clone())));
+    assert_eq!(f.ledger(), [(1, true), (2, true)]);
+}
+
+#[test]
+fn a_project_run_settles_nothing_that_needs_a_full_backup() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc6) else { return };
+    std::fs::write(f.home.join("mod-a/engram-catalog.json"), "{").unwrap();
+    f.run(json!({})).unwrap();
+    let store = f.store();
+    for _ in 0..2 {
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                Some("a full backup failed"),
+                None,
+                Some([9; 32]),
+                engram_store::CaptureCaller::Scheduler,
+            )
+            .unwrap();
+    }
+    let rejected = |label: &str| {
+        let status = f.state.status(&json!({}));
+        assert_eq!(status["descriptorRejection"]["state"], "active", "{label}");
+        let overview = f.state.backup_overview(&json!({})).unwrap();
+        assert_eq!(overview["state"], "failing", "{label}: {overview}");
+    };
+    rejected("before");
+    let streak = store.capture_attempt().unwrap().unwrap();
+
+    f.project_run("project").unwrap();
+
+    rejected("after");
+    let after = store.capture_attempt().unwrap().unwrap();
+    assert_eq!(after.outcome_code, streak.outcome_code);
+    assert_eq!(after.attempted_at, streak.attempted_at);
+    assert_eq!(after.phase, None, "the finished run must not look alive");
+}

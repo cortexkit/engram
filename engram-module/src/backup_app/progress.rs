@@ -31,6 +31,9 @@ struct Progress {
     #[serde(skip)]
     account: [u8; 16],
     phase: &'static str,
+    /// Set while an earlier full backup uploads before the requested one runs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    waiting_backup: bool,
     started_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     entries_done: Option<u64>,
@@ -79,11 +82,30 @@ impl BackupActivity {
     }
 
     pub(crate) fn start(&self, account: [u8; 16], reading: bool) -> ActiveBackup<'_> {
+        self.begin(
+            account,
+            if reading { "reading" } else { "uploading" },
+            false,
+        )
+    }
+
+    /// Upload a full backup that was already staged, ahead of the backup the
+    /// person asked for.
+    pub(crate) fn start_waiting_backup(&self, account: [u8; 16]) -> ActiveBackup<'_> {
+        self.begin(account, "uploading", true)
+    }
+
+    fn begin(
+        &self,
+        account: [u8; 16],
+        phase: &'static str,
+        waiting_backup: bool,
+    ) -> ActiveBackup<'_> {
         let started_at = super::now_ms();
-        let phase = if reading { "reading" } else { "uploading" };
         *self.current.lock().unwrap() = Some(Progress {
             account,
             phase,
+            waiting_backup,
             started_at,
             entries_done: None,
             entries_total: None,

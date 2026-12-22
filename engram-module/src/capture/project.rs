@@ -2,6 +2,7 @@ use crate::backup_app::{
     jobs,
     request_keys::{Answer, Refusal, RequestKey, Scope},
 };
+use crate::publication::waiting::WAITING_BACKUP_CODE;
 use crate::{capture_environment_token, hex_bytes, hex_decode, repos, EngramState};
 use engram_core::staging::{FiletreeStatus, StagedItem};
 use engram_store::{CaptureCaller, GenerationCaptureSkip};
@@ -45,7 +46,12 @@ pub(crate) async fn handle(state: &Arc<EngramState>, mut params: Value) -> Answe
             return answer;
         }
         let result = run(state, &params, scope.account);
-        if result.as_ref().is_err_and(|error| error.code == "busy") {
+        // Nothing ran, so the key stays unused and the same request can be
+        // sent again.
+        if result
+            .as_ref()
+            .is_err_and(|error| error.detail["retryable"] == true)
+        {
             return result;
         }
         // An external publication cannot join this SQLite write. If the
@@ -80,7 +86,7 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
             reply
         })
         .map_err(|(code, message)| match code.as_str() {
-            "busy" => Refusal {
+            "busy" | WAITING_BACKUP_CODE => Refusal {
                 code,
                 detail: json!({"message": message, "retryable": true}),
             },
@@ -93,6 +99,12 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
 
 impl EngramState {
     pub(super) fn discover_project(&self, id: &str) -> Result<repos::Discovery, (String, String)> {
+        #[cfg(test)]
+        if let Some(Ok(roots)) = self.repo_roots_override.lock().unwrap().clone() {
+            if !roots.is_empty() {
+                return Ok(repos::discover_for_project(Ok(roots)));
+            }
+        }
         let roots = repos::enumerate_project(&self.connection_file_path, id).map_err(
             |(cause, reason)| {
                 (

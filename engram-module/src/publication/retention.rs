@@ -45,7 +45,7 @@ impl EngramState {
     /// generations row + its store-level dependents (staging_journal,
     /// restore_unit_runs) and remove the on-disk staging dir. Logs one line
     /// per swept generation (eprintln, matching the boot plaintext sweep
-    /// style). Called after successful publication; boot and scheduler admission
+    /// style). A full backup overtaken only by a partial one is kept. Called after successful publication; boot and scheduler admission
     /// preserve complete obsolete plans as signals that recapture is needed.
     pub(crate) fn sweep_stale_generations(
         &self,
@@ -108,6 +108,19 @@ impl EngramState {
                 }
             };
             if !Self::generation_is_stale(journal.as_ref(), newest_published.as_ref()) {
+                continue;
+            }
+            if self.superseded_only_by_a_partial_backup(
+                store,
+                &ks,
+                generation,
+                newest_published.as_ref(),
+            ) {
+                eprintln!(
+                    "engram: kept staged full generation {}: only a partial backup replaced its \
+                     base",
+                    generation.device_seq
+                );
                 continue;
             }
             // Stale: retire the row, its store dependents, and the staging dir.

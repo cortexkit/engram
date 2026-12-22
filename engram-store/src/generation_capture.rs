@@ -29,8 +29,20 @@ impl GenerationTrigger {
     }
 }
 
+/// How much of this computer the capture behind a generation covered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationScope {
+    /// Every module and every listed project folder, as the nightly backup
+    /// takes them.
+    Full,
+    /// One project or one named module. Anything else in the generation was
+    /// carried from an earlier one, so it says nothing about the state of the
+    /// rest of this computer.
+    Partial,
+}
+
 impl EngramStore {
-    /// Record a completed generation when its capture trigger is unknown.
+    /// Record a completed full generation when its capture trigger is unknown.
     #[allow(clippy::too_many_arguments)]
     pub fn record_generation_full(
         &self,
@@ -57,6 +69,7 @@ impl EngramStore {
             capture_skips,
             closure_accounting,
             None,
+            GenerationScope::Full,
         )
     }
 
@@ -76,6 +89,7 @@ impl EngramStore {
         capture_skips: &[GenerationCaptureSkip],
         closure_accounting: Option<&GenerationClosureAccounting>,
         trigger: Option<GenerationTrigger>,
+        scope: GenerationScope,
     ) -> Result<u64, EngramStoreError> {
         let device_seq = reservation.device_seq;
         let capture_skips_json = serde_json::to_vec(capture_skips).map_err(|error| {
@@ -146,6 +160,18 @@ impl EngramStore {
                 ),
                 &values[..15 + usize::from(trigger.is_some())],
             )?;
+            if scope == GenerationScope::Partial {
+                // Only a full capture reads every module's catalog, so only one
+                // can prove a rejected catalog was repaired. Move an active
+                // rejection along with this generation, before the watermark
+                // advances, or the generation would read as that proof.
+                conn.execute(
+                    "UPDATE descriptor_rejection_latch SET rejected_generation=?1
+                      WHERE id=1 AND COALESCE(rejected_generation,0) >=
+                          (SELECT captured_through FROM generation_seq_watermark WHERE id=1)",
+                    params![seq],
+                )?;
+            }
             conn.execute("UPDATE generation_seq_watermark SET captured_through=MAX(captured_through,?1) WHERE id=1", params![seq])?;
             Ok(device_seq)
         })

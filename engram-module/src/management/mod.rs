@@ -753,11 +753,14 @@ pub(crate) async fn handle_management_request_from(
         ))
     };
     if let Err((code, message)) = &result {
-        if code == backup_app::credit::REFUSAL || backup_app_read {
+        let waiting_backup = code == crate::publication::waiting::WAITING_BACKUP_CODE;
+        if code == backup_app::credit::REFUSAL || waiting_backup || backup_app_read {
             let mut error =
                 serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
             error["detail"] = if code == backup_app::credit::REFUSAL {
                 backup_app::credit::enable_refusal_detail(message)
+            } else if waiting_backup {
+                json!({"retryable": true})
             } else {
                 json!({})
             };

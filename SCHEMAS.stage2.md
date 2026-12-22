@@ -717,7 +717,9 @@ action result.
 - **`backup.status` additions.** `progress` is `{phase: "idle"}` when inactive.
   Active `phase` is `reading`, `uploading`, or `finishing`, with `startedAt`
   and the applicable counters: `entriesDone`, `entriesTotal`, `bytesUploaded`,
-  `bytesToUpload`, `objectsUploaded`, `objectsToUpload`, `etaSeconds`. Publish
+  `bytesToUpload`, `objectsUploaded`, `objectsToUpload`, `etaSeconds`.
+  `waitingBackup: true` appears only while an earlier full backup uploads ahead
+  of a project backup or a one-module backup. Publish
   totals are wire bytes and objects in the upload plan; retries do not count
    twice. `recoveryKey` has the same shape as in overview; an unenrolled
    computer reports `{set:false, id:null}` and an unreadable keystore omits the
@@ -803,6 +805,15 @@ its `.engram` list if present and otherwise backs up the whole folder. Only this
 on-request backup captures an unlisted folder outside Git; the nightly backup
 takes a folder, Git or not, only through its `.engram` list.
 
+If this computer's last full backup is still waiting to upload, it uploads
+first and the project backup then builds on it. Both appear in `backup.history`:
+the waiting backup as a `retry` row, then the project backup as a `manual` row.
+While the waiting backup uploads, `progress` carries `waitingBackup: true`. If
+it can't upload, the request refuses `waiting_backup_not_uploaded` and captures
+nothing. That includes a metered network while `meteredUploadOptin` is off,
+judged by the scheduler's latest network sample. `backup.publish` still uploads
+the waiting backup on a metered network, as any upload a person asks for does.
+
 The reply is `{computer: {id, name}, generation, folders: [{path, files, bytes,
 skipped: [{path, reason}]}]}`. The computer id matches `backup.computers`;
 its name is `null` if unknown. Counts describe the files captured now and
@@ -817,6 +828,7 @@ original generation. Different parameters refuse `request_key_reused`.
 | `project_not_here` | This computer has no bound folder for the project. |
 | `nothing_listed` | All bound folders are Git checkouts without tracked `.engram` lists. |
 | `busy` | Another run holds the capture/publish slot. Retry with the same key. |
+| `waiting_backup_not_uploaded` | The last full backup had to upload first and could not. Nothing changed. `detail.message` is a sentence to show, and `detail.retryable` is `true`. Retry with the same key. |
 | `unavailable` | Discovery, capture, or publication could not complete. |
 | `operator_carrier_required` | The route is not an admitted desktop app. |
 
@@ -997,7 +1009,11 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   and `objectsUploaded`, with `generation`, `code`, and `reason` when known.
   A staged run and its later upload are separate rows; identical consecutive
   skips can extend one row. Not-due or paused scheduler samples and samples
-  waiting on the run guard are not runs.
+  waiting on the run guard are not runs. A project backup or one-module backup
+  that a waiting full backup held up adds two rows: a `retry` row for that
+  upload, and its own row. If the upload failed, its own row is `failed` with
+  code `waiting_backup_not_uploaded`. On a metered network only that second row
+  appears.
 
 ### Refusal and health codes
 
@@ -1016,6 +1032,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |
 | `browse_path_not_found`, `browse_not_directory` | Browse could not resolve an entry/directory path (including a path to a file), or was asked for children of a database entry. |
 | `request_key_reused` | Same operation and key, different parameters. |
+| `waiting_backup_not_uploaded` | `backup.project_run`, or `backup.run` for one module (`descriptorPath` with `sourceRoot`): the last full backup is still waiting and could not upload first. Nothing was captured. `detail.retryable` is `true`. |
 | `restore_point_changed` | DeleteGenerations: the point is missing or no longer matches the preview. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `changed`. |
 | `restore_point_deleted` | DeleteGenerations: the point is already Removing. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `removing`. A restore, export, or verify refused because of a signed deletion has no `detail.ranks`. |
 | `restore_point_is_newest` | DeleteGenerations: the point is the computer's head. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `newest`. |

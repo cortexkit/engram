@@ -667,6 +667,15 @@ impl SignalsSnapshot {
         });
     }
 
+    /// Whether the latest sample was a metered network. Before the first
+    /// sample, or without an answer from the OS, uploads are not held.
+    pub(crate) fn metered(&self) -> bool {
+        self.last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|sample| sample.network_cost.value == signals::Network::Metered)
+    }
+
     /// `backup.status.signals`: null before the first sample, otherwise the
     /// sample with each value beside the provider that produced it.
     pub(crate) fn status_json(&self) -> serde_json::Value {

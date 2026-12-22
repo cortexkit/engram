@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     tests::{descriptor_at, store, store_dir},
-    ChunkPolicy, GenerationTrigger, MIGRATIONS,
+    ChunkPolicy, GenerationScope, GenerationTrigger, MIGRATIONS,
 };
 
 const ACCOUNT: [u8; 16] = [1; 16];
@@ -67,6 +67,7 @@ fn capture(store: &EngramStore, byte: u8, trigger: Option<GenerationTrigger>) ->
             &[],
             None,
             Some(trigger),
+            GenerationScope::Full,
         ),
         None => store.record_generation_full(
             reservation,

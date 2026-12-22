@@ -2748,6 +2748,27 @@ pub(crate) fn session_worker_fixture_with_quota(
     bindings: engram_worker_harness::HarnessBindings,
     quota: u64,
 ) -> Option<SessionFixFixture> {
+    session_worker_fixture_at(marker, bindings, quota, ceremony_test_dir)
+}
+
+/// A real-Worker fixture whose data home holds only what the test puts there,
+/// so a full capture finds the test's modules and nothing else. Returns the
+/// data home; the daemon's own directory is `engram` inside it.
+pub(crate) fn fleet_worker_fixture(marker: [u8; 16]) -> Option<UploadRetryFixture> {
+    let (worker, path, state, _target, params) =
+        session_worker_fixture_at(marker, Default::default(), 1_000_000_000, || {
+            ceremony_test_dir().join("engram")
+        })?;
+    state.settings.test_cloud_url(&worker.base_url());
+    Some((worker, path.parent().unwrap().into(), state, params))
+}
+
+fn session_worker_fixture_at(
+    marker: [u8; 16],
+    bindings: engram_worker_harness::HarnessBindings,
+    quota: u64,
+    data_dir: impl FnOnce() -> PathBuf,
+) -> Option<SessionFixFixture> {
     use engram_worker_harness::{runtime_availability, RuntimeAvailability, WorkerHarness};
     let runtime = match runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -2763,7 +2784,7 @@ pub(crate) fn session_worker_fixture_with_quota(
     let worker = WorkerHarness::start_with_bindings(runtime, &[], bindings).unwrap();
     let client = worker.client_for_account(marker).unwrap();
     let jwt = client.account_jwt().to_owned();
-    let (path, state) = ceremony_test_state();
+    let (path, state) = ceremony_test_state_at(data_dir());
     let enrolled = state
         .enroll_legacy(&json!({"accountJwt": jwt, "quotaBytes": quota}))
         .unwrap();
