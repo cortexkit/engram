@@ -42,6 +42,19 @@ pub(super) const CREDIT_WIPE_MIGRATION: Migration = Migration {
     ",
 };
 
+fn advance_credit_marker(
+    conn: &rusqlite::Connection,
+    account_id: [u8; 16],
+    deleted_at_ms: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE generation_seq_watermark SET adopted_credit_wipe_account=?1,adopted_credit_wipe_at_ms=?2
+         WHERE id=1 AND NOT EXISTS(SELECT 1 FROM backup_wipe_journal WHERE phase<>'complete')
+         AND (adopted_credit_wipe_account IS NOT ?1 OR adopted_credit_wipe_at_ms<?2)",
+        params![account_id, deleted_at_ms],
+    )
+}
+
 impl EngramStore {
     /// Record the verified signed act and clear local backup and session upload
     /// state in one transaction. Replays and unfinished local wipes do nothing.
@@ -83,12 +96,20 @@ impl EngramStore {
         deleted_at_ms: u64,
     ) -> Result<bool, EngramStoreError> {
         let deleted_at_ms = sql_u64(deleted_at_ms)?;
-        self.adopt_wipe(|conn| conn.execute(
-            "UPDATE generation_seq_watermark SET adopted_credit_wipe_account=?1,adopted_credit_wipe_at_ms=?2
-             WHERE id=1 AND NOT EXISTS(SELECT 1 FROM backup_wipe_journal WHERE phase<>'complete')
-             AND (adopted_credit_wipe_account IS NOT ?1 OR adopted_credit_wipe_at_ms<?2)",
-            params![account_id, deleted_at_ms],
-        ))
+        self.adopt_wipe(|conn| advance_credit_marker(conn, account_id, deleted_at_ms))
+    }
+
+    /// Record a credit deletion that removed nothing of this computer's, so it
+    /// is never adopted. Clears nothing. Returns whether the marker advanced.
+    pub fn skip_credit_wipe(
+        &self,
+        account_id: [u8; 16],
+        deleted_at_ms: u64,
+    ) -> Result<bool, EngramStoreError> {
+        let deleted_at_ms = sql_u64(deleted_at_ms)?;
+        self.with_conn_fenced(|conn| {
+            Ok(advance_credit_marker(conn, account_id, deleted_at_ms)? == 1)
+        })
     }
 
     fn adopt_wipe(

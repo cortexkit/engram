@@ -392,6 +392,12 @@ pub(crate) fn adopt_credit_wipe_for_sessions(
     {
         return Ok(false);
     }
+    if joined_after(state, target, store, ks, at)? {
+        store
+            .skip_credit_wipe(ks.account_id, at)
+            .map_err(store_error)?;
+        return Ok(false);
+    }
     let _guard = RunGuard::acquire(state, RunKind::Lifecycle)?;
     let cloud = target
         .get_state(&ks.account_id)
@@ -400,6 +406,48 @@ pub(crate) fn adopt_credit_wipe_for_sessions(
         Some(at) => adopt_credit_wipe(state, store, ks, at),
         None => Ok(false),
     }
+}
+
+/// Whether this computer joined the account after a credit deletion at `at`,
+/// which then cannot have removed anything this computer uploaded. Adopting it
+/// anyway would throw away the first backup while it is waiting or uploading.
+///
+/// The join time comes from the signed control chain, but the clock that wrote
+/// it may have been wrong, while `at` is the server's. So the join has to be a
+/// clear day later and not in the future, and a computer that has published a
+/// backup never takes this path.
+fn joined_after(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    at: u64,
+) -> Result<bool, (String, String)> {
+    const CLOCK_MARGIN_MS: u64 = 24 * 3_600_000;
+    let Some(kf) = state.keystore.as_ref() else {
+        return Ok(false);
+    };
+    if store
+        .newest_published_generation()
+        .map_err(store_error)?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let own = ks.device_pseudonym;
+    let mut joined = kf.roster_added_at(ks).get(&own).copied();
+    if joined.is_none() {
+        // Join times are kept in memory only, so after a restart they are
+        // unknown until the chain has been read once. If it can't be read,
+        // the join time stays unknown and the deletion is adopted as usual.
+        let _ = sync_chain(target, ks, kf);
+        joined = state
+            .enrollment()
+            .and_then(|ks| kf.roster_added_at(&ks).get(&own).copied());
+    }
+    Ok(joined.is_some_and(|joined| {
+        joined <= crate::backup_app::now_ms() && joined > at.saturating_add(CLOCK_MARGIN_MS)
+    }))
 }
 
 /// The rank of this device's publication head on the account, or `None` when
@@ -497,6 +545,67 @@ mod tests {
         assert!(!super::adopt_credit_wipe(&state, store, &ks, 5000).unwrap());
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Run the session writer's check against an account whose backups were
+    /// deleted for lack of credit `days` after (or, if negative, before) this
+    /// computer joined. Returns the staged backups left and what it answered.
+    fn session_adoption(days: i64) -> (usize, Result<bool, (String, String)>) {
+        let _kdf = crate::test_support::kdf();
+        let (path, state) = crate::test_support::publish_staleness_fixture(None, 1);
+        crate::test_support::mark_cloud_enrollment(&state);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let deleted_at = crate::backup_app::now_ms()
+            .checked_add_signed(days * 86_400_000)
+            .unwrap();
+        let account = serde_json::json!({
+            "credit": {"mode":"prepaid","state":"ok","sinceMs":null,"deleteAfterMs":null,
+                "deletedForCreditAtMs":deleted_at},
+            "v3": {}, "calling_device_head": null,
+        });
+        state
+            .backup_usage_cache
+            .credit
+            .observe(ks.account_id, &account);
+        let expiry = engram_core::jwt::b64url_encode(br#"{"exp":9999999999}"#);
+        let (url, requests) = crate::test_support::health_double(vec![
+            (200, format!(r#"{{"token":"header.{expiry}.signature"}}"#)),
+            (200, account.to_string()),
+        ]);
+        let target = crate::cloud::CloudTarget::new(url, String::new(), None);
+        if days > 0 {
+            target.ensure_worker_token(&ks).unwrap();
+        }
+        // A first backup of many gigabytes holds the run slot for hours.
+        let guard =
+            (days < 0).then(|| crate::RunGuard::acquire(&state, crate::RunKind::Backup).unwrap());
+        let adopted = super::adopt_credit_wipe_for_sessions(&state, &target, store, &ks);
+        drop(guard);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            if days > 0 { 2 } else { 0 },
+            "{adopted:?}"
+        );
+        assert_eq!(
+            store.adopted_credit_wipe_at(ks.account_id).unwrap(),
+            Some(deleted_at),
+            "{adopted:?}"
+        );
+        let staged = store.list_unpublished_generations().unwrap().len();
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        (staged, adopted)
+    }
+
+    #[test]
+    fn a_credit_deletion_before_this_computer_joined_leaves_its_first_backup_alone() {
+        assert_eq!(session_adoption(-7), (1, Ok(false)));
+    }
+
+    #[test]
+    fn a_credit_deletion_after_this_computer_joined_clears_its_local_backup_state() {
+        assert_eq!(session_adoption(7), (0, Ok(true)));
     }
 
     #[test]
