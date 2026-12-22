@@ -66,7 +66,7 @@ pub(crate) async fn connect_claimed(path: &Path) -> Result<Arc<SubcConsumer>, Ke
         .map_err(|_| KeyFailure::UNAVAILABLE)
 }
 
-async fn call(
+pub(crate) async fn call(
     consumer: &SubcConsumer,
     module_id: &str,
     body: Vec<u8>,

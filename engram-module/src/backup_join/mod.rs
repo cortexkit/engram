@@ -1,0 +1,67 @@
+mod ceremony;
+mod consent;
+mod incoming;
+mod ports;
+
+pub(crate) use ceremony::scrub_reply;
+pub(crate) use incoming::{handle, run};
+
+use engram_core::wire_hex;
+use serde_json::{json, Map, Value};
+use subc_protocol::{
+    scope::{FederatedPeerClass, ScopeKind, ScopeStamp},
+    Principal,
+};
+
+pub(crate) const REQUEST: &str = "engram.join_request";
+pub(crate) const STATUS: &str = "engram.join_status";
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+const RETENTION_MS: u64 = 7 * DAY_MS;
+
+pub(crate) fn share_declaration() -> Map<String, Value> {
+    let Value::Object(declaration) = json!({"shares": [{
+        "id": "backup-join",
+        "label": "Ask to use this computer's backups",
+        "operations": [REQUEST, STATUS],
+        "peer_classes": ["computer"]
+    }]}) else {
+        unreachable!("share declaration is an object")
+    };
+    declaration
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Computer {
+    id: String,
+    fingerprint: String,
+}
+
+fn is_reserved(principal: Option<&Principal>, module: &str) -> bool {
+    matches!(principal, Some(Principal::Reserved { module_id, .. }) if module_id == module)
+}
+
+pub(crate) fn peer_computer(
+    principal: Option<&Principal>,
+    scope: Option<&ScopeStamp>,
+) -> Option<Computer> {
+    let scope = scope?;
+    let peer = scope.attributes.federated.as_ref()?;
+    let id = peer.peer_box_id.as_deref()?;
+    if scope.kind != ScopeKind::Federated
+        || !is_reserved(principal, "callosum")
+        || peer.peer_class != FederatedPeerClass::Computer
+        || !is_reserved(peer.origin_principal.as_ref(), "engram")
+        || peer.remote_claim.is_some()
+        || wire_hex::decode::<16>(id).is_none()
+        || peer.peer_fingerprint.is_empty()
+    {
+        return None;
+    }
+    Some(Computer {
+        id: id.into(),
+        fingerprint: peer.peer_fingerprint.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests;

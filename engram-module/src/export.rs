@@ -1323,6 +1323,7 @@ mod transport_tests {
             backup_browse_cache: Default::default(),
             process_started_at: tokio::time::Instant::now(),
             backup_setup: Default::default(),
+            backup_join_incoming: Default::default(),
             capture_failure_gate: Default::default(),
             in_flight_ops: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),

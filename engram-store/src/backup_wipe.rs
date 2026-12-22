@@ -7,7 +7,9 @@ use rusqlite::{params, OptionalExtension};
 /// Backup wipe leaves enrollment, restore recovery, and verification state
 /// intact. The generation allocator is reset, not removed; the transaction
 /// separately removes the pending-wipe marker once the wipe lands.
-pub(super) const KEPT_TABLES: [&str; 22] = [
+pub(super) const KEPT_TABLES: [&str; 24] = [
+    "backup_join_consent_cursor",
+    "backup_join_offers",
     "backup_jobs",
     "backup_pause",
     "backup_plane_wipe_pending",

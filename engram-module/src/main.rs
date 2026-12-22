@@ -22,6 +22,7 @@ mod approval;
 mod archive;
 mod backup_app;
 mod backup_enable;
+mod backup_join;
 use backup_app::project_files;
 mod backup_wipe;
 mod capture_hold;
@@ -395,6 +396,7 @@ where
         backup_browse_cache: Default::default(),
         process_started_at: tokio::time::Instant::from_std(process_started_at),
         backup_setup: Default::default(),
+        backup_join_incoming: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
@@ -496,6 +498,7 @@ where
                             background_tasks.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(enrollment::recovery_renewal::run(Arc::clone(&state))));
+                            background_tasks.push(tokio::spawn(backup_join::run(Arc::clone(&state))));
                         }
                     }
                     frame = &mut read => break frame,
@@ -869,9 +872,10 @@ pub(crate) async fn handle_frame(
                     .get(&frame.header.channel)
                     .cloned()
             };
-            let admitted_pair = management_binding
-                .as_ref()
-                .is_some_and(|binding| management::paired_project_request(binding, &frame));
+            let admitted_pair = management_binding.as_ref().is_some_and(|binding| {
+                management::paired_project_request(binding, &frame)
+                    || management::paired_computer_request(binding, &frame)
+            });
             let module_management = management_binding.as_ref().is_some_and(|binding| {
                 let restricted = binding.epoch != frame.header.epoch
                     || binding.scoped
@@ -938,7 +942,8 @@ pub(crate) async fn send_route_result(
     // A reply that returns a recovery code (enable, rotation, revoke) must not
     // leave the code in freed memory: wipe the value now, and have the writer
     // wipe the framed body once it is sent.
-    let secret = scrub_recovery_code(&mut reply["result"]);
+    let secret =
+        scrub_recovery_code(&mut reply["result"]) | backup_join::scrub_reply(&mut reply["result"]);
     let (ty, body) = serialized?;
     match Frame::build_with_version(
         ver,
@@ -1372,6 +1377,16 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Recover account access and install this computer's operational key in one call. Supply `accountId`, `accountJwt` and `derivedKey` from the Credential Vault, or `recoveryCode` only for an unmoved account.".to_string()),
                 },
                 ManagementOperation {
+                    name: backup_join::REQUEST.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Request to use this computer's backups.".into()),
+                },
+                ManagementOperation {
+                    name: backup_join::STATUS.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Read a backup join request or check whether this computer is in backup.".into()),
+                },
+                ManagementOperation {
                     name: ENROLL_REQUEST_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Begin enrolling a second device and return its enrollment request.".to_string()),
@@ -1502,6 +1517,9 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         requires: Vec::new(),
         must_never_reach: Vec::new(),
     }))
+    .role_declarations(std::collections::BTreeMap::from([
+        ("peer-sharing/v1".into(), backup_join::share_declaration()),
+    ]))
     // consumes and self_signals remain undeclared rather than asserting an
     // authoritative empty list.
     .provenance(Some(manifest_provenance()))

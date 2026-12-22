@@ -17,6 +17,7 @@ pub(crate) struct Binding {
     pub paired_desktop: bool,
     pub paired_peer_name: Option<String>,
     pub local_module: bool,
+    pub join_computer: Option<crate::backup_join::Computer>,
 }
 
 type Key = (u16, u32, u64);

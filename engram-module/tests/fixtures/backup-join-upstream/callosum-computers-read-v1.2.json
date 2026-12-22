@@ -1,0 +1,142 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:cingulate",
+      "name": "all",
+      "reply": {
+        "computers": [
+          {
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Work Desk"
+          },
+          {
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "machine_id": "33333333333333333333333333333333"
+          }
+        ],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111",
+          "name": "Home Desk"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:cerebellum",
+      "name": "cerebellum",
+      "reply": {
+        "computers": [
+          {
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Work Desk"
+          },
+          {
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "machine_id": "33333333333333333333333333333333"
+          }
+        ],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111",
+          "name": "Home Desk"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "claustrum",
+      "reply": {
+        "computers": [
+          {
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Work Desk"
+          },
+          {
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "machine_id": "33333333333333333333333333333333"
+          }
+        ],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111",
+          "name": "Home Desk"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "filtered",
+      "reply": {
+        "computers": [
+          {
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Work Desk"
+          }
+        ],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111",
+          "name": "Home Desk"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {
+          "machine_ids": [
+            "11111111111111111111111111111111",
+            "22222222222222222222222222222222",
+            "44444444444444444444444444444444",
+            "55555555555555555555555555555555"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "empty_filter",
+      "reply": {
+        "computers": [],
+        "self": {
+          "fingerprint": "8faeadd8c23bc1ef227b41daafb525ba",
+          "machine_id": "11111111111111111111111111111111",
+          "name": "Home Desk"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {
+          "machine_ids": []
+        }
+      }
+    },
+    {
+      "caller": "reserved:other",
+      "name": "refused",
+      "reply": {
+        "code": "fed_not_authorized",
+        "message": "callosum.computers_read requires reserved:cingulate, reserved:cerebellum, reserved:claustrum or a direct caller"
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    }
+  ],
+  "version": 1
+}

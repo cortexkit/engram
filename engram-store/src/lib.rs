@@ -33,6 +33,8 @@ use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
 mod backup_app;
 pub use backup_app::*;
+mod backup_join;
+pub use backup_join::{BackupJoinOffer, BackupJoinPhase};
 mod generation_capture;
 pub use generation_capture::{GenerationScope, GenerationTrigger};
 mod retention;
@@ -1382,6 +1384,7 @@ const MIGRATIONS: &[Migration] = &[
     revoke_journal::RECOVERY_SEAL_MIGRATION,
     project_files::MIGRATION,
     generation_capture::SCOPE_MIGRATION,
+    backup_join::MIGRATION,
 ];
 
 mod backup_wipe;

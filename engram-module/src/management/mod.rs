@@ -145,6 +145,17 @@ pub(crate) fn paired_project_request(
         && request_matches(frame, paired_desktop_method)
 }
 
+pub(crate) fn paired_computer_request(
+    binding: &session_offsets_watch::Binding,
+    frame: &Frame,
+) -> bool {
+    binding.epoch == frame.header.epoch
+        && binding.join_computer.is_some()
+        && request_matches(frame, |method| {
+            matches!(method, backup_join::REQUEST | backup_join::STATUS)
+        })
+}
+
 pub(crate) fn local_project_request(
     binding: &session_offsets_watch::Binding,
     frame: &Frame,
@@ -244,6 +255,7 @@ pub(crate) async fn handle_control_request(
                 return send(writer, reply).await;
             }
             let paired_desktop = paired_desktop(principal.as_ref(), scope.as_ref());
+            let join_computer = backup_join::peer_computer(principal.as_ref(), scope.as_ref());
             let paired_peer_name = scope
                 .as_ref()
                 .filter(|_| paired_desktop)
@@ -255,11 +267,12 @@ pub(crate) async fn handle_control_request(
                 });
             // Scoped module and paired app routes may bind, but only the
             // operations that explicitly admit those callers can run on them.
-            let reason = if scope.is_some() && !paired_desktop && !local_module {
-                Some("engram management refuses scoped binds".to_string())
-            } else {
-                None
-            };
+            let reason =
+                if scope.is_some() && !paired_desktop && join_computer.is_none() && !local_module {
+                    Some("engram management refuses scoped binds".to_string())
+                } else {
+                    None
+                };
             if let Some(reason) = reason {
                 eprintln!("engram: route.bind refused: {reason}");
                 let body = serde_json::to_vec(&ErrorBody::new("management_bind_forbidden", reason))
@@ -287,6 +300,7 @@ pub(crate) async fn handle_control_request(
                     paired_desktop,
                     paired_peer_name,
                     local_module,
+                    join_computer,
                 },
             );
             ModuleControlResponse::RouteBindAck {}
@@ -441,7 +455,7 @@ pub(crate) async fn handle_management_request_from(
     mut frame: Frame,
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
-    admitted_pair: Option<session_offsets_watch::Binding>,
+    admitted_binding: Option<session_offsets_watch::Binding>,
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
     let corr = frame.header.corr;
@@ -477,11 +491,40 @@ pub(crate) async fn handle_management_request_from(
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
     let protected = desktop_project_method(&request.method);
+    if matches!(
+        request.method.as_str(),
+        backup_join::REQUEST | backup_join::STATUS
+    ) {
+        let computer = {
+            let routes = state.management_routes.lock().unwrap();
+            admitted_binding
+                .as_ref()
+                .or_else(|| routes.get(&channel))
+                .filter(|binding| binding.epoch == epoch)
+                .and_then(|binding| binding.join_computer.clone())
+        };
+        let Some(computer) = computer else {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "caller_forbidden",
+                "Only Engram on a verified paired computer may call this operation.",
+            )
+            .await;
+        };
+        return match backup_join::handle(state, computer, &request.method, request.params).await {
+            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Err(error) => crate::backup_app::jobs::refuse(writer, &frame, error).await,
+        };
+    }
     let (forbidden, trusted_desktop, project_desktop, paired, peer, local_module) = {
         let routes = state.management_routes.lock().unwrap();
         // A paired request keeps its original restrictions if a route close
         // removes the binding before the spawned handler starts.
-        let binding = admitted_pair.as_ref().or_else(|| routes.get(&channel));
+        let binding = admitted_binding.as_ref().or_else(|| routes.get(&channel));
         let forbidden = binding.is_some_and(|binding| {
             binding.epoch != epoch
                 || binding.scoped
