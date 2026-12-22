@@ -13,18 +13,26 @@ not designed around an assumed 8-vCPU runner allocation.
 On every branch push and pull request:
 
 - Preflight: train-branch workflow preconditions, internal layout, Cargo path
-  dependencies and Rust file sizes, plus their self-tests, formatting, tooling
-  regression tests, and locked Cargo metadata. It must pass before compilation.
+  dependencies and Rust file sizes, plus their self-tests, the CI test partition
+  self-test, formatting, tooling regression tests, and locked Cargo metadata.
+  It must pass before compilation.
 - Workers run `scripts/check-file-sizes.sh` before delivery and
   `scripts/check-file-sizes.selftest.sh` when changing the file-size gate.
 - Parallel native Clippy (all workspace targets) and wasm build/Clippy.
 - Parallel tests: core (including database and integration tests), store,
-  module units except `tests::fold_scale_worker::`, module integration smoke,
-  Worker native units/integration, real-Worker smoke, and the Worker harness.
-- The module unit job also checks the binary's version-probe contract.
+  module units except `tests::fold_scale_worker::` (8 parts), module integration
+  smoke (4 parts), other module integration targets, Worker native
+  units/integration, real-Worker smoke, and the Worker harness.
+- The module unit jobs also check that `ck-engram --version` prints the expected
+  version with an optional Git commit suffix.
 
 `bash scripts/ci-tests.sh <suite>` is the local fast slice. Suite names are `core`,
-`store`, `module-unit`, `module-it`, `worker-unit`, `worker-real`, and `harness`.
+`store`, `module-unit`, `module-it`, `module-targets`, `worker-unit`, `worker-real`,
+and `harness`. To run one CI part, use `bash scripts/ci-tests.sh module-unit 2/8`
+or `bash scripts/ci-tests.sh module-it 2/4`. Parts use the binary's filtered test
+list and take turns picking from the sorted names. Without a part, the script
+runs the whole selected slice. Module integration tests still run one at a time
+within each job.
 Module integration smoke keeps source/spawn checks and exact wire backup/status,
 cloud capture/publish/restore and second-device enrollment cases. Worker smoke
 checks required-runtime refusal, missing-upload admission and device signatures.
@@ -83,18 +91,27 @@ not build it. Build it first on a fresh target directory:
 
 ## Measurements
 
-Minutes per job on GitHub's `ubuntu-24.04` runners, from two complete runs on
-22 December 2026. The jobs run side by side, so the longest one decides when CI
-is done.
+Job durations on GitHub's `ubuntu-24.04` runners on 22 December 2026, comparing
+the [unsplit baseline](https://github.com/cortexkit/engram/actions/runs/51063032222)
+with the [first split run](https://github.com/cortexkit/engram/actions/runs/51086575363)
+and a [second split run on a later revision](https://github.com/cortexkit/engram/actions/runs/51090565198).
+Preflight runs first; compilation and test jobs run side by side. Times are `m:ss`.
 
-| Job | Minutes |
-| --- | ---: |
-| preflight, both lint jobs, store | 1 to 2 |
-| core, harness, worker-real | 7 to 10 |
-| worker-unit | 11 |
-| module-targets | 16 to 18 |
-| module-it | 26 to 34 |
-| module-unit | about 60 |
+| Job | Unsplit baseline | First split run | Second split run |
+| --- | ---: | ---: | ---: |
+| preflight, both lint jobs, store | 0:40–1:54 | 0:44–1:41 | 0:49–1:39 |
+| core, harness, worker-real | 7:01–9:38 | 4:25–6:36 | 4:06–7:40 |
+| worker-unit | 11:03 | 6:38 | 8:21 |
+| module-targets | 18:27 | 16:24 | 21:27 |
+| module-it | 34:03 | 9:10–11:36 | 10:18–11:32 |
+| module-unit | 58:05 | 9:22–13:44 | 7:52–13:54 |
 
-`module-unit` runs its tests in one process. Splitting it is the next step to
-faster feedback.
+The first split run finished green in 18:12; the baseline took 59:43 and failed
+in `module-targets`. The second split run gave its answer in 23:15, with two red
+unit parts. `module-targets` was the last job in both split runs. In the first
+split run its three executables built in 1:50 total and then ran for 0:47, 6:23,
+and 6:00, serially.
+
+On the slowest unit part the test executable built in 1:18 and ran for 7:26.
+On the slowest integration part it built in 0:49 and ran for 7:39. Listing and
+running the selected tests reused the same build.
