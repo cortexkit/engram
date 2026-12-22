@@ -1907,6 +1907,11 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
                 assert_eq!(body["phase"], "done");
                 assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::StreamEnd);
             }
+            // Only another computer may call these two, and this caller isn't one.
+            // The join's own tests check what that computer gets.
+            crate::backup_join::REQUEST | crate::backup_join::STATUS => {
+                assert_eq!(body["code"], "caller_forbidden", "{method}");
+            }
             _ => {
                 assert_eq!(reply.header.ty, FrameType::Error, "{method}");
                 assert_eq!(body["code"], "restore_recovery_pending", "{method}");

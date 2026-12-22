@@ -64,6 +64,22 @@ async fn restored_vault_setup_on_a_different_computer_is_erased() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+#[test]
+fn enrollment_waits_for_this_computers_setup_but_not_for_a_copied_one() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    journal(&state, None);
+    assert!(state.backup_setup.begin("other-key", 1_000_000_000).is_ok());
+    let request = serde_json::json!({"accountId": crate::hex16(&[2; 16])});
+    assert_eq!(state.enroll_request(&request).unwrap_err().0, "busy");
+    // A vault restored from another computer brings that one's unfinished
+    // setup along, which must not keep this computer from enrolling.
+    state.keystore.as_mut().unwrap().machine = Some(OTHER_MACHINE.parse().unwrap());
+    state.enroll_request(&request).unwrap();
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[tokio::test]
 async fn restart_after_install_removes_only_the_leftover_setup() {
     let (path, mut state) = crate::test_support::ceremony_test_state();

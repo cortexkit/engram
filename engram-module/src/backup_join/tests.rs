@@ -47,6 +47,7 @@ fn backup_join_stamp_requires_the_computer_its_engram_and_no_claim() {
             json!({"kind":"reserved", "module_id":"other"}),
         ),
         ("peer_box_id", Value::Null),
+        ("peer_class", json!("app")),
         ("remote_claim", json!({"kind":"agent", "agent_id":"one"})),
     ] {
         let mut invalid_stamp = computer.clone();
@@ -61,10 +62,19 @@ fn backup_join_stamp_requires_the_computer_its_engram_and_no_claim() {
 #[tokio::test]
 async fn backup_join_management_routes_admit_only_the_shared_operations() {
     let state = Arc::new(EngramState::default());
+    assert_admission(&state, "unavailable").await;
+    let state = Arc::new(EngramState::default());
+    state
+        .unrecovered_restore_runs
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    assert_admission(&state, "restore_recovery_pending").await;
+}
+
+async fn assert_admission(state: &Arc<EngramState>, admitted: &str) {
     let (writer, mut reader) = mpsc::channel(8);
     for (peer, method, code) in [
-        ("computer", REQUEST, "unavailable"),
-        ("computer", STATUS, "unavailable"),
+        ("computer", REQUEST, admitted),
+        ("computer", STATUS, admitted),
         (
             "computer",
             crate::management::BACKUP_OVERVIEW_OP,
@@ -88,7 +98,7 @@ async fn backup_join_management_routes_admit_only_the_shared_operations() {
             let stamp = stamp(peer);
             management_bind_frame(stamp["principal"].clone(), stamp["scope"].clone())
         };
-        handle_frame(bind, &writer, &state).await.unwrap();
+        handle_frame(bind, &writer, state).await.unwrap();
         assert_eq!(reader.recv().await.unwrap().header.ty, FrameType::Response);
         let request = Frame::build(
             FrameType::Request,
@@ -99,7 +109,7 @@ async fn backup_join_management_routes_admit_only_the_shared_operations() {
             serde_json::to_vec(&json!({"method":method, "params":{}})).unwrap(),
         )
         .unwrap();
-        handle_frame(request, &writer, &state).await.unwrap();
+        handle_frame(request, &writer, state).await.unwrap();
         let reply = reader.recv().await.unwrap();
         let error: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(

@@ -199,6 +199,34 @@ async fn backup_join_cancel_while_away_releases_setup_for_a_different_computer()
     state.backup_setup.stop();
 }
 
+#[tokio::test]
+async fn backup_join_cancel_that_waited_for_the_keys_to_arrive_erases_nothing() {
+    let (_directory, state) = fixture();
+    let mut attempt = attempt();
+    attempt.request = Some("already-sent".into());
+    let scope = calls::ledger(&state).unwrap();
+    attempt
+        .binding()
+        .unwrap()
+        .record_pending(&scope, serde_json::to_vec(&attempt).unwrap())
+        .unwrap();
+    assert!(state.backup_setup.begin_join(&attempt.key, false).is_ok());
+    // The keys arrive while the cancellation waits for its turn. From then on
+    // the other computer has added this one, and its keys must stay.
+    let admission = state.backup_setup.admission.lock().await;
+    let params = json!({"requestKey":attempt.key});
+    let cancel = calls::handle(&state, calls::CANCEL, params);
+    let keys_arrive = async {
+        tokio::task::yield_now().await;
+        state.backup_setup.mark_uploading();
+        drop(admission);
+    };
+    let (refused, ()) = tokio::join!(cancel, keys_arrive);
+    assert_eq!(refused.unwrap_err().code, "too_late");
+    assert_eq!(journal(&state).unwrap().unwrap().2.key, attempt.key);
+    state.backup_setup.stop();
+}
+
 #[test]
 fn backup_join_does_not_display_an_empty_list_before_discovery() {
     let setup = Setup::new(State::NeedsApproval);
