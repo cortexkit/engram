@@ -573,7 +573,14 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let mut daemon = support::start_daemon_with_storage().await;
+        if trial == HeadMapTrial::RebuiltFromCloud {
+            // Rebuilding must collect the head map from several objects. At
+            // 2,048 rows per leaf this map takes eleven; current builds fill a
+            // leaf up to its byte limit, and then the whole map is one object.
+            daemon.write_page_maps_like_older_builds();
+        }
+        let (daemon, _module, mut consumer, route) = support::open_route_on(daemon).await;
         let enrolled = rpc(
             &mut consumer,
             route,
@@ -694,6 +701,19 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
         }
         .resume()
         .unwrap();
+        if trial == HeadMapTrial::RebuiltFromCloud {
+            let head_maps = journal.entries["configs/pages"][0]
+                .closure_only
+                .iter()
+                .filter(|reference| {
+                    reference.object_type == engram_core::envelope::ObjectType::PageMap
+                })
+                .count();
+            assert!(
+                head_maps > 8,
+                "the head map must span several objects, got {head_maps}"
+            );
+        }
         let status = journal.page_db["configs/pages"];
         assert!(!status.is_base, "{status:?}");
         assert_eq!(status.seq, 1, "{status:?}");
@@ -6082,8 +6102,8 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         std::fs::write(source.join("files/payload"), vec![0x72;90_000]).unwrap();
         // Repack unchanged SQLite metadata pages too, so no A slab is kept
         // alive only for a few internal pages while its file data is replaced.
-        // The payload minimum after repack is 7 objects: three 1,024-page slabs
-        // and three page-map objects for the 2,400-row table, and the file
+        // The payload minimum after repack is 5 objects: three 1,024-page slabs
+        // and one page-map object for the 2,400-row table, and the file
         // pack. B also seals as many fresh pieces as S did for the same
         // group, counted from S's journal rather than hard-coded. The limit
         // also counts B's root manifest, one more object.
@@ -6099,7 +6119,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
             })
             .count();
         let mut b_params = params.clone();
-        b_params["testGenerationClosureLimit"] = json!(7 + s_piece_count_for_limit + 1);
+        b_params["testGenerationClosureLimit"] = json!(5 + s_piece_count_for_limit + 1);
         let b_reply = rpc(&mut consumer, route, 14, "backup.run", b_params).await;
         assert_eq!(b_reply["result"]["published"], true);
         let b = only_staged_journal(&home.join("staging"), &keys, account);
@@ -6154,9 +6174,13 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
             assert!(!b_pieces.contains(id), "B must seal fresh pieces when its base is obsolete");
         }
         s_only.extend(s_pieces.iter().cloned());
-        // Repack with the lowered limit obsoletes A's metadata slabs, so the
-        // reclaimed set must contain both a slab and the changed file's pack,
+        // Repack with the lowered limit obsoletes every slab of A, so the
+        // reclaimed set must contain them all and the changed file's pack,
         // alongside the obsolete pieces checked above.
+        let kept_slabs = old_pages.iter().filter(|(id, kind)| {
+            **kind == engram_core::envelope::ObjectType::Slab && current.contains_key(*id)
+        }).count();
+        assert_eq!(kept_slabs, 0, "the lowered limit must force B to repack every slab of A");
         assert!(old_only.iter().any(|id| old_pages.get(id) == Some(&engram_core::envelope::ObjectType::Slab)));
         assert!(old_only.iter().any(|id| old_packs.contains_key(id)));
         rpc(&mut consumer, route, 15, "engram.retention_set", json!({"keepGenerations":1,"workerUrl":proxy.url(),"accountJwt":jwt})).await;
