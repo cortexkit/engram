@@ -92,7 +92,7 @@ admission and sweep use the expanded closure, not just the raw set.
 
 The daemon persists its reservation, exact claim replies and per-object upload
 receipts, so interruption can resume the same publication. Its sender is
-[`cloud.rs::publish`](engram-module/src/cloud.rs#L3616-L4045); the Worker
+[`cloud/publish.rs`](engram-module/src/cloud/publish.rs); the Worker
 implementation is [`v3/publish.rs`](engram-worker/src/v3/publish.rs).
 
 1. **Reserve** (`v3.reserve`) names the publication, byte allotment, expiry and
@@ -118,7 +118,11 @@ implementation is [`v3/publish.rs`](engram-worker/src/v3/publish.rs).
    Metadata binds the key to that admission. An identical binding can replay;
    another binding returns `object_exists`, never an overwrite. An upload
    receipt is returned only after accepted storage or an identical stored bind.
-   See [`claim.rs`](engram-core/src/cloud/v3/claim.rs) and
+   The daemon sends up to 8 PUTs of one claim batch at once and starts the next
+   batch when all of them have receipts; completion order never reaches the
+   declaration. See
+   [`upload_lanes.rs`](engram-module/src/cloud/upload_lanes.rs),
+   [`claim.rs`](engram-core/src/cloud/v3/claim.rs) and
    [`put_object_v3`](engram-worker/src/objects.rs#L73-L212).
 4. **Declare and commit** (`v3.commit_begin`, binary `v3.commit_page`,
    `v3.commit`). The declaration carries entry membership, support and upload

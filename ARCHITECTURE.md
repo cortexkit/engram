@@ -332,7 +332,7 @@ both forever.
 
 ## Publish
 
-`engram-module/src/cloud.rs::publish` drives worker `v3/publish.rs`.
+`engram-module/src/cloud/publish.rs` drives worker `v3/publish.rs`.
 Requests use `/a/:id/publish`, a device worker token and the expected
 control-head fence; commit pages have a binary body.
 
@@ -356,6 +356,14 @@ control-head fence; commit pages have a binary body.
    incarnation, MAC, type, length and digest before the conditional R2 write,
    and returns an upload receipt only after storage succeeds or an identical
    stored binding is verified. No account DO call is made for the PUT.
+   The daemon uploads a batch's objects over up to 8 lanes
+   (`cloud/upload_lanes.rs`), one batch at a time. One thread owns the store and
+   persists each receipt as its upload is confirmed, so a crash loses only the
+   receipts of uploads in flight. A failure stops new uploads; those in flight
+   finish and keep their receipts. A PUT's timeout is 2 minutes times the
+   uploads sharing the uplink, ending before the claim expires. A PUT that times
+   out or loses its connection halves the lanes; every 100 uploads in a row
+   without a transport retry add one back.
 4. `v3.commit_begin`, binary `v3.commit_page` and `v3.commit` carry entry
    membership, support and upload proofs under a checked page commitment.
    Every closure id must have this publication's upload proof or belong to a

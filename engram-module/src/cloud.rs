@@ -679,7 +679,9 @@ const MEASURED_PAGE_REQUESTS_IN_CEILING: u64 = 168;
 /// A v3 local Worker run timed 257 serial PUT intervals, including receipt
 /// writes: 9.63 ms at the 95th percentile, rounded up to 10 ms. For network
 /// transit and service delays, add 860 ms per PUT: on 2026-09-25 a production
-/// run took about 220 s for 256 objects, including PUT readbacks.
+/// run took about 220 s for 256 objects, including PUT readbacks. Uploads
+/// normally overlap (`upload_lanes`), but a slow uplink can leave a publish with
+/// one lane, so the budget still prices them one after another.
 const UPLOAD_OBJECT_REPLAY_COST_MS: u64 = 10 + 860;
 
 /// Time one head-commit request may take (HeadCasBegin, each HeadCasPage of up
@@ -703,9 +705,10 @@ const COMMIT_REQUEST_REPLAY_COST_MS: u64 =
 /// before the replay actually starts.
 const PUBLICATION_REPLAY_FLOOR_MS: u64 = 10 * EDGE_UPLOAD_ADMISSION_MARGIN_MS;
 
-/// Each object without a durable upload receipt needs one serial PUT. The
-/// commit still costs a begin, every declaration page, and a final commit,
-/// because the publisher does not persist a declaration page cursor.
+/// Each object without a durable upload receipt needs one PUT, priced as if
+/// only one upload lane were left. The commit still costs a begin, every
+/// declaration page, and a final commit, because the publisher does not persist
+/// a declaration page cursor.
 const fn publication_replay_required_ms(unconfirmed_objects: u64, head_pages: u64) -> u64 {
     let upload_ms = unconfirmed_objects.saturating_mul(UPLOAD_OBJECT_REPLAY_COST_MS);
     let commit_ms = head_pages
@@ -807,6 +810,7 @@ mod quota;
 mod session_request;
 mod state;
 pub(crate) use state::credit_refusal;
+mod upload_lanes;
 mod wrapper_put;
 
 impl CloudTarget {
@@ -1956,6 +1960,18 @@ impl RetryError {
             )),
         }
     }
+
+    /// The same for an immutable PUT, whose exhausted retries leave a publish
+    /// that can be resumed.
+    fn into_upload_error(self, what: &str) -> CloudError {
+        match self {
+            Self::Answered(error) => error,
+            Self::Exhausted { attempts, detail } => CloudError::UploadTransport {
+                attempts,
+                detail: format!("{what} did not confirm storage: {detail}"),
+            },
+        }
+    }
 }
 
 /// The one bounded retry loop for transport losses. `attempt` is called up to
@@ -1980,13 +1996,8 @@ fn retry_on_upload<T>(
     admit_retry: impl FnMut(u64) -> Result<(), CloudError>,
     attempt: impl FnMut() -> Result<T, AttemptError>,
 ) -> Result<(T, u32), CloudError> {
-    retry_on_failure(what, admit_retry, attempt, true).map_err(|error| match error {
-        RetryError::Answered(error) => error,
-        RetryError::Exhausted { attempts, detail } => CloudError::UploadTransport {
-            attempts,
-            detail: format!("{what} did not confirm storage: {detail}"),
-        },
-    })
+    retry_on_failure(what, admit_retry, attempt, true)
+        .map_err(|error| error.into_upload_error(what))
 }
 
 fn retry_on_failure<T>(
@@ -1995,47 +2006,58 @@ fn retry_on_failure<T>(
     mut attempt: impl FnMut() -> Result<T, AttemptError>,
     retry_uploads: bool,
 ) -> Result<(T, u32), RetryError> {
-    let mut last_transport_detail = String::new();
-    let mut server_failures = 0;
-    let mut attempts = 0;
-    for attempt_number in 1..=TRANSPORT_ATTEMPTS {
-        attempts = attempt_number;
-        let mut server_failure = false;
+    let mut budget = RetryBudget::default();
+    loop {
         match attempt() {
-            Ok(value) => return Ok((value, attempt_number - 1)),
-            Err(AttemptError::UploadReply(error))
-                if retry_uploads && retryable_upload_error(&error) =>
-            {
-                server_failure = true;
-                server_failures += 1;
-                last_transport_detail = format!("{error:?}");
+            Ok(value) => return Ok((value, budget.attempts)),
+            Err(error) => {
+                std::thread::sleep(budget.charge(what, error, retry_uploads, &mut admit_retry)?);
             }
-            Err(AttemptError::Answered(error) | AttemptError::UploadReply(error)) => {
+        }
+    }
+}
+
+/// The failed attempts of one request, and whether it may be sent again.
+#[derive(Default)]
+struct RetryBudget {
+    attempts: u32,
+    server_failures: u32,
+}
+
+impl RetryBudget {
+    /// Count one failed attempt. Returns how long to wait before the next, or
+    /// the error that ends the request: a verdict, the attempt bound, or
+    /// `admit_retry` refusing the time the next attempt would start.
+    fn charge(
+        &mut self,
+        what: &str,
+        error: AttemptError,
+        retry_uploads: bool,
+        admit_retry: &mut impl FnMut(u64) -> Result<(), CloudError>,
+    ) -> Result<std::time::Duration, RetryError> {
+        self.attempts += 1;
+        let attempts = self.attempts;
+        let (detail, backoff) = match error {
+            AttemptError::UploadReply(error) if retry_uploads && retryable_upload_error(&error) => {
+                self.server_failures += 1;
+                (format!("{error:?}"), upload_backoff(self.server_failures))
+            }
+            AttemptError::Answered(error) | AttemptError::UploadReply(error) => {
                 return Err(RetryError::Answered(error));
             }
-            Err(AttemptError::Transport(detail)) => last_transport_detail = detail,
-        }
-        if attempt_number == TRANSPORT_ATTEMPTS || server_failures == UPLOAD_SERVER_ATTEMPTS {
-            break;
-        }
-        let retry = attempt_number;
-        let backoff = if server_failure {
-            upload_backoff(server_failures)
-        } else {
-            transport_backoff(retry)
+            AttemptError::Transport(detail) => (detail, transport_backoff(attempts)),
         };
+        if attempts == TRANSPORT_ATTEMPTS || self.server_failures == UPLOAD_SERVER_ATTEMPTS {
+            return Err(RetryError::Exhausted { attempts, detail });
+        }
         admit_retry(now_ms().saturating_add(backoff.as_millis() as u64))
             .map_err(RetryError::Answered)?;
         eprintln!(
-            "engram: {what} transient failure on attempt {attempt_number}/{TRANSPORT_ATTEMPTS}; retry {retry} in {}ms: {last_transport_detail}",
+            "engram: {what} transient failure on attempt {attempts}/{TRANSPORT_ATTEMPTS}; retry {attempts} in {}ms: {detail}",
             backoff.as_millis()
         );
-        std::thread::sleep(backoff);
+        Ok(backoff)
     }
-    Err(RetryError::Exhausted {
-        attempts,
-        detail: last_transport_detail,
-    })
 }
 
 /// Send a read, or a write whose exact replay the Worker answers as success,
@@ -2200,6 +2222,12 @@ fn cloud_plane_version(reply: &HttpReply) -> Result<u64, CloudError> {
 
 /// Send one request and read its whole reply, classifying the failure.
 fn exchange(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, AttemptError> {
+    refuse_edge_loss(send_and_read(request)?)
+}
+
+/// Send one request and read its whole reply. A transport loss from here
+/// happened between this computer and the edge.
+fn send_and_read(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, AttemptError> {
     let response = request.send().map_err(classify_send_error)?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
@@ -2213,16 +2241,22 @@ fn exchange(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, Att
             )))
         }
     };
-    let reply = HttpReply {
+    Ok(HttpReply {
         status,
         headers,
         body,
-    };
+    })
+}
+
+/// Turn the edge's report that a connection behind it was lost into the
+/// transport loss it is.
+fn refuse_edge_loss(reply: HttpReply) -> Result<HttpReply, AttemptError> {
     // Only a 500 can carry the edge's connection-lost report, so only a 500's
     // body is decoded; a successful object read is never copied into text.
-    if status == 500 && edge_reported_transport_failure(status, &reply.text()) {
+    if reply.status == 500 && edge_reported_transport_failure(reply.status, &reply.text()) {
         return Err(AttemptError::Transport(format!(
-            "HTTP {status}: {}",
+            "HTTP {}: {}",
+            reply.status,
             reply.error_text()
         )));
     }
@@ -2594,52 +2628,6 @@ fn replayable_publication_reservation(
 }
 
 impl CloudTarget {
-    fn put_publish_object(
-        &self,
-        object_id: &[u8; 16],
-        claim_header: &str,
-        wire: Bytes,
-        receipt_expires_at: u64,
-    ) -> Result<(engram_core::cloud::v3::publish_wire::Stored, u32), CloudError> {
-        retry_on_upload(
-            &format!("object upload {}", hex(object_id)),
-            |at| {
-                if claim_receipt_allows_upload(receipt_expires_at, at) {
-                    Ok(())
-                } else {
-                    Err(expired_upload_receipt(receipt_expires_at, at))
-                }
-            },
-            || {
-                if !claim_receipt_allows_upload(receipt_expires_at, now_ms()) {
-                    return Err(expired_upload_receipt(receipt_expires_at, now_ms()).into());
-                }
-                let reply = exchange(
-                    self.client()
-                        .put(format!("{}/o/{}", self.base_url, hex(object_id)))
-                        .bearer_auth(self.bearer()?)
-                        .header(engram_core::cloud::v3::claim::CLAIM_HEADER, claim_header)
-                        .body(wire.clone()),
-                )?;
-                if reply.status != 200 {
-                    let text = reply.error_text();
-                    self.maybe_discard_stale_token(reply.status, &text);
-                    return Err(AttemptError::UploadReply(
-                        CloudError::PublishRefusal(classify_publish_refusal(reply.status, text))
-                            .with_publish_candidates(vec![*object_id]),
-                    ));
-                }
-                let stored: engram_core::cloud::v3::publish_wire::Stored =
-                    serde_json::from_slice(&reply.body)
-                        .map_err(|e| CloudError::Http(format!("invalid upload reply: {e}")))?;
-                if !stored.stored {
-                    return Err(CloudError::Http("edge did not store object".into()).into());
-                }
-                Ok(stored)
-            },
-        )
-    }
-
     /// One send of a device-token POST to an account route family. The caller
     /// decides whether a transport loss may be retried.
     fn post_family_once(
@@ -3117,6 +3105,7 @@ mod tests {
 
     mod device_auth;
     mod publish_refusal;
+    mod upload_lanes;
 
     #[test]
     fn v3_publish_refuses_65537_objects_before_any_network_or_staging_read() {
@@ -3429,14 +3418,44 @@ mod tests {
     }
 
     fn put_test_object(target: &CloudTarget) -> Result<u32, CloudError> {
-        target
-            .put_publish_object(
-                &[0xA1; 16],
-                "receipt",
-                Bytes::from_static(b"wire"),
-                now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS + 60_000),
-            )
-            .map(|(_, retries)| retries)
+        put_test_object_expiring(
+            target,
+            now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS + 60_000),
+        )
+    }
+
+    /// Upload one object as a publish does, returning the retries it took.
+    fn put_test_object_expiring(
+        target: &CloudTarget,
+        claim_expires_at: u64,
+    ) -> Result<u32, CloudError> {
+        use super::upload_lanes::{PendingUpload, UploadLanes, UploadPolicy};
+        let wire = Bytes::from_static(b"wire");
+        let claim = client_ops::PublishClaim {
+            object_id: [0xA1; 16],
+            object_type: engram_core::envelope::ObjectType::Manifest as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        };
+        let mut retries = None;
+        UploadLanes::new(
+            target,
+            std::path::Path::new("unused-staging"),
+            (claim.object_id, wire),
+            UploadPolicy::current(),
+        )
+        .send(
+            &[PendingUpload {
+                claim: &claim,
+                claim_header: "receipt".into(),
+                claim_expires_at,
+            }],
+            |confirmed| {
+                retries = Some(confirmed.retries);
+                Ok(())
+            },
+        )?;
+        Ok(retries.expect("a sent object is confirmed"))
     }
 
     /// The reply body as the bounded error text production records, or an
@@ -3780,14 +3799,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let target = CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None);
-        let error = target
-            .put_publish_object(
-                &[0xA1; 16],
-                "receipt",
-                Bytes::from_static(b"wire"),
-                now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS - 1),
-            )
-            .unwrap_err();
+        let error = put_test_object_expiring(
+            &target,
+            now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS - 1),
+        )
+        .unwrap_err();
 
         assert!(matches!(
             error,

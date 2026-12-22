@@ -74,6 +74,22 @@ impl CloudTarget {
         target
     }
 
+    /// `maybe_discard_stale_token` for a request that sent `bearer`. A late
+    /// refusal of an older bearer must not evict the token that replaced it,
+    /// or the uploads sharing it would mint again.
+    pub(super) fn discard_stale_bearer(&self, status: u16, text: &str, bearer: &str) {
+        let current = self
+            .worker_tokens
+            .token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .is_some_and(|state| state.token == bearer);
+        if current {
+            self.maybe_discard_stale_token(status, text);
+        }
+    }
+
     pub(super) fn lock_worker_token_mint(&self) -> Result<MutexGuard<'_, ()>, CloudError> {
         let mint = &self.worker_tokens.mint_attempt;
         // A door can spend several request timeouts retrying its mint. Renewal

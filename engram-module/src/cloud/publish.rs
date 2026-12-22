@@ -1,3 +1,4 @@
+use super::upload_lanes::{PendingUpload, UploadLanes, UploadPolicy};
 use super::*;
 
 type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudError> + 'a;
@@ -77,8 +78,9 @@ impl CloudTarget {
         declaration
             .validate()
             .map_err(|e| CloudError::Http(e.into()))?;
-        let manifest_wire =
-            std::fs::read(p.staging_dir.join(hex(&p.new_head.object_id))).map_err(|error| {
+        let manifest_wire = std::fs::read(p.staging_dir.join(hex(&p.new_head.object_id)))
+            .map(Bytes::from)
+            .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     CloudError::StagingRootMissing
                 } else {
@@ -300,6 +302,17 @@ impl CloudTarget {
             .into_iter()
             .map(|b| (b.batch_seq, b))
             .collect::<std::collections::BTreeMap<_, _>>();
+        let mut policy = UploadPolicy::current();
+        if p.test_stop_after_first_upload {
+            // Only one lane can promise that exactly one object was confirmed.
+            policy.lanes = 1;
+        }
+        let mut lanes = UploadLanes::new(
+            self,
+            &p.staging_dir,
+            (p.new_head.object_id, manifest_wire),
+            policy,
+        );
         let mut uploads = Vec::new();
         for (seq, batch) in claims.chunks(V3_PUBLISH_CLAIM_CAP).enumerate() {
             let seq = seq as u64;
@@ -343,56 +356,60 @@ impl CloudTarget {
                     claimed: seq + 1,
                 });
             }
+            let mut pending = Vec::new();
             for (claim, mac) in batch.iter().zip(claim_receipts) {
-                let receipt = if let Some(receipt) = receipts.get(&claim.object_id) {
+                if receipts.contains_key(&claim.object_id) {
                     counts.resumed_objects += 1;
                     counts.resumed_bytes += claim.wire_len;
-                    *receipt
-                } else {
-                    let wire = if claim.object_id == p.new_head.object_id {
-                        manifest_wire.clone()
-                    } else {
-                        std::fs::read(p.staging_dir.join(hex(&claim.object_id)))
-                            .map_err(|e| CloudError::StagingMissing(e.to_string()))?
-                    };
-                    if wire.len() as u64 != claim.wire_len
-                        || blake3::hash(&wire).as_bytes() != &claim.wire_b3
-                    {
-                        return Err(CloudError::Http("staged object differs from claim".into()));
-                    }
-                    let wire = Bytes::from(wire);
-                    let header = ClaimHeader {
-                        batch_id: batch_id.0,
-                        object_type: claim.object_type,
-                        wire_len: claim.wire_len,
-                        wire_b3: claim.wire_b3,
-                        expires_at,
-                        mac: mac.0,
-                    }
-                    .encode();
-                    let (stored, retries) =
-                        self.put_publish_object(&claim.object_id, &header, wire, expires_at)?;
-                    p.store
-                        .put_publication_upload_receipt(p.pub_id, claim.object_id, stored.receipt.0)
-                        .map_err(|e| invalid(&e))?;
-                    receipts.insert(claim.object_id, stored.receipt.0);
-                    counts.transferred_objects += 1;
-                    counts.transferred_bytes += claim.wire_len;
-                    if let Some(activity) = p.activity {
-                        activity.uploaded(claim.object_id, claim.wire_len);
-                    }
-                    counts.object_upload_retries += u64::from(retries);
-                    if p.test_stop_after_first_upload {
-                        return Err(CloudError::Http(
-                            "test stop after first confirmed upload".into(),
-                        ));
-                    }
-                    stored.receipt.0
-                };
+                    continue;
+                }
+                let claim_header = ClaimHeader {
+                    batch_id: batch_id.0,
+                    object_type: claim.object_type,
+                    wire_len: claim.wire_len,
+                    wire_b3: claim.wire_b3,
+                    expires_at,
+                    mac: mac.0,
+                }
+                .encode();
+                pending.push(PendingUpload {
+                    claim,
+                    claim_header,
+                    claim_expires_at: expires_at,
+                });
+            }
+            // Receipts are stored one by one as uploads are confirmed, so a
+            // crash loses only those of the uploads in flight. Those objects
+            // are sent again on resume, and the edge answers an identical
+            // stored object with its receipt.
+            lanes.send(&pending, |confirmed| {
+                let claim = confirmed.claim;
+                p.store
+                    .put_publication_upload_receipt(p.pub_id, claim.object_id, confirmed.receipt)
+                    .map_err(|e| invalid(&e))?;
+                receipts.insert(claim.object_id, confirmed.receipt);
+                counts.transferred_objects += 1;
+                counts.transferred_bytes += claim.wire_len;
+                if let Some(activity) = p.activity {
+                    activity.uploaded(claim.object_id, claim.wire_len);
+                }
+                counts.object_upload_retries += u64::from(confirmed.retries);
+                if p.test_stop_after_first_upload {
+                    return Err(CloudError::Http(
+                        "test stop after first confirmed upload".into(),
+                    ));
+                }
+                Ok(())
+            })?;
+            // Lanes finish in any order; the declaration follows the claims.
+            for claim in batch {
+                let receipt = receipts
+                    .get(&claim.object_id)
+                    .ok_or_else(|| CloudError::Http("uploaded object has no receipt".into()))?;
                 uploads.push(Upload {
                     claim: claim.clone(),
                     batch_id: batch_id.0,
-                    receipt,
+                    receipt: *receipt,
                 });
             }
             p.store
