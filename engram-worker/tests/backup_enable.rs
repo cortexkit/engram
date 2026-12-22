@@ -417,28 +417,23 @@ fn attestation_only_does_not_resume_enrollment_during_purge() {
     );
 }
 
-#[test]
-fn attestation_only_expiring_after_r2_cannot_commit_wrapper_ownership() {
-    let Some(worker) = runtime() else { return };
-    let setup = Setup::new([0xb0; 16], 0x48);
+/// Holds a request at `stage`, after the edge admitted it, until its permission
+/// ends, and expects the account object to refuse it then.
+fn expires_at(worker: &WorkerHarness, setup: &Setup, stage: &str, request: RequestBuilder) {
     let pause = |armed| {
-        let mut body = json!({"op":"purge_pause", "stage":"wrapper_commit"});
+        let mut body = json!({"op":"purge_pause", "stage":stage});
         if let Some(armed) = armed {
             body["armed"] = Value::Bool(armed);
         }
-        control(&worker, setup.account, body)["entered"] == true
+        control(worker, setup.account, body)["entered"] == true
     };
     pause(Some(true));
     let issued = now_secs() - 294;
-    let att = setup.permission(issued, "expires-during-put");
-    let pending = setup.put(&worker).body(setup.wrapper.clone());
+    let att = setup.permission(issued, stage);
     std::thread::scope(|scope| {
-        let request = scope.spawn(move || sent(pending, &att));
+        let request = scope.spawn(move || sent(request, &att));
         while !pause(None) {
-            assert!(
-                now_secs() < issued + 300,
-                "request never reached the post-R2 pause"
-            );
+            assert!(now_secs() < issued + 300, "request never reached {stage}");
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         while now_secs() < issued + 300 {
@@ -451,10 +446,27 @@ fn attestation_only_expiring_after_r2_cannot_commit_wrapper_ownership() {
             Some("engram_enable_attestation_expired"),
         );
     });
+}
+
+#[test]
+fn a_permission_that_ends_after_the_edge_check_stores_nothing() {
+    let Some(worker) = runtime() else { return };
+    let setup = Setup::new([0xb0; 16], 0x48);
+    let copy = || setup.put(&worker).body(setup.wrapper.clone());
+    expires_at(&worker, &setup, "wrapper_commit", copy());
+    // The refused copy left no ownership, so the same one is stored anew.
     let fresh = setup.permission(now_secs(), "still-live");
-    check(
-        sent(setup.put(&worker).body(setup.wrapper.clone()), &fresh),
-        200,
-        Some("stored"),
-    );
+    check(sent(copy(), &fresh), 200, Some("stored"));
+
+    // A computer that finds itself not enrolled after the end of its permission
+    // starts over with new keys. A first record that landed later would lock it out.
+    let genesis = setup.post(&worker, 1_000_000_000);
+    expires_at(&worker, &setup, "genesis_commit", genesis);
+    // Another first record is admitted only while none is stored.
+    let other = Setup::new([0xb0; 16], 0x49);
+    let permission = other.permission(now_secs(), "started-over");
+    let copy = other.put(&worker).body(other.wrapper.clone());
+    check(sent(copy, &permission), 200, Some("stored"));
+    let genesis = other.post(&worker, 1_000_000_000);
+    check(sent(genesis, &permission), 200, None);
 }

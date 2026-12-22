@@ -156,6 +156,7 @@ pub struct EngramAccountDo {
     test_meter_refusals: Cell<u64>,
     test_meter_delay_ms: Cell<u64>,
     test_wrapper_commit_pause: TestPause,
+    test_genesis_commit_pause: TestPause,
     test_wrapper_put_pause: TestPause,
     test_wrapper_retirement_pause: TestPause,
     test_legacy_genesis_commit_pause: TestPause,
@@ -506,6 +507,7 @@ impl DurableObject for EngramAccountDo {
             test_meter_refusals: Cell::new(0),
             test_meter_delay_ms: Cell::new(0),
             test_wrapper_commit_pause: TestPause::default(),
+            test_genesis_commit_pause: TestPause::default(),
             test_wrapper_put_pause: TestPause::default(),
             test_wrapper_retirement_pause: TestPause::default(),
             test_legacy_genesis_commit_pause: TestPause::default(),
@@ -1125,6 +1127,7 @@ impl EngramAccountDo {
             Some("purge_pause") => {
                 let pause = match body["stage"].as_str() {
                     Some("wrapper_commit") => &self.test_wrapper_commit_pause,
+                    Some("genesis_commit") => &self.test_genesis_commit_pause,
                     Some("wrapper_put") => &self.test_wrapper_put_pause,
                     Some("wrapper_retirement") => &self.test_wrapper_retirement_pause,
                     Some("legacy_genesis_commit") => &self.test_legacy_genesis_commit_pause,

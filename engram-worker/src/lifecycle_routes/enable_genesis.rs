@@ -70,6 +70,9 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
     if !retired.is_empty() {
         crate::bootstrap_wrappers::arm(account_do).await?;
     }
+    if crate::test_hooks_enabled(&account_do.env) {
+        account_do.test_genesis_commit_pause.wait().await?;
+    }
     let retired_in_transaction = retired.clone();
     let wire = control_record.clone();
     let applied = account_do
