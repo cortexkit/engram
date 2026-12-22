@@ -365,7 +365,7 @@ fn startup_cleans_the_complete_folder_an_older_build_left() {
 }
 
 #[test]
-fn a_computer_without_cloud_backup_keeps_every_object() {
+fn a_computer_without_a_cloud_copy_keeps_every_object() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     enroll_local_only(&state);
@@ -382,6 +382,20 @@ fn a_computer_without_cloud_backup_keeps_every_object() {
     // Not even a row that claims a publication counts without an account.
     store.complete_publication(seq, 0, 0, 1, [1; 16]).unwrap();
     state.delete_uploaded_staging();
+    assert_eq!(files(&dir), complete);
+
+    // Nor does one of an account whose cloud copy was purged, also when the
+    // files were listed before the purge.
+    mark_cloud_enrollment(&state);
+    let data = complete
+        .iter()
+        .filter(|(_, bytes)| is_data(bytes))
+        .map(|(name, _)| dir.join(name))
+        .collect::<Vec<_>>();
+    let keystore = state.keystore.as_ref().unwrap();
+    keystore.mark_cloud_purged().unwrap();
+    state.delete_uploaded_staging();
+    state.delete_uploaded_batch(&dir, &data).unwrap();
     assert_eq!(files(&dir), complete);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
