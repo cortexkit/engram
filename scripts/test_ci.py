@@ -37,7 +37,7 @@ class CiTests(unittest.TestCase):
         for suite in {row["suite"] for row in rows}:
             with self.subTest(suite=suite):
                 jobs = [row for row in rows if row["suite"] == suite]
-                if suite in ("module-unit", "module-it"):
+                if suite in ("module-unit", "module-it", "module-targets"):
                     self.assertGreater(len(jobs), 1)
                     self.assertCountEqual([row["part"] for row in jobs],
                                           [f"{i}/{len(jobs)}" for i in range(1, len(jobs) + 1)])

@@ -19,7 +19,7 @@ esac
 if [ "$#" -gt 3 ]; then echo "$usage" >&2; exit 2; fi
 if [ -n "$part" ]; then
   case "$suite" in
-    module-unit|module-it) ;;
+    module-unit|module-it|module-targets) ;;
     *) echo "test parts are not supported for $suite" >&2; exit 2 ;;
   esac
   if ! [[ "$part" =~ ^[1-9][0-9]{0,8}/[1-9][0-9]{0,8}$ ]] || (( ${part%/*} > ${part#*/} )); then
@@ -251,9 +251,20 @@ case "$suite" in
   module-targets)
     # The daemon's integration targets outside `it`: archive wire samples,
     # backup wipe and publish. Each is its own test binary, so `module-it`
-    # never runs them.
-    cargo test -p engram-module --locked --test archive_contract_samples \
-      --test v3_backup_wipe --test v3_publish -- --test-threads=1
+    # never runs them. A part takes whole binaries, because the tests inside
+    # one share a local Worker.
+    binaries=(archive_contract_samples v3_backup_wipe v3_publish)
+    test_target=(test -p engram-module --locked)
+    for index in "${!binaries[@]}"; do
+      if [ -z "$part" ] || (( index % part_total == part_index )); then
+        test_target+=(--test "${binaries[index]}")
+      fi
+    done
+    if [ "${#test_target[@]}" -eq 4 ]; then
+      echo "empty test part $part for $suite (${#binaries[@]} test binaries)" >&2
+      exit 1
+    fi
+    cargo "${test_target[@]}" -- --test-threads=1
     ;;
   worker-unit)
     cargo test -p engram-worker --lib --test it --locked

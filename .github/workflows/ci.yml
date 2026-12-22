@@ -152,6 +152,10 @@ jobs:
             part: '8/8'
           - suite: module-targets
             runtime: 'true'
+            part: '1/2'
+          - suite: module-targets
+            runtime: 'true'
+            part: '2/2'
           # The worker `it` suite includes tests that start the real Worker
           # runtime (session, publish and index-piece routes), so it needs it.
           - suite: worker-unit

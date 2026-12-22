@@ -21,7 +21,7 @@ On every branch push and pull request:
 - Parallel native Clippy (all workspace targets) and wasm build/Clippy.
 - Parallel tests: core (including database and integration tests), store,
   module units except `tests::fold_scale_worker::` (8 parts), the complete
-  `module-it` suite (8 parts), other module integration targets, Worker native
+  `module-it` suite (8 parts), other module integration targets (2 parts), Worker native
   units/integration, real-Worker smoke, and the Worker harness.
 - The module unit jobs also check that `ck-engram --version` prints the expected
   version with an optional Git commit suffix.
@@ -30,8 +30,9 @@ On every branch push and pull request:
 `store`, `module-unit`, `module-it`, `module-targets`, `worker-unit`, `worker-real`,
 and `harness`. To run one CI part, use `bash scripts/ci-tests.sh module-unit 2/8`
 or `bash scripts/ci-tests.sh module-it 2/8`. Parts use the binary's filtered test
-list and take turns picking from the sorted names. Without a part, the script
-runs the whole selected slice. Module integration tests still run one at a time
+list and take turns picking from the sorted names; `module-targets` deals out its
+three test binaries instead. Without a part, the script runs the whole selected
+slice. Module integration tests still run one at a time
 within each job. Worker smoke checks required-runtime refusal, missing-upload
 admission and device signatures, using `--exact` selection. Runtime skipping
 stays disabled.
@@ -89,40 +90,22 @@ not build it. Build it first on a fresh target directory:
 
 ## Measurements
 
-Job durations on GitHub's `ubuntu-24.04` runners on 22 December 2026, comparing
-the [unsplit baseline](https://github.com/cortexkit/engram/actions/runs/51063032222)
-with the [first split run](https://github.com/cortexkit/engram/actions/runs/51086575363)
-and a [second split run on a later revision](https://github.com/cortexkit/engram/actions/runs/51090565198).
-Preflight runs first; compilation and test jobs run side by side. Times are `m:ss`.
-These CI runs used a 55-case integration selection: they omitted launch-nonce
-E2E tests and ran only four of the cloud and skeleton E2E cases.
+Minutes per job on GitHub's `ubuntu-24.04` runners on 22 December 2026, from the
+last run before the suites were split
+([51063032222](https://github.com/cortexkit/engram/actions/runs/51063032222))
+and a green run with parts
+([51107391482](https://github.com/cortexkit/engram/actions/runs/51107391482)).
+The jobs run side by side after the preflight, so the longest one decides when CI
+is done: 60 minutes before, 24 with parts.
 
-| Job | Unsplit baseline | First split run | Second split run |
-| --- | ---: | ---: | ---: |
-| preflight, both lint jobs, store | 0:40–1:54 | 0:44–1:41 | 0:49–1:39 |
-| core, harness, worker-real | 7:01–9:38 | 4:25–6:36 | 4:06–7:40 |
-| worker-unit | 11:03 | 6:38 | 8:21 |
-| module-targets | 18:27 | 16:24 | 21:27 |
-| module-it | 34:03 | 9:10–11:36 | 10:18–11:32 |
-| module-unit | 58:05 | 9:22–13:44 | 7:52–13:54 |
+| Job | One job | In parts |
+| --- | ---: | ---: |
+| preflight, both lint jobs, store | 1 to 2 | |
+| core, harness, worker-real | 7 to 10 | |
+| worker-unit | 9 to 11 | |
+| module-targets | 18 to 22 | 2 parts, not measured yet |
+| module-it | 34 for half of the tests, 64 for all | 9 to 17 (8 parts, all tests) |
+| module-unit | 58 | 8 to 15 (8 parts) |
 
-The first split run finished green in 18:12; the baseline took 59:43 and failed
-in `module-targets`. The second split run gave its answer in 23:15, with two red
-unit parts. `module-targets` was the last job in both split runs. In the first
-split run its three executables built in 1:50 total and then ran for 0:47, 6:23,
-and 6:00, serially.
-
-On the slowest unit part the test executable built in 1:18 and ran for 7:26.
-On the slowest integration part it built in 0:49 and ran for 7:39. Listing and
-running the selected tests reused the same build.
-
-The [complete unsplit integration job](https://github.com/cortexkit/engram/actions/runs/51088311862/job/157751321498)
-took 63:40. The executable built in 0:47 and ran for 61:24 (113 passed, 4 ignored).
-The longest interval between test verdicts was 3:05. Applying the same
-round-robin rule to those serial timings puts test time at 13:06–17:50 with
-four parts or 4:56–9:21 with eight. The slowest integration part in the first
-split run took 3:55 before it started executing tests. To account for Worker
-startup on each runner, also allow 2:16, the full duration of the first test
-that started the local Worker in the unsplit run. With both allowances, the
-slowest of eight parts projects to about 15:32. These are projections, not yet
-measured times for the complete split suite.
+A part spends about four minutes on its build and setup before the first test
+runs, so many more parts would not make CI much faster.

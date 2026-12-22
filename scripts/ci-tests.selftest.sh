@@ -15,9 +15,10 @@ case "$1" in
   test) shift ;;
   *) exit 99 ;;
 esac
+targets=()
 while [ "$1" != -- ]; do
   case "$1" in
-    --bin|--test) target="$2"; shift ;;
+    --bin|--test) target="$2"; targets+=("$2"); shift ;;
   esac
   shift
 done
@@ -35,6 +36,14 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+case "$target" in
+  archive_contract_samples|v3_*)
+    if [ "$serial" != yes ]; then echo 'integration tests must run serially' >&2; exit 99; fi
+    printf 'ran %s\n' "${targets[@]}"
+    exit 0
+    ;;
+esac
 
 names=(common::third common::first common::first_longer common::second)
 case "$target" in
@@ -122,10 +131,14 @@ check_parts module-unit full 6
 WINDIR='C:\\Windows' check_parts module-unit fast 4
 check_parts module-it fast 11
 check_parts module-it full 11
+check_parts module-targets fast 3
+check_parts module-targets full 3
 
-if output="$(EXPECT_EXACT=yes run_ci module-it 99/99 2>&1)" ||
-   [[ "$output" != *'empty test part 99/99 for module-it'* || "$output" == *'ran '* ]]; then
-  printf 'self-test FAILED: an empty part must fail without executing tests\n%s\n' "$output" >&2
-  exit 1
-fi
-echo 'self-test passed: empty part rejected'
+for suite in module-it module-targets; do
+  if output="$(EXPECT_EXACT=yes run_ci "$suite" 99/99 2>&1)" ||
+     [[ "$output" != *"empty test part 99/99 for $suite"* || "$output" == *'ran '* ]]; then
+    printf 'self-test FAILED: an empty part must fail without executing tests\n%s\n' "$output" >&2
+    exit 1
+  fi
+done
+echo 'self-test passed: empty parts rejected'

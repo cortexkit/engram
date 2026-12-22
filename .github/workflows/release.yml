@@ -81,7 +81,7 @@ jobs:
                 "tests (module-it, true, 3/8)", "tests (module-it, true, 4/8)",
                 "tests (module-it, true, 5/8)", "tests (module-it, true, 6/8)",
                 "tests (module-it, true, 7/8)", "tests (module-it, true, 8/8)",
-                "tests (module-targets, true)",
+                "tests (module-targets, true, 1/2)", "tests (module-targets, true, 2/2)",
                 "tests (module-unit, true, 1/8)", "tests (module-unit, true, 2/8)",
                 "tests (module-unit, true, 3/8)", "tests (module-unit, true, 4/8)",
                 "tests (module-unit, true, 5/8)", "tests (module-unit, true, 6/8)",
