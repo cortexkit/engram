@@ -12,7 +12,6 @@ because the notices also cover the libraries that Zig puts into it.
 """
 
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -52,30 +51,6 @@ def fetch_step(directory):
     return directory / STEP
 
 
-def in_tagged_release():
-    if os.environ.get("GITHUB_REF_TYPE") == "tag" or os.environ.get("GITHUB_EVENT_NAME") == "push":
-        return True
-    tags = subprocess.run(["git", "-C", str(ROOT), "tag", "--points-at", "HEAD", "--list", "v*"],
-                          capture_output=True, text=True, check=False)
-    return bool(tags.stdout.strip())
-
-
-def accept_own_crates(step):
-    """Let the step read engram's own crates although they have no license yet.
-
-    They declare `UNLICENSED`, which isn't a license name the step knows, so it
-    stops on them although it never lists a program's own crates. Naming an
-    accepted license for them here changes nothing in the text it writes.
-    """
-    lines = []
-    for crate in ("engram-core", "engram-module", "engram-store"):
-        digest = hashlib.sha256((ROOT / crate / "Cargo.toml").read_bytes()).hexdigest()
-        lines.append(f'\n[{crate}.clarify]\nlicense = "MIT"\n'
-                     f'[[{crate}.clarify.files]]\npath = "Cargo.toml"\nchecksum = "{digest}"\n')
-    with (step / "about.toml").open("a", encoding="utf-8") as policy:
-        policy.write("".join(lines))
-
-
 def step_target(target):
     """The step's arguments for a Rust target. Linux programs are linked by Zig against glibc 2.28."""
     if target.endswith("-linux-gnu"):
@@ -90,14 +65,8 @@ def from_root(path):
 
 
 def run(args):
-    if args.rehearsal_unlicensed:
-        if in_tagged_release():
-            raise NoticesError("--rehearsal-unlicensed is refused in a tagged release")
-        print("REHEARSAL ONLY: engram's own crates may have no license yet. Do not publish this archive.", file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix="engram-notices-", ignore_cleanup_errors=True) as scratch:
         step = fetch_step(Path(scratch))
-        if args.rehearsal_unlicensed:
-            accept_own_crates(step)
         command = [sys.executable, "-B", str(step / "notices.py"), args.mode,
                    "--manifest-paths", "engram-module/Cargo.toml", *step_target(args.target),
                    "--program-name", "Backup and Restore"]
@@ -118,8 +87,6 @@ def main():
             sub.add_argument("--output", required=True, type=Path)
         else:
             sub.add_argument("--archive", required=True, type=Path)
-        sub.add_argument("--rehearsal-unlicensed", action="store_true",
-                         help="go on although engram's own crates have no license; refused in a tagged release")
     args = parser.parse_args()
     try:
         run(args)

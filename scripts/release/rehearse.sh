@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 # Build and verify release archives by hand, without publishing anything.
 #
-#   scripts/release/rehearse.sh [--rehearsal-unlicensed] [--programs <dir>] <output-dir> <target>...
+#   scripts/release/rehearse.sh [--programs <dir>] <output-dir> <target>...
 #
 # Targets: darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64. Run it
 # from a clean commit on macOS, on Linux x64 or arm64, or in Git Bash on
 # Windows, for targets of that system. It runs the same scripts, in the same
 # order, as .github/workflows/release.yml. macOS archives get an ad hoc
 # signature, because the Developer ID certificate exists only on GitHub.
-#
-# --rehearsal-unlicensed goes on although engram's own crates have no license
-# yet; see third_party_notices.py.
 #
 # --programs packages <dir>/<target>/ck-engram[.exe] instead of building it. Use
 # it when release-build.sh ran on a computer without network access, where the
@@ -25,17 +22,15 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     exit 1
 fi
 
-notices_flags=()
 programs=''
 while [[ "${1:-}" == --* ]]; do
     case "$1" in
-        --rehearsal-unlicensed) notices_flags=(--rehearsal-unlicensed) ;;
         --programs) programs=${2:?--programs needs a folder}; shift ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
 done
-output=${1:?usage: $0 [--rehearsal-unlicensed] [--programs <dir>] <output-dir> <target>...}
+output=${1:?usage: $0 [--programs <dir>] <output-dir> <target>...}
 shift
 (($# > 0)) || { echo 'name at least one target' >&2; exit 1; }
 mkdir -p "$output"
@@ -90,7 +85,7 @@ for target in "$@"; do
         fi
         notices=target/THIRD-PARTY-NOTICES.md
         "$python" scripts/release/third_party_notices.py generate --target "$rust_target" \
-            --output "$notices" ${notices_flags[@]+"${notices_flags[@]}"}
+            --output "$notices"
         verify_flags=()
         if [[ "$target" == darwin-* ]]; then
             bash scripts/release/macos-sign-notarize.sh --ad-hoc "$release_dir" "$output" "$target" "$notices"
@@ -101,7 +96,7 @@ for target in "$@"; do
         "$python" scripts/release/assets.py verify-target "$output" "$target" "$version" "$revision" \
             ${verify_flags[@]+"${verify_flags[@]}"}
         "$python" scripts/release/third_party_notices.py check --target "$rust_target" \
-            --archive "$output/ck-engram-$target.zip" ${notices_flags[@]+"${notices_flags[@]}"}
+            --archive "$output/ck-engram-$target.zip"
     )
 done
 

@@ -414,21 +414,11 @@ class NoticesTest(ScratchRepository):
 
     def setUp(self):
         super().setUp()
-        for crate in ("engram-core", "engram-module", "engram-store"):
-            (self.root / crate).mkdir()
-            (self.root / crate / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
-        self.commit("crates")
         self.commons = self.base / "commons"
         step = self.commons / notices.STEP
         step.mkdir(parents=True)
-        (step / "about.toml").write_text("accepted = []\n", encoding="utf-8")
-        # Like the real step, it stops on engram's own crates unless their license is clarified.
         (step / "notices.py").write_text(
             "import pathlib, sys\n"
-            "policy = (pathlib.Path(__file__).parent / 'about.toml').read_text()\n"
-            "for crate in ('engram-core', 'engram-module', 'engram-store'):\n"
-            "    if 'UNLICENSED' in pathlib.Path(crate, 'Cargo.toml').read_text() and f'[{crate}.clarify]' not in policy:\n"
-            "        sys.exit(f'{crate}: UNLICENSED')\n"
             "pathlib.Path(sys.argv[sys.argv.index('--output') + 1]).write_text(' '.join(sys.argv[1:]))\n",
             encoding="utf-8")
         for command in (["init", "--quiet"], ["add", "--all"], ["commit", "--quiet", "--message", "step"]):
@@ -466,26 +456,6 @@ class NoticesTest(ScratchRepository):
         self.assertEqual(code, 1)
         self.assertFalse(self.output.exists())
 
-    def test_unlicensed_crates_need_the_rehearsal_switch(self):
-        (self.root / "engram-core/Cargo.toml").write_text('license = "UNLICENSED"\n', encoding="utf-8")
-        self.assertEqual(self.generate()[0], 1)
-        self.assertFalse(self.output.exists())
-        code, message = self.generate("--rehearsal-unlicensed")
-        self.assertEqual(code, 0, message)
-        self.assertIn("REHEARSAL ONLY", message)
-
-    def test_the_rehearsal_switch_is_refused_in_a_tagged_release(self):
-        for env in ({"GITHUB_REF_TYPE": "tag"}, {"GITHUB_EVENT_NAME": "push"}):
-            with self.subTest(env=env):
-                code, message = self.generate("--rehearsal-unlicensed", **env)
-                self.assertEqual(code, 1)
-                self.assertIn("refused in a tagged release", message)
-        self.git("tag", f"v{VERSION}")
-        code, message = self.generate("--rehearsal-unlicensed")
-        self.assertEqual(code, 1)
-        self.assertIn("refused in a tagged release", message)
-        self.assertFalse(self.output.exists())
-
 
 class WorkflowTest(ScratchRepository):
     """Run the workflow's own tag checks, and compare it with the scripts and CI."""
@@ -514,14 +484,12 @@ class WorkflowTest(ScratchRepository):
         rows = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
         self.assertEqual([row["target"] for row in rows], list(assets.TARGETS))
 
-    def test_only_a_tag_publishes_and_only_a_manual_run_may_be_unlicensed(self):
+    def test_only_a_tag_publishes(self):
         jobs = self.workflow["jobs"]
         self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
         self.assertEqual(jobs["publish"]["needs"], ["verify", "assemble"])
         self.assertEqual(self.workflow["env"]["ENGRAM_REQUIRES_CORE"], "")
         self.assertNotIn("--ad-hoc", self.text)
-        switch = "${{ github.event_name == 'workflow_dispatch' && '--rehearsal-unlicensed' || '' }}"
-        self.assertEqual(self.text.count("--rehearsal-unlicensed"), self.text.count(switch))
 
     def test_the_tag_must_equal_the_crate_version(self):
         executable(self.tools / "cargo", f"""echo '{json.dumps({"packages": [
