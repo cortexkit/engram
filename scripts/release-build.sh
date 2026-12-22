@@ -68,19 +68,21 @@ remap . /engram
 remap "$target_dir" /target
 
 # aws-lc-sys renames its own C source paths everywhere except on Windows, where
-# they would name the build user. The crate passes its sources to the compiler as
-# short (8.3) paths, so the short form of Cargo's home is what must go. x64 uses
-# Microsoft's compiler, which cuts a prefix off with -d1trimfile; ARM64 uses
-# clang-cl, which knows Clang's option.
+# they would name the build user. The crate passes short (8.3) paths to the
+# compiler, and files that those include appear under their long path, so both
+# forms of Cargo's home must go. x64 uses Microsoft's compiler, where -d1trimfile
+# cuts a prefix off; ARM64 uses clang-cl, which knows Clang's option.
 if [[ "$binary" == *.exe ]]; then
     cargo_home=${CARGO_HOME:-$HOME/.cargo}
+    long=$(cygpath -w "$cargo_home")
+    short=$(cygpath -d "$cargo_home")
+    # The crate splits the value at spaces.
+    [[ "$long" != *' '* ]] || die "Cargo's home folder must not have a space in its name"
     if [[ "$rust_target" == aarch64-* ]]; then
-        AWS_LC_SYS_CFLAGS="-clang:-fmacro-prefix-map=$(cygpath -m "$cargo_home")=/cargo"
-        AWS_LC_SYS_CFLAGS+=" -clang:-fmacro-prefix-map=$(cygpath -d "$cargo_home" | tr '\\' /)=/cargo"
+        AWS_LC_SYS_CFLAGS="-clang:-fmacro-prefix-map=${long//\\//}=/cargo -clang:-fmacro-prefix-map=${short//\\//}=/cargo"
     else
-        AWS_LC_SYS_CFLAGS="-d1trimfile:$(cygpath -d "$cargo_home")"
+        AWS_LC_SYS_CFLAGS="-d1trimfile:$long -d1trimfile:$short"
     fi
-    [[ "$(cygpath -w "$cargo_home")" != *' '* ]] || die "Cargo's home folder must not have a space in its name"
     # Git Bash would otherwise rewrite the paths in the value.
     export AWS_LC_SYS_CFLAGS MSYS2_ENV_CONV_EXCL=AWS_LC_SYS_CFLAGS
 fi
