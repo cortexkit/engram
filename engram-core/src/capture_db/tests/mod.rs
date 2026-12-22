@@ -23,74 +23,47 @@ fn tempdir(label: &str) -> std::path::PathBuf {
     d
 }
 
+/// The spool is written while the owner's database is held open. Leaving a
+/// hole for every gap between scattered pages costs one flush and one seek per
+/// gap, which on macOS is most of the copy. The file therefore holds the
+/// copied pages and nothing else, in the ascending order sealing reads them.
 #[test]
-fn sparse_spool_retains_read_ahead_and_page_bytes() {
-    struct CountedFile {
-        file: fs::File,
-        bytes: usize,
-        reads: usize,
-    }
-    impl Read for CountedFile {
-        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-            let len = self.file.read(bytes)?;
-            self.bytes += len;
-            self.reads += 1;
-            Ok(len)
-        }
-    }
-    impl Seek for CountedFile {
-        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            self.file.seek(pos)
-        }
-    }
+fn scattered_pages_are_spooled_without_holes_in_page_order() {
+    let dir = tempdir("dense-spool");
+    let db = dir.join("live.db");
+    let connection = make_page_db(&db, 4_000);
+    let pages = dbpage_pages(&connection);
+    // Short gaps, gaps longer than the write buffer, neighbours and the last
+    // page. Page 31 is backed up as zeros, so its bytes are not copied.
+    let last = pages.len() as u32 - 1;
+    let selected = BTreeSet::from([0u32, 1, 3, 7, 8, 31, 127, 511, 800, last]);
+    let overrides = PageOverrides::free_leaves(&BTreeSet::from([31]), 4096);
+    let copied: Vec<u8> = selected
+        .iter()
+        .filter(|&&index| index != 31)
+        .flat_map(|&index| pages[index as usize].iter().copied())
+        .collect();
 
-    let dir = tempdir("sparse-read-ahead");
+    let mut source = open_page_source(&db).unwrap();
+    let transaction = source.transaction().unwrap();
     let path = dir.join("pages");
-    let page_size = 4096;
-    let capacity = 1024 * 1024;
-    // Holes stand for unselected pages. Both short and beyond-buffer gaps
-    // occur, and the second pass also checks backward and contiguous moves.
-    let selected = [1u64, 3, 7, 8, 31, 127, 257, 261, 511, 800];
-    let mut file = fs::File::create(&path).unwrap();
-    file.set_len(1024 * page_size).unwrap();
-    for index in selected {
-        file.seek(SeekFrom::Start(index * page_size)).unwrap();
-        file.write_all(&vec![index as u8; page_size as usize])
-            .unwrap();
-    }
-    drop(file);
-    let mut reader = std::io::BufReader::with_capacity(
-        capacity,
-        CountedFile {
-            file: fs::File::open(&path).unwrap(),
-            bytes: 0,
-            reads: 0,
-        },
-    );
-    let mut next = u64::MAX;
-    let mut page = vec![0; page_size as usize];
-    for index in selected {
-        let offset = index * page_size;
-        seek_spooled_page(&mut reader, offset, next).unwrap();
-        reader.read_exact(&mut page).unwrap();
-        next = offset + page_size;
-        assert_eq!(page, vec![index as u8; page_size as usize]);
-    }
-    assert!(reader.get_ref().bytes <= 4 * capacity);
-    assert!(reader.get_ref().reads <= 4);
-    for index in [7, 8, 1, 800] {
-        let offset = index * page_size;
-        seek_spooled_page(&mut reader, offset, next).unwrap();
-        reader.read_exact(&mut page).unwrap();
-        next = offset + page_size;
-        assert_eq!(page, vec![index as u8; page_size as usize]);
-    }
-    seek_spooled_page(&mut reader, 1024 * page_size, next).unwrap();
+    let mut spool = spool_page_ranges(&transaction, &path, &selected, 4096, &overrides).unwrap();
     assert_eq!(
-        reader.read_exact(&mut page).unwrap_err().kind(),
-        std::io::ErrorKind::UnexpectedEof
+        fs::metadata(&path).unwrap().len(),
+        copied.len() as u64,
+        "the spool holds only the copied pages"
     );
-    drop(reader);
+    let mut read = Vec::new();
+    spool.read_to_end(&mut read).unwrap();
+    assert!(
+        read == copied,
+        "the spool reads back in ascending page order"
+    );
+
+    drop(spool);
+    drop(transaction);
+    drop(source);
+    drop(connection);
     fs::remove_dir_all(dir).unwrap();
 }
 

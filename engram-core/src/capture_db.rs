@@ -3349,8 +3349,13 @@ fn contiguous_ranges(pages: &BTreeSet<u32>) -> usize {
 }
 
 /// Copy the selected pages that are read from the snapshot while the same
-/// read transaction is held. Sparse logical offsets let sealing read by page
-/// index without a second offset map.
+/// read transaction is held, and return the copy positioned at its start.
+///
+/// The pages are written one after another in ascending page order. Sealing
+/// visits pages in that order and reads every copied page exactly once, so it
+/// needs no offsets. Writing each page at its offset in the database instead
+/// would leave a hole for every gap, and each hole costs a flush and a seek
+/// while the owner's database is held open.
 ///
 /// A selected page in `overrides` (a free leaf, or a page of a masked image)
 /// is neither read nor spooled: sealing takes its bytes from `overrides`,
@@ -3369,7 +3374,6 @@ fn spool_page_ranges(
         .write(true)
         .open(path)?;
     let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
-    let mut next_offset = 0;
     #[cfg(test)]
     let mut spooled = 0usize;
     // sqlite_dbpage seeks only for pgno equality. A BETWEEN query scans the
@@ -3398,12 +3402,13 @@ fn spool_page_ranges(
                 .get_ref(1)
                 .and_then(|v| v.as_blob().map_err(Into::into))
                 .map_err(|e| DbCaptureError::PageSweep(format!("read copy page bytes: {e}")))?;
-            let offset = u64::from(index) * page_size as u64;
-            if offset != next_offset {
-                file.seek(SeekFrom::Start(offset))?;
+            if page.len() != page_size {
+                return Err(DbCaptureError::PageSweep(format!(
+                    "dbpage copy of page {expected_page} has {} bytes, expected {page_size}",
+                    page.len()
+                )));
             }
             file.write_all(page)?;
-            next_offset = offset + page_size as u64;
             #[cfg(test)]
             {
                 spooled += 1;
@@ -3417,30 +3422,9 @@ fn spool_page_ranges(
         contiguous_ranges(selected),
         spooled,
     ));
-    file.flush()?;
-    Ok(std::io::BufReader::with_capacity(
-        1024 * 1024,
-        file.into_inner().map_err(|e| e.into_error())?,
-    ))
-}
-
-fn seek_spooled_page<R: Read + Seek>(
-    reader: &mut std::io::BufReader<R>,
-    file_offset: u64,
-    next_read_offset: u64,
-) -> std::io::Result<()> {
-    if file_offset == next_read_offset {
-        return Ok(());
-    }
-    // Keep read-ahead across forward gaps, including skipped duplicate or
-    // overridden pages. The first read and backward moves use absolute seeks.
-    match file_offset
-        .checked_sub(next_read_offset)
-        .and_then(|delta| i64::try_from(delta).ok())
-    {
-        Some(delta) => reader.seek_relative(delta),
-        None => reader.seek(SeekFrom::Start(file_offset)).map(|_| ()),
-    }
+    let mut file = file.into_inner().map_err(|e| e.into_error())?;
+    file.rewind()?;
+    Ok(std::io::BufReader::with_capacity(1024 * 1024, file))
 }
 
 /// A slot this capture already wrote for a digest: in a sealed slab, or at an
@@ -3811,7 +3795,6 @@ impl Staging<'_> {
             let mut current_slab_rows: Vec<(u32, u16, [u8; 32])> = Vec::new();
 
             let mut reused_slabs_set = BTreeSet::new();
-            let mut next_read_offset = u64::MAX;
             for idx in 0..page_count as u32 {
                 let digest = page_digests[idx as usize];
                 let own_slot = if dirty_indices.contains(&idx) {
@@ -3876,11 +3859,11 @@ impl Staging<'_> {
                 match overrides.get(idx) {
                     Some((bytes, _)) => current_slab_bytes.extend_from_slice(bytes),
                     None => {
-                        let file_offset = idx as u64 * page_size as u64;
-                        seek_spooled_page(&mut copied_pages, file_offset, next_read_offset)?;
+                        // The next copied page is this one: both run through the
+                        // representatives in ascending order. The digest check
+                        // below refuses the page if that ever stops being true.
                         current_slab_bytes.resize(start + page_size, 0);
                         copied_pages.read_exact(&mut current_slab_bytes[start..])?;
-                        next_read_offset = file_offset + page_size as u64;
                     }
                 }
                 if current_slab_bytes.len() != start + page_size
