@@ -328,10 +328,7 @@ fn verified_copy(
             RestoreError::ObjectReadUnavailable(error) => {
                 crate::restore_runtime::object_read_refusal(&error, "bring file")
             }
-            error => (
-                "restore_failed".into(),
-                format!("restore {}: {error:?}", item.path),
-            ),
+            error => ("restore_failed".into(), format!("restore: {error:?}")),
         })?;
     target::set_mode(dir, name, &file, item.mode).map_err(io_error)?;
     file.sync_all().map_err(io_error)
@@ -415,9 +412,16 @@ pub(super) fn run(
             report.push("skipped", path, None);
             continue;
         }
+        // Whatever stops here, the person needs to know at which file.
+        let at_file = |(code, message): Error| (code, format!("{path}: {message}"));
         let (parent, name) = target::split(path);
-        let dir = root.parent(parent, false).map_err(unsafe_path)?;
-        let current = target::read(dir.as_ref(), name).map_err(io_error)?;
+        let dir = root
+            .parent(parent, false)
+            .map_err(unsafe_path)
+            .map_err(at_file)?;
+        let current = target::read(dir.as_ref(), name)
+            .map_err(io_error)
+            .map_err(at_file)?;
         let baseline = baselines.entry(path.clone()).or_default();
         let decision = decide(
             item.digest,
@@ -446,7 +450,8 @@ pub(super) fn run(
                         Ok(_) => None,
                         Err(error) => Some(Err(io_error(error))),
                     })
-                    .expect("there are always more suffixes")?;
+                    .expect("there are always more suffixes")
+                    .map_err(at_file)?;
                 ("conflicts", Some(copy))
             }
             Decision::New | Decision::Update | Decision::Conflict => {
@@ -454,7 +459,8 @@ pub(super) fn run(
                     Some(dir) => dir,
                     None => root
                         .parent(parent, true)
-                        .map_err(unsafe_path)?
+                        .map_err(unsafe_path)
+                        .map_err(at_file)?
                         .expect("created parent"),
                 };
                 install(
@@ -466,7 +472,8 @@ pub(super) fn run(
                     item,
                     &mut reader,
                     source,
-                )?
+                )
+                .map_err(at_file)?
             }
         };
         if let Some(copy) = &copy {
@@ -970,6 +977,90 @@ mod tests {
         assert_eq!(report["conflictsCount"], 1);
         assert_eq!(f.get("a"), "late edit");
         assert_eq!(f.get("a.from-Other PC"), "incoming");
+    }
+
+    #[test]
+    fn project_files_replaces_a_read_only_file_and_keeps_it_read_only() {
+        let f = Fixture::new();
+        f.bring(&[("a", "v1"), ("b", "v1")]);
+        let a = f.target.join("a");
+        let mark = |read_only| {
+            let mut permissions = fs::metadata(&a).unwrap().permissions();
+            permissions.set_readonly(read_only);
+            fs::set_permissions(&a, permissions).unwrap();
+        };
+        mark(true);
+        let second = f.bring(&[("a", "v2"), ("b", "v2")]);
+        assert_eq!(second["updated"], json!(["a", "b"]));
+        assert_eq!((f.get("a"), f.get("b")), ("v2".into(), "v2".into()));
+        assert!(fs::metadata(&a).unwrap().permissions().readonly());
+        #[cfg(windows)]
+        mark(false);
+    }
+
+    /// Another program has the file open and lets nobody replace it.
+    #[cfg(windows)]
+    #[test]
+    fn project_files_names_a_file_it_cannot_replace_and_keeps_its_read_only_mark() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let f = Fixture::new();
+        fs::create_dir(f.target.join("src")).unwrap();
+        f.bring(&[("src/a", "v1")]);
+        let a = f.target.join("src").join("a");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&a)
+            .unwrap();
+        let writable = fs::metadata(&a).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&a, read_only).unwrap();
+        let error = f
+            .merge(&[("src/a", "v2")], true, None, json!({}))
+            .unwrap_err();
+        assert_eq!(error.0, "restore_failed");
+        assert!(error.1.starts_with("src/a: "), "{}", error.1);
+        assert!(fs::metadata(&a).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&a).unwrap(), b"v1");
+        assert_eq!(fs::read_dir(f.target.join("src")).unwrap().count(), 1);
+
+        drop(held);
+        let second = f.bring(&[("src/a", "v2")]);
+        assert_eq!(second["updated"], json!(["src/a"]));
+        fs::set_permissions(&a, writable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_files_names_the_file_a_bring_or_a_preview_stops_at() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        f.bring(&[("a", "v1"), ("src/b", "v1")]);
+        let mode = |path: &str, mode| {
+            fs::set_permissions(f.target.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let stops = |bring, code| {
+            let error = f
+                .merge(&[("a", "v2"), ("src/b", "v2")], bring, None, json!({}))
+                .unwrap_err();
+            assert_eq!(error.0, code);
+            assert!(error.1.starts_with("src/b: "), "{}", error.1);
+        };
+        // No new file can be created beside it.
+        mode("src", 0o500);
+        stops(true, "restore_failed");
+        // It can't even be looked at.
+        mode("src", 0o700);
+        mode("src/b", 0o000);
+        stops(false, "restore_failed");
+        stops(true, "restore_failed");
+        mode("src/b", 0o600);
+        mode("src", 0o000);
+        stops(true, "restore_target_unsafe");
+        mode("src", 0o700);
+        assert_eq!(f.get("a"), "v2");
     }
 
     #[cfg(unix)]

@@ -886,7 +886,10 @@ last brought from this same computer. An existing copy is eligible for
 replacement only if an earlier bring recorded it and its bytes are unchanged. If a crash
 completed a copy's rename but not its record, the next bring leaves that copy
 alone and may add another at the next suffix. Source removals never delete
-local files. Preview does not modify files or take a restore pin. Preview also
+local files. If either stops at a file, the message starts with that file's
+relative path. Files before it are brought and recorded, so the next bring goes
+on from there. A file marked read-only here is replaced and stays read-only.
+Preview does not modify files or take a restore pin. Preview also
 accepts `list` (any category except `unchanged`), `after` (a relative path), and
 `limit` (1–100). This returns `generation`, just the named list in path order
 after `after`, and `next` (the last returned path if more remain, otherwise

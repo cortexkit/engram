@@ -68,6 +68,12 @@ impl Root {
     }
 }
 
+fn set_read_only(path: &Path, read_only: bool) -> io::Result<()> {
+    let mut permissions = fs::symlink_metadata(path)?.permissions();
+    permissions.set_readonly(read_only);
+    fs::set_permissions(path, permissions)
+}
+
 impl Directory {
     pub(in super::super) fn read(&self, name: &str) -> io::Result<Local> {
         let path = self.path.join(name);
@@ -91,8 +97,33 @@ impl Directory {
             .open(self.path.join(name))
     }
 
+    /// Windows refuses to replace a file marked read-only, so the mark is
+    /// taken off for the replacement. The new file gets it before it takes the
+    /// name, and the old one gets it back if it stays.
     pub(super) fn rename(&self, temp: &str, name: &str) -> io::Result<()> {
-        fs::rename(self.path.join(temp), self.path.join(name))
+        let (temp, target) = (self.path.join(temp), self.path.join(name));
+        let read_only = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata.is_file() && metadata.permissions().readonly(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if !read_only {
+            return fs::rename(&temp, &target);
+        }
+        let replaced = set_read_only(&temp, true)
+            .and_then(|()| set_read_only(&target, false))
+            .and_then(|()| fs::rename(&temp, &target));
+        if replaced.is_err() {
+            // A read-only temporary file couldn't be deleted either.
+            let _ = set_read_only(&temp, false);
+            if let Err(error) = set_read_only(&target, true) {
+                eprintln!(
+                    "engram: could not mark {} read-only again: {error}",
+                    target.display()
+                );
+            }
+        }
+        replaced
     }
 
     pub(super) fn remove(&self, name: &str) -> io::Result<()> {
