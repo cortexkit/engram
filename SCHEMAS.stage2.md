@@ -449,11 +449,12 @@ After vault-key recovery, `ck auth recover` calls `restore.run` with
 `privateTarget:true`, `targetRoot` and `paths` selecting the vault's entries.
 The caller supplies an existing empty directory outside the vault's data root.
 It must be owned by the daemon user, have mode exactly 0700, and not be a symlink.
+On Windows, it must instead have a protected access list that admits only its
+owner, and not be a reparse point.
 Engram pins the directory by descriptor and verifies all selected files before
 reporting success. `dryRun:true` previews without writing the target and does
 not ask for confirmation. An unsafe target refuses `restore_target_unsafe`;
-an unfinished recovery rekey refuses `restore_recovery_pending`. Windows
-does not support private targets and refuses `unsupported`.
+an unfinished recovery rekey refuses `restore_recovery_pending`.
 
 A successful `restore.run` reply lists the committed entry IDs in `restored`.
 If undo retirement fails after a commit, the entry is still in `restored` and
