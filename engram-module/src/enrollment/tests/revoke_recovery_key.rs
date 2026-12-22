@@ -328,6 +328,224 @@ fn an_unrecorded_renewal_is_settled_before_a_key_is_called_outdated() {
     a.clear();
 }
 
+#[test]
+fn a_pending_removal_finishes_after_the_recovery_key_changed() {
+    let _kdf = kdf();
+    let a = Account::interrupted_removal();
+    let journal = a.journal().unwrap();
+    let wal = a.store().rotation_wal().unwrap().unwrap();
+    let state_file = std::fs::read(a.path.join("keystore.json")).unwrap();
+    a.cloud.state.lock().unwrap().requests.clear();
+    let params = a.params(&a.victim);
+
+    let old_question = with_vault(1, || prepare_call(&a.state, REVOKE_OP, &params)).unwrap();
+    assert!(!old_question.summary.unwrap().contains("changed since"));
+    let question = with_vault(2, || prepare_call(&a.state, REVOKE_OP, &params)).unwrap();
+    let text = question.summary.unwrap();
+    assert!(
+        text.contains("recovery key changed since the removal started"),
+        "{text}"
+    );
+    assert!(a.cloud.state.lock().unwrap().requests.is_empty());
+    assert_eq!(a.journal().unwrap(), journal);
+    assert_eq!(
+        std::fs::read(a.path.join("keystore.json")).unwrap(),
+        state_file,
+        "asking must change nothing"
+    );
+
+    // An answer given before the key changed does not cover the new key.
+    assert_eq!(
+        with_vault(2, || a
+            .state
+            .revoke_prepared(&params, old_question.revoke.as_ref()))
+        .unwrap_err()
+        .0,
+        "revoke_changed"
+    );
+    assert_eq!(a.journal().unwrap(), journal);
+
+    let reply = with_vault(2, || {
+        a.state.revoke_prepared(&params, question.revoke.as_ref())
+    })
+    .unwrap();
+    assert_eq!(reply["complete"], true);
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert!(a.journal().is_none());
+    assert!(a.store().rotation_wal().unwrap().is_none());
+    assert_eq!(a.health(), None);
+    {
+        let cloud = a.cloud.state.lock().unwrap();
+        assert_eq!(
+            control::record_to_bytes(&cloud.chain[4]),
+            wal.control_record,
+            "the rotation that was already signed is the one that lands"
+        );
+        assert_eq!(cloud.chain.len(), 6);
+        assert!(is_renewal(&cloud.chain[5].body));
+        assert_eq!(
+            cloud.wrappers.len(),
+            3,
+            "the first copy, the rotation's and the renewed one"
+        );
+    }
+    a.clear();
+}
+
+#[test]
+fn a_pending_removal_that_uploaded_nothing_takes_the_new_recovery_key() {
+    let _kdf = kdf();
+    let a = Account::new();
+    let params = a.params(&a.victim);
+    let first_copy = hex32(&a.load().wrapper_locator);
+    let forget_uploads = || {
+        a.cloud
+            .state
+            .lock()
+            .unwrap()
+            .wrappers
+            .retain(|locator, _| *locator == first_copy);
+    };
+    a.cloud.state.lock().unwrap().refuse_append = true;
+    assert_eq!(
+        with_vault(1, || a.remove(&params)).unwrap_err().0,
+        "revoke_not_committed"
+    );
+    // As if this computer had stopped after writing its journal and before
+    // uploading the copy.
+    forget_uploads();
+    let started = a.journal().unwrap();
+
+    assert_eq!(
+        with_vault(2, || a.remove(&params)).unwrap_err().0,
+        "revoke_not_committed"
+    );
+    let replaced = a.journal().unwrap();
+    assert_eq!(replaced.id, started.id);
+    assert_eq!(replaced.recovery_key_id, Some([2; 16]));
+    assert_ne!(replaced.derivation_seed, started.derivation_seed);
+
+    // The copy sealed with the second key is uploaded now, so a third key
+    // finishes with it and renews it afterwards.
+    a.cloud.state.lock().unwrap().refuse_append = false;
+    let a = a.restart();
+    assert_eq!(
+        with_vault(3, || a.remove(&params)).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [3; 16]);
+    assert_eq!((a.sent(is_rotation), a.sent(is_renewal)), (1, 1));
+    assert_eq!(a.cloud.state.lock().unwrap().wrappers.len(), 3);
+    a.clear();
+}
+
+#[test]
+fn a_rotation_that_landed_is_finished_even_after_the_recovery_key_changed() {
+    let _kdf = kdf();
+    let a = Account::new();
+    let params = a.params(&a.victim);
+    // Lose the reply to the removal, then the reply to the key rotation.
+    for refused in ["revoke_reconcile_failed", "rotation_reconcile_failed"] {
+        a.cloud.state.lock().unwrap().drop_append_and_readback = true;
+        assert_eq!(with_vault(1, || a.remove(&params)).unwrap_err().0, refused);
+        a.cloud.state.lock().unwrap().unreadable = false;
+    }
+    assert_eq!(a.sent(is_rotation), 1);
+    let a = a.restart();
+    assert_eq!(
+        with_vault(2, || a.remove(&params)).unwrap()["complete"],
+        true
+    );
+    assert_eq!(
+        a.sent(is_rotation),
+        1,
+        "a landed rotation is not sent again"
+    );
+    assert_eq!(a.load().bmks.len(), 2);
+    assert_eq!(a.copy_key(), [2; 16]);
+    a.clear();
+}
+
+#[test]
+fn a_renewal_that_could_not_follow_the_rotation_stays_due_until_the_daily_check() {
+    let _kdf = kdf();
+    let a = Account::interrupted_removal();
+    a.cloud.state.lock().unwrap().readers_pending = vec![pseudonym(&a.peer)];
+    assert_eq!(
+        with_vault(2, || a.remove(&a.params(&a.victim))).unwrap()["complete"],
+        true
+    );
+    assert!(a.journal().is_none());
+    assert_eq!(a.copy_key(), [1; 16]);
+    let a = a.restart();
+    assert_eq!(a.health(), Some(RecoveryHealth::Due));
+
+    a.cloud.state.lock().unwrap().readers_pending.clear();
+    a.daily_check(2).unwrap();
+    assert_eq!(a.copy_key(), [2; 16]);
+    assert_eq!(a.health(), None);
+    a.clear();
+}
+
+#[test]
+fn a_pending_removal_is_refused_while_this_computer_has_an_outdated_recovery_key() {
+    let _kdf = kdf();
+    let a = Account::interrupted_removal();
+    a.peer_renews(2);
+    let journal = a.journal().unwrap();
+    let sent = a.cloud.state.lock().unwrap().sent.len();
+    assert_eq!(
+        with_vault(1, || a.remove(&a.params(&a.victim)))
+            .unwrap_err()
+            .0,
+        "recovery_key_outdated"
+    );
+    assert_eq!(a.cloud.state.lock().unwrap().sent.len(), sent);
+    assert_eq!(a.journal().unwrap(), journal);
+    assert_eq!(a.copy_key(), [2; 16]);
+
+    assert_eq!(
+        with_vault(2, || a.remove(&a.params(&a.victim))).unwrap()["complete"],
+        true
+    );
+    assert_eq!(a.copy_key(), [2; 16]);
+    a.clear();
+}
+
+#[test]
+fn a_changed_copy_in_the_cloud_never_finishes_a_signed_rotation() {
+    let _kdf = kdf();
+    let a = Account::interrupted_removal();
+    let wal = a.store().rotation_wal().unwrap().unwrap();
+    let RecordBody::KeyRotate {
+        new_wrapper_locator,
+        ..
+    } = control::record_from_bytes(&wal.control_record)
+        .unwrap()
+        .body
+    else {
+        panic!("the journaled record is not a rotation")
+    };
+    {
+        let mut cloud = a.cloud.state.lock().unwrap();
+        let wire = cloud
+            .wrappers
+            .get_mut(&hex32(&new_wrapper_locator))
+            .unwrap();
+        *wire.last_mut().unwrap() ^= 1;
+    }
+    let sent = a.cloud.state.lock().unwrap().sent.len();
+    assert_eq!(
+        with_vault(2, || a.remove(&a.params(&a.victim)))
+            .unwrap_err()
+            .0,
+        "recovery_key_unavailable"
+    );
+    assert_eq!(a.cloud.state.lock().unwrap().sent.len(), sent);
+    assert!(a.journal().is_some());
+    a.clear();
+}
+
 /// A join installs the account's keys without its recovery copy, which this
 /// computer first reads at its next start or daily check.
 #[test]

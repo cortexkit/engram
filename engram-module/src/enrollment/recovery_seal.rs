@@ -107,21 +107,13 @@ impl SealPlan {
             Self::Vault(id) => (Some(2), Some(id)),
         }
     }
+}
 
-    pub(crate) fn key(self, state: &EngramState) -> Result<Option<RecoverySealKey>, Refusal> {
-        let Self::Vault(expected) = self else {
-            return Ok(None);
-        };
-        match state.recovery_seal_key() {
-            Ok(key) if key.id == expected => Ok(Some(key)),
-            Ok(_) => Err((
-                "recovery_key_changed".into(),
-                "The vault's recovery key changed; review the key change before trying again"
-                    .into(),
-            )),
-            Err(error) => Err(error),
-        }
-    }
+pub(super) fn key_changed_refusal() -> Refusal {
+    (
+        "recovery_key_changed".into(),
+        "The vault's recovery key changed; review the key change before trying again".into(),
+    )
 }
 
 pub(crate) fn current_frame(

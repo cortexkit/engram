@@ -206,9 +206,10 @@ pub(super) fn resume_revoke(
     store: &EngramStore,
     target: &cloud::CloudTarget,
     mut journal: RevokeJournal,
-    ((mut chain, mut roster), mut initial_key): (
+    ((mut chain, mut roster), mut initial_key, renewal): (
         (Vec<ControlRecord>, RosterState),
         Option<super::recovery_seal::RecoverySealKey>,
+        Option<keystore::RecoveryRenewalJournal>,
     ),
 ) -> Result<serde_json::Value, Refusal> {
     if journal.account_id != ks.account_id {
@@ -244,8 +245,8 @@ pub(super) fn resume_revoke(
                 store,
                 target,
                 (&chain, &roster),
-                &journal,
-                (revoke_seq, prepared),
+                &mut journal,
+                (revoke_seq, prepared, renewal),
             );
         }
 
@@ -309,14 +310,20 @@ pub(super) fn resume_revoke(
                 if plan == super::recovery_seal::SealPlan::Code {
                     super::recovery_seal::prevent_legacy_downgrade(target, &chain, &roster)?;
                 }
-                let key = match initial_key.take() {
-                    Some(key) => Some(key),
-                    None => plan.key(state)?,
+                let payload = match initial_key.take() {
+                    Some(key) => {
+                        super::rotation::seal_rotation_payload(ks, &chain, &seed, epoch, Some(key))?
+                    }
+                    None => state.pending_rotation_payload(
+                        ks,
+                        store,
+                        target,
+                        &chain,
+                        &mut journal,
+                        (epoch, renewal),
+                    )?,
                 };
-                prepared = Some((
-                    epoch,
-                    super::rotation::seal_rotation_payload(ks, &chain, &seed, epoch, key)?,
-                ));
+                prepared = Some((epoch, payload));
             }
             let (_, payload) = prepared.as_ref().expect("rotation payload just sealed");
             match target.put_rotation_wrapper(

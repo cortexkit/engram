@@ -1,6 +1,7 @@
 use super::recovery_seal::{CopySeal, RecoverySealKey, SealPlan};
 use super::{genesis_confirmation, has_recovery_witness};
 use crate::keystore::ceremony::lock as ceremony_lock;
+use crate::keystore::RecoveryRenewalJournal;
 use crate::*;
 
 pub(super) enum RecoveryRekeyMode {
@@ -114,6 +115,94 @@ pub(crate) fn derive_rotation_payload(
     seal_rotation_payload(ks, chain, derivation_seed, new_epoch, None)
 }
 
+/// The parts of a rotation that come from its seed. None of them depends on
+/// the key that locks the recovery copy.
+struct RotationSecrets {
+    bmk: zeroize::Zeroizing<[u8; 32]>,
+    recovery_key: ed25519_dalek::SigningKey,
+    wrapper_locator: [u8; 32],
+}
+
+fn rotation_secrets(
+    ks: &keystore::Keystore,
+    derivation_seed: &[u8; 32],
+    new_epoch: u32,
+) -> RotationSecrets {
+    let bmk = zeroize::Zeroizing::new(derive_rotation_bytes(
+        ks,
+        derivation_seed,
+        new_epoch,
+        b"backup-master-key",
+    ));
+    let mut recovery_seed =
+        derive_rotation_bytes(ks, derivation_seed, new_epoch, b"recovery-signing-seed");
+    let recovery_key = ed25519_dalek::SigningKey::from_bytes(&recovery_seed);
+    use zeroize::Zeroize;
+    recovery_seed.zeroize();
+    let locator_salt: [u8; 32] =
+        derive_rotation_bytes(ks, derivation_seed, new_epoch, b"wrapper-locator");
+    let mut locator_material = Vec::with_capacity(48);
+    locator_material.extend_from_slice(&locator_salt);
+    locator_material.extend_from_slice(b"engram/v1/wrapper");
+    RotationSecrets {
+        bmk,
+        recovery_key,
+        wrapper_locator: *blake3::hash(&locator_material).as_bytes(),
+    }
+}
+
+/// A rotation's recovery copy as an earlier attempt uploaded it, sealed with
+/// the vault key `sealed_with`, or `None` if nothing was uploaded. Finishing
+/// with it does not need that key.
+fn uploaded_rotation_payload(
+    ks: &keystore::Keystore,
+    target: &cloud::CloudTarget,
+    (derivation_seed, new_epoch): (&[u8; 32], u32),
+    sealed_with: [u8; 16],
+    signed_hash: Option<[u8; 32]>,
+) -> Result<Option<DerivedRotationPayload>, (String, String)> {
+    if let Some(previous_epoch) = new_epoch.checked_sub(1) {
+        ks.require_bmks_through(previous_epoch)?;
+    }
+    let secrets = rotation_secrets(ks, derivation_seed, new_epoch);
+    let Some(wrapper_wire) = target
+        .get_wrapper_as_device(&secrets.wrapper_locator)
+        .map_err(cloud_route_error)?
+    else {
+        return Ok(None);
+    };
+    let expected = engram_core::wrapper::parse_wrapper_frame(&wrapper_wire).is_ok_and(|frame| {
+        frame.wrapper_epoch == new_epoch && frame.recovery_key_id == Some(sealed_with)
+    }) && signed_hash
+        .is_none_or(|hash| *blake3::hash(&wrapper_wire).as_bytes() == hash);
+    if !expected {
+        return Err((
+            "recovery_key_unavailable".into(),
+            "The recovery copy uploaded for this removal could not be verified".into(),
+        ));
+    }
+    Ok(Some(DerivedRotationPayload {
+        bmk: *secrets.bmk,
+        code: None,
+        recovery_authority: secrets.recovery_key.verifying_key().to_bytes(),
+        wrapper_locator: secrets.wrapper_locator,
+        wrapper_wire,
+    }))
+}
+
+/// Continue under a changed vault key only if it is the one the person was
+/// told about.
+fn require_confirmed_key(
+    key: &RecoverySealKey,
+    renewal: Option<RecoveryRenewalJournal>,
+) -> Result<(), (String, String)> {
+    if renewal.is_some_and(|row| row.recovery_key_id == key.id) {
+        Ok(())
+    } else {
+        Err(super::recovery_seal::key_changed_refusal())
+    }
+}
+
 pub(super) fn seal_rotation_payload(
     ks: &keystore::Keystore,
     chain: &[engram_core::control::ControlRecord],
@@ -131,20 +220,12 @@ pub(super) fn seal_rotation_payload(
         .first()
         .map(engram_core::control::record_hash)
         .ok_or(("chain_invalid".into(), "empty chain".into()))?;
-    let bmk = zeroize::Zeroizing::new(derive_rotation_bytes(
-        ks,
-        derivation_seed,
-        new_epoch,
-        b"backup-master-key",
-    ));
-    let mut recovery_seed =
-        derive_rotation_bytes(ks, derivation_seed, new_epoch, b"recovery-signing-seed");
+    let RotationSecrets {
+        bmk,
+        recovery_key,
+        wrapper_locator,
+    } = rotation_secrets(ks, derivation_seed, new_epoch);
     let wrapper_nonce = derive_rotation_bytes(ks, derivation_seed, new_epoch, b"wrapper-nonce");
-    let locator_salt: [u8; 32] =
-        derive_rotation_bytes(ks, derivation_seed, new_epoch, b"wrapper-locator");
-    let recovery_key = ed25519_dalek::SigningKey::from_bytes(&recovery_seed);
-    use zeroize::Zeroize;
-    recovery_seed.zeroize();
 
     // Reserve room for the new epoch before any key is copied in.
     let mut bmks = zeroize::Zeroizing::new(Vec::with_capacity(ks.bmks.len() + 1));
@@ -193,37 +274,56 @@ pub(super) fn seal_rotation_payload(
     };
     let wrapper_wire =
         wire.map_err(|error| ("rotation_failed".into(), format!("wrapper: {error:?}")))?;
-    let mut locator_material = Vec::with_capacity(48);
-    locator_material.extend_from_slice(&locator_salt);
-    locator_material.extend_from_slice(b"engram/v1/wrapper");
 
     Ok(DerivedRotationPayload {
         bmk: *bmk,
         code,
         recovery_authority: recovery_key.verifying_key().to_bytes(),
-        wrapper_locator: *blake3::hash(&locator_material).as_bytes(),
+        wrapper_locator,
         wrapper_wire,
     })
 }
 
 fn rotation_material_from_wal(
     state: &EngramState,
+    target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     chain: &[engram_core::control::ControlRecord],
     row: &engram_store::RotationWalRow,
+    (landed, renewal): (bool, Option<RecoveryRenewalJournal>),
 ) -> Result<RotationMaterial, (String, String)> {
-    let plan = SealPlan::from_journal(row.seal_format, row.recovery_key_id)?;
-    let derived = seal_rotation_payload(
-        ks,
-        chain,
-        &row.derivation_seed,
-        row.new_epoch,
-        plan.key(state)?,
-    )?;
     let stored = engram_core::control::record_from_bytes(&row.control_record).ok_or((
         "rotation_wal_invalid".into(),
         "stored KEY_ROTATE record is undecodable".into(),
     ))?;
+    let seal = |key| seal_rotation_payload(ks, chain, &row.derivation_seed, row.new_epoch, key);
+    let derived = match SealPlan::from_journal(row.seal_format, row.recovery_key_id)? {
+        SealPlan::Code => seal(None)?,
+        SealPlan::Vault(started_with) => match state.recovery_seal_key() {
+            Ok(key) if key.id == started_with => seal(Some(key))?,
+            key => {
+                // A rotation that landed needs no recovery key to finish.
+                if !landed {
+                    require_confirmed_key(&key?, renewal)?;
+                }
+                let signed_hash = match stored.body {
+                    engram_core::control::RecordBody::KeyRotate {
+                        new_wrapper_ct_hash,
+                        ..
+                    } => Some(new_wrapper_ct_hash),
+                    _ => None,
+                };
+                uploaded_rotation_payload(
+                    ks,
+                    target,
+                    (&row.derivation_seed, row.new_epoch),
+                    started_with,
+                    signed_hash,
+                )?
+                .ok_or_else(super::recovery_seal::key_changed_refusal)?
+            }
+        },
+    };
     let ts = match stored.body {
         engram_core::control::RecordBody::KeyRotate {
             new_key_epoch,
@@ -418,7 +518,23 @@ impl EngramState {
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         if let Some(journal) = store.revoke_journal().map_err(store_error)? {
+            plan.note_changed_key(self);
             check_plan(&plan)?;
+            // A pending removal continues with the copy it already uploaded
+            // under its old recovery key. This renewal then locks that copy to
+            // the new key. It needs a seed of its own, because a renewal is
+            // recognised in the account's history by what its seed derives.
+            let renewal = plan
+                .changed_key()
+                .map(|recovery_key_id| {
+                    let mut derivation_seed = [0; 32];
+                    fill_random(&mut derivation_seed)?;
+                    Ok::<_, (String, String)>(RecoveryRenewalJournal {
+                        derivation_seed,
+                        recovery_key_id,
+                    })
+                })
+                .transpose()?;
             let target = self.cloud_target(params).ok_or((
                 "cloud_required".into(),
                 "resuming revocation requires the cloud control plane".into(),
@@ -440,7 +556,15 @@ impl EngramState {
                 (ks, verified) =
                     self.require_current_vault_key((&target, kf, store), ks, verified, vault)?;
             }
-            return resume_revoke(self, &ks, kf, store, &target, journal, (verified, None));
+            return resume_revoke(
+                self,
+                &ks,
+                kf,
+                store,
+                &target,
+                journal,
+                (verified, None, renewal),
+            );
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
             check_plan(&plan)?;
@@ -462,7 +586,7 @@ impl EngramState {
                     }
                 }
             }
-            return self.resume_rotation(&ks, kf, store, &target, wal, None, None);
+            return self.resume_rotation(&ks, kf, store, &target, wal, None, None, None);
         }
         ks.require_current_bmks()?;
         if super::recovery_seal::uses_vault_key(&ks.wrapper_wire) {
@@ -540,7 +664,87 @@ impl EngramState {
             &verified.1,
             (pseudonym, seal),
         )?;
-        resume_revoke(self, &ks, kf, store, &target, journal, (verified, key))
+        resume_revoke(
+            self,
+            &ks,
+            kf,
+            store,
+            &target,
+            journal,
+            (verified, key, None),
+        )
+    }
+
+    /// The recovery copy for a pending removal's rotation to `epoch`.
+    ///
+    /// If the vault's recovery key changed since the removal started, the copy
+    /// uploaded under the old key still finishes the rotation. Its seed has to
+    /// survive: a rotation sent earlier can still reach the account, and only
+    /// that seed recreates its backup key. While nothing has been uploaded
+    /// there is nothing to keep, so the journal takes the new key instead.
+    pub(super) fn pending_rotation_payload(
+        &self,
+        ks: &keystore::Keystore,
+        store: &engram_store::EngramStore,
+        target: &cloud::CloudTarget,
+        chain: &[engram_core::control::ControlRecord],
+        journal: &mut engram_store::RevokeJournal,
+        (epoch, renewal): (u32, Option<RecoveryRenewalJournal>),
+    ) -> Result<DerivedRotationPayload, (String, String)> {
+        let seed = journal.derivation_seed.ok_or((
+            "revoke_journal_invalid".into(),
+            "the revoke did not record a rotation derivation input".into(),
+        ))?;
+        let started_with =
+            match SealPlan::from_journal(journal.seal_format, journal.recovery_key_id)? {
+                SealPlan::Code => return seal_rotation_payload(ks, chain, &seed, epoch, None),
+                SealPlan::Vault(id) => id,
+            };
+        let key = self.recovery_seal_key()?;
+        if key.id == started_with {
+            return seal_rotation_payload(ks, chain, &seed, epoch, Some(key));
+        }
+        require_confirmed_key(&key, renewal)?;
+        if let Some(uploaded) =
+            uploaded_rotation_payload(ks, target, (&seed, epoch), started_with, None)?
+        {
+            return Ok(uploaded);
+        }
+        let mut next_seed = [0; 32];
+        fill_random(&mut next_seed)?;
+        {
+            let _ceremony = ceremony_lock();
+            store
+                .replace_revoke_recovery_key(journal.id, seed, next_seed, key.id)
+                .map_err(store_error)?;
+        }
+        journal.derivation_seed = Some(next_seed);
+        journal.recovery_key_id = Some(key.id);
+        seal_rotation_payload(ks, chain, &next_seed, epoch, Some(key))
+    }
+
+    /// Lock the recovery copy to the vault's new key, right after a rotation
+    /// that had to use the old one. The rotation is complete whatever happens
+    /// here: the keystore already records this renewal as due, so health says
+    /// so and the daily check tries again without asking anyone.
+    fn renew_after_rotation(
+        &self,
+        target: &cloud::CloudTarget,
+        kf: &keystore::KeystoreFile,
+        store: &engram_store::EngramStore,
+    ) {
+        let renewed = kf
+            .load()
+            .map_err(crate::keystore::ceremony_failure)
+            .and_then(|ks| ks.ok_or_else(super::recovery_renewal::enrollment_changed))
+            .and_then(|ks| {
+                ensure_worker_token_resyncing(target, &ks, Some(kf)).map_err(cloud_route_error)?;
+                super::recovery_renewal::check(target, kf, store, ks, || self.recovery_seal_key())
+            });
+        if let Err((code, detail)) = renewed {
+            eprintln!("engram: renewing the recovery copy after a key rotation [{code}]: {detail}");
+        }
+        self.refresh_health_cache();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -554,8 +758,12 @@ impl EngramState {
             &[engram_core::control::ControlRecord],
             &engram_core::control::RosterState,
         ),
-        journal: &engram_store::RevokeJournal,
-        (revoke_seq, prepared): (u64, Option<(u32, DerivedRotationPayload)>),
+        journal: &mut engram_store::RevokeJournal,
+        (revoke_seq, prepared, renewal): (
+            u64,
+            Option<(u32, DerivedRotationPayload)>,
+            Option<RecoveryRenewalJournal>,
+        ),
     ) -> Result<serde_json::Value, (String, String)> {
         let derivation_seed = journal.derivation_seed.ok_or((
             "revoke_journal_invalid".into(),
@@ -574,7 +782,16 @@ impl EngramState {
                     "the rotation belongs to another revoke".into(),
                 ));
             }
-            return self.resume_rotation(ks, kf, store, target, wal, None, Some(journal.id));
+            return self.resume_rotation(
+                ks,
+                kf,
+                store,
+                target,
+                wal,
+                None,
+                Some(journal.id),
+                renewal,
+            );
         }
         // The wrapper was prepared for the epoch after the revoke's parent.
         // The first rotation after the revoke can take that epoch before we
@@ -607,11 +824,17 @@ impl EngramState {
             .ok_or(("rotation_failed".into(), "key epoch is exhausted".into()))?;
         let derived = match prepared {
             Some((epoch, material)) if epoch == new_epoch => material,
-            _ => {
-                let plan = SealPlan::from_journal(journal.seal_format, journal.recovery_key_id)?;
-                seal_rotation_payload(ks, chain, &derivation_seed, new_epoch, plan.key(self)?)?
-            }
+            _ => self.pending_rotation_payload(
+                ks,
+                store,
+                target,
+                chain,
+                journal,
+                (new_epoch, renewal),
+            )?,
         };
+        // The payload may just have given the journal another seed and key.
+        let derivation_seed = journal.derivation_seed.unwrap_or(derivation_seed);
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
         let rotate = engram_core::control::sign_record(
             roster.head,
@@ -659,7 +882,16 @@ impl EngramState {
             control_record: wal.control_record.clone(),
         };
         drop(derived);
-        self.resume_rotation(ks, kf, store, target, wal, Some(prepared), Some(journal.id))
+        self.resume_rotation(
+            ks,
+            kf,
+            store,
+            target,
+            wal,
+            Some(prepared),
+            Some(journal.id),
+            renewal,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -672,6 +904,7 @@ impl EngramState {
         mut wal: engram_store::RotationWalRow,
         prepared: Option<RotationMaterial>,
         revoke_id: Option<[u8; 32]>,
+        renewal: Option<RecoveryRenewalJournal>,
     ) -> Result<serde_json::Value, (String, String)> {
         use engram_core::control::{record_from_bytes, record_to_bytes, sign_record};
         let (mut chain, mut roster) = super::revoke::read_revoke_chain(target, ks)?;
@@ -704,7 +937,7 @@ impl EngramState {
         }
         let mut material = match prepared {
             Some(material) => material,
-            None => rotation_material_from_wal(self, ks, &chain, &wal)?,
+            None => rotation_material_from_wal(self, target, ks, &chain, &wal, (landed, renewal))?,
         };
         let mut stored = record_from_bytes(&material.control_record).ok_or((
             "rotation_wal_invalid".into(),
@@ -832,18 +1065,18 @@ impl EngramState {
             wal.state = engram_store::RotationWalState::RecordCommitted;
         }
 
-        kf.update_after_rotation(
+        let renewal = renewal.filter(|row| Some(row.recovery_key_id) != wal.recovery_key_id);
+        kf.update_after_rotation_and_renew(
             wal.new_epoch,
             material.bmk,
-            material.wrapper_locator,
-            material.wrapper_wire.clone(),
-            roster.head,
-            roster.head_seq,
+            (material.wrapper_locator, material.wrapper_wire.clone()),
+            (roster.head, roster.head_seq),
             roster
                 .devices
                 .iter()
                 .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
                 .collect(),
+            renewal,
         )
         .map_err(crate::keystore::ceremony_failure)?;
         if material.code.is_some() {
@@ -873,6 +1106,9 @@ impl EngramState {
         }
         if let Some(current) = kf.load().ok().flatten() {
             device_name::publish(target, kf, &current);
+        }
+        if renewal.is_some() {
+            self.renew_after_rotation(target, kf, store);
         }
 
         let mut reply = json!({

@@ -301,6 +301,34 @@ impl EngramStore {
         })
     }
 
+    /// Bind a pending revoke's key rotation to another vault recovery key, with
+    /// a new seed. The seed is what recreates the new backup key, so this
+    /// refuses once a rotation record signed from the old one exists: that
+    /// record may still reach the account.
+    pub fn replace_revoke_recovery_key(
+        &self,
+        id: [u8; 32],
+        previous_seed: [u8; 32],
+        next_seed: [u8; 32],
+        recovery_key_id: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE revoke_journal SET derivation_seed=?3,recovery_key_id=?4
+                 WHERE id=?1 AND derivation_seed=?2 AND seal_format=2
+                   AND completed_decline IS NULL AND superseded=0
+                   AND NOT EXISTS (SELECT 1 FROM rotation_wal)",
+                params![id, previous_seed, next_seed, recovery_key_id],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict(
+                    "revoke journal changed or its rotation is already signed",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     pub fn block_revoke_at_capacity(&self, id: [u8; 32]) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute("UPDATE revoke_journal SET capacity_blocked=1 WHERE id=?1 AND completed_decline IS NULL AND superseded=0", [id])?;
@@ -451,6 +479,46 @@ mod tests {
         tests::{descriptor_at, store_dir},
         MIGRATIONS,
     };
+
+    #[test]
+    fn a_revoke_takes_another_recovery_key_only_before_its_rotation_is_signed() {
+        let dir = store_dir();
+        let store = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        let mut revoke = RevokeJournal {
+            id: [1; 32],
+            account_id: [2; 16],
+            target: [3; 16],
+            attempts: vec![vec![4]],
+            derivation_seed: Some([5; 32]),
+            seal_format: Some(2),
+            recovery_key_id: Some([6; 16]),
+            decline_rotation: false,
+            capacity_blocked: false,
+        };
+        store.put_revoke_journal(&revoke).unwrap();
+        let replace = |from, to, key| store.replace_revoke_recovery_key([1; 32], from, to, key);
+        assert!(replace([9; 32], [7; 32], [8; 16]).is_err());
+        assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
+        replace([5; 32], [7; 32], [8; 16]).unwrap();
+        revoke.derivation_seed = Some([7; 32]);
+        revoke.recovery_key_id = Some([8; 16]);
+        assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
+
+        store
+            .put_rotation_wal(&RotationWalRow {
+                derivation_seed: [7; 32],
+                new_epoch: 1,
+                control_record: vec![1],
+                state: RotationWalState::Prepared,
+                seal_format: Some(2),
+                recovery_key_id: Some([8; 16]),
+            })
+            .unwrap();
+        assert!(replace([7; 32], [5; 32], [6; 16]).is_err());
+        assert_eq!(store.revoke_journal().unwrap().unwrap(), revoke);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn recovery_seal_migration_preserves_legacy_rows_and_old_open() {

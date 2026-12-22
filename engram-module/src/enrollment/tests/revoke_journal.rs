@@ -485,9 +485,17 @@ fn vault_recovery_seal_refusal_and_changed_resume_do_not_append() {
     f.restart();
     let changed = br#"{"result":{"key_b64url":"lu2Ps5UzJvPPp2UoAKu7dtzxdzSeG49qDcFr4DkIt7Y","recovery_key_id":"01010101010101010101010101010101"}}"#;
     f.cloud.state.lock().unwrap().refuse_rotation = false;
+    let answered = with_test_reply(VAULT_RECOVERY_KEY, || {
+        crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params)
+    })
+    .unwrap();
     assert_eq!(
-        with_test_reply(changed, || f.revoke()).unwrap_err().0,
-        "recovery_key_changed"
+        with_test_reply(changed, || f
+            .state
+            .revoke_prepared(&f.params, answered.revoke.as_ref()))
+        .unwrap_err()
+        .0,
+        "revoke_changed"
     );
     assert_eq!(f.cloud.state.lock().unwrap().sent.len(), before);
     assert_eq!(

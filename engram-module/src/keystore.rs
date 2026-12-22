@@ -1336,13 +1336,8 @@ impl KeystoreFile {
         Ok(())
     }
 
-    /// Persist the new epoch and wrapper after a KEY_ROTATE. The vault gets
-    /// the new epoch's BMK first, then the file gets the matching control root
-    /// and wrapper, so a crash between them leaves a key the state does not
-    /// yet name, never a stamped epoch whose key is absent. Reapplying the
-    /// exact epoch/key pair is idempotent so rotation-WAL recovery can finish
-    /// after a crash; a different BMK at a held epoch, as the vault holds it,
-    /// is refused.
+    /// `update_after_rotation_and_renew` for a copy that needs no renewal.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_after_rotation(
         &self,
@@ -1353,6 +1348,36 @@ impl KeystoreFile {
         control_head: [u8; 32],
         control_seq: u64,
         roster_devices: Vec<([u8; 32], [u8; 16])>,
+    ) -> Result<(), KeystoreError> {
+        self.update_after_rotation_and_renew(
+            epoch,
+            bmk,
+            (wrapper_locator, wrapper_wire),
+            (control_head, control_seq),
+            roster_devices,
+            None,
+        )
+    }
+
+    /// Persist the new epoch and wrapper after a KEY_ROTATE. The vault gets
+    /// the new epoch's BMK first, then the file gets the matching control root
+    /// and wrapper, so a crash between them leaves a key the state does not
+    /// yet name, never a stamped epoch whose key is absent. Reapplying the
+    /// exact epoch/key pair is idempotent so rotation-WAL recovery can finish
+    /// after a crash; a different BMK at a held epoch, as the vault holds it,
+    /// is refused.
+    ///
+    /// `renewal` is recorded in the same write when the new copy still has to
+    /// be renewed. A crash right after it then cannot hide the renewal from
+    /// health or from the daily check.
+    pub(crate) fn update_after_rotation_and_renew(
+        &self,
+        epoch: u32,
+        bmk: [u8; 32],
+        (wrapper_locator, wrapper_wire): ([u8; 32], Vec<u8>),
+        (control_head, control_seq): ([u8; 32], u64),
+        roster_devices: Vec<([u8; 32], [u8; 16])>,
+        renewal: Option<RecoveryRenewalJournal>,
     ) -> Result<(), KeystoreError> {
         self.update_keys(|state, keys| {
             let keys_changed = match keys.bmks.iter().find(|(existing, _)| *existing == epoch) {
@@ -1383,7 +1408,10 @@ impl KeystoreFile {
                 state.unknown.record_missing_recovery_key(false);
                 state
                     .unknown
-                    .record_recovery_renewal(state_file::RecoveryRenewalState::matched(id));
+                    .record_recovery_renewal(state_file::RecoveryRenewalState {
+                        journal: renewal,
+                        ..state_file::RecoveryRenewalState::matched(id)
+                    });
             }
             state.wrapper_wire = wrapper_wire;
             state.control_head = control_head;

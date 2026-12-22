@@ -148,6 +148,8 @@ Your backup keys are stored in the Credential Vault. The rest of the setup, such
 
 The cloud keeps an encrypted recovery copy of your backup keys. The Credential Vault derives the key that locks it; Backup and Restore never sees the recovery words or stores the derived key. If you replace your vault's recovery key, the computer that last matched the cloud copy renews it when it detects the change. On other computers, import the new recovery key when health says the keys differ. Until you do, such a computer refuses to change the backup keys, because that would lock the recovery copy to the old recovery key again. It can still remove a computer if you choose to keep the current backup keys.
 
+If you replace the recovery key while removing a computer is unfinished, start the same removal again. The confirmation tells you that the recovery key changed. The removal then finishes, and the recovery copy is locked to the new key.
+
 ### Actions that need the person at the computer
 
 These actions ask the person at the computer to confirm before they start:
