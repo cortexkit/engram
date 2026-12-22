@@ -272,7 +272,16 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     assert!(computer["addedAt"].is_u64());
     assert_eq!(computer["lastGeneration"], rank);
     assert_eq!(computer["lastBackupAt"], CAPTURED);
-    assert_eq!(computer["restorePoints"], 1);
+    assert_eq!(
+        computer["restorePoints"], 0,
+        "this computer's only generation is being removed"
+    );
+    sql(format!(
+        "UPDATE v3_generations SET state=0 WHERE device=X'{own}' AND rank={rank}"
+    ));
+    let computers = with_test_clock(CAPTURED, || read(BACKUP_COMPUTERS_OP, json!({}))).unwrap();
+    assert_eq!(assert_one_page(&proxy, true), None);
+    assert_eq!(computers["items"][1]["restorePoints"], 1);
 
     sql(format!("WITH RECURSIVE n(rank) AS (SELECT 4 UNION ALL SELECT rank+1 FROM n WHERE rank<=256)
         INSERT INTO v3_generations(device,rank,manifest_id,head_hash,published_at,state,object_count,payload)
@@ -286,7 +295,12 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
         computers["items"][0],
         json!({"computer":other,"thisComputer":false,"machine":null,"addedAt":CAPTURED-60_000})
     );
-    assert_eq!(computers["items"][1], *computer);
+    let mut uncounted = computer.clone();
+    uncounted.as_object_mut().unwrap().remove("restorePoints");
+    assert_eq!(
+        computers["items"][1], uncounted,
+        "the page ended before this computer's rows, so its count is unknown"
+    );
 
     proxy.set_fault(Some(Box::new(|request| {
         request
@@ -299,6 +313,8 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
         "cloud_read_error"
     );
     assert_eq!(assert_one_page(&proxy, false), None);
+    let computers = with_test_clock(CAPTURED, || read(BACKUP_COMPUTERS_OP, json!({}))).unwrap();
+    assert_eq!(computers["items"][1], uncounted);
 
     drop(_guard);
     drop(state);

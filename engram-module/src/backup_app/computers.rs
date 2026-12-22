@@ -12,17 +12,19 @@ const BEHIND_MS: u64 = 36 * 3_600_000;
 struct Summary {
     last_backup: Option<u64>,
     last_generation: Option<u64>,
-    kept: usize,
+    /// Restore points the cloud still keeps; `None` when it could not be read.
+    kept: Option<usize>,
 }
 
 impl Summary {
     fn local(store: &EngramStore) -> Result<Self, Refusal> {
         let stats = store.generation_stats().map_err(store_error)?;
-        let history = store.published_history(0).map_err(store_error)?;
         Ok(Self {
             last_backup: stats.last_publish_unix.and_then(|ts| ts.checked_mul(1000)),
             last_generation: stats.last_published,
-            kept: history.sample_count,
+            // This computer's own records also list backups the cloud has
+            // since deleted, so they cannot tell how many are kept.
+            kept: None,
         })
     }
 
@@ -35,7 +37,9 @@ impl Summary {
         } else {
             "behind"
         });
-        item["restorePoints"] = json!(self.kept);
+        if let Some(kept) = self.kept {
+            item["restorePoints"] = json!(kept);
+        }
         if let Some(at) = self.last_backup {
             item["lastBackupAt"] = json!(at);
         }
@@ -45,24 +49,31 @@ impl Summary {
     }
 }
 
-fn remote_summaries(
+fn cloud_summaries(
     roster: &BTreeSet<[u8; 16]>,
-    own: [u8; 16],
     page: GenerationPage,
 ) -> BTreeMap<[u8; 16], Summary> {
     let incomplete_from = page.incomplete_from();
     let mut summaries: BTreeMap<_, _> = roster
         .iter()
         .copied()
-        .filter(|device| *device != own && incomplete_from.is_none_or(|first| *device < first))
-        .map(|device| (device, Summary::default()))
+        .filter(|device| incomplete_from.is_none_or(|first| *device < first))
+        .map(|device| {
+            let summary = Summary {
+                kept: Some(0),
+                ..Summary::default()
+            };
+            (device, summary)
+        })
         .collect();
     // A first page proves a device's full range only if the page reaches a
     // later device or ends the listing. Incomplete ranges do not prove counts
     // or the latest publication, even if they include some kept rows.
     for row in page.rows {
         if let Some(summary) = summaries.get_mut(&row.device) {
-            summary.kept += usize::from(row.state == GenerationState::Retained);
+            if let Some(kept) = &mut summary.kept {
+                *kept += usize::from(row.state == GenerationState::Retained);
+            }
             summary.last_generation = Some(row.rank);
             summary.last_backup = summary.last_backup.max(Some(row.captured_at));
         }
@@ -112,23 +123,22 @@ impl EngramState {
             .as_ref()
             .map(|kf| kf.roster_added_at(&ks))
             .unwrap_or_default();
-        let local = self.store.as_ref().map(Summary::local).transpose()?;
-        let remote = if roster.iter().any(|device| *device != own) {
-            // The local verified roster is still useful if the Worker cannot
-            // supply optional publication summaries.
-            target
-                .as_ref()
-                .and_then(|target| {
-                    GenerationPage::read_with(None, |after| {
-                        target.authenticated_generation_page(&ks, after)
-                    })
-                    .ok()
+        // The local verified roster is still useful if the Worker cannot
+        // supply optional publication summaries.
+        let cloud = target
+            .as_ref()
+            .and_then(|target| {
+                GenerationPage::read_with(None, |after| {
+                    target.authenticated_generation_page(&ks, after)
                 })
-                .map(|page| remote_summaries(&roster, own, page))
-                .unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        };
+                .ok()
+            })
+            .map(|page| cloud_summaries(&roster, page))
+            .unwrap_or_default();
+        let mut local = self.store.as_ref().map(Summary::local).transpose()?;
+        if let Some(local) = &mut local {
+            local.kept = cloud.get(&own).and_then(|summary| summary.kept);
+        }
         let now = super::now_ms();
         let mut items = Vec::with_capacity(roster.len());
         for computer in roster {
@@ -151,7 +161,7 @@ impl EngramState {
             if let Some(summary) = if this {
                 local.as_ref()
             } else {
-                remote.get(&computer)
+                cloud.get(&computer)
             } {
                 summary.add_to(&mut item, now);
             }

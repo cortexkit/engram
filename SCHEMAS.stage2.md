@@ -765,9 +765,11 @@ action result.
   machine ID or `null` when unknown. Each enrolled computer seals its own OS name and machine ID with a key
   derived from the account backup key. Other computers open it locally when
   they hold that key epoch. When no name is available, `name` is omitted and
-  the app can fall back to `addedAt`. `lastBackupAt`, `lastGeneration`,
-  `restorePoints` (kept count), and `state` come from local data or a bounded
-  cloud read for peer computers. Unknown summaries are
+  the app can fall back to `addedAt`. `lastBackupAt`, `lastGeneration`, and
+  `state` come from local data for this computer and from a bounded cloud read
+  for the others. `restorePoints` counts the restore points the cloud keeps,
+  without those being deleted or about to expire. It always comes from the
+  cloud read, for this computer too. Unknown summaries are
   omitted. For a known summary, `state` is `up_to_date` if the last backup
   is under 36 hours old, otherwise `behind` (including no backup).
 
