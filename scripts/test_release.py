@@ -296,7 +296,7 @@ class ArchiveTest(ScratchRepository):
             assets.check_no_build_paths("ck-engram.exe", content, {"Cargo's home": r"C:\Users\Some"})
 
     def test_any_home_folder_in_the_program_is_refused(self):
-        for path in ("/Users/someone/src/lib.rs", "/home/someone/src/lib.rs", r"c:\users\SOMEON~1\CARGO~1\rsa.c"):
+        for path in ("/Users/jane-doe/src/lib.rs", "/home/jane-doe/src/lib.rs", r"c:\users\JANE-D~1\CARGO~1\rsa.c"):
             with self.subTest(path=path):
                 program(self.program, self.revision)
                 with self.program.open("a", encoding="utf-8") as script:
@@ -304,7 +304,7 @@ class ArchiveTest(ScratchRepository):
                 self.pack()
                 result = self.verify()
                 self.assertRefused(result, "contains a path in someone's home folder")
-                self.assertNotIn("omeon", result.stderr + result.stdout)
+                self.assertNotIn("jane-d", (result.stderr + result.stdout).lower())
                 self.archive().unlink()
         assets.check_no_home_folder("ck-engram", b"https://example.com/users/someone/ and /cargo/registry/src/")
 
