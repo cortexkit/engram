@@ -91,7 +91,7 @@ class CiTests(unittest.TestCase):
         self.assertLess(steps.index(cache), steps.index(installer))
         self.assertLess(steps.index(installer), steps.index(activation))
 
-    def test_smoke_is_exact_and_full_restores_scale_and_serial_worker_suites(self):
+    def test_full_restores_unit_scale_and_worker_coverage_and_it_is_always_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "scripts").mkdir()
@@ -127,16 +127,18 @@ if "--exact" in args:
             fast = run("module-unit", "fast")
             self.assertIn("tests::fold_scale_worker::", fast[-1])
             self.assertNotIn("--skip", run("module-unit", "full")[-1])
-            for suite, count in (("module-it", 4), ("worker-real", 3)):
-                fast = run(suite, "fast")
-                exact = [args for args in fast if "--exact" in args]
-                self.assertEqual(len(exact), count)
-                for args in exact:
-                    self.assertIn("--test-threads=1", args)
-                full = run(suite, "full")[-1]
-                self.assertNotIn("--skip", full)
-                self.assertNotIn("--exact", full)
-                self.assertIn("--test-threads=1", full)
+            for mode in ("fast", "full"):
+                tests = [args for args in run("module-it", mode) if args[0] == "test"]
+                self.assertEqual(tests, [["test", "-p", "engram-module", "--test", "it", "--locked",
+                                          "--", "--test-threads=1"]])
+            smoke = [args for args in run("worker-real", "fast") if "--exact" in args]
+            self.assertEqual(len(smoke), 3)
+            for args in smoke:
+                self.assertIn("--test-threads=1", args)
+            full = run("worker-real", "full")[-1]
+            self.assertNotIn("--skip", full)
+            self.assertNotIn("--exact", full)
+            self.assertIn("--test-threads=1", full)
 
 
 class WorkerToolsTests(unittest.TestCase):

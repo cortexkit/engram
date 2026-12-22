@@ -35,26 +35,19 @@ exact_test() {
 }
 
 test_options=()
-smoke_tests=()
 run_module_tests() {
-  local listed smoke_listed='' sorted entry name previous='' index=0
+  local listed sorted entry name previous='' index=0
   local selected=()
   # The +-expansions keep empty arrays legal under set -u on macOS Bash 3.2.
   if [ -z "$part" ]; then
     cargo "${test_target[@]}" -- "$@" ${test_options[@]+"${test_options[@]}"}
-    for name in ${smoke_tests[@]+"${smoke_tests[@]}"}; do
-      exact_test engram-module it "$name"
-    done
     return
   fi
 
   listed="$(cargo "${test_target[@]}" -- --list "$@")"
-  if [ -n "${smoke_tests[0]:-}" ]; then
-    smoke_listed="$(cargo "${test_target[@]}" -- --list --exact "${smoke_tests[@]}")"
-  fi
   # Spread neighboring tests across runners: tests in the same module often
   # share an expensive fixture, so contiguous ranges cluster the slow cases.
-  sorted="$(printf '%s\n' "$listed" "$smoke_listed" | LC_ALL=C sort)"
+  sorted="$(LC_ALL=C sort <<< "$listed")"
   while IFS= read -r entry; do
     case "$entry" in
       *': test'|*': benchmark') name="${entry%: *}" ;;
@@ -253,17 +246,7 @@ case "$suite" in
     cargo run -q -p engram-module --locked -- --version
     test_target=(test -p engram-module --test it --locked)
     test_options=(--test-threads=1)
-    if [ "$mode" = fast ]; then
-      smoke_tests=(
-        skeleton_e2e::skeleton_round_trips_backup_status_over_the_wire
-        skeleton_e2e::enroll_and_backup_over_the_wire
-        cloud_v2::a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud
-        cloud_v2::worker_url_only_second_device_enrollment_completes_and_retries_chain_read
-      )
-      run_module_tests --skip cloud_v2:: --skip skeleton_e2e:: --skip launch_nonce_e2e::
-    else
-      run_module_tests
-    fi
+    run_module_tests
     ;;
   module-targets)
     # The daemon's integration targets outside `it`: archive wire samples,

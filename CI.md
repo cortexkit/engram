@@ -20,8 +20,8 @@ On every branch push and pull request:
   `scripts/check-file-sizes.selftest.sh` when changing the file-size gate.
 - Parallel native Clippy (all workspace targets) and wasm build/Clippy.
 - Parallel tests: core (including database and integration tests), store,
-  module units except `tests::fold_scale_worker::` (8 parts), module integration
-  smoke (4 parts), other module integration targets, Worker native
+  module units except `tests::fold_scale_worker::` (8 parts), the complete
+  `module-it` suite (8 parts), other module integration targets, Worker native
   units/integration, real-Worker smoke, and the Worker harness.
 - The module unit jobs also check that `ck-engram --version` prints the expected
   version with an optional Git commit suffix.
@@ -29,14 +29,12 @@ On every branch push and pull request:
 `bash scripts/ci-tests.sh <suite>` is the local fast slice. Suite names are `core`,
 `store`, `module-unit`, `module-it`, `module-targets`, `worker-unit`, `worker-real`,
 and `harness`. To run one CI part, use `bash scripts/ci-tests.sh module-unit 2/8`
-or `bash scripts/ci-tests.sh module-it 2/4`. Parts use the binary's filtered test
+or `bash scripts/ci-tests.sh module-it 2/8`. Parts use the binary's filtered test
 list and take turns picking from the sorted names. Without a part, the script
 runs the whole selected slice. Module integration tests still run one at a time
-within each job.
-Module integration smoke keeps source/spawn checks and exact wire backup/status,
-cloud capture/publish/restore and second-device enrollment cases. Worker smoke
-checks required-runtime refusal, missing-upload admission and device signatures.
-Smoke tests use Cargo's `--exact` selection. Runtime skipping stays disabled.
+within each job. Worker smoke checks required-runtime refusal, missing-upload
+admission and device signatures, using `--exact` selection. Runtime skipping
+stays disabled.
 
 For a bug fix, add a test that fails without the fix and record that failure once
 in the worker's delivery evidence. During development, run only the tests for the
@@ -49,11 +47,11 @@ then `npm ci --ignore-scripts`; `node_modules` is not treated as a lockfile chec
 
 ## Full coverage, outside the landing path
 
-`full-tests.yml` runs nightly at 02:17 UTC and on demand. It runs the same suite
-matrix with `bash scripts/ci-tests.sh <suite> full`: no scale exclusion or smoke
-selection. This retains all existing tests, including fold-scale unit tests,
-large-session/cloud-v2 integration and the full real-Worker target. Ignored tests
-retain their existing semantics; live-cloud tests still require explicit setup.
+`full-tests.yml` runs nightly at 02:17 UTC and on demand. It runs each suite
+without parts using `bash scripts/ci-tests.sh <suite> full`: no unit scale
+exclusion or real-Worker smoke selection. `module-it` runs the same test selection
+as default CI. Ignored tests retain their existing semantics; live-cloud tests
+still require explicit setup.
 Module integration and real-Worker suites run with one test thread to avoid
 fixture contention and shared-runtime database interference.
 
@@ -96,6 +94,8 @@ the [unsplit baseline](https://github.com/cortexkit/engram/actions/runs/51063032
 with the [first split run](https://github.com/cortexkit/engram/actions/runs/51086575363)
 and a [second split run on a later revision](https://github.com/cortexkit/engram/actions/runs/51090565198).
 Preflight runs first; compilation and test jobs run side by side. Times are `m:ss`.
+These CI runs used a 55-case integration selection: they omitted launch-nonce
+E2E tests and ran only four of the cloud and skeleton E2E cases.
 
 | Job | Unsplit baseline | First split run | Second split run |
 | --- | ---: | ---: | ---: |
@@ -115,3 +115,14 @@ and 6:00, serially.
 On the slowest unit part the test executable built in 1:18 and ran for 7:26.
 On the slowest integration part it built in 0:49 and ran for 7:39. Listing and
 running the selected tests reused the same build.
+
+The [complete unsplit integration job](https://github.com/cortexkit/engram/actions/runs/51088311862/job/157751321498)
+took 63:40. The executable built in 0:47 and ran for 61:24 (113 passed, 4 ignored).
+The longest interval between test verdicts was 3:05. Applying the same
+round-robin rule to those serial timings puts test time at 13:06–17:50 with
+four parts or 4:56–9:21 with eight. The slowest integration part in the first
+split run took 3:55 before it started executing tests. To account for Worker
+startup on each runner, also allow 2:16, the full duration of the first test
+that started the local Worker in the unsplit run. With both allowances, the
+slowest of eight parts projects to about 15:32. These are projections, not yet
+measured times for the complete split suite.

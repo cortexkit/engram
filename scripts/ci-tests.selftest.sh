@@ -120,7 +120,7 @@ check_parts() {
 check_parts module-unit fast 5
 check_parts module-unit full 6
 WINDIR='C:\\Windows' check_parts module-unit fast 4
-check_parts module-it fast 8
+check_parts module-it fast 11
 check_parts module-it full 11
 
 if output="$(EXPECT_EXACT=yes run_ci module-it 99/99 2>&1)" ||

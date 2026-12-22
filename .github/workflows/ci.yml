@@ -128,16 +128,28 @@ jobs:
             part: '8/8'
           - suite: module-it
             runtime: 'true'
-            part: '1/4'
+            part: '1/8'
           - suite: module-it
             runtime: 'true'
-            part: '2/4'
+            part: '2/8'
           - suite: module-it
             runtime: 'true'
-            part: '3/4'
+            part: '3/8'
           - suite: module-it
             runtime: 'true'
-            part: '4/4'
+            part: '4/8'
+          - suite: module-it
+            runtime: 'true'
+            part: '5/8'
+          - suite: module-it
+            runtime: 'true'
+            part: '6/8'
+          - suite: module-it
+            runtime: 'true'
+            part: '7/8'
+          - suite: module-it
+            runtime: 'true'
+            part: '8/8'
           - suite: module-targets
             runtime: 'true'
           # The worker `it` suite includes tests that start the real Worker
