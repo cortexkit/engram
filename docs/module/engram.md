@@ -1,6 +1,6 @@
 # Backup and Restore
 
-Backup and Restore keeps an encrypted backup of your CortexKit data and helps you get it back. Once a day it copies each module's data, your CortexKit settings folder and the project files you choose. With cloud backup on, it encrypts everything on this computer and uploads it. Without it, nothing leaves this computer. It also saves your Fonsos' session history, which lets a Fonso move to another computer or into an archive file.
+Backup and Restore keeps an encrypted backup of your CortexKit data and helps you get it back. With cloud backup on, once a day it copies each module's data, your CortexKit settings folder and the project files you choose, encrypts everything on this computer and uploads it. Without cloud backup, it makes no daily backups. In both cases it also saves your Fonsos' session history, which lets a Fonso move to another computer or into an archive file.
 
 ## What it does
 
@@ -54,7 +54,7 @@ Fonso archive files use the same history. Archiving writes one encrypted `.ckage
 
 ### Without a cloud backup account
 
-Without cloud backup, no backup leaves this computer. Session history is still saved here, Fonsos can still move between computers, and you can still write and restore archive files. On a computer without a cloud backup account, archive files are protected by a password you enter.
+Without cloud backup, Backup and Restore makes no daily backups, not even on this computer. Session history is still saved here, Fonsos can still move between computers, and you can still write and restore archive files. On a computer without a cloud backup account, archive files are protected by a password you enter.
 
 ## How to use it
 
