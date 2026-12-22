@@ -54,14 +54,18 @@ A tag is published only when all of this holds:
   an older commit, so tag a commit whose own run finished.
 - `ENGRAM_REQUIRES_CORE` in the workflow names the oldest CortexKit core that
   accepts this version.
-- The license step is complete. Its version is pinned in
-  `scripts/release/third_party_notices.py`, and a pin listed there under
-  `INCOMPLETE_PINS` refuses a tagged release.
+- Every license is known, including engram's own: the license step stops while
+  `Cargo.toml` says `UNLICENSED`. Its version is pinned in
+  `scripts/release/third_party_notices.py`.
 - Every program reports exactly this version and commit, contains no path of the
   build machine, and passes its system's check: at most glibc 2.28 on Linux, no
   Visual C++ runtime imports on Windows, a notarized Developer ID signature with
   the hardened runtime on macOS.
 - The files downloaded back from the draft release equal the ones that were built.
+
+The Linux arm64 program contains one glibc start-up file under the LGPL, and its
+notices say that engram's source is public. No check covers this: don't push a
+release tag while the repository is private.
 
 A manual run of the workflow does the same without publishing, and works while
 `ENGRAM_REQUIRES_CORE` is empty.
@@ -79,8 +83,8 @@ QEMU. Windows arm64 also builds on Windows x64, which can't run the program, so
 there only its commit stamp, imports and paths are checked. GitHub builds every
 target on its own kind of processor and always runs the program.
 macOS archives built by hand get an ad hoc signature and are for testing only.
-While the license pin is incomplete, add `--rehearsal-incomplete` before the
-output folder; such an archive must not be published.
+While engram's own crates are `UNLICENSED`, add `--rehearsal-unlicensed` before
+the output folder; such an archive must not be published.
 
 The license step needs network access. On a computer without it, such as our
 Windows build server, build only the program, then package it elsewhere:

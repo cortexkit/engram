@@ -143,12 +143,12 @@ jobs:
           esac
           bash scripts/release-build.sh
 
-      # The flag lets a manual run go on while the pinned license step is known
-      # to be incomplete. The script refuses it in a tagged release.
+      # The flag lets a manual run go on while engram's own crates have no
+      # license. The script refuses it in a tagged release.
       - name: Collect the license texts of everything in the archive
         run: |
           python scripts/release/third_party_notices.py generate --target "$RUST_TARGET" \
-            --output target/THIRD-PARTY-NOTICES.md ${{ github.event_name == 'workflow_dispatch' && '--rehearsal-incomplete' || '' }}
+            --output target/THIRD-PARTY-NOTICES.md ${{ github.event_name == 'workflow_dispatch' && '--rehearsal-unlicensed' || '' }}
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'
@@ -204,7 +204,7 @@ jobs:
       - name: Check the license texts in the finished ZIP
         run: |
           python scripts/release/third_party_notices.py check --target "$RUST_TARGET" \
-            --archive "target/release-assets/ck-engram-$RELEASE_TARGET.zip" ${{ github.event_name == 'workflow_dispatch' && '--rehearsal-incomplete' || '' }}
+            --archive "target/release-assets/ck-engram-$RELEASE_TARGET.zip" ${{ github.event_name == 'workflow_dispatch' && '--rehearsal-unlicensed' || '' }}
 
       - name: Verify the packaged binary and checksum the final ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"

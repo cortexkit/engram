@@ -421,33 +421,29 @@ class NoticesTest(ScratchRepository):
         self.commons = self.base / "commons"
         step = self.commons / notices.STEP
         step.mkdir(parents=True)
-        (step / "cargo-about.tar.gz").write_text("downloaded", encoding="utf-8")
         (step / "about.toml").write_text("accepted = []\n", encoding="utf-8")
+        # Like the real step, it stops on engram's own crates unless their license is clarified.
         (step / "notices.py").write_text(
             "import pathlib, sys\n"
-            "here = pathlib.Path(__file__).parent\n"
-            "def install_cargo_about(directory, archive_cache=None):\n"
-            "    return ((archive_cache or here) / 'cargo-about.tar.gz').read_text()\n"
-            "def main(argv):\n"
-            "    output = argv[argv.index('--output') + 1]\n"
-            "    text = [*argv, 'cargo-about:', install_cargo_about(here, archive_cache=None), (here / 'about.toml').read_text()]\n"
-            "    pathlib.Path(output).write_text(' '.join(text))\n"
-            "if __name__ == '__main__':\n"
-            "    sys.exit(main(sys.argv[1:]))\n", encoding="utf-8")
+            "policy = (pathlib.Path(__file__).parent / 'about.toml').read_text()\n"
+            "for crate in ('engram-core', 'engram-module', 'engram-store'):\n"
+            "    if 'UNLICENSED' in pathlib.Path(crate, 'Cargo.toml').read_text() and f'[{crate}.clarify]' not in policy:\n"
+            "        sys.exit(f'{crate}: UNLICENSED')\n"
+            "pathlib.Path(sys.argv[sys.argv.index('--output') + 1]).write_text(' '.join(sys.argv[1:]))\n",
+            encoding="utf-8")
         for command in (["init", "--quiet"], ["add", "--all"], ["commit", "--quiet", "--message", "step"]):
             subprocess.run(["git", *command], cwd=self.commons, env=self.env, check=True)
         self.pin = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.commons, env=self.env,
                                            text=True).strip()
         self.output = self.base / "notices.md"
 
-    def generate(self, *flags, pin=None, incomplete=None, **env):
+    def generate(self, *flags, pin=None, target=LINUX["linux-arm64"], **env):
         stderr = io.StringIO()
-        command = ["third_party_notices.py", "generate", "--target", LINUX["linux-x64"],
-                   "--output", str(self.output), *flags]
+        command = ["third_party_notices.py", "generate", "--target", target, "--output", str(self.output), *flags]
         env = {**self.env, "CORTEXKIT_COMMONS_REPOSITORY": str(self.commons), **env}
         with patch.object(notices, "PIN", pin or self.pin), patch.object(notices, "ROOT", self.root), \
-                patch.object(notices, "INCOMPLETE_PINS", incomplete or {}), patch.object(sys, "argv", command), \
-                patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(stderr):
+                patch.object(sys, "argv", command), patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stderr(stderr):
             try:
                 notices.main()
                 return 0, stderr.getvalue()
@@ -456,44 +452,36 @@ class NoticesTest(ScratchRepository):
 
     def test_runs_the_step_at_the_pin(self):
         self.assertEqual(self.generate(), (0, ""))
-        written = self.output.read_text(encoding="utf-8")
-        self.assertIn(f"--target {LINUX['linux-x64']} --program-name Backup and Restore", written)
-        self.assertIn("cargo-about: downloaded", written)
-        self.assertNotIn("engram-core.clarify", written)
+        self.assertIn(f"--target {LINUX['linux-arm64']}.2.28 --linker zig --program-name Backup and Restore",
+                      self.output.read_text(encoding="utf-8"))
 
-    def test_reads_cargo_about_from_a_folder_when_there_is_no_network(self):
-        archives = self.base / "archives"
-        archives.mkdir()
-        (archives / "cargo-about.tar.gz").write_text("prepared", encoding="utf-8")
-        self.assertEqual(self.generate(CARGO_ABOUT_ARCHIVES=str(archives)), (0, ""))
-        self.assertIn("cargo-about: prepared", self.output.read_text(encoding="utf-8"))
+    def test_only_linux_programs_are_described_as_linked_by_zig(self):
+        for target in ("aarch64-apple-darwin", "x86_64-pc-windows-msvc"):
+            with self.subTest(target=target):
+                self.assertEqual(self.generate(target=target), (0, ""))
+                self.assertIn(f"--target {target} --program-name", self.output.read_text(encoding="utf-8"))
 
     def test_a_source_without_the_pinned_commit_is_refused(self):
         code, _ = self.generate(pin="f" * 40)
         self.assertEqual(code, 1)
         self.assertFalse(self.output.exists())
 
-    def test_an_incomplete_pin_needs_the_rehearsal_switch(self):
-        incomplete = {self.pin: "it leaves texts out"}
-        code, message = self.generate(incomplete=incomplete)
-        self.assertEqual(code, 1)
-        self.assertIn("it leaves texts out", message)
-        code, message = self.generate("--rehearsal-incomplete", incomplete=incomplete)
+    def test_unlicensed_crates_need_the_rehearsal_switch(self):
+        (self.root / "engram-core/Cargo.toml").write_text('license = "UNLICENSED"\n', encoding="utf-8")
+        self.assertEqual(self.generate()[0], 1)
+        self.assertFalse(self.output.exists())
+        code, message = self.generate("--rehearsal-unlicensed")
         self.assertEqual(code, 0, message)
-        self.assertIn("INCOMPLETE. Do not publish", message)
-        self.assertIn("engram-core.clarify", self.output.read_text(encoding="utf-8"))
-        # With a complete pin the switch changes nothing.
-        self.assertEqual(self.generate("--rehearsal-incomplete"), (0, ""))
-        self.assertNotIn("engram-core.clarify", self.output.read_text(encoding="utf-8"))
+        self.assertIn("REHEARSAL ONLY", message)
 
     def test_the_rehearsal_switch_is_refused_in_a_tagged_release(self):
         for env in ({"GITHUB_REF_TYPE": "tag"}, {"GITHUB_EVENT_NAME": "push"}):
             with self.subTest(env=env):
-                code, message = self.generate("--rehearsal-incomplete", **env)
+                code, message = self.generate("--rehearsal-unlicensed", **env)
                 self.assertEqual(code, 1)
                 self.assertIn("refused in a tagged release", message)
         self.git("tag", f"v{VERSION}")
-        code, message = self.generate("--rehearsal-incomplete")
+        code, message = self.generate("--rehearsal-unlicensed")
         self.assertEqual(code, 1)
         self.assertIn("refused in a tagged release", message)
         self.assertFalse(self.output.exists())
@@ -526,14 +514,14 @@ class WorkflowTest(ScratchRepository):
         rows = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
         self.assertEqual([row["target"] for row in rows], list(assets.TARGETS))
 
-    def test_only_a_tag_publishes_and_only_a_manual_run_may_be_incomplete(self):
+    def test_only_a_tag_publishes_and_only_a_manual_run_may_be_unlicensed(self):
         jobs = self.workflow["jobs"]
         self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
         self.assertEqual(jobs["publish"]["needs"], ["verify", "assemble"])
         self.assertEqual(self.workflow["env"]["ENGRAM_REQUIRES_CORE"], "")
         self.assertNotIn("--ad-hoc", self.text)
-        switch = "${{ github.event_name == 'workflow_dispatch' && '--rehearsal-incomplete' || '' }}"
-        self.assertEqual(self.text.count("--rehearsal-incomplete"), self.text.count(switch))
+        switch = "${{ github.event_name == 'workflow_dispatch' && '--rehearsal-unlicensed' || '' }}"
+        self.assertEqual(self.text.count("--rehearsal-unlicensed"), self.text.count(switch))
 
     def test_the_tag_must_equal_the_crate_version(self):
         executable(self.tools / "cargo", f"""echo '{json.dumps({"packages": [

@@ -6,12 +6,9 @@
 The work is done by the release step that all CortexKit programs share,
 .github/actions/third-party-notices in github.com/cortexkit/commons. This script
 fetches the step at PIN and runs it with engram's inputs, so that GitHub and a
-build by hand use the same reviewed version. Needs Python 3.11 or newer.
-
-A computer without network access needs two folders prepared elsewhere:
-CORTEXKIT_COMMONS_REPOSITORY, a clone of commons that has the pinned commit, and
-CARGO_ABOUT_ARCHIVES, which holds the cargo-about release archive that the step
-otherwise downloads. The commit hash and the step's own checksum verify both.
+build by hand use the same reviewed version. Needs Python 3.11 or newer and
+network access. For Linux, the Zig that linked the program must be on PATH,
+because the notices also cover the libraries that Zig puts into it.
 """
 
 import argparse
@@ -26,25 +23,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 # The one place that names the version of the shared step. It is a full commit
 # hash, so Git itself refuses any other content under it.
-PIN = "1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e"
-# Versions of the shared step that can't yet describe an engram release. A pin
-# listed here needs --rehearsal-incomplete, which a tagged release never gets.
-INCOMPLETE_PINS = {
-    "1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e": (
-        "it refuses SQLite's `blessing` license, doesn't list C code that crates compile in, "
-        "and refuses engram's own crates because they declare `UNLICENSED`"
-    ),
-}
-# Runs the step with cargo-about read from a folder instead of downloaded. The
-# step's command line has no option for it.
-OFFLINE_STEP = """
-import pathlib, sys
-sys.path.insert(0, sys.argv.pop(1))
-import notices
-install, archives = notices.install_cargo_about, pathlib.Path(sys.argv.pop(1))
-notices.install_cargo_about = lambda directory, archive_cache=None: install(directory, archives)
-sys.exit(notices.main(sys.argv[1:]))
-"""
+PIN = "f2b7e501a87a7f6d119086b331c7743406807ded"
 STEP = ".github/actions/third-party-notices"
 REPOSITORY = "https://github.com/cortexkit/commons"
 
@@ -82,9 +61,9 @@ def in_tagged_release():
 
 
 def accept_own_crates(step):
-    """Let the pinned step read engram's own crates, for a rehearsal only.
+    """Let the step read engram's own crates although they have no license yet.
 
-    They declare `UNLICENSED`, which isn't an SPDX identifier, and the step
+    They declare `UNLICENSED`, which isn't a license name the step knows, so it
     stops on them although it never lists a program's own crates. Naming an
     accepted license for them here changes nothing in the text it writes.
     """
@@ -97,6 +76,13 @@ def accept_own_crates(step):
         policy.write("".join(lines))
 
 
+def step_target(target):
+    """The step's arguments for a Rust target. Linux programs are linked by Zig against glibc 2.28."""
+    if target.endswith("-linux-gnu"):
+        return ["--target", f"{target}.2.28", "--linker", "zig"]
+    return ["--target", target]
+
+
 def from_root(path):
     """Name a file as seen from the checkout, so that logs don't show where the checkout is."""
     path = path.absolute()
@@ -104,22 +90,16 @@ def from_root(path):
 
 
 def run(args):
-    if args.rehearsal_incomplete and in_tagged_release():
-        raise NoticesError("--rehearsal-incomplete is refused in a tagged release")
-    if PIN in INCOMPLETE_PINS:
-        if not args.rehearsal_incomplete:
-            raise NoticesError(f"the shared step at {PIN} can't describe engram: {INCOMPLETE_PINS[PIN]}. "
-                               "Move PIN to a fixed version, or pass --rehearsal-incomplete for a build nobody publishes")
-        print("REHEARSAL ONLY: the third-party notices are INCOMPLETE. Do not publish this archive.", file=sys.stderr)
+    if args.rehearsal_unlicensed:
+        if in_tagged_release():
+            raise NoticesError("--rehearsal-unlicensed is refused in a tagged release")
+        print("REHEARSAL ONLY: engram's own crates may have no license yet. Do not publish this archive.", file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix="engram-notices-", ignore_cleanup_errors=True) as scratch:
         step = fetch_step(Path(scratch))
-        if PIN in INCOMPLETE_PINS:
+        if args.rehearsal_unlicensed:
             accept_own_crates(step)
-        command = [sys.executable, "-B", str(step / "notices.py")]
-        archives = os.environ.get("CARGO_ABOUT_ARCHIVES")
-        if archives:
-            command = [sys.executable, "-B", "-c", OFFLINE_STEP, str(step), os.path.abspath(archives)]
-        command += [args.mode, "--manifest-paths", "engram-module/Cargo.toml", "--target", args.target,
+        command = [sys.executable, "-B", str(step / "notices.py"), args.mode,
+                   "--manifest-paths", "engram-module/Cargo.toml", *step_target(args.target),
                    "--program-name", "Backup and Restore"]
         if args.mode == "generate":
             command += ["--output", from_root(args.output)]
@@ -138,8 +118,8 @@ def main():
             sub.add_argument("--output", required=True, type=Path)
         else:
             sub.add_argument("--archive", required=True, type=Path)
-        sub.add_argument("--rehearsal-incomplete", action="store_true",
-                         help="go on with a pinned step known to leave license texts out; refused in a tagged release")
+        sub.add_argument("--rehearsal-unlicensed", action="store_true",
+                         help="go on although engram's own crates have no license; refused in a tagged release")
     args = parser.parse_args()
     try:
         run(args)

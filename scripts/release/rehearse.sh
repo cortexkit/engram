@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and verify release archives by hand, without publishing anything.
 #
-#   scripts/release/rehearse.sh [--rehearsal-incomplete] [--programs <dir>] <output-dir> <target>...
+#   scripts/release/rehearse.sh [--rehearsal-unlicensed] [--programs <dir>] <output-dir> <target>...
 #
 # Targets: darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64. Run it
 # from a clean commit on macOS, on Linux x64 or arm64, or in Git Bash on
@@ -9,8 +9,8 @@
 # order, as .github/workflows/release.yml. macOS archives get an ad hoc
 # signature, because the Developer ID certificate exists only on GitHub.
 #
-# --rehearsal-incomplete goes on although the pinned license step is known to
-# leave texts out; see third_party_notices.py.
+# --rehearsal-unlicensed goes on although engram's own crates have no license
+# yet; see third_party_notices.py.
 #
 # --programs packages <dir>/<target>/ck-engram[.exe] instead of building it. Use
 # it when release-build.sh ran on a computer without network access, where the
@@ -29,13 +29,13 @@ notices_flags=()
 programs=''
 while [[ "${1:-}" == --* ]]; do
     case "$1" in
-        --rehearsal-incomplete) notices_flags=(--rehearsal-incomplete) ;;
+        --rehearsal-unlicensed) notices_flags=(--rehearsal-unlicensed) ;;
         --programs) programs=${2:?--programs needs a folder}; shift ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
 done
-output=${1:?usage: $0 [--rehearsal-incomplete] [--programs <dir>] <output-dir> <target>...}
+output=${1:?usage: $0 [--rehearsal-unlicensed] [--programs <dir>] <output-dir> <target>...}
 shift
 (($# > 0)) || { echo 'name at least one target' >&2; exit 1; }
 mkdir -p "$output"
