@@ -261,7 +261,12 @@ async fn enroll_and_backup_over_the_wire() {
         body["result"]["lastGeneration"]["generation"],
         serde_json::json!(2)
     );
-    assert_eq!(body["result"]["staleness"], serde_json::json!("fresh"));
+    // Both runs backed up one named module, which is no full backup of the
+    // computer, so status still says that one is missing.
+    assert_eq!(
+        body["result"]["staleness"],
+        serde_json::json!("STALE: no backup within 3 days")
+    );
 
     // restore.run generation 1 into a fresh root: the ORIGINAL bytes
     // come back although the source tree has since changed — the
