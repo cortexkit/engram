@@ -31,7 +31,7 @@ required-features = ["doctor-conformance"]
 chrono = { workspace = true, features = ["clock"] }
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
-cortexkit-doctor = "=0.4.2"
+cortexkit-doctor = "=0.6.1"
 cortexkit-lease = "=0.1.11"
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
@@ -71,7 +71,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 cortexkit-lease = { version = "=0.1.11", features = ["test-support"] }
 
 [dev-dependencies]
-cortexkit-doctor-conformance = "=0.4.2"
+cortexkit-doctor-conformance = "=0.6.1"
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-store = { path = "../engram-store", features = ["test-sql-trace"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
