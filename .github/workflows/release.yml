@@ -75,7 +75,7 @@ jobs:
             # ci.yml by name. scripts/test_release.py keeps this list equal to it.
             green=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json status,conclusion,jobs \
               --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == [
-                "lint (native)", "lint (wasm)", "preflight (ubuntu-24.04)",
+                "lint (native)", "lint (wasm)", "lint (windows)", "preflight (ubuntu-24.04)",
                 "tests (core, false)", "tests (harness, true)",
                 "tests (module-it, true, 1/8)", "tests (module-it, true, 2/8)",
                 "tests (module-it, true, 3/8)", "tests (module-it, true, 4/8)",

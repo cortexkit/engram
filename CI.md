@@ -18,7 +18,7 @@ On every branch push and pull request:
   It must pass before compilation.
 - Workers run `scripts/check-file-sizes.sh` before delivery and
   `scripts/check-file-sizes.selftest.sh` when changing the file-size gate.
-- Parallel native Clippy (all workspace targets) and wasm build/Clippy.
+- Parallel native and Windows Clippy (all workspace targets) and wasm build/Clippy.
 - Parallel tests: core (including database and integration tests), store,
   module units except `tests::fold_scale_worker::` (8 parts), the complete
   `module-it` suite (8 parts), other module integration targets (2 parts), Worker native
@@ -100,7 +100,7 @@ is done: 60 minutes before, 24 with parts.
 
 | Job | One job | In parts |
 | --- | ---: | ---: |
-| preflight, both lint jobs, store | 1 to 2 | |
+| preflight, all lint jobs, store | 1 to 2 | |
 | core, harness, worker-real | 7 to 10 | |
 | worker-unit | 9 to 11 | |
 | module-targets | 18 to 22 | 2 parts, not measured yet |
