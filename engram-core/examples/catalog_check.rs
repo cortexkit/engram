@@ -71,8 +71,8 @@ fn main() {
                 // is no root to check. Guessing one and reporting on it is how
                 // a pre-flight ends up validating a directory nobody captures.
                 println!(
-                    "NO ROOT TO CHECK: neither XDG_DATA_HOME nor HOME is set, so the fleet data\n  \
-                     home cannot be derived. Pass it: catalog_check <fleet-data-home>"
+                    "NO ROOT TO CHECK: no environment variable names your home folder, so the fleet\n  \
+                     data home cannot be derived. Pass it: catalog_check <fleet-data-home>"
                 );
                 std::process::exit(1);
             }

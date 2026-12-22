@@ -971,21 +971,18 @@ pub fn scan_coverage(root: &Path, fleet_data_home: Option<&Path>) -> ScanCoverag
     }
 }
 
-/// The fleet data home for this environment: `<data home>/cortexkit`.
-///
-/// This re-derives the XDG ladder that `cortexkit_store_types::resolve_data_home`
-/// owns, which that crate asks callers not to do, because engram-core does not
-/// depend on it and gaining a dependency for one path would relock the
-/// workspace. The copy is limited to the two rungs that decide a data home on
-/// the platforms this tool runs on, and it is only ever used to answer "is the
-/// root I was pointed at the fleet one?" — a wrong answer downgrades a proven
-/// verdict to UNRESOLVED, which still exits non-zero, rather than inventing one.
+/// The fleet data home for this environment: `<data home>/cortexkit`, by the
+/// same rules as the daemon that hands every module its data directory. `None`
+/// if the environment names no home.
 pub fn conventional_fleet_data_home() -> Option<PathBuf> {
-    fleet_data_home_from(
-        non_empty_env("XDG_DATA_HOME"),
-        non_empty_env("HOME"),
-        non_empty_env("APPDATA"),
-    )
+    fleet_home_in(&cortexkit_store_types::resolve_data_home())
+}
+
+/// Without any home, the resolver answers a path relative to the current
+/// directory, which says nothing about where the fleet keeps its data.
+fn fleet_home_in(data_home: &str) -> Option<PathBuf> {
+    let data_home = Path::new(data_home);
+    (data_home != Path::new(".local/share")).then(|| data_home.join("cortexkit"))
 }
 
 /// The source root for ConfigHome entries, using the same home-directory ladder
@@ -1017,23 +1014,6 @@ fn fleet_config_home_from(
         }
     }
     home.map(|home| PathBuf::from(home).join(".config"))
-}
-
-/// The ladder itself, over explicit values so it can be tested without touching
-/// the process environment. Empty values count as unset, as the resolver does.
-fn fleet_data_home_from(
-    xdg_data_home: Option<OsString>,
-    home: Option<OsString>,
-    app_data: Option<OsString>,
-) -> Option<PathBuf> {
-    let data_home = if let Some(xdg) = xdg_data_home {
-        PathBuf::from(xdg)
-    } else if cfg!(windows) {
-        PathBuf::from(app_data?)
-    } else {
-        PathBuf::from(home?).join(".local").join("share")
-    };
-    Some(data_home.join("cortexkit"))
 }
 
 fn non_empty_env(key: &str) -> Option<OsString> {
@@ -1618,24 +1598,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The XDG ladder copy: the override wins, `HOME` is the fallback, and an
-    /// environment with neither names nothing rather than guessing a root.
     #[test]
-    #[cfg(not(windows))]
-    fn the_fleet_data_home_ladder_prefers_the_xdg_override() {
-        let from_xdg = fleet_data_home_from(
-            Some(OsString::from("/rig/data")),
-            Some(OsString::from("/home/op")),
-            None,
-        );
-        assert_eq!(from_xdg, Some(PathBuf::from("/rig/data/cortexkit")));
-
-        let from_home = fleet_data_home_from(None, Some(OsString::from("/home/op")), None);
+    fn an_environment_without_a_home_names_no_fleet() {
         assert_eq!(
-            from_home,
-            Some(PathBuf::from("/home/op/.local/share/cortexkit"))
+            fleet_home_in("/rig/data"),
+            Some(Path::new("/rig/data").join("cortexkit"))
         );
-
-        assert_eq!(fleet_data_home_from(None, None, None), None);
+        let relative = Path::new(".local").join("share");
+        assert_eq!(fleet_home_in(relative.to_str().unwrap()), None);
     }
 }
