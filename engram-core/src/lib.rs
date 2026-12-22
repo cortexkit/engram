@@ -13,6 +13,8 @@
 
 pub mod account;
 #[cfg(feature = "client")]
+pub mod allocator;
+#[cfg(feature = "client")]
 pub mod archive_file;
 #[cfg(feature = "capture-db")]
 pub mod capture_db;

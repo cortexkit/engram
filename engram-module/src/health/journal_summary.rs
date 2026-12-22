@@ -81,6 +81,9 @@ impl EngramState {
                 sizes,
             })
         };
+        // The journal just dropped can have taken hundreds of megabytes, and
+        // no other call this large may follow until the next backup.
+        engram_core::allocator::release_free_memory();
         if let Some(key) = key {
             let mut kept = kept();
             // One summary per generation, newest read first.

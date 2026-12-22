@@ -179,12 +179,35 @@ impl RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
+        let mut ended = None;
         if let Ok(mut slot) = self.run_slot.lock() {
-            *slot = None;
+            ended = slot.take();
             self.active_run
                 .store(0, std::sync::atomic::Ordering::Release);
         }
+        // These runs can need gigabytes for page maps, journals and object
+        // buffers, and the daemon then idles for hours. Every one of them ends
+        // here, whether it succeeded or not, after its own data is dropped.
+        if ended.is_some_and(|run| {
+            matches!(
+                run.kind,
+                RunKind::Backup
+                    | RunKind::Publish
+                    | RunKind::Restore
+                    | RunKind::Verify
+                    | RunKind::BootRecovery
+            )
+        }) {
+            #[cfg(test)]
+            MEMORY_RELEASES.with(|count| count.set(count.get() + 1));
+            engram_core::allocator::release_free_memory();
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MEMORY_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]

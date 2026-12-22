@@ -530,3 +530,49 @@ fn lifecycle_ops_and_a_manual_verify_refuse_while_another_run_holds_the_guard() 
     drop(publish);
     let _ = std::fs::remove_dir_all(path);
 }
+
+/// The allocator is asked to give memory back exactly once per run, whatever
+/// the outcome, and not by a caller that never ran.
+#[test]
+fn every_finished_run_releases_free_memory_once() {
+    let _kdf_slot = kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let releases = |run: &dyn Fn()| {
+        let before = MEMORY_RELEASES.with(std::cell::Cell::get);
+        run();
+        MEMORY_RELEASES.with(std::cell::Cell::get) - before
+    };
+    let backup = |descriptor: &std::path::Path| {
+        state.backup_run_management(&json!({
+            "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true,
+        }))
+    };
+    let descriptor = std::path::Path::new(&descriptor);
+    assert_eq!(
+        releases(&|| assert_eq!(
+            backup(&path.join("missing")).unwrap_err().0,
+            "capture_failed"
+        )),
+        1
+    );
+    assert_eq!(releases(&|| drop(backup(descriptor).unwrap())), 1);
+    assert_eq!(
+        releases(&|| drop(state.backup_verify(&json!({})).unwrap())),
+        1
+    );
+    for kind in [RunKind::Restore, RunKind::Publish, RunKind::BootRecovery] {
+        assert_eq!(
+            releases(&|| drop(RunGuard::acquire(&state, kind).unwrap())),
+            1,
+            "{kind:?}"
+        );
+    }
+    let guard = RunGuard::acquire(&state, RunKind::Verify).unwrap();
+    assert_eq!(
+        releases(&|| assert_eq!(backup(descriptor).unwrap_err().0, "busy")),
+        0
+    );
+    drop(guard);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
