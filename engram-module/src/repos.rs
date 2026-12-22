@@ -523,7 +523,13 @@ fn configured_probe_timeout(_root: &Path) -> Duration {
 fn start_root_probe(root: &Path) -> Arc<RootProbe> {
     let mut probes = root_probes().lock().unwrap();
     if let Some(probe) = probes.get(root) {
-        return Arc::clone(probe);
+        // A result that arrived after its deadline has no reader left. It
+        // describes the folder as it was back then, for example before the
+        // person answered a privacy prompt, so look again.
+        let late = Instant::now() >= probe.deadline && probe.state.lock().unwrap().result.is_some();
+        if !late {
+            return Arc::clone(probe);
+        }
     }
     let timeout = configured_probe_timeout(root);
     let probe = Arc::new(RootProbe {
@@ -1324,6 +1330,39 @@ pub(crate) mod tests {
             );
         }
         drop(block);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A folder can stay blocked past the time limit, for example until the
+    /// person answers a privacy prompt. The answer that arrives late says
+    /// nothing about the next night.
+    #[test]
+    fn a_probe_that_finished_too_late_is_not_reused_by_the_next_discovery() {
+        let base = temp();
+        let root = base.join("prompted");
+        init_repo(&root, "docs/\n");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/note"), b"content").unwrap();
+        let timeout = Duration::from_millis(150);
+        let guard = install_filesystem_block(&root, timeout);
+        let blocked = discover(Ok(vec![root.clone()]));
+        assert_eq!(blocked.skips[0].cause, Cause::RepoRootUnreadable);
+        {
+            let mut state = guard.block.state.lock().unwrap();
+            state.released = true;
+            guard.block.changed.notify_all();
+            while !state.finished {
+                state = guard.block.changed.wait(state).unwrap();
+            }
+        }
+        // Give the fresh probe the ordinary time limit.
+        test_roots().lock().unwrap().get_mut(&root).unwrap().timeout = None;
+
+        let next = discover(Ok(vec![root.clone()]));
+        assert!(next.skips.is_empty(), "{:?}", next.skips);
+        assert_eq!(next.plan.include.len(), 1);
+        assert_eq!(guard.starts(), 2);
+        drop(guard);
         fs::remove_dir_all(base).unwrap();
     }
 
