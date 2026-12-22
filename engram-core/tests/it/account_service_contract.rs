@@ -1,8 +1,5 @@
-//! CKCRED account-JWT and engram-enable attestation contract fixtures,
-//! vendored from cortexkit-account:
-//! - commit 3282b414 (`workers/account/test/fixtures/`) for the original
-//!   account-JWT and engram-enable samples;
-//! - commit f56471b for the two-key overlap samples.
+//! The JWT, engram-enable attestation and two-key overlap samples come from
+//! the CortexKit account service's `workers/account/test/fixtures/` directory.
 //!
 //! Together they prove our verifier against REAL Ed25519 key material
 //! and the REAL production claim shape.
@@ -77,7 +74,7 @@ fn attestation() -> Fixture {
 }
 
 #[test]
-fn two_key_overlap_account_profile_rows_match_ckcred_contract() {
+fn two_key_overlap_account_profile_rows_match_account_service_contract() {
     const ACCEPT: &str = "accept at valid_unix_s against jwks";
     const UNKNOWN_KID: &str = "refetch JWKS once, then reject";
     const MATERIAL_MISMATCH: &str = "reject on signature";
@@ -257,7 +254,7 @@ fn valid_sample_verifies_with_expected_sub() {
         f.valid_at,
         ACCOUNT_JWT_MAX_LIFETIME_SECS,
     )
-    .expect("CKCRED's valid sample must verify under the production ceiling");
+    .expect("the valid account service sample must verify under the production ceiling");
     assert_eq!(claims.sub, "01SAMPLEACCOUNTID0000000000");
     // The ent claim is absent by design (unbuilt entitlement plane):
     // sub-presence gating is the contract until it ships.
@@ -324,7 +321,7 @@ fn tampered_signature_rejects_on_signature() {
 /// with a JWKS THE VERIFIER TRUSTS, so the over-ceiling arms below can
 /// exist at all.
 ///
-/// CKCRED's fixtures carry only the exact production windows, because
+/// The account service fixtures carry only the exact production windows, because
 /// they are the issuer's real output — there is no 901-second sample to
 /// vendor and asking for one would mean asking them to mint something
 /// production never produces. So the ACCEPTED side is proved with THEIR
@@ -367,7 +364,7 @@ fn minted(kid: &str, aud: &str, iat: u64, lifetime: u64) -> (String, Vec<JwksKey
 /// THE CEILING IS PINNED FROM BOTH SIDES, and one side alone would be
 /// worthless.
 ///
-/// The accepted arm uses CKCRED's real 900-second sample: it proves the
+/// The accepted arm uses the account service's 900-second sample: it proves the
 /// verifier admits exactly what production issues. On its own that
 /// passes equally under a verifier with NO ceiling at all.
 ///
@@ -378,8 +375,8 @@ fn minted(kid: &str, aud: &str, iat: u64, lifetime: u64) -> (String, Vec<JwksKey
 /// Together they fix the boundary at exactly 900, which is the point:
 /// the zero-margin policy is deliberate, so an issuance change and a
 /// verifier change must not be able to drift apart silently. If
-/// CKCRED's issuance ever moves to 901, the accepted arm fails here
-/// before it fails in production.
+/// the account service ever issues a lifetime of 901 seconds, the accepted
+/// arm fails here before it fails in production.
 #[test]
 fn the_account_ceiling_admits_the_production_window_and_refuses_one_second_more() {
     let f = account();
@@ -519,11 +516,9 @@ fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// The LIVE prod JWKS (snapshot fetched 2026-07-16 from
-/// https://account.cortexkit.io/.well-known/jwks.json, first prod
-/// deploy) must parse through the same code path the Worker uses:
-/// one Ed25519 key, kid acct-2026-07-15. This pins the trust-root SHAPE
-/// so a JWKS format drift fails here, not at a cutover.
+/// A snapshot of `https://account.cortexkit.io/.well-known/jwks.json` must
+/// parse through the same code path the Worker uses. This checks compatibility
+/// with the service's key document format.
 #[test]
 fn live_prod_jwks_snapshot_parses() {
     let raw = include_str!("../fixtures/live-prod-jwks-snapshot.json");
@@ -532,7 +527,7 @@ fn live_prod_jwks_snapshot_parses() {
     assert_eq!(keys[0].kid, "acct-2026-07-15");
 }
 
-// ---- engram-enable attestation contract (§2A.5a bootstrap authz) ----
+// ---- Engram-enable attestations for bootstrap authorization ----
 
 #[test]
 fn valid_attestation_verifies_with_decoded_tuple() {
@@ -572,10 +567,8 @@ fn expired_attestation_rejects() {
     assert_eq!(err, JwtError::Expired);
 }
 
-/// THE SQUAT ATTACK IN FIXTURE FORM: a resting account JWT
-/// (aud=cortexkit-fed) presented as an engram-enable attestation MUST
-/// reject on audience — this is exactly the A2 stolen-JWT genesis-squat
-/// the bootstrap gate closes.
+/// Reject an account JWT presented as an engram-enable attestation because
+/// its audience does not authorize enrollment.
 ///
 /// IT MUST REJECT ON AUDIENCE AND NOT ON ANYTHING ELSE, which is why
 /// the assertion names the error rather than merely requiring failure.

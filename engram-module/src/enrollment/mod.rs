@@ -164,7 +164,7 @@ pub(crate) fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -
 }
 
 /// Extract the account identity from an account JWT's `sub` claim —
-/// CKCRED's account ULID (26-char Crockford) or the dev fixture's 32-char
+/// The CortexKit account ULID (26-char Crockford) or the dev fixture's 32-char
 /// hex. No signature verification here: the module cannot and need not
 /// judge the token (the Worker edge does); this only READS the identity
 /// the enrollment must adopt so that edge binding can ever pass.
@@ -204,7 +204,7 @@ impl EngramState {
     /// the device and backup keys, then return the new account's recovery
     /// copy locator and the hash of its first control record.
     /// The account identity is ADOPTED from the
-    /// CKCRED account JWT's `sub` (the account ULID): the Worker edge
+    /// Account service JWT's `sub` (the account ULID): the Worker edge
     /// binds every operation to `sub == account`, so a self-minted id
     /// could never write. `localOnly: true` (tests/dev, no cloud)
     /// self-mints explicitly instead.
@@ -291,7 +291,7 @@ impl EngramState {
         } else {
             let jwt = params["accountJwt"].as_str().ok_or((
                 "account_jwt_required".into(),
-                "enrollment adopts the CKCRED account identity from the account JWT; \
+                "enrollment adopts the CortexKit account identity from the account JWT; \
                      pass accountJwt, or set localOnly:true for a \
                      cloud-less enrollment"
                     .into(),

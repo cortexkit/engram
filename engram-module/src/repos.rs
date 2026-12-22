@@ -1,6 +1,6 @@
 //! Which repos engram backs up comes from one source: a fresh answer from the
-//! Entorhinal module's `enumerate` call, which lists this machine's registered
-//! project folders. Engram never keeps its own copy of that list, so a folder
+//! Agents and Projects module's `enumerate` call, which lists this machine's
+//! registered project folders. Engram never keeps its own copy of that list, so a folder
 //! that is no longer bound can't be captured or used for original-path restore.
 //! An invalid `.engram` declaration or a linked listed path rejects that
 //! repo's whole list; missing or unrepresentable listed paths produce notes.
@@ -26,8 +26,8 @@ const WHOLE_FOLDER: &str = ".";
 const ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-// Only the fields engram acts on are read; every other key in Entorhinal's
-// reply is ignored, so a field it adds or drops elsewhere can't stop repo
+// Only the fields Engram acts on are read; every other key in the
+// reply is ignored, so adding or dropping an unused field can't stop repo
 // backup. A missing `projects` or `rootRecords` is still refused by name.
 #[derive(Deserialize)]
 struct Enumeration {
@@ -1203,7 +1203,7 @@ pub(crate) mod tests {
 
     #[test]
     fn live_enumerate_shape_yields_only_bound_roots() {
-        // Same keys and nesting as Entorhinal 0.1.27's real `enumerate` reply
+        // Same keys and nesting as an `enumerate` reply from Agents and Projects
         // (after the `result` envelope is removed), with invented paths. Roots
         // must be absolute, which on Windows needs a drive.
         let w = if cfg!(windows) { r"C:\w" } else { "/w" };

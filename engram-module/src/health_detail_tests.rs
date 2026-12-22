@@ -170,7 +170,7 @@ fn repo_over_backup_limit_health_sentence_and_metrics() {
 
 #[test]
 fn repo_root_unreadable_health_sentence_and_metrics() {
-    let checkout = std::path::PathBuf::from("/Users/example/Downloads");
+    let checkout = std::path::PathBuf::from("/example/Downloads");
     let id = repos::entry_id(&checkout, "");
     let reason = format!(
         "Repository {} wasn't backed up because git rev-parse did not finish within 10 seconds",

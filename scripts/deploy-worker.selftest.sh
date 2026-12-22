@@ -42,7 +42,7 @@ set -euo pipefail
 case "$*" in
   'status --porcelain')
     if [[ "${TEST_DIRTY:-0}" == '1' ]]; then
-      printf ' M CUTOVER_RUNBOOK.md\n'
+      printf ' M ARCHITECTURE.md\n'
     fi
     ;;
   'fetch origin master:refs/remotes/origin/master') ;;

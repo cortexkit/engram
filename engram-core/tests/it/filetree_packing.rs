@@ -509,9 +509,8 @@ fn a_mixed_tree_packs_by_class_publishes_and_restores_byte_exact() {
     assert_restores(&device, &entries, "m/tree", &expected);
 }
 
-/// A filetree the size distribution of broca's session-WAL tree (measured
-/// 2026-09-30: 15,655 files, 634 empty, 8,000 up to 64 KiB, 4,460 of 64 to
-/// 256 KiB, 2,509 of 256 KiB to 1 MiB, 52 larger), scaled down by 50.
+/// A session-log fixture weighted toward small files, with some files too
+/// large to pack so the closure includes both packs and whole chunks.
 #[test]
 fn a_broca_shaped_tree_costs_a_fraction_of_its_old_closure() {
     let device = Device::new("broca");

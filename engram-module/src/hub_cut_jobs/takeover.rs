@@ -746,7 +746,7 @@ pub(super) async fn tick(
         };
         match result {
             Err(Stop::Failure(failure)) => {
-                // The refusal reaches Entorhinal through cut.status; log it too so
+                // The refusal reaches the move driver through cut.status; log it too so
                 // a stopped move can be diagnosed on this computer. Codes and
                 // details here are engram's own, never key material.
                 eprintln!(

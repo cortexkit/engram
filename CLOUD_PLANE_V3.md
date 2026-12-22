@@ -57,8 +57,8 @@ R2 stores ciphertext at `{account}/{object_id}`, generation mirrors under
 See [`objects.rs`](engram-worker/src/objects.rs), the mirror write in
 [`v3/publish.rs`](engram-worker/src/v3/publish.rs#L738-L806), the intent key in
 [`v3/sweep.rs`](engram-worker/src/v3/sweep.rs#L1007-L1013), and
-[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Entorhinal’s identity log and
-records live in the shared hub, not in this account or its wipe inventory.
+[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Agent identity and move state
+are not in this account or its wipe inventory.
 
 ## Sets and closures
 
@@ -455,22 +455,23 @@ instead of assuming failure or inventing a new head.
 Pending data normally becomes flush-due at five minutes, with explicit flush
 and backlog overrides. The scheduler skips sessions not due for work; waking
 the daemon is not itself a network request. See
-[`main.rs`](engram-module/src/main.rs#L13215-L13237), the scheduler in
-[`main.rs`](engram-module/src/main.rs#L11114-L11145), and these expedited paths:
+[`session_flush_due`](engram-module/src/session_runtime/fold.rs#L108-L115), the
+[scheduler](engram-module/src/session_runtime/scheduler.rs#L1652-L1666), and
+these expedited paths:
 
 - `session.cover` directly drives one bounded writer pass under the session
   lane before returning; an idle-released container can return local offsets
   without reacquiring. It is not an unbounded drain promise. See
   [`session_door.rs`](engram-module/src/session_door.rs#L877-L898).
 - `session.handoff` drives final fold/coverage before releasing an active
-  container. See [`main.rs`](engram-module/src/main.rs#L9822-L9921).
+  container. See [`session_handoff_in_store`](engram-module/src/session_runtime/lease.rs#L135-L220).
 - Checkpoint and trim persist a flush request and wake the writer; they do not
   upload inline merely because the API returned. A hub seal does not request
   a cloud flush.
 - A successful bounded pass with remaining WAL or trim work records backlog
   and wakes another pass without another five-minute wait. Normal retry/CAS
   spacing still applies. See
-  [`main.rs`](engram-module/src/main.rs#L8813-L8878).
+  [`finish_session_writer_pass`](engram-module/src/session_runtime/writer.rs#L510-L537).
 
 After 30 quiet minutes, idle release requires no pending upload, fold,
 compaction, trim or cut work, plus verified cloud coverage and a folded head.
@@ -478,7 +479,7 @@ The daemon stops renewing when no eligible busy container remains. A released
 container needs no per-container polling traffic: the isolated idle test drives
 a day's writer/renewal ticks with zero requests. This does not stop the process
 scheduler or traffic for other busy containers. See idle release/renewal in
-[`main.rs`](engram-module/src/main.rs#L10501-L10882) and
+[`scheduler.rs`](engram-module/src/session_runtime/scheduler.rs#L906-L1180) and
 [`f2_tests.rs`](engram-module/src/session/f2_tests.rs#L724-L761).
 
 Session `plane_version` 2 is the ordinary fold format (`ESC1`/`ESI1`);

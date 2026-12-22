@@ -396,7 +396,7 @@ mod tests {
     fn removed_worker_url_loads_with_one_warning_and_is_ignored() {
         let p = tmp(
             "removed-worker-url.jsonc",
-            r#"{"workerUrl": "https://engram-worker.example.workers.dev", "meteredUploadOptin": false}"#,
+            r#"{"workerUrl": "https://old-cloud.example", "meteredUploadOptin": false}"#,
         );
         let mut warnings = Vec::new();
         let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))

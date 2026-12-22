@@ -197,7 +197,7 @@ impl Drop for StaleHeadResyncScope {
 pub struct CloudTarget {
     pub base_url: String,
     pub jwt: String,
-    /// CKCRED engram-enable attestation (JWS), present only for the
+    /// Engram-enable attestation (JWS) from the CortexKit account service, only for the
     /// bootstrap ops it authorizes (genesis + wrapper PUT). Short-lived
     /// (~5 min TTL), so it is threaded per-run, never persisted.
     pub attestation: Option<String>,

@@ -264,7 +264,7 @@ def branch_patterns_include(ref: str, patterns: list[str]) -> bool:
     """Evaluate a GitHub `branches:` list the way GitHub does: in order, a
     positive pattern includes the ref, a later `!` pattern excludes it, and a
     later positive pattern re-includes it. `any()` over the positives approved
-    branches GitHub would never build (BROCA's specimen: `train/**` followed by
+    branches GitHub would never build (for example, `train/**` followed by
     `!train/blocked/**`), and the trigger probe cannot catch that because its
     own ref is one the list legitimately includes."""
     included = False

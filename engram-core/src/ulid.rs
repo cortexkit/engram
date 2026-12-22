@@ -1,6 +1,6 @@
-//! Crockford-base32 ULID codec for the CKCRED account identity.
+//! Crockford-base32 ULID codec for the CortexKit account identity.
 //!
-//! The account identity natively lives in CKCRED: a prod account JWT's
+//! The CortexKit account service issues the account identity: its JWT's
 //! `sub` (and the attestation's `account_id`) is a 26-character
 //! uppercase Crockford-base32 ULID whose decoded value is exactly 16
 //! bytes. Engram adopts that identity at enrollment — the decoded bytes
@@ -77,7 +77,7 @@ mod tests {
         // Wrong length.
         assert_eq!(decode("01ARZ3NDEKTSV4RRFFQ69G5FA"), None);
         assert_eq!(decode("01ARZ3NDEKTSV4RRFFQ69G5FAV0"), None);
-        // Excluded Crockford letters (the CKCRED sample fixture's fake
+        // Excluded Crockford letters (the account JWT fixture's fake
         // sub contains I and L — it must NOT decode).
         assert_eq!(decode("01SAMPLEACCOUNTID000000000"), None);
         assert_eq!(decode("0ILOU3NDEKTSV4RRFFQ69G5FAV"), None);

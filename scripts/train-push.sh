@@ -123,10 +123,10 @@
 set -euo pipefail
 
 # Run from a private copy of this file. bash reads a script incrementally, so an
-# edit to scripts/train-push.sh while a train is watching CI (a pick of a
-# peer's fix, a rebase that moves the file) shifts the running instance's read
+# edit to scripts/train-push.sh while a train is watching CI (for example, a
+# rebase that modifies the file) shifts the running instance's read
 # offset and it dies at its next statement with a syntax error, after CI went
-# green and before the fast-forward (train 121, 2026-09-19). The copy is
+# green and before the fast-forward. The copy is
 # immune; the instance remembers the real path for its own diagnostics.
 if [ -z "${TRAIN_PUSH_EXEC_COPY:-}" ]; then
   train_push_copy="$(mktemp "${TMPDIR:-/tmp}/train-push.XXXXXX")"
@@ -194,7 +194,7 @@ probe_attempts="${TRAIN_PUSH_PROBE_ATTEMPTS:-12}"
 probe_sleep="${TRAIN_PUSH_PROBE_SLEEP:-10}"
 # Failing job or step names that mean the red is dependency skew rather than
 # a broken change: in this repo those are the Cargo.lock and manifest checks.
-# Steps are matched too because a seat with single-job CI names its jobs after
+# Steps are matched too because a repository with single-job CI may name its jobs after
 # the platform, and the lock check is a step inside it. Extend the pattern
 # when a repo names such a job or step something else.
 skew_pattern="${TRAIN_PUSH_SKEW_PATTERN:-}"
@@ -429,7 +429,6 @@ fi
 # Limit: the lock is local, refs are remote, so this sees trains on this box
 # only. One operator, one box here; a second machine driving the same remote is
 # invisible to it, which is why leftover refs are still listed below.
-# (Lifted from BROCA's train-push, d588cb6c.)
 # Absolute so locks and heartbeats remain addressable after the launch cwd is
 # removed; later diagnostics can also name a path usable from anywhere.
 #
@@ -1839,7 +1838,7 @@ rebase_onto_main() {
   # re-performs the merges and loses the same adjustment unless rerere holds
   # it. A merge is a permitted train shape (see the header), so refuse the
   # automatic requeue and leave the remote train ref intact for the operator,
-  # who knows what the merge resolved. (BROCA's find, 2026-09-11.)
+  # who knows what the merge resolved.
   merges="$(git -C "$REPO" rev-list --merges "$remote_default..$before" 2>/dev/null || true)"
   if [ -n "$merges" ]; then
     {

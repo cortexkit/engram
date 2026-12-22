@@ -650,8 +650,8 @@ async fn without_registration_channel_engram_never_reaches_the_owner() {
     assert!(owner.calls().is_empty(), "{:?}", owner.calls());
 }
 
-/// Engram learns which repos to back up by calling the Entorhinal module's
-/// `enumerate` over the daemon's management routing on a self-claim connection.
+/// Engram learns which repos to back up by calling `enumerate` on Agents and
+/// Projects over the daemon's management routing on a self-claim connection.
 /// Each backup runs after the registration frame loop starts and must fetch
 /// fresh roots with `claim: own`, not a legacy identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -3,11 +3,9 @@
 //! from the account service's published JWKS (kid-matched, two-key
 //! rotation overlap).
 //!
-//! This is the READ/entitlement gate only — mutations ride §2A signed
-//! requests, never JWTs. Per the CKCRED build-ahead contract the gate
-//! is `sub` presence (a valid account identity); the `ent` claims
-//! array joins as a one-line check when the account service ships
-//! entitlements.
+//! The JWT `sub` identifies the CortexKit account. A JWT is not proof of an
+//! enrolled device's approval; destructive actions also check the device's
+//! signature on the operation.
 //!
 //! No external JWT crate: the format is three base64url segments and
 //! one Ed25519 verify — a dependency would be more surface than the
@@ -445,7 +443,7 @@ mod tests {
     }
     use ed25519_dalek::{Signer, SigningKey};
 
-    /// A static signed fixture, the shape CKCRED publishes: one JWKS
+    /// A static signed fixture in the account service's format: one JWKS
     /// with two keys (rotation overlap), tokens signed under each.
     fn fixture() -> (Vec<JwksKey>, SigningKey, SigningKey) {
         let k1 = SigningKey::from_bytes(&[0x21; 32]);

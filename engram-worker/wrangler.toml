@@ -6,15 +6,15 @@
 name = "engram-worker"
 main = "entrypoint.mjs"
 compatibility_date = "2026-07-01"
-# Backup and Restore's built-in cloud address. The workers.dev address is off:
-# every computer uses this one.
+# Backup and Restore uses this custom domain. The default Worker subdomain
+# is disabled.
 workers_dev = false
 routes = [{ pattern = "backup.cortexkit.io", custom_domain = true }]
 
 [build]
 # `cargo metadata --locked` runs first because worker-build's cargo invocation
 # rewrites the workspace lock when a path-dependency sibling has moved, even
-# with --locked passed through (measured 2026-09-18). Refusing before the build
+# with --locked passed through. Refusing before the build
 # turns a silent lock rewrite into a loud "lock is stale" failure.
 # The real-Worker test harness (engram-worker-harness, `run_worker_build`)
 # runs these same steps once per test process and starts Wrangler from a copy
@@ -77,8 +77,8 @@ ENGRAM_ACCOUNT_ERASE = "0"
 # Keep credit enforcement off until the account service and backup systems
 # have been verified together.
 ENGRAM_CREDIT = "0"
-# Production posture (cutover 2026-07-19): live CKCRED JWKS + genesis
-# attestation enforcement.
+# Production uses the CortexKit account service's live JWKS and requires
+# a genesis attestation.
 #
 # The URL is the ONLY trust-root source. An inline ACCOUNT_JWKS used to
 # override it, which made rolling back a matter of setting one secret --

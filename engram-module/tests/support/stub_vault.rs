@@ -493,7 +493,7 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<VaultState>>) {
                         own_claim,
                         principal: principal.clone(),
                     });
-                    // Claustrum serves only the caller's own space; a caller
+                    // The vault serves only the caller's own space; a caller
                     // it cannot place is told the item does not exist.
                     if request["method"] == RECOVERY_DERIVED_KEY
                         && (!own_claim

@@ -1707,7 +1707,7 @@ pub(crate) fn abort_source(
     }
     // Keep a failed cut marked failed after cleanup is requested, so
     // `cut.status` still reports why the upload failed to the agent-move
-    // service (Entorhinal) that started the move.
+    // service (Agents and Projects) that started the move.
     if row.state != CutState::Failed {
         row.state = CutState::Aborted;
     }

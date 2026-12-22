@@ -1,18 +1,18 @@
 # Filetree packing
 
-Status: implemented 2026-09-30 (design draft 3, two review rounds). On a fixture shaped like broca's tree (scaled 1/50, 313 files) the entry's closure fell from 307 objects to 40. Of broca's WAL files modified in a day, almost all were created that day (2 of 3,813 were older), so hot packs mostly hold new files that turn cold after one capture.
+Filetree packing is implemented. On a 313-file session-log test fixture, the entry's closure fell from 307 objects to 40.
 
 ## Problem
 
 A filetree entry costs one closure object per small file: `capture_filetree_candidates` (engram-core `staging.rs`) stages each file separately, and the chunker (`chunker.rs`) emits a file of at most `MIN_CHUNK` (256 KiB) as one Chunk, and usually one of at most `TARGET_CHUNK` (1 MiB) too. Every object costs a claim, Durable Object rows and R2 operations each generation, and counts against the 65,536-object generation limit.
 
-broca's session-WAL tree, measured 2026-09-30 after its first 7-day fold: 15,655 files, 2.03 GB; 634 empty, 8,000 at most 64 KiB, 4,460 from 64 to 256 KiB (0.86 GB together with the smaller ones), 2,509 from 256 KiB to 1 MiB (1.07 GB), 52 above 1 MiB; 3,771 modified in the last 24 hours. New files arrive at 1,100-3,700 a day. It is the largest consumer of the generation limit.
+An entry with many small files can consume a large share of the generation limit even when its byte count is modest.
 
 ## Design
 
 ### What is packed
 
-Regular files of 1 byte to `PACK_MEMBER_MAX` = 1 MiB in a Filetree entry. With a 256 KiB cutoff broca's 2,509 medium files would stay one object each (~3,500 objects instead of ~2,700), so the cutoff is `TARGET_CHUNK`. Files above it keep content-defined chunking unchanged. A zero-byte file keeps its current representation (an item with no data refs).
+Regular files of 1 byte to `PACK_MEMBER_MAX` = 1 MiB in a Filetree entry. The cutoff is `TARGET_CHUNK` so files between 256 KiB and 1 MiB can share a pack rather than each requiring an object. Files above it use content-defined chunking. A zero-byte file is an item with no data refs.
 
 ### Pack objects
 
@@ -22,7 +22,7 @@ A pack is a sealed object holding the concatenated plaintext of its members, Zst
 
 **Ownership.** A pack belongs to one entry. All its members are that entry's files, sealed by one capture. Reuse is scoped so this stays true (below).
 
-**Hot and cold packs.** A member whose file was modified within the capture cadence (24 hours; captures run daily and no event triggers one, so this is a time window, not a change detector) goes into a hot pack; the others go into cold packs. Actively appended files (broca's live sessions) are then rewritten into packs with each other and die together, instead of leaving one dead member in each cold pack every capture.
+**Hot and cold packs.** A member whose file was modified within the capture cadence (24 hours; captures run daily and no event triggers one, so this is a time window, not a change detector) goes into a hot pack; the others go into cold packs. Actively appended files are rewritten into packs with each other instead of leaving one obsolete member in each cold pack every capture.
 
 ### Manifest
 
@@ -44,7 +44,7 @@ The dedup map gets a separate filetree-member namespace. It is not a new kind of
 - `offset + len <= pack raw_len`;
 - the pack is one of this entry's packs in the parent head.
 
-During capture, a file up to `PACK_MEMBER_MAX` looks up only member rows for its own entry. It ignores whole rows, so the first capture after the change packs every small file (a one-time rewrite, ~2 GB for broca) and static trees convert too. A pack selected for repack in this capture is excluded from every lookup.
+During capture, a file up to `PACK_MEMBER_MAX` looks up only member rows for its own entry. It ignores whole rows, so the first packed capture rewrites small files even in static trees. A pack selected for repack in this capture is excluded from every lookup.
 
 Liveness: the member rows come only from the published head, and ClaimBatch refuses reuse of an object that is not exactly Live. The client answers that refusal by evicting the object id and re-planning (the existing bounded self-heal in `evict_dedup_object_ids`, engram-module `main.rs`). That function purges only the chunk rows today; it must also purge every member row naming the evicted pack. On the re-plan those files are new members and are re-read from local files and sealed into new packs, so a refused pack never needs its old bytes. A binding that is live but wrong (an in-bounds range that does not hash to the item digest) is caught by `backup.verify` and at restore (below), never by publish, which makes the verify change load-bearing.
 
@@ -65,7 +65,7 @@ The rules that keep the two passes consistent:
 - **Every item that is sealed takes its digest, length and size class from the sealing pass's own read of the bytes it seals**, exactly as `stage_stream_inner` hashes what it chunks today. A file that changed between the passes is captured as its pass-2 bytes; recording pass-1 metadata for it would publish a digest its packed bytes do not match, which fails only at restore.
 - Pass 2 re-classifies size: a file that grew past `PACK_MEMBER_MAX` is chunked, never packed, so a pack can never exceed its bound; a file that shrank to zero becomes an empty item.
 - An unchanged member that is reused is not re-read. It is captured as of the hash pass, whose digest matched the member row, so it is consistent, merely a little older (the same per-file skew a one-pass capture has, over a longer window).
-- A file that disappears between the passes is left out of the generation, as if the walk had not seen it, rather than failing the capture: broca's fold deletes files while captures run. A test covers it.
+- A file that disappears between the passes is left out of the generation, as if the walk had not seen it. A writer can legitimately retire an old file while capture is running.
 
 ### Cap escalation
 
@@ -80,7 +80,7 @@ The reserves are conservative, not mathematical minima, so a refusal means no co
 ### Verify and restore
 
 - `plan_entry_verification` collapses all ranges on one object into one `VerifyObject::Data` with the first item's path. It must carry, per range, the item path, digest and length. `verify_object` hashes a range and compares it with the item digest only when the item's data is exactly that one ref and `len == raw_len` (a multi-chunk item's range digest is not its item digest). A failure names the member's own path.
-- Restore groups the items being materialised by pack: fetch a pack once, write its members, drop it. Today each member would fetch, decrypt and hash the whole pack (about 7-8x the download for broca). A fetch-once cache of every pack would hold the tree's whole plaintext (~2 GB for broca); a bounded cache of a few packs serves the paths that cannot group. Grouping keeps every per-item check: path validation, the duplicate-destination check and the streamed digest check.
+- Restore groups the items being materialised by pack: fetch a pack once, write its members, drop it. This avoids fetching, decrypting and hashing the whole pack for each member without keeping the tree's whole plaintext in a cache. A bounded cache of a few packs serves the paths that cannot group. Grouping keeps every per-item check: path validation, the duplicate-destination check and the streamed digest check.
 
 ### Tooling
 
@@ -112,7 +112,6 @@ Pre-release: a clean switch, no dual path. The first capture after the change pa
 Open after round 2, for the implementation to check:
 - whether a new page-db tip can share a plaintext digest with the head tip (the three-way routing is safe either way; this only decides whether the old code could have panicked);
 - whether restore removes a partially written destination file after an item's digest check fails;
-- broca's session lifetime against the daily cadence, which decides how much hot/cold segregation saves; measure it on the live tree before and after.
 
 ## Draft 1 review findings addressed
 
@@ -127,7 +126,6 @@ Open after round 2, for the implementation to check:
 - Repack source: local files, two passes.
 - `entry_churn` tooling.
 - Hot/cold segregation for actively appended files.
-- The 256 KiB cutoff left broca's medium files unpacked. Raised to 1 MiB.
 
 ## Draft 2 review findings addressed
 

@@ -4,6 +4,8 @@ All requests are `{ "method": string, "params": object }` on the module
 management route. Responses are `{ "result": object }`; a rejected request
 is a typed route error. Hex strings are lowercase and fixed-width.
 
+## Common reply limit
+
 All management and `session-door` replies are capped at
 **4,194,283 serialized JSON body bytes**, including `result` wrappers and JSON
 escaping, to fit a 4 MiB daemon frame with its 21-byte header. An oversized
@@ -1174,7 +1176,7 @@ still references the archive and the agent move or archive operation using it
 
 ## Agent identity and records
 
-Entorhinal stores its identity log and records in the shared hub. Engram no
-longer exposes `agent-sync`, `identity_log.*`, `record.*` or checkout-claim
+Agents and Projects (`entorhinal`) owns agent identity and checkout. Engram
+does not expose `agent-sync`, `identity_log.*`, `record.*` or checkout-claim
 methods, and the Worker does not route them. The [session-door and cut
-contracts](AGENT_SYNC.md#the-transport-engram-provides) still apply.
+contracts](AGENT_MOVES.md#the-transport-engram-provides) still apply.

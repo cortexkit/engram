@@ -1,7 +1,7 @@
 //! A participant stream is a module's opaque bytes within a session container,
 //! formed by concatenating its admitted records. The daemon-attested caller
 //! module ID names it (`reserved:<module_id>`) and scopes ordinary stream
-//! operations. Entorhinal can also discard another module's waiting import.
+//! operations. Agents and Projects can also discard another module's waiting import.
 
 #[derive(Clone)]
 pub(crate) struct Binding {

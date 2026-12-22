@@ -24,7 +24,7 @@ fn cloud_enrollment_requires_per_call_account_jwt_unless_local_only() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-/// The enrollment adopts the CKCRED account identity: the JWT sub is
+/// The enrollment adopts the CortexKit account identity: the JWT sub is
 /// the source of the crypto account id, in both prod (ULID) and dev
 /// fixture (hex) encodings, and garbage fails closed.
 #[test]
@@ -42,7 +42,7 @@ fn account_identity_is_adopted_from_jwt_sub() {
     // Dev fixture shape: 32-char hex round-trips.
     let adopted = account_id_from_jwt_sub(&payload(&"ab".repeat(16))).unwrap();
     assert_eq!(adopted, [0xAB; 16]);
-    // A malformed sub (the CKCRED sample fixture's fake, which is 27
+    // A malformed sub (the account JWT fixture's fake, which is 27
     // chars and contains excluded letters) is refused.
     assert!(account_id_from_jwt_sub(&payload("01SAMPLEACCOUNTID0000000000")).is_err());
     assert!(account_id_from_jwt_sub("not-a-jwt").is_err());

@@ -1,21 +1,12 @@
-//! Fleet catalog discovery (SUBC ruling, option (a)): each module
-//! ships `engram-catalog.json` at its own data-dir root, and engram
-//! walks the daemon data home's module directories. The layout
-//! `<data_home>/cortexkit/<module_id>/` is CONTRACT (the same storage
-//! convention subc delivers via HELLO_ACK descriptors), not an
-//! implementation accident. The eventual replacement — descriptors
-//! declared through the HELLO surface — is SUBC-owned and will arrive
-//! as a subc-protocol change.
+//! Each module ships `engram-catalog.json` at its own data-directory root.
+//! Engram walks the CortexKit daemon's module directories, following the
+//! `<data_home>/cortexkit/<module_id>/` layout used by `HELLO_ACK`.
 //!
-//! This layout is a COPIED fact, not a called one: engram derives the
-//! fleet root by taking the parent of its own HELLO_ACK data dir, and
-//! nothing links that derivation to subc's writer. A divergence would be
-//! silent by construction -- discovery would walk a directory that is
-//! internally consistent and simply not where the fleet lives. So the
-//! date below is the only mechanism: re-derive against a running daemon
-//! (keystore dir sits exactly one level under the fleet root, and
-//! discovery finds every enrolled module) whenever subc's storage
-//! convention is touched. Last re-derived 2026-09-06 (16 modules found).
+//! Engram derives the common root from the parent of its `HELLO_ACK` data
+//! directory, not from the daemon code that creates those directories. When
+//! the daemon's layout changes, verify against a running daemon that the
+//! keystore directory is still one level below the root and discovery still
+//! finds every enrolled module. Otherwise discovery can walk the wrong root.
 //!
 //! The copy is also CROSS-CHECKED at runtime against the callable that
 //! exists (`cortexkit_store_types::module_data_dir`), which is the
@@ -25,7 +16,7 @@
 //! disagree the daemon logs it, so the silent-by-construction divergence
 //! above becomes loud without a human remembering to re-derive.
 //!
-//! Two pins from the ruling, both fail-loud:
+//! Discovery reports missing and invalid catalogs rather than guessing:
 //! - a module data dir WITHOUT a descriptor is NOT ENROLLED (reported
 //!   as such, never guessed at);
 //! - a descriptor whose module_id mismatches its directory name is an
@@ -114,7 +105,7 @@ pub struct FleetDiscovery {
 /// every worktree back in the list and undo the separation this exists to make.
 ///
 /// SQLite files carry no one extension: modules in this fleet name theirs
-/// `.db`, `.sqlite` or `.sqlite3` (Magic Context's `state/mc.sqlite3`), and
+/// `.db`, `.sqlite` or `.sqlite3`, and
 /// `.db3` is SQLite's own suggestion, so all four count.
 ///
 /// A read failure counts as zero rather than refusing. This feeds a status
@@ -204,7 +195,7 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
                     error: format!("descriptor rejected: {e:?}"),
                 }),
                 Ok(plan) => {
-                    // Ruling pin: module_id must match the dir name. The verdict
+                    // The module ID must match the directory name. The verdict
                     // on a mismatch depends on whether the named module turns up
                     // enrolled somewhere else in this same walk, which is not
                     // known until every directory has been read, so the decision

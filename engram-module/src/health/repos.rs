@@ -184,7 +184,7 @@ pub(crate) fn format_thousands(value: u64) -> String {
 /// Payload chunk objects are never read. An entry whose pieces are no
 /// longer staged reports null file and byte counts. An entry that the
 /// current repo discovery no longer plans (a checkout that is unbound, a
-/// `.engram` line that was removed, an Entorhinal outage) is marked
+/// `.engram` line that was removed, an Agents and Projects outage) is marked
 /// carried, because the newest backup still holds the last good copy while
 /// a fresh capture would not recapture the path now.
 pub(crate) fn repo_backup_repos(

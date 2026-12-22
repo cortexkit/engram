@@ -24,7 +24,7 @@ by the daemon's test harness. The `*-untrusted-app.json` samples record
 
 The `protection-*.json` samples record the session door's `archive.protection`
 replies before a freeze: no backup account, usable account keys, a locked
-vault, and a daemon-attested module caller other than Entorhinal.
+vault, and a daemon-attested module caller other than Agents and Projects.
 
 The discard samples were recorded on the computer that wrote the archive,
 with cloud backup off. Discard is refused while the archive's cut still

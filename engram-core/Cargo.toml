@@ -69,10 +69,8 @@ name = "slab_target_sim"
 required-features = ["test-support"]
 
 [dev-dependencies]
-# The contract test mints a token ONE SECOND over the production ceiling.
-# CKCRED's fixtures ship only the exact production windows (they are the
-# issuer's real output), so the over-ceiling arm has to be minted locally
-# or it cannot exist at all.
+# The account service fixtures use the production lifetimes. The contract test
+# mints its own token to cover rejection one second over the ceiling.
 ed25519-dalek = { workspace = true }
 libc = "0.2"
 proptest = "1"

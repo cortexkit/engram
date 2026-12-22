@@ -354,8 +354,8 @@ impl EngramState {
         let published_head = store.newest_published_generation().map_err(store_error)?;
         // Capture set: explicit {descriptorPath, sourceRoot} params
         // (single-module mode, tests and targeted runs), or — absent
-        // both — FLEET DISCOVERY (SUBC ruling (a)): walk the daemon
-        // data home's module dirs for engram-catalog.json files.
+        // both — discover catalogs by walking the CortexKit daemon's module
+        // data directories for engram-catalog.json files.
         let mut capture_set: Vec<(
             String,
             engram_core::catalog::CapturePlan,

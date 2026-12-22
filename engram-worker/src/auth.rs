@@ -307,8 +307,8 @@ pub async fn verify_request_jwt(
         None => return Err(Response::error("invalid token", 401)),
     };
     // Closed two-profile envelope: the worker typ selects the worker
-    // verifier; an absent typ or the RFC 7519 default selects the CKCRED
-    // account verifier; every OTHER typ — including a present non-string
+    // verifier; an absent typ or the RFC 7519 default selects the account
+    // service verifier. Every other typ — including a present non-string
     // typ — is terminal here (no fallthrough to a verifier that never
     // reads typ).
     let typ = match &header["typ"] {

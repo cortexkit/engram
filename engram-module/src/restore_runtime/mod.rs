@@ -256,7 +256,7 @@ impl EngramState {
     /// "device": "<32 hex>" (optional; the device whose generation
     /// `generation` numbers — omitted means THIS device),
     /// "targetRoot": "..." (optional for repo-only selections, whose
-    /// exact checkout paths must still be bound roots in Entorhinal),
+    /// exact checkout paths must still be bound roots in Agents and Projects),
     /// "privateTarget": bool (optional; requires an existing empty, private targetRoot),
     /// "paths": ["..."] (optional entry IDs or entry ID/child paths),
     /// "entry": "..." (legacy optional filter) }.

@@ -1,32 +1,27 @@
 # Device co-signature for destructive lifecycle operations
 
-Status: draft 2, implemented (mechanism below). Shipped: `RecordBody::Lifecycle`
-(record tag 7) with the lifecycle acts and signer rules below, batches capped at
-`LIFECYCLE_BATCH_MAX` (1,024) and refused when empty or repeating an entry;
-the lifecycle route's `signed_act` operation, which verifies, applies and
-appends in one transaction and refuses the old JSON operations with
-`lifecycle_record_required`; per-device reseed confirmation
-(`v2_reseed_pending`); the roster CAS refusing lifecycle records; the publish
-head re-check inside its commit transaction; and the module's
+`RecordBody::Lifecycle` (record tag 7) uses the lifecycle acts and signer rules
+below. Batches are capped at `LIFECYCLE_BATCH_MAX` (1,024) and refused when
+empty or repeating an entry. The lifecycle route's `signed_act` verifies,
+applies and appends in one transaction. It refuses the old JSON operations
+with `lifecycle_record_required`. Reseed confirmation is per device
+(`v2_reseed_pending`); roster CAS refuses lifecycle records, and publish
+rechecks the control head inside its commit transaction. The module operations
 `engram.retention_set`, `engram.release_entry_floors`, `engram.purge`, `engram.backup_wipe` and
 `engram.quota_set` (lowering with `QuotaLower`, raising with `QuotaRaise`) and
 `backup.delete_restore_points` (with `DeleteGenerations`)
-signing their records. Signed acts no longer need the account JWT: see
+sign their records. Signed acts do not need the account JWT: see
 "No login for signed acts" below. No module operation sends `Reseed`, `ReseedConfirm`,
 `ReseedOverride` or `ReclaimUnknown`; those are left to
-tooling. Rollout condition 2 below is not enforced by code. Decision owner:
-Ufuk. His ruling on 2026-09-23: destroying cloud backups must require a
-signature from an enrolled device, not a GitHub login alone.
+tooling. The rollout requirement that all readers understand lifecycle records
+is not enforced by code. Destroying cloud backups requires a signature from an
+enrolled device; a GitHub login alone does not authorize destruction.
 
 ## No login for signed acts
 
-The account service never required a human login for engram's actions; the
-15-minute account JWT on top of a device-signed act was a rule engram added.
-It made one clean start of the cloud cost four GitHub logins: every act, chain
-read and wipe poll fell back to the JWT, and a backup wipe outlived it. Ufuk's
-ruling: an enrolled machine never needs a GitHub login for engram actions, and
-every destructive action is confirmed by exactly one Touch ID per operation,
-never again on a retry or a resume.
+An enrolled machine does not need a GitHub login for signed actions. Each
+destructive operation requires one approval (Touch ID on macOS), not another
+approval when retrying or resuming that same recorded operation.
 
 So `signed_act` is admitted under a device worker token as well as the account
 JWT. The device signature was always the authority; the JWT added nothing a
@@ -52,18 +47,11 @@ keeps (nonces, roster and key bindings, the control chain and head,
 registers), and a device needs them to re-mint after its own wipe act moved
 the head, so a wipe that outlives any token finishes on resume.
 
-Draft 2 folds in an adversarial review (three models) and checks each of its
-load-bearing claims against the code. Two defects it found were live
-regardless of this design and are already fixed (see "Shipped alongside").
+## Which operations require a device signature
 
-## The gap, at source
-
-`POST /a/<account>/lifecycle` (`engram-worker/src/lifecycle_routes.rs`)
-accepts a plain JSON body under an account JWT. The edge refuses worker tokens
-on this route (`account_route_credential_denial`, `lib.rs`), and the handler
-refuses any request carrying the device pseudonym header. So every lifecycle
-operation runs on the 900 s account JWT alone, with no device signature and no
-replay protection beyond the JWT's lifetime:
+The lifecycle route distinguishes `signed_act` from the account-JWT-only
+bootstrap operations. The following table describes when the operation needs
+a separate device co-signature:
 
 | Operation | Effect | Needs a device signature? |
 |---|---|---|
@@ -73,13 +61,12 @@ replay protection beyond the JWT's lifetime:
 | `ReleaseEntryFloor` | releases the "never retire the last object-complete copy" floor for one entry | Yes. It removes the last-copy safeguard. |
 | `ReclaimUnknown` | moves a `ProtectedUnknown` object to `DeletePending` | Yes. It queues an object for deletion. |
 | `Reseed` | advances `account_generation`, sets `session_reseed_unacked` | Yes. It invalidates every device's tokens and freezes session writes. |
-| `ReseedConfirm` | today: clears `session_reseed_unacked` | Yes, per device (see "Reseed family"). |
-| `ReseedOverride` | today: the same effect as Confirm | Yes, by the recovery authority. |
+| `ReseedConfirm` | removes the signer from the set of devices that must confirm | Yes, per device (see "Reseed family"). |
+| `ReseedOverride` | removes named devices from that set | Yes, by the recovery authority. |
 | `QuotaSet` | sets `quota_bytes`, floored at `used_bytes` | Only when lowering: lowering to `used_bytes` stops every publish. The unsigned raise stays on the account JWT; an enrolled device raises with the signed `QuotaRaise` instead. |
 
-Every other route that can destroy or loosen anything is already
-device-credential gated, and was checked for this draft: restore, session and
-roster check the device pseudonym in the DO as well as at the edge;
+Other destructive routes are also device-credential gated: restore, session
+and roster check the device pseudonym in the DO as well as at the edge;
 reclamation and `DELETE /purge` refuse account JWTs at the edge (reclamation
 now checks in the DO too); `DELETE /purge` only continues a `PurgeRequest`.
 `PUT /wrapper` is account-JWT reachable, but cannot replace an existing
@@ -90,16 +77,10 @@ does nothing in production: the DO serves it only in a build with the
 `test-hooks` feature running with the test-only `TEST_ROW_COUNTERS` binding,
 and otherwise returns 404. The deploy build never has that feature.
 
-Threat closed: whoever holds a valid account JWT (a stolen 15-minute token, a
-compromised GitHub account, a compromised account service) can destroy every
-backup, or strip the protections that make destruction slow, without touching
-an enrolled device. Zero-knowledge encryption protects backup contents from
-that party; nothing today protects their existence.
-
 Out of scope: an operator with Cloudflare API access can delete R2 objects
 directly. That is infrastructure break-glass, not an application credential.
 
-## Design: lifecycle acts become typed control-chain records
+## Lifecycle acts are typed control-chain records
 
 Each signed operation becomes a control record,
 `RecordBody::Lifecycle(LifecycleAct)`, whose `parent` is the current control
@@ -182,10 +163,7 @@ contributors.
 
 ### Reseed family
 
-Today `ReseedConfirm` and `ReseedOverride` are the same match arm: either one
-clears a single global flag. So one account-JWT call named "confirm" reopens
-writes over every device that never confirmed, which is the full override
-authority. The design replaces the flag with state:
+Reseed confirmation is tracked per device:
 
 - `Reseed` records the new generation and the set of devices that must
   confirm (every unrevoked roster device except the signer).
@@ -200,39 +178,20 @@ sealed recovery wrapper, so an Override needs the user's recovery code. That is
 deliberate: overriding a device that never came back is the step a thief most
 wants.
 
-## Shipped alongside (independent of this design)
-
-- `Reseed` accepted any generation greater than the current one, but token mint
-  and verification narrow the generation to u32 and no operation can lower it.
-  One account-JWT request with 2^32 would have stopped every device minting a
-  token for good, including the device-token purge sweep. Fixed in `e2485c8`:
-  the DO requires exactly current+1, within u32.
-- Reclamation relied only on the edge deny table. The DO now also requires
-  the device pseudonym header (`e2485c8`).
-- Recovery must work before any of this can be enforced, because "lost every
-  device" is recovered by re-enrolling one through `RecoveryReset` and then
-  signing with it. The review found the module's `control_append` computes the
-  new head as BLAKE3 of the record wire, while the Worker requires
-  `control::record_hash`. If that holds, every control append (second-device
-  enroll, revoke, key rotation, recovery) is refused today. A fix with a
-  real-Worker recovery trial is in progress. This design ships only after that
-  trial passes.
+`Reseed` requires exactly the current generation plus one, within `u32`.
 
 ## Rollout conditions
 
-1. Recovery works end to end against the real Worker (the item above).
+1. Verify recovery end to end against the real Worker: re-enroll a device
+   through `RecoveryReset`, then use that device to sign an operation.
 2. Every enrolled device runs a module that decodes `RecordBody::Lifecycle`
    before the DO accepts the first one. An unknown record tag fails closed in
-   every chain reader, so an old module could not sync past it and could never
-   mint again. On the single-device account today this is one placement; it
-   must be a checked gate before there is a second device.
+   every chain reader, so an old module cannot sync past it or mint a new token.
 3. The roster CAS route (`ControlHeadCas`) refuses `Lifecycle` records. They
    enter only through the lifecycle executor, so a signed record can never
    exist without its effect.
-4. Publish re-checks the control head inside its commit transaction. Today the
-   head is compared before awaited R2 checks, so a head move during those awaits
-   is not seen. Roster changes already open this window, and every lifecycle
-   act would add another.
+4. Publish re-checks the control head inside its commit transaction, after
+   awaited R2 checks, so a head move during those checks is not missed.
 
 In signed device authentication, each device reports `controlReader`, the
 version of its control-chain decoder. The Worker accepts `DeleteGenerations`
@@ -243,11 +202,10 @@ cannot decode `DeleteGenerations`, or enrolling or downgrading an Engram
 client to such a build, is unsupported. Those builds cannot read the account's
 control chain after the act is appended.
 
-## What a head move costs other devices, checked at source
+## What a head move costs other devices
 
-Every publish begins with a sealed sync (`publish_generation`, `main.rs`,
-around line 9181), which is JWT-free and moves the local head forward. A
-device whose publish is refused mid-commit with `control_head_mismatch`
+Every publish begins with a sealed sync, which is JWT-free and moves the
+local head forward. A device refused mid-commit with `control_head_mismatch`
 therefore recovers on its next scheduler tick: it syncs, re-mints, and resumes
 the publish from its stored reservation, with uploaded batches preserved. The
 cost is one failed attempt. The purge flow syncs before minting too, and the

@@ -2,7 +2,7 @@
 //! methods, and the one rule every caller of it depends on: the vault never
 //! says "no keys" except through a successful `list`.
 //!
-//! Claustrum answers `not_found` both for an absent item and for a caller it
+//! The Credential Vault answers `not_found` both for an absent item and for a caller it
 //! does not admit, so a `not_found` from `get` or `delete` cannot mean
 //! "absent". Absence is read only from a `list` that succeeded on the same
 //! session (one consumer connection), and every other failure is reported as
@@ -69,7 +69,7 @@ pub(crate) trait KeysVault: Send + Sync {
 }
 
 /// How long one vault call, including connecting, may take before engram
-/// reports the vault unavailable. Claustrum bounds each request to 10s.
+/// reports the vault unavailable. The Credential Vault bounds each request to 10s.
 const CALL_DEADLINE: Duration = Duration::from_secs(15);
 
 /// The production vault: claustrum, reached over a self-claim consumer

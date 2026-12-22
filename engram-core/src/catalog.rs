@@ -854,9 +854,8 @@ mod tests {
 
     #[test]
     fn portable_planned_device_local_excluded() {
-        // Owner-export without a path (capture calls the op — the
-        // thalamus lineage-store shape) + device-local/rebuild entries
-        // sharing the same underlying file.
+        // An owner export resolves to an operation, not a path. Test it
+        // alongside device-local and rebuild entries, which are excluded.
         let json = base(
             r#"{"entry_id":"thalamus/mid","class":"portable","mechanism":"owner-export","export_contract":{"op":"engram.export","version":1},"validate_hook":{"op":"engram.validate","version":1}},
                {"entry_id":"thalamus/lease","class":"device-local","mechanism":"whole-db","path":"store.db"},

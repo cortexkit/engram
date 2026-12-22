@@ -1,5 +1,3 @@
-<!-- Tracked copy of the restore contract. docs/ is a gitignored nested repo that peers cannot read; module rows are OWNER-STATED and this file is the one other seats build against. -->
-
 # Restore contract
 
 Engram restores verified bytes beside live data; the module that owns them
@@ -12,22 +10,17 @@ owner's import.
 `restore.run {generation, paths: [...], targetRoot, dryRun?}` (and its
 background form, `restore.start`) materializes only the named manifest entries
 into `targetRoot`, digest-verified, with the restore pin scoped to exactly
-those entries' objects. For Broca a session is one WAL file; for Magic Context
-it is the whole store file. Engram's contract stops at verified bytes in that
+those entries' objects. Engram's contract stops at verified bytes in that
 folder.
 
-A unit that spans modules, such as one Fonso's session held by Broca and Magic
-Context, is restored by selecting each module's entries from the SAME
-generation and asking each owner to import its part. The generation is the
-coherence anchor: one capture pass holds every module's state from the same
-moment. Each owner's import verb, its refusals and its conflict posture are
-that owner's contract.
+For a unit that spans modules, select every part from the same generation
+and ask each owner to import its part. The generation is the coherence
+anchor. Each owner defines its import operation, refusals and conflict policy.
 
 If Engram cannot read an object it needs from staging or the cloud, the call
 fails with `cloud_read_error` or `local_read_error`, with `detail.object` and
 `detail.retryable: true`. Neither code claims the backup is damaged; a missing
-or unauthenticated object still is (see `SCHEMAS.stage2.md`, Restore replies
-and refusals).
+or unauthenticated object still is (see [Restore replies and refusals](SCHEMAS.stage2.md#restore-replies-and-refusals)).
 
 ## Origin diagnostics
 
@@ -56,20 +49,37 @@ that an unresolved origin is local.
 - Catalog-entry unit tagging (cannot reach rows inside SQLite files).
 - Multi-master or partial-generation joins (same-generation only).
 
-## Per-module restore pins (fleet channel, 2026-09-06)
+## Module import rules
 
-Removal evidence journals beside a database declare a filetree catalog entry
-with `"capture": "after_databases"`. This keeps the journal's capture no
-earlier than the database snapshot it must describe.
+A consistent database snapshot is not permission to replace a live store.
+The owner alone imports the restored data. Before serving it, the owner
+must validate the deployment path, schema and ownership, and stage and
+validate any parts that must be installed as one unit. Machine-local state
+such as lease files must not be captured as portable data. A writer on a
+different computer (or one that lost its lease files) must establish a new
+lease epoch above the restored writer fence before writing.
 
-Capture is `whole-db` for every store below: the online backup API is what
-makes the snapshot consistent, and that stays. RESTORE is not whole-file
-placement for any of them. The owner's import handler is the ONLY writer at
-the module's CANONICAL data dir, reading from a folder Engram restored to;
-a whole-file placement of a pinned store is a refusal, not a default. A
-whole-db drill of any of these would SUCCEED, place valid rows, and quietly
-re-arm expired authority or license past mutations under a stale incarnation —
-the flattering-direction pass, on the surface that only runs during an incident.
+An import must not re-arm expired or revoked authority, resume stale work
+under an old identity, or reuse externally visible sequence numbers. Scrub
+transient authority and execution state, preserve or reconcile high-water
+marks, and keep deduplication evidence where replay could repeat an effect.
+Rebuild derived data rather than installing a stale projection.
+
+A snapshot taken before a deletion does not record that deletion. Keep a
+durable removal record outside the data being replaced and reapply it at
+import, before serving. A journal captured with the database declares a
+filetree entry with `"capture": "after_databases"`, so it is captured no
+earlier than the snapshot it must describe. Use the newest applicable
+journal, and refuse rather than silently restoring removed data if required
+evidence is missing, older than the snapshot, or cannot be verified. After
+total machine loss, a journal from the same old generation cannot prove
+removals that happened after that generation.
+
+Use an SQLite mechanism (`whole-db` or `page-db`) for a live SQLite
+database, not a bytewise `filetree` copy. Catalog entries classified as
+`rebuild` or `device-local` are declared but never captured.
+
+## Settings and SQLite restore placement
 
 **CortexKit settings.** Nightly backups include `engram/settings` from the
 CortexKit settings folder (`~/.config/cortexkit` by default) when it is present.
@@ -93,8 +103,34 @@ onto the restored file: nothing in a WAL ties it to the database file's
 contents, so the restore is silently undone or leaves a mix of both states.
 A clean module stop often leaves those files behind, because read-only
 connections that close after the writer cannot checkpoint or delete the WAL.
-THALAMUS reproduced this in its own install. Engram does not stop modules
-before a `restore.run` install; stopping the owner is the caller's job.
+Engram does not stop modules before a `restore.run` install; stopping the
+owner is the caller's job.
+
+## What a backup leaves behind on every OS
+
+- **Only file bytes, modes and structure.** Engram records each file's
+  contents, its read-only state and the directory tree. Access-control lists,
+  owner and group, extended attributes and extended ACLs are never captured.
+  Alternate data streams are never captured either, on any OS: a Windows file
+  with a zone marker or a class id is stored as its unnamed stream alone, and a
+  stream that is not its file's main data is invisible to capture. Windows has
+  no executable bit, so a restored file is never marked executable there. This
+  is one blanket limitation, not a per-item report: nothing detects a lost ACL
+  or stream and nothing names the item it was lost from.
+- **Windows cannot hold every name another machine can.** An entry is a whole
+  filetree or database, not a list of files, so one name in it that Windows
+  refuses makes that entry unrestorable on Windows: no alternate data stream
+  (`dir/a:stream`), no reserved device name (`CON`, `nul.txt`, `COM1`), no name
+  ending in a dot or a space, and none of `<>:"|?*`. Names from the device
+  namespace hold a trailing dot, a trailing space or a device name that
+  ordinary Windows APIs cannot open, so capture skips them and reports them as
+  unrepresentable rather than reading them under their normalized name. Windows
+  also refuses a restore whose entry key is such a name, and one whose volume
+  cannot be named (a UNC path, an SMB share, a mapped network drive or a
+  `subst` drive), because it cannot prove the restore stays on one volume.
+  Every other entry still restores with the `paths` filter.
+  Symlinked files also restore differently there: a symlink in a manifest is
+  restored as a reported placeholder file, and no real Windows link is created.
 
 ## Restore install and recovery
 
@@ -114,7 +150,7 @@ such as absolute paths and paths containing `..`. If no valid current catalog
 declares the database, restore uses the name recorded in the generation.
 Page-db capture records the entry id as the item path, so the fallback for
 such a generation places the database at that path under its restore root
-(for example, `magic-context/context-db`, not `context.db`).
+(for example, `example-module/state-db`, not `state.db`).
 Folder entries (`filetree` and `repo`) and exports keep their recorded paths.
 
 For a renamed database, either spelling of the path selects the same
@@ -185,47 +221,3 @@ absent rather than creating an empty directory. Remove the undo, temp and discar
 copies once their contents are safe. Restart Engram. If it can verify the original at
 live, it records `RolledBack` and allows the owner to start. If health still
 reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.
-
-## Store placement notes
-
-**Fenced stores on another machine.** A module whose store uses
-cortexkit-store fenced writes must be built with cortexkit-store 0.2.5 or
-later on the 0.2 line, or 0.3.3 or later on the 0.3 line (both with
-cortexkit-lease 0.1.4), before its store is restored onto another machine, or
-onto the same machine after its `.lease` files were lost. Lease files are
-machine-local and engram never captures them. On older versions the new
-lease starts at epoch 1 while the database still records the old writer's
-higher epoch, so every fenced write is refused. From those versions on, the
-first exclusive open raises the lease epoch above the database's before any
-write.
-
-**Rule for every row (WERNI, 2026-09-06): absence is not carried by a snapshot taken before the removal.** A never-restore set answers "what must not come back"; each row must also answer WHERE THE EVIDENCE OF REMOVAL LIVES, and whether it sits in the file the restore replaces. A ledger row is either in the snapshot or not; a fact whose whole content is that something was removed has nothing in a pre-removal snapshot to distinguish it from "never existed". Evidence that must survive a restore lives BESIDE the store (append-only journal, module data dir), never inside it. Total machine loss restores the journal with the same gap; that limit is stated, not engineered around. Sharper form (PLEX, 2026-09-06): not only "where is the evidence of removal" but DOES MY OWN SCRUB LIST DELETE THAT EVIDENCE — a scrub list reasons about rows that are present, and a deletion is not a row; plexus's revoke_grant leaves only an audit row, and the contract scrubs the audit journal to empty, so a restore from an older generation resurrects a revoked grant as live authority with no witness anywhere. And the third question (CKCRED): WHAT DOES REMOVING IT STOP ME FROM LEARNING — an append-only chain can verify perfectly while the rows it points at are gone. Integrity and interpretability are different properties and only one has a check; prefer a scrub that neutralises (revoke, mark) over one that deletes when a chain joins to the row. And a fourth (CKCRED, after getting it wrong twice in one hour): WHICH OPENER DID I MEASURE WITH — a file has no behaviour on its own; every claim about what a store does is a claim about a specific library plus a specific open path (the sqlite3 CLI and the store's own opener disagree here about both mode=ro and a missing fence table). And for any journal beside a store (WERNI): A JOURNAL MUST BE RE-APPLICABLE WITHOUT THE CONFIGURATION THAT PRODUCED IT — every line carries its own scope, or it is a note rather than a record; both of WERNI's journal defects were invisible from the writer's side and obvious the moment the reader was written. Method for the opener question (FUSI): the path in the descriptor and the path the process HOLDS are two claims; `lsof -p <pid>` is the check and costs one command. And (BROCA): A COUNT OF A SYNTACTIC SHAPE IS NOT A COUNT OF A BEHAVIOUR — a proxy measurement must name what it is a proxy FOR, out loud, so the gap between the two is visible while both are still in hand. And a sixth (FUSI, folding WERNI): A RECORD OF A REMOVAL CANNOT LIVE IN THE ARTEFACT IT DESCRIBES. For every PORTABLE whole-db entry (PLEX/CALLO/ASTRO/SYNAPSE/CKCRED, 2026-09-06): the owner states MEASURED COPY DURATION against the serving store (the same backup API the capture uses) and the WRITE GAP at the capture window — size is only a proxy (synapse: 350 MB of which 99.8% is free pages). WAL PROTECTS READERS FROM WRITERS; IT DOES NOT PROTECT THE BACKUP API FROM RESTART-ON-MODIFY (measured by PLEX with a control). Today's protection is engram's bounded busy-retry; a whole-db entry that exhausts it FAILS THE GENERATION for every module (`staging.rs:697`, deliberate — a portable entry is a completeness promise; THE RELIEF VALVE IS CLASS, NOT TOLERANCE). Engram is removing the restart class itself (single-step backup under one read transaction, in flight) so the owner-measured margin becomes documentation rather than the fence. THE TERM THAT DECIDES IT (PLEX, measured on the pre-cutover plexus store: 176k writes/day, mean gap 472 ms, MEDIAN gap 0 ms, max quiet window 440 s): copy duration versus the LONGEST QUIET WINDOW at capture time — a restart-on-modify copy completes only if it fits inside one quiet window, so a bursty store with a short mean gap survives on its idle windows while a STEADY writer with a comfortable mean gap and no quiet windows never completes (a 1 write/s daemon against a 2 s copy). Every number in this table is a rate; none measures that shape. The single-step fix makes the question disappear rather than answerable. Every measured cell states HOW IT WAS TAKEN: a range with its run count, and the COLD sample named separately (BROCA: a first traversal of 32,925 dentries read 2.13 s against 0.12-0.14 s steady — 16x, in the direction that favoured the argument; CALLO: 3.5 s cold vs 0.40-0.92 s warm on 156 MB; a warm single sample and a cold one are both unrepresentative and only one looks suspicious). For FILETREE entries the question is not the quiet window but DOES THE TREE CONTAIN A PAIR — two files that must be captured at the same instant (BROCA: 32,920 WALs, zero pairs, per-file torn tail discarded by the format's contract; CEREB: database + hot rollback journal, a pair; CALLO: store + journal are NOT a pair — a newer journal is the correct combination, a torn line refuses the restore by number). `filetree` names how the bytes are taken, not whether the set has internal structure. Also (CKCRED): WHAT DOES MY OWN REPORT TOLERATE THAT THE WRITE PATH DOES NOT — a reporting surface more tolerant than the surface it reports on shows a clean read of a state the real path treats differently.
-
-| module    | placement                                              | import handler keeps                              | must never come back                                                                  |
-|-----------|--------------------------------------------------------|---------------------------------------------------|---------------------------------------------------------------------------------------|
-| engram | engram/store (own bookkeeping; declared out of capture, class rebuild) | NOT RESTORED FROM BACKUP: nothing in store.db is authoritative — the published head and control chain are; a fresh machine re-derives the ledger, dedup map, journals and walk cursors from the cloud. Operational keys and pending ceremony secrets are vault items, not backup artifacts; the recovery code opens the recovery wrapper. Removal decisions live server-side: v3 generation retention state and sweep deletion claims are outside the files a local restore replaces. The Worker writes generation mirrors at commit and batched deletion intents before R2 deletes. After deletion is verified, it removes the intent before the batch row; the daily sweep pages through old orphan intents. See [reclamation](ARCHITECTURE.md#reclamation-and-retention). Rebuilding cloud state from R2 storage alone is **not implemented**; mirrors are not consumed by a server reconstruction path (see [v3 implementation boundaries](CLOUD_PLANE_V3.md#implementation-boundaries)). Client restore still needs cloud generation metadata and restore pins; it is not reconstruction of the account DO. |
-
-
-
-
-
-
-| subconscious (daemon) | Owns NO store: writes only under `run/` (connection file, logs, start-lock), minted fresh on every start and WRONG if restored (a restored connection file names a dead port and key). Nothing to capture, restore, or scrub. Its relation to this contract is placement ORDERING: `ck module stop` → owner restores at the canonical path → start — a runbook line, not a descriptor. |
-
-
-
-
-
-
-
-
-Owner-stated (CALLO [#283], PLEX [#284], CKCRED by peer message); the
-descriptor schema has no field for these, so this table is the record until
-the coverage format grows one. Drills for callosum and plexus run through
-their import handlers when those exist, not before.
-
-Facts read from `catalog::plan` while pinning: `rebuild` and `device-local`
-rows are EXCLUDED classes (declared, never captured), so the retired
-`filetree` copies several modules keep beside their live store are not backed
-up and carry no stale-copy hazard; the hazard is only a `filetree` row over a
-SQLite file in a captured class, and the fleet has none today.

@@ -13,7 +13,8 @@ account's accounting as SQL rows.
 
 Engram also carries session streams over the same keys and cloud account.
 Modules use these durable conversation logs for backup and to move an agent
-between machines. Entorhinal stores its identity log and records in the shared hub.
+between machines. Agents and Projects (`entorhinal`) manages moves through the
+shared hub, independently of Engram's backup account.
 
 ## Crates
 
@@ -39,7 +40,7 @@ rejection latches, PageDb slab death times and the last publish failure. Lease
 and migration mechanics come from `cortexkit-store`. The staging journal is a
 file in each generation's staging directory, not a table.
 
-**engram-module**: the daemon. It speaks subc and serves two routes:
+**engram-module**: the backup module. It speaks the CortexKit daemon protocol and serves two routes:
 - a management surface (`backup.*`, `restore.*`, `engram.*`, and operator
   `session.*` ops), concurrency `ModuleManaged`;
 - internal service `session-door`: participant session streams
@@ -222,7 +223,7 @@ masked image is a valid database. Foreign keys from kept tables into excluded
 ones are refused; triggers that maintain excluded tables produce warnings in
 `catalog_check`.
 
-**Repos.** On every capture engram calls Entorhinal's management
+**Repos.** On every capture Engram calls the Agents and Projects management
 `enumerate {}` as `reserved:engram` (`repos.rs`). Only projects' currently
 `bound` root records qualify, never workspace roots or worker worktrees, and no
 cached list is used. An unavailable, refusing or malformed reply skips repo
@@ -508,10 +509,9 @@ the retained history until `cut.release`.
 A client that cannot decode the retention format must refuse it, not downgrade
 it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 
-## Agent moves after the hub transition
+## Agent moves
 
-Entorhinal keeps its identity log, checkout claims and move records in the
-shared hub. Computer-to-computer moves use encrypted objects in the shared hub's
+Agents and Projects drives the move. Computer-to-computer moves use encrypted objects in the shared hub's
 `OBJ_cuts` bucket, whether or not either computer uses cloud backup. Engram
 freezes the source ranges from the local record index and seals the manifest
 for the named receiver. A cloud-enrolled source can read records pruned after
@@ -521,7 +521,7 @@ and cut-bound `session.read` on the source. The receiver verifies and imports
 the full frozen ranges before accepting the cut and serves its copy locally.
 An agent with no sessions can move with a manifest that names no items.
 
-Engram relies on Entorhinal calling `cut.accept` successfully
+Engram relies on Agents and Projects calling `cut.accept` successfully
 on the receiver before calling `cut.handoff` on the source. The two computers
 do not coordinate that ordering themselves. If accepting a later cut removes
 an old hub latch, that container's old source handoff is settled as `released`.
@@ -543,7 +543,7 @@ releasing the cut and blocking further writes to the archived containers on
 the source. Restoring uses the receiver
 half of a move with that file as its input, on this computer or another one.
 Archive files are protected by backup account keys or a locally entered
-password, and the archive folder is excluded from cloud backup. Entorhinal
+password, and the archive folder is excluded from cloud backup. Agents and Projects
 drives the [cut lifecycle](SESSION_WRITER_CONTRACT.md#archive-cuts-and-restores);
 the desktop app uses [archive management operations](SCHEMAS.stage2.md#agent-archives)
 to list, copy, import and delete the files.
@@ -779,13 +779,9 @@ Paths are relative to each crate's `src/` (core, module, worker).
 - `SESSION_WRITER_CONTRACT.md`: session writer, participant door, refusal
   sets and session retention formats.
 - `RESTORE_CONTRACT.md`: the cross-module unit restore contract.
-- `AGENT_SYNC.md`: the agent-move design (draft) and the cut wire shapes.
+- [Agent moves](AGENT_MOVES.md): Engram's participant transport and the hub-cut sequence.
 - `SCHEMAS.stage2.md`: management operation schemas and reply caps.
 - `FILETREE_PACKING.md`: the implemented filetree packing design.
 - `DESTRUCTIVE_AUTH.md`: signed lifecycle acts (implemented).
 - `engram-worker/METERING.md`: usage metering and account-state snapshots.
-- `RETENTION.md`, `OBJECT_BUDGET.md`: historical analyses and proposals; see
-  `CLOUD_PLANE_V3.md` for current cloud retention and publication behavior.
-- `CUTOVER_RUNBOOK.md`: the historical v2 cutover runbook, not the v3 clean-start
-  procedure (see `CLOUD_PLANE_V3.md`).
 - `CI.md`: CI workflows and gates.

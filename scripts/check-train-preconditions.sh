@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 # Assert the CI-gated train-branch preconditions still hold in ci.yml.
 #
-# Every one of these was verified once by hand on 2026-09-06 and reported to
-# the fleet. The hold on private repos has no end date, and this workflow
-# will be edited many times before protection is ever enabled -- a narrowed
-# trigger or a path-gated job would go unnoticed until the day it matters,
-# which is the worst moment to learn it. A note records a procedure; this
-# runs it. Wired into ci.yml so the check ages with the file it checks.
+# Run this in CI so a narrower trigger or a new path condition cannot silently
+# disable checks for a train branch before it lands.
 #
 # Three assertions:
 #   1. on.push.branches includes train/**   -- else a train branch produces no

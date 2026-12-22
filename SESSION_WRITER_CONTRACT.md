@@ -1,6 +1,6 @@
 # Session Writer Contract
 
-This file is the review gate for the session writer on [Cloud Plane v3](CLOUD_PLANE_V3.md). The Rust enum, HTTP decoder, and Broca scenario matrix must change together. The participant methods, door refusals, byte limits and opt-in retention rule remain unchanged.
+This file defines the session writer on [Cloud Plane v3](CLOUD_PLANE_V3.md). The Rust enum, HTTP decoder, and writer scenarios must change together. The participant methods, door refusals, byte limits and opt-in retention rule remain unchanged.
 
 The session `plane_version` is a data-format version, not the cloud bookkeeping
 version: 2 is the ordinary-fold format and 3 is the retention format used by
@@ -202,7 +202,7 @@ old object id. Successful upload completion durably stores the plaintext/wire
 bindings and receipt before clearing pending state; token replacement is a
 separate step.
 
-## Broca scenario matrix
+## Writer scenario matrix
 
 S1 to S8 name the writer scenarios, not additional refusal variants. Every
 variant above belongs to one row; grouped variants each require their own
@@ -537,9 +537,9 @@ Checkpoint replies `{start, end}`. Repeating a declaration with the same
 `start` keeps and returns the largest end declared for that start.
 Trim accepts only a declared start with a cloud-covered checkpoint end and no
 reserving cut anywhere in the container. Its `{requestedFloor, committedFloor}`
-reply distinguishes the local request from the signed floor. The API's
-refusals and participant obligations are in `AGENT_SYNC.md`, "Checkpoints
-and opt-in trim". The closed method-specific refusal tables below include
+reply distinguishes the local request from the signed floor. See
+[Checkpoints and opt-in trim](AGENT_MOVES.md#checkpoints-and-opt-in-trim) for
+participant obligations. The closed method-specific refusal tables below include
 common validation failures as well as method-specific codes. They mirror
 `STREAM_REFUSALS`, `RETENTION_REFUSALS` and `CUT_REFUSALS` in `session_door.rs`. The stream table
 is separate because `cut_pending_handoff` stops a writer, whereas trim can wait
@@ -563,7 +563,7 @@ No other stream's floor is changed. Pinned requests and replies are in
 on a receiver, for example when the named module is not installed there.
 `sessionRef` uses the ordinary session reference format. `module` is a module
 ID, without the `reserved:` prefix; the resulting label must fit in 64 bytes.
-Entorhinal must use `session.discard` for its own stream. A malformed field,
+Agents and Projects must use `session.discard` for its own stream. A malformed field,
 including `module: "entorhinal"`, is `invalid_request` with `detail.field`;
 an oversized label is `stream_label_too_long` with `detail.cap: 64`.
 
@@ -714,7 +714,7 @@ followed by the 48-byte ciphertext. That is 162 hex digits including the
 scheme byte; later schemes can be longer, up to 4,096 decoded bytes. HPKE
 authenticates `engram-cut-key/v1` followed by the scheme byte as additional data.
 
-On the destination, Entorhinal first calls `cut.takeover {cutId, author,
+On the destination, Agents and Projects first calls `cut.takeover {cutId, author,
 manifestSha256, sealedKey}` with the source's box ID as `author` and the pair
 from `sealed`. An unknown scheme or a legacy 80-byte unprefixed key is refused
 with `invalid_request` (`detail.field: "sealedKey"`) and a message to update this
@@ -757,7 +757,7 @@ Participant reads on the receiver use only imported streams, and even an
 empty stream waits for its imported mark. After staging and activation,
 `cut.accept` lifts the receiver's fence and any old handoff latches, returning
 `{lifted: [sessionRef]}`. Accept requires `taken`; it does not force-take a
-cloud lease. Entorhinal must complete receiver `cut.accept` before starting
+cloud lease. Agents and Projects must complete receiver `cut.accept` before starting
 source `cut.handoff`; Engram does not coordinate that ordering between hosts.
 Accepting a later cut that lifts an old source latch settles that source
 handoff as `released`. Before accept, receiver `cut.abort` clears the fence
@@ -777,12 +777,12 @@ The source cannot release it now; it expires in the cloud. An enrolled
 receiver does not bypass a live lease and `session.admit` can refuse
 `lease_acquiring` until unforced acquisition and verification complete.
 
-After activation Entorhinal calls `cut.release {cutId}` on both computers.
+After activation Agents and Projects calls `cut.release {cutId}` on both computers.
 For a hub cut it returns `{outcome, reservationDropped: true}` and records
 the result locally without writing a cloud receipt or forcing a writer fold
 to remove the reservation from a signed commit. The receiver must accept
 before releasing a successful cut. On the sealed source, including a late
-source, Entorhinal starts `cut.handoff` after
+source, Agents and Projects starts `cut.handoff` after
 receiver accept and before release. For an abandoned move it instead calls
 `cut.abort` on the sealed source before release. Until handoff or abort
 succeeds, release refuses `cut_handoff_required` without lifting the fence
@@ -798,13 +798,13 @@ loops. Deletes remain queued after an abort reply and across restart. Failed
 delete passes back off from one second to five minutes, resetting on success.
 
 After retiring an agent whose moved data is still waiting for a module on this
-computer, Entorhinal can use [`cut.discard_waiting`](#participant-door) without
+computer, Agents and Projects can use [`cut.discard_waiting`](#participant-door) without
 installing the module.
 
 ### Archive cuts and restores
 
 Before freezing an agent for an archive requested from another computer,
-Entorhinal calls `archive.protection {}` on the source's session door. Only
+Agents and Projects calls `archive.protection {}` on the source's session door. Only
 the daemon-attested `reserved:entorhinal` caller is admitted. No parameters
 are accepted. The reply is `{protection: "account_keys"}` when the source has
 cloud backup and its current backup keys, or
@@ -814,7 +814,7 @@ key state; it makes no cloud calls and does not change the store. The answer
 is point-in-time: `cut.seal` checks again, and its own
 `archive_protection_unavailable` refusal remains authoritative.
 
-Entorhinal uses `cut.seal {cutId, items, archive: {ticket?, label}}` to seal
+Agents and Projects uses `cut.seal {cutId, items, archive: {ticket?, label}}` to seal
 to a local `.ckagent` file instead of a receiver. Do not send `receiver` with
 `archive`. The item and freeze rules are the same as for a hub seal. The
 label is `{agentId, name, computerName, avatarFingerprint?, participants:
@@ -879,7 +879,7 @@ See [archive management operations](SCHEMAS.stage2.md#agent-archives) and the
 ID-only methods refuse `not_found` if the hub cut is unknown on this computer.
 On methods that need a readable cut, a known cut that is not sealed, not yet
 verified, or no longer readable is `cut_not_published`. A known cut can still
-report its progress through `cut.status`. Entorhinal drops a move-inbox entry
+report its progress through `cut.status`. Agents and Projects drops a move-inbox entry
 for good only on `not_found`, not on `cut_not_published` or an outage.
 `session.read {cutId}` maps a miss or a source still being prepared to
 `cut_not_published` (bounded retry), but refuses a locally aborted or released
@@ -891,7 +891,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
 | `invalid_request` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | A parameter is missing, malformed or inconsistent with the caller's role; check `detail.field` and, for cut items, `detail.index` if present. | Stop |
-| `caller_forbidden` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The caller must be Entorhinal on an unscoped route with a daemon-attested module principal. | Stop |
+| `caller_forbidden` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The caller must be Agents and Projects (`reserved:entorhinal`) on an unscoped route with a daemon-attested module principal. | Stop |
 | `stream_label_too_long` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The route's module ID, or `module` on `cut.discard_waiting`, makes a stream label longer than 64 bytes. | Stop |
 | `response_too_large` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check state before resending. | Stop |
 | `unavailable` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. | Retry |
@@ -930,7 +930,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
 | `invalid_request` | `archive.protection` | The parameters must be an empty object (`detail.field: "params"`). | Stop |
-| `caller_forbidden` | `archive.protection` | Only Entorhinal may call this method, using the route binding described in [Participant door](#participant-door). | Stop |
+| `caller_forbidden` | `archive.protection` | Only Agents and Projects (`reserved:entorhinal`) may call this method, using the route binding described in [Participant door](#participant-door). | Stop |
 | `unavailable` | `archive.protection` | Enrollment or current backup keys cannot be read or verified locally. This does not mean a password is required. | Retry |
 
 ### Archive management refusals
@@ -988,7 +988,7 @@ can include its original code as `detail.vaultCode`.
 | Receiver takeover | `receiver_disk_full` | Retry | The receiver has insufficient disk space. The receiver remains blocked from admitting writes to the containers in the cut, and the job reports the failure until the stream can be imported. | Free space on the receiver and repeat the identical `cut.takeover` request. |
 | Receiver takeover | `hub_not_granted` | Stop | The bus denies engram a hub credential. | Call `cut.abort` on both computers. |
 | Receiver takeover | `receiver_key_unavailable` | Stop | The receiver does not have the bus sealing key in its vault. | Call `cut.abort` on both computers. |
-| Receiver takeover | `unavailable` | Retry | A dependency such as the vault or Callosum could not service the request. | Repeat the identical `cut.takeover` request. |
+| Receiver takeover | `unavailable` | Retry | A dependency such as the Credential Vault or the shared hub could not service the request. | Repeat the identical `cut.takeover` request. |
 | Receiver takeover | `cut_object_missing` | Stop | The manifest or an object it names is absent, including after hub expiry. | Call `cut.abort` on both computers. |
 | Receiver takeover | `verify_failed` | Stop | Key open, decryption, hash, length, object metadata or manifest validation failed. | Call `cut.abort` on both computers. |
 | Receiver takeover | `cut_import_conflict` | Stop | The cut conflicts with receiver data or a container fenced by another takeover. | Call `cut.abort` on both computers. |

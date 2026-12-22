@@ -1,5 +1,5 @@
+mod account_service_contract;
 mod cap_escalation;
-mod ckcred_contract;
 mod device_lifecycle_e2e;
 mod filetree_packing;
 mod golden_vectors;
