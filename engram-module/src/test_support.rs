@@ -1756,8 +1756,6 @@ pub(crate) fn touch_a_few_pages(connection: &rusqlite::Connection, byte: u8) {
         .unwrap();
 }
 
-/// Capture, then mark the generation published in the local ledger: the
-/// state a landed publish leaves behind, without a cloud.
 /// Treat every generation so far as a full backup. A fixture that names one
 /// module, because its data home is a shared temporary directory, uses this
 /// where the test needs what the nightly backup would have left behind.
@@ -1770,6 +1768,8 @@ pub(crate) fn count_generations_as_full(state: &EngramState) {
     state.refresh_health_cache();
 }
 
+/// Capture, then mark the generation published in the local ledger: the
+/// state a landed publish leaves behind, without a cloud.
 pub(crate) fn capture_and_mark_published(
     state: &EngramState,
     params: &serde_json::Value,
