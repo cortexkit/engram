@@ -83,75 +83,18 @@ not build it. Build it first on a fresh target directory:
 
 ## Measurements
 
-Historical figures below are actual GitHub run durations, not estimates from a
-developer machine. Detailed downloaded logs and job JSON are
-kept with the delivery evidence. GitHub logs include queue/runtime contention;
-suite durations must not be interpreted as isolated per-test benchmarks.
+Minutes per job on GitHub's `ubuntu-24.04` runners, from two complete runs on
+22 December 2026. The jobs run side by side, so the longest one decides when CI
+is done.
 
-| Stage | Before: [CI 38794243537](https://github.com/cortexkit/engram/actions/runs/38794243537) | New placement |
-| --- | ---: | --- |
-| Entire CI job | 107m 52s (+85s until workflow completion) | Independent preflight, two lint and seven test jobs |
-| Train self-test / check / layout | 1s / <1s / <1s | Preflight, unchanged |
-| Path self-test / check | 16s / 3s | Preflight, unchanged |
-| Toolchain / fmt / tooling | 17s / 3s / 1s | Preflight; same toolchain setup on all jobs |
-| Rust cache restore / save | 2s / 8s | Per-suite cache on every job |
-| Workspace build / version probe | 73s / 27s | Targeted test builds; version probe in module units |
-| npm install | 12s | Runtime jobs only, now with npm download caching |
-| Workspace tests | 102m 54s | Parallel suites and fast selections below |
-| Native Clippy / wasm | 33s / 56s | Separate parallel jobs |
+| Job | Minutes |
+| --- | ---: |
+| preflight, both lint jobs, store | 1 to 2 |
+| core, harness, worker-real | 7 to 10 |
+| worker-unit | 11 |
+| module-targets | 16 to 18 |
+| module-it | 26 to 34 |
+| module-unit | about 60 |
 
-That run's test summaries show: core unit **161.47s** (537 passed), core
-integration **443.61s** (175), module unit **2472.60s** (588), module integration
-**2530.29s** (59), Worker unit **100.83s** (164), Worker integration **47.34s**
-(191), real Worker **309.37s** (123).
-Other targets took 0–101s each. The longest interval between successful module
-unit verdicts was **1534s**, ending at
-`tests::fold_scale_worker::archive_only_1025_folds_close_two_full_fanout_leaves_then_mixed_rollover_real_worker`.
-In module integration, the full-WAL 64/256 MiB case ended a **535s** verdict
-interval; the two-stream fold/handoff case ended a **138s** interval. These are
-serialized verdict intervals, not isolated runtimes, because other tests wait on
-shared fixture locks. All these cases remain in the full workflow.
-
-[CI 38843837223](https://github.com/cortexkit/engram/actions/runs/38843837223)
-spent **191m 20s** in its test step, including an initial failing target and
-repeated earlier suites before a successful completion.
-
-### Before/after follow-up
-
-The Linux build-server precondition baseline (4 vCPUs, Python 3.14.4, Cargo
-1.99.0) was layout **0.007s**, train check **0.032s**, train self-test **0.391s**,
-Cargo path check **0.235s**, path self-test **0.224s**, and local train's general
-path checker **0.229s**. These checks are not the iteration bottleneck and were
-not weakened or replaced with stale/tracked-files-only shortcuts.
-
-Post-change **Linux build-server runs** (4 vCPUs, Rust/Cargo 1.99.0) measured:
-
-| New fast slice | Wall time, including its builds | Tests |
-| --- | ---: | --- |
-| core | 445.87s | 536 unit + 175 integration passed; 3 ignored |
-| store | 23.05s | 96 passed |
-| module-unit | 575.74s | 581 passed; 1 ignored; 8 scale tests filtered |
-| module-it | 163.59s | 6 source/spawn + 4 exact integration tests passed |
-| worker-unit | 189.66s | 165 native unit + 191 integration passed; 4 ignored |
-| worker-real | 217.66s | 3 exact runtime tests passed |
-| harness | 98.36s | 41 passed; 1 ignored |
-
-The selected module integration tests themselves took **11.47s** (wire status),
-**12.16s** (wire backup), **76.87s** (packed cloud publish/pin/restore) and
-**52.48s** (second-device enrollment). The 100,000-row PageDb integration case
-was considered but belongs in the full suite, not the small-file smoke slice.
-Its exploratory run failed at the unchanged storage route-open fixture before
-Worker RPC; no product/test assertion or timeout was modified to accommodate it.
-The final selected smoke tests passed with runtime skipping disabled.
-
-Native workspace/all-target Clippy covered all five packages in **58.17s**;
-the wasm build and wasm Clippy finished in **50.86s** and **21.74s** respectively.
-These are separate real build-server measurements, not a predicted CI wall time.
-
-**Post-change GitHub wall times are pending the operator's train.** No CI run was
-triggered or branch pushed for this change. The intended warm-cache critical path
-is a few minutes to roughly 20 minutes; runner capacity, cold compilation and
-new cache namespaces still need observation. Record the first train and master
-run IDs, queue time, each matrix job and npm/Rust cache hit status before claiming
-an achieved speedup. Do not compare a Linux build-server measurement directly
-with an 8-vCPU Latchkey result.
+`module-unit` runs its tests in one process. Splitting it is the next step to
+faster feedback.
