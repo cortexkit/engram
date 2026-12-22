@@ -340,6 +340,79 @@ fn doctor_compaction_disk_full_leaves_database_untouched() {
     assert!(!store::in_use(&env.homes.data).unwrap());
 }
 
+/// Free most of a store the way the daemon's own does: rows are written and
+/// later deleted, and SQLite keeps their pages.
+fn bloat(db: &Path) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute_batch(
+        "PRAGMA synchronous=OFF;
+        CREATE TABLE doctor_fixture(data BLOB);
+        INSERT INTO doctor_fixture VALUES (x'2A'), (zeroblob(270532608));
+        DELETE FROM doctor_fixture WHERE length(data) > 1;",
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_compacts_the_daemons_own_store_before_serving() {
+    let env = Sandbox::new();
+    let descriptor = store::descriptor(&env.homes.data).unwrap();
+    drop(EngramStore::open(&descriptor).unwrap());
+    bloat(&env.db());
+    assert!(fs::metadata(env.db()).unwrap().len() > 256 * disk::MIB);
+
+    crate::test_support::drive_production_startup(&descriptor).await;
+
+    assert!(fs::metadata(env.db()).unwrap().len() < 8 * disk::MIB);
+    let conn = Connection::open(env.db()).unwrap();
+    let row: Vec<u8> = conn
+        .query_row("SELECT data FROM doctor_fixture", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(row, [0x2a]);
+}
+
+#[test]
+fn startup_compaction_keeps_the_lease_and_says_what_it_did() {
+    let env = Sandbox::new();
+    let data = &env.homes.data;
+    let store = EngramStore::open(&store::descriptor(data).unwrap()).unwrap();
+    assert_eq!(
+        store::startup_compaction(&store, data, |_| Ok(room())),
+        None
+    );
+    bloat(&env.db());
+
+    let short = store::startup_compaction(&store, data, |_| Ok(disk::Space { available: 0 }));
+    assert!(short
+        .unwrap()
+        .starts_with("store compaction skipped: it needs"));
+    // The space check runs just before the rewrite, while the lease is held.
+    let done = store::startup_compaction(&store, data, |data| {
+        assert_eq!(
+            store::lease(data).err(),
+            Some(FixOutcome::refused(FixRefusal::ModuleRunning))
+        );
+        Ok(room())
+    })
+    .unwrap();
+    assert!(done.starts_with("store compacted from "), "{done}");
+    let after = fs::metadata(env.db()).unwrap().len();
+    assert!(after < 8 * disk::MIB, "{done}");
+    assert_eq!(
+        fs::metadata(data.join("store.db-wal")).unwrap().len(),
+        0,
+        "{done}"
+    );
+    assert_eq!(
+        store::lease(data).err(),
+        Some(FixOutcome::refused(FixRefusal::ModuleRunning))
+    );
+    assert_eq!(
+        store::startup_compaction(&store, data, |_| Ok(room())),
+        None
+    );
+}
+
 #[test]
 fn doctor_apply_refuses_held_maintenance_lease_without_sidecars() {
     let env = Sandbox::new();

@@ -42,6 +42,8 @@ pub use revoke_journal::RevokeJournal;
 mod sql_integer;
 use sql_integer::{get_optional_unsigned, get_unsigned, sql_u64};
 mod ceremony_scrub;
+mod compaction;
+pub use compaction::{Compaction, PageUsage};
 mod enrollment;
 pub use enrollment::*;
 mod generation_skip;

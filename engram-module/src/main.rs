@@ -343,6 +343,11 @@ where
                 }
                 _ => None,
             };
+            // Nothing else can be reading the store yet, and a reader would
+            // keep the file from shrinking.
+            if let Some(dir) = &data_dir {
+                doctor::compact_at_startup(&store, dir);
+            }
             (Some(store), data_dir)
         }
         None => (None, None),

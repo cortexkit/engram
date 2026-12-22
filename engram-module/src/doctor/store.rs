@@ -1,6 +1,7 @@
 use std::{
     io::{self, Read},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use cortexkit_doctor::{
@@ -9,6 +10,7 @@ use cortexkit_doctor::{
 };
 use cortexkit_store::{acquire_store_lease, StoreError, StoreLease};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+use engram_store::{Compaction, EngramStore, PageUsage};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::{
@@ -39,14 +41,18 @@ enum Database {
 }
 
 struct Header {
+    pages: Pages,
+    user_version: u32,
+}
+
+struct Pages {
     bytes: u64,
     page_size: u64,
     page_count: u64,
     freelist: u64,
-    user_version: u32,
 }
 
-impl Header {
+impl Pages {
     fn free_bytes(&self) -> u64 {
         self.freelist * self.page_size
     }
@@ -62,6 +68,12 @@ impl Header {
 
     fn live_bytes(&self) -> u64 {
         self.bytes - self.free_bytes()
+    }
+
+    /// VACUUM builds a copy and journals the replacement. Reserve room for
+    /// both, with extra space for metadata and filesystem allocation overhead.
+    fn space_to_compact(&self) -> u64 {
+        self.live_bytes().saturating_mul(2).saturating_add(64 * MIB)
     }
 }
 
@@ -82,14 +94,16 @@ fn read_header(path: &Path) -> io::Result<Database> {
     let u32_at = |offset| u32::from_be_bytes(header[offset..offset + 4].try_into().unwrap());
     let page_size = u16::from_be_bytes([header[16], header[17]]);
     Ok(Database::Sqlite(Header {
-        bytes,
-        page_size: if page_size == 1 {
-            65_536
-        } else {
-            page_size.into()
+        pages: Pages {
+            bytes,
+            page_size: if page_size == 1 {
+                65_536
+            } else {
+                page_size.into()
+            },
+            page_count: u32_at(28).into(),
+            freelist: u32_at(36).into(),
         },
-        page_count: u32_at(28).into(),
-        freelist: u32_at(36).into(),
         user_version: u32_at(60),
     }))
 }
@@ -127,13 +141,16 @@ pub(super) fn check(
             &path,
         )?),
         Database::Sqlite(header) => {
-            if header.worth_compacting() {
+            if header.pages.worth_compacting() {
                 findings.push(finding(
                     FREE_SPACE,
                     Severity::Warning,
                     summaries::STORE_FREE_SPACE,
                     vec![
-                        evidence("free_bytes", EvidenceValue::Bytes(header.free_bytes()))?,
+                        evidence(
+                            "free_bytes",
+                            EvidenceValue::Bytes(header.pages.free_bytes()),
+                        )?,
                         evidence("store_in_use", EvidenceValue::Bool(busy))?,
                     ],
                     Some((true, summaries::STORE_COMPACT_STEP, 600_000)),
@@ -218,7 +235,7 @@ fn full(
     };
     let version =
         u64::try_from(recorded.max(header.user_version.into())).map_err(|_| CheckError)?;
-    if version > engram_store::EngramStore::binary_schema_head() {
+    if version > EngramStore::binary_schema_head() {
         findings.push(report(
             "store.newer_than_program",
             Severity::Error,
@@ -306,19 +323,13 @@ pub(super) fn compact(data: &Path, space: impl Fn(&Path) -> io::Result<Space>) -
         Err(outcome) => return outcome,
     };
     let path = data.join(DB);
-    let header = match read_header(&path) {
-        Ok(Database::Sqlite(header)) if header.worth_compacting() => header,
+    let pages = match read_header(&path) {
+        Ok(Database::Sqlite(header)) if header.pages.worth_compacting() => header.pages,
         Ok(_) => return FixOutcome::refused(FixRefusal::PlanChanged),
         Err(_) => return failed("store_unreadable"),
     };
-    // VACUUM builds a copy and journals the replacement. Reserve room for
-    // both, with extra space for metadata and filesystem allocation overhead.
-    let required = header
-        .live_bytes()
-        .saturating_mul(2)
-        .saturating_add(64 * MIB);
     match space(data) {
-        Ok(space) if space.available < required => return failed("disk_full"),
+        Ok(space) if space.available < pages.space_to_compact() => return failed("disk_full"),
         Err(_) => return failed("disk_space_unavailable"),
         _ => {}
     }
@@ -341,12 +352,130 @@ pub(super) fn compact(data: &Path, space: impl Fn(&Path) -> io::Result<Space>) -
     let result = (|| -> Result<Vec<Evidence>, CheckError> {
         let after = std::fs::metadata(&path).map_err(|_| CheckError)?.len();
         Ok(vec![
-            evidence("before_bytes", EvidenceValue::Bytes(header.bytes))?,
+            evidence("before_bytes", EvidenceValue::Bytes(pages.bytes))?,
             evidence("after_bytes", EvidenceValue::Bytes(after))?,
         ])
     })();
     match result {
         Ok(evidence) => FixOutcome::fixed(evidence).unwrap_or_else(|_| failed("compact_failed")),
         Err(_) => failed("compact_failed"),
+    }
+}
+
+/// The daemon isn't ready until startup ends, so it only compacts a store
+/// whose rewrite is quick. The offline doctor handles larger ones.
+const STARTUP_LIVE_LIMIT: u64 = 1_000_000_000;
+/// The supervisor restarts a module that misses its health checks for about a
+/// minute and a half. Give up well before that on a disk too slow for the
+/// rewrite, or every restart would be cut short in the same way.
+const STARTUP_TIME_LIMIT: Duration = Duration::from_secs(20);
+
+/// Return the free space of the daemon's own store to the disk, when the
+/// doctor would advise it. `store` holds the module's lease for as long as
+/// this runs. The store is usable afterwards whatever happens here, so
+/// failures are logged and startup goes on.
+pub(crate) fn compact_at_startup(store: &EngramStore, data: &Path) {
+    if let Some(line) = startup_compaction(store, data, disk::space) {
+        eprintln!("engram: {line}");
+    }
+}
+
+enum Startup {
+    NotNeeded,
+    Skip(String),
+    Compact,
+}
+
+fn startup_plan(usage: PageUsage, space: impl FnOnce() -> io::Result<Space>) -> Startup {
+    let pages = Pages {
+        bytes: usage.page_count * usage.page_size,
+        page_size: usage.page_size,
+        page_count: usage.page_count,
+        freelist: usage.free_pages,
+    };
+    if !pages.worth_compacting() {
+        return Startup::NotNeeded;
+    }
+    let live = pages.live_bytes();
+    if live > STARTUP_LIVE_LIMIT {
+        return Startup::Skip(format!(
+            "{live} live bytes would delay startup; `ck-engram doctor` can compact it while the module is stopped"
+        ));
+    }
+    let required = pages.space_to_compact();
+    match space() {
+        Ok(space) if space.available < required => Startup::Skip(format!(
+            "it needs {required} free bytes and the disk has {}",
+            space.available
+        )),
+        Err(error) => Startup::Skip(format!("cannot read free disk space: {error}")),
+        Ok(_) => Startup::Compact,
+    }
+}
+
+/// Returns the line to log, or `None` when there is nothing to reclaim.
+pub(super) fn startup_compaction(
+    store: &EngramStore,
+    data: &Path,
+    space: impl Fn(&Path) -> io::Result<Space>,
+) -> Option<String> {
+    let usage = match store.page_usage() {
+        Ok(usage) => usage,
+        Err(error) => return Some(format!("store compaction skipped: {error}")),
+    };
+    match startup_plan(usage, || space(data)) {
+        Startup::NotNeeded => return None,
+        Startup::Skip(reason) => return Some(format!("store compaction skipped: {reason}")),
+        Startup::Compact => {}
+    }
+    let file_bytes = || std::fs::metadata(data.join(DB)).map_or(0, |meta| meta.len());
+    let before = file_bytes();
+    let started = Instant::now();
+    let outcome = store.compact(STARTUP_TIME_LIMIT);
+    let ms = started.elapsed().as_millis();
+    let after = file_bytes();
+    Some(match outcome {
+        Ok(Compaction::Done) => {
+            format!("store compacted from {before} to {after} bytes in {ms} ms")
+        }
+        Ok(Compaction::FileKeptByReader) => format!(
+            "store compacted in {ms} ms; another process is reading it, so the file stays at {after} bytes until that ends"
+        ),
+        Ok(Compaction::SkippedForReader) => format!(
+            "store compaction skipped after {ms} ms: another process is reading the store ({before} bytes)"
+        ),
+        Err(error) => format!(
+            "store compaction failed after {ms} ms, store unchanged ({before} bytes): {error}"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_compacts_only_what_the_doctor_would_when_it_is_quick_and_fits() {
+        let plan = |live: u64, free: u64, available: u64| {
+            let usage = PageUsage {
+                page_size: 4096,
+                page_count: (live + free) / 4096,
+                free_pages: free / 4096,
+            };
+            match startup_plan(usage, || Ok(Space { available })) {
+                Startup::NotNeeded => "not needed",
+                Startup::Skip(_) => "skip",
+                Startup::Compact => "compact",
+            }
+        };
+        let room = 10 * 1024 * MIB;
+        assert_eq!(plan(240 * MIB, 3000 * MIB, room), "compact");
+        assert_eq!(plan(240 * MIB, 255 * MIB, room), "not needed");
+        assert_eq!(plan(900 * MIB, 299 * MIB, room), "not needed");
+        assert_eq!(plan(953 * MIB, 3000 * MIB, room), "compact");
+        assert_eq!(plan(954 * MIB, 3000 * MIB, room), "skip");
+        let needed = 2 * 240 * MIB + 64 * MIB;
+        assert_eq!(plan(240 * MIB, 3000 * MIB, needed), "compact");
+        assert_eq!(plan(240 * MIB, 3000 * MIB, needed - 1), "skip");
     }
 }

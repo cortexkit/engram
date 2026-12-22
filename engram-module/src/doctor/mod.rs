@@ -8,6 +8,8 @@ mod summaries;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use store::compact_at_startup;
+
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
