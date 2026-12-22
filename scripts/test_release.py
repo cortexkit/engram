@@ -488,7 +488,7 @@ class WorkflowTest(ScratchRepository):
         jobs = self.workflow["jobs"]
         self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
         self.assertEqual(jobs["publish"]["needs"], ["verify", "assemble"])
-        self.assertEqual(self.workflow["env"]["ENGRAM_REQUIRES_CORE"], "")
+        self.assertRegex(self.workflow["env"]["ENGRAM_REQUIRES_CORE"], r"^\d+\.\d+\.\d+$")
         self.assertNotIn("--ad-hoc", self.text)
 
     def test_the_tag_must_equal_the_crate_version(self):

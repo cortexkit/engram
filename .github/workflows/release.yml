@@ -3,8 +3,7 @@ name: Release
 on:
   push:
     tags: ['v*']
-  # A manual run builds, signs and verifies without writing to GitHub Releases,
-  # even when the core floor is not set yet.
+  # A manual run builds, signs and verifies without writing to GitHub Releases.
   workflow_dispatch:
 
 permissions:
@@ -15,9 +14,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Set to the oldest public core that accepts engram's registration. While it
-  # is empty, a tagged release is refused and a manual run still works.
-  ENGRAM_REQUIRES_CORE: ''
+  # The oldest public core that accepts engram's registration. Older ones refuse
+  # its settings because of their safety-level marks. A tagged release without
+  # this value is refused; a manual run works without it.
+  ENGRAM_REQUIRES_CORE: '0.25.12'
 
 jobs:
   verify:

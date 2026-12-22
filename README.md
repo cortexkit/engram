@@ -66,8 +66,7 @@ A tag is published only when all of this holds:
 The Linux arm64 program contains one glibc start-up file under the LGPL. That is
 why its notices point to engram's public source.
 
-A manual run of the workflow does the same without publishing, and works while
-`ENGRAM_REQUIRES_CORE` is empty.
+A manual run of the workflow does the same without publishing.
 
 To build archives by hand, commit first and run this on the system you build
 for (Git Bash on Windows):
