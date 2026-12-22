@@ -53,7 +53,8 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 remap_flags=''
 remap() { # <folder> <name in the program>
     local folder=$1
-    [[ -d "$folder" ]] || return 0
+    # On a fresh computer, Cargo's home appears only with the first download.
+    mkdir -p "$folder"
     folder=$(cd "$folder" && pwd)
     if [[ "$binary" == *.exe ]]; then folder=$(cygpath -w "$folder"); fi
     [[ "$folder" != *[\'$'\n']* ]] || die 'a build folder has a quote or a line break in its name'

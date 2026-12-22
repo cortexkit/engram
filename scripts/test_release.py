@@ -143,6 +143,12 @@ exit "$MOCK_READELF_STATUS"
         self.assertTrue(config.startswith(f"target.{LINUX['linux-x64']}.rustflags=["), config)
         self.assertIn(f"--remap-path-prefix={self.root}=/engram", config)
 
+    def test_cargos_home_is_renamed_before_cargo_has_created_it(self):
+        cargo_home = self.base / "fresh" / "cargo"
+        self.assertEqual(self.build(CARGO_HOME=str(cargo_home)).returncode, 0)
+        renamed = f"--remap-path-prefix={cargo_home.resolve()}=/cargo"
+        self.assertIn(renamed, self.calls.read_text(encoding="utf-8"))
+
     def test_rejects_weak_glibc_2_29_requirement(self):
         self.assertBuildRefused(self.build(MOCK_GLIBC="2.29"), "requires GLIBC_2.29, exceeds GLIBC_2.28")
 
