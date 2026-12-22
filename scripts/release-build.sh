@@ -68,15 +68,17 @@ remap . /engram
 remap "$target_dir" /target
 
 # aws-lc-sys renames its own C source paths everywhere except on Windows, where
-# they would name the build user. Microsoft's compiler cuts a prefix off with
-# -d1trimfile. ARM64 uses clang-cl, and there the crate passes short (8.3) paths.
+# they would name the build user. The crate passes its sources to the compiler as
+# short (8.3) paths, so the short form of Cargo's home is what must go. x64 uses
+# Microsoft's compiler, which cuts a prefix off with -d1trimfile; ARM64 uses
+# clang-cl, which knows Clang's option.
 if [[ "$binary" == *.exe ]]; then
     cargo_home=${CARGO_HOME:-$HOME/.cargo}
     if [[ "$rust_target" == aarch64-* ]]; then
         AWS_LC_SYS_CFLAGS="-clang:-fmacro-prefix-map=$(cygpath -m "$cargo_home")=/cargo"
         AWS_LC_SYS_CFLAGS+=" -clang:-fmacro-prefix-map=$(cygpath -d "$cargo_home" | tr '\\' /)=/cargo"
     else
-        AWS_LC_SYS_CFLAGS="-d1trimfile:$(cygpath -w "$cargo_home")"
+        AWS_LC_SYS_CFLAGS="-d1trimfile:$(cygpath -d "$cargo_home")"
     fi
     [[ "$(cygpath -w "$cargo_home")" != *' '* ]] || die "Cargo's home folder must not have a space in its name"
     # Git Bash would otherwise rewrite the paths in the value.

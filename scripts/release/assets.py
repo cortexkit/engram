@@ -138,18 +138,33 @@ def build_machine_paths():
 HOME_FOLDER = re.compile(rb"(?:/Users|/home|[A-Za-z]:/(?i:users))/[^/\x00-\x1f]{1,64}/")
 
 
+def path_texts(content):
+    """The content with forward slashes, once as it is and twice for UTF-16 text.
+
+    Windows programs also hold paths as UTF-16, where every second byte of an
+    ASCII path is zero. Taking every second byte, from the first or from the
+    second one, makes such a path readable.
+    """
+    for text in (content, content[::2], content[1::2]):
+        yield text.replace(b"\\", b"/")
+
+
 def check_no_home_folder(name, content):
-    if HOME_FOLDER.search(content.replace(b"\\", b"/")):
+    if any(HOME_FOLDER.search(text) for text in path_texts(content)):
         raise ValueError(f"{name}: contains a path in someone's home folder")
 
 
 def check_no_build_paths(name, content, folders=None):
-    haystack = content.replace(b"\\", b"/").lower()
+    texts = [text.lower() for text in path_texts(content)]
     for label, folder in (folders or build_machine_paths()).items():
         for spelling in {os.path.abspath(folder), os.path.realpath(folder)}:
             needle = spelling.replace("\\", "/").rstrip("/").lower()
+            # A folder can be a link to the root of a drive. That names nothing
+            # private, and "s:/" would be found in every "https://".
+            if not needle or re.fullmatch("[a-z]:", needle):
+                continue
             # Don't print the path: it's what must not reach a log.
-            if needle and f"{needle}/".encode() in haystack:
+            if any(f"{needle}/".encode() in text for text in texts):
                 raise ValueError(f"{name}: contains a path under {label}")
 
 

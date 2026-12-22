@@ -294,6 +294,15 @@ class ArchiveTest(ScratchRepository):
             with self.assertRaisesRegex(ValueError, "Cargo's home"):
                 assets.check_no_build_paths("ck-engram.exe", content, {"Cargo's home": r"C:\Users\Someone\.cargo"})
             assets.check_no_build_paths("ck-engram.exe", content, {"Cargo's home": r"C:\Users\Some"})
+            # A build folder that is a link to a drive's root must not match every web address.
+            assets.check_no_build_paths("ck-engram.exe", b"https://example.com", {"the build output folder": "S:\\"})
+
+    def test_windows_paths_stored_as_utf_16_are_found(self):
+        path = "C:\\Users\\JANE-D~1\\CARGO~1\\mem.c".encode("utf-16-le")
+        for content in (path, b"\x01" + path):
+            with self.subTest(content=content):
+                with self.assertRaisesRegex(ValueError, "home folder"):
+                    assets.check_no_home_folder("ck-engram.exe", content)
 
     def test_any_home_folder_in_the_program_is_refused(self):
         for path in ("/Users/jane-doe/src/lib.rs", "/home/jane-doe/src/lib.rs", r"c:\users\JANE-D~1\CARGO~1\rsa.c"):
