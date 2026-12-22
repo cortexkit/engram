@@ -120,6 +120,7 @@ impl EngramState {
             BackupRunTrigger::Retry,
             params,
             &result,
+            false,
         );
         drop(activity);
         self.refresh_health_cache();

@@ -484,6 +484,16 @@ async fn record_scheduler_skip(state: &Arc<EngramState>, code: &'static str, rea
     }
 }
 
+/// Why a due capture is skipped while the staged backlog is full.
+pub(crate) fn backlog_skip_reason(
+    inputs: &engram_core::scheduler::SchedulerInputs,
+) -> &'static str {
+    match engram_core::scheduler::upload_gate(inputs) {
+        engram_core::scheduler::UploadGate::StageOnly => backup_app::METERED_SENTENCE,
+        engram_core::scheduler::UploadGate::Upload => "Capture halted while backups await upload.",
+    }
+}
+
 pub(crate) async fn capture_scheduler_tick_with_evaluation(
     state: Arc<EngramState>,
     capture: Option<PreparedSchedulerCapture>,
@@ -835,12 +845,7 @@ pub(crate) async fn scheduler_loop_with_params(
                  skipping capture until the backlog drains"
             );
             if prepared_capture.is_some() && !drained {
-                record_scheduler_skip(
-                    &state,
-                    "capture_halted",
-                    "Capture halted while backups await upload.",
-                )
-                .await;
+                record_scheduler_skip(&state, "capture_halted", backlog_skip_reason(&inputs)).await;
             }
         } else if !drained {
             capture_scheduler_tick_with_evaluation(Arc::clone(&state), prepared_capture).await;

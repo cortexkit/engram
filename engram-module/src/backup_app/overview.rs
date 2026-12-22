@@ -12,6 +12,8 @@ pub(super) struct OverviewInputs {
     pub(super) health_problem: Option<Value>,
     pub(super) pause: Option<BackupPause>,
     pub(super) credit: Option<super::credit::Reading>,
+    /// A staged backup waits because the network is metered.
+    pub(super) metered_hold: bool,
     pub(super) last_backup_at: Option<u64>,
     pub(super) next_backup_at: Option<u64>,
 }
@@ -49,6 +51,9 @@ impl OverviewInputs {
         } else if let Some(pause) = self.pause {
             reply["code"] = json!("paused");
             reply["sentence"] = json!(super::pause::health(pause, self.now_ms).1);
+        } else if self.metered_hold {
+            reply["code"] = json!("network_metered");
+            reply["sentence"] = json!(super::METERED_SENTENCE);
         }
         if let Some(credit) = self.credit {
             reply["credit"] = json!(credit.status);
@@ -104,6 +109,9 @@ impl EngramState {
             health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms, pause),
             pause,
             credit: self.backup_usage_cache.credit.latest(account),
+            metered_hold: cloud_configured
+                && stats.staged_unpublished > 0
+                && self.metered_network_holds_uploads(),
             last_backup_at,
             next_backup_at,
         })

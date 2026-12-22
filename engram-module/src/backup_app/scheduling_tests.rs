@@ -1,4 +1,4 @@
-use super::{pause, watch, with_test_clock};
+use super::{pause, watch, with_test_clock, METERED_SENTENCE};
 use crate::{capture::scheduler::capture_scheduler_tick, test_support::*, *};
 use engram_core::scheduler::HOURLY_MS;
 use engram_store::{BackupPause, BackupRun, BackupRunOutcome, BackupRunTrigger, GenerationTrigger};
@@ -532,6 +532,116 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
     assert_eq!(items[1]["generation"], staged["generation"]);
     assert_eq!(items[2]["outcome"], "staged");
     assert_eq!(items[2]["generation"], staged["generation"]);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn on_a_metered_network(state: &EngramState) {
+    state.signals.record(
+        1,
+        signals::Sourced {
+            value: signals::Power::Ac,
+            source: None,
+        },
+        signals::Sourced {
+            value: signals::Network::Metered,
+            source: None,
+        },
+    );
+}
+
+#[test]
+fn health_and_overview_name_the_metered_network_without_raising_severity() {
+    let _kdf = kdf();
+    let key = include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
+    for (staged, hours, overview_state, code) in [
+        (1, 1, "up_to_date", "network_metered"),
+        (1, 37, "behind", "network_metered"),
+        (BACKPRESSURE_CAPTURE_LIMIT, 1, "failing", "capture_halted"),
+        (1, 5 * 24, "failing", "publish_stale"),
+    ] {
+        let (path, mut state) = crate::enrollment::recovery_seal::with_test_reply(key, || {
+            publish_staleness_fixture(Some(hours * 3600), staged)
+        });
+        mark_cloud_enrollment(&state);
+        state.settings.test_cloud_url("http://offline.invalid");
+        state.refresh_health_cache();
+        let account = state.enrollment().unwrap().account_id;
+        let overview = |state: &EngramState| {
+            state
+                .backup_overview_inputs(account, true, backup_app::now_ms())
+                .unwrap()
+                .render()
+        };
+        let plain = state.health_report_with_summary();
+        assert!(!plain.1.contains("metered"), "{}", plain.1);
+        assert_eq!(overview(&state)["state"], overview_state);
+
+        on_a_metered_network(&state);
+        let held = state.health_report_with_summary();
+        assert_eq!(held.0, plain.0, "the network must not change the severity");
+        assert!(
+            held.1.starts_with(METERED_SENTENCE.trim_end_matches('.')),
+            "{}",
+            held.1
+        );
+        assert_eq!(held.3.as_deref(), Some(METERED_SENTENCE));
+        assert!(METERED_SENTENCE.chars().count() <= 200);
+        let reply = overview(&state);
+        assert_eq!(reply["state"], overview_state);
+        assert_eq!(reply["code"], code);
+        assert_eq!(reply["sentence"], METERED_SENTENCE);
+
+        state.settings = settings::Current::for_test(config::EngramConfig {
+            metered_upload_optin: true,
+            ..Default::default()
+        });
+        state.settings.test_cloud_url("http://offline.invalid");
+        let allowed = state.health_report_with_summary();
+        assert_eq!((allowed.0, allowed.1), (plain.0, plain.1));
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+fn history_names_the_metered_network_for_scheduled_backups() {
+    let _kdf = kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    write_fleet_module(&path, "mod-a", "mod-a/tree", 1);
+    on_a_metered_network(&state);
+    let state = Arc::new(state);
+    let mut inputs = due_capture_inputs();
+    assert_eq!(
+        capture::backlog_skip_reason(&inputs),
+        "Capture halted while backups await upload."
+    );
+    inputs.network_metered = true;
+    assert_eq!(capture::backlog_skip_reason(&inputs), METERED_SENTENCE);
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(capture_scheduler_tick(
+            Arc::clone(&state),
+            &inputs,
+            |upload| {
+                assert!(!upload);
+                json!({"stageOnly": true})
+            },
+        ));
+    let history = state.backup_history(&json!({})).unwrap();
+    assert_eq!(history["items"][0]["trigger"], "scheduled");
+    assert_eq!(history["items"][0]["outcome"], "staged");
+    assert_eq!(history["items"][0]["reason"], METERED_SENTENCE);
+
+    // A person who asked for a staged backup is not told about the network.
+    state
+        .backup_run_management(&json!({"stageOnly": true}))
+        .unwrap();
+    let history = state.backup_history(&json!({})).unwrap();
+    assert_eq!(
+        history["items"][0]["reason"],
+        "The backup was saved locally; upload was deferred."
+    );
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

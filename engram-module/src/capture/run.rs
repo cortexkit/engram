@@ -128,6 +128,7 @@ impl EngramState {
                 BackupRunTrigger::Capture(generation_trigger(caller)),
                 params,
                 &result,
+                self.metered_network_holds_uploads(),
             );
         }
         // Every fleet or module capture that acquired the guard is latched HERE, at the one line

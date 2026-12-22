@@ -669,6 +669,12 @@ action result.
   `code: "out_of_credit"` and a notice (not a health error) with the deletion
   date in local time. If the cloud has already deleted the backups, the notice
   gives the deletion date until this computer next publishes successfully.
+  `behind` and `up_to_date` have `code: "network_metered"` and a notice (not a
+  health error) while a backup waits to upload only because the scheduler's
+  latest network sample is metered and `meteredUploadOptin` is off. Once three
+  backups wait, or the latest published full backup is old enough to degrade
+  health, the state is `failing` as for any other cause, with its usual code
+  and the same sentence.
   `paused: {until?}`
   can also accompany other states. `lastBackupAt` is this computer's latest
   published full backup, if any. A full backup covers every module and every
@@ -1020,7 +1026,9 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   and `objectsUploaded`, with `generation`, `code`, and `reason` when known.
   A staged run and its later upload are separate rows; identical consecutive
   skips can extend one row. Not-due or paused scheduler samples and samples
-  waiting on the run guard are not runs. A project backup or one-module backup
+  waiting on the run guard are not runs. A scheduled run that staged, or was
+  skipped with a full backlog, because of a metered network gives that as its
+  `reason`. A project backup or one-module backup
   that a waiting full backup held up adds two rows: a `retry` row for that
   upload, and its own row. If the upload failed, its own row is `failed` with
   code `waiting_backup_not_uploaded`. On a metered network only that second row

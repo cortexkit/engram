@@ -394,6 +394,7 @@ impl EngramState {
                     BackupRunTrigger::Retry,
                     params,
                     &result,
+                    false,
                 );
             }
         }
@@ -430,6 +431,7 @@ impl EngramState {
                     BackupRunTrigger::Capture(capture::run::generation_trigger(caller)),
                     &retry,
                     &result,
+                    false,
                 );
             }
             if let Some(store) = &self.store {

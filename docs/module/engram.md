@@ -215,7 +215,7 @@ Every setting applies live, with no restart. If a change is invalid, Backup and 
 
 ### `/meteredUploadOptin`
 
-Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are still made on this computer and upload once you're on an unmetered network. This setting applies on macOS, Linux and Windows. If the system doesn't report the network cost, Backup and Restore treats it as unmetered.
+Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are made on this computer and wait to upload until you're on an unmetered network. After three waiting backups, no new ones are made until those have uploaded. This setting applies on macOS, Linux and Windows. If the system doesn't report the network cost, Backup and Restore treats it as unmetered.
 
 Default: `false`. Applies live.
 
@@ -248,6 +248,7 @@ The health summary is one line. It may show these sentences:
 - **"No cloud backup has completed yet."** Setup is done, but nothing has uploaded yet. The first upload creates the cloud copy of your account.
 - **"Cloud backup 2 days behind"** or **"Cloud backup is stale (last backed up 5 days ago)."** Uploads have fallen behind. Look for another sentence on the same line that explains why.
 - **"Capture halted while 3 backups await upload."** Backups are waiting for uploads to finish. Fix the upload problem, and backups resume.
+- **"Backups are waiting because this network is metered. Connect to another network, or turn on Upload on metered networks."** Your system reports this network as metered, such as a phone hotspot, and [`/meteredUploadOptin`](#metereduploadoptin) is off. After three waiting backups, no new ones are made until they upload.
 - **"Capture halted after 3 consecutive capture failures."** Backups failed three times in a row. They try again once something changes, such as an update or a module's data.
 - **"Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used)."** The new backup would exceed your account's storage limit. Raise the limit or keep fewer backups. Health shows the amount used and the limit when the cloud reports both.
 - **"Cloud backup paused: a backup wipe is finishing."** A wipe you started is still running in the cloud. Backups resume on their own.

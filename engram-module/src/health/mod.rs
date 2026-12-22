@@ -515,7 +515,9 @@ const SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY: &str = "A session lease renewal is
 
 /// Remove wire-forbidden punctuation and controls before bounding the summary.
 /// Internal sentence boundaries become clauses so the result is one sentence.
+/// The metered-network text keeps its two: its wording is fixed.
 fn clean_health_summary_text(text: &str) -> String {
+    let metered = backup_app::METERED_SENTENCE.trim_end_matches('.');
     let mut filtered = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -529,6 +531,7 @@ fn clean_health_summary_text(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .replace(". ", "; ")
+        .replace(&metered.replace(". ", "; "), metered)
         .trim_end_matches('.')
         .trim_end()
         .to_owned()
@@ -734,13 +737,14 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
         .last_publish_failure
         .as_ref()
         .map(|failure| publish_failure_sentence(failure, snapshot.now_unix));
-    health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None).detail
+    health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None, false).detail
 }
 
 fn health_text_with_publish_reason(
     snapshot: &HealthDetailSnapshot<'_>,
     publish_reason: Option<&str>,
     pause_sentence: Option<&str>,
+    metered_hold: bool,
 ) -> HealthText {
     use engram_core::scheduler::PublishStaleness;
     let snap = snapshot.backup;
@@ -767,8 +771,28 @@ fn health_text_with_publish_reason(
         };
         conditions.push(HealthReason::operator(line.clone(), summary));
     }
-    if snap.capture_halted || snapshot.capture_failure_halted == Some(true) {
-        let reason = match (snap.capture_halted, snapshot.capture_failure_halted) {
+    let staleness = engram_core::scheduler::publish_staleness(
+        snapshot.now_unix * 1000,
+        snap.last_publish_unix.map(|unix| unix * 1000),
+    );
+    if metered_hold {
+        let sentence = backup_app::METERED_SENTENCE.trim_end_matches('.');
+        // One or two backups waiting for another network is a normal state, so
+        // the summary doesn't count it as a problem.
+        let is_a_problem = snap.capture_halted
+            || matches!(
+                staleness,
+                PublishStaleness::Behind | PublishStaleness::StaleLoud
+            );
+        conditions.push(if is_a_problem {
+            HealthReason::plain(sentence)
+        } else {
+            HealthReason::informational(sentence)
+        });
+    }
+    let backlog_halted = snap.capture_halted && !metered_hold;
+    if backlog_halted || snapshot.capture_failure_halted == Some(true) {
+        let reason = match (backlog_halted, snapshot.capture_failure_halted) {
             (true, Some(true)) => {
                 "because uploads are backed up and captures keep failing".to_string()
             }
@@ -786,16 +810,12 @@ fn health_text_with_publish_reason(
     if let Some(reason) = publish_reason {
         conditions.push(HealthReason::plain(reason));
     }
-    let staleness = engram_core::scheduler::publish_staleness(
-        snapshot.now_unix * 1000,
-        snap.last_publish_unix.map(|unix| unix * 1000),
-    );
     if let Some(sentence) = pause_sentence {
         conditions.push(HealthReason::plain(sentence.trim_end_matches('.')));
     } else if snap.enrolled {
         match staleness {
             PublishStaleness::Behind | PublishStaleness::StaleLoud
-                if snap.last_publish_failure.is_some() =>
+                if snap.last_publish_failure.is_some() || metered_hold =>
             {
                 conditions.push(HealthReason::informational(format!(
                     "{} behind",
@@ -813,8 +833,11 @@ fn health_text_with_publish_reason(
             _ => {}
         }
     }
-    let mut uploading =
-        (snap.publish.in_flight && snap.last_publish_failure.is_none()).then(|| {
+    // A held upload keeps its reservation, but nothing is being sent.
+    let mut uploading = (snap.publish.in_flight
+        && snap.last_publish_failure.is_none()
+        && !metered_hold)
+        .then(|| {
             let mut progress = snap.publish.generation.map_or_else(
                 || "uploading a backup".to_string(),
                 |generation| format!("uploading generation {generation}"),
@@ -946,7 +969,10 @@ fn health_text_with_publish_reason(
         };
     }
     if conditions.is_empty()
-        || (conditions.len() == 1 && snap.publish.in_flight && snap.last_publish_failure.is_none())
+        || (conditions.len() == 1
+            && snap.publish.in_flight
+            && snap.last_publish_failure.is_none()
+            && !metered_hold)
     {
         let baseline = if !snap.enrolled {
             "Not set up for cloud backup".to_string()
@@ -1332,6 +1358,17 @@ impl EngramState {
             .unwrap_or_default();
         let cloud_configured = self.cloud_configured(&serde_json::Value::Null);
         let config_error = self.settings.error();
+        // Say that uploads wait for another network only when that is what
+        // they wait for: not while one runs, and not when a pause or missing
+        // credit would hold them anyway.
+        let metered_hold = snap.enrolled
+            && cloud_configured
+            && snap.staged_unpublished > 0
+            && snap.backup_pause.is_none()
+            && credit_notice.is_none()
+            && active_run != RunKind::Backup.metric_code()
+            && active_run != RunKind::Publish.metric_code()
+            && self.metered_network_holds_uploads();
         let sweep_health = cloud::cached_sweep_health(snap.account_id);
         let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();
@@ -1424,6 +1461,7 @@ impl EngramState {
             },
             publish_reason.as_deref(),
             pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
+            metered_hold,
         );
         let mut detail = health_text.detail;
         let (session_problems, session_recovery) = session_summary_reasons(&snap);
@@ -1535,12 +1573,23 @@ impl EngramState {
                 snap.capture_outcome_code
                     .as_deref()
                     .unwrap_or("capture_halted"),
-                detail.as_str(),
+                if metered_hold && capture_failure_halted != Some(true) {
+                    backup_app::METERED_SENTENCE
+                } else {
+                    detail.as_str()
+                },
             ))
         } else if let Some((false, sentence)) = &pause_health {
             Some(("paused", sentence.as_str()))
         } else if publish_loud {
-            Some(("publish_stale", detail.as_str()))
+            Some((
+                "publish_stale",
+                if metered_hold {
+                    backup_app::METERED_SENTENCE
+                } else {
+                    detail.as_str()
+                },
+            ))
         } else if verify_degraded {
             Some(("verify_failed", detail.as_str()))
         } else if store_unreadable {

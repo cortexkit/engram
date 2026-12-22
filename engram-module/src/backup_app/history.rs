@@ -1,7 +1,10 @@
 use super::{now_ms, EngramState, Refusal};
 use crate::store_error;
 use engram_core::jwt::{b64url_decode, b64url_encode};
-use engram_store::{BackupRun, BackupRunOutcome, BackupRunPosition, BackupRunTrigger, EngramStore};
+use engram_store::{
+    BackupRun, BackupRunOutcome, BackupRunPosition, BackupRunTrigger, EngramStore,
+    GenerationTrigger,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -164,6 +167,7 @@ pub(crate) fn completed(
     trigger: BackupRunTrigger,
     params: &Value,
     result: &Result<Value, Refusal>,
+    metered_hold: bool,
 ) {
     let (started_at_ms, generation, bytes_uploaded, objects_uploaded) = activity.history();
     let (trigger, outcome, code, reason) = match result {
@@ -176,6 +180,11 @@ pub(crate) fn completed(
                     "capture_only",
                     "The backup was saved locally because publication was not requested.",
                 )
+            } else if params["stageOnly"] == true
+                && metered_hold
+                && trigger == BackupRunTrigger::Capture(GenerationTrigger::Scheduled)
+            {
+                ("stage_only", super::METERED_SENTENCE)
             } else if params["stageOnly"] == true {
                 (
                     "stage_only",
