@@ -5,6 +5,15 @@ use super::*;
 
 const SLAB_PAGES: usize = 1024;
 const PAGE_BYTES: u32 = 4096;
+/// Numbers of the slabs a capture writes, above those of any head here.
+const NEW_SLABS: usize = 1 << 20;
+
+/// Objects of a map with these rows, its root included, as the writer emits
+/// them.
+fn map_objects(rows: &[PageMapRow]) -> u64 {
+    let leaves = map_leaves::leaf_row_counts(rows, LeafBudget::new("db", PAGE_BYTES)).len();
+    1 + map_leaves::objects_for_leaves(leaves as u64)
+}
 
 /// The head of a fragmented database in which every page holds distinct
 /// content, and the pages changed since.
@@ -22,19 +31,48 @@ impl FragmentedHead {
     /// of their own. `head_maps` is the length of the head's map chain in
     /// objects.
     fn new(live: Vec<usize>, dirty: usize, head_maps: u64) -> Self {
+        Self::in_page_order(live, dirty, head_maps, |slot, _| slot)
+    }
+
+    /// The same with the pages of 64 neighbouring slabs interleaved in runs of
+    /// 16 pages, the way scattered changes spread a database's neighbouring
+    /// pages over many slabs.
+    fn interleaved(live: Vec<usize>, dirty: usize, head_maps: u64) -> Self {
+        const RUN: usize = 16;
+        const WINDOW: usize = 64 * SLAB_PAGES;
+        Self::in_page_order(live, dirty, head_maps, |slot, pages| {
+            let start = slot / WINDOW * WINDOW;
+            if start + WINDOW > pages {
+                return slot;
+            }
+            let (slab, offset) = ((slot - start) / SLAB_PAGES, slot % SLAB_PAGES);
+            start + offset / RUN * RUN * 64 + slab * RUN + offset % RUN
+        })
+    }
+
+    /// `page_of` gives the page stored in the n-th used slot, out of so many
+    /// pages. It must be a permutation.
+    fn in_page_order(
+        live: Vec<usize>,
+        dirty: usize,
+        head_maps: u64,
+        page_of: impl Fn(usize, usize) -> usize,
+    ) -> Self {
         let pages = live.iter().sum::<usize>() + dirty;
         let mut rows = BTreeMap::new();
         let mut changed = BTreeSet::new();
-        let mut digests = Vec::with_capacity(pages);
+        let mut digests = vec![[0; 32]; pages];
         let mut dirty_left = dirty;
         let mut number = 0;
-        while digests.len() < pages {
+        let mut used = 0;
+        while used < pages {
             let kept = live.get(number).copied().unwrap_or(0);
             let replaced = dirty_left.min(SLAB_PAGES - kept);
             dirty_left -= replaced;
             let slab = numbered_slab(number, SLAB_PAGES);
             for offset in 0..kept + replaced {
-                let page = digests.len() as u32;
+                let page = page_of(used, pages) as u32;
+                used += 1;
                 let mut digest = [0xC3; 32];
                 digest[..4].copy_from_slice(&page.to_le_bytes());
                 rows.insert(
@@ -50,11 +88,11 @@ impl FragmentedHead {
                     changed.insert(page);
                     digest[31] = 0xD4;
                 }
-                digests.push(digest);
+                digests[page as usize] = digest;
             }
             number += 1;
         }
-        assert_eq!(dirty_left, 0);
+        assert_eq!((dirty_left, rows.len()), (0, pages));
         let tip = shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref();
         FragmentedHead {
             head: MaterializedPageMap {
@@ -84,9 +122,27 @@ impl FragmentedHead {
         self.digests.len()
     }
 
-    /// Objects of a Base map of this database.
+    /// The rows of a Base map that repacks nothing: unchanged pages in their
+    /// slabs, changed pages in new slabs filled in page order.
+    fn base_rows(&self) -> Vec<PageMapRow> {
+        let mut rows: Vec<PageMapRow> = self.head.rows.values().cloned().collect();
+        for (slot, &page) in self.dirty.iter().enumerate() {
+            rows[page as usize].slab =
+                Some(numbered_slab(NEW_SLABS + slot / SLAB_PAGES, SLAB_PAGES));
+        }
+        rows
+    }
+
+    /// Objects of a Base map of this database that repacks nothing.
     fn base_maps(&self) -> u64 {
-        1 + page_map_split_objects(self.pages() as u64)
+        map_objects(&self.base_rows())
+    }
+
+    /// Objects of the Patch map that carries only the changed pages.
+    fn patch_maps(&self) -> u64 {
+        let mut rows = self.base_rows();
+        rows.retain(|row| self.dirty.contains(&row.page_index));
+        map_objects(&rows)
     }
 
     /// Slabs the new map names when nothing is repacked.
@@ -238,8 +294,7 @@ fn escalation_compares_moved_pages_with_the_bytes_of_a_base_map() {
 #[test]
 fn escalation_with_everything_selected_reaches_the_content_minimum() {
     let fixture = FragmentedHead::new(slab_occupancy(10, 30, 700), 3_000, 40);
-    let pages = fixture.pages() as u64;
-    let minimum = page_db_content_minimum(pages, pages, PAGE_BYTES);
+    let minimum = page_db_content_minimum("db", &fixture.digests, PAGE_BYTES);
     let plan = fixture.plan(Some(1));
     assert_eq!(plan.projected_closure, minimum);
     assert_eq!(plan.selected_slabs.len(), fixture.live.len());
@@ -335,14 +390,20 @@ fn a_base_taken_to_fit_the_cap_restores_and_is_patched_next() {
 
 /// Plans three heads of three to five million pages shaped like large live
 /// databases, and prints what escalation does, how long planning takes and
-/// its peak Rust heap. Run with `cargo test --release -p engram-core --lib
-/// -- --ignored --nocapture escalation_planning_at_five_million_pages`.
+/// its peak Rust heap. Each is planned over a chain of maps with the 2,048-row
+/// leaves writers used to seal, and over the same chain with full leaves. Run
+/// with `cargo test --release -p engram-core --lib -- --ignored --nocapture
+/// escalation_planning_at_five_million_pages`.
 #[test]
 #[ignore = "plans maps of up to five million pages; needs several GiB"]
 fn escalation_planning_at_five_million_pages() {
+    let fixed_leaves = |rows: usize| match rows.div_ceil(2048) {
+        1 => 1,
+        leaves => 1 + map_leaves::objects_for_leaves(leaves as u64),
+    };
     let mut failures = Vec::new();
     // (pages, full slabs, partly dead slabs, their mean live pages, closure
-    // before escalation, target)
+    // before escalation with fixed leaves, target)
     for (name, pages, full, partial, mean, natural, target) in [
         ("4.7M", 4_714_789, 2_301, 2_674, 715, 8_182, 7_586),
         ("3.7M", 3_739_673, 1_817, 2_111, 715, 6_542, 6_189),
@@ -350,31 +411,42 @@ fn escalation_planning_at_five_million_pages() {
     ] {
         let live = slab_occupancy(full, partial, mean);
         let dirty = pages - live.iter().sum::<usize>();
-        // The chain length that gives the closure before escalation.
-        let new_maps = 1 + page_map_split_objects(dirty as u64);
-        let head_maps = natural - (live.len() + dirty.div_ceil(SLAB_PAGES)) as u64 - new_maps;
-        let fixture = FragmentedHead::new(live, dirty, head_maps);
-        let base_alone = fixture.base_alone();
-        for target in [None, Some(target)] {
-            let started = Instant::now();
-            let (plan, heap) = crate::test_heap::measure(|| fixture.plan(target));
-            eprintln!(
-                "{name}: {pages} pages, {dirty} changed, {head_maps} head map objects, target \
-                 {target:?}: closure {} -> {} (a Base alone: {base_alone}), base {}, \
-                 {} slabs repacked, {} pages moved; planned in {:?}, peak heap {} MiB",
-                plan.unescalated_closure,
-                plan.projected_closure,
-                plan.is_base,
-                plan.escalation_slabs,
-                plan.escalation_pages,
-                started.elapsed(),
-                heap.peak >> 20,
-            );
-            assert_eq!(plan.unescalated_closure, natural);
-            let Some(target) = target else { continue };
-            assert!(plan.projected_closure <= target);
-            if plan.escalation_pages * 10 > pages {
-                failures.push(format!("{name} moved {} pages", plan.escalation_pages));
+        let mut fixture = FragmentedHead::interleaved(live, dirty, 0);
+        let slabs = fixture.slabs() as u64;
+        // The chain length that gave the closure before escalation.
+        let old_chain = natural - slabs - fixed_leaves(dirty);
+        let (base_maps, patch_maps) = (fixture.base_maps(), fixture.patch_maps());
+        eprintln!(
+            "{name}: {pages} pages, {dirty} changed, {slabs} slabs. Base map {} -> {base_maps} \
+             objects, tonight's Patch {} -> {patch_maps}",
+            fixed_leaves(pages),
+            fixed_leaves(dirty),
+        );
+        let new_chain = old_chain * base_maps / fixed_leaves(pages);
+        for (chain, head_maps) in [("fixed", old_chain), ("full", new_chain)] {
+            fixture.head.map_object_count = head_maps;
+            for target in [None, Some(target)] {
+                let started = Instant::now();
+                let (plan, heap) = crate::test_heap::measure(|| fixture.plan(target));
+                eprintln!(
+                    "  chain of {head_maps} maps with {chain} leaves, target {target:?}: closure \
+                     {} -> {}, escalated {}, base {}, {} slabs repacked, {} pages moved; planned \
+                     in {:?}, peak heap {} MiB",
+                    plan.unescalated_closure,
+                    plan.projected_closure,
+                    plan.escalated,
+                    plan.is_base,
+                    plan.escalation_slabs,
+                    plan.escalation_pages,
+                    started.elapsed(),
+                    heap.peak >> 20,
+                );
+                assert_eq!(plan.unescalated_closure, slabs + head_maps + patch_maps);
+                let Some(target) = target else { continue };
+                assert!(plan.projected_closure <= target);
+                if plan.escalation_pages * 10 > pages {
+                    failures.push(format!("{name} moved {} pages", plan.escalation_pages));
+                }
             }
         }
     }

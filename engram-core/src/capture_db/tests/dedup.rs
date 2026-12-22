@@ -69,18 +69,16 @@ fn distinct_pages(pages: &[Vec<u8>]) -> usize {
 }
 
 /// The closure of a capture that writes one slot per distinct page of
-/// 4 KiB into full slabs and a short tail, named by a Base map.
+/// 4 KiB into full slabs and a short tail, named by a Base map. The
+/// databases here are small enough for the map to be one object.
 fn dedup_minimum(distinct: usize, page_count: usize) -> u64 {
-    (distinct as u64).div_ceil(slab_pages_for(4096) as u64)
-        + 1
-        + page_map_split_objects(page_count as u64)
+    assert!(page_count < 20_000, "{page_count} rows may not fit one map object");
+    (distinct as u64).div_ceil(slab_pages_for(4096) as u64) + 1
 }
 
 /// The closure when every page of 4 KiB takes its own slot.
 fn one_slot_per_page(page_count: usize) -> u64 {
-    (page_count as u64).div_ceil(slab_pages_for(4096) as u64)
-        + 1
-        + page_map_split_objects(page_count as u64)
+    dedup_minimum(page_count, page_count)
 }
 
 /// Check the rows of `map` that name a slab in `sealed` (the capture's new
@@ -547,6 +545,16 @@ fn verify_of_a_deduped_entry_passes_and_fails_on_a_corrupted_shared_slot() {
     fs::remove_dir_all(tmp).unwrap();
 }
 
+/// Map objects this capture sealed, its root included.
+fn sealed_map_objects(capture: &PageDbCapture) -> usize {
+    let item = &capture.items[0];
+    item.chunks
+        .iter()
+        .chain(&item.closure_only)
+        .filter(|chunk| chunk.object_type == ObjectType::PageMap && chunk.staged_locally)
+        .count()
+}
+
 /// A small deterministic generator for the randomised heads below.
 struct Xorshift(u64);
 
@@ -567,6 +575,11 @@ impl Xorshift {
 /// with a slot dead for 14 days) and cap escalation.
 /// The capture itself refuses a projection that differs from emission;
 /// the test also recounts the staged closure independently.
+///
+/// Most cases pack maps into small leaves. Their maps split, and they put the
+/// planner's estimate of the map objects far off, so it has to correct it: the
+/// final projection is still exact, and a capture whose limit is its content
+/// minimum is never refused.
 #[test]
 fn model_matches_emission_on_random_heads() {
     let tmp = tempdir("dedup-model");
@@ -615,7 +628,15 @@ fn model_matches_emission_on_random_heads() {
     let mut rng = Xorshift(0x243F_6A88_85A3_08D3);
     let (mut escalated, mut aged, mut bases, mut patches, mut written) = (0, 0, 0, 0, 0);
     let (mut base_alone, mut base_and_moves, mut patch_and_moves) = (0, 0, 0);
-    for case in 0..128u8 {
+    let (mut split_bases, mut split_patches, mut at_minimum) = (0, 0, 0);
+    for case in 0..=255u8 {
+        let _small = match case % 4 {
+            0 => None,
+            size => Some(leaf_packing::SmallLeaves::new(
+                [1_300, 2_500, 9_000][usize::from(size) - 1],
+            )),
+        };
+        let minimum = page_db_content_minimum("db", &current, 4096);
         let head_pages = (n + rng.below(17)).saturating_sub(8).max(1);
         let slab_count = (2 + rng.below(10)).max(head_pages.div_ceil(256) + 1);
         let fresh: Vec<[u8; 32]> = (0..4u8)
@@ -758,9 +779,12 @@ fn model_matches_emission_on_random_heads() {
                 Some(natural.projected_closure - 1 - rng.below(2) as u64)
             }
         };
-        let cap = target.map(|target| PageDbClosureCap {
-            target,
-            limit: u64::MAX,
+        let cap = target.map(|target| {
+            let limit = [u64::MAX, minimum][rng.below(2)];
+            PageDbClosureCap {
+                target: target.min(limit),
+                limit,
+            }
         });
         let capture = st
             .capture_page_db_excluding_with_age(
@@ -774,6 +798,13 @@ fn model_matches_emission_on_random_heads() {
             )
             .unwrap_or_else(|error| panic!("case {case}: {error:?}"));
         let status = &capture.status;
+        if let Some(cap) = cap {
+            assert!(status.closure_objects <= cap.limit, "case {case}");
+            at_minimum += usize::from(status.closure_objects == minimum);
+        }
+        let new_maps = sealed_map_objects(&capture);
+        split_bases += usize::from(status.is_base && new_maps > 1);
+        split_patches += usize::from(!status.is_base && new_maps > 1);
         if let Some(escalation) = &status.cap_escalation {
             assert_eq!(
                 escalation.projected_closure, status.closure_objects,
@@ -808,6 +839,11 @@ fn model_matches_emission_on_random_heads() {
         patches += usize::from(!status.is_base && capture.map_tip != head.tip_ref);
         written += usize::from(status.slabs_written > 0);
     }
+    assert!(
+        split_bases > 0 && split_patches > 0 && at_minimum > 0,
+        "split Bases {split_bases}, split Patches {split_patches}, captures at the content \
+         minimum {at_minimum}"
+    );
     // The cases must reach every branch of the model (the unchanged
     // capture above covers the reused map).
     assert!(

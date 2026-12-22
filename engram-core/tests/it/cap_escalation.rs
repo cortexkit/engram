@@ -251,8 +251,7 @@ fn fleet(label: &str, rounds: u64) -> Fleet {
         })
         .collect();
     fs::write(source.join("files/large.bin"), large).unwrap();
-    // Rows are about four to a page: `big` spans more than one page-map leaf
-    // (2,048 rows), so Base and Patch maps split into several objects.
+    // Rows are about four to a page.
     let specs = [
         ("big", 12_000i64, 53i64),
         ("mid", 4_800, 41),
@@ -594,12 +593,12 @@ fn a_page_db_whose_own_consolidated_closure_cannot_fit_is_refused_typed_with_not
     // pages are zero-filled (`secure_delete`), so they share one slot and the
     // minimum is below the one-slot-per-page geometric closure.
     let image = source_image(path);
-    let distinct = image
+    let digests: Vec<_> = image
         .chunks(4096)
         .map(|page| *blake3::hash(page).as_bytes())
-        .collect::<HashSet<_>>()
-        .len() as u64;
-    let minimum = page_db_content_minimum(distinct, pages, 4096);
+        .collect();
+    let distinct = digests.iter().collect::<HashSet<_>>().len();
+    let minimum = page_db_content_minimum(entry_id, &digests, 4096);
     assert!(
         minimum < page_db_geometric_closure(pages, 4096),
         "the fixture must hold pages that share content: {distinct} distinct of {pages}"

@@ -1693,13 +1693,11 @@ fn test_pagemap_repack_cap_escalation() {
         Some(1),
     );
     assert_eq!(floor.selected_slabs.len(), 20);
+    let digests: Vec<_> = map.rows.values().map(|row| row.page_digest).collect();
+    assert_eq!(digests.len(), page_count as usize);
     assert_eq!(
         floor.projected_closure,
-        engram_core::capture_db::page_db_content_minimum(
-            page_count as u64,
-            page_count as u64,
-            4096
-        )
+        engram_core::capture_db::page_db_content_minimum(&map.header.entry_id, &digests, 4096)
     );
     assert_eq!(
         floor.projected_closure,

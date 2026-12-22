@@ -259,11 +259,8 @@ fn projected_closure(
             )
             .projected_closure
         }
-        None => page_db_content_minimum(
-            capture.page_digests.iter().collect::<BTreeSet<_>>().len() as u64,
-            u64::from(count),
-            page_bytes,
-        ),
+        // A page-db item's path is its entry id, which every map object names.
+        None => page_db_content_minimum(&capture.items[0].path, &capture.page_digests, page_bytes),
     }
 }
 

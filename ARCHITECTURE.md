@@ -200,7 +200,9 @@ capture-hold call, `capture_hold.rs`).
   refuses when the `-wal` companion is missing. Changed pages are packed into
   encrypted slabs. A page map (a `Base`, or a `Patch` chained by `prev`/`seq`)
   records each page's digest, slab and offset. Page maps are object type
-  `PageMap`, split into chunks under the edge ceiling. Per-entry slab death
+  `PageMap`, split into chunks under the edge ceiling. A row chunk is filled up
+  to that ceiling: about 22,000 rows in a large, fragmented database, and never
+  fewer than 2,048 unless it is the last. Per-entry slab death
   times are stored with the head map. Besides the liveness and closure-cap
   repack rules, a capture repacks live slabs whose dead slots were first seen
   at least 14 days ago (`PAGE_VERSION_MAX_AGE_MS`); unknown death times start

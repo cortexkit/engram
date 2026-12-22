@@ -779,10 +779,8 @@ fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
     // The closure of a Base that names the same slabs: what is left once
     // escalation has dropped every predecessor map and moved no page.
     assert_eq!(page["isBase"], json!(false), "{page}");
-    let base_alone = page["slabsWritten"].as_u64().unwrap()
-        + page["slabsReused"].as_u64().unwrap()
-        + 1
-        + engram_core::capture_db::page_map_split_objects(page["pageCount"].as_u64().unwrap());
+    let base_alone =
+        page["slabsWritten"].as_u64().unwrap() + page["slabsReused"].as_u64().unwrap() + 1;
     assert!(
         minimum < base_alone && base_alone < natural_closure,
         "a Base alone takes {base_alone}, between {minimum} and {natural_closure}"

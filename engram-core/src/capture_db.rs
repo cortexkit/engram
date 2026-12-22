@@ -37,6 +37,10 @@ use crate::staging::{
     CapEscalationStatus, CaptureCost, ChunkRef, PageDbExclusionStatus, PageDbStatus, StageError,
     StagedItem, Staging,
 };
+pub use map_leaves::page_map_objects_estimate;
+use map_leaves::{LeafBudget, LeafPacker, SlabNumbers};
+
+mod map_leaves;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -425,17 +429,24 @@ fn emitted_pagemap_budget_stays_below_edge_seal_ceiling() {
 const PAGE_MAP_MAX_EMITTED_WIRE_BYTES: u64 =
     5 * 1024 * 1024 / 4 + crate::fmt::OBJECT_HEADER_LEN as u64;
 
-// With a 24-byte entry id, 2048-row leaves/64-child indexes need <=1,063,532/30,252
-// plaintext bytes; the pre-staging projection checks larger ids against the budget.
-const PAGE_MAP_LEAF_ROWS: usize = 2048;
+// An index object names at most 64 children: at most 30,252 plaintext bytes
+// with a 24-byte entry id.
 const PAGE_MAP_FANOUT: usize = 64;
+
+/// Move the rows of a map that does not fit one object into leaves, sealed in
+/// page order, and name them from the returned root, through index objects
+/// when there are more than [`PAGE_MAP_FANOUT`]. A map that fits is returned
+/// as it is. [`map_leaves`] decides where a leaf ends.
 fn split_page_map(
     mut map: PageMap,
     mut seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
 ) -> Result<PageMap, DbCaptureError> {
     let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
-    // Validate an inline root with at most one leaf's rows before staging any child.
-    if map.rows.len() <= PAGE_MAP_LEAF_ROWS && map.encode()?.len() <= budget {
+    let leaves = map_leaves::leaf_row_counts(
+        &map.rows,
+        LeafBudget::new(&map.header.entry_id, map.header.page_bytes),
+    );
+    if leaves.len() <= 1 {
         return Ok(map);
     }
 
@@ -445,15 +456,15 @@ fn split_page_map(
         rows: Vec::new(),
     };
     child.header.prev = None;
-    for rows in map.rows.chunks(PAGE_MAP_LEAF_ROWS) {
-        child.rows = rows.to_vec();
+    let mut rows = std::mem::take(&mut map.rows).into_iter();
+    for count in leaves {
+        child.rows = rows.by_ref().take(count).collect();
         let encoded = child.encode()?;
         if encoded.len() > budget {
             return Err(PageMapError::InternalSizeBound("leaf exceeds budget".into()).into());
         }
         map.header.chunks.push(seal(&encoded)?);
     }
-    map.rows.clear();
     child.rows.clear();
     while map.header.chunks.len() > PAGE_MAP_FANOUT {
         let mut parents = Vec::new();
@@ -500,28 +511,25 @@ fn project_page_map_closure(
     pages: u64,
     page_bytes: u32,
 ) -> Result<(), DbCaptureError> {
-    let slab = SlabRef {
-        object_id: [255; 16],
-        digest: [255; 32],
-        encoding_id: u8::MAX,
-        key_epoch: u32::MAX,
-        raw_len: u64::MAX,
-        wire_len: u64::MAX,
-        wire_b3: [255; 32],
-    };
-    let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
+    let budget = LeafBudget::new(entry_id, page_bytes);
     // A new Base map can discard every old slab and map. Before reading pages,
     // reject only if no capture of this entry could fit the object limit: a
-    // Base map plus at least one slab. How many slabs the content needs is
-    // known only after the sweep, which checks the exact projection.
+    // Base map plus at least one slab. How many slabs and map leaves the
+    // content needs is known only after the sweep, which checks the exact
+    // projection.
     check_page_map_closure(&BTreeMap::from([(
         entry_id.to_string(),
-        page_db_closure_floor(pages),
+        page_db_closure_floor(pages, budget),
     )]))?;
 
     // Distinct slabs and oversized entry ids can exceed the plaintext budget.
-    // Validate a leaf with maximum-width references before scanning or staging
-    // pages, so an impossible map is refused without staging its database.
+    // Check a leaf and an index with maximum-width references before scanning
+    // or staging pages, so an impossible map is refused without staging its
+    // database.
+    if !budget.holds_widest_minimum_leaf() {
+        return Err(PageMapError::InternalSizeBound("projected leaf exceeds budget".into()).into());
+    }
+    let reference = map_leaves::widest_slab_ref().to_obj_ref();
     let root = PageMap {
         header: PageMapHeader {
             format_version: PAGE_MAP_FORMAT_VERSION,
@@ -530,19 +538,13 @@ fn project_page_map_closure(
             page_bytes,
             page_count: u32::MAX,
             seq: 30,
-            prev: Some(slab.to_obj_ref()),
-            chunks: vec![slab.to_obj_ref(); PAGE_MAP_FANOUT],
+            prev: Some(reference.clone()),
+            chunks: vec![reference; PAGE_MAP_FANOUT],
             slabs: Vec::new(),
         },
         rows: Vec::new(),
     };
-    let mut leaf = root.clone();
-    leaf.header.chunks.clear();
-    leaf.header.slabs = vec![slab; PAGE_MAP_LEAF_ROWS];
-    if leaf.encode()?.len() + PAGE_MAP_LEAF_ROWS * PAGE_MAP_ROW_BYTES > budget {
-        return Err(PageMapError::InternalSizeBound("projected leaf exceeds budget".into()).into());
-    }
-    if root.encode()?.len() > budget {
+    if root.encode()?.len() > PAGE_MAP_CHUNK_PLAINTEXT_BUDGET {
         return Err(PageMapError::InternalSizeBound("projected root exceeds budget".into()).into());
     }
     Ok(())
@@ -1400,57 +1402,40 @@ fn check_new_slab_rows(
     Ok(())
 }
 
-/// Objects `split_page_map` seals for a map of `rows` rows besides the root
-/// the capture seals last: none when the rows fit one object, otherwise one
-/// leaf per `PAGE_MAP_LEAF_ROWS` rows plus the index levels above them.
+/// What a PageDb entry of `page_count` pages is expected to take when every
+/// page needs its own slot: `C = ceil(page_count / slab_pages)` new slabs named
+/// by a Base map with no predecessor chain.
 ///
-/// A map of at most `PAGE_MAP_LEAF_ROWS` rows always fits one object, because
-/// `project_page_map_closure` refuses (before any page is read) an entry whose
-/// widest possible leaf of that many rows would exceed the object budget.
-pub fn page_map_split_objects(rows: u64) -> u64 {
-    if rows <= PAGE_MAP_LEAF_ROWS as u64 {
-        return 0;
-    }
-    let mut level = rows.div_ceil(PAGE_MAP_LEAF_ROWS as u64);
-    let mut objects = level;
-    while level > PAGE_MAP_FANOUT as u64 {
-        level = level.div_ceil(PAGE_MAP_FANOUT as u64);
-        objects += level;
-    }
-    objects
-}
-
-/// The closure of a PageDb entry of `page_count` pages when every page takes
-/// its own slot: `C = ceil(page_count / SLAB_PAGES)` new slabs named by a Base
-/// map (a root plus its split objects), with no predecessor chain.
-///
-/// A capture writes one slot per distinct page digest, so this is an upper
-/// bound of the smallest closure the entry can have
-/// ([`page_db_content_minimum`]); the two are equal only when no two pages
-/// share content. It remains in use where an upper bound is the safe answer
-/// before any page has been read, such as the closure reserves of entries not
-/// yet captured.
+/// It is a guess for entries whose pages have not been read: pages that share
+/// content take fewer slabs, and the map's object count is an estimate
+/// ([`page_map_objects_estimate`]). It must not decide a refusal.
 pub fn page_db_geometric_closure(page_count: u64, page_bytes: u32) -> u64 {
     page_count.div_ceil(slab_pages_for(page_bytes as usize) as u64)
         + 1
-        + page_map_split_objects(page_count)
+        + page_map_objects_estimate(page_count)
 }
 
-/// The smallest closure a PageDb entry can have once its pages are known:
-/// one slot per distinct page digest (`distinct_pages`), packed into full
-/// slabs and one short tail, named by a Base map of `page_count` rows with no
-/// predecessor chain. A capture without a head emits exactly this, and cap
+/// The closure of a PageDb entry once every page is rewritten: one slot per
+/// distinct page digest, in page order, packed into full slabs and one short
+/// tail, named by a Base map with no predecessor chain. `page_digests` are the
+/// digests of the entry's pages in page order.
+///
+/// It is exact: a capture without a head emits exactly this, and cap
 /// escalation reaches exactly this when it selects every slab.
-pub fn page_db_content_minimum(distinct_pages: u64, page_count: u64, page_bytes: u32) -> u64 {
-    distinct_pages.div_ceil(slab_pages_for(page_bytes as usize) as u64)
-        + 1
-        + page_map_split_objects(page_count)
+pub fn page_db_content_minimum(entry_id: &str, page_digests: &[[u8; 32]], page_bytes: u32) -> u64 {
+    let slab_pages = slab_pages_for(page_bytes as usize);
+    let (slots, map_objects) = map_leaves::consolidated_layout(
+        page_digests,
+        slab_pages,
+        LeafBudget::new(entry_id, page_bytes),
+    );
+    slots.div_ceil(slab_pages) as u64 + 1 + map_objects
 }
 
 /// A floor of [`page_db_content_minimum`] that needs no page read: a Base map
 /// and, when the entry has any page, at least one slab.
-fn page_db_closure_floor(page_count: u64) -> u64 {
-    u64::from(page_count > 0) + 1 + page_map_split_objects(page_count)
+fn page_db_closure_floor(page_count: u64, budget: LeafBudget) -> u64 {
+    u64::from(page_count > 0) + 1 + budget.least_objects(page_count)
 }
 
 /// Rows of the head that stay in their own slab when no slab is selected:
@@ -1638,8 +1623,15 @@ struct DigestGroup {
     chosen: usize,
 }
 
-/// Exact count of what one PageDb capture adds to the generation closure,
-/// maintained while slabs are added to the repack selection.
+/// Count of what one PageDb capture adds to the generation closure, maintained
+/// while slabs are added to the repack selection.
+///
+/// Slabs are counted exactly after every selection. Map objects are not: how
+/// many rows a leaf holds depends on which slabs its rows name, so an exact
+/// count takes a walk over every page of the database. The model walks only
+/// when asked ([`Self::count_map_objects`]) and moves on from the last count by
+/// estimate, so the rules may steer by a projection at any time, but one that
+/// is reported or checked against a hard limit must follow a count.
 ///
 /// It mirrors the capture step for step. A non-dirty page stays in its slab
 /// unless the slab is selected. Every other page (dirty, or moved out of a
@@ -1696,6 +1688,25 @@ struct CaptureClosureModel<'a> {
     /// to drop the predecessor maps: the capture then emits a Base whatever
     /// the other Base conditions say.
     force_base: bool,
+    dirty_indices: &'a BTreeSet<u32>,
+    page_digests: Option<&'a [[u8; 32]]>,
+    leaf_budget: LeafBudget,
+    map_cost: MapCost,
+}
+
+/// The map objects a capture seals besides the root, as last counted.
+#[derive(Debug, Clone, Copy)]
+struct MapCost {
+    /// Objects of a Base map. Selecting more slabs packs rows into fewer
+    /// slabs, so this hardly changes with the selection, and mostly shrinks.
+    base: u64,
+    /// Rows of the Patch when it was counted, and its objects.
+    patch_rows: usize,
+    patch: u64,
+    /// How many slabs were selected at the count. Slabs are never unselected,
+    /// so an equal number means the same selection. `None` before the first
+    /// count, when the figures are estimates from row counts alone.
+    counted_at: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1716,14 +1727,16 @@ impl ClosureProjection {
 impl<'a> CaptureClosureModel<'a> {
     /// `holders` must be built from the same head, dirty pages and page
     /// count, so the model ranks holders exactly as the capture resolves them.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         head: &'a MaterializedPageMap,
         holders: &'a HeadSlotHolders,
-        dirty_indices: &BTreeSet<u32>,
-        page_digests: Option<&[[u8; 32]]>,
+        dirty_indices: &'a BTreeSet<u32>,
+        page_digests: Option<&'a [[u8; 32]]>,
         new_page_count: u32,
         page_bytes: u32,
         slab_pages: usize,
+        leaf_budget: LeafBudget,
     ) -> Self {
         let live_after = holders.live_after.clone();
         debug_assert_eq!(
@@ -1797,6 +1810,15 @@ impl<'a> CaptureClosureModel<'a> {
             selected: BTreeSet::new(),
             moved: 0,
             force_base: false,
+            dirty_indices,
+            page_digests,
+            leaf_budget,
+            map_cost: MapCost {
+                base: page_map_objects_estimate(u64::from(new_page_count)),
+                patch_rows: 0,
+                patch: 0,
+                counted_at: None,
+            },
         };
         for digest in orphans {
             model.moved += 1;
@@ -1932,17 +1954,20 @@ impl<'a> CaptureClosureModel<'a> {
     }
 
     /// The projection for a capture that emits a Base when `is_base` is set
-    /// and a Patch otherwise.
+    /// and a Patch otherwise. Its slabs are exact, and so are its map objects
+    /// when [`Self::count_map_objects`] ran since the last selection.
     fn project_as(&self, is_base: bool) -> ClosureProjection {
         let changed_rows = self.changed_rows();
         let map_objects = if is_base {
-            1 + page_map_split_objects(self.new_page_count as u64)
+            1 + self.map_cost.base
         } else if changed_rows == 0 {
             // A Patch with no row would repeat the head, so the capture names
             // the head map itself and adds no root.
             self.head.map_object_count
         } else {
-            1 + self.head.map_object_count + page_map_split_objects(changed_rows as u64)
+            let estimate = |rows: usize| page_map_objects_estimate(rows as u64);
+            let grown = estimate(changed_rows).saturating_sub(estimate(self.map_cost.patch_rows));
+            1 + self.head.map_object_count + self.map_cost.patch + grown
         };
         ClosureProjection {
             slabs: self.survivors + self.revived + self.stream_slots.div_ceil(self.slab_pages),
@@ -1951,7 +1976,95 @@ impl<'a> CaptureClosureModel<'a> {
             is_base,
         }
     }
+
+    /// Count the map objects of the current selection exactly, for a Base and
+    /// for a Patch, by packing the rows the capture would emit.
+    ///
+    /// Every page is assigned the way the capture assigns it: its own head
+    /// slot if it keeps one, otherwise what its digest group chose, where a
+    /// group without a head slot takes the next new slot when its first page
+    /// is met. Does nothing if this selection is already counted, or without
+    /// the swept digests, which leave the assignment unknown.
+    fn count_map_objects(&mut self) {
+        let Some(page_digests) = self.page_digests else {
+            return;
+        };
+        if self.map_cost.counted_at == Some(self.selected.len()) {
+            return;
+        }
+        let mut base = LeafPacker::new(self.leaf_budget);
+        let mut patch = LeafPacker::new(self.leaf_budget);
+        let mut numbers = SlabNumbers::default();
+        // By slab number: whether the slab is selected for repacking.
+        let mut repacked: Vec<bool> = Vec::new();
+        // By digest group: the new slot its pages share, once assigned.
+        let mut new_slot: Vec<Option<u32>> = vec![None; self.groups.len()];
+        // The numbers of the new slabs, in the order the capture fills them.
+        let mut new_slabs: Vec<u32> = Vec::new();
+        let mut slots = 0u32;
+        let mut patch_rows = 0;
+        let mut dirty = self.dirty_indices.iter().peekable();
+        let mut head_rows = self.head.rows.iter().peekable();
+        for index in 0..self.new_page_count as u32 {
+            let changed = dirty.next_if(|&&page| page == index).is_some();
+            let row = head_rows.next_if(|&(&page, _)| page == index);
+            let own = row
+                .filter(|_| !changed)
+                .and_then(|(_, row)| row.slab.as_ref());
+            if let Some(slab) = own {
+                let (number, assigned) = numbers.of(&slab.object_id);
+                if assigned {
+                    repacked.push(self.selected.contains(&slab.object_id));
+                }
+                if !repacked[number as usize] {
+                    base.push(Some(number));
+                    continue;
+                }
+            }
+            let group = self.group_of[&page_digests[index as usize]];
+            let entry = &self.groups[group];
+            let number = match self.holders.candidate(&entry.candidates, entry.chosen) {
+                Some(slab) => {
+                    let (number, assigned) = numbers.of(&slab);
+                    if assigned {
+                        repacked.push(false);
+                    }
+                    number
+                }
+                None => {
+                    let slot = *new_slot[group].get_or_insert_with(|| {
+                        slots += 1;
+                        slots - 1
+                    });
+                    let slab = slot as usize / self.slab_pages;
+                    if slab == new_slabs.len() {
+                        new_slabs.push(numbers.unsealed());
+                        repacked.push(false);
+                    }
+                    new_slabs[slab]
+                }
+            };
+            base.push(Some(number));
+            patch.push(Some(number));
+            patch_rows += 1;
+        }
+        // Pages past the new end: a Patch retires those that name a slab.
+        for (_, row) in head_rows {
+            if row.slab.is_some() {
+                patch.push(None);
+                patch_rows += 1;
+            }
+        }
+        debug_assert_eq!(patch_rows, self.changed_rows());
+        self.map_cost = MapCost {
+            base: base.objects(),
+            patch_rows,
+            patch: patch.objects(),
+            counted_at: Some(self.selected.len()),
+        };
+    }
 }
+
 /// Choose the slabs one capture repacks (`CLOUD_PLANE_V2_PAGEMAP.md` §4).
 ///
 /// First the `2C` rule, then the page-version age rule, then the redundancy
@@ -1978,7 +2091,7 @@ impl<'a> CaptureClosureModel<'a> {
 /// them the projection is exact, because it resolves every changed and moved
 /// page the way the capture will (own slot, head holder, then one new slot per
 /// distinct digest). Without them each dirty page is counted as its own new
-/// slot, and `C` counts one slot per page.
+/// slot, `C` counts one slot per page, and the map objects are estimated.
 pub fn plan_repack_selection(
     head_map: &MaterializedPageMap,
     dirty_indices: &BTreeSet<u32>,
@@ -2033,8 +2146,12 @@ pub fn plan_repack_selection_with_age(
         new_page_count,
         page_bytes,
         slab_pages,
-        closure_target,
+        closure_target.map(|target| PageDbClosureCap {
+            target,
+            limit: u64::MAX,
+        }),
         age,
+        LeafBudget::new(&head_map.header.entry_id, page_bytes),
     )
 }
 
@@ -2050,8 +2167,9 @@ fn plan_repack_selection_with_holders(
     new_page_count: u32,
     page_bytes: u32,
     slab_pages: usize,
-    closure_target: Option<u64>,
+    cap: Option<PageDbClosureCap>,
     age: PageVersionAge<'_>,
+    leaf_budget: LeafBudget,
 ) -> RepackSelection {
     let mut model = CaptureClosureModel::new(
         head_map,
@@ -2061,6 +2179,7 @@ fn plan_repack_selection_with_holders(
         new_page_count,
         page_bytes,
         slab_pages,
+        leaf_budget,
     );
 
     let predicate_reached = select_two_c(&mut model, page_digests);
@@ -2086,12 +2205,13 @@ fn plan_repack_selection_with_holders(
 
     let redundancy = select_redundant_slabs(&mut model);
 
+    model.count_map_objects();
     let unescalated = model.project(false);
     let rule_slabs = model.selected.len();
     let mut escalated = false;
-    if let Some(target) = closure_target.filter(|&target| unescalated.total() > target) {
+    if let Some(cap) = cap.filter(|cap| unescalated.total() > cap.target) {
         escalated = true;
-        escalate(&mut model, target, page_bytes);
+        escalate_to_cap(&mut model, cap, page_bytes);
     }
 
     let projection = model.project(escalated);
@@ -2161,7 +2281,34 @@ impl EscalationOrder {
     }
 }
 
+/// How many times escalation may correct its estimate of the map objects
+/// before it stops trying to save uploads and repacks everything.
+const ESCALATION_ROUNDS: usize = 4;
+
+/// Escalate towards `cap.target`, and leave the map objects counted exactly.
+///
+/// [`escalate`] steers by an estimate of the map objects, so the closure it
+/// ends with can miss the target by a few objects. That is fine for the
+/// target, which only shares out spare room. The limit is hard, and a capture
+/// over it is refused. So while the exact count is over the limit, escalation
+/// goes on from that count, and finally selects every slab: a capture is then
+/// refused only if its content minimum does not fit.
+fn escalate_to_cap(model: &mut CaptureClosureModel<'_>, cap: PageDbClosureCap, page_bytes: u32) {
+    for _ in 0..ESCALATION_ROUNDS {
+        let anything_left = escalate(model, cap.target, page_bytes);
+        model.count_map_objects();
+        if !anything_left || model.project(true).total() <= cap.limit {
+            return;
+        }
+    }
+    let mut order = EscalationOrder::new(model);
+    while order.select_next(model) {}
+    model.force_base = true;
+    model.count_map_objects();
+}
+
 /// Bring the projected closure down to `target` for the fewest uploaded bytes.
+/// Returns false when every slab is selected and the target is still missed.
 ///
 /// Two plans can do it, and both repack slabs in the same order
 /// ([`EscalationOrder`]):
@@ -2187,18 +2334,18 @@ impl EscalationOrder {
 /// When the capture is a Base whatever escalation does, the two plans are one
 /// and the walk stops where it fits. When nothing fits, every slab is
 /// selected, and the projection is [`page_db_content_minimum`].
-fn escalate(model: &mut CaptureClosureModel<'_>, target: u64, page_bytes: u32) {
+fn escalate(model: &mut CaptureClosureModel<'_>, target: u64, page_bytes: u32) -> bool {
     let mut order = EscalationOrder::new(model);
     loop {
         if model.project(true).total() <= target {
-            return;
+            return true;
         }
         if model.project_as(true).total() <= target {
             break;
         }
         if !order.select_next(model) {
             model.force_base = true;
-            return;
+            return false;
         }
     }
 
@@ -2213,26 +2360,28 @@ fn escalate(model: &mut CaptureClosureModel<'_>, target: u64, page_bytes: u32) {
         }
         if projection.total() <= target {
             *model = patch;
-            return;
+            return true;
         }
         if extra_bytes == base_map_bytes {
             break;
         }
     }
     model.force_base = true;
+    true
 }
 
 /// The `2C` rule, counted in slots. Returns whether it fired.
 ///
 /// Progress proof. Let `l` be the slabs that survive before any selection.
 /// The rule tries the under-half slabs in one fixed order on a clone of the
-/// model and keeps the shortest run whose exact projection names fewer than
-/// `l` slabs (survivors, revived slabs and new slabs together) and a closure
-/// no larger than the projection with nothing selected; when no run does
-/// both, it keeps none. Therefore:
+/// model and keeps the shortest run whose projection names fewer than `l`
+/// slabs (survivors, revived slabs and new slabs together) and a closure no
+/// larger than the projection with nothing selected; when no run does both,
+/// it keeps none. Therefore:
 /// - it terminates: each under-half slab is tried at most once;
-/// - it never grows the closure: a kept run is no larger by construction,
-///   and the projection is exactly what the capture emits;
+/// - it does not grow the closure beyond the error of the map estimate: the
+///   projection with nothing selected is exact, and a run changes only the
+///   estimated map objects and the exactly counted slabs;
 /// - it makes progress: when it fires, the capture names at most `l - 1`
 ///   slabs, and those are what the next capture finds surviving. Without new
 ///   fragmentation the rule can fire only until at most `2C` slabs survive
@@ -2261,6 +2410,7 @@ fn select_two_c(model: &mut CaptureClosureModel<'_>, page_digests: Option<&[[u8;
         return false;
     }
     under_half.sort_unstable();
+    model.count_map_objects();
     let unselected = model.project(false).total();
     let mut probe = model.clone();
     let mut keep = None;
@@ -2362,20 +2512,21 @@ fn redundancy_minimum_saving(closure_before: u64) -> u64 {
 /// the model counts as revived); a page is never left without a slot.
 ///
 /// The selections are tried on a clone of the model that emits a Base, and
-/// the exact projection is recorded after each. The rule keeps the run with
+/// the projection is recorded after each, on from an exact count of the map
+/// objects before the first one. The rule keeps the run with
 /// the smallest closure among those that name fewer slabs than before it and
 /// a smaller closure (ties keep the shorter run), then replays that run on
-/// the model and forces the Base there too. So the rule never grows the
+/// the model and forces the Base there too. So the rule does not grow the
 /// closure, a bad candidate costs only the candidates after it, and the
-/// projection that justified the selection is the Base the capture emits.
+/// projection that justified the selection is that of the Base the capture
+/// emits, up to the small change its map objects see from repacking.
 ///
 /// The best run is kept only when it saves at least
 /// [`redundancy_minimum_saving`] objects; otherwise the rule selects nothing
 /// and the effect records what it would have saved.
 fn select_redundant_slabs(model: &mut CaptureClosureModel<'_>) -> RedundancyEffect {
-    let before = model.project(false);
-    let mut effect = RedundancyEffect {
-        candidates: 0,
+    let effect = |before: ClosureProjection, candidates: usize| RedundancyEffect {
+        candidates,
         slabs: 0,
         closure_before: before.total(),
         closure_after: before.total(),
@@ -2405,12 +2556,17 @@ fn select_redundant_slabs(model: &mut CaptureClosureModel<'_>) -> RedundancyEffe
             is_candidate(slab, unique).then_some(Reverse((unique, *slab)))
         })
         .collect();
-    effect.candidates = queue.len();
     if queue.is_empty() {
-        return effect;
+        return effect(model.project(false), 0);
     }
 
+    // What the rule may save has to be measured against exact map counts: an
+    // estimate can be off by more objects than the smallest saving it accepts.
     let mut probe = model.clone();
+    probe.count_map_objects();
+    let counted = probe.map_cost;
+    let before = probe.project(false);
+    let mut effect = effect(before, queue.len());
     probe.force_base = true;
     let mut order: Vec<[u8; 16]> = Vec::new();
     let mut best = (before.total(), 0);
@@ -2437,6 +2593,7 @@ fn select_redundant_slabs(model: &mut CaptureClosureModel<'_>) -> RedundancyEffe
         }
     }
 
+    model.map_cost = counted;
     let (closure, keep) = best;
     effect.best_closure = closure;
     if keep == 0 || before.total() - closure < effect.minimum_saving {
@@ -3673,8 +3830,9 @@ impl Staging<'_> {
                     page_count as u32,
                     page_size as u32,
                     slab_pages,
-                    cap.map(|cap| cap.target),
+                    cap,
                     age,
+                    LeafBudget::new(entry_id, page_size as u32),
                 ),
                 _ => RepackSelection::default(),
             };
@@ -3686,10 +3844,7 @@ impl Staging<'_> {
             // no selection can change.
             let projected_closure = match head_map {
                 Some(_) => repack.projected_closure,
-                None => {
-                    let distinct = page_digests.iter().collect::<HashSet<_>>().len();
-                    page_db_content_minimum(distinct as u64, page_count as u64, page_size as u32)
-                }
+                None => page_db_content_minimum(entry_id, &page_digests, page_size as u32),
             };
             let unescalated_closure = match head_map {
                 Some(_) => repack.unescalated_closure,

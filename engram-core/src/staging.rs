@@ -798,13 +798,14 @@ pub use crate::reference_budget::{
 ///
 /// - The floor is a map root plus, when there is any page, one slab: no
 ///   capture of the entry can add less, whatever its content.
-/// - The estimate is the entry's content minimum as the last capture saw it:
-///   all zeroed pages share one slot, so the slabs hold the pages that were
-///   not zeroed plus that one slot, under a Base map of every page. The
-///   zeroed count drifts between snapshots (SQLite reuses free pages without
-///   growing the file) and duplicate non-zero pages are not counted, so this
-///   is a guess, not a bound. With no earlier status for the entry (a new or
-///   renamed entry) the estimate is the geometric closure, one slot per page.
+/// - The estimate approximates the entry's content minimum as the last capture
+///   saw it: all zeroed pages share one slot, so the slabs hold the pages that
+///   were not zeroed plus that one slot, under a Base map of every page, whose
+///   object count is itself an estimate. The zeroed count drifts between
+///   snapshots (SQLite reuses free pages without growing the file) and
+///   duplicate non-zero pages are not counted, so this is a guess, not a
+///   bound. With no earlier status for the entry (a new or renamed entry) the
+///   estimate is the geometric closure, one slot per page.
 /// - The weight is the estimate's slab count.
 #[cfg(feature = "capture-db")]
 pub fn page_db_closure_need(
@@ -823,7 +824,7 @@ pub fn page_db_closure_need(
     let slabs = content_pages.div_ceil(slab_pages);
     PageDbClosureNeed {
         floor: 1 + u64::from(pages > 0),
-        estimate: slabs + 1 + crate::capture_db::page_map_split_objects(pages),
+        estimate: slabs + 1 + crate::capture_db::page_map_objects_estimate(pages),
         weight: slabs,
     }
 }
@@ -833,19 +834,14 @@ pub fn page_db_closure_need(
 /// in the capture status, but the staged item's length is exactly page count
 /// times page size.
 #[cfg(feature = "capture-db")]
-fn captured_content_minimum(capture: &crate::capture_db::PageDbCapture) -> u64 {
+fn captured_content_minimum(entry_id: &str, capture: &crate::capture_db::PageDbCapture) -> u64 {
     let page_count = u64::from(capture.status.page_count);
     let page_bytes = capture
         .items
         .first()
         .and_then(|item| item.raw_len.checked_div(page_count))
         .unwrap_or(0) as u32;
-    let distinct = capture
-        .page_digests
-        .iter()
-        .collect::<std::collections::HashSet<_>>()
-        .len() as u64;
-    crate::capture_db::page_db_content_minimum(distinct, page_count, page_bytes)
+    crate::capture_db::page_db_content_minimum(entry_id, &capture.page_digests, page_bytes)
 }
 
 impl<'a> CaptureRoots<'a> {
@@ -1694,7 +1690,7 @@ impl Staging<'_> {
                     head_maps.record_page_db_minimum(
                         &entry.entry_id,
                         closure_objects,
-                        captured_content_minimum(&capture),
+                        captured_content_minimum(&entry.entry_id, &capture),
                     );
                     journal.capture_cost.merge(capture.capture_cost);
                     let mut status = capture.status;
@@ -5964,7 +5960,7 @@ mod closure_need_tests {
     /// zeroed needs one slab, not one per 1,024 pages. The floor ignores it.
     #[test]
     fn page_db_need_estimates_from_the_previous_zeroed_pages() {
-        let split = crate::capture_db::page_map_split_objects(3_200);
+        let split = crate::capture_db::page_map_objects_estimate(3_200);
         assert_eq!(
             page_db_closure_need(3_200, 4096, Some(&status_with_zeroed(3_100, 3_000))),
             PageDbClosureNeed {

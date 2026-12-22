@@ -1294,7 +1294,9 @@ fn fragmented_head_projection_admits_repacking() {
             .len(),
         65_000
     );
-    assert_eq!(page_db_geometric_closure(126_000, 4096), 187);
+    // 124 slabs, a root and an estimated six leaves. Without the swept digests
+    // the planner estimates the map objects the same way.
+    assert_eq!(page_db_geometric_closure(126_000, 4096), 131);
     project_page_map_closure("db", 126_000, 4096).unwrap();
     let selection = plan_repack_selection(
         &head,
@@ -1303,9 +1305,9 @@ fn fragmented_head_projection_admits_repacking() {
         126_000,
         4096,
         slab_pages_for(4096),
-        Some(187),
+        Some(131),
     );
-    assert_eq!(selection.projected_closure, 187);
+    assert_eq!(selection.projected_closure, 131);
     assert_eq!(selection.selected_slabs.len(), 65_000);
 }
 
@@ -1355,7 +1357,8 @@ fn chunked_map_real_threshold_round_trip_and_patch() {
     }
     audit_map_closure(&capture.map_tip, &closure, &fetch).unwrap();
     let head = materialize_page_map(&capture.map_tip, &fetch).unwrap();
-    assert!(head.map_object_count > 1 + root.header.chunks.len() as u64);
+    // Fewer than 64 leaves, so the root names them directly.
+    assert_eq!(head.map_object_count, 1 + root.header.chunks.len() as u64);
     let direct = fs::read(&db).unwrap();
     assert_eq!(head.rows.len(), direct.len() / 512);
     assert_restored_image(&st, &capture.map_tip, &direct, &tmp.join("restore/base.db"));
@@ -3542,4 +3545,5 @@ include!("dedup.rs");
 include!("slab_target.rs");
 
 mod escalation;
+mod leaf_packing;
 mod map_shape;
