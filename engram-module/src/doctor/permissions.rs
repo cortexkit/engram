@@ -62,10 +62,25 @@ fn loose(path: &Path, directory: bool) -> bool {
 
 #[cfg(windows)]
 fn loose(path: &Path, _directory: bool) -> bool {
-    !matches!(
-        cortexkit_lease::verify_private(path),
-        Ok(()) | Err(cortexkit_lease::NotPrivate::Io(_))
-    )
+    use cortexkit_lease::{verify_private, NotPrivate};
+    match verify_private(path) {
+        Ok(()) | Err(NotPrivate::Io(_)) => false,
+        // SQLite makes these two files new whenever it opens the database, so
+        // they inherit the folder's access list instead of having their own.
+        // Under an owner-only folder nobody else can read them.
+        Err(NotPrivate::Unprotected) if sqlite_companion(path) => {
+            path.parent().is_none_or(|dir| verify_private(dir).is_err())
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn sqlite_companion(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(store::DB))
+        .is_some_and(|suffix| matches!(suffix, "-wal" | "-shm"))
 }
 
 pub(super) fn check(data: &Path, findings: &mut Vec<Finding>) -> Result<(), CheckError> {

@@ -545,3 +545,26 @@ fn doctor_reports_broad_windows_permissions_without_a_fix() {
     assert_eq!(report.fix().class(), FixClass::None);
     assert!(cortexkit_lease::verify_private(&directory).is_err());
 }
+
+#[cfg(windows)]
+#[test]
+fn sqlite_side_files_are_private_through_their_folder() {
+    let env = Sandbox::new();
+    // A plain create inherits the folder's access list, as SQLite's does.
+    let side = env.homes.data.join("store.db-wal");
+    fs::write(&side, b"").unwrap();
+    assert!(matches!(
+        cortexkit_lease::verify_private(&side),
+        Err(cortexkit_lease::NotPrivate::Unprotected)
+    ));
+    assert!(!has(&env.check(Mode::Quick), permissions::NOT_OWNER_ONLY));
+
+    // The database itself must have its own list.
+    fs::write(env.db(), b"").unwrap();
+    let named = |finding: &Finding| finding.evidence().len();
+    assert_eq!(named(&env.finding(permissions::NOT_OWNER_ONLY)), 1);
+
+    // An open folder makes all three readable.
+    cortexkit_lease::test_support::grant_everyone(&env.homes.data);
+    assert_eq!(named(&env.finding(permissions::NOT_OWNER_ONLY)), 3);
+}
