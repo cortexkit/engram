@@ -781,7 +781,13 @@ fn stream_offsets(
     cloud_backup: bool,
 ) -> Result<(u64, u64)> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-    if !cloud_backup {
+    // After a wipe by another computer, the records of what is in the cloud
+    // mean nothing until they have been compared with it.
+    let wiped = state
+        .keystore
+        .as_ref()
+        .is_some_and(|kf| kf.cloud_wipe_waiting());
+    if !cloud_backup || wiped {
         let end = store
             .session_stream_offsets(session_ref)
             .map_err(storage)?

@@ -1386,6 +1386,7 @@ const MIGRATIONS: &[Migration] = &[
 
 mod backup_wipe;
 use backup_wipe::KEPT_TABLES as BACKUP_WIPE_KEPT_TABLES;
+pub use backup_wipe::{SessionCloudRecord, WipedSession};
 pub mod project_files;
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -2736,12 +2737,29 @@ fn wipe_backup_plane_rows(conn: &rusqlite::Connection) -> Result<(), rusqlite::E
     for table in tables {
         conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
     }
+    restart_generation_numbers(conn)?;
+    conn.execute("DELETE FROM backup_plane_wipe_pending", [])?;
+    Ok(())
+}
+
+/// The part of `wipe_backup_plane_rows` that concerns backups. Conversations
+/// keep their records.
+fn wipe_backup_rows(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    for table in backup_app::BACKUP_WIPE_TABLES
+        .iter()
+        .chain(&BACKUP_WIPE_PLANE_TABLES)
+    {
+        conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
+    }
+    restart_generation_numbers(conn)
+}
+
+fn restart_generation_numbers(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
     conn.execute(
         "UPDATE generation_seq_watermark SET reserved_through=0, captured_through=0 WHERE id=1",
         [],
     )?;
     conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
-    conn.execute("DELETE FROM backup_plane_wipe_pending", [])?;
     Ok(())
 }
 
@@ -6808,8 +6826,19 @@ mod tests {
         s.advance_backup_wipe(&s.backup_wipe_journal().unwrap().unwrap(), Some("{}"))
             .unwrap();
         cut_fixture(&s, session);
+        let wiped: Vec<_> = s
+            .session_cloud_records()
+            .unwrap()
+            .into_iter()
+            .map(|record| WipedSession {
+                record,
+                held_here: true,
+            })
+            .collect();
         expect_offsets_wake(&s, session, "adopted backup wipe", || {
-            assert!(s.adopt_backup_wipe([1; 16], b"foreign act", "{}").unwrap());
+            assert!(s
+                .adopt_backup_wipe([1; 16], b"foreign act", "{}", true, &wiped)
+                .unwrap());
         });
         cut_fixture(&s, session);
         expect_offsets_wake(&s, session, "unenroll", || s.clear_for_unenroll().unwrap());

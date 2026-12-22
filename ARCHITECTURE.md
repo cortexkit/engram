@@ -616,6 +616,12 @@ route and no implemented server reconstruction from R2 mirrors. See
   While it runs, the account still serves token mint, sealed sync, `/chain`
   and `GET /roster`, so a wipe that outlives a token finishes on resume. While
   the daemon's wipe journal is unfinished, captures stage but nothing uploads.
+  Every other device notes the act when it reads the control history, before it
+  saves the new head, and uploads no session until it has dealt with it. It
+  then compares each session's records with the cloud's copy and clears only
+  those the wipe removed; backups are cleared only if its published head is
+  gone. This needs no published backup and also happens while backups are
+  paused.
 - **Purge.** `DELETE /a/:id/purge` (worker token) runs only after a signed
   purge act set `purging`, and deletes R2 objects in resumable 1,000-key
   slices. The persisted `purge_followup` checkpoint fences genesis and

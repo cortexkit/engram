@@ -41,6 +41,9 @@ pub(crate) struct SessionWriterScheduler {
     binding_repair_after: Option<[u8; 16]>,
     binding_repair_rescan_at: Option<std::time::Instant>,
     binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
+    /// When to look again at another computer's wipe that couldn't be dealt
+    /// with yet.
+    wipe_recheck_at: Option<std::time::Instant>,
     #[cfg(test)]
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -1703,6 +1706,20 @@ impl EngramState {
         if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
             return;
         }
+        // Ahead of the check for work below: after a wipe by another computer
+        // the records say that nothing is left to upload.
+        if ks.cloud_wipe().pending.is_some() {
+            if !self.adopt_pending_wipe(target, scheduler, store, ks) {
+                if let Ok(rows) = store.session_writer_candidates() {
+                    self.refresh_writer_health(store, &rows);
+                }
+                return;
+            }
+            let Some(current) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
+                return;
+            };
+            ks = current;
+        }
         let Ok(rows) = store.session_writer_candidates() else {
             return;
         };
@@ -1952,6 +1969,33 @@ impl EngramState {
             .then(|| store.session_writer_candidates().ok())
             .flatten();
         self.refresh_writer_health(store, recovered_rows.as_deref().unwrap_or(&rows));
+    }
+
+    /// Returns whether uploads can go on.
+    fn adopt_pending_wipe(
+        &self,
+        target: &cloud::CloudTarget,
+        scheduler: &mut SessionWriterScheduler,
+        store: &engram_store::EngramStore,
+        ks: keystore::Keystore,
+    ) -> bool {
+        let now = std::time::Instant::now();
+        if scheduler.wipe_recheck_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        let adopted = ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref())
+            .map_err(cloud_route_error)
+            .and_then(|_| crate::backup_wipe::adopt_pending_wipe(self, target, store, &ks));
+        let wait = match adopted {
+            Ok(None) => None,
+            Ok(Some(wait)) => Some(wait),
+            Err((code, detail)) => {
+                eprintln!("engram: a wipe by another device waits for its cleanup here: [{code}] {detail}");
+                Some(crate::backup_wipe::WIPE_RECHECK)
+            }
+        };
+        scheduler.wipe_recheck_at = wait.map(|wait| now + wait);
+        wait.is_none()
     }
 
     fn refresh_writer_health(

@@ -1,7 +1,8 @@
 use super::{
-    get_unsigned, sql_u64, wipe_backup_plane_rows, EngramStore, EngramStoreError, Migration,
+    fixed_bytes, get_unsigned, hub_cuts, sql_u64, wipe_backup_plane_rows, wipe_backup_rows,
+    EngramStore, EngramStoreError, Migration,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 /// Backup wipe leaves enrollment, restore recovery, and verification state
 /// intact. The generation allocator is reset, not removed; the transaction
@@ -55,21 +56,124 @@ fn advance_credit_marker(
     )
 }
 
+/// What this computer's records say about one conversation in the cloud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCloudRecord {
+    pub session: [u8; 16],
+    /// The id and number of the newest head the cloud confirmed.
+    pub confirmed: Option<([u8; 16], u64)>,
+    /// The encoded request for a newer head whose reply is still missing.
+    pub sending: Option<Vec<u8>>,
+    pub lease_term: Option<u64>,
+}
+
+/// A conversation whose records in this store describe a copy that a backup
+/// wipe removed from the cloud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WipedSession {
+    pub record: SessionCloudRecord,
+    /// False if another computer has bound the conversation in the cloud.
+    pub held_here: bool,
+}
+
+fn session_cloud_record(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<SessionCloudRecord> {
+    let confirmed = conn
+        .query_row(
+            "SELECT token_object_id,token_seq FROM session_protected_unions WHERE session_ref=?1",
+            [session],
+            |row| {
+                Ok((
+                    fixed_bytes(row.get(0)?, "invalid confirmed session token")?,
+                    get_unsigned(row, 1)?,
+                ))
+            },
+        )
+        .optional()?;
+    let sending = conn
+        .query_row(
+            "SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let lease_term = conn
+        .query_row(
+            "SELECT classification_term FROM lease_state
+             WHERE session_ref=?1 AND classification_term IS NOT NULL",
+            [session],
+            |row| get_unsigned(row, 0),
+        )
+        .optional()?;
+    Ok(SessionCloudRecord {
+        session,
+        confirmed,
+        sending,
+        lease_term,
+    })
+}
+
 impl EngramStore {
-    /// Record the verified signed act and clear local backup and session upload
-    /// state in one transaction. Replays and unfinished local wipes do nothing.
+    pub fn session_cloud_records(&self) -> Result<Vec<SessionCloudRecord>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                hub_cuts::sessions_with_cloud_records(conn)?
+                    .into_iter()
+                    .map(|session| session_cloud_record(conn, session))
+                    .collect()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Record a verified signed wipe and clear only what it removed: the
+    /// records of `sessions`, and those of every backup if `backups` is set.
+    /// Fails, changing nothing, if a conversation's records changed since they
+    /// were read. Returns false, changing nothing, while a wipe that this
+    /// computer started is unfinished.
     pub fn adopt_backup_wipe(
         &self,
         account_id: [u8; 16],
         record_wire: &[u8],
         result_json: &str,
+        backups: bool,
+        sessions: &[WipedSession],
     ) -> Result<bool, EngramStoreError> {
         if record_wire.is_empty() {
             return Err(EngramStoreError::InvalidData(
                 "an adopted backup wipe needs its signed act".into(),
             ));
         }
-        self.adopt_wipe(|conn| conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,result_json) VALUES(1,?1,?2,'complete',?3) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase='complete',result_json=excluded.result_json WHERE backup_wipe_journal.phase='complete' AND backup_wipe_journal.record_wire<>excluded.record_wire", params![account_id, record_wire, result_json]))
+        self.with_session_change(None, |conn| {
+            let unfinished: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM backup_wipe_journal WHERE phase<>'complete')",
+                [],
+                |row| row.get(0),
+            )?;
+            if unfinished {
+                return Ok(false);
+            }
+            conn.execute(
+                "INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,result_json)
+                 VALUES(1,?1,?2,'complete',?3)
+                 ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,
+                     record_wire=excluded.record_wire,result_json=excluded.result_json
+                 WHERE backup_wipe_journal.record_wire<>excluded.record_wire",
+                params![account_id, record_wire, result_json],
+            )?;
+            if backups {
+                wipe_backup_rows(conn)?;
+            }
+            for wiped in sessions {
+                let session = wiped.record.session;
+                if session_cloud_record(conn, session)? != wiped.record {
+                    return Err(super::store_conflict("session records changed"));
+                }
+                hub_cuts::clear_cloud_records_of(conn, session, wiped.held_here)?;
+            }
+            Ok(true)
+        })
     }
 
     pub fn adopted_credit_wipe_at(
@@ -77,7 +181,6 @@ impl EngramStore {
         account_id: [u8; 16],
     ) -> Result<Option<u64>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
-            use rusqlite::OptionalExtension;
             conn
                 .query_row(
                     "SELECT adopted_credit_wipe_at_ms FROM generation_seq_watermark WHERE id=1 AND adopted_credit_wipe_account=?",
@@ -96,7 +199,13 @@ impl EngramStore {
         deleted_at_ms: u64,
     ) -> Result<bool, EngramStoreError> {
         let deleted_at_ms = sql_u64(deleted_at_ms)?;
-        self.adopt_wipe(|conn| advance_credit_marker(conn, account_id, deleted_at_ms))
+        self.with_session_change(None, |conn| {
+            let changed = advance_credit_marker(conn, account_id, deleted_at_ms)? == 1;
+            if changed {
+                wipe_backup_plane_rows(conn)?;
+            }
+            Ok(changed)
+        })
     }
 
     /// Record a credit deletion that removed nothing of this computer's, so it
@@ -109,19 +218,6 @@ impl EngramStore {
         let deleted_at_ms = sql_u64(deleted_at_ms)?;
         self.with_conn_fenced(|conn| {
             Ok(advance_credit_marker(conn, account_id, deleted_at_ms)? == 1)
-        })
-    }
-
-    fn adopt_wipe(
-        &self,
-        record: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize>,
-    ) -> Result<bool, EngramStoreError> {
-        self.with_session_change(None, |conn| {
-            let changed = record(conn)? == 1;
-            if changed {
-                wipe_backup_plane_rows(conn)?;
-            }
-            Ok(changed)
         })
     }
 }
@@ -137,7 +233,7 @@ mod tests {
         let account = [3; 16];
         let store = EngramStore::open(&descriptor).unwrap();
         assert!(store
-            .adopt_backup_wipe(account, b"signed-record", "{}")
+            .adopt_backup_wipe(account, b"signed-record", "{}", true, &[])
             .unwrap());
         assert!(store.adopt_credit_wipe(account, 7_000).unwrap());
         assert!(!store.adopt_credit_wipe(account, 7_000).unwrap());
@@ -155,7 +251,7 @@ mod tests {
         assert_eq!(journal.phase, "complete");
         assert_eq!(old.generation_stats().unwrap().last_publish_unix, None);
         assert!(old
-            .adopt_backup_wipe(account, b"next-signed-record", "{}")
+            .adopt_backup_wipe(account, b"next-signed-record", "{}", true, &[])
             .unwrap());
         drop(old);
         let current = EngramStore::open(&descriptor).unwrap();

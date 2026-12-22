@@ -289,7 +289,18 @@ async fn offsets_watch_clears_keep_durable_offset_reset_cloud_and_stay_open() {
                     .unwrap();
             }
             "adopted_wipe" => {
-                assert!(store.adopt_backup_wipe([1; 16], b"foreign act", "{}").unwrap());
+                let wiped: Vec<_> = store
+                    .session_cloud_records()
+                    .unwrap()
+                    .into_iter()
+                    .map(|record| engram_store::WipedSession {
+                        record,
+                        held_here: true,
+                    })
+                    .collect();
+                assert!(store
+                    .adopt_backup_wipe([1; 16], b"foreign act", "{}", true, &wiped)
+                    .unwrap());
             }
             _ => unreachable!(),
         }

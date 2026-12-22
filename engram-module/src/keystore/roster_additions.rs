@@ -56,7 +56,7 @@ impl KeystoreFile {
     }
 }
 
-fn addition(body: &RecordBody) -> Option<([u8; 16], u64)> {
+pub(super) fn addition(body: &RecordBody) -> Option<([u8; 16], u64)> {
     match body {
         RecordBody::Genesis {
             device_pseudonym,

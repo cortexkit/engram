@@ -353,7 +353,10 @@ pub(crate) fn raise_sequence_floor(
 /// A pruned index row proves the record boundary and running digest but no
 /// longer has local payload. Move each stream's floor over its highest such
 /// record; retained records above that floor remain locally readable.
-fn promote_pruned_floors(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+fn promote_pruned_floors(
+    conn: &rusqlite::Connection,
+    only: Option<[u8; 16]>,
+) -> rusqlite::Result<()> {
     let candidates = {
         let mut statement = conn.prepare(
             "SELECT i.session_ref,i.stream,i.end_offset,i.sha_chaining,i.sha_tail
@@ -361,6 +364,7 @@ fn promote_pruned_floors(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
              LEFT JOIN session_stream_floors f
                ON f.session_ref=i.session_ref AND f.stream=i.stream
              WHERE i.end_offset>COALESCE(f.floor,0)
+               AND (?1 IS NULL OR i.session_ref=?1)
                AND NOT EXISTS(
                    SELECT 1 FROM session_wal_records w
                    WHERE w.session_ref=i.session_ref AND w.seq=i.seq
@@ -368,7 +372,7 @@ fn promote_pruned_floors(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
              ORDER BY i.session_ref,i.stream,i.seq",
         )?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([only], |row| {
                 Ok((
                     row.get::<_, Vec<u8>>(0)?,
                     row.get::<_, String>(1)?,
@@ -402,17 +406,23 @@ fn promote_pruned_floors(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 
 /// Containers whose lease is being dropped need a durable local-ownership
 /// marker. Handed-off containers and receiver-fenced containers are excluded:
-/// neither is held by this computer.
-fn record_dropped_lease_authority(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+/// neither is held by this computer. A clear of one conversation also leaves
+/// out a lease that another computer took over: that computer has the newer
+/// history, so this one has to ask the cloud before it writes again.
+fn record_dropped_lease_authority(
+    conn: &rusqlite::Connection,
+    only: Option<[u8; 16]>,
+) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO session_local_authority(session_ref)
          SELECT l.session_ref FROM lease_state l
-         WHERE NOT EXISTS(
+         WHERE (?1 IS NULL OR (l.session_ref=?1 AND l.loss_cause IS NOT 'foreign_holder'))
+         AND NOT EXISTS(
              SELECT 1 FROM session_handed_off h WHERE h.session_ref=l.session_ref
          ) AND NOT EXISTS(
              SELECT 1 FROM session_hub_receiver_fences f WHERE f.session_ref=l.session_ref
          )",
-        [],
+        [only],
     )?;
     Ok(())
 }
@@ -420,21 +430,39 @@ fn record_dropped_lease_authority(conn: &rusqlite::Connection) -> rusqlite::Resu
 /// Preserve the local sequence and stream history before deleting cloud rows.
 /// All callers run this inside the same transaction as their clear.
 pub(crate) fn preserve_local_session_state(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    preserve_local_history(conn, None)?;
+    record_dropped_lease_authority(conn, None)?;
+    expire_unfinished_handoffs(conn, None)
+}
+
+/// `only` limits this to one conversation; `None` means all of them.
+fn preserve_local_history(
+    conn: &rusqlite::Connection,
+    only: Option<[u8; 16]>,
+) -> rusqlite::Result<()> {
     raise_sequence_floors(conn)?;
-    promote_pruned_floors(conn)?;
+    promote_pruned_floors(conn, only)?;
     // The clear discards cloud confirmation, not the local read floor.
     conn.execute(
         "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream)
-         SELECT session_ref,stream FROM session_stream_floors WHERE floor>0",
-        [],
+         SELECT session_ref,stream FROM session_stream_floors
+         WHERE floor>0 AND (?1 IS NULL OR session_ref=?1)",
+        [only],
     )?;
-    record_dropped_lease_authority(conn)?;
+    Ok(())
+}
+
+fn expire_unfinished_handoffs(
+    conn: &rusqlite::Connection,
+    only: Option<[u8; 16]>,
+) -> rusqlite::Result<()> {
     // Remember the loss even if a later enrollment installs a lease row before
     // the handoff job resumes. The old cloud binding can only expire now.
     conn.execute(
         "UPDATE session_hub_handoff_progress SET state='expiring',failure_code=NULL
-         WHERE state IN ('in_progress','failed') AND lease_term IS NOT NULL",
-        [],
+         WHERE state IN ('in_progress','failed') AND lease_term IS NOT NULL
+           AND (?1 IS NULL OR session_ref=?1)",
+        [only],
     )?;
     Ok(())
 }
@@ -471,21 +499,65 @@ pub(crate) fn clear_cloud_cut_coordination(conn: &rusqlite::Connection) -> rusql
 /// Purge completion uses the same session-table classification as backup wipe,
 /// but does not delete the unrelated generation backup plane.
 pub(crate) fn clear_cloud_session_bookkeeping(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    for table in module_tables(conn)? {
-        if is_kept_local_session_table(&table)
-            || is_route_cleared_cut_table(&table)
-            || BACKUP_WIPE_KEPT_TABLES.contains(&table.as_str())
-            || BACKUP_WIPE_PLANE_TABLES.contains(&table.as_str())
-        {
-            continue;
-        }
-        if BACKUP_WIPE_SESSION_TABLES.contains(&table.as_str())
-            || has_session_ref_column(conn, &table)?
-        {
-            conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
-        }
+    for table in cloud_session_tables(conn)? {
+        conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
+    }
+    for table in BACKUP_WIPE_SESSION_TABLES {
+        conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
     }
     clear_cloud_cut_coordination(conn)
+}
+
+/// The tables that record, by conversation, what this computer has in the
+/// cloud or was about to do there.
+fn cloud_session_tables(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut tables = Vec::new();
+    for table in module_tables(conn)? {
+        if !is_kept_local_session_table(&table)
+            && !is_route_cleared_cut_table(&table)
+            && !BACKUP_WIPE_KEPT_TABLES.contains(&table.as_str())
+            && !BACKUP_WIPE_PLANE_TABLES.contains(&table.as_str())
+            && has_session_ref_column(conn, &table)?
+        {
+            tables.push(table);
+        }
+    }
+    Ok(tables)
+}
+
+pub(crate) fn sessions_with_cloud_records(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<BTreeSet<[u8; 16]>> {
+    let mut sessions = BTreeSet::new();
+    for table in cloud_session_tables(conn)? {
+        let mut query = conn.prepare(&format!("SELECT DISTINCT session_ref FROM \"{table}\""))?;
+        for session in query.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
+            sessions.insert(fixed_bytes(session?, "invalid cloud record session")?);
+        }
+    }
+    Ok(sessions)
+}
+
+/// Forget what this computer has of one conversation in the cloud, and keep
+/// everything it holds itself. `held_here` is whether this computer may go on
+/// writing it without asking the cloud first.
+pub(crate) fn clear_cloud_records_of(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    held_here: bool,
+) -> rusqlite::Result<()> {
+    preserve_local_history(conn, Some(session))?;
+    if held_here {
+        record_dropped_lease_authority(conn, Some(session))?;
+    }
+    expire_unfinished_handoffs(conn, Some(session))?;
+    for table in cloud_session_tables(conn)? {
+        conn.execute(
+            &format!("DELETE FROM \"{table}\" WHERE session_ref=?1"),
+            [session],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn floor_is_local_only(

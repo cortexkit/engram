@@ -192,7 +192,7 @@ pub(crate) fn handle(
         }
 
         if journal.phase == "joining" {
-            let wire = joined_act(&target, ks.account_id)?;
+            let (_, wire) = joined_act(&target, ks.account_id)?;
             store
                 .bind_joined_backup_wipe(ks.account_id, &wire)
                 .map_err(store_error)?;
@@ -256,7 +256,7 @@ pub(crate) fn handle(
 
 /// Clear this device's local backup state when another device of the account
 /// wiped the cloud's backup plane, the way this op clears it on the wiping
-/// device. Returns whether it cleared.
+/// device. Returns whether it cleared the backups.
 ///
 /// The evidence is durable and all of it must hold:
 /// - this device holds a published generation, so its local state claims a
@@ -270,9 +270,9 @@ pub(crate) fn handle(
 /// that published after the wipe fails it too, which is the rule
 /// `keep_local_after_backup_wipe` applies on the wiping device: its head can
 /// only come from a publish after the wipe, and clearing would erase that
-/// backup's records. Nothing in the cloud and no source data is deleted, and
-/// the person already approved the wipe on the device that ran it, so this
-/// asks nothing.
+/// backup's records. Its conversations are `adopt_pending_wipe`'s to settle.
+/// Nothing in the cloud and no source data is deleted, and the person already
+/// approved the wipe on the device that ran it, so this asks nothing.
 pub(crate) fn adopt_wipe_by_another_device(
     state: &EngramState,
     target: &cloud::CloudTarget,
@@ -303,17 +303,101 @@ pub(crate) fn adopt_wipe_by_another_device(
             return Ok(true);
         }
     }
-    let wire = match joined_act(target, ks.account_id) {
-        Ok(wire) => wire,
+    let act = match joined_act(target, ks.account_id) {
+        Ok(act) => act,
         Err((code, _)) if code == "backup_wipe_not_landed" => return Ok(false),
         Err(error) => return Err(error),
     };
-    if store
-        .backup_wipe_journal()
+    Ok(adopt_signed_wipe(state, target, store, ks, act, false)? == Some(true))
+}
+
+/// How soon to look again at a wipe that the cloud hasn't finished.
+pub(crate) const WIPE_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Deal with a wipe by another computer that the signed history showed this
+/// one, before anything more is uploaded. Returns how long to wait if that
+/// isn't possible yet, because the cloud or a wipe started here hasn't
+/// finished.
+///
+/// Unlike `adopt_wipe_by_another_device`, this needs no published backup: a
+/// computer uploads its conversations long before its first nightly backup,
+/// and also while its backups are paused.
+pub(crate) fn adopt_pending_wipe(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+) -> Result<Option<std::time::Duration>, (String, String)> {
+    // Only backup records need this guard, and only a computer that has
+    // published has any that a wipe can have made wrong. A first backup may
+    // hold the slot for hours, which must not hold back every conversation.
+    let _guard = store
+        .newest_published_generation()
         .map_err(store_error)?
-        .is_some_and(|journal| journal.record_wire == wire || journal.phase != "complete")
-    {
-        return Ok(false);
+        .is_some()
+        .then(|| RunGuard::acquire(state, RunKind::Lifecycle))
+        .transpose()?;
+    match cloud_wipe(target, ks.account_id)? {
+        CloudWipe::Answering { ready: true } => {}
+        CloudWipe::Draining { ready_at_ms } => {
+            let left = ready_at_ms.saturating_sub(crate::backup_app::now_ms());
+            return Ok(Some(
+                std::time::Duration::from_millis(left)
+                    .clamp(WIPE_RECHECK, std::time::Duration::from_secs(3_600)),
+            ));
+        }
+        CloudWipe::Running | CloudWipe::Answering { ready: false } => {
+            return Ok(Some(WIPE_RECHECK));
+        }
+    }
+    let has_head = own_head_rank(target, ks.account_id)?.is_some();
+    let act = joined_act(target, ks.account_id)?;
+    Ok(
+        match adopt_signed_wipe(state, target, store, ks, act, has_head)? {
+            Some(_) => None,
+            None => Some(WIPE_RECHECK),
+        },
+    )
+}
+
+/// Clear what the wipe signed as `wire`, at `seq` of the signed history,
+/// removed from the cloud. Returns whether that included backups, or `None`
+/// while a wipe started on this computer is unfinished.
+///
+/// The wipe's position alone doesn't say what it removed. The Worker checks a
+/// computer's position only when it issues a token, so a computer that hasn't
+/// read the wipe yet can still upload for as long as its token lasts, and
+/// older builds uploaded for longer. The cloud itself is the evidence: a
+/// conversation's records are kept only if the cloud has the head they name.
+fn adopt_signed_wipe(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    (seq, wire): (u64, Vec<u8>),
+    has_head: bool,
+) -> Result<Option<bool>, (String, String)> {
+    let recorded = match store.backup_wipe_journal().map_err(store_error)? {
+        Some(journal) if journal.phase != "complete" => return Ok(None),
+        journal => journal.is_some_and(|journal| journal.record_wire == wire),
+    };
+    let backups = !recorded
+        && !has_head
+        && store
+            .newest_published_generation()
+            .map_err(store_error)?
+            .is_some();
+    let mut wiped = Vec::new();
+    for record in store.session_cloud_records().map_err(store_error)? {
+        let (_, container) = session::device_lease::read(target, ks.account_id, record.session)
+            .map_err(cloud_route_error)?;
+        if !still_in_cloud(container.as_ref(), &record, ks.device_pseudonym) {
+            wiped.push(engram_store::WipedSession {
+                record,
+                held_here: container
+                    .is_none_or(|container| container.holder_device.0 == ks.device_pseudonym),
+            });
+        }
     }
     let result = json!({
         "wiped": true,
@@ -323,20 +407,64 @@ pub(crate) fn adopt_wipe_by_another_device(
         "detail": "another device of this account wiped the cloud backup plane; this device cleared its local backup state and will upload locally held sessions again",
     });
     let adopted = state.with_session_clear(store, || {
-        let adopted = store.adopt_backup_wipe(ks.account_id, &wire, &result.to_string())?;
-        if adopted {
+        let adopted =
+            store.adopt_backup_wipe(ks.account_id, &wire, &result.to_string(), backups, &wiped)?;
+        if adopted && (backups || !wiped.is_empty()) {
             session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
         }
         Ok(adopted)
     })?;
-    if adopted {
-        SESSION_WRITER_WAKE.notify_one();
+    if !adopted {
+        return Ok(None);
+    }
+    if let Some(kf) = state.keystore.as_ref() {
+        kf.settle_cloud_wipe(ks.account_id, seq)
+            .map_err(keystore::ceremony_failure)?;
+    }
+    SESSION_WRITER_WAKE.notify_one();
+    if backups {
         let staging_removed = state.reclaim_unindexed_staging().len();
         eprintln!(
             "engram: another device wiped this account's cloud backups; cleared this device's local backup state to match ({staging_removed} staging directories removed); the next generation publishes fresh"
         );
     }
-    Ok(adopted)
+    if !wiped.is_empty() {
+        eprintln!(
+            "engram: another device wiped this account's cloud copies; {} sessions held here will be uploaded again",
+            wiped.len()
+        );
+    }
+    Ok(Some(backups))
+}
+
+/// Whether `record`, what this computer noted about a conversation, still fits
+/// the cloud's copy of it.
+fn still_in_cloud(
+    container: Option<&engram_core::cloud::v3::session::Container>,
+    record: &engram_store::SessionCloudRecord,
+    device: [u8; 16],
+) -> bool {
+    let Some(container) = container else {
+        return false;
+    };
+    let head = container.head.token_object_id.map(|id| id.0);
+    // The reply that confirms a newer head can still be missing.
+    let sent = head.is_some()
+        && record.sending.as_deref().is_some_and(|request| {
+            engram_core::cloud::session_gateway::TokenCasRequest::decode(request)
+                .is_ok_and(|request| head == Some(request.new_blob.object_id))
+        });
+    let bound_here = container.holder_device.0 == device;
+    match record.confirmed {
+        Some((token, _)) if head == Some(token) => true,
+        // This computer or another one went on with the conversation, so the
+        // cloud's head has a higher number. After a wipe the numbers start
+        // again, and a lower one can never be confirmed over the old record.
+        Some((_, number)) => (sent || !bound_here) && container.head.seq > number,
+        // Nothing was confirmed, so the records claim nothing that a wipe
+        // could have removed. Only the lease has to be a current one.
+        None => sent || !bound_here || record.lease_term == Some(container.holder_term),
+    }
 }
 
 fn adopt_credit_wipe(
@@ -463,10 +591,11 @@ fn own_head_rank(
     })
 }
 
+/// The newest wipe on the verified control chain: its position and its bytes.
 fn joined_act(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
-) -> Result<Vec<u8>, (String, String)> {
+) -> Result<(u64, Vec<u8>), (String, String)> {
     let records = target
         .get_chain_device_or_account(&account_id, 0)
         .map_err(cloud_route_error)?;
@@ -501,7 +630,7 @@ fn joined_act(
                 )
             )
         })
-        .map(|(_, wire)| wire.clone())
+        .map(|(record, wire)| (record.seq, wire.clone()))
         .ok_or((
             "backup_wipe_not_landed".into(),
             "the joined wipe has no signed act on the chain".into(),
@@ -531,6 +660,53 @@ fn act_landed(
 
 #[cfg(test)]
 mod tests {
+    use engram_core::cloud::v3::session::{Container, Head, Hex};
+
+    const OWN: [u8; 16] = [1; 16];
+    const OTHER: [u8; 16] = [2; 16];
+
+    /// The cloud's copy of a conversation: who bound it, and its head.
+    fn container(holder: [u8; 16], token: Option<[u8; 16]>, seq: u64) -> Container {
+        serde_json::from_value(serde_json::json!({
+            "holder_device": crate::hex16(&holder), "holder_term": 4,
+            "holder_instance_id": crate::hex16(&[0; 16]), "holder_lease_expires_at": 0,
+            "holder_lease_unexpired": false, "released": false, "bind_gen": 1,
+            "head": Head { seq, token_object_id: token.map(Hex),
+                token_digest: None, header_hash: None },
+            "set_version": 0, "set": [], "closure_digest": crate::hex16(&[0; 16]),
+            "header_interval": [], "cumulative_archive_index": [], "last_cas_was_fold": false,
+            "plane": 3, "handoff_to": null, "cut_id": null, "parked": false, "forked": false,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_cloud_decides_which_conversation_records_a_wipe_left_behind() {
+        let fits = |container: Option<Container>, confirmed, lease_term| {
+            let record = engram_store::SessionCloudRecord {
+                session: [9; 16],
+                confirmed,
+                sending: None,
+                lease_term,
+            };
+            super::still_in_cloud(container.as_ref(), &record, OWN)
+        };
+        let uploaded = Some(([5; 16], 6));
+        let cloud = |holder, token, seq| Some(container(holder, Some([token; 16]), seq));
+        assert!(!fits(None, uploaded, Some(4)));
+        assert!(!fits(None, None, Some(4)));
+        assert!(fits(cloud(OWN, 5, 6), uploaded, Some(4)));
+        // An older build began the numbers again after the wipe.
+        assert!(!fits(cloud(OWN, 8, 1), uploaded, Some(4)));
+        // Another computer continued the conversation, or began it again.
+        assert!(fits(cloud(OTHER, 8, 7), uploaded, None));
+        assert!(!fits(cloud(OTHER, 8, 6), uploaded, None));
+        // Nothing was uploaded from here yet.
+        assert!(fits(Some(container(OWN, None, 0)), None, Some(4)));
+        assert!(!fits(Some(container(OWN, None, 0)), None, Some(3)));
+        assert!(fits(cloud(OTHER, 8, 1), None, None));
+    }
+
     #[test]
     fn credit_wipe_adoption_clears_the_local_head_without_a_control_act() {
         let _kdf = crate::test_support::kdf();

@@ -78,7 +78,7 @@ fn daily_timer() -> tokio::time::Interval {
     timer
 }
 
-fn check_enrollment(state: &EngramState) -> Result<(), Refusal> {
+pub(crate) fn check_enrollment(state: &EngramState) -> Result<(), Refusal> {
     let (Some(kf), Some(store), Some(ks)) = (
         state.keystore.as_ref(),
         state.store.as_ref(),
@@ -197,6 +197,14 @@ pub(super) fn check(
     get_key: impl FnOnce() -> Result<RecoverySealKey, Refusal>,
 ) -> Result<(), Refusal> {
     let (chain, roster) = read_revoke_chain(target, &ks)?;
+    // A computer with paused backups and no active conversation may read the
+    // signed history nowhere else.
+    if kf
+        .observe_cloud_wipe(ks.account_id, ks.device_pseudonym, &chain)
+        .map_err(ceremony_failure)?
+    {
+        crate::SESSION_WRITER_WAKE.notify_one();
+    }
     let frame = cache_copy(target, kf, store, &ks, &chain, &roster)?;
     let Some(copy_id) = frame.recovery_key_id else {
         return Ok(());

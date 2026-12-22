@@ -26,6 +26,7 @@
 //! Serialization is serde_json (local config posture, never wire).
 
 pub(crate) mod ceremony;
+mod cloud_wipe;
 pub(crate) mod erasure;
 mod keys_item;
 #[cfg(test)]
@@ -216,6 +217,10 @@ impl Keystore {
 
     pub(crate) fn recovery_move(&self) -> RecoveryMoveState {
         RecoveryMoveState::read(&self.unknown)
+    }
+
+    pub(crate) fn cloud_wipe(&self) -> cloud_wipe::CloudWipeState {
+        cloud_wipe::CloudWipeState::read(&self.unknown)
     }
 
     pub(crate) fn require_current_bmks(&self) -> Result<(), (String, String)> {
@@ -607,6 +612,7 @@ pub struct KeystoreFile {
     enrollment_fence: Arc<std::sync::RwLock<()>>,
     enrollment_changes: tokio::sync::watch::Sender<()>,
     roster_additions: Arc<Mutex<Option<roster_additions::RosterAdditions>>>,
+    cloud_wipe_waiting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -627,6 +633,7 @@ impl KeystoreFile {
             enrollment_fence: Arc::default(),
             enrollment_changes: tokio::sync::watch::channel(()).0,
             roster_additions: Arc::default(),
+            cloud_wipe_waiting: Arc::default(),
         }
     }
 
@@ -661,6 +668,7 @@ impl KeystoreFile {
             enrollment_fence: Arc::default(),
             enrollment_changes: tokio::sync::watch::channel(()).0,
             roster_additions: Arc::default(),
+            cloud_wipe_waiting: Arc::default(),
         }
     }
 
@@ -910,7 +918,9 @@ impl KeystoreFile {
     /// when the new name may already be visible.
     fn write_state(&self, state: &PersistedState) -> Result<(), KeystoreError> {
         let body = serde_json::to_vec_pretty(state).expect("keystore state serializes");
-        self.replace_with(&body)
+        self.replace_with(&body)?;
+        self.remember_cloud_wipe(&state.unknown);
+        Ok(())
     }
 
     fn replace_with(&self, body: &[u8]) -> Result<(), KeystoreError> {
@@ -1038,6 +1048,7 @@ impl KeystoreFile {
         }
         let file = FileShape::read(&self.path)?;
         let (state, legacy_keys) = file.split().map_err(|_| KeystoreError::Malformed)?;
+        self.remember_cloud_wipe(&state.unknown);
         Ok(Some(FileContents { state, legacy_keys }))
     }
 

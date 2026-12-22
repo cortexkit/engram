@@ -223,6 +223,14 @@ impl UnknownFields {
         self.0
     }
 
+    pub(super) fn fields(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.0
+    }
+
+    pub(super) fn insert(&mut self, name: &str, value: serde_json::Value) {
+        self.0.insert(name.into(), value);
+    }
+
     pub(crate) fn missing_recovery_key(&self) -> bool {
         self.0
             .get("recovery_key_missing")

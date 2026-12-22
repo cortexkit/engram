@@ -390,6 +390,13 @@ session is in flight. `cloudOffset` is the coverage this device has confirmed so
 far; a local-only floor is not cloud coverage. Use `session.cover` only when
 the caller must wait for cloud coverage.
 
+`cloudOffset` can go back to zero. When another device of the account wipes the
+cloud backups, this device reports zero for every session from the moment it
+reads the wipe in the signed control history until it has compared its records
+with the emptied cloud. After that, only the sessions the wipe removed stay at
+zero until they are uploaded again. An active device reads the history when it
+renews its token; an idle one reads it at start-up and once a day.
+
 `cloudBackup` is true when enrolled and false when unenrolled or purged. It is
 the only way to distinguish backup being off from having uploaded nothing yet.
 When backup is off, `cloudOffset` is zero and `session.cover` returns immediately
@@ -423,6 +430,7 @@ Unenroll, backup wipe and purge leave the watch open. A clear keeps the
 pruned locally. Reads below that floor still refuse `below_floor`. A backup
 wipe leaves this computer enrolled: engram rebinds and re-uploads its locally
 held sessions to the emptied account without waiting for another admission.
+This is the same whether this device or another one ran the wipe.
 After unenroll, history below the local floor is gone from this computer.
 
 Door `session.digest {sessionRef, end?}` returns

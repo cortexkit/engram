@@ -1,0 +1,350 @@
+//! Another computer of the account wipes the cloud while this one keeps
+//! uploading conversations.
+
+use crate::test_support::*;
+use crate::*;
+use engram_worker_harness::{V2Credential, WorkerHarness};
+use serde_json::Value;
+
+const OLD: [u8; 16] = [0xa1; 16];
+const LATER: [u8; 16] = [0xa2; 16];
+
+struct Computers {
+    worker: WorkerHarness,
+    home: PathBuf,
+    /// This computer.
+    state: EngramState,
+    target: cloud::CloudTarget,
+    params: Value,
+    other_home: PathBuf,
+    /// The computer that wipes the cloud.
+    other: EngramState,
+}
+
+impl Computers {
+    /// This computer has uploaded the conversation `OLD`: "old" and "kept".
+    fn new(marker: u8) -> Option<Self> {
+        let (worker, home, state, params) = fleet_worker_fixture([marker; 16])?;
+        write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+        let target = cloud::CloudTarget::new(
+            worker.base_url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        let (other_home, other) = ceremony_test_state();
+        let keys = crate::fold_scale_worker::second_device(&worker, &state);
+        other
+            .keystore
+            .as_ref()
+            .unwrap()
+            .write_legacy_for_test(&keys);
+        let computers = Self {
+            worker,
+            home,
+            state,
+            target,
+            params,
+            other_home,
+            other,
+        };
+        computers.start(OLD);
+        computers.say(OLD, 0, b"old");
+        computers.say(OLD, 3, b"kept");
+        computers.upload(OLD).unwrap();
+        assert_eq!(computers.offsets(OLD), (7, 7));
+        Some(computers)
+    }
+
+    fn store(&self) -> &engram_store::EngramStore {
+        self.state.store.as_ref().unwrap()
+    }
+
+    fn start(&self, session: [u8; 16]) {
+        session_fix_acquire(&self.state, &self.target, session);
+        session_fix_pub(&self.state, session, engram_store::LeasePubOk::Ok);
+    }
+
+    fn say(&self, session: [u8; 16], from: u64, bytes: &[u8]) {
+        door_admit(&self.state, session, from, bytes).unwrap();
+    }
+
+    fn upload(&self, session: [u8; 16]) -> Result<(), (String, String)> {
+        let ks = self.state.enrollment().unwrap();
+        self.state
+            .drive_session_writer(&self.target, &ks, session, true)
+            .map(drop)
+    }
+
+    /// The end of a conversation on this computer, and how much of it this
+    /// computer reports as stored in the cloud.
+    fn offsets(&self, session: [u8; 16]) -> (u64, u64) {
+        let reply = session_door::execute(
+            &self.state,
+            "reserved:mc",
+            "session.offsets",
+            &json!({"sessionRef": hex16(&session)}),
+        )
+        .unwrap();
+        (
+            reply["durableOffset"].as_u64().unwrap(),
+            reply["cloudOffset"].as_u64().unwrap(),
+        )
+    }
+
+    /// The newest record of a conversation that the cloud holds, and the id of
+    /// the head that names it.
+    fn in_cloud(&self, session: [u8; 16]) -> Option<(u64, [u8; 16])> {
+        let ks = self.state.enrollment().unwrap();
+        self.target.ensure_worker_token(&ks).unwrap();
+        read_current_session_token(&self.target, &ks, session, ObjectReadCaller::Other)
+            .unwrap()
+            .map(|(blob, token)| (token.body.last_seq, blob.object_id))
+    }
+
+    /// What runs at start-up and once a day.
+    fn daily_check(&self) {
+        // The harness has no vault, so the recovery key part of the check
+        // can fail. It comes after the signed history was read.
+        let _ = enrollment::recovery_renewal::check_enrollment(&self.state);
+    }
+
+    fn tick(&self) {
+        self.state
+            .session_writer_scheduler_tick(&self.target, &mut SessionWriterScheduler::default());
+    }
+
+    /// A restarted process asks the cloud for a new device lease.
+    fn forget_lease(&self) {
+        let ks = self.state.enrollment().unwrap();
+        session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+    }
+
+    /// One round of a build that took no notice of wipes.
+    fn older_build_round(&self) {
+        let kf = self.state.keystore.as_ref().unwrap();
+        let mut ks = kf.load().unwrap().unwrap();
+        ks.unknown.remove("cloud_wipe");
+        kf.write_legacy_for_test(&ks);
+        self.tick();
+        let _ = self.upload(OLD);
+    }
+
+    /// Let the background work run until the cloud holds `last_seq`.
+    fn tick_until(&self, session: [u8; 16], last_seq: u64) {
+        for _ in 0..20 {
+            self.tick();
+            // The writer leaves time between two uploads of a conversation.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if self
+                .in_cloud(session)
+                .is_some_and(|(seq, _)| seq == last_seq)
+            {
+                return;
+            }
+        }
+        panic!(
+            "not stored again: cloud {:?}, offsets {:?}",
+            self.in_cloud(session),
+            self.offsets(session)
+        );
+    }
+
+    /// Sign the wipe on the other computer. Returns when the cloud reopens if
+    /// it still waits for uploads that were allowed before the wipe.
+    fn start_wipe(&self) -> Option<u64> {
+        let mut params = self.params.clone();
+        params["fresh"] = json!(true);
+        let reply = dispatch_management_op(&self.other, BACKUP_WIPE_OP, &params).unwrap();
+        (reply["complete"] != true).then(|| reply["readyAtMs"].as_u64().unwrap())
+    }
+
+    fn finish_wipe(&self, deadline: u64) {
+        let account = self.state.enrollment().unwrap().account_id;
+        let client = self.worker.client_for_account(account).unwrap();
+        assert!((0..16).any(|_| {
+            let reply = client
+                .post_v2_with_header(
+                    account,
+                    "test-v3?quiet_wipe=1",
+                    &json!({"operation": "wipe_fixture", "data": {"action": "drain"}}),
+                    V2Credential::AccountJwt,
+                    "x-engram-test-now-ms",
+                    &deadline.to_string(),
+                )
+                .unwrap();
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            reply.json().unwrap()["drained"] == true
+        }));
+        let reply = dispatch_management_op(&self.other, BACKUP_WIPE_OP, &self.params).unwrap();
+        assert_eq!(reply["complete"], true, "{reply}");
+    }
+
+    fn wipe(&self) {
+        if let Some(deadline) = self.start_wipe() {
+            self.finish_wipe(deadline);
+        }
+    }
+
+    fn back_up(&self) {
+        let done = self.state.backup_run_management(&self.params).unwrap();
+        assert_eq!(done["published"], true, "{done}");
+    }
+
+    fn close(self) {
+        drop(self.state);
+        drop(self.other);
+        std::fs::remove_dir_all(self.home).unwrap();
+        std::fs::remove_dir_all(self.other_home).unwrap();
+    }
+}
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[test]
+fn a_computer_without_a_backup_uploads_its_conversations_again_after_each_wipe_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb1) else {
+        return;
+    };
+    let deadline = this.start_wipe().expect("this computer just uploaded");
+    this.daily_check();
+    assert_eq!(this.offsets(OLD), (7, 0), "the cloud is being emptied");
+    this.tick();
+    assert_eq!(this.offsets(OLD), (7, 0), "the cloud isn't open again yet");
+    this.finish_wipe(deadline);
+    // A second wipe before this computer has dealt with the first.
+    this.wipe();
+    this.tick_until(OLD, 2);
+    assert_eq!(this.offsets(OLD), (7, 7));
+
+    this.say(OLD, 7, b"new");
+    this.upload(OLD).unwrap();
+    assert_eq!(this.in_cloud(OLD).unwrap().0, 3);
+    assert_eq!(this.offsets(OLD), (10, 10));
+
+    // And one after it.
+    this.wipe();
+    this.daily_check();
+    assert_eq!(this.offsets(OLD), (10, 0));
+    this.tick_until(OLD, 3);
+    assert_eq!(this.offsets(OLD), (10, 10));
+    assert!(this
+        .store()
+        .newest_published_generation()
+        .unwrap()
+        .is_none());
+    this.close();
+}
+
+#[test]
+fn a_wipe_clears_no_backup_and_no_conversation_uploaded_after_it_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb2) else {
+        return;
+    };
+    this.wipe();
+    // The first nightly backup and a new conversation reach the emptied cloud
+    // before this computer deals with the wipe.
+    this.back_up();
+    let backup = this.store().newest_published_generation().unwrap().unwrap();
+    this.forget_lease();
+    this.start(LATER);
+    this.say(LATER, 0, b"later");
+    this.upload(LATER).unwrap();
+    let later = this.in_cloud(LATER).unwrap();
+    assert_eq!(this.in_cloud(OLD), None);
+
+    this.tick_until(OLD, 2);
+    assert_eq!(this.offsets(OLD), (7, 7));
+    this.say(OLD, 7, b"new");
+    this.upload(OLD).unwrap();
+    assert_eq!(this.in_cloud(OLD).unwrap().0, 3);
+    assert_eq!(this.offsets(OLD), (10, 10));
+
+    assert_eq!(this.in_cloud(LATER), Some(later), "uploaded once");
+    assert_eq!(this.offsets(LATER), (5, 5));
+    let kept = this.store().newest_published_generation().unwrap().unwrap();
+    assert_eq!(kept.manifest_object_id, backup.manifest_object_id);
+    let ks = this.state.enrollment().unwrap();
+    assert_eq!(
+        this.target
+            .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+            .unwrap(),
+        (Some(backup.manifest_object_id), Some(backup.commit_hash))
+    );
+    this.back_up();
+    this.close();
+}
+
+#[test]
+fn a_computer_with_paused_backups_uploads_its_conversations_again_after_a_wipe_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb3) else {
+        return;
+    };
+    this.back_up();
+    let account = this.state.enrollment().unwrap().account_id;
+    this.store()
+        .with_backup_app_write(account, |write| {
+            write.put_pause(engram_store::BackupPause {
+                started_at_ms: 1,
+                until_at_ms: None,
+            })
+        })
+        .unwrap();
+    this.wipe();
+    this.daily_check();
+    assert_eq!(this.offsets(OLD), (7, 0));
+    this.tick_until(OLD, 2);
+    assert_eq!(this.offsets(OLD), (7, 7));
+    assert!(this
+        .store()
+        .newest_published_generation()
+        .unwrap()
+        .is_none());
+    assert!(this.store().backup_pause(account, 2).unwrap().is_some());
+    this.close();
+}
+
+/// Older builds passed such a wipe without noticing it and then failed every
+/// further upload of the conversation.
+#[test]
+fn a_conversation_an_older_build_left_stuck_after_a_wipe_uploads_again_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb4) else {
+        return;
+    };
+    this.wipe();
+    this.say(OLD, 7, b"new");
+    for _ in 0..20 {
+        this.older_build_round();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if this.in_cloud(OLD).is_some() {
+            break;
+        }
+    }
+    assert_eq!(this.in_cloud(OLD).unwrap().0, 3);
+    this.say(OLD, 10, b"more");
+    this.older_build_round();
+    this.older_build_round();
+    assert_eq!(this.in_cloud(OLD).unwrap().0, 3, "stuck");
+    assert_eq!(this.store().writer_uploaded_through(OLD).unwrap(), Some(2));
+
+    this.daily_check();
+    assert_eq!(this.offsets(OLD), (14, 0));
+    this.tick_until(OLD, 4);
+    assert_eq!(this.offsets(OLD), (14, 14));
+    this.say(OLD, 14, b"last");
+    this.upload(OLD).unwrap();
+    assert_eq!(this.in_cloud(OLD).unwrap().0, 5);
+    assert_eq!(this.offsets(OLD), (18, 18));
+    this.close();
+}

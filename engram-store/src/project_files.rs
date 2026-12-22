@@ -310,7 +310,7 @@ mod tests {
         assert!(expired.gap && expired.rows.is_empty());
 
         store
-            .adopt_backup_wipe(account, b"signed-wipe", "{}")
+            .adopt_backup_wipe(account, b"signed-wipe", "{}", true, &[])
             .unwrap();
         store.clear_for_unenroll().unwrap();
         assert_eq!(store.project_file_sources("project").unwrap(), &[source]);
