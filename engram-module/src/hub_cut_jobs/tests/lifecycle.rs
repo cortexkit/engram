@@ -236,7 +236,7 @@ async fn a_blocked_upload_backs_off_without_delaying_another_cut() {
         );
     }
 
-    // Asking for the same move again does not wait for the delay.
+    // Asking to seal the same cut again does not wait for the delay.
     assert_eq!(seal(&state, ID, &blocked).unwrap()["state"], "pending");
     driver
         .uploads(store, &access, &state.hub_cuts)

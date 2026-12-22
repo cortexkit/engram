@@ -85,7 +85,7 @@ impl Runtime {
         self.upload_wake.notify_one();
     }
 
-    /// Someone asked for this move again: attempt its upload without waiting
+    /// Someone asked to seal this cut again: attempt its upload without waiting
     /// out the delay an earlier interruption set.
     pub(crate) fn retry_upload_now(&self, id: [u8; 16]) {
         self.upload_retries.lock().unwrap().retry_now(id);

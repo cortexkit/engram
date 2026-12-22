@@ -14,7 +14,7 @@
 ///
 /// Does nothing on Windows and macOS. `_heapmin` released nothing on Windows
 /// (68 MiB of freed blocks stayed committed). `malloc_zone_pressure_relief` is the
-/// equivalent on macOS, but on 27.2 it returned 0 and released nothing:
+/// equivalent on macOS, but on macOS 27.2 it returned 0 and released nothing:
 /// 395 MiB of freed blocks stayed in the process's footprint before and after
 /// the call, for all zones and for each one. macOS only gives freed memory
 /// back early if the process is started with `MallocSpaceEfficient=1`, which
