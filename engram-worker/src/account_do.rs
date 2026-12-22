@@ -890,7 +890,7 @@ impl EngramAccountDo {
                 return self.attach_test_counters(response, &counters);
             }
             // Enrollment uploads the wrapper before genesis. Only the edge's
-            // verified account-JWT handler can call the internal wrapper bind;
+            // authorized wrapper handler can call the internal wrapper bind;
             // it may persist ownership metadata, but must not meter or arm an
             // alarm until genesis establishes the account below.
             let bootstrap_request = req.method() == Method::Post
@@ -1791,8 +1791,16 @@ impl EngramAccountDo {
             format!("usage drain: {report}")
         } else {
             // A state-only wake is reporting overhead, not billable account work.
-            drained = self.account_state_enabled();
-            crate::do_rows::route(if drained { "account-state" } else { "idle" });
+            let tried_backup_started =
+                crate::backup_started::retry_due(&self.env, &rows, now).await;
+            drained = self.account_state_enabled() || tried_backup_started;
+            crate::do_rows::route(if tried_backup_started {
+                "backup-started"
+            } else if drained {
+                "account-state"
+            } else {
+                "idle"
+            });
             "no row task due".to_owned()
         };
         // Reporting-only wakes are not billed. Metering the drain would open
@@ -1874,6 +1882,7 @@ impl EngramAccountDo {
             return Ok(serde_json::json!({"sent": 0}));
         }
         let result = self.usage_facts_drain(rows, now).await;
+        crate::backup_started::retry_due(&self.env, rows, now).await;
         self.maybe_send_account_state(rows, now).await;
         result
     }

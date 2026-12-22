@@ -375,6 +375,20 @@ exercise both surfaces. A version-zero exhausted prepaid account has never
 had a balance row; the Worker adds `neverFunded: true` to its status and
 credit-exhaustion refusal detail.
 
+## First-backup notifications
+
+After attestation-only genesis commits, `USAGE_INGEST.backupStarted(accountId,
+genesisHash)` independently reports the first backup. It takes two strings:
+the account ID in the same ULID format as usage batches, and the unpadded
+base64url genesis hash from the
+permission. The attempt runs in the background, without waiting to answer
+genesis. A task row written with genesis keeps the report pending for hourly
+retry, including when the account service has not deployed the RPC yet.
+Both `known: true` and `known: false` acknowledge delivery if `ok` is true.
+The Worker never backfills earlier accounts or writes notification metadata
+in an hour without a pending report. See the
+[recorded RPC replies](tests/fixtures/backup-enable-vectors-v1/).
+
 ## Account storage snapshots
 
 `ENGRAM_ACCOUNT_STATE=1` enables an independent `accountState(body: string)`

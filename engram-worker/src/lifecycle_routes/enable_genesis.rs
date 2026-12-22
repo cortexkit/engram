@@ -28,6 +28,7 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
 ) -> Result<Response> {
     let LifecycleRequest::GenesisCreate {
         quota_bytes,
+        control_head,
         ref control_record,
         ..
     } = request
@@ -61,7 +62,7 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
             }
             if let Some(first) = first_record(page)? {
                 return if first == wire {
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(RowsError::Conflict("genesis_exists".into()))
                 };
@@ -72,11 +73,17 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
             }
             let bindings = genesis_bindings(&wire);
             let effects = lifecycle_effects(page, account_id, request)?;
-            commit_genesis(page, &effects, &bindings)
+            commit_genesis(page, &effects, &bindings)?;
+            crate::backup_started::Pending::enqueue(page, account_id, control_head).map(Some)
         })
         .await;
     match applied {
-        Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+        Ok(pending) => {
+            if let Some(pending) = pending {
+                pending.send_in_background(account_do, rows);
+            }
+            Response::from_json(&serde_json::json!({"applied": true}))
+        }
         Err(RowsError::Conflict(code)) if code == auth::ENABLE_EXPIRED => typed_error(401, &code),
         Err(error) => refusal(error),
     }

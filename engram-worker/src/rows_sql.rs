@@ -1243,11 +1243,12 @@ impl<B: SqlBackend> SqlRows<B> {
             task_kinds::SESSION_INDEX_EXPIRY,
             task_kinds::BACKUP_WIPE_DRAIN,
         ];
-        const EMPTY_KEY: [i64; 4] = [
+        const EMPTY_KEY: [i64; 5] = [
             task_kinds::PIN_SWEEP,
             task_kinds::RETIRED_STREAM_CLEANUP,
             task_kinds::RETIRED_AGENT_SYNC_CLEANUP,
             task_kinds::CREDIT_EXPIRY,
+            task_kinds::BACKUP_STARTED,
         ];
         #[derive(Deserialize)]
         struct Task {
@@ -1284,7 +1285,7 @@ impl<B: SqlBackend> SqlRows<B> {
             self.counting
                 .query_typed::<V2CountSqlRow>(
                     "WITH any_key(kind) AS (VALUES (?2),(?3),(?4),(?5),(?6),(?7),(?8),(?9),(?10)),
-                          empty_key(kind) AS (VALUES (?11),(?12),(?13),(?14))
+                          empty_key(kind) AS (VALUES (?11),(?12),(?13),(?14),(?15))
                      SELECT MIN(deadline) AS count FROM (
                          SELECT (SELECT MIN(deadline) FROM v2_tasks INDEXED BY v2_tasks_due
                                  WHERE kind=any_key.kind AND deadline<?1) AS deadline FROM any_key

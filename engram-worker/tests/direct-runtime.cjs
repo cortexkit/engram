@@ -71,6 +71,12 @@ async function main() {
   }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
+  if (fs.existsSync(path.join(persistence, "usage-ingest-without-backup-started"))) {
+    worker.serviceBindings.USAGE_INGEST = {
+      name: stub.name,
+      entrypoint: "UsageIngestWithoutBackupStarted",
+    };
+  }
   if (fs.existsSync(path.join(persistence, "account-erase-test"))) {
     stub.routes = ["*/__account-erase-test/*"];
     stub.serviceBindings = {

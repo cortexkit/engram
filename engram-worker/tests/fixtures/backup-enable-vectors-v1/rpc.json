@@ -1,0 +1,14 @@
+{
+  "known": {
+    "args": ["00000000000000000000000001", "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE"],
+    "reply": {"ok": true, "known": true}
+  },
+  "unknown": {
+    "args": ["00000000000000000000000001", "VlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlY"],
+    "reply": {"ok": true, "known": false}
+  },
+  "account_not_active": {
+    "args": ["00000000000000000000000005", "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE"],
+    "reply": {"ok": false, "status": 409, "code": "account_not_active"}
+  }
+}

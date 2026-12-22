@@ -5,6 +5,9 @@ use engram_worker_harness::{hex, RuntimeAvailability, V2Credential, WorkerHarnes
 use reqwest::blocking::{RequestBuilder, Response};
 use serde_json::{json, Value};
 
+#[path = "backup_enable/report.rs"]
+mod report;
+
 const HEADER: &str = "x-engram-enable-attestation";
 const MIN_QUOTA: u64 = 1_000_000_000;
 const MAX_QUOTA: u64 = 50_000_000_000;
@@ -78,7 +81,7 @@ impl Setup {
         // The real-Worker harness serves this deterministic test key in its JWKS.
         let key = SigningKey::from_bytes(&[0xA5; 32]);
         let header = br#"{"alg":"EdDSA","kid":"engram-real-worker-e2e"}"#;
-        let account = hex(&self.account);
+        let account = engram_core::ulid::encode(self.account);
         let claims = json!({
             "iss": "https://account.cortexkit.io", "aud": ENGRAM_ENABLE_AUD,
             "purpose": ENGRAM_ENABLE_PURPOSE, "sub": account, "account_id": account,
@@ -258,7 +261,7 @@ fn attestation_only_refuses_unbound_uploads_and_bad_limits() {
         200,
         Some("stored"),
     );
-    for limit in [MIN_QUOTA - 1, MAX_QUOTA + 1] {
+    for limit in [MIN_QUOTA - 1, MAX_QUOTA + 1, u64::MAX] {
         check(
             sent(setup.post(&worker, limit), &att),
             400,

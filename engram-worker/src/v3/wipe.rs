@@ -256,6 +256,8 @@ fn delete_raw_task(kind: i64) -> R<bool> {
         | crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP
         // The grace period belongs to the account, not its stored backups.
         | crate::rows_sql::task_kinds::CREDIT_EXPIRY
+        // A backup wipe keeps the control chain and its first record.
+        | crate::rows_sql::task_kinds::BACKUP_STARTED
         // This independent cleanup continues during and after the wipe.
         | crate::rows_sql::task_kinds::RETIRED_AGENT_SYNC_CLEANUP => Ok(false),
         kind if LEGACY_TASK_KINDS.contains(&kind) => Ok(true),
@@ -889,7 +891,11 @@ mod tests {
                         if kind >= 100 {
                             assert_eq!(
                                 delete_raw_task(kind).unwrap(),
-                                kind != crate::rows_sql::task_kinds::CREDIT_EXPIRY,
+                                !matches!(
+                                    kind,
+                                    crate::rows_sql::task_kinds::CREDIT_EXPIRY
+                                        | crate::rows_sql::task_kinds::BACKUP_STARTED
+                                ),
                                 "task {kind}"
                             );
                         }
@@ -918,6 +924,7 @@ mod tests {
         }
         assert!(!delete_raw_task(crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP).unwrap());
         assert!(!delete_raw_task(crate::rows_sql::task_kinds::RETIRED_AGENT_SYNC_CLEANUP).unwrap());
+        assert!(!delete_raw_task(crate::rows_sql::task_kinds::BACKUP_STARTED).unwrap());
         assert!(delete_raw_task(999).is_err());
     }
 

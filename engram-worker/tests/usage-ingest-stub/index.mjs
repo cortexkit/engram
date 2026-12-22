@@ -42,7 +42,7 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const state = { batches: [], accountStates: [], creditReads: new Map(), rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
+const state = { batches: [], accountStates: [], backupStarts: new Map(), creditReads: new Map(), rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
 const REGISTERED_RESOURCES = new Set([
   "r2_storage_byte_hours", "r2_class_a_ops", "r2_class_b_ops", "do_sql_rows_written",
   "do_sql_rows_read", "do_requests", "worker_requests", "egress_bytes",
@@ -143,7 +143,7 @@ async function control(op, request) {
     return json({ status: "set" });
   }
   if (op === "received") {
-    return json({ batches: state.batches.filter(owns), accountStates: state.accountStates.filter((body) => JSON.parse(body).account === account), creditReads: state.creditReads.get(account) ?? 0 });
+    return json({ batches: state.batches.filter(owns), accountStates: state.accountStates.filter((body) => JSON.parse(body).account === account), creditReads: state.creditReads.get(account) ?? 0, backupStarts: state.backupStarts.get(account) ?? [] });
   }
   if (op === "ledger") {
     return json({
@@ -155,6 +155,7 @@ async function control(op, request) {
   if (op === "reset") {
     state.batches = state.batches.filter((batch) => !owns(batch));
     state.accountStates = state.accountStates.filter((body) => JSON.parse(body).account !== account);
+    state.backupStarts.delete(account);
     state.creditReads.delete(account);
     state.rules.delete(account);
     for (const key of [...state.ledger.keys()]) {
@@ -255,7 +256,7 @@ async function handle(request) {
   return json(reply);
 }
 
-export class EngramUsageIngest extends WorkerEntrypoint {
+export class UsageIngestWithoutBackupStarted extends WorkerEntrypoint {
   async creditState(accountId) {
     if (typeof accountId !== "string" || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(accountId)) {
       return { ok: false, status: 400, code: "bad_request" };
@@ -298,6 +299,20 @@ export class EngramUsageIngest extends WorkerEntrypoint {
 
   async fetch(request) {
     return handle(request);
+  }
+}
+
+export class EngramUsageIngest extends UsageIngestWithoutBackupStarted {
+  async backupStarted(accountId, genesisHash) {
+    const calls = state.backupStarts.get(accountId) ?? [];
+    const rules = rulesFor(accountId);
+    const reply = rules.backupStartedReplies?.[calls.length] ?? { ok: true, known: false };
+    calls.push({ args: [accountId, genesisHash], reply });
+    state.backupStarts.set(accountId, calls);
+    if (rules.backupStartedDelayMs) {
+      await new Promise((resolve) => setTimeout(resolve, rules.backupStartedDelayMs));
+    }
+    return reply;
   }
 }
 

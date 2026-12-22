@@ -15,5 +15,7 @@ pub(crate) const RETIRED_STREAM_CLEANUP: i64 = 99;
 pub(crate) const BACKUP_WIPE_DRAIN: i64 = 130;
 /// Confirm an expired credit grace period before starting a backup wipe.
 pub(crate) const CREDIT_EXPIRY: i64 = 131;
+/// Retry an outstanding account-service notification for the first backup.
+pub(crate) const BACKUP_STARTED: i64 = 132;
 /// One-time cleanup of the former identity log, records and claims.
 pub(crate) const RETIRED_AGENT_SYNC_CLEANUP: i64 = 98;

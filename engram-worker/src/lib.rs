@@ -34,6 +34,7 @@ mod account_do;
 mod account_erase_rpc;
 mod account_state;
 mod auth;
+mod backup_started;
 mod credit;
 mod do_rows;
 mod objects;
