@@ -103,8 +103,10 @@ Worker.
   CortexKit identity). On `/lifecycle` a worker token is admitted only for
   `signed_act` (`lifecycle_operation_credential_denial`), and the account
   object requires the record's signer to be the token's own device;
-  `genesis_create` and the unsigned `quota_set` stay account-JWT only, so an
-  enrolled machine never needs a login for its own signed acts. Account JWTs
+  an enrolled machine never needs a login for its own signed acts. An
+  engram-enable attestation without Authorization is a separate credential:
+  it admits only `PUT /wrapper/:locator` and `POST /a/:id/lifecycle`
+  `genesis_create`. It authorizes no reads or other operations. Account JWTs
    are refused on publish, roster, restore, session, generations, purge,
    session-index and object GET, which need a device worker token. `/chain` admits
    both, because a machine recovering after losing every device has only the
@@ -589,10 +591,14 @@ route and no implemented server reconstruction from R2 mirrors. See
 
 ## Lifecycle, enrollment, recovery
 
-- **Genesis.** `POST /a/:id/lifecycle` `genesis_create` under an account JWT,
-  carrying a device-signed genesis record. With
-  `ENGRAM_ENFORCE_ATTESTATION=1` (production) an engram-enable attestation is
-  required and bound to the account, genesis record hash and wrapper locator.
+- **Genesis.** `POST /a/:id/lifecycle` `genesis_create` carries a device-signed
+  genesis record. The ordinary account-JWT path requires a step-up attestation
+  when `ENGRAM_ENFORCE_ATTESTATION=1`. With the attestation alone, the Worker
+  always checks the URL account, genesis hash and wrapper locator against the
+  permission. The initial storage ceiling must be 1–50 GB (decimal bytes).
+  Retrying the identical record acknowledges the original commit without
+  changing the account, even after the chain advances. Another first record
+  is refused with `409 genesis_exists`.
 - **Signed acts.** Only `genesis_create` and the unsigned `quota_set` raise run
   on the account JWT alone. Purge, backup wipe, retention, entry-floor release,
   the reseed family and both quota directions (`QuotaLower`, `QuotaRaise`)
@@ -704,9 +710,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   key-change race is told to enroll again. The upload is signed by the worker
   token's active roster device, binding its
   account, locator, ciphertext hash and next key epoch. A byte-identical
-  retry at the same locator is allowed; account-JWT bootstrap PUTs retain
-  their attestation path, and only before genesis: once the account has a
-  control head, an unsigned PUT is refused 403 `wrapper_signature_required`.
+  retry at the same locator is allowed. Before genesis, the standalone
+  attestation authorizes an unsigned PUT only for its own account, locator
+  and ciphertext hash. Account-JWT bootstrap PUTs retain their step-up path.
+  Once the account has a control head, any unsigned PUT is refused with
+  `403 wrapper_signature_required`, including a byte-identical repeat.
 - **Out-of-date keys.** Rotation, revoke, approval and capture sealing refuse
   `keys_out_of_date` if the vault lacks any committed BMK, using the last
   verified roster for offline capture. Publication syncs and checks before

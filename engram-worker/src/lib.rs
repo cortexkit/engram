@@ -836,6 +836,28 @@ enum EdgeRoute<'a> {
     NotFound,
 }
 
+impl EdgeRoute<'_> {
+    fn admits_enable_attestation(self) -> bool {
+        match self {
+            Self::PutWrapper(_)
+            | Self::AccountDo {
+                route: "lifecycle",
+                trailing_segment: None,
+                ..
+            } => true,
+            Self::Health
+            | Self::Jwks
+            | Self::PutObject(_)
+            | Self::GetObject(_)
+            | Self::GetWrapper(_)
+            | Self::AccountDo { .. }
+            | Self::IndexRegistration { .. }
+            | Self::DeviceAuth { .. }
+            | Self::NotFound => false,
+        }
+    }
+}
+
 fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRoute<'a> {
     #[cfg(feature = "test-hooks")]
     if let (Method::Post, ["a", account_id, "test-v3"]) = (method, segments) {
@@ -951,7 +973,15 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             );
         }
     }
-    match classify_edge_route(&req.method(), &segments) {
+    let route = classify_edge_route(&req.method(), &segments);
+    let enable = match auth::verify_enable_only(&req, &env).await {
+        Ok(enable) => enable,
+        Err(response) => return response,
+    };
+    if enable.is_some() && !route.admits_enable_attestation() {
+        return typed_error(403, auth::ENABLE_FORBIDDEN);
+    }
+    match route {
         EdgeRoute::Health => {
             let setting = env
                 .var(CLOUD_PLANE_VERSION_BINDING)
@@ -974,7 +1004,9 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             v3::publish::put_object(req, &env, object_id).await
         }
         EdgeRoute::GetObject(object_id) => objects::get_object(req, &env, &ctx, object_id).await,
-        EdgeRoute::PutWrapper(locator) => wrapper_routes::put_wrapper(req, &env, locator).await,
+        EdgeRoute::PutWrapper(locator) => {
+            wrapper_routes::put_wrapper(req, &env, locator, enable).await
+        }
         EdgeRoute::GetWrapper(locator) => {
             wrapper_routes::get_wrapper(req, &env, &ctx, locator).await
         }
@@ -982,7 +1014,7 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             account_id,
             route,
             trailing_segment,
-        } => forward_to_account_do(req, &env, account_id, route, trailing_segment).await,
+        } => forward_to_account_do(req, &env, account_id, route, trailing_segment, enable).await,
         EdgeRoute::IndexRegistration {
             account_id,
             session,
@@ -990,7 +1022,7 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             operation,
         } => {
             let suffix = format!("{session}/{index}/{operation}");
-            forward_to_account_do(req, &env, account_id, "session-index", Some(&suffix)).await
+            forward_to_account_do(req, &env, account_id, "session-index", Some(&suffix), None).await
         }
         EdgeRoute::DeviceAuth { account_id } => forward_device_auth(req, &env, account_id).await,
         // Answer older daemons that still call this URL without forwarding it.
@@ -1023,6 +1055,8 @@ pub(crate) fn account_route_credential_denial(
     route: &str,
 ) -> Option<&'static str> {
     match (profile, route) {
+        (auth::CredentialProfile::EnableAttestation, "lifecycle") => None,
+        (auth::CredentialProfile::EnableAttestation, _) => Some(auth::ENABLE_FORBIDDEN),
         (auth::CredentialProfile::WorkerToken, "recovery") => Some("worker_token_forbidden"),
         (
             auth::CredentialProfile::AccountJwt,
@@ -1040,9 +1074,8 @@ pub(crate) fn account_route_credential_denial(
 /// that the record's signer is the token's own device. An enrolled machine
 /// therefore needs no human login for purge, backup wipe, retention, quota or
 /// reseed acts. `genesis_create` (enabling backup) and the unsigned
-/// `quota_set` raise stay account-JWT only: they are the human bootstrap, run
-/// before any device holds a token. A body without a readable operation is
-/// refused to a worker token too, rather than guessed at.
+/// `quota_set` raise are unavailable to device tokens. The enable attestation
+/// only names a specific genesis; it grants no access to the other operations.
 pub(crate) fn lifecycle_operation_credential_denial(
     profile: auth::CredentialProfile,
     operation: Option<&str>,
@@ -1051,6 +1084,8 @@ pub(crate) fn lifecycle_operation_credential_denial(
         (auth::CredentialProfile::WorkerToken, Some("signed_act")) => None,
         (auth::CredentialProfile::WorkerToken, _) => Some("worker_token_forbidden"),
         (auth::CredentialProfile::AccountJwt, _) => None,
+        (auth::CredentialProfile::EnableAttestation, Some("genesis_create")) => None,
+        (auth::CredentialProfile::EnableAttestation, _) => Some(auth::ENABLE_FORBIDDEN),
     }
 }
 
@@ -1234,6 +1269,7 @@ async fn forward_to_account_do(
     account_id: &str,
     route: &str,
     trailing_segment: Option<&str>,
+    enable: Option<auth::AuthenticatedRequest>,
 ) -> Result<Response> {
     let unauthenticated_sync = is_unauthenticated_sync_route(&req.method(), route);
     let binary_route = match v3::routes::header_route(
@@ -1296,9 +1332,12 @@ async fn forward_to_account_do(
         return Ok(response);
     }
 
-    let claims = match auth::verify_request_jwt(&req, env).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
+    let claims = match enable {
+        Some(enable) => enable,
+        None => match auth::verify_request_jwt(&req, env).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
     };
     // The JWT's account (sub, decoded to canonical hex) must match the
     // path — a valid token for account A grants nothing on account B.
@@ -1307,7 +1346,14 @@ async fn forward_to_account_do(
         None => return Response::error("malformed account identity", 401),
     };
     if account_hex != account_id {
-        return Response::error("account mismatch", 403);
+        return Response::error(
+            "account mismatch",
+            if claims.attestation.is_some() {
+                401
+            } else {
+                403
+            },
+        );
     }
     if let Some(code) = account_route_credential_denial(claims.profile, route) {
         return Ok(Response::from_json(&serde_json::json!({
@@ -1381,6 +1427,14 @@ async fn forward_to_account_do(
             if let Some(code) = lifecycle_operation_credential_denial(claims.profile, operation) {
                 return typed_error(403, code);
             }
+            if claims.attestation.is_some()
+                && parsed
+                    .as_ref()
+                    .and_then(|value| value["quota_bytes"].as_u64())
+                    .is_some_and(|quota| !auth::ENABLE_QUOTA_BYTES.contains(&quota))
+            {
+                return typed_error(400, auth::QUOTA_OUT_OF_RANGE);
+            }
         }
         if let Some(value) = parsed {
             if !json_integers_are_exact(&value) {
@@ -1407,6 +1461,12 @@ async fn forward_to_account_do(
     )?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
     forward_authz_headers(&req, &mut forwarded, env)?;
+    if let Some(attestation) = &claims.attestation {
+        forwarded.headers_mut()?.set(
+            auth::ENABLE_DEADLINE_HEADER,
+            &attestation.expires_at_unix_s.to_string(),
+        )?;
+    }
     if let Some(worker) = claims.worker.as_ref() {
         forwarded.headers_mut()?.set(
             V3_RECEIPT_CONTEXT_HEADER,
@@ -1431,6 +1491,7 @@ fn v3_route_credential_denial(
     route: v3::routes::Route,
 ) -> Option<&'static str> {
     match (profile, route.credential()) {
+        (auth::CredentialProfile::EnableAttestation, _) => Some(auth::ENABLE_FORBIDDEN),
         (auth::CredentialProfile::AccountJwt, v3::routes::Credential::Device) => {
             Some("device_token_required")
         }

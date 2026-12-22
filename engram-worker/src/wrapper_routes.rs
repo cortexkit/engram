@@ -68,10 +68,18 @@ pub(crate) fn format_2_epoch(wire: &[u8]) -> Option<u32> {
     (frame.format == WRAPPER_FORMAT_V2).then_some(frame.wrapper_epoch)
 }
 
-pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<Response> {
-    let claims = match auth::verify_request_jwt(&req, env).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
+pub async fn put_wrapper(
+    mut req: Request,
+    env: &Env,
+    locator: &str,
+    enable: Option<auth::AuthenticatedRequest>,
+) -> Result<Response> {
+    let claims = match enable {
+        Some(enable) => enable,
+        None => match auth::verify_request_jwt(&req, env).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
     };
     let (account_hex, signed) = if let Some(token) = &claims.worker {
         if engram_core::wire_hex::decode::<16>(&token.sub).is_none() {
@@ -105,16 +113,24 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         return Response::error("not a wrapper frame", 400);
     }
 
-    // When enforcement is active, an account JWT needs an engram-enable
-    // attestation binding this locator and the hash of the whole frame.
-    if signed.is_none() && auth::attestation_enforced(env) {
-        let att = match auth::verify_request_attestation(&req, env).await {
+    // The standalone credential always binds both values. The rollout flag
+    // only controls whether an unsigned upload with an account JWT needs it.
+    let legacy_attestation;
+    let attestation = if claims.attestation.is_some() {
+        claims.attestation.as_ref()
+    } else if signed.is_none() && auth::attestation_enforced(env) {
+        legacy_attestation = match auth::verify_request_attestation(&req, env).await {
             Ok(Some(a)) => a,
             Ok(None) => {
                 return Response::error("wrapper PUT requires an engram-enable attestation", 401)
             }
             Err(resp) => return resp,
         };
+        Some(&legacy_attestation)
+    } else {
+        None
+    };
+    if let Some(att) = attestation {
         let locator_bytes = hex_to_32::<32>(locator);
         if att.sub != claims.sub
             || locator_bytes != Some(att.wrapper_locator)
@@ -134,6 +150,12 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         .headers()
         .set("x-engram-wrapper-locator", locator)?;
     forwarded.headers().set("x-engram-edge-request", "1")?;
+    if let Some(attestation) = &claims.attestation {
+        forwarded.headers().set(
+            auth::ENABLE_DEADLINE_HEADER,
+            &attestation.expires_at_unix_s.to_string(),
+        )?;
+    }
     if let Some((device, headers)) = signed {
         // This header comes only from verified token claims, never from the
         // public request. The DO URL carries the account; the validated

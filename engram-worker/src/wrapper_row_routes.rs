@@ -216,6 +216,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
 ) -> Result<Response> {
+    let enable_deadline = crate::auth::enable_deadline(req)?;
     let Some(locator) = req
         .headers()
         .get("x-engram-wrapper-locator")?
@@ -311,6 +312,9 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     if let Err(error) = admitted {
         return wrapper_error(error);
     }
+    if crate::auth::enable_expired(enable_deadline) {
+        return typed_error(401, crate::auth::ENABLE_EXPIRED);
+    }
     let key = wrapper_routes::key(&account, &hex(&locator));
     let bucket = account_do.env.bucket("ENGRAM_OBJECTS")?;
     rows.counting()
@@ -352,6 +356,9 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         if crate::test_hooks_enabled(&account_do.env) {
             account_do.test_wrapper_put_pause.wait().await?;
         }
+        if crate::auth::enable_expired(enable_deadline) {
+            return typed_error(401, crate::auth::ENABLE_EXPIRED);
+        }
         bucket
             .put(&key, body)
             .custom_metadata([("ct_b3".into(), hex(&row.wire_b3))])
@@ -367,6 +374,9 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     let cache = std::rc::Rc::clone(&account_do.verified_fold);
     let committed = account_do
         .in_ownership_transaction(rows, move |page| {
+            if crate::auth::enable_expired(enable_deadline) {
+                return Err(RowsError::Conflict(crate::auth::ENABLE_EXPIRED.into()));
+            }
             let signed_epoch_allowed =
                 if let Some((device, signed_by, epoch, frame_epoch)) = authorization {
                     let fold = verified_fold(&*page, Some(&cache))?;
@@ -410,6 +420,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
 
 fn wrapper_error(error: RowsError) -> Result<Response> {
     match error {
+        RowsError::Conflict(code) if code == crate::auth::ENABLE_EXPIRED => typed_error(401, &code),
         RowsError::Conflict(code)
             if matches!(
                 code.as_str(),

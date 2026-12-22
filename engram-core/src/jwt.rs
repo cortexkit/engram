@@ -102,9 +102,10 @@ pub struct Claims {
 /// tuple is decoded to raw bytes so callers compare against the values
 /// their op carries (locator, BLAKE3(wrapper), genesis hash) directly —
 /// no base64 re-encoding on the hot path.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attestation {
     pub sub: String,
+    pub expires_at_unix_s: u64,
     pub wrapper_locator: [u8; 32],
     pub wrapper_ct_hash: [u8; 32],
     pub genesis_hash: [u8; 32],
@@ -154,6 +155,7 @@ pub fn verify_attestation(
     };
     Ok(Attestation {
         sub: claims.sub,
+        expires_at_unix_s: body["exp"].as_u64().ok_or(JwtError::Malformed)?,
         wrapper_locator: tuple32("wrapper_locator")?,
         wrapper_ct_hash: tuple32("wrapper_ct_hash")?,
         genesis_hash: tuple32("genesis_hash")?,

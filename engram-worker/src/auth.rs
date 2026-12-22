@@ -15,11 +15,21 @@ use worker::*;
 const EXPECTED_ISS: &str = "https://account.cortexkit.io";
 const EXPECTED_AUD: &str = "cortexkit-fed";
 pub const ATTESTATION_HEADER: &str = "x-engram-enable-attestation";
+/// Internal only: the edge sets this after authenticating the attestation as
+/// the sole credential. The account object rechecks expiry during its write transaction.
+pub(crate) const ENABLE_DEADLINE_HEADER: &str = "x-engram-enable-deadline";
+pub(crate) const ENABLE_FORBIDDEN: &str = "engram_enable_attestation_forbidden";
+pub(crate) const ENABLE_EXPIRED: &str = "engram_enable_attestation_expired";
+// Before backup exists a person may choose a ceiling from 1 to 50 GB. An
+// enrolled device must sign a later increase instead of reusing the permission.
+pub(crate) const ENABLE_QUOTA_BYTES: std::ops::RangeInclusive<u64> = 1_000_000_000..=50_000_000_000;
+pub(crate) const QUOTA_OUT_OF_RANGE: &str = "quota_out_of_range";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialProfile {
     AccountJwt,
     WorkerToken,
+    EnableAttestation,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +37,40 @@ pub struct AuthenticatedRequest {
     pub sub: String,
     pub profile: CredentialProfile,
     pub worker: Option<WorkerTokenClaims>,
+    pub attestation: Option<Attestation>,
+}
+
+pub(crate) fn enable_expired(deadline: Option<u64>) -> bool {
+    deadline.is_some_and(|exp| Date::now().as_millis() / 1000 >= exp)
+}
+
+pub(crate) fn enable_deadline(req: &Request) -> Result<Option<u64>> {
+    req.headers()
+        .get(ENABLE_DEADLINE_HEADER)?
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| Error::RustError("invalid internal enable deadline".into()))
+        })
+        .transpose()
+}
+
+pub(crate) async fn verify_enable_only(
+    req: &Request,
+    env: &Env,
+) -> std::result::Result<Option<AuthenticatedRequest>, Result<Response>> {
+    // Authorization, even if malformed, must never fall back to another profile.
+    if req.headers().has("authorization").map_err(Err)? {
+        return Ok(None);
+    }
+    Ok(verify_request_attestation(req, env)
+        .await?
+        .map(|attestation| AuthenticatedRequest {
+            sub: attestation.sub.clone(),
+            profile: CredentialProfile::EnableAttestation,
+            worker: None,
+            attestation: Some(attestation),
+        }))
 }
 
 pub fn is_truthy(value: &str) -> bool {
@@ -336,6 +380,7 @@ pub async fn verify_request_jwt(
             sub: claims.sub.clone(),
             profile: CredentialProfile::WorkerToken,
             worker: Some(claims),
+            attestation: None,
         });
     }
     let now = Date::now().as_millis() / 1000;
@@ -355,6 +400,7 @@ pub async fn verify_request_jwt(
             sub,
             profile: CredentialProfile::AccountJwt,
             worker: None,
+            attestation: None,
         }),
         Err(VerifyFailure::TrustRootUnavailable(why)) => {
             console_error!("JWKS unavailable: {why}");

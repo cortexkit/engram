@@ -14,9 +14,8 @@
 //! the authority, and the account JWT added nothing a stolen login could not
 //! supply. Under a worker token the record must be signed by the token's own
 //! device, so one device's token cannot carry another key's record.
-//! `genesis_create` and `quota_set` stay account-JWT only: enabling backup is
-//! the human bootstrap, before any device token exists. An enrolled device
-//! raises the quota with the signed `QuotaRaise` act instead.
+//! The standalone enable attestation grants only `genesis_create`. An enrolled
+//! device raises the quota with the signed `QuotaRaise` act instead.
 //!
 //! A signed act is verified, applied and appended in ONE storage transaction:
 //! the record's parent must be the current head and its seq the next one, the
@@ -31,6 +30,9 @@ use engram_core::control::{ChainError, LifecycleAct, RecordBody, RosterState};
 use rows_sql::{AccountRows, Effect, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, Response, Result};
+
+#[path = "lifecycle_routes/enable_genesis.rs"]
+mod enable_genesis;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -138,6 +140,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let Some(account_id) = account_id else {
         return Some(typed_error(400, "bad_account_id"));
     };
+    let enable_deadline = match crate::auth::enable_deadline(req) {
+        Ok(deadline) => deadline,
+        Err(error) => return Some(Err(error)),
+    };
+    if enable_deadline.is_some() && !matches!(&request, LifecycleRequest::GenesisCreate { .. }) {
+        return Some(typed_error(403, crate::auth::ENABLE_FORBIDDEN));
+    }
     if let LifecycleRequest::SignedAct { record } = request {
         let body = engram_core::control::record_from_bytes(&record).map(|record| record.body);
         let is_delete = matches!(
@@ -224,24 +233,19 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let LifecycleRequest::GenesisCreate { control_record, .. } = &request {
         if let Err(code) = genesis_attestation_binding(
             attestation.as_ref(),
-            crate::auth::attestation_enforced(&account_do.env),
+            enable_deadline.is_some() || crate::auth::attestation_enforced(&account_do.env),
             account_id,
             control_record,
         ) {
             return Some(typed_error(403, code));
         }
-        if crate::credit::enabled(&account_do.env) {
-            let account = crate::metering::account_ulid(account_id);
-            match crate::credit::read(&account_do.env, &account).await {
-                Ok(credit) if credit.exhausted() => return Some(credit.refusal()),
-                Ok(_) => {}
-                Err(crate::credit::ReadError::AccountDeleted) => {
-                    return Some(typed_error(403, "account_deleted"));
-                }
-                Err(crate::credit::ReadError::Unavailable) => {
-                    return Some(typed_error(503, "unavailable"))
-                }
-            }
+        if let Some(deadline) = enable_deadline {
+            return Some(
+                enable_genesis::apply(rows, account_do, account_id, request, deadline).await,
+            );
+        }
+        if let Some(response) = genesis_credit_denial(&account_do.env, account_id).await {
+            return Some(response);
         }
     }
     let bindings = match &request {
@@ -265,6 +269,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     })
 }
 
+async fn genesis_credit_denial(
+    env: &worker::Env,
+    account_id: [u8; 16],
+) -> Option<Result<Response>> {
+    if !crate::credit::enabled(env) {
+        return None;
+    }
+    let account = crate::metering::account_ulid(account_id);
+    match crate::credit::read(env, &account).await {
+        Ok(credit) if credit.exhausted() => Some(credit.refusal()),
+        Ok(_) => None,
+        Err(crate::credit::ReadError::AccountDeleted) => Some(typed_error(403, "account_deleted")),
+        Err(crate::credit::ReadError::Unavailable) => Some(typed_error(503, "unavailable")),
+    }
+}
+
 /// Set readiness when a new account is initialized, separately from ordinary
 /// register updates so a stale legacy register value can never clear it.
 async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
@@ -275,16 +295,23 @@ async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
 ) -> std::result::Result<(), RowsError> {
     account_do
         .in_ownership_transaction(rows, move |write_rows| {
-            write_rows.apply(&effects)?;
-            write_rows.replace_roster_bindings(&bindings)?;
-            crate::v3::store::prepare_genesis_claim_schema(write_rows)?;
-            write_rows
-                .counting()
-                .exec_direct("UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])
-                .map_err(RowsError::Storage)?;
-            Ok(())
+            commit_genesis(write_rows, &effects, &bindings)
         })
         .await
+}
+
+fn commit_genesis<B: rows_sql::SqlBackend>(
+    rows: &mut rows_sql::SqlRows<B>,
+    effects: &[Effect],
+    bindings: &[rows_sql::RosterKeyBinding],
+) -> rows_sql::R<()> {
+    rows.apply(effects)?;
+    rows.replace_roster_bindings(bindings)?;
+    crate::v3::store::prepare_genesis_claim_schema(rows)?;
+    rows.counting()
+        .exec_direct("UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])
+        .map_err(RowsError::Storage)?;
+    Ok(())
 }
 
 /// Render a refusal as `{"code": ...}`: 403 when the credential or signer is
@@ -1355,6 +1382,7 @@ mod attestation_tests {
         );
         let attestation = || Attestation {
             sub: super::hex(&[2; 16]),
+            expires_at_unix_s: 301,
             wrapper_locator: [7; 32],
             wrapper_ct_hash: [8; 32],
             genesis_hash: record_hash(&record),

@@ -544,6 +544,7 @@ fn valid_attestation_verifies_with_decoded_tuple() {
         att,
         Attestation {
             sub: "01SAMPLEACCOUNTID0000000000".into(),
+            expires_at_unix_s: 1_700_000_300,
             // Documented tuple: 32 bytes of 0x01 / 0x02 / 0x03.
             wrapper_locator: [0x01; 32],
             wrapper_ct_hash: [0x02; 32],
