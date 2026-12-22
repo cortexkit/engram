@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -21,6 +22,9 @@ BINARY = "ck-engram"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+# The database below the module's data folder that nothing can rebuild. The
+# installer copies it before an upgrade, so that an undo can put it back.
+STORE = "store.db"
 # The documentation site needs the page that matches the installed version.
 PAGE = "module-engram.md"
 
@@ -65,6 +69,15 @@ def archive_member(archive, target):
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
             raise ValueError(f"{Path(archive.filename).name}: {expected} must be a regular executable")
     return entries[0]
+
+
+def extract_program(archive, target, folder):
+    member = archive_member(archive, target)
+    executable = Path(folder) / f"ckdev-{member.filename.removeprefix('ck-')}"
+    with archive.open(member) as source, executable.open("xb") as destination:
+        shutil.copyfileobj(source, destination)
+    executable.chmod(0o755)
+    return executable
 
 
 def reported_commit(revision):
@@ -207,10 +220,7 @@ def verify_target(args):
         for name in (member.filename, NOTICES):
             check_no_build_paths(name, archive.read(name))
         check_no_home_folder(member.filename, archive.read(member))
-        executable = Path(scratch) / f"ckdev-{member.filename.removeprefix('ck-')}"
-        with archive.open(member) as source, executable.open("xb") as destination:
-            shutil.copyfileobj(source, destination)
-        executable.chmod(0o755)
+        executable = extract_program(archive, args.target, scratch)
         if args.target.startswith("linux-"):
             subprocess.run(["bash", str(ROOT / "scripts/check-release-binaries.sh"), str(executable)], check=True)
         elif args.target.startswith("windows-"):
@@ -233,6 +243,26 @@ def core_floor(dry_run):
     if not re.fullmatch(TRIPLET, floor):
         raise ValueError("ENGRAM_REQUIRES_CORE must be set to the confirmed MAJOR.MINOR.PATCH floor before publishing")
     return floor
+
+
+def own_target():
+    """The target whose program this computer can run."""
+    system = platform.system().lower()
+    machine = {"aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower(), platform.machine())
+    return f"{system}-{machine}"
+
+
+def store_schema(directory, targets):
+    """Ask the program for its newest store schema, so the number can't be forgotten here."""
+    target = own_target()
+    if target not in targets:
+        raise ValueError(f"assembling needs the {target} archive: its program names the store's schema number")
+    with ZipFile(archive_path(directory, target)) as archive, tempfile.TemporaryDirectory() as scratch:
+        manifest = json.loads(run_program(extract_program(archive, target, scratch), "--manifest"))
+    schema = str((manifest.get("provenance") or {}).get("store_schema_version", ""))
+    if not re.fullmatch(r"[1-9][0-9]*", schema):
+        raise ValueError(f"--manifest names no store schema number: {schema!r}")
+    return int(schema)
 
 
 def assemble(args):
@@ -259,7 +289,10 @@ def assemble(args):
         shutil.copyfile(sidecar, args.output / sidecar.name)
     attach_page(args.page, args.output)
 
-    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": reported_commit(args.revision)}}}
+    manifest: dict[str, object] = {
+        "binaries": {BINARY: {"reports": reported_commit(args.revision)}},
+        "stores": {STORE: store_schema(args.directory, targets)},
+    }
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

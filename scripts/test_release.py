@@ -44,11 +44,12 @@ def executable(path, script):
     path.chmod(0o755)
 
 
-def program(path, revision, version=VERSION, mark="", manifest_revision=None):
+def program(path, revision, version=VERSION, mark="", manifest_revision=None, store_schema="83"):
     """Write a stand-in for ck-engram that reports this version and commit."""
     provenance = {"build_git_sha": manifest_revision or revision}
     if mark:
         provenance = {"build_git_sha_absence_reason": "declined_dirty"}
+    provenance["store_schema_version"] = store_schema
     executable(path, f"""case "$1" in
   --version) echo 'ck-engram {version} ({revision[:12]}{mark})' ;;
   --manifest) echo '{json.dumps({"module": "engram", "provenance": provenance})}' ;;
@@ -329,7 +330,7 @@ class ArchiveTest(ScratchRepository):
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.output / "release-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest, {"binaries": {"ck-engram": {"reports": self.revision[:12]}},
-                                    "requires_core": "0.25.0"})
+                                    "requires_core": "0.25.0", "stores": {"store.db": 83}})
         # The installer refuses a program whose --version lacks this text.
         version = subprocess.check_output([self.program, "--version"], text=True)
         self.assertIn(manifest["binaries"]["ck-engram"]["reports"], version)
@@ -358,6 +359,22 @@ class ArchiveTest(ScratchRepository):
         result = self.assemble("--dry-run", *without)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("REHEARSAL: built without windows-arm64", result.stdout)
+
+    def test_a_release_whose_store_schema_is_unknown_is_refused(self):
+        # Without the number the installer makes no copy of the store, and an
+        # undone upgrade would leave a store that the old program can't open.
+        own = assets.own_target()
+        for schema in (None, "", "0", "83-dirty"):
+            with self.subTest(schema=schema):
+                program(self.program, self.revision, store_schema=schema)
+                self.pack_all()
+                self.assertRefused(self.assemble(ENGRAM_REQUIRES_CORE="0.25.0"), "names no store schema number")
+                shutil.rmtree(self.built)
+        program(self.program, self.revision)
+        self.pack_all()
+        self.archive(own).unlink()
+        self.archive(own).with_suffix(".zip.sha256").unlink()
+        self.assertRefused(self.assemble("--dry-run", "--without", own), f"assembling needs the {own} archive")
 
     def test_a_changed_byte_is_refused(self):
         self.pack_all()
