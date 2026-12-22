@@ -144,7 +144,7 @@ async fn cut_failed_before_any_object_aborts_twice_without_hub() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn peer_runtimes_not_ready_retries_same_upload() {
     let (_dir, _, state) = setup();
     let store = state.store.as_ref().unwrap();
@@ -166,6 +166,7 @@ async fn peer_runtimes_not_ready_retries_same_upload() {
     assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
     assert!(access.objects.published_names().is_empty());
 
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert!(driver
         .uploads(store, &access, &state.hub_cuts)
         .await
@@ -177,6 +178,99 @@ async fn peer_runtimes_not_ready_retries_same_upload() {
         .unwrap()
         .failure_detail
         .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_upload_backs_off_without_delaying_another_cut() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    let mut driver = Driver::default();
+    let block = || *access.key_error.lock().unwrap() = Some(hub_keys::PeerKeyError::NotReady);
+    let attempts = || access.key_calls.load(std::sync::atomic::Ordering::Relaxed);
+    let blocked = [append(store, A, b"abc")];
+    seal(&state, ID, &blocked).unwrap();
+    block();
+    driver
+        .uploads(store, &access, &state.hub_cuts)
+        .await
+        .unwrap();
+    assert_eq!(attempts(), 1);
+
+    let other = [0x55; 16];
+    seal(
+        &state,
+        other,
+        &[append_to(store, [0x56; 16], A, b"another agent")],
+    )
+    .unwrap();
+    driver
+        .uploads(store, &access, &state.hub_cuts)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&state, "cut.status", other).unwrap()["state"],
+        "sealed"
+    );
+    assert_eq!(call(&state, "cut.status", ID).unwrap()["state"], "pending");
+    assert_eq!(attempts(), 2, "the blocked cut must wait for its own delay");
+
+    for seconds in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+        block();
+        let before = attempts();
+        tokio::time::advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
+        driver
+            .uploads(store, &access, &state.hub_cuts)
+            .await
+            .unwrap();
+        assert_eq!(attempts(), before, "retried before {seconds} seconds");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        driver
+            .uploads(store, &access, &state.hub_cuts)
+            .await
+            .unwrap();
+        assert_eq!(
+            attempts(),
+            before + 1,
+            "did not retry after {seconds} seconds"
+        );
+    }
+
+    // Asking for the same move again does not wait for the delay.
+    assert_eq!(seal(&state, ID, &blocked).unwrap()["state"], "pending");
+    driver
+        .uploads(store, &access, &state.hub_cuts)
+        .await
+        .unwrap();
+    assert_eq!(call(&state, "cut.status", ID).unwrap()["state"], "sealed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborting_a_waiting_upload_frees_the_agent_for_a_new_move_at_once() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    let mut driver = Driver::default();
+    let items = [append(store, A, b"abc")];
+    seal(&state, ID, &items).unwrap();
+    *access.key_error.lock().unwrap() = Some(hub_keys::PeerKeyError::NotReady);
+    driver
+        .uploads(store, &access, &state.hub_cuts)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        call(&state, "cut.abort", ID).unwrap(),
+        json!({"outcome":"aborted","reservationDropped":true})
+    );
+    assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
+    let next = [0x55; 16];
+    seal(&state, next, &items).unwrap();
+    driver
+        .uploads(store, &access, &state.hub_cuts)
+        .await
+        .unwrap();
+    assert_eq!(call(&state, "cut.status", next).unwrap()["state"], "sealed");
 }
 
 #[tokio::test]

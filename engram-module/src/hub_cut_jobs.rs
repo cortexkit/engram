@@ -49,6 +49,7 @@ pub(crate) mod source;
 #[cfg(test)]
 pub(crate) use handoff::pass as test_handoff_pass;
 pub(crate) mod takeover;
+mod upload_retry;
 
 #[derive(Default)]
 pub(crate) struct Runtime {
@@ -59,6 +60,7 @@ pub(crate) struct Runtime {
     uploading: Mutex<Option<[u8; 16]>>,
     pub(crate) deletes_outstanding: AtomicU64,
     upload_wake: Notify,
+    upload_retries: Mutex<upload_retry::UploadRetries>,
     delete_wake: Notify,
     handoff_wake: Notify,
     takeover_wake: Notify,
@@ -80,6 +82,13 @@ impl Runtime {
     }
 
     pub(crate) fn wake_uploads(&self) {
+        self.upload_wake.notify_one();
+    }
+
+    /// Someone asked for this move again: attempt its upload without waiting
+    /// out the delay an earlier interruption set.
+    pub(crate) fn retry_upload_now(&self, id: [u8; 16]) {
+        self.upload_retries.lock().unwrap().retry_now(id);
         self.upload_wake.notify_one();
     }
 
@@ -810,7 +819,12 @@ impl Driver {
             runtime.delete_wake.notify_one();
         }
         self.retrying.clear();
-        let pending = store.pending_hub_source_cuts()?;
+        let mut pending = store.pending_hub_source_cuts()?;
+        {
+            let mut retries = runtime.upload_retries.lock().unwrap();
+            retries.begin_pass(&pending.iter().map(|source| source.row.cut_id).collect());
+            pending.retain(|source| retries.due(source.row.cut_id));
+        }
         let had_work = retrying_write || !pending.is_empty();
         for source in pending {
             let id = source.row.cut_id;
@@ -830,6 +844,7 @@ impl Driver {
                 Err(UploadStop::Retry { step, cause }) => {
                     log_upload_stop(id, "retrying", step, "unavailable", cause);
                     self.retrying.insert(id, step);
+                    runtime.upload_retries.lock().unwrap().defer(id);
                 }
                 _ => {}
             }
@@ -885,7 +900,13 @@ async fn run_uploads(state: &Arc<EngramState>, store: &EngramStore) {
                 true
             }
         };
-        wait_for_work(&state.hub_cuts.upload_wake, had_work).await;
+        let poll = if had_work { ACTIVE_POLL } else { IDLE_POLL };
+        let retry = state.hub_cuts.upload_retries.lock().unwrap().until_next();
+        wait_at_most(
+            &state.hub_cuts.upload_wake,
+            retry.map_or(poll, |retry| retry.min(poll)),
+        )
+        .await;
     }
 }
 
@@ -931,10 +952,13 @@ async fn run_delete_passes<F: std::future::Future<Output = Result<bool, DeleteEr
 }
 
 async fn wait_for_work(wake: &Notify, had_work: bool) {
-    let safety_poll = if had_work { ACTIVE_POLL } else { IDLE_POLL };
+    wait_at_most(wake, if had_work { ACTIVE_POLL } else { IDLE_POLL }).await;
+}
+
+async fn wait_at_most(wake: &Notify, poll: Duration) {
     tokio::select! {
         () = wake.notified() => {},
-        () = tokio::time::sleep(safety_poll) => {},
+        () = tokio::time::sleep(poll) => {},
     }
 }
 

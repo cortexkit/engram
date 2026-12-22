@@ -309,6 +309,10 @@ fn seal(
         .replay_session_seal(id, &items, Some(receiver))
         .map_err(storage)?
     {
+        if matches!(&sealed.outcome, CutOutcome::Row(row) if row.state == engram_store::CutState::Pending)
+        {
+            state.hub_cuts.retry_upload_now(id);
+        }
         return seal_reply(store, sealed);
     }
     let author = own_box_id()?;
