@@ -286,7 +286,7 @@ fn a_lost_commit_reply_keeps_every_object_until_the_cloud_confirms() {
         let commit = request
             .json_body
             .as_ref()
-            .is_some_and(|body| body["request"]["operation"] == "v3.commit");
+            .is_some_and(|body| body["request"]["op"] == "v3.commit");
         if commit && !down {
             down = true;
             return Some(ProxyFault::DropResponse);
