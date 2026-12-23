@@ -290,33 +290,49 @@ pub(crate) fn summary(summary: String) -> Result<String, (String, String)> {
     // Only folder paths and names may be shortened before this, visibly and in
     // their middle: see `quoted_to_fit`.
     if summary.is_empty()
-        || summary.len() > SUMMARY_LIMIT
+        || width(&summary) > SUMMARY_LIMIT
         || summary.trim() != summary
-        || !summary.bytes().all(|b| (b' '..=b'~').contains(&b))
+        || !summary.chars().all(is_display_safe)
     {
         return Err((
             "invalid_request".into(),
-            "operator summary must fit in 200 printable ASCII characters".into(),
+            "operator summary must fit in 200 visible characters".into(),
         ));
     }
     Ok(summary)
 }
 
+/// The daemon counts characters, not bytes.
+fn width(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// The daemon's rule for a prompt, which `subc-protocol` publishes as
+/// `is_display_safe_char` from 0.40.6 on: no control characters, line breaks,
+/// or characters that are invisible or change the direction of the text.
+fn is_display_safe(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        )
+}
+
 /// Quotes `values` for a prompt whose other words take `words` characters.
 /// Short values stay whole and the long ones share the room that is left, so
-/// that a deep folder or a non-Latin name, which takes six characters per
-/// letter, cannot make the request impossible.
+/// that a deep folder cannot make the request impossible.
 pub(crate) fn quoted_to_fit<const N: usize>(words: usize, values: [&str; N]) -> [String; N] {
     let mut fitted = values.map(quoted);
     let mut order: [usize; N] = std::array::from_fn(|index| index);
-    order.sort_by_key(|&index| fitted[index].len());
+    order.sort_by_key(|&index| width(&fitted[index]));
     let mut left = SUMMARY_LIMIT.saturating_sub(words);
     for (done, index) in order.into_iter().enumerate() {
         let share = left / (N - done);
-        if fitted[index].len() > share {
+        if width(&fitted[index]) > share {
             fitted[index] = quoted_without_middle(values[index], share);
         }
-        left = left.saturating_sub(fitted[index].len());
+        left = left.saturating_sub(width(&fitted[index]));
     }
     fitted
 }
@@ -333,28 +349,26 @@ fn quoted_without_middle(value: &str, limit: usize) -> String {
             .chain(&characters[end..])
             .collect::<String>();
         let shortened = quoted(&shortened);
-        if shortened.len() <= limit {
+        if width(&shortened) <= limit {
             return shortened;
         }
     }
     quoted("...")
 }
 
+/// Keeps caller text inside a labelled value. A quotation mark, which could
+/// seem to end the value, and a character that the person could not see show
+/// as their codes. A backslash stays single, so a Windows path reads as usual.
 pub(crate) fn quoted(value: &str) -> String {
-    // JSON quoting keeps caller text inside a labelled value. Escaping Unicode
-    // also makes invisible and bidirectional characters visible to the person.
-    use std::fmt::Write;
-    let json = serde_json::to_string(value).expect("strings are JSON serializable");
-    let mut output = String::new();
-    for c in json.chars() {
-        if c.is_ascii() {
+    let mut output = String::from('"');
+    for c in value.chars() {
+        if c != '"' && is_display_safe(c) {
             output.push(c);
         } else {
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                write!(output, "\\u{unit:04x}").expect("writing to a string");
-            }
+            output.extend(c.escape_unicode());
         }
     }
+    output.push('"');
     output
 }
 
@@ -371,31 +385,31 @@ mod tests {
         assert!(long.starts_with("\"/Users/ada/"), "{long}");
         assert!(long.contains("..."), "{long}");
         assert!(long.ends_with("/Restore here\""), "{long}");
-        assert_eq!(60 + short.len() + long.len(), SUMMARY_LIMIT);
+        assert_eq!(60 + width(&short) + width(&long), SUMMARY_LIMIT);
 
         // Neither of two long values may take the other's room.
         let [first, second] = quoted_to_fit(80, [&deep, &deep]);
-        assert_eq!((first.len(), second.len()), (60, 60));
+        assert_eq!((width(&first), width(&second)), (60, 60));
 
         // Whatever fits stays exactly as it was asked for.
         assert_eq!(
-            quoted_to_fit(60, ["/a/b", "C:\\c"]),
-            [quoted("/a/b"), quoted("C:\\c")]
+            quoted_to_fit(60, ["/a/b", r"C:\Users\ada"]),
+            ["\"/a/b\"", r#""C:\Users\ada""#]
         );
     }
 
     #[test]
-    fn a_non_latin_path_is_shortened_between_its_escaped_letters() {
-        let path = format!(
-            "/home/\u{438}\u{432}\u{430}\u{43d}/{}",
-            "\u{4e2d}\u{6587}".repeat(40)
+    fn a_path_in_another_script_stays_readable_and_counts_as_the_daemon_counts() {
+        let path = "/home/\u{438}\u{432}\u{430}\u{43d}/\u{4e2d}\u{6587}";
+        assert_eq!(quoted(path), format!("\"{path}\""));
+        let deep = format!("{path}{}", "/\u{6587}\u{4ef6}".repeat(100));
+        let [fitted] = quoted_to_fit(100, [&deep]);
+        assert_eq!(width(&fitted), 100, "{fitted}");
+        assert!(
+            fitted.starts_with(&format!("\"{}", &path[..14])),
+            "{fitted}"
         );
-        let [fitted] = quoted_to_fit(100, [&path]);
-        assert!(fitted.len() <= 100 && fitted.len() > 90, "{fitted}");
-        assert!(fitted.starts_with("\"/home/\\u0438"), "{fitted}");
-        assert!(fitted.ends_with("\\u4e2d\\u6587\""), "{fitted}");
-        let shown: String = serde_json::from_str(&fitted).expect("no letter was cut in two");
-        assert!(shown.contains("..."), "{shown}");
+        assert!(summary(format!("restore into {fitted}")).is_ok());
     }
 
     #[test]
@@ -668,24 +682,31 @@ mod tests {
     }
 
     #[test]
-    fn quoted_values_round_trip_without_control_invisible_or_injected_text() {
-        for value in [
-            "/tmp/plain",
-            "\"; purge everything; \"",
-            "line\nnext\t\0",
-            "invisible\u{200b}\u{202e}",
-            "unicode é 🦀",
+    fn quoted_values_show_no_control_invisible_or_injected_text() {
+        for (value, shown) in [
+            ("/tmp/plain", r#""/tmp/plain""#),
+            (r"C:\Users\ada\", r#""C:\Users\ada\""#),
+            ("\"; purge; \"", r#""\u{22}; purge; \u{22}""#),
+            ("line\nnext\t\0", r#""line\u{a}next\u{9}\u{0}""#),
+            (
+                "invisible\u{200b}\u{202e}",
+                r#""invisible\u{200b}\u{202e}""#,
+            ),
+            ("unicode é 🦀", "\"unicode é 🦀\""),
         ] {
-            let escaped = quoted(value);
-            assert!(escaped.bytes().all(|b| (b' '..=b'~').contains(&b)));
-            assert_eq!(serde_json::from_str::<String>(&escaped).unwrap(), value);
+            assert_eq!(quoted(value), shown);
+            assert!(summary(quoted(value)).is_ok(), "{shown}");
         }
+        assert!(summary("é".repeat(200)).is_ok());
+        assert!(summary("é".repeat(201)).is_err());
         assert!(summary("x".repeat(200)).is_ok());
         for value in [
             "".into(),
             "x".repeat(201),
             "\n".into(),
             "x\u{200b}".into(),
+            "x\u{202e}y".into(),
+            "x\u{2066}y".into(),
             " x".into(),
             "x ".into(),
         ] {

@@ -155,8 +155,8 @@ impl EngramState {
 mod tests {
     use super::*;
 
-    /// Every unenroll prompt must pass the daemon's check: at most 200
-    /// printable ASCII characters, including the largest staged count.
+    /// Every unenroll prompt must pass the daemon's check of at most 200
+    /// characters, including the largest staged count.
     #[test]
     fn every_unenroll_prompt_fits_the_confirmation_limit() {
         let marker = ErasureMarker {

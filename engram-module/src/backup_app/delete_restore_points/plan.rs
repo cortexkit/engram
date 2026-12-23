@@ -241,7 +241,7 @@ impl Plan {
             .then(crate::enrollment::device_name::system_name)
             .flatten()
             .map(|name| crate::operator_confirm::quoted(&name))
-            .filter(|name| name.len() <= 38);
+            .filter(|name| name.chars().count() <= 38);
         let who = local.map_or_else(|| device.clone(), |name| format!("{name} ({device})"));
         let date = |ms| {
             i64::try_from(ms)
