@@ -1134,6 +1134,62 @@ pub(crate) fn control_flags() -> Flags {
     Flags::new(false, Priority::Passive, false)
 }
 
+/// The operations a paired CortexKit app may call, each with the title and
+/// description that Connected Devices shows where a person switches off what
+/// an app may do. It takes at most 60 and 120 characters.
+const PAIRED_APP_OPERATIONS: [(&str, &str, &str); 10] = [
+    (
+        capture::project::OPERATION,
+        "Back up a project folder",
+        "Back up one project's files on this computer now.",
+    ),
+    (
+        project_files::PREVIEW,
+        "See what bringing project files would change",
+        "Compare a project's files here with those from another of your computers.",
+    ),
+    (
+        project_files::BRING,
+        "Bring project files",
+        "Copy a project's files from another computer's backup into its folder here.",
+    ),
+    (
+        project_files::SOURCES,
+        "See which computers have a project's files",
+        "List your computers that backed up a project, and when.",
+    ),
+    (
+        BACKUP_COMPUTERS_OP,
+        "See your backed-up computers",
+        "List the computers in your backup account and their newest backups.",
+    ),
+    (
+        BACKUP_OVERVIEW_OP,
+        "See backup status",
+        "Show whether backup is on, the newest backup and the storage used.",
+    ),
+    (
+        backup_app::watch::WATCH,
+        "Follow backup status",
+        "Keep the backup status up to date while its page is open.",
+    ),
+    (
+        backup_enable::ENABLE,
+        "Turn on backup",
+        "Start cloud backup for this computer. You confirm it's you first.",
+    ),
+    (
+        backup_enable::CANCEL,
+        "Cancel turning on backup",
+        "Stop setting up cloud backup before it has finished.",
+    ),
+    (
+        backup_enable::JOIN,
+        "Use another computer's backups",
+        "Ask one of your computers to let this one use the same backup account.",
+    ),
+];
+
 /// The module's capability manifest: a ManagementSurface exposing the
 /// backup ops. Project-scoped identity (backups are per-project catalog
 /// entries; `engram-catalog.json` descriptors are read per project root).
@@ -1158,23 +1214,15 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     .hosts_third_party_code(false)
     .provider_declarations(Some(std::collections::BTreeMap::from([(
         "callosum".into(),
-        json!({"version": 1, "phone_operations": [{
-            "surface": "management",
-            "name": capture::project::OPERATION,
-            "audience": ["app"],
-            "title": "Back up project folder",
-            "description": "Back up this project's folders on this computer now.",
-         },
-         {"surface":"management", "name":project_files::PREVIEW, "audience":["app"]},
-         {"surface":"management", "name":project_files::BRING, "audience":["app"], "title":"Bring project files"},
-         {"surface":"management", "name":project_files::SOURCES, "audience":["app"]},
-          {"surface":"management", "name":BACKUP_COMPUTERS_OP, "audience":["app"]},
-          {"surface":"management", "name":BACKUP_OVERVIEW_OP, "audience":["app"]},
-          {"surface":"management", "name":backup_app::watch::WATCH, "audience":["app"]},
-          {"surface":"management", "name":backup_enable::ENABLE, "audience":["app"]},
-          {"surface":"management", "name":backup_enable::CANCEL, "audience":["app"]},
-          {"surface":"management", "name":backup_enable::JOIN, "audience":["app"]}
-         ]}).as_object().expect("static Callosum declaration is an object").clone(),
+        json!({"version": 1, "phone_operations": PAIRED_APP_OPERATIONS.map(
+            |(name, title, description)| json!({
+                "surface": "management",
+                "name": name,
+                "audience": ["app"],
+                "title": title,
+                "description": description,
+            }),
+        )}).as_object().expect("static Callosum declaration is an object").clone(),
       ), (
           "claustrum".into(),
           json!({"v":1,"grants":[

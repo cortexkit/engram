@@ -78,29 +78,37 @@ fn manifest_declares_module_and_display_names() {
 fn manifest_limits_paired_apps_to_projects_computers_and_backup_setup() {
     let wire = serde_json::to_value(manifest("engram")).unwrap();
     assert_eq!(wire["hosts_third_party_code"], false);
+    let callosum = &wire["provider_declarations"]["callosum"];
+    assert_eq!(callosum["version"], 1);
+    let operations = callosum["phone_operations"].as_array().unwrap();
     assert_eq!(
-        wire["provider_declarations"]["callosum"],
-        json!({
-            "version": 1,
-            "phone_operations": [{
-                "surface": "management",
-                "name": "backup.project_run",
-                "audience": ["app"],
-                "title": "Back up project folder",
-                "description": "Back up this project's folders on this computer now.",
-            },
-                {"surface":"management", "name":"project_files.preview", "audience":["app"]},
-                {"surface":"management", "name":"project_files.bring", "audience":["app"], "title":"Bring project files"},
-                {"surface":"management", "name":"project_files.sources", "audience":["app"]},
-                {"surface":"management", "name":"backup.computers", "audience":["app"]},
-                {"surface":"management", "name":"backup.overview", "audience":["app"]},
-                {"surface":"management", "name":"backup.overview_watch", "audience":["app"]},
-                {"surface":"management", "name":"engram.backup_enable", "audience":["app"]},
-                 {"surface":"management", "name":"engram.backup_enable_cancel", "audience":["app"]},
-                 {"surface":"management", "name":"engram.backup_join", "audience":["app"]}
-            ],
-        })
+        operations
+            .iter()
+            .map(|operation| operation["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "backup.project_run",
+            "project_files.preview",
+            "project_files.bring",
+            "project_files.sources",
+            "backup.computers",
+            "backup.overview",
+            "backup.overview_watch",
+            "engram.backup_enable",
+            "engram.backup_enable_cancel",
+            "engram.backup_join",
+        ]
     );
+    for operation in operations {
+        assert_eq!(operation["surface"], "management", "{operation}");
+        assert_eq!(operation["audience"], json!(["app"]), "{operation}");
+        // A person reads both on the page of a paired device, which refuses
+        // longer texts.
+        for (text, most) in [("title", 60), ("description", 120)] {
+            let length = operation[text].as_str().unwrap().chars().count();
+            assert!((1..=most).contains(&length), "{text}: {operation}");
+        }
+    }
     assert_eq!(
         wire["provider_declarations"]["claustrum"],
         json!({"v":1,"grants":[
