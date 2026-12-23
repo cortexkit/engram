@@ -15,6 +15,8 @@ engram/
 ├── engram-store/src/         local SQLite store: lib.rs (MIGRATIONS + EngramStore), retention.rs
 ├── engram-module/            ck-engram daemon
 │   ├── src/main.rs           subc frame loop, manifest, management ops, scheduler, health
+│   ├── src/logging.rs        starts the log; the rules for log texts and fields
+│   ├── doctor-manifest.json  generated list of what `ck doctor --issue` may publish of the log
 │   ├── src/cloud.rs          cloud HTTP client and publish driver
 │   ├── src/session/          session writer, lease driver, renewal, read cache
 │   ├── src/session_door.rs   participant streams; cut_ops.rs and hub_cut_jobs/ move agents
@@ -64,6 +66,14 @@ checks a worker runs and which the head runs after merge.
   `engram-module/src/main.rs` and register it in `manifest()`. A destructive or
   secret-bearing op also gets an effect summary in `approval.rs` so it asks for
   operator confirmation.
+- **A log line**: use `tracing` in every crate. The text is one plain sentence
+  without a value in it; values go into fields. A field name that
+  `cortexkit-doctor` knows (`code`, `elapsed_ms`, `n_pages`, `path`,
+  `generation_ref`, …) is published by `ck doctor --issue`, so error texts and
+  names go into `error` or `detail`, which it doesn't publish. Then run
+  `scripts/check-doctor-manifest.sh --write`. Give a line that can repeat for as
+  long as a fault lasts an `engram_store::LogLimit`. Clippy refuses `println!`
+  and `eprintln!` outside tests, examples and the command line.
 - **A method on the session door**: add it to `METHODS` and dispatch in
   `session_door.rs`, and keep its refusals in the door’s published set.
 - **A cloud read**: shared account services use `AccountRows` in

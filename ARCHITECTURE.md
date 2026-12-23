@@ -150,6 +150,13 @@ Worker.
   fault switches and row counters also require `TEST_ROW_COUNTERS`; the test
   clock requires `TEST_CLOCK`. Setting the clock binding alone cannot enable a
   request time override.
+- **A log text never holds a value.** All crates log through `tracing`, and the
+  daemon writes the events with `cortexkit-log`, to one file a day in `logs` in
+  its data folder. Stderr keeps only the command line, what happens before the
+  log is open, and the error that ends the process. `ck doctor --issue` publishes
+  the texts and the harmless fields listed in the generated
+  `engram-module/doctor-manifest.json`, so a value inside a text would either
+  hide the line or leak. `logging.rs` has the rules for field names.
 - **Destructive management ops need the person.** Purge, unenroll, retention
    and quota changes, release of retired entry floors, revoke, recovery and its
    confirmation, enrollment approval and completion, export, restore
@@ -825,6 +832,7 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | Local store, migrations, session retention | `engram-store/src/lib.rs`, `retention.rs` |
 | Daemon, management ops, scheduler, health | module `main.rs`, `config.rs`, `signals.rs` |
 | Fleet discovery, repos, object-cap skips | module `fleet.rs`, `repos.rs`, `repo_budget.rs` |
+| Log, doctor checks, public report manifest | module `logging.rs`, `doctor/`, `doctor-manifest.json`; store `log_limit.rs` |
 | Operator confirmation | module `operator_confirm.rs`, `approval.rs` |
 | Cloud client, publish driver | module `cloud.rs` |
 | Session writer, lease driver, door, cuts | module `session/`, `session_door.rs`, `cut_ops.rs` |

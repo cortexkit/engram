@@ -186,7 +186,18 @@ Backup and Restore keeps its data in one folder by default:
 - macOS and Linux: `~/.local/share/cortexkit/engram`, or `$XDG_DATA_HOME/cortexkit/engram` if you set it
 - Windows: `%LOCALAPPDATA%\cortexkit\engram`
 
-The folder holds the local database (`store.db`), the setup file (`keystore.json`) and the `archives` folder for Fonso archive files. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
+The folder holds the local database (`store.db`), the setup file (`keystore.json`), the `archives` folder for Fonso archive files and the `logs` folder. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
+
+### The log
+
+Backup and Restore writes down what it does and what goes wrong: when it starts, each backup and its result, uploads, restores, moves, deletions and changed settings. There is one file for each day, in the `logs` folder inside the data folder:
+
+- macOS and Linux: `~/.local/share/cortexkit/engram/logs`, or `$XDG_DATA_HOME/cortexkit/engram/logs` if you set it
+- Windows: `%LOCALAPPDATA%\cortexkit\engram\logs`
+
+A file is deleted once it is two weeks old. The log stays on this computer: it is not backed up, and only you can read it. It can name your files, folders and projects. It never contains keys, recovery words, passwords or sign-in tokens.
+
+To read it, see [Read the log](#read-the-log).
 
 ### Retention
 
@@ -239,6 +250,14 @@ Backup and Restore has no `ck` commands of its own.
 ## Troubleshooting
 
 `ck doctor` checks that its program is installed and that it runs healthy. For detail, run `ck health engram --verbose`.
+
+### Read the log
+
+Run `ck module logs engram` to see what Backup and Restore did and why something failed. You can also open the files in the [`logs` folder](#the-log) with any text editor. Their names contain the day, in UTC.
+
+If you report a problem with `ck doctor --issue`, the report is public, so it takes only part of the log. It keeps our own fixed sentences and harmless values such as error codes, sizes and durations. Error texts and the names of files, folders, projects and computers stay out. Paths, sessions and other IDs are replaced by random stand-ins. You see the whole report before it is sent.
+
+### What the health summary means
 
 The health summary is one line. It may show these sentences:
 

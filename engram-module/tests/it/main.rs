@@ -10,6 +10,7 @@ mod launch_nonce_e2e;
 mod launch_nonce_source_scan;
 #[cfg(windows)]
 mod launch_nonce_windows;
+mod module_log;
 mod operator_confirm_e2e;
 #[cfg(unix)]
 mod project_files;
