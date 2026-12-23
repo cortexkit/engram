@@ -2870,6 +2870,7 @@ fn idle_wake_reads_a_foreign_head_whole_only_until_it_is_proven_real_worker() {
     // Another write over there ends it: the history is read again.
     release_for_idle_wake(&state, &target, id);
     session_fix_acquire(&foreign, &foreign_target, id);
+    session_fix_pub(&foreign, id, engram_store::LeasePubOk::Ok);
     door_admit(&foreign, id, offset + 4, b"dd").unwrap();
     session_idle_settle(&foreign, &foreign_target, id);
     release_for_idle_wake(&foreign, &foreign_target, id);
