@@ -116,7 +116,7 @@ Archive files are not part of the cloud backup. To keep one safe from losing thi
 
 Backups keep each file's contents and permissions. They do not keep owners, groups, access-control lists, extended attributes or alternate data streams. Backup and Restore doesn't report these losses file by file.
 
-Actions that change or expose your backups ask the person at the computer to confirm first. The CortexKit daemon asks you to confirm at this computer: Touch ID or your password on macOS, Windows Hello on Windows, polkit on Linux. If none can ask, the action is refused. One action asks once: resuming a wipe or purge you already approved doesn't ask again.
+Actions that change or expose your backups ask the person at the computer to confirm first. The CortexKit service asks you to confirm at this computer: Touch ID or your password on macOS, Windows Hello on Windows, polkit on Linux. If none can ask, the action is refused. One action asks once: resuming a wipe or purge you already approved doesn't ask again.
 
 ### macOS
 
