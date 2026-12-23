@@ -4,9 +4,11 @@ use serde_json::Value;
 
 use crate::{
     enrollment::recovery_seal::{CopySeal, SealPlan},
-    operator_confirm::{quoted, quoted_to_fit, summary},
+    operator_confirm::{quoted_to_fit, summary},
     *,
 };
+
+mod restore;
 
 type Refusal = (String, String);
 
@@ -774,43 +776,37 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                     "requested paths matched no manifest entries: []".into(),
                 ));
             }
-            let device = requested_generation_device(params)?
-                .map(|id| hex16(&id))
-                .unwrap_or_else(|| "this device".into());
-            let generation = optional_number(params, "generation")?
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "latest".into());
+            let computer = requested_generation_device(params)?;
+            let generation = optional_number(params, "generation")?;
             for field in ["overwrite", "keepBackup", "dryRun"] {
                 optional_bool(params, field)?;
             }
-            let target = restore_runtime::restore_target_root(params)?
-                .map(quoted)
-                .unwrap_or_else(|| "original repository paths".into());
-            let selection = if let Some(paths) = paths {
-                paths
-                    .iter()
-                    .map(|path| quoted(path))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            } else if let Some(entry) = params.get("entry") {
-                quoted(
-                    entry
-                        .as_str()
-                        .ok_or_else(|| invalid("entry must be a string"))?,
-                )
-            } else {
-                "all entries".into()
+            let target = restore_runtime::restore_target_root(params)?;
+            let selectors = match (paths, params.get("entry")) {
+                (Some(paths), _) => Some(paths),
+                (None, Some(entry)) => Some(vec![entry
+                    .as_str()
+                    .ok_or_else(|| invalid("entry must be a string"))?
+                    .into()]),
+                (None, None) => None,
             };
             // A dry run creates only disposable preparation work, never installs.
             if params["dryRun"] == true {
                 return Ok(None);
             }
-            let backup = if params["keepBackup"] == false {
-                "none"
-            } else {
-                "7 days"
-            };
-            format!("restore {device}/{generation} paths={selection} into {target}; overwrite={}, backup={backup}", params["overwrite"] == true)
+            // The app names this computer by its ID, too.
+            let own = state
+                .enrollment_checked()?
+                .map(|keys| keys.device_pseudonym);
+            restore::Restore {
+                selectors,
+                generation,
+                computer: computer.filter(|id| Some(*id) != own),
+                target,
+                overwrite: params["overwrite"] == true,
+                keep_copies: params["keepBackup"] != false,
+            }
+            .question()
         }
         SESSION_FORCE_TAKE_OP => {
             confirmation(params)?;
@@ -955,6 +951,7 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operator_confirm::quoted;
 
     #[test]
     fn release_summary_fits_the_prompt_for_many_entries() {
@@ -1311,9 +1308,9 @@ mod tests {
         let params = json!({"generation":7,"paths":["magic-context/store"],"targetRoot":format!("{target}\"; purge\n\u{202e}"),"overwrite":true});
         let effect = describe(&state, RESTORE_RUN_OP, &params).unwrap().unwrap();
         assert!(effect.contains("magic-context/store"));
-        assert!(effect.contains("this device/7"));
+        assert!(effect.contains("from backup 7 of this computer into"));
         assert!(effect.contains(&quoted(params["targetRoot"].as_str().unwrap())));
-        assert!(effect.contains("overwrite=true, backup=7 days"));
+        assert!(effect.contains("existing files are replaced or deleted, copies stay 7 days"));
         assert!(!effect.contains('\n'));
         assert!(!effect.contains('\u{202e}'));
         assert_eq!(

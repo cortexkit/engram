@@ -283,7 +283,7 @@ fn unavailable(code: &str) -> Refusal {
 }
 
 /// The daemon refuses a longer prompt.
-const SUMMARY_LIMIT: usize = 200;
+pub(crate) const SUMMARY_LIMIT: usize = 200;
 
 pub(crate) fn summary(summary: String) -> Result<String, (String, String)> {
     // Refuse, rather than cut off, an effect the person could not see in full.
@@ -303,7 +303,7 @@ pub(crate) fn summary(summary: String) -> Result<String, (String, String)> {
 }
 
 /// The daemon counts characters, not bytes.
-fn width(text: &str) -> usize {
+pub(crate) fn width(text: &str) -> usize {
     text.chars().count()
 }
 

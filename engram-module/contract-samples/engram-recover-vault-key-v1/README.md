@@ -35,7 +35,9 @@ Before acting, they ask for the computer's own confirmation (except restore
 previews). The displayed summaries are:
 
 - `recover backup account <accountId> using your vault's recovery key and enroll this computer with a fresh device key`
-- `restore <source-device>/<generation> paths="claustrum/store","claustrum/trust" into "<targetRoot>"; overwrite=false, backup=7 days`
+- `restore "claustrum/store", "claustrum/trust" from backup <generation> of computer <first 8 characters of source-device> into "<targetRoot>"; no existing file is replaced`
+
+A long path loses its middle, so that the question stays within 200 characters.
 
 To regenerate the live restore samples after installing the local Worker,
 set `ENGRAM_VAULT_RESTORE_SAMPLE_OUTPUT` to an absolute path to a new file and
