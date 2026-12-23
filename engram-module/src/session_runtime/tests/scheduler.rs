@@ -3040,18 +3040,17 @@ fn restart_recovery_walks_slabs_when_any_exact_head_condition_fails_real_worker(
         session_fix_pub(&state, id, LeasePubOk::Ok);
         door_admit(&state, id, 0, b"the folded history").unwrap();
         state.drive_session_writer(&target, &ks, id, true).unwrap();
-        let receipt = store
+        let mut receipt = store
             .session_history_receipt(id)
             .unwrap()
             .expect("a confirmed own writer CAS creates a receipt");
         let union = store.session_protected_union(id).unwrap().unwrap();
-        let mut verifier = state.enrollment().unwrap();
         let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
         match cause {
             "different signer" => {
-                // The Worker and roster retain the genuine signer; to the
-                // verifier its key is a roster key but not the local key.
-                verifier.device_seed = [0xc1; 32];
+                // Everything else in the receipt is right, but it was made
+                // for a head that another device signed.
+                receipt.device = [0xc1; 16];
             }
             "head ahead" => {
                 door_admit(&state, id, 18, b" with a new tail").unwrap();
@@ -3095,7 +3094,7 @@ fn restart_recovery_walks_slabs_when_any_exact_head_condition_fails_real_worker(
         observed.ensure_worker_token(&ks).unwrap();
         session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
         state
-            .complete_recovery_verify(&observed, &verifier, id, store)
+            .complete_recovery_verify(&observed, &ks, id, store)
             .unwrap();
         assert!(
             proxy
