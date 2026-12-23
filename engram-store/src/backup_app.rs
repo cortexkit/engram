@@ -332,9 +332,16 @@ impl EngramStore {
                         |row| {
                             Ok(decode_job(row)
                                 .inspect_err(|error| {
-                                    eprintln!(
-                                        "engram store: left out an unreadable backup job: {error}"
-                                    );
+                                    {
+    // The app lists jobs often, and an unreadable one stays unreadable.
+    static LIMIT: crate::LogLimit = crate::LogLimit::new();
+    if LIMIT.allow() {
+        tracing::warn!(
+            error = %error,
+            "left out a restore or export record that could not be read"
+        );
+    }
+}
                                 })
                                 .ok())
                         },

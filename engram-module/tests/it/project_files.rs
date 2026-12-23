@@ -40,6 +40,7 @@ impl Daemon {
             args: vec![],
             env: vec![
                 ("XDG_CONFIG_HOME".into(), config_home.display().to_string()),
+                support::data_home_env(&home),
                 support::dev_cloud_env(&config_home),
             ],
             log: None,

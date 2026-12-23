@@ -1012,9 +1012,12 @@ pub(crate) fn release_observed(
         },
     )? {
         SessionReply::ContainerReleased { bind_gen, .. } => {
-            eprintln!(
-                "engram: session {} released own cloud binding: {reason} (term {term}, bind_gen {bind_gen})",
-                crate::hex16(&session),
+            tracing::debug!(
+                session = %crate::hex16(&session),
+                detail = reason,
+                term,
+                bind_gen,
+                "gave up this computer's hold on a session in the cloud"
             );
             Ok(())
         }

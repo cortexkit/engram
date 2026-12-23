@@ -296,9 +296,10 @@ impl EngramState {
             Ok(_) => "ok".to_string(),
             Err(error) => {
                 let detail = format!("{error:?}");
-                eprintln!(
-                    "engram purge: worker token mint failed [{detail}] \
-                     — the sweep will fall back to the account JWT"
+                tracing::warn!(
+                    detail = %detail,
+                    "could not get a cloud access token for the purge; using the account sign-in \
+                    instead"
                 );
                 detail
             }

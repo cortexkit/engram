@@ -85,8 +85,11 @@ pub(crate) fn fit_index(
                 }
                 other => {
                     if let Err((code, detail)) = other {
-                        eprintln!(
-                            "engram: cannot include last good copy of {id} [{code}]: {detail}"
+                        tracing::warn!(
+                            entry_id = %id,
+                            code = %code,
+                            detail = %detail,
+                            "could not keep the earlier copy of a project's files"
                         );
                     }
                     journal.entries.remove(&id);

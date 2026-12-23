@@ -2,7 +2,7 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
-fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_hold() {
+fn page_db_capture_log_names_the_entry_pages_copied_ranges_zeroed_and_read_hold() {
     let status = engram_core::staging::PageDbStatus {
         page_count: 2_418_432,
         seq: 7,
@@ -22,13 +22,14 @@ fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_
         read_began: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(123)),
         read_ended: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(18_373)),
     };
-    assert_eq!(
-        page_db_capture_log_line("astrocyte/store", &status, None),
-        "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
-             zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
-             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 age_repacked_slabs=2 \
-             base=false escalated_slabs=0 escalated_pages=0"
-    );
+    let log = |status: &engram_core::staging::PageDbStatus, exclusion| {
+        captured_log(|| log_page_db_capture("astrocyte/store", status, exclusion))
+    };
+    let plain = "INFO read a database for the backup entry_id=astrocyte/store n_pages=2418432 \
+             n_copied_pages=517 n_ranges=42 n_zeroed_pages=14523 read_began_at_ms=123 \
+             read_ended_at_ms=18373 read_hold_ms=18.25 n_old_parts_rewritten=2 is_base=false \
+             n_parts_rewritten_for_limit=0 n_pages_moved_for_limit=0";
+    assert_eq!(log(&status, None), [plain]);
     let escalated = engram_core::staging::PageDbStatus {
         is_base: true,
         cap_escalation: Some(engram_core::staging::CapEscalationStatus {
@@ -42,9 +43,13 @@ fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_
         }),
         ..status
     };
+    let lines = log(&escalated, None);
     assert!(
-        page_db_capture_log_line("astrocyte/store", &escalated, None)
-            .ends_with(" age_repacked_slabs=2 base=true escalated_slabs=12 escalated_pages=3456")
+        lines[0].ends_with(
+            " n_old_parts_rewritten=2 is_base=true n_parts_rewritten_for_limit=12 \
+             n_pages_moved_for_limit=3456"
+        ),
+        "{lines:?}"
     );
     let exclusion = engram_core::staging::PageDbExclusionStatus {
         tables: vec!["room_events".into(), "bus_outbox".into()],
@@ -59,14 +64,14 @@ fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_
         warnings: vec!["trigger t on rooms writes room_events: why".into()],
     };
     assert_eq!(
-        page_db_capture_log_line("astrocyte/store", &status, Some(&exclusion)),
-        "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
-             zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
-             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 age_repacked_slabs=2 \
-             base=false escalated_slabs=0 escalated_pages=0 \
-             excluded_tables=room_events,bus_outbox excluded_trees=3 \
-             excluded_tree_pages=60311 free_pages=60340 warnings=1 \
-             warning=\"trigger t on rooms writes room_events: why\""
+        log(&status, Some(&exclusion)),
+        [
+            plain,
+            "INFO left tables out of a database's backup, as its module asked \
+             entry_id=astrocyte/store tables=room_events,bus_outbox n_trees=3 n_tree_pages=60311 \
+             n_free_pages=60340 n_warnings=1 \
+             detail=\"trigger t on rooms writes room_events: why\""
+        ]
     );
 }
 

@@ -120,7 +120,10 @@ pub(crate) fn load_dedup_map(
     match read_dedup_map(store, ks) {
         Ok(map) => map,
         Err(reason) => {
-            eprintln!("engram: dedup map treated as absent: {reason}");
+            tracing::warn!(
+                detail = %reason,
+                "the index of data already backed up cannot be used; it will be rebuilt"
+            );
             None
         }
     }
@@ -192,16 +195,16 @@ pub(crate) fn persist_dedup_map(
     map_body: Option<Vec<u8>>,
 ) -> Option<u64> {
     let Some(map_body) = map_body else {
-        eprintln!(
-            "engram: dedup map not persisted: it could not be serialized; the next \
-             capture must rebuild it from the published manifest"
+        tracing::warn!(
+            reason = "not_serialized",
+            "could not save the index of data already backed up; the next backup rebuilds it"
         );
         return None;
     };
     let Some(map_bmk) = ks.bmk_for_epoch(0) else {
-        eprintln!(
-            "engram: dedup map not persisted: the keystore holds no epoch-0 base key; \
-             the next capture must rebuild it from the published manifest"
+        tracing::warn!(
+            reason = "key_missing",
+            "could not save the index of data already backed up; the next backup rebuilds it"
         );
         return None;
     };
@@ -238,10 +241,10 @@ pub(crate) fn persist_dedup_map(
         }
     }
     if let Some(reason) = failure {
-        eprintln!(
-            "engram: dedup map not persisted: {reason}; the next capture must rebuild it from \
-             the published manifest, which for PageDb entries requires reading slabs that may \
-             exist only in the cloud"
+        tracing::warn!(
+            reason = "not_stored",
+            detail = %reason,
+            "could not save the index of data already backed up; the next backup rebuilds it"
         );
         None
     } else {
@@ -352,7 +355,11 @@ impl EngramState {
                 let local_problem = match local {
                     Ok(Err((code, problem))) => {
                         if code == engram_store::TRANSIENT_DEDUP_READ_CODE {
-                            eprintln!("engram: dedup rebuild could not verify the control chain: {problem}");
+                            tracing::warn!(
+                                detail = %problem,
+                                "could not check the account's signed history while rebuilding \
+                                the index of data already backed up"
+                            );
                             return DedupRebuildOutcome::Unreadable(
                                 DedupRebuildFailure::CloudReadUnavailable,
                             );
@@ -371,14 +378,27 @@ impl EngramState {
                     Some(Ok(Some(wire))) => Ok(wire),
                     Some(Ok(None)) => Err("the cloud has no such object".to_string()),
                     Some(Err(error)) if read_unavailable(&error) => {
-                        eprintln!("engram: dedup rebuild from generation {}: manifest read unavailable ({local_problem}; {error:?})", generation.device_seq);
+                        tracing::warn!(
+                            generation_ref = generation.device_seq,
+                            reason = "cloud_unavailable",
+                            error = ?error,
+                            detail = %local_problem,
+                            "could not rebuild the index of data already backed up from an \
+                            earlier backup"
+                        );
                         return DedupRebuildOutcome::Unreadable(
                             DedupRebuildFailure::CloudReadUnavailable,
                         );
                     }
                     Some(Err(error)) => Err(format!("cloud read failed: {error:?}")),
                     None if ks.is_cloud_enrollment() && local_absent => {
-                        eprintln!("engram: dedup rebuild cannot read generation {}'s manifest offline ({local_problem})", generation.device_seq);
+                        tracing::warn!(
+                            generation_ref = generation.device_seq,
+                            reason = "offline",
+                            detail = %local_problem,
+                            "could not rebuild the index of data already backed up from an \
+                            earlier backup"
+                        );
                         return DedupRebuildOutcome::Unreadable(
                             DedupRebuildFailure::CloudReadUnavailable,
                         );
@@ -388,10 +408,13 @@ impl EngramState {
                 let wire = match cloud_wire {
                     Ok(wire) => wire,
                     Err(cloud_problem) => {
-                        eprintln!(
-                            "engram: dedup rebuild from generation {}: manifest unavailable \
-                             ({local_problem}; {cloud_problem})",
-                            generation.device_seq
+                        tracing::warn!(
+                            generation_ref = generation.device_seq,
+                            reason = "contents_list_missing",
+                            error = %cloud_problem,
+                            detail = %local_problem,
+                            "could not rebuild the index of data already backed up from an \
+                            earlier backup"
                         );
                         return DedupRebuildOutcome::Unreadable(
                             DedupRebuildFailure::ManifestUnavailable,
@@ -401,10 +424,14 @@ impl EngramState {
                 match authenticate(&wire) {
                     Ok(root) => root,
                     Err((code, problem)) => {
-                        eprintln!(
-                            "engram: dedup rebuild from generation {}: manifest does not \
-                             verify ({local_problem}; cloud copy: [{code}] {problem})",
-                            generation.device_seq
+                        tracing::warn!(
+                            generation_ref = generation.device_seq,
+                            reason = "contents_list_not_verified",
+                            code = %code,
+                            error = %problem,
+                            detail = %local_problem,
+                            "could not rebuild the index of data already backed up from an \
+                            earlier backup"
                         );
                         return DedupRebuildOutcome::Unreadable(
                             if code == engram_store::TRANSIENT_DEDUP_READ_CODE {
@@ -462,9 +489,11 @@ impl EngramState {
         ) {
             Ok(loaded) => loaded,
             Err(error) => {
-                eprintln!(
-                    "engram: loading head entries from generation {}: {error}",
-                    generation.device_seq
+                tracing::warn!(
+                    generation_ref = generation.device_seq,
+                    reason = "contents_list_unreadable",
+                    error = %error,
+                    "could not rebuild the index of data already backed up from an earlier backup"
                 );
                 return DedupRebuildOutcome::Unreadable(if cloud_unavailable {
                     DedupRebuildFailure::CloudReadUnavailable
@@ -475,9 +504,10 @@ impl EngramState {
         };
         if persist {
             if let Err(error) = cache_verified_pieces(&generation_staging_dir, loaded.piece_wires) {
-                eprintln!(
-                    "engram: keeping verified index pieces in {} failed: {error}",
-                    generation_staging_dir.display()
+                tracing::warn!(
+                    path = %generation_staging_dir.display(),
+                    error = %error,
+                    "could not keep the downloaded parts of a backup's contents list"
                 );
                 return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::PieceCacheWriteFailed);
             }
@@ -495,9 +525,11 @@ impl EngramState {
         // only for the capture this rebuild feeds.
         let members = dedup.warm_filetree_members(&entries);
         if members != engram_core::dedup::MemberWarm::default() {
-            eprintln!(
-                "engram: {} filetree pack members reusable from generation {} ({:?})",
-                members.inserted, generation.device_seq, members
+            tracing::debug!(
+                generation_ref = generation.device_seq,
+                n_files = members.inserted,
+                detail = ?members,
+                "small files of an earlier backup can be reused"
             );
         }
 
@@ -565,7 +597,11 @@ fn persist_rebuilt_dedup_map(
     if let Err((_, error)) =
         fill_random(&mut map_object_id).and_then(|()| fill_random(&mut map_nonce))
     {
-        eprintln!("engram: rebuilt dedup map not persisted: {error}");
+        tracing::warn!(
+            reason = "no_randomness",
+            error = %error,
+            "could not save the index of data already backed up; the next backup rebuilds it"
+        );
         return;
     }
     let map_ctx = engram_core::envelope::ObjectContext {

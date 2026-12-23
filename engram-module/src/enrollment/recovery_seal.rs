@@ -245,7 +245,10 @@ fn refusal(code: &str) -> Refusal {
         ),
         other => {
             if other == "invalid_params" {
-                eprintln!("engram: the vault refused the recovery key request with invalid_params");
+                tracing::warn!(
+                    code = "invalid_params",
+                    "the vault did not accept the request for the recovery key"
+                );
             }
             (
                 "unavailable".into(),

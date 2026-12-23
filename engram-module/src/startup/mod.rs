@@ -45,15 +45,18 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
         .collect();
         if !warnings.is_empty() {
             for warning in &warnings {
-                eprintln!("engram: {warning}");
+                tracing::warn!(
+                    detail = %warning,
+                    "a folder that is no longer used could not be removed"
+                );
             }
             let _ = state.retired_cache_warnings.set(warnings);
         }
     }
     for path in state.reclaim_preinstall_restore_work_dirs() {
-        eprintln!(
-            "engram: boot reclaim removed pre-install restore work {}",
-            path.display()
+        tracing::info!(
+            path = %path.display(),
+            "removed the temporary files of an interrupted restore"
         );
     }
     // Reclaim on both sides of recovery. The first pass reaches runs recovery
@@ -61,25 +64,27 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // re-reads states after rollback transforms Installing into RolledBack and
     // retries any Prepared temp tree left by a transient filesystem failure.
     for path in state.reclaim_prepared_restore_entry_temp_dirs() {
-        eprintln!(
-            "engram: boot reclaim removed prepared restore entry temp {}",
-            path.display()
+        tracing::info!(
+            path = %path.display(),
+            "removed the temporary files of an interrupted restore"
         );
     }
     let recovered = state.recover_pending_restore_runs();
     crate::backup_app::jobs::recover_jobs(state)?;
     for recovered in recovered? {
-        eprintln!(
-            "engram: recovered restore run {} (rolled back: {})",
-            hex16(&recovered.restore_id),
-            recovered.rolled_back.join(", ")
+        tracing::warn!(
+            restore_id = %hex16(&recovered.restore_id),
+            n_entries = recovered.rolled_back.len(),
+            detail = %recovered.rolled_back.join(", "),
+            "undid an interrupted restore"
         );
         for retained in recovered.retained_unconsented_data {
-            eprintln!(
-                "engram: retained unconsented restore data for {} at {} (paths: {})",
-                retained.entry_id,
-                retained.path.display(),
-                retained.unconsented_paths.join(", ")
+            tracing::warn!(
+                entry_id = %retained.entry_id,
+                path = %retained.path.display(),
+                n_paths = retained.unconsented_paths.len(),
+                detail = %retained.unconsented_paths.join(", "),
+                "kept files that an interrupted restore found and nobody had agreed to replace"
             );
         }
     }
@@ -87,15 +92,15 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
         return Err(ModuleError::Message(reason));
     }
     for path in state.reclaim_abandoned_restore_unit_staging() {
-        eprintln!(
-            "engram: boot reclaim removed abandoned unit restore staging {}",
-            path.display()
+        tracing::info!(
+            path = %path.display(),
+            "removed the temporary files of an interrupted restore"
         );
     }
     for path in state.reclaim_prepared_restore_entry_temp_dirs() {
-        eprintln!(
-            "engram: boot reclaim removed prepared restore entry temp {}",
-            path.display()
+        tracing::info!(
+            path = %path.display(),
+            "removed the temporary files of an interrupted restore"
         );
     }
     // After the pre-install reclaim above removed their work directories,
@@ -103,23 +108,18 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // retention pass removes finished work directories, expired pre-restore
     // copies, and old finished journal runs.
     for restore_id in state.resolve_abandoned_prepared_restore_runs() {
-        eprintln!(
-            "engram: boot resolved abandoned prepared restore run {} as rolled back",
-            hex16(&restore_id)
+        tracing::info!(
+            restore_id = %hex16(&restore_id),
+            "closed an interrupted restore that had changed nothing"
         );
     }
-    state
-        .sweep_restore_retention(unix_now_secs())
-        .log("boot restore retention");
+    state.sweep_restore_retention(unix_now_secs()).log();
 
     // Every capture holds the run guard this recovery holds, so a
     // generation-shaped directory without a ledger row cannot be an
     // in-flight capture.
     for path in state.reclaim_unindexed_staging() {
-        eprintln!(
-            "engram: boot reclaim removed unindexed staging {}",
-            path.display()
-        );
+        tracing::info!(path = %path.display(), "removed the files of an unfinished backup");
     }
 
     // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
@@ -133,7 +133,11 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     if let Err((code, detail)) = state.reconcile_ceremony_vault() {
         // An unavailable vault must not prevent local startup. The next
         // ceremony will reconcile before consuming or adding any secrets.
-        eprintln!("engram: boot ceremony cleanup deferred ({code}): {detail}");
+        tracing::warn!(
+            code = %code,
+            detail = %detail,
+            "cleaning up unfinished enrollment steps is put off"
+        );
     }
     if let (Some(kf), Some(ks)) = (state.keystore.as_ref(), state.enrollment()) {
         if let Some((key_epoch, bmk0)) = ks.write_key() {
@@ -145,7 +149,7 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
                 key_epoch,
             );
             for path in &removed {
-                eprintln!("engram: boot sweep removed {}", path.display());
+                tracing::info!(path = %path.display(), "removed a leftover backup file");
             }
         }
     }
@@ -176,7 +180,7 @@ fn remove_retired_cache(data_dir: &Path, name: &str) -> Option<String> {
         Err(error) => return Some(retired_cache_kept(&path, &error)),
     }
     match std::fs::remove_dir_all(&path) {
-        Ok(()) => eprintln!("engram: boot removed retired cache {}", path.display()),
+        Ok(()) => tracing::info!(path = %path.display(), "removed a folder that is no longer used"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Some(retired_cache_kept(&path, &error)),
     }
@@ -207,22 +211,31 @@ pub(crate) fn repair_private_data(
     match private_data::repair_inventory(&data_dir, &scratch_roots) {
         Ok(repair) => {
             if !repair.changed.is_empty() {
-                eprintln!(
-                    "engram: boot restricted private data to its owner: {}",
-                    repair
-                        .changed
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                let paths: Vec<_> = repair
+                    .changed
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                tracing::info!(
+                    n_files = paths.len(),
+                    detail = %paths.join(", "),
+                    "made private files readable only by their owner"
                 );
             }
             for item in &repair.unrepairable {
-                eprintln!("engram: boot could not make private data owner-only: {item}");
+                tracing::error!(
+                    detail = %item,
+                    "a private file could not be made readable only by its owner"
+                );
             }
             keystore.refuse_unrepaired_private_data(repair.unrepairable);
         }
-        Err(error) => eprintln!("engram: boot could not restrict data directories: {error}"),
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                "could not make the data folder readable only by its owner"
+            )
+        }
     }
 }
 
@@ -261,7 +274,10 @@ pub(crate) fn boot_recovery_allows_work(
     result: Result<(), ModuleError>,
 ) -> Result<bool, ModuleError> {
     if let Some((_, reason)) = state.restore_recovery_refusal() {
-        eprintln!("engram: restore_recovery_pending: {reason}");
+        tracing::error!(
+            detail = %reason,
+            "backups and restores wait until an interrupted restore is repaired"
+        );
         return Ok(false);
     }
     result.map(|()| true)

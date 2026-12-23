@@ -342,7 +342,11 @@ pub(crate) fn sync_chain_settling_with_cause(
             Err((code, detail)) => {
                 // A failed copy download must not hide a verified key epoch
                 // from offline capture. Leave the cache for the next sync to retry.
-                eprintln!("engram: recovery copy cache refresh [{code}]: {detail}");
+                tracing::warn!(
+                    code = %code,
+                    detail = %detail,
+                    "could not refresh the recovery copy kept on this computer"
+                );
                 None
             }
         }

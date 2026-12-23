@@ -7,8 +7,42 @@ use engram_store::{BackupRunTrigger, CaptureCaller, GenerationScope, GenerationT
 /// because stopping a backup over its own progress gauge would give up data
 /// protection for a display field.
 pub(crate) fn note_capture_phase(store: &engram_store::EngramStore, phase: &str) {
+    tracing::info!(state = phase, "a backup entered its next phase");
     if let Err(error) = store.record_capture_phase(phase) {
-        eprintln!("engram: capture phase {phase} not recorded: {error}");
+        tracing::warn!(
+            state = phase,
+            error = %error,
+            "could not save the phase of a running backup"
+        );
+    }
+}
+
+/// One line for how a backup ended. A failed one is a warning, because the
+/// scheduler tries again; it logs an error itself once it stops trying.
+fn log_backup_result(
+    kind: &'static str,
+    elapsed: std::time::Duration,
+    result: &Result<serde_json::Value, (String, String)>,
+) {
+    let elapsed_ms = elapsed.as_millis() as u64;
+    match result {
+        Ok(reply) => tracing::info!(
+            kind,
+            generation_ref = %reply["generation"],
+            is_uploaded = reply["published"] == true,
+            elapsed_ms,
+            "a backup is done"
+        ),
+        Err((code, _)) if capture_outcome_class(code) == "routine" => {
+            tracing::info!(kind, code = %code, elapsed_ms, "there was nothing to back up")
+        }
+        Err((code, detail)) => tracing::warn!(
+            kind,
+            code = %code,
+            elapsed_ms,
+            detail = %detail,
+            "a backup did not finish"
+        ),
     }
 }
 
@@ -112,6 +146,15 @@ impl EngramState {
             }
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
+        let kind = if project.is_some() {
+            "project"
+        } else if params["descriptorPath"].is_null() {
+            "full"
+        } else {
+            "one_module"
+        };
+        let started = std::time::Instant::now();
+        tracing::info!(kind, cause = caller.as_str(), "a backup started");
         let mut capture_cost = None;
         let result = self.backup_run_selected_inner(
             params,
@@ -120,6 +163,7 @@ impl EngramState {
             caller,
             project,
         );
+        log_backup_result(kind, started.elapsed(), &result);
         if let (Some((store, account)), Some(activity)) = (scope, &activity) {
             backup_app::history::completed(
                 activity,
@@ -151,7 +195,7 @@ impl EngramState {
         // is no evidence about that in either direction.
         if project.is_some() {
             if let Some(Err(error)) = self.store.as_ref().map(|store| store.end_capture_phase()) {
-                eprintln!("engram: capture phase not cleared: {error}");
+                tracing::warn!(error = %error, "could not clear the phase of a finished backup");
             }
         } else if let Some(store) = self.store.as_ref() {
             let (code, detail) = match &result {
@@ -178,7 +222,7 @@ impl EngramState {
                 // The attempt outcome is the report; failing to RECORD it must
                 // not replace it, or a store blip turns a real refusal into a
                 // different error and the operator chases the wrong one.
-                eprintln!("engram: capture attempt latch write failed: {error}");
+                tracing::warn!(error = %error, "could not save the result of a backup");
             }
         }
         // Health serves from a cache (never a store read on the probe lane);
@@ -273,7 +317,7 @@ impl EngramState {
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
         self.backup_activity.reading();
-        repo_budget::run(&mut std::io::stderr(), |repo_budget| {
+        repo_budget::run(&mut repo_budget::DaemonLog, |repo_budget| {
             self.backup_run_attempt_selected(
                 params,
                 capture_cost,
@@ -399,7 +443,10 @@ impl EngramState {
                     "data dir has no parent".to_string(),
                 ))?;
                 if let Some(diag) = fleet::layout_divergence(&kf.data_dir(), "engram") {
-                    eprintln!("engram scheduler: {diag}");
+                    tracing::warn!(
+                        detail = %diag,
+                        "the data folder is not where this program expects it"
+                    );
                 }
                 let discovery = fleet::discover(&data_home);
                 if let Some(error) = discovery.error {
@@ -425,8 +472,10 @@ impl EngramState {
                             }
                         }
                         fleet::ModuleCatalog::Invalid { module_id, error } => {
-                            eprintln!(
-                                "engram: rejected fleet descriptor for module {module_id}: {error}"
+                            tracing::warn!(
+                                module_id = %module_id,
+                                error = %error,
+                                "a module's backup list was rejected; its earlier copy is kept"
                             );
                             fleet_status.push(json!({
                                 "module": module_id, "status": "invalid", "error": error,
@@ -443,8 +492,10 @@ impl EngramState {
                             // directory in this same run, so passing over this
                             // one drops nothing. Loud anyway — a directory
                             // nobody meant to leave here is still a finding.
-                            eprintln!(
-                                "engram: skipped fleet descriptor copy in {directory}: {reason}"
+                            tracing::warn!(
+                                folder = %directory,
+                                detail = %reason,
+                                "skipped a copy of a module's data folder"
                             );
                             fleet_status.push(json!({
                                 "module": directory,
@@ -549,10 +600,11 @@ impl EngramState {
                 }
             }
             for (entry_id, path) in absent {
-                eprintln!(
-                    "engram: portable entry {entry_id} of {module_id} has no source at {}; \
-                     not captured this generation",
-                    path.display()
+                tracing::warn!(
+                    module_id = %module_id,
+                    entry_id = %entry_id,
+                    path = %path.display(),
+                    "a module's data is missing; it is left out of this backup"
                 );
                 plan.include.retain(|entry| entry.entry_id != entry_id);
                 absent_sources.push(AbsentPortableSource {
@@ -616,7 +668,11 @@ impl EngramState {
                     Err((_, reason)) => {
                         // Repo carry is optional; an unavailable older copy
                         // must not block publication of the module fleet.
-                        eprintln!("engram: omitting oversized repo paths: {reason}");
+                        tracing::warn!(
+                            detail = %reason,
+                            "project files over the size limit are left out without an earlier \
+                            copy, because the previous backup could not be read"
+                        );
                     }
                 }
             }
@@ -718,10 +774,10 @@ impl EngramState {
                 &capture_verifier,
             ) {
                 DedupRebuildOutcome::Resolved { map, tips } => {
-                    eprintln!(
-                        "engram: reset dedup map to published generation {} ({} reusable objects)",
-                        newest.device_seq,
-                        map.rows.len()
+                    tracing::info!(
+                        generation_ref = newest.device_seq,
+                        n_objects = map.rows.len(),
+                        "rebuilt the index of data already backed up"
                     );
                     dedup = map;
                     published_tips = tips;
@@ -788,9 +844,9 @@ impl EngramState {
             // Member rows too: a refused pack must not be pinned again, so its
             // files are re-read and sealed into new packs by this capture.
             let removed = dedup.evict_object_ids(&excluded);
-            eprintln!(
-                "engram: excluded {removed} dedup rows naming stale cloud object ids from this \
-                 capture's dedup plan"
+            tracing::info!(
+                n_objects = removed,
+                "the cloud no longer has some data; it is backed up again"
             );
         }
 
@@ -872,10 +928,13 @@ impl EngramState {
                     }
                 }
                 Ok(None) => {}
-                Err((_, reason)) => eprintln!(
-                    "engram: closure estimates fall back to one slot per page and no repo copy is \
-                     offered for carrying: {reason}"
-                ),
+                Err((_, reason)) => {
+                    tracing::warn!(
+                        detail = %reason,
+                        "the size of this backup is only estimated, because the previous backup \
+                        could not be read"
+                    )
+                }
             }
             // Without a readable base there is no copy to carry; asking again
             // on a later attempt would not change that.
@@ -1131,14 +1190,7 @@ impl EngramState {
                     journal.entries.insert(entry_id, items);
                 }
                 for (entry_id, status) in one.page_db {
-                    eprintln!(
-                        "{}",
-                        page_db_capture_log_line(
-                            &entry_id,
-                            &status,
-                            one.page_db_exclusions.get(&entry_id)
-                        )
-                    );
+                    log_page_db_capture(&entry_id, &status, one.page_db_exclusions.get(&entry_id));
                     journal.page_db.insert(entry_id, status);
                 }
                 journal.page_db_exclusions.extend(one.page_db_exclusions);
@@ -1431,7 +1483,11 @@ impl EngramState {
                     // Repo carry is optional; an unavailable older copy must
                     // not block publication of the module fleet.
                     Err((_, reason)) => {
-                        eprintln!("engram: omitting oversized repo paths: {reason}")
+                        tracing::warn!(
+                            detail = %reason,
+                            "project files over the size limit are left out without an earlier \
+                            copy, because the previous backup could not be read"
+                        )
                     }
                 }
             }
@@ -1590,7 +1646,11 @@ impl EngramState {
                     .collect(),
                 Ok(None) => Default::default(),
                 Err((_, reason)) => {
-                    eprintln!("engram: omitting oversized repo paths: {reason}");
+                    tracing::warn!(
+                        detail = %reason,
+                        "project files over the size limit are left out without an earlier copy, \
+                        because the previous backup could not be read"
+                    );
                     Default::default()
                 }
             },
@@ -2135,9 +2195,12 @@ impl EngramState {
                     };
                 let mut retry_params = params.clone();
                 retry_params["staleDedupRetry"] = json!(true);
-                eprintln!(
-                    "engram: stale dedup plan; recapturing (attempt {attempt}/{}): {message}",
-                    MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS
+                tracing::warn!(
+                    n_attempt = attempt,
+                    n_attempt_limit = MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS,
+                    detail = %message,
+                    "the cloud no longer has data that this backup relied on; making the backup \
+                    again"
                 );
                 return self.backup_run_selected_inner(
                     &retry_params,

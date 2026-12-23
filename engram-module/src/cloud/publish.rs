@@ -68,8 +68,14 @@ impl CloudTarget {
         let commit_pages = std::cell::Cell::new(0u64);
         let commit_round_trip_ms = std::cell::Cell::new(0u128);
         let log_success = |counts: &PublishUploadCounts| {
-            eprintln!("engram: v3 publish committed requests={} pages={} uploaded_bytes={} elapsed_ms={} round_trip_ms={}",
-                commit_requests.get(),commit_pages.get(),counts.transferred_bytes,started.elapsed().as_millis(),commit_round_trip_ms.get());
+            tracing::info!(
+                n_requests = commit_requests.get(),
+                n_pages = commit_pages.get(),
+                uploaded_bytes = counts.transferred_bytes,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                round_trip_ms = commit_round_trip_ms.get() as u64,
+                "uploaded a backup"
+            );
         };
         let invalid = |error: &dyn std::fmt::Display| CloudError::Http(error.to_string());
         let mut declaration = p.declaration.clone();

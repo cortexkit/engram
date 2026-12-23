@@ -365,7 +365,15 @@ impl CloudTarget {
             resync(self)
         };
         if let Err(detail) = outcome {
-            eprintln!("engram: worker token re-mint was refused at a stale control head, and the sync that recovers from it failed: {detail}");
+            // Every cloud request asks for a token, so this fails as often as they do.
+            static LIMIT: crate::LogLimit = crate::LogLimit::new();
+            if LIMIT.allow() {
+                tracing::warn!(
+                    detail = %detail,
+                    "could not get a new cloud access token, because reading the account's \
+                    signed history failed"
+                );
+            }
             return None;
         }
         self.fresh_token_replacing(refused)
@@ -1249,7 +1257,11 @@ impl CloudTarget {
                     && status == landed_status
                     && typed_refusal_code(&body).as_deref() == Some(code) =>
             {
-                eprintln!("engram: {what} lost its reply; the resend's `{code}` shows it landed");
+                tracing::info!(
+                    operation = what,
+                    code,
+                    "a cloud request lost its reply, but repeating it shows that it succeeded"
+                );
                 Ok(())
             }
             (result, _) => result,
@@ -1523,11 +1535,18 @@ impl Drop for RestorePinRelease {
             .spawn(move || {
                 crate::thread_protection::protect_current_thread("restore pin release");
                 if let Err(error) = target.restore_pin_release_on_drop(account_id, pin_id) {
-                    eprintln!("engram: restore pin release failed (pin will expire): {error:?}");
+                    tracing::warn!(
+                        error = ?error,
+                        "could not end the hold on cloud data after a restore; the hold ends by \
+                        itself"
+                    );
                 }
             })
         {
-            eprintln!("engram: restore pin release thread unavailable (pin will expire): {error}");
+            tracing::warn!(
+                error = %error,
+                "could not end the hold on cloud data after a restore; the hold ends by itself"
+            );
         }
     }
 }
@@ -1984,9 +2003,13 @@ impl RetryBudget {
         }
         admit_retry(now_ms().saturating_add(backoff.as_millis() as u64))
             .map_err(RetryError::Answered)?;
-        eprintln!(
-            "engram: {what} transient failure on attempt {attempts}/{TRANSPORT_ATTEMPTS}; retry {attempts} in {}ms: {detail}",
-            backoff.as_millis()
+        tracing::warn!(
+            operation = what,
+            n_attempt = attempts,
+            n_attempt_limit = TRANSPORT_ATTEMPTS,
+            retry_ms = backoff.as_millis() as u64,
+            detail = %detail,
+            "a cloud request failed; trying again"
         );
         Ok(backoff)
     }
@@ -2093,16 +2116,23 @@ fn fenced_write_bounded<T>(
         };
         match readback() {
             Ok(Landing::Landed) => {
-                eprintln!(
-                    "engram: {what} lost transport on attempt {attempt_number}, but readback shows it landed: {detail}"
+                tracing::warn!(
+                    operation = what,
+                    n_attempt = attempt_number,
+                    detail = %detail,
+                    "a cloud request lost its connection, but the cloud shows that it succeeded"
                 );
                 return Ok(Fenced::LandedUnanswered);
             }
             Ok(Landing::NotLanded) if attempt_number < attempts => {
                 let backoff = transport_backoff(attempt_number);
-                eprintln!(
-                    "engram: {what} lost transport on attempt {attempt_number}/{attempts} and readback shows it did not land; retry in {}ms: {detail}",
-                    backoff.as_millis()
+                tracing::warn!(
+                    operation = what,
+                    n_attempt = attempt_number,
+                    n_attempt_limit = attempts,
+                    retry_ms = backoff.as_millis() as u64,
+                    detail = %detail,
+                    "a cloud request lost its connection and did not succeed; trying again"
                 );
                 std::thread::sleep(backoff);
                 attempt_number += 1;

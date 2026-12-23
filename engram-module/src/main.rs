@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// The daemon logs through `tracing` (see `logging`). Only the command line prints.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 //! ck-engram — the wire binary for CortexKit's engram module.
 //!
@@ -47,6 +49,9 @@ mod hub_objects;
 #[cfg(test)]
 mod hub_test_vectors;
 mod keystore;
+mod logging;
+use engram_store::LogLimit;
+use logging::log_recovered_lock;
 mod operator_confirm;
 mod outgoing;
 mod owner_call;
@@ -123,6 +128,11 @@ pub(crate) const READY_CORR: u64 = 2;
 
 pub(crate) const EGRESS_BUFFER: usize = 64;
 
+#[allow(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "answers the command line, and tells whoever started the daemon why it stopped"
+)]
 pub(crate) fn main() -> std::process::ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, doctor_args)) = args.split_first() {
@@ -169,7 +179,9 @@ pub(crate) fn main() -> std::process::ExitCode {
 
     if let Err(error) = real_main() {
         // Print through `Display`, never `Debug`, so a missing `--subc`
-        // reads as a plain sentence instead of `Message("...")`.
+        // reads as a plain sentence instead of `Message("...")`. The reason
+        // is in the log too, but the CortexKit daemon keeps the last stderr
+        // lines of a module that stopped, and shows them.
         eprintln!("ck-engram: {error}");
         std::process::exit(1);
     }
@@ -178,6 +190,29 @@ pub(crate) fn main() -> std::process::ExitCode {
 
 fn real_main() -> Result<(), ModuleError> {
     let process_started_at = std::time::Instant::now();
+    // A command line that is refused opens no log: nothing has started.
+    let config = ModuleConfig::from_env()?;
+    logging::start();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build_version = cli::build_commit(),
+        "the module is starting"
+    );
+    let result = run_daemon(config, process_started_at);
+    match &result {
+        Ok(()) => tracing::info!(
+            elapsed_ms = process_started_at.elapsed().as_millis() as u64,
+            "the module stopped"
+        ),
+        Err(error) => tracing::error!(error = %error, "the module stopped because of an error"),
+    }
+    result
+}
+
+fn run_daemon(
+    config: ModuleConfig,
+    process_started_at: std::time::Instant,
+) -> Result<(), ModuleError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Protect the main thread before startup work: it must not be open to
     // same-user programs. A failure stops the module with an error.
@@ -193,10 +228,7 @@ fn real_main() -> Result<(), ModuleError> {
         engram_core::restore::cache_restore_umask(mask.bits());
     }
 
-    run_to_completion(async move {
-        let config = ModuleConfig::from_env()?;
-        run(config, process_started_at).await
-    })
+    run_to_completion(run(config, process_started_at))
 }
 
 /// How long a finished module waits, in total, for queued replies to flush
@@ -273,8 +305,9 @@ pub(crate) async fn finish_egress(
         Ok(Ok(result)) => result,
         Ok(Err(join)) => Err(ModuleError::Message(join.to_string())),
         Err(_) => {
-            eprintln!(
-                "engram: shutdown stopped waiting after {cap:?} for replies of requests still in flight"
+            tracing::warn!(
+                timeout_ms = cap.as_millis() as u64,
+                "stopped waiting for unanswered requests while shutting down"
             );
             Ok(())
         }
@@ -290,7 +323,7 @@ async fn supervisor_stop() {
             terminate.recv().await;
             return;
         }
-        Err(error) => eprintln!("engram: cannot listen for supervisor stop: {error}"),
+        Err(error) => tracing::warn!(error = %error, "could not listen for the signal to stop"),
     }
     std::future::pending().await
 }
@@ -456,6 +489,10 @@ where
     // route.open as `module_warming` (retryable) instead of relaying binds
     // that would sit unread through the store open and migrations above.
     declare_ready(&writer, config).await?;
+    tracing::info!(
+        elapsed_ms = process_started_at.elapsed().as_millis() as u64,
+        "the module is ready for requests"
+    );
     let settings_task = settings.start(Arc::clone(&state), writer.clone());
     // From here the loop below reads every reply, including those to the self
     // claims that outgoing calls such as the vault's mint.
@@ -555,8 +592,11 @@ where
     );
     let (verifying, uploading) = (verifying.unwrap_or(0), uploading.unwrap_or(0));
     if verifying > 0 || uploading > 0 {
-        eprintln!(
-            "engram: shutdown stopped waiting after {budget:?} for {verifying} session verification and {uploading} upload job(s)"
+        tracing::warn!(
+            n_checks = verifying,
+            n_uploads = uploading,
+            timeout_ms = budget.as_millis() as u64,
+            "stopped waiting for session checks and uploads while shutting down"
         );
     }
     state.operator.close();
@@ -813,8 +853,10 @@ pub(crate) async fn handle_frame(
                 .unwrap_or_else(|_| {
                     format!("undecodable: {}", String::from_utf8_lossy(&frame.body))
                 });
-            eprintln!(
-                "engram: subc refused the readiness declaration ({refusal}); new routes will be refused as warming"
+            tracing::error!(
+                detail = %refusal,
+                "the CortexKit daemon did not accept that this module is ready; it gets no new \
+                requests"
             );
             if let Ok(mut recorded) = state.readiness_refusal.write() {
                 *recorded = Some(refusal);
@@ -912,7 +954,7 @@ pub(crate) async fn handle_frame(
                     .await
                 };
                 if let Err(error) = result {
-                    eprintln!("engram: management request handling failed: {error}");
+                    tracing::warn!(error = %error, "could not answer a request");
                 }
             });
             Ok(true)

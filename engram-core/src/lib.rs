@@ -11,6 +11,8 @@
 //! `.cortexkit/internal-docs/designs/engram-design-v3.md` (frozen 2026-07-11). Requirement IDs in
 //! comments (REQ-*) refer to `.cortexkit/internal-docs/designs/requirements.tsv` rows.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod account;
 #[cfg(feature = "client")]
 pub mod allocator;

@@ -255,6 +255,14 @@ impl Jobs {
             )?;
             Ok(Ok(json!({"jobId": hex16(&id)})))
         })?;
+        tracing::info!(
+            kind = match kind {
+                BackupJobKind::Restore => "restore",
+                BackupJobKind::Export => "export",
+            },
+            job_id = %hex16(&id),
+            "a restore or export started"
+        );
         *active = Some(Arc::clone(&job));
         let state = Arc::clone(state);
         tokio::task::spawn_blocking(move || {

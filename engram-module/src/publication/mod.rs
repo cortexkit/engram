@@ -54,9 +54,10 @@ impl Drop for ProvisionalDirectory {
             // for each use already removes.
             if let Err(error) = std::fs::remove_dir_all(&self.path) {
                 if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!(
-                        "engram: scratch {} not removed ({error}); startup reclaim retries it",
-                        self.path.display()
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        error = %error,
+                        "could not remove a temporary folder; the next start removes it"
                     );
                 }
             }
@@ -101,11 +102,14 @@ pub(crate) fn commit_generation_after_staging_barrier(
 /// vocabulary of the thing it was watching.
 pub(crate) fn log_cloud_quota(state: &EngramState) {
     let Some(ks) = state.enrollment() else {
-        eprintln!("engram: quota diagnostic skipped (not enrolled)");
+        tracing::debug!(reason = "not_enrolled", "the cloud storage use is not read");
         return;
     };
     let Some(target) = state.cloud_worker_target(&json!({}), &ks, state.keystore.as_ref()) else {
-        eprintln!("engram: quota diagnostic skipped (no cloud target or no worker token)");
+        tracing::debug!(
+            reason = "cloud_not_ready",
+            "the cloud storage use is not read"
+        );
         return;
     };
     match target.get_state(&ks.account_id) {
@@ -114,11 +118,15 @@ pub(crate) fn log_cloud_quota(state: &EngramState) {
             st.get("quota_bytes").and_then(serde_json::Value::as_u64),
         ) {
             (Some(used), Some(quota)) => {
-                eprintln!("engram: cloud quota used_bytes={used} quota_bytes={quota}")
+                tracing::info!(
+                    used_bytes = used,
+                    quota_bytes = quota,
+                    "read the cloud storage use"
+                )
             }
-            _ => eprintln!("engram: /state omitted or malformed used_bytes/quota_bytes"),
+            _ => tracing::warn!("the cloud did not report its storage use"),
         },
-        Err(e) => eprintln!("engram: quota diagnostic failed: {e:?}"),
+        Err(e) => tracing::warn!(error = ?e, "could not read the cloud storage use"),
     }
 }
 
@@ -145,13 +153,15 @@ pub(crate) async fn drain_staged_backlog(
         Ok(None) => Vec::new(),
         Ok(Some(Ok(rows))) => rows,
         Ok(Some(Err((code, error)))) => {
-            eprintln!(
-                "engram scheduler: backlog drain skipped, staged generations unreadable [{code}]: {error}"
+            tracing::warn!(
+                code = %code,
+                error = %error,
+                "waiting backups are not uploaded, because they could not be listed"
             );
             return false;
         }
         Err(join) => {
-            eprintln!("engram scheduler: backlog drain skipped, listing panicked: {join}");
+            tracing::warn!(error = %join, "listing the waiting backups stopped unexpectedly");
             return false;
         }
     };
@@ -169,9 +179,9 @@ pub(crate) async fn drain_staged_backlog(
         .await;
         match outcome {
             Ok(Ok(response)) if response["published"] == true => {
-                eprintln!(
-                    "engram scheduler: drained backlog generation {} (published)",
-                    response["generation"]
+                tracing::info!(
+                    generation_ref = %response["generation"],
+                    "uploaded a waiting backup"
                 );
                 return true;
             }
@@ -179,7 +189,12 @@ pub(crate) async fn drain_staged_backlog(
             Ok(Err((code, _))) if code == STAGED_GENERATION_RETIRED => continue,
             Ok(Err((code, _))) if code == backup_app::pause::PAUSED || code == "busy" => break,
             Ok(Err((code, message))) => {
-                eprintln!("engram scheduler: backlog drain gen {seq} failed [{code}]: {message}");
+                tracing::warn!(
+                    generation_ref = seq,
+                    code = %code,
+                    detail = %message,
+                    "could not upload a waiting backup"
+                );
                 // CloudTarget uses reqwest's blocking client. Keep its quota
                 // diagnostic on the blocking pool too; dropping that client's
                 // private runtime on this async task panics and kills the drain.
@@ -187,14 +202,21 @@ pub(crate) async fn drain_staged_backlog(
                 if let Err(join) =
                     tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
                 {
-                    eprintln!("engram scheduler: quota diagnostic panicked: {join}");
+                    tracing::warn!(
+                        error = %join,
+                        "reading the cloud storage use stopped unexpectedly"
+                    );
                 }
                 if code != "stale_dedup_plan" {
                     break;
                 }
             }
             Err(join) => {
-                eprintln!("engram scheduler: backlog drain panicked: {join}");
+                tracing::error!(
+                    generation_ref = seq,
+                    error = %join,
+                    "uploading a waiting backup stopped unexpectedly"
+                );
                 break;
             }
         }
@@ -1054,10 +1076,12 @@ impl EngramState {
                     condemned_object_ids,
                 } = lapse_recovery
                 {
-                    eprintln!(
-                        "engram: lapsed reservation on pub_id {} ({code}); a fresh publication id cannot re-claim objects the previous one may still hold, so re-capturing directly ({} condemned object ids are known locally)",
-                        hex16(&attempt.pub_id),
-                        condemned_object_ids.len()
+                    tracing::warn!(
+                        pub_id = %hex16(&attempt.pub_id),
+                        code = %code,
+                        n_objects = condemned_object_ids.len(),
+                        "the cloud's reservation for this upload has run out; making the backup \
+                        again"
                     );
                     let detail = recover_stale_publish_plan(
                         store,
@@ -1090,9 +1114,10 @@ impl EngramState {
             );
         }
         if let Err(cloud::CloudError::StagingRootInvalid(detail)) = &result {
-            eprintln!(
-                "engram: staged manifest for generation {} failed verification: {detail}",
-                generation.device_seq
+            tracing::warn!(
+                generation_ref = generation.device_seq,
+                detail = %detail,
+                "the contents list of a waiting backup is damaged"
             );
             return self.recover_unusable_staging(
                 params,
@@ -1108,15 +1133,15 @@ impl EngramState {
                 ) {
                     (Some(used), Some(quota)) => {
                         *failure_quota = Some((used, quota));
-                        eprintln!(
-                            "engram: publish-failure cloud quota used_bytes={used} quota_bytes={quota}"
+                        tracing::info!(
+                            used_bytes = used,
+                            quota_bytes = quota,
+                            "read the cloud storage use"
                         );
                     }
-                    _ => eprintln!(
-                        "engram: publish-failure /state omitted or malformed used_bytes/quota_bytes"
-                    ),
+                    _ => tracing::warn!("the cloud did not report its storage use"),
                 },
-                Err(e) => eprintln!("engram: publish-failure quota read failed: {e:?}"),
+                Err(e) => tracing::warn!(error = ?e, "could not read the cloud storage use"),
             }
         }
         let (mut response, advanced_cursor) = match result {
@@ -1222,10 +1247,10 @@ impl EngramState {
                 true
             }
             DedupRebuildOutcome::Unreadable(failure) => {
-                eprintln!(
-                    "engram: dedup and page-map caches not refreshed after publishing generation {}: {}",
-                    generation.device_seq,
-                    failure.describe()
+                tracing::warn!(
+                    generation_ref = generation.device_seq,
+                    detail = failure.describe(),
+                    "the indexes for the next backup were not refreshed after an upload"
                 );
                 false
             }
@@ -1241,17 +1266,22 @@ impl EngramState {
                     let dir = kf.data_dir().join("staging").join(hex16(&pub_id));
                     if let Err(error) = std::fs::remove_dir_all(&dir) {
                         if error.kind() != std::io::ErrorKind::NotFound {
-                            eprintln!(
-                                "engram: published staging {} not removed: {error}",
-                                dir.display()
+                            tracing::warn!(
+                                path = %dir.display(),
+                                error = %error,
+                                "could not remove the local files of an uploaded backup"
                             );
                         }
                     }
                 }
             }
-            Some(Err(error)) => eprintln!(
-                "engram: published predecessors not listed, their staging is kept: {error}"
-            ),
+            Some(Err(error)) => {
+                tracing::warn!(
+                    error = %error,
+                    "the local files of uploaded backups are kept, because the uploaded backups \
+                    could not be listed"
+                )
+            }
             // Some reused pieces may exist only in predecessor staging.
             None => {}
         }

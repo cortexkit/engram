@@ -320,7 +320,11 @@ pub(crate) const CLEANUP_SENTENCE: &str = "Files left over from an interrupted a
 /// anyway: archive requests are refused, and `run` tries again.
 pub(crate) fn clean_up_at_startup(state: &EngramState, store: &EngramStore, data_dir: &Path) {
     if let Err(error) = recover_startup(state, store, data_dir) {
-        eprintln!("engram: archives wait for a cleanup that failed: {error}");
+        tracing::warn!(
+            error = %error,
+            "archives wait, because files left over from an interrupted archive could not be \
+            cleaned up"
+        );
         state
             .hub_cuts
             .archive_cleanup_pending
@@ -350,13 +354,19 @@ async fn finish_cleanup(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>) {
         .unwrap_or_else(|error| Err(error.to_string()));
         match cleaned {
             Ok(()) => {
-                eprintln!("engram: the archive cleanup succeeded");
+                tracing::info!("cleaned up the files left over from an interrupted archive");
                 state
                     .hub_cuts
                     .archive_cleanup_pending
                     .store(false, Ordering::Release);
             }
-            Err(error) => eprintln!("engram: archives still wait for their cleanup: {error}"),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "archives wait, because files left over from an interrupted archive could not \
+                    be cleaned up"
+                )
+            }
         }
     }
 }
@@ -741,11 +751,27 @@ impl Attempt {
         let lock = state.hub_cuts.archive_locks.for_id(self.id);
         let _guard = lock.lock().unwrap();
         let finished = match &self.result {
-            Ok(Some(file)) => store.finish_archive_write(self.id, file.size, file.sha256)?,
+            Ok(Some(file)) => {
+                let finished = store.finish_archive_write(self.id, file.size, file.sha256)?;
+                if finished {
+                    tracing::info!(
+                        archive_id = %crate::hex16(&self.id),
+                        file_bytes = file.size,
+                        "wrote and checked an archive"
+                    );
+                }
+                finished
+            }
             Ok(None) | Err(Failure::Retry(_)) => false,
             Err(error) => {
                 let (code, detail) = error.outcome();
                 store.fail_archive_write(self.id, code, detail)?;
+                tracing::error!(
+                    archive_id = %crate::hex16(&self.id),
+                    code,
+                    detail,
+                    "an archive could not be written"
+                );
                 false
             }
         };
@@ -831,9 +857,18 @@ async fn run_work(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>, work: Work)
         .await
         {
             Ok(Ok(attempt)) => break attempt,
-            Ok(Err(error)) => eprintln!("archive job lookup deferred: {error}"),
+            Ok(Err(error)) => {
+                // Tried every second for as long as the database cannot be read.
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = %error,
+                        "an archive waits, because the local database could not be read"
+                    );
+                }
+            }
             Err(error) => {
-                eprintln!("archive writer stopped: {error}");
+                tracing::error!(error = %error, "writing an archive stopped unexpectedly");
                 break None;
             }
         }
@@ -843,7 +878,7 @@ async fn run_work(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>, work: Work)
         return false;
     };
     let retry = if let Err(Failure::Retry(message)) = &attempt.result {
-        eprintln!("archive deferred: {message}");
+        tracing::warn!(detail = %message, "an archive could not be written yet; trying again");
         true
     } else {
         false
@@ -860,11 +895,21 @@ async fn run_work(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>, work: Work)
         {
             Ok((_, Ok(()))) => return retry,
             Ok((pending, Err(error))) => {
-                eprintln!("archive completion deferred: {error}");
+                // Tried every second for as long as the result cannot be saved.
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = %error,
+                        "could not save the result of an archive yet; trying again"
+                    );
+                }
                 attempt = pending;
             }
             Err(error) => {
-                eprintln!("archive completion stopped: {error}");
+                tracing::error!(
+                    error = %error,
+                    "saving the result of an archive stopped unexpectedly"
+                );
                 return false;
             }
         }

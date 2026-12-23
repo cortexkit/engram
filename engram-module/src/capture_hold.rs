@@ -151,21 +151,28 @@ impl WireCaptureHold {
             match self.release_once(module_id, &params, capture_id) {
                 ReleaseOutcome::Released => return,
                 ReleaseOutcome::OwnerRefused(error) => {
-                    eprintln!(
-                        "capture hold: {module_id} refused the release of {what} ({error}); \
-                         leaving it to the owner's expiry"
+                    tracing::warn!(
+                        module_id,
+                        error = %error,
+                        detail = %what,
+                        "a module refused to end the hold on its data; the hold ends by itself"
                     );
                     return;
                 }
                 ReleaseOutcome::Transport(transport) if attempt == 1 => {
-                    eprintln!(
-                        "capture hold: release of {what} to {module_id} failed once ({transport}); retrying"
+                    tracing::warn!(
+                        module_id,
+                        error = %transport,
+                        detail = %what,
+                        "could not end the hold on a module's data; trying once more"
                     );
                 }
                 ReleaseOutcome::Transport(transport) => {
-                    eprintln!(
-                        "capture hold: release of {what} to {module_id} failed twice ({transport}); \
-                         leaving it to the owner's expiry"
+                    tracing::warn!(
+                        module_id,
+                        error = %transport,
+                        detail = %what,
+                        "could not end the hold on a module's data; the hold ends by itself"
                     );
                 }
             }
@@ -226,9 +233,10 @@ impl CaptureHold for WireCaptureHold {
 
     fn release(&mut self, module_id: &str, hold_id: &str) {
         let Some(capture_id) = self.held.remove(hold_id) else {
-            eprintln!(
-                "capture hold: release of {hold_id} to {module_id} names no hold this capture \
-                 was granted; nothing sent"
+            tracing::warn!(
+                module_id,
+                hold_id,
+                "the hold on a module's data does not belong to this backup; it is not ended"
             );
             return;
         };

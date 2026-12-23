@@ -68,9 +68,10 @@ impl ActiveImport {
                 })
                 .unwrap();
             if waited.timed_out() {
-                eprintln!(
-                    "hub takeover {}: abort committed but import teardown timed out",
-                    crate::hex16(&id)
+                tracing::warn!(
+                    move_id = %crate::hex16(&id),
+                    "receiving a session was cancelled, but its last step is still running after \
+                    30 seconds"
                 );
             }
         }
@@ -379,7 +380,15 @@ impl Stop {
     }
 
     fn defer(context: &str, error: impl std::fmt::Display) -> Self {
-        eprintln!("hub takeover {context}: {error}");
+        // Some of these steps are tried again within seconds.
+        static LIMIT: crate::LogLimit = crate::LogLimit::new();
+        if LIMIT.allow() {
+            tracing::warn!(
+                step = context,
+                error = %error,
+                "receiving a session is put off; trying again"
+            );
+        }
         Self::Deferred
     }
 }
@@ -717,6 +726,26 @@ fn stream_result(
     }
 }
 
+fn log_takeover_failure(id: [u8; 16], failure: &HubTakeoverFailure) {
+    let move_id = crate::hex16(&id);
+    let detail = failure.detail.as_ref().map(ToString::to_string);
+    if failure.retryable() {
+        tracing::warn!(
+            move_id = %move_id,
+            code = %failure.code,
+            detail,
+            "receiving sessions was interrupted; trying again"
+        );
+    } else {
+        tracing::error!(
+            move_id = %move_id,
+            code = %failure.code,
+            detail,
+            "receiving sessions failed"
+        );
+    }
+}
+
 pub(super) async fn tick(
     state: &EngramState,
     store: &EngramStore,
@@ -749,21 +778,7 @@ pub(super) async fn tick(
                 // The refusal reaches the move driver through cut.status; log it too so
                 // a stopped move can be diagnosed on this computer. Codes and
                 // details here are engram's own, never key material.
-                eprintln!(
-                    "engram: hub cut {} takeover {} ({}){}",
-                    crate::hex16(&id),
-                    if failure.retryable() {
-                        "retrying"
-                    } else {
-                        "failed"
-                    },
-                    failure.code,
-                    failure
-                        .detail
-                        .as_ref()
-                        .map(|detail| format!(": {detail}"))
-                        .unwrap_or_default(),
-                );
+                log_takeover_failure(id, &failure);
                 if let Err(error) = store.fail_hub_takeover(id, &failure) {
                     // A full database may not even have room for the failure status.
                     if let Some(index) = failure.index {
@@ -776,6 +791,12 @@ pub(super) async fn tick(
                 }
             }
             Err(Stop::Closed) => active.retries.lock().unwrap().forget_cut(id),
+            Ok(()) if matches!(store.hub_takeover_running(id), Ok(false)) => {
+                tracing::info!(
+                    move_id = %crate::hex16(&id),
+                    "received sessions from another computer or an archive"
+                );
+            }
             _ => {}
         }
     }
@@ -800,7 +821,15 @@ pub(super) async fn run(state: &EngramState, store: &EngramStore, data_dir: &Pat
         {
             Ok(had_work) => had_work,
             Err(error) => {
-                eprintln!("hub takeover driver: {error}");
+                // A database fault lasts, and this loop runs every few seconds.
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = %error,
+                        "receiving sessions waits, because the local database could not be \
+                        used"
+                    );
+                }
                 true
             }
         };

@@ -117,9 +117,10 @@ impl Directory {
             // A read-only temporary file couldn't be deleted either.
             let _ = set_read_only(&temp, false);
             if let Err(error) = set_read_only(&target, true) {
-                eprintln!(
-                    "engram: could not mark {} read-only again: {error}",
-                    target.display()
+                tracing::warn!(
+                    path = %target.display(),
+                    error = %error,
+                    "could not make a project file read-only again"
                 );
             }
         }

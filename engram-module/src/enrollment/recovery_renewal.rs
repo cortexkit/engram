@@ -77,7 +77,11 @@ pub(crate) async fn run(state: Arc<EngramState>) {
         })
         .await;
         if let Ok(Err((code, detail))) = result {
-            eprintln!("engram: recovery key check [{code}]: {detail}");
+            tracing::warn!(
+                code = %code,
+                detail = %detail,
+                "the check of the recovery key did not finish"
+            );
         }
     }
 }

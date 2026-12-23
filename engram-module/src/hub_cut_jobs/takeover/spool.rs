@@ -154,7 +154,10 @@ impl Spool {
 impl Drop for Spool {
     fn drop(&mut self) {
         if let Err(error) = remove(&self.dir) {
-            eprintln!("hub takeover spool cleanup: {error}");
+            tracing::warn!(
+                error = %error,
+                "could not remove the temporary files of a session that was received"
+            );
         }
     }
 }
@@ -180,12 +183,21 @@ pub(super) fn sweep(root: &Path) {
                         .is_some()
                     {
                         if let Err(error) = remove(&entry.path()) {
-                            eprintln!("hub takeover stale spool: {error}");
+                            tracing::warn!(
+                                error = %error,
+                                "could not remove the temporary files of a session that was \
+                                received"
+                            );
                         }
                     }
                 }
             }
-            Err(error) => eprintln!("hub takeover spool sweep: {error}"),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "could not look for temporary files of received sessions"
+                )
+            }
         }
     }
 }

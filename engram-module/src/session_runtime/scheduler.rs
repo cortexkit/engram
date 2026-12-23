@@ -234,10 +234,7 @@ impl SessionWriterScheduler {
     fn record_deferral(&mut self, row: &engram_store::LeaseRow) -> Option<session::WriterDeferral> {
         let reason = session::WriterDeferral::for_row(row);
         if self.deferrals.insert(row.session_ref, reason) != Some(reason) {
-            eprintln!(
-                "engram: session {} writer deferral: {reason:?}",
-                hex16(&row.session_ref)
-            );
+            log_writer_deferral(row.session_ref, reason);
         }
         reason
     }
@@ -314,7 +311,7 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
                 }
                 let target = writer_state.cloud_target(&json!({}))?;
                 let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
-                    eprintln!("engram: recovering poisoned session writer scheduler");
+                    log_recovered_lock("session_scheduler");
                     scheduler.clear_poison();
                     error.into_inner()
                 });
@@ -341,11 +338,49 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
     }
 }
 
+/// Log what holds back a session's uploads, once each time that changes. A
+/// session whose lease is not active is normal: nothing writes to it.
+fn log_writer_deferral(session: [u8; 16], reason: Option<session::WriterDeferral>) {
+    let session = hex16(&session);
+    match reason {
+        None => tracing::debug!(session = %session, "nothing holds back a session's uploads"),
+        Some(session::WriterDeferral::LeaseNotActive(state)) => tracing::debug!(
+            session = %session,
+            state = state.as_str(),
+            "a session has no active lease, so it uploads nothing"
+        ),
+        Some(session::WriterDeferral::PublicationBlocked(state)) => tracing::warn!(
+            session = %session,
+            state = state.as_str(),
+            "a session cannot upload"
+        ),
+    }
+}
+
+fn log_local_session_bind_failure(code: &str, detail: &str) {
+    // Every pass of the scheduler tries these sessions again.
+    static LIMIT: LogLimit = LogLimit::new();
+    if LIMIT.allow() {
+        tracing::warn!(
+            code,
+            detail,
+            "sessions kept only on this computer could not be uploaded yet"
+        );
+    }
+}
+
 fn prune_session_discards(store: &engram_store::EngramStore) {
     let pending = match store.pending_session_discard_prunes() {
         Ok(pending) => pending,
         Err(error) => {
-            eprintln!("engram: cannot load session discard prunes: {error}");
+            // Checked on every pass of the session scheduler.
+            static LIMIT: LogLimit = LogLimit::new();
+            if LIMIT.allow() {
+                tracing::warn!(
+                    error = %error,
+                    "could not read which discarded sessions to clean up"
+                );
+            }
             return;
         }
     };
@@ -353,10 +388,16 @@ fn prune_session_discards(store: &engram_store::EngramStore) {
         match store.prune_session_discard_batch(session, &stream) {
             Ok(true) => SESSION_WRITER_WAKE.notify_one(),
             Ok(false) => {}
-            Err(error) => eprintln!(
-                "engram: cannot prune discarded session {}: {error}",
-                hex16(&session)
-            ),
+            Err(error) => {
+                static LIMIT: LogLimit = LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        session = %hex16(&session),
+                        error = %error,
+                        "could not clean up a discarded session"
+                    );
+                }
+            }
         }
     }
 }
@@ -577,10 +618,15 @@ impl EngramState {
         let renewal_target = match built {
             Ok(renewal) => renewal,
             Err(error) => {
-                eprintln!(
-                    "session lease renewal target unavailable at {}: {error:?}",
-                    session_wall_now_ms()
-                );
+                // Without a connection, this is tried again every few seconds.
+                static LIMIT: LogLimit = LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = ?error,
+                        "the leases of the sessions cannot be extended, because the cloud \
+                        cannot be used"
+                    );
+                }
                 for row in &rows {
                     if matches!(
                         row.state,
@@ -692,7 +738,7 @@ impl EngramState {
 
     pub(crate) fn session_lane_for(&self, session_ref: [u8; 16]) -> Arc<SessionLane> {
         let mut lanes = self.session_lane.lock().unwrap_or_else(|error| {
-            eprintln!("engram: recovering poisoned session lane registry");
+            log_recovered_lock("session_upload_registry");
             self.session_lane.clear_poison();
             error.into_inner()
         });
@@ -769,7 +815,7 @@ impl EngramState {
         session_ref: [u8; 16],
     ) -> Arc<std::sync::Mutex<()>> {
         let mut fences = self.session_handoff_fence.lock().unwrap_or_else(|error| {
-            eprintln!("engram: recovering poisoned session handoff fence registry");
+            log_recovered_lock("session_handoff_registry");
             self.session_handoff_fence.clear_poison();
             error.into_inner()
         });
@@ -1210,7 +1256,7 @@ impl EngramState {
                 return RecoveryAttempt::Deferred(retry_after)
             }
             Err(std::sync::TryLockError::Poisoned(error)) => {
-                eprintln!("engram: recovering poisoned per-session upload lane");
+                log_recovered_lock("session_upload");
                 lane.clear_poison();
                 error.into_inner()
             }
@@ -1377,7 +1423,7 @@ impl EngramState {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return retry_soon(),
             Err(std::sync::TryLockError::Poisoned(error)) => {
-                eprintln!("engram: recovering poisoned per-session upload lane");
+                log_recovered_lock("session_upload");
                 lane.clear_poison();
                 error.into_inner()
             }
@@ -1700,7 +1746,16 @@ impl EngramState {
         };
         if let Some(result) = self.resync_session_door_control_head(target, &ks) {
             if let Err((code, detail)) = result {
-                eprintln!("engram: session door control sync: [{code}] {detail}");
+                // Every pass of the session scheduler tries this again.
+                static LIMIT: LogLimit = LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        code = %code,
+                        detail = %detail,
+                        "session uploads wait, because the account's signed history could not \
+                        be read"
+                    );
+                }
                 return;
             }
             let Some(current) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
@@ -1789,7 +1844,7 @@ impl EngramState {
             match self.bind_locally_held_sessions(target, &ks, store, scheduler) {
                 Ok(handed) => handed,
                 Err((code, reason)) => {
-                    eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
+                    log_local_session_bind_failure(&code, &reason);
                     false
                 }
             };
@@ -1872,7 +1927,7 @@ impl EngramState {
             if let Err((code, reason)) =
                 self.bind_locally_held_sessions(target, &ks, store, scheduler)
             {
-                eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
+                log_local_session_bind_failure(&code, &reason);
             }
         }
         let Ok(upload_store) = store.enrollment_scope() else {
@@ -1905,7 +1960,7 @@ impl EngramState {
                     continue;
                 }
                 Err(std::sync::TryLockError::Poisoned(error)) => {
-                    eprintln!("engram: recovering poisoned per-session upload lane");
+                    log_recovered_lock("session_upload");
                     lane.clear_poison();
                     error.into_inner()
                 }
@@ -1998,7 +2053,12 @@ impl EngramState {
             Ok(None) => None,
             Ok(Some(wait)) => Some(wait),
             Err((code, detail)) => {
-                eprintln!("engram: a wipe by another device waits for its cleanup here: [{code}] {detail}");
+                tracing::warn!(
+                    code = %code,
+                    detail = %detail,
+                    "another computer wiped the cloud copies, but the records here could not be \
+                    cleaned up yet; trying again"
+                );
                 Some(crate::backup_wipe::WIPE_RECHECK)
             }
         };
@@ -2029,7 +2089,7 @@ impl EngramState {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return,
             Err(std::sync::TryLockError::Poisoned(error)) => {
-                eprintln!("engram: recovering poisoned per-session upload lane");
+                log_recovered_lock("session_upload");
                 lane.clear_poison();
                 error.into_inner()
             }

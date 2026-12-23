@@ -564,7 +564,18 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         // an unchanged expiry permits one retry, and a foreign holder or term
         // proves this writer lost the lease.
         let readback = self.transport.signed_read(self.session_ref);
-        eprintln!("session lease renewal readback session={} at={} term={} deadline={} send_error={send_error:?} result={readback:?}", crate::hex16(&self.session_ref), wall_now_ms(), term, deadline);
+        // While the cloud is out of reach, this happens to every session.
+        static LIMIT: crate::LogLimit = crate::LogLimit::new();
+        if LIMIT.allow() {
+            tracing::warn!(
+                session = %crate::hex16(&self.session_ref),
+                term,
+                deadline_at_ms = deadline,
+                error = ?send_error,
+                detail = ?readback,
+                "extending a session's lease got no clear answer; asked the cloud what it has"
+            );
+        }
         match readback {
             Ok(read) => match classify_renewal_readback(
                 read,
@@ -714,9 +725,11 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             Ok(()) => self.complete_release(idle),
             Err(send_error) => match self.transport.signed_read(self.session_ref) {
                 Ok(read) if release_landed(read, holder, term) => {
-                    eprintln!(
-                        "engram: session lease release reported {send_error:?}, but readback \
-                         proves it landed; reconciling"
+                    tracing::info!(
+                        session = %crate::hex16(&self.session_ref),
+                        error = ?send_error,
+                        "giving back a session's lease lost its reply, but the cloud shows that \
+                        it succeeded"
                     );
                     self.complete_release(idle)
                 }

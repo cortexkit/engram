@@ -67,7 +67,11 @@ pub(crate) fn session_upload_error(
             ("unavailable".into(), "writer_defect: invalid_input".into())
         }
         defect if defect.writer_defect() => {
-            eprintln!("engram: session writer defect: {defect:?}");
+            // The same session runs into the same defect on every pass.
+            static LIMIT: crate::LogLimit = crate::LogLimit::new();
+            if LIMIT.allow() {
+                tracing::error!(error = ?defect, "a session upload stopped on an internal error");
+            }
             ("unavailable".into(), format!("writer_defect: {defect:?}"))
         }
         session::writer::UploadError::StorageCeiling => (
@@ -157,7 +161,7 @@ pub(crate) fn session_mutation(
     }
     let lane = state.session_lane_for(EngramState::session_ref(params)?);
     let _guard = lane.lock().unwrap_or_else(|error| {
-        eprintln!("engram: recovering poisoned per-session upload lane");
+        log_recovered_lock("session_upload");
         lane.clear_poison();
         error.into_inner()
     });
@@ -851,9 +855,10 @@ impl EngramState {
             .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(60))
         {
             progress.skip_logged_at.insert(session_ref, now);
-            eprintln!(
-                "engram: session {} lease renewal skipped: {reason}",
-                hex16(&session_ref)
+            tracing::warn!(
+                session = %hex16(&session_ref),
+                detail = reason,
+                "a session's lease was not extended"
             );
         }
     }
@@ -872,9 +877,11 @@ impl EngramState {
             .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(60))
         {
             progress.upload_failure_logged_at.insert(session_ref, now);
-            eprintln!(
-                "engram: session {} writer pass failed: [{code}] {reason:?}",
-                hex16(&session_ref)
+            tracing::warn!(
+                session = %hex16(&session_ref),
+                code = %code,
+                detail = %reason,
+                "could not upload a session; it will be tried again"
             );
         }
     }
@@ -920,11 +927,19 @@ impl EngramState {
             .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(60))
         {
             progress.recovery_logged_at.insert(session_ref, now);
-            let outcome = if retrying { "retrying" } else { "failed" };
-            eprintln!(
-                "engram: session {} lease recovery {outcome}: {reason}",
-                hex16(&session_ref)
-            );
+            if retrying {
+                tracing::warn!(
+                    session = %hex16(&session_ref),
+                    detail = %reason,
+                    "could not get back a session's lease; trying again"
+                );
+            } else {
+                tracing::error!(
+                    session = %hex16(&session_ref),
+                    detail = %reason,
+                    "could not get back a session's lease"
+                );
+            }
         }
     }
 
@@ -954,9 +969,9 @@ impl EngramState {
         progress.recovery_retries.remove(&session_ref);
         progress.held_elsewhere.remove(&session_ref);
         if progress.previous_lease_waits.insert(session_ref) {
-            eprintln!(
-                "engram: session {} waiting for the previous lease to expire",
-                hex16(&session_ref)
+            tracing::info!(
+                session = %hex16(&session_ref),
+                "a session waits until its previous lease ends"
             );
         }
     }

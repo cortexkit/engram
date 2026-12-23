@@ -13,7 +13,7 @@ repository.workspace = true
 # client-side machinery. "client" gates everything that compresses or
 # touches disk (zstd), "capture-db" additionally links bundled SQLite.
 default = ["client", "capture-db"]
-client = ["dep:zstd", "dep:rmp-serde", "dep:cortexkit-lease", "dep:cortexkit-store-types", "dep:hpke", "dep:base64", "dep:rustix", "dep:windows", "dep:block2"]
+client = ["dep:zstd", "dep:rmp-serde", "dep:cortexkit-lease", "dep:cortexkit-store-types", "dep:hpke", "dep:base64", "dep:rustix", "dep:windows", "dep:block2", "dep:tracing"]
 capture-db = ["client", "dep:rusqlite"]
 # Test-only hooks other crates' tests need (for example, sealing page-db slabs
 # Raw to reproduce heads written before slabs were compressed). Enabled only
@@ -41,6 +41,7 @@ serde_json = { workspace = true }
 rmp-serde = { version = "1.3", optional = true }
 zstd = { workspace = true, optional = true }
 thiserror = { workspace = true }
+tracing = { workspace = true, optional = true }
 subtle = "2"
 caseless = { workspace = true }
 unicode-normalization = { workspace = true }

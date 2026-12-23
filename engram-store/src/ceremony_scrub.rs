@@ -66,7 +66,12 @@ pub(super) fn finish(store: &SqliteStore) -> Result<(), StoreError> {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
         });
         if let Some((elapsed, before)) = vacuum {
-            eprintln!("engram store: ceremony scrub VACUUM took {} ms; database bytes {:?} -> {:?}", elapsed.as_millis(), before, bytes());
+            tracing::info!(
+                elapsed_ms = elapsed.as_millis() as u64,
+                before_bytes = before,
+                after_bytes = bytes(),
+                "rewrote the local database to remove old key material"
+            );
         }
         let truncated = match checkpoint {
             Ok((busy, frames, checkpointed)) => busy == 0 && frames <= 0 && checkpointed <= 0,
@@ -74,7 +79,10 @@ pub(super) fn finish(store: &SqliteStore) -> Result<(), StoreError> {
             Err(error) => return Err(error),
         };
         if !truncated {
-            eprintln!("engram store: ceremony scrub WAL checkpoint deferred; will retry on the next open");
+            tracing::warn!(
+                "old key material may remain in the local database's write log; removing it is \
+                tried again at the next start"
+            );
             return Ok(());
         }
         // The marker's deletion can create a new frame, but it contains only

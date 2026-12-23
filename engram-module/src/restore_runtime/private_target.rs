@@ -507,7 +507,10 @@ impl Directory {
                 Payload::File(..) => AtFlags::empty(),
             };
             if let Err(error) = fs::unlinkat(parent, name, flags) {
-                eprintln!("engram: could not remove private restore output on refusal: {error}");
+                tracing::warn!(
+                    error = %error,
+                    "could not remove the files of a restore that was refused"
+                );
             }
         }
         let _ = fs::fsync(parent);

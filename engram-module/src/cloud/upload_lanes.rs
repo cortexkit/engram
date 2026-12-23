@@ -356,9 +356,9 @@ impl<F: FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>> Coordinator<'_, F>
             .all(|running| running.sharing >= could_run)
         {
             self.limit.rise();
-            eprintln!(
-                "engram: object uploads are steady again; continuing with {} upload lanes",
-                self.limit.current()
+            tracing::info!(
+                n_lanes = self.limit.current(),
+                "uploads are steady again; using more parallel uploads"
             );
         }
     }
@@ -425,9 +425,11 @@ impl<F: FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>> Coordinator<'_, F>
             let before = self.limit.current();
             self.limit.lost(attempt.limit);
             if self.limit.current() < before {
-                eprintln!(
-                    "engram: an object upload lost its connection or timed out; continuing with {} upload lane(s) instead of {before}: {detail}",
-                    self.limit.current()
+                tracing::warn!(
+                    n_lanes = self.limit.current(),
+                    n_lanes_before = before,
+                    detail = %detail,
+                    "an upload lost its connection or timed out; using fewer parallel uploads"
                 );
             }
         }

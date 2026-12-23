@@ -33,6 +33,7 @@ engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
 cortexkit-doctor = "=0.6.1"
 cortexkit-lease = "=0.1.11"
+cortexkit-log = "=0.3.8"
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 blake3 = { workspace = true }
@@ -62,6 +63,7 @@ nuid = "0.5"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 tokio-util = { workspace = true }
+tracing = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -81,3 +83,4 @@ nkeys = "0.4.5"
 tokio = { workspace = true, features = ["test-util"] }
 subc-daemon = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

@@ -730,9 +730,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-log"
-version = "0.3.7"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a57138f104249fb102f9844a24eeefe434bfb0665269028f4e207cea850f9be"
+checksum = "dccb23b728ee6fa4e59d88f866884f0d87b57dc0d4cdcda4e203f7c5e4406a98"
 dependencies = [
  "chrono",
  "cortexkit-lease",
@@ -976,6 +976,7 @@ dependencies = [
  "sha2",
  "subtle",
  "thiserror",
+ "tracing",
  "unicode-normalization",
  "windows",
  "windows-sys 0.61.2",
@@ -999,6 +1000,7 @@ dependencies = [
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
  "cortexkit-lease",
+ "cortexkit-log",
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-test-support",
@@ -1029,6 +1031,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1044,6 +1048,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tracing",
  "zeroize",
 ]
 

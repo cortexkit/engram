@@ -2454,27 +2454,27 @@ thread_local! {
     static REDUNDANCY_TEST_MIN_SAVED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// The log line a capture prints when the redundancy rule had candidates:
-/// what it selected, the projected closure before and after, and, when it
-/// did not fire, why.
-fn redundancy_log_line(entry_id: &str, effect: &RedundancyEffect) -> String {
-    let mut line = format!(
-        "engram: page-db capture {entry_id} redundancy_slabs={} projected_before={} \
-         projected_after={} fired={}",
-        effect.slabs, effect.closure_before, effect.closure_after, effect.fired
-    );
-    if !effect.fired {
-        let saving = effect.closure_before - effect.best_closure;
-        if saving == 0 {
-            line.push_str(" reason=\"no run of candidates shrinks the closure\"");
-        } else {
-            line.push_str(&format!(
-                " reason=\"best run saves {saving} objects, below the minimum of {}\"",
-                effect.minimum_saving
-            ));
-        }
+/// Log what the redundancy rule did in a capture that had candidates: what it
+/// selected, the projected closure before and after, and, when it did not
+/// fire, how much its best run would have saved and how much it had to.
+fn log_redundancy(entry_id: &str, effect: &RedundancyEffect) {
+    if effect.fired {
+        tracing::debug!(
+            entry_id,
+            n_parts = effect.slabs,
+            n_objects_before = effect.closure_before,
+            n_objects_after = effect.closure_after,
+            "a database's stored parts that mostly repeat other parts are written again"
+        );
+    } else {
+        tracing::debug!(
+            entry_id,
+            n_objects_before = effect.closure_before,
+            n_objects_saved = effect.closure_before - effect.best_closure,
+            n_objects_needed = effect.minimum_saving,
+            "a database's stored parts are kept, because writing them again would save too little"
+        );
     }
-    line
 }
 
 /// Objects the redundancy rule must save, against a closure of
@@ -3236,9 +3236,11 @@ fn page_db_free_leaves(
         match free_leaf_pages(page_count as u64, page_size, &mut read_page)? {
             Ok(leaves) => leaves,
             Err(reason) => {
-                eprintln!(
-                    "engram: page-db capture {entry_id}: free pages copied as they are, not \
-                     zeroed, because the freelist does not add up: {reason}"
+                tracing::warn!(
+                    entry_id,
+                    detail = %reason,
+                    "free pages of a database are backed up as they are, not zeroed, because its \
+                    list of free pages is not usable"
                 );
                 BTreeSet::new()
             }
@@ -3253,9 +3255,11 @@ fn page_db_free_leaves(
 /// one line naming the entry and the reason.
 fn zero_snapshot_free_leaves(entry_id: &str, snapshot: &Path) -> Result<u64, DbCaptureError> {
     let refuse = |reason: String| {
-        eprintln!(
-            "engram: whole-db capture {entry_id}: free pages copied as they are, not zeroed, \
-             because {reason}"
+        tracing::warn!(
+            entry_id,
+            detail = %reason,
+            "free pages of a database are backed up as they are, not zeroed, because its list of \
+            free pages is not usable"
         );
         Ok(0)
     };
@@ -3872,7 +3876,7 @@ impl Staging<'_> {
                 _ => RepackSelection::default(),
             };
             if repack.redundancy.candidates > 0 {
-                eprintln!("{}", redundancy_log_line(entry_id, &repack.redundancy));
+                log_redundancy(entry_id, &repack.redundancy);
             }
             // Without a head every page goes into new slabs under a Base map,
             // one slot per distinct digest: the entry's content minimum, which
@@ -4437,7 +4441,11 @@ impl Staging<'_> {
             integrity_check(&snap)?;
             let mut item = self.stage_file(&snap, mint_object_id, dedup)?;
             item.mode = crate::staging::captured_mode(&fs::metadata(source_db)?);
-            eprintln!("engram: whole-db capture {entry_id} zeroed={zeroed}");
+            tracing::debug!(
+                entry_id,
+                n_zeroed_pages = zeroed,
+                "copied a whole database for the backup"
+            );
             Ok(vec![item])
         })();
 

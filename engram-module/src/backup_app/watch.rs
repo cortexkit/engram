@@ -53,7 +53,7 @@ pub(crate) async fn start(
         };
         state.backup_jobs.watches.finish(key, &cancel);
         if let Err(error) = result {
-            eprintln!("engram: backup overview watch delivery failed: {error}");
+            tracing::warn!(error = %error, "could not send backup overview updates to the app");
         }
     });
     Ok(())

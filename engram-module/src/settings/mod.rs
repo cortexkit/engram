@@ -88,14 +88,25 @@ impl Current {
     }
 
     fn replace(&self, config: EngramConfig) {
-        *self.view.write().unwrap() = View {
+        let mut view = self.view.write().unwrap();
+        if view.error.is_some() || view.usable.as_deref() != Some(&config) {
+            tracing::info!(
+                is_metered_upload_allowed = config.metered_upload_optin,
+                has_backup_hour = config.backup_hour.is_some(),
+                "new settings are in use"
+            );
+        }
+        *view = View {
             usable: Some(Arc::new(config)),
             error: None,
         };
     }
 
     fn refuse(&self, reason: String) {
-        eprintln!("engram: config_invalid: {reason}");
+        tracing::warn!(
+            detail = %reason,
+            "the settings are not valid; the last valid ones stay in use"
+        );
         self.view.write().unwrap().error = Some(reason);
     }
 

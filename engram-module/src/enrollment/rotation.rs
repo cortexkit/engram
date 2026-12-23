@@ -668,7 +668,13 @@ impl EngramState {
                     for head in [record.parent, engram_core::control::record_hash(&record)] {
                         match target.mint_with_synced_head(&ks, head, ks.account_generation) {
                             Ok(_) => break,
-                            Err(error) => eprintln!("engram revoke: worker token mint at a journaled rotation head failed: {error:?}"),
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = ?error,
+                                    "could not get a cloud access token while continuing a key \
+                                    change"
+                                )
+                            }
                         }
                     }
                 }
@@ -829,7 +835,11 @@ impl EngramState {
                 super::recovery_renewal::check(target, kf, store, ks, || self.recovery_seal_key())
             });
         if let Err((code, detail)) = renewed {
-            eprintln!("engram: renewing the recovery copy after a key rotation [{code}]: {detail}");
+            tracing::warn!(
+                code = %code,
+                detail = %detail,
+                "could not renew the recovery copy after a key change"
+            );
         }
         self.refresh_health_cache();
     }
@@ -1214,7 +1224,11 @@ impl EngramState {
                 if let Err((code, detail)) = super::recovery_renewal::cache_copy(
                     target, kf, store, &current, &chain, &roster,
                 ) {
-                    eprintln!("engram: reading the current recovery copy after a key rotation [{code}]: {detail}");
+                    tracing::warn!(
+                        code = %code,
+                        detail = %detail,
+                        "could not read the recovery copy after a key change; trying again later"
+                    );
                 }
             }
         }

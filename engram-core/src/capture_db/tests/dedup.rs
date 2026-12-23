@@ -1701,8 +1701,6 @@ fn redundancy_rule_fires_only_for_a_saving_worth_a_base() {
             .capture_page_db("db", &db, &mut ids, Some(&head_for(single)))
             .unwrap();
         let effect = capture.redundancy;
-        let line = redundancy_log_line("db", &effect);
-        assert!(line.contains(&format!("fired={fires}")), "{line}");
         assert_eq!(effect.fired, fires);
         if fires {
             assert!(effect.slabs > 0);
@@ -1713,10 +1711,8 @@ fn redundancy_rule_fires_only_for_a_saving_worth_a_base() {
             assert_eq!(capture.status.closure_objects, effect.best_closure);
             assert_eq!(effect.closure_after, effect.best_closure);
         } else {
-            assert!(
-                line.contains("reason=\"best run saves 255 objects, below the minimum of 256\""),
-                "{line}"
-            );
+            assert_eq!(effect.closure_before - effect.best_closure, 255);
+            assert_eq!(effect.minimum_saving, 256);
             assert_eq!(effect.slabs, 0);
             assert_eq!(effect.closure_after, effect.closure_before);
             assert!(!capture.status.is_base);

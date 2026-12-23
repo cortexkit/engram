@@ -124,7 +124,7 @@ impl UsageObserver {
             })
         });
         if let Err(error) = result {
-            eprintln!("engram: cloud usage sample not recorded: {error}");
+            tracing::warn!(error = %error, "could not save the cloud storage use");
             return;
         }
         if let Ok(mut entry) = self.cache.state.lock() {

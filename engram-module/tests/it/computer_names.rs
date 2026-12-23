@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
 
-const OLD_WORKER_LOG: &str = "PUT /device-name returned 404";
+const OLD_WORKER_LOG: &str = "the cloud does not support computer names yet";
 
 #[test]
 fn older_worker_name_put_404_logs_once_without_failing_start() {
@@ -45,24 +45,19 @@ fn older_worker_name_put_404_logs_once_without_failing_start() {
             let mut consumer = consumer;
             for _ in 0..2 {
                 drop(consumer);
-                // The supervisor appends to the same stderr capture on restart.
-                let before_restart =
-                    std::fs::read_to_string(daemon.temp_dir.join("module-logs/engram.stderr.log"))
-                        .unwrap()
-                        .matches(OLD_WORKER_LOG)
-                        .count();
-                let log = support::ModuleLog::default();
-                let route;
-                (module, consumer, route) =
-                    support::crash_and_restart_engram_route_with_log(&daemon, module, Some(&log))
-                        .await;
-                let matching_logs = || {
+                let log = support::ModuleLog::new(&daemon.temp_dir);
+                let logged = || {
                     log.lines()
                         .into_iter()
                         .filter(|line| line.contains(OLD_WORKER_LOG))
                         .count()
-                        .saturating_sub(before_restart)
                 };
+                // Both runs of the module write to the same log.
+                let before_restart = logged();
+                let route;
+                (module, consumer, route) =
+                    support::crash_and_restart_engram_route(&daemon, module).await;
+                let matching_logs = || logged() - before_restart;
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while matching_logs() == 0 {
                     assert!(

@@ -175,9 +175,16 @@ pub(crate) async fn log_hourly() {
     loop {
         timer.tick().await;
         let current = OBJECT_READS.snapshot();
-        eprintln!(
-            "engram: object reads last hour: {}",
-            hourly_summary(&previous, &current)
+        let total = |count: fn(&Counts) -> u64| {
+            let sum = |snapshot: &Snapshot| snapshot.iter().map(count).sum::<u64>();
+            sum(&current).wrapping_sub(sum(&previous))
+        };
+        tracing::info!(
+            n_requests = total(|counts| counts.get_attempts),
+            n_cache_hits = total(|counts| counts.cache_hits),
+            downloaded_bytes = total(|counts| counts.bytes),
+            detail = %hourly_summary(&previous, &current),
+            "backup data read from the cloud in the last hour"
         );
         previous = current;
     }

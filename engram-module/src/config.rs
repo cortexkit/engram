@@ -31,7 +31,12 @@ pub enum ConfigError {
 /// Strip // and /* */ comments (JSONC per fleet convention) outside
 /// strings, then parse strictly — unknown keys fail loud.
 pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
-    load_with_warning(path, |message| eprintln!("engram: warning: {message}"))
+    load_with_warning(path, |message| {
+        tracing::warn!(
+            detail = message,
+            "a setting in the settings file is no longer used"
+        )
+    })
 }
 
 fn load_with_warning(

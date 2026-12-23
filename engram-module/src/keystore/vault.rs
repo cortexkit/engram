@@ -227,7 +227,11 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
                 })
                 .enable_all()
                 .build()
-                .map_err(|error| eprintln!("engram: the vault runtime could not start: {error}"))
+                .map_err(|error| {
+                    tracing::error!(
+                    error = %error,
+                    "could not start the connection to the vault")
+                })
                 .ok()
         })
         .as_ref()

@@ -7,8 +7,12 @@ pub(crate) use kdf_support::kdf;
 #[path = "test_supervisor.rs"]
 mod supervisor_support;
 
+#[path = "module_log.rs"]
+mod module_log;
 #[path = "stub_vault.rs"]
 pub(crate) mod stub_vault;
+#[allow(unused_imports)]
+pub(crate) use module_log::{data_home_env, log_dir, log_lines, module_output, ModuleLog};
 // Shared with the daemon's unit tests, which scan the files engram writes for
 // keys the same way.
 #[path = "../../src/secret_scan.rs"]
@@ -270,6 +274,12 @@ impl TestDaemon {
         use_dev_cloud(&self.temp_dir.join("config"), url);
     }
 
+    /// Launch Engram with this config home instead of the daemon's own.
+    pub(crate) fn use_config_home(&mut self, path: &Path) {
+        self.engram_env
+            .push(("XDG_CONFIG_HOME".into(), path.display().to_string()));
+    }
+
     pub(crate) fn use_dev_account(&mut self, url: &str) {
         self.engram_env
             .push(("ENGRAM_DEV_ACCOUNT_URL".into(), url.into()));
@@ -499,88 +509,6 @@ impl Drop for ModuleProcess {
     }
 }
 
-/// Every stderr line of a module process started with
-/// `open_engram_route_with_storage_logged`, in order. Each line is also
-/// echoed to the test's own stderr, so a failing test still shows it.
-#[derive(Clone, Default)]
-pub(crate) struct ModuleLog {
-    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    lease_timeline: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
-}
-
-impl ModuleLog {
-    fn record(&self, line: String) {
-        eprintln!("{line}");
-        if line.starts_with("session lease ") {
-            use std::io::Write;
-            if let Some(file) = self.lease_timeline.lock().unwrap().as_mut() {
-                writeln!(file, "{line}").expect("write session lease timeline");
-            }
-        }
-        self.lines.lock().unwrap().push(line);
-    }
-
-    fn follow_capture(&self, path: PathBuf) {
-        let log = self.clone();
-        let file = std::fs::File::open(&path).expect("supervisor created its capture file");
-        tokio::spawn(async move {
-            use std::io::BufRead;
-            let mut reader = std::io::BufReader::new(file);
-            let mut line = String::new();
-            loop {
-                match reader.read_line(&mut line) {
-                    Ok(0) if !path.exists() => break,
-                    Ok(0) => sleep(Duration::from_millis(10)).await,
-                    Ok(_) if line.ends_with('\n') => {
-                        let raw = line.trim_end_matches(['\n', '\r']);
-                        let raw = subc_daemon::stderr_tail::split_capture_stamp(raw)
-                            .map(|(_, raw)| raw)
-                            .unwrap_or(raw);
-                        log.record(raw.to_owned());
-                        line.clear();
-                    }
-                    Ok(_) => {}
-                    Err(error) => panic!("read supervised module log: {error}"),
-                }
-            }
-        });
-    }
-    /// Persist only lease diagnostics, not enrollment credentials, in the Worker bundle.
-    pub(crate) fn keep_lease_timeline(&self, file: std::fs::File) {
-        *self.lease_timeline.lock().unwrap() = Some(file);
-    }
-
-    pub(crate) fn lines(&self) -> Vec<String> {
-        self.lines
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
-    }
-
-    /// Copy the child's stderr into this log until the child closes it.
-    fn follow(&self, stderr: tokio::process::ChildStderr) {
-        use tokio::io::AsyncBufReadExt;
-        let lines = std::sync::Arc::clone(&self.lines);
-        let lease_timeline = std::sync::Arc::clone(&self.lease_timeline);
-        tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                eprintln!("{line}");
-                if line.starts_with("session lease ") {
-                    use std::io::Write;
-                    if let Some(file) = lease_timeline.lock().unwrap().as_mut() {
-                        writeln!(file, "{line}").expect("write session lease timeline");
-                    }
-                }
-                lines
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .push(line);
-            }
-        });
-    }
-}
-
 /// Give a stand-in daemon the same private registration transport a supervisor
 /// would give engram, without imposing the real daemon's control replies.
 pub(crate) async fn spawn_engram_on_registration(
@@ -599,9 +527,10 @@ pub(crate) async fn spawn_engram_on_registration(
             "XDG_CONFIG_HOME",
             subc_connection_file.parent().unwrap().join("config"),
         )
-        .envs([dev_cloud_env(
-            &subc_connection_file.parent().unwrap().join("config"),
-        )])
+        .envs([
+            data_home_env(subc_connection_file.parent().unwrap()),
+            dev_cloud_env(&subc_connection_file.parent().unwrap().join("config")),
+        ])
         .stderr(process::Stdio::inherit())
         .kill_on_drop(true);
     #[cfg(unix)]
@@ -1036,8 +965,8 @@ pub(crate) async fn open_engram_route_with_dev_cloud(
     open_route_on(daemon).await
 }
 
-/// `open_engram_route_with_storage` whose module's stderr is kept in the
-/// returned `ModuleLog`, for tests that assert on what the module logs.
+/// `open_engram_route_with_storage` with the module's log, for tests that
+/// assert on what the module logs.
 pub(crate) async fn open_engram_route_with_storage_logged(
 ) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32), ModuleLog) {
     open_route_on_logged(start_daemon_with_storage().await).await
@@ -1046,8 +975,8 @@ pub(crate) async fn open_engram_route_with_storage_logged(
 pub(crate) async fn open_route_on_logged(
     daemon: TestDaemon,
 ) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32), ModuleLog) {
-    let log = ModuleLog::default();
-    let (module, consumer, route) = start_module_route_with(&daemon, Some(&log)).await;
+    let log = ModuleLog::new(&daemon.temp_dir);
+    let (module, consumer, route) = start_module_route(&daemon).await;
     (daemon, module, consumer, route, log)
 }
 
@@ -1068,15 +997,7 @@ pub(crate) async fn open_route_on(
 /// connection drop and removed its registration.
 pub(crate) async fn crash_and_restart_engram_route(
     daemon: &TestDaemon,
-    module: ModuleProcess,
-) -> (ModuleProcess, TcpStream, (u16, u32)) {
-    crash_and_restart_engram_route_with_log(daemon, module, None).await
-}
-
-pub(crate) async fn crash_and_restart_engram_route_with_log(
-    daemon: &TestDaemon,
     mut module: ModuleProcess,
-    log: Option<&ModuleLog>,
 ) -> (ModuleProcess, TcpStream, (u16, u32)) {
     module.child.kill().await.expect("kill the module process");
     let deadline = Instant::now() + SETUP_TIMEOUT;
@@ -1087,18 +1008,11 @@ pub(crate) async fn crash_and_restart_engram_route_with_log(
         );
         sleep(Duration::from_millis(20)).await;
     }
-    start_module_route_with(daemon, log).await
+    start_module_route(daemon).await
 }
 
 async fn start_module_route(daemon: &TestDaemon) -> (ModuleProcess, TcpStream, (u16, u32)) {
-    start_module_route_with(daemon, None).await
-}
-
-async fn start_module_route_with(
-    daemon: &TestDaemon,
-    log: Option<&ModuleLog>,
-) -> (ModuleProcess, TcpStream, (u16, u32)) {
-    let module = spawn_supervised_engram(daemon, log);
+    let module = spawn_supervised_engram(daemon);
     wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
     let mut consumer = connect_consumer(&daemon.connection_file_path).await;
     let modules = catalog_list(&mut consumer, 1).await;
@@ -1112,16 +1026,14 @@ async fn start_module_route_with(
     (module, consumer, route)
 }
 
-pub(crate) fn spawn_supervised_engram(
-    daemon: &TestDaemon,
-    log: Option<&ModuleLog>,
-) -> ModuleProcess {
+pub(crate) fn spawn_supervised_engram(daemon: &TestDaemon) -> ModuleProcess {
     let logs = daemon.temp_dir.join("module-logs");
     let mut env = vec![
         (
             "XDG_CONFIG_HOME".into(),
             daemon.temp_dir.join("config").display().to_string(),
         ),
+        data_home_env(&daemon.temp_dir),
         dev_cloud_env(&daemon.temp_dir.join("config")),
     ];
     env.extend(daemon.engram_env.iter().cloned());
@@ -1147,9 +1059,6 @@ pub(crate) fn spawn_supervised_engram(
     .with_capture_logs_dir(&logs)
     .spawn(spec)
     .expect("supervisor spawns reserved engram");
-    if let Some(log) = log {
-        log.follow_capture(logs.join("engram.stderr.log"));
-    }
     ModuleProcess {
         child: ModuleChild::Supervised(module),
     }

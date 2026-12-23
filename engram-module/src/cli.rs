@@ -22,6 +22,7 @@ Options:
 
 /// Print the usage text to stdout. The caller exits 0 immediately after, so
 /// no store, network or daemon contact happens on the help path.
+#[allow(clippy::print_stdout, reason = "`--help` answers on stdout")]
 pub(crate) fn print_usage() {
     println!("{USAGE}");
 }
@@ -54,16 +55,32 @@ pub(crate) fn version_line() -> String {
     )
 }
 
+/// The commit this binary was built from, as [`version_line`] shows it.
+pub(crate) fn build_commit() -> Option<String> {
+    commit_label(
+        option_env!("ENGRAM_BUILD_REV"),
+        option_env!("ENGRAM_BUILD_TREE"),
+    )
+}
+
 /// Pure form of [`version_line`] so unit tests can cover every stamp state
-/// without rebuilding. Only the stamp contract build.rs writes — exactly 40
-/// lowercase hex characters — prints a commit; anything else prints the bare
-/// version rather than a made-up one, so the output always matches
+/// without rebuilding. The output always matches
 /// `ck-engram <version>[ (<12-hex>[-dirty])]`.
 pub(crate) fn format_version(
     pkg_version: &str,
     revision: Option<&str>,
     tree: Option<&str>,
 ) -> String {
+    match commit_label(revision, tree) {
+        Some(commit) => format!("ck-engram {pkg_version} ({commit})"),
+        None => format!("ck-engram {pkg_version}"),
+    }
+}
+
+/// Only the stamp contract build.rs writes — exactly 40 lowercase hex
+/// characters — names a commit; anything else names none rather than a
+/// made-up one.
+fn commit_label(revision: Option<&str>, tree: Option<&str>) -> Option<String> {
     let short = revision
         .filter(|revision| {
             revision.len() == 40
@@ -71,12 +88,12 @@ pub(crate) fn format_version(
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         })
-        .map(|revision| &revision[..12]);
-    match short {
-        Some(short) if tree == Some("clean") => format!("ck-engram {pkg_version} ({short})"),
-        Some(short) => format!("ck-engram {pkg_version} ({short}-dirty)"),
-        None => format!("ck-engram {pkg_version}"),
-    }
+        .map(|revision| &revision[..12])?;
+    Some(if tree == Some("clean") {
+        short.to_owned()
+    } else {
+        format!("{short}-dirty")
+    })
 }
 
 /// Whether any argument asks for the module manifest. Checked before any

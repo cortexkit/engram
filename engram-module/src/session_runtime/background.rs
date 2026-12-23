@@ -220,7 +220,11 @@ impl SessionJobs {
             let Err(error) = spawned else {
                 return;
             };
-            eprintln!("engram: could not start {description}: {error}");
+            tracing::error!(
+                detail = %description,
+                error = %error,
+                "could not start background work for a session"
+            );
             let Some(next) = self.finish_and_reserve_next(session, retry_failed_job()) else {
                 return;
             };

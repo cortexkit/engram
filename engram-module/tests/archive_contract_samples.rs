@@ -221,6 +221,7 @@ impl SampleDaemon {
             vec![],
             vec![
                 ("XDG_CONFIG_HOME".into(), config_home.display().to_string()),
+                support::data_home_env(&temp_dir),
                 support::dev_cloud_env(&config_home),
             ],
             true,
@@ -412,7 +413,7 @@ impl Device {
             assert!(
                 Instant::now() < deadline,
                 "engram did not replace generation {generation}: {status}\n{}",
-                engram_stderr(&self.daemon.connection_file),
+                engram_output(&self.daemon.connection_file),
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -432,12 +433,11 @@ fn spawn_generation(status: &Value) -> u64 {
     })
 }
 
-fn engram_stderr(connection_file: &Path) -> String {
-    let log = connection_file
-        .with_file_name(MODULE_LOGS_DIR)
-        .join("engram.stderr.log");
-    let stderr = fs::read_to_string(&log).unwrap_or_else(|error| error.to_string());
-    format!("ck-engram stderr ({}): {stderr}", log.display())
+fn engram_output(connection_file: &Path) -> String {
+    support::module_output(
+        connection_file.parent().unwrap(),
+        &connection_file.with_file_name(MODULE_LOGS_DIR),
+    )
 }
 
 async fn open_route(
@@ -474,7 +474,7 @@ async fn open_route(
             panic!(
                 "{service} route via {}: {body}\n{}",
                 connection_file.display(),
-                engram_stderr(connection_file),
+                engram_output(connection_file),
             );
         }
         break body;

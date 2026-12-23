@@ -76,6 +76,10 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 
 # Errors / util
 thiserror = "2"
+
+# Every crate logs through tracing; the daemon writes the events with
+# cortexkit-log. The macros need no more than the standard library.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Path collision checks need full Unicode case folding plus canonical
 # normalization; lowercasing alone misses filesystem-equivalent names.
 caseless = "0.2"

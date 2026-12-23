@@ -149,8 +149,9 @@ impl Directory {
                 // A competing entry may now use this name. Delete only the
                 // object still referenced by the original creation handle.
                 if let Err(error) = remove_open_file(file) {
-                    eprintln!(
-                        "engram: could not remove private restore output on refusal: {error}"
+                    tracing::warn!(
+                        error = %error,
+                        "could not remove the files of a restore that was refused"
                     );
                 }
             }

@@ -469,6 +469,10 @@ fn archive_secrets_stay_out_of_durable_artifacts_and_diagnostics() {
             }
             original(info);
         }));
+        // The daemon's log, with every line of our own crates.
+        let mut config = cortexkit_log::Config::in_dir(crate::DEFAULT_MODULE_ID, dir.join("logs"));
+        config.spec = Some("trace".into());
+        cortexkit_log::init_with_crates(config, crate::logging::crates()).unwrap();
         let secrets = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -483,12 +487,21 @@ fn archive_secrets_stay_out_of_durable_artifacts_and_diagnostics() {
             );
             secrets.scan(channel, &log);
         }
+        let mut logged = Vec::new();
+        for file in fs::read_dir(dir.join("logs")).unwrap() {
+            logged.extend(fs::read(file.unwrap().path()).unwrap());
+        }
+        assert!(
+            contains(&logged, b"wrote and checked an archive"),
+            "the archive exercise did not reach the log"
+        );
+        secrets.scan("log", &logged);
         return;
     }
 
-    // The daemon emits diagnostics on its process streams, with no separate
-    // tracing sink. Capture both streams, including work on Tokio's blocking
-    // pool. Don't echo unscanned diagnostics into the parent test's logs.
+    // Besides the log, scan both process streams: a panic or a library can
+    // still write there, including from Tokio's blocking pool. Don't echo
+    // unscanned diagnostics into the parent test's logs.
     let dir = TestDirectory(test_support::ceremony_test_dir());
     let private_capture = |name| {
         private_fs::open_options()

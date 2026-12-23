@@ -697,7 +697,10 @@ async fn retry_vault(error: KeystoreError, backoff: &mut Duration) -> Result<(),
 }
 
 pub(super) fn block(state: &EngramState) -> Setup {
-    eprintln!("engram: pending backup setup could not be reconciled safely; leaving the vault item untouched");
+    tracing::error!(
+        "an unfinished backup setup could not be completed safely; its keys in the vault are left \
+        untouched"
+    );
     state.backup_setup.block();
     Setup::failure("internal")
 }

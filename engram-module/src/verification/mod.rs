@@ -688,7 +688,10 @@ impl EngramState {
         let generation = match store.generation_stats() {
             Ok(stats) => stats.last_published?,
             Err(error) => {
-                eprintln!("engram scheduler: scheduled verify not evaluated: {error}");
+                tracing::warn!(
+                    error = %error,
+                    "the daily check did not run, because the local database could not be read"
+                );
                 return None;
             }
         };
@@ -698,7 +701,10 @@ impl EngramState {
         ) {
             (Ok(last_run), Ok(last_attempt)) => (last_run, last_attempt),
             (Err(error), _) | (_, Err(error)) => {
-                eprintln!("engram scheduler: scheduled verify not evaluated: {error}");
+                tracing::warn!(
+                    error = %error,
+                    "the daily check did not run, because the local database could not be read"
+                );
                 return None;
             }
         };
@@ -730,7 +736,7 @@ impl EngramState {
         let row =
             self.run_scheduled_verify(scheduler_params, generation, now_unix, network_allowed);
         if let Err(error) = store.record_scheduled_verify(&row) {
-            eprintln!("engram scheduler: scheduled verify outcome not recorded: {error}");
+            tracing::warn!(error = %error, "could not save the result of the daily check");
         }
         self.refresh_health_cache();
         Some(row)

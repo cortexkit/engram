@@ -4210,3 +4210,36 @@ impl CloudObjectReader for PanickingCloud {
         panic!("cloud reader invariant broken");
     }
 }
+
+/// Run `work` and return the lines this thread logged meanwhile, each as its
+/// level, text and fields, without the time.
+pub(crate) fn captured_log(work: impl FnOnce()) -> Vec<String> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = cortexkit_log::Config::in_dir(DEFAULT_MODULE_ID, dir.path());
+    config.spec = Some("debug".into());
+    let (layer, _) = cortexkit_log::layer(config).unwrap();
+    let subscriber =
+        tracing_subscriber::registry().with(layer.with_crates(crate::logging::crates()));
+    tracing::subscriber::with_default(subscriber, work);
+    let mut files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|file| {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let line = cortexkit_log::parse_line(line).unwrap();
+                    let level = format!("{:?}", line.level).to_uppercase();
+                    format!("{level} {}", line.body)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}

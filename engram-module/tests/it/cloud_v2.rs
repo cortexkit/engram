@@ -2758,17 +2758,17 @@ fn the_v3_commit_log_line_carries_measured_requests_pages_and_uploaded_bytes() {
         let lines = log.lines();
         let commits: Vec<&String> = lines
             .iter()
-            .filter(|line| line.contains("v3 publish committed"))
+            .filter(|line| line.contains("uploaded a backup"))
             .collect();
         assert_eq!(commits.len(), 1, "one commit line per publish: {lines:#?}");
         let line = commits[0];
-        let requests = log_field(line, "requests");
+        let requests = log_field(line, "n_requests");
         let observed = proxy.take_requests();
         let binary_pages = observed.iter().filter(|r| r.binary_publish_page.is_some()).count() as u64;
         let begin_and_commit = observed.iter().filter(|r| r.json_body.as_ref().is_some_and(|b| matches!(b["request"]["op"].as_str(),Some("v3.commit_begin" | "v3.commit")))).count() as u64;
         assert_eq!(requests,begin_and_commit+binary_pages,"every commit transport request is counted: {line}");
         assert_eq!(begin_and_commit,2,"one begin and one final commit");
-        assert_eq!(log_field(line,"pages"),binary_pages,"{line}");
+        assert_eq!(log_field(line,"n_pages"),binary_pages,"{line}");
         assert!(binary_pages>0,"the declaration travels in binary pages");
         let uploaded_bytes: u64 = observed.iter().filter(|r|r.method=="PUT" && r.path.starts_with("/o/")).map(|r|r.request_body_bytes).sum();
         assert!(uploaded_bytes>0,"fixture must upload fresh objects");
@@ -5750,6 +5750,7 @@ async fn start_supervised_door(
                 "XDG_CONFIG_HOME".into(),
                 daemon.temp_dir.join("config").display().to_string(),
             ),
+            support::data_home_env(&daemon.temp_dir),
             support::dev_cloud_env(&daemon.temp_dir.join("config")),
         ],
         reserved: true,
@@ -6299,7 +6300,7 @@ fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect()
             assert_eq!(error["code"], "publish_cloud_head_read_failed", "{error}");
             let lines = log.lines();
             let warnings: Vec<_> = lines[line_start..].iter().filter(|line| {
-                line.starts_with("engram: capture head reconciliation unavailable (")
+                line.contains("could not ask the cloud for the newest backup")
             }).collect();
             assert_eq!(warnings.len(), 1, "one capture fallback diagnostic: {lines:#?}");
             assert!(warnings[0].contains(if transport { "Http(" } else { "Rejected(503," }),

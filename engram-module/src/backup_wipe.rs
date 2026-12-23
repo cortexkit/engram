@@ -101,7 +101,11 @@ pub(crate) fn handle(
     // `/state` needs the device's mint credentials, which this also records.
     // A failed mint leaves only a configured account JWT, if any, for the reads.
     if let Err(error) = ensure_worker_token_resyncing(&target, &ks, Some(kf)) {
-        eprintln!("engram backup wipe: worker token mint failed [{error:?}]; reads fall back to a configured account JWT, if any");
+        tracing::warn!(
+            error = ?error,
+            "could not get a cloud access token for the backup wipe; reading with the account \
+            sign-in instead, if there is one"
+        );
     }
 
     let (mut journal, resumed) = if let Some(saved) = saved.filter(|_| !fresh) {
@@ -220,8 +224,10 @@ pub(crate) fn handle(
         // and staging. Daemons that let the scheduler publish while a wipe
         // journal was unfinished left accounts in exactly this state.
         if let Some(rank) = own_head_rank(&target, ks.account_id)? {
-            eprintln!(
-                "engram backup wipe: kept local backup state: this device already published generation {rank} to the wiped account, and clearing it would erase that backup"
+            tracing::warn!(
+                generation_ref = %rank,
+                "kept this computer's backup records after a wipe, because it already uploaded a \
+                newer backup"
             );
             store
                 .keep_local_after_backup_wipe(&journal)
@@ -280,7 +286,12 @@ pub(crate) fn settle_adopted_wipe(state: &EngramState) {
     match store.backup_wipe_journal() {
         Ok(Some(journal)) if adopted(&journal) => settle(kf, &journal),
         Ok(_) => {}
-        Err(error) => eprintln!("engram: reading the wipe journal at start-up: {error}"),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "could not read the record of a backup wipe at the start"
+            )
+        }
     }
 }
 
@@ -289,12 +300,16 @@ pub(crate) fn settle_adopted_wipe(state: &EngramState) {
 /// once more, so a failure is only logged.
 fn settle(kf: &keystore::KeystoreFile, journal: &engram_store::BackupWipeJournal) {
     let Some(act) = engram_core::control::record_from_bytes(&journal.record_wire) else {
-        eprintln!("engram: the recorded wipe act is undecodable");
+        tracing::warn!("the record of a backup wipe is unreadable");
         return;
     };
     if let Err(error) = kf.settle_cloud_wipe(journal.account_id, act.seq) {
         let (code, detail) = keystore::ceremony_failure(error);
-        eprintln!("engram: noting that a wipe is dealt with: [{code}] {detail}");
+        tracing::warn!(
+            code = %code,
+            detail = %detail,
+            "could not save that a backup wipe is dealt with"
+        );
     }
 }
 
@@ -468,14 +483,17 @@ fn adopt_signed_wipe(
     SESSION_WRITER_WAKE.notify_one();
     if backups {
         let staging_removed = state.reclaim_unindexed_staging().len();
-        eprintln!(
-            "engram: another device wiped this account's cloud backups; cleared this device's local backup state to match ({staging_removed} staging directories removed); the next generation publishes fresh"
+        tracing::info!(
+            n_removed_folders = staging_removed,
+            "another computer wiped the cloud backups; cleared the backup records here, and the \
+            next backup starts fresh"
         );
     }
     if !wiped.is_empty() {
-        eprintln!(
-            "engram: another device wiped this account's cloud copies; {} sessions held here will be uploaded again",
-            wiped.len()
+        tracing::info!(
+            n_sessions = wiped.len(),
+            "another computer wiped the cloud copies; the sessions kept here will be uploaded \
+            again"
         );
     }
     Ok(Some(backups))
@@ -534,7 +552,11 @@ fn adopt_credit_wipe(
     if adopted {
         SESSION_WRITER_WAKE.notify_one();
         let staging_removed = state.reclaim_unindexed_staging().len();
-        eprintln!("engram: adopted cloud credit deletion; cleared local backup upload state ({staging_removed} staging directories removed)");
+        tracing::info!(
+            n_removed_folders = staging_removed,
+            "the cloud deleted the backups because the account ran out of credit; cleared the \
+            upload records here"
+        );
     }
     Ok(adopted)
 }

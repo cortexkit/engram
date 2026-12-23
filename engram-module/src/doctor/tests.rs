@@ -384,9 +384,10 @@ fn startup_compaction_keeps_the_lease_and_says_what_it_did() {
     bloat(&env.db());
 
     let short = store::startup_compaction(&store, data, |_| Ok(disk::Space { available: 0 }));
-    assert!(short
-        .unwrap()
-        .starts_with("store compaction skipped: it needs"));
+    let Some(store::StartupCompaction::Skipped(reason)) = short else {
+        panic!("a full disk must skip the compaction: {short:?}");
+    };
+    assert!(reason.starts_with("it needs"), "{reason}");
     // The space check runs just before the rewrite, while the lease is held.
     let done = store::startup_compaction(&store, data, |data| {
         assert_eq!(
@@ -396,13 +397,16 @@ fn startup_compaction_keeps_the_lease_and_says_what_it_did() {
         Ok(room())
     })
     .unwrap();
-    assert!(done.starts_with("store compacted from "), "{done}");
     let after = fs::metadata(env.db()).unwrap().len();
-    assert!(after < 8 * disk::MIB, "{done}");
+    assert!(
+        matches!(done, store::StartupCompaction::Done { after_bytes, .. } if after_bytes == after),
+        "{done:?}"
+    );
+    assert!(after < 8 * disk::MIB, "{done:?}");
     assert_eq!(
         fs::metadata(data.join("store.db-wal")).unwrap().len(),
         0,
-        "{done}"
+        "{done:?}"
     );
     assert_eq!(
         store::lease(data).err(),

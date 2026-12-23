@@ -1,11 +1,21 @@
 use crate::*;
 
+/// Settings stay unusable until somebody changes them, and session uploads ask
+/// for the cloud every few seconds.
+static CLOUD_SETTINGS_LIMIT: LogLimit = LogLimit::new();
+
 impl EngramState {
     pub(crate) fn cloud_target(&self, params: &serde_json::Value) -> Option<cloud::CloudTarget> {
         match self.cloud_target_for_publish(params) {
             Ok(target) => target,
             Err((code, detail)) => {
-                eprintln!("engram cloud config unavailable [{code}]: {detail}");
+                if CLOUD_SETTINGS_LIMIT.allow() {
+                    tracing::warn!(
+                        code = %code,
+                        detail = %detail,
+                        "the cloud cannot be used with the current settings"
+                    );
+                }
                 None
             }
         }
@@ -20,7 +30,13 @@ impl EngramState {
         match self.cloud_worker_target_or_reason(params, keystore, kf) {
             Ok(target) => Some(target),
             Err(WorkerTargetUnavailable::ConfigInvalid(reason)) => {
-                eprintln!("engram: cloud config invalid: {reason}");
+                if CLOUD_SETTINGS_LIMIT.allow() {
+                    tracing::warn!(
+                        code = "config_invalid",
+                        detail = %reason,
+                        "the cloud cannot be used with the current settings"
+                    );
+                }
                 None
             }
             Err(_) => None,
@@ -33,7 +49,15 @@ impl EngramState {
     ) -> Option<cloud::CloudTarget> {
         let target = self
             .cloud_target_for_publish(&serde_json::Value::Null)
-            .inspect_err(|(_, reason)| eprintln!("engram: cloud config invalid: {reason}"))
+            .inspect_err(|(_, reason)| {
+                if CLOUD_SETTINGS_LIMIT.allow() {
+                    tracing::warn!(
+                        code = "config_invalid",
+                        detail = %reason,
+                        "the cloud cannot be used with the current settings"
+                    );
+                }
+            })
             .ok()??;
         let worker_tokens = self.session_background.worker_tokens(&target.base_url);
         let target = target.with_worker_tokens(worker_tokens);
@@ -77,9 +101,16 @@ pub(crate) fn ensure_worker_token_resyncing(
             // A ceremony checks its candidate keystore before writing it;
             // the written keystore already carries the field.
             Ok(()) | Err(keystore::KeystoreError::NotEnrolled) => {}
-            Err(error) => eprintln!(
-                "engram: recording that this enrollment is on a cloud account failed: {error:?}"
-            ),
+            Err(error) => {
+                // Tried again whenever something asks for the cloud.
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = ?error,
+                        "could not save that this computer uses a cloud account"
+                    );
+                }
+            }
         }
     }
     Ok(token)

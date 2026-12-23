@@ -27,18 +27,15 @@ enum Outcome {
 pub(super) fn convert_user_file(current: &Current, path: &Path, data_dir: &Path) -> bool {
     match convert_file(path, data_dir) {
         Ok(Outcome::Converted(backup)) => {
-            eprintln!(
-                "engram: settings converted: {}; original saved to {}",
-                path.display(),
-                backup.display()
+            tracing::info!(
+                path = %path.display(),
+                backup_path = %backup.display(),
+                "converted the settings file to the new format and kept the original"
             );
             true
         }
         Ok(Outcome::Unchanged) => {
-            eprintln!(
-                "engram: settings conversion: {}: nothing to convert",
-                path.display()
-            );
+            tracing::debug!(path = %path.display(), "the settings file needs no conversion");
             true
         }
         Err(reason) => {

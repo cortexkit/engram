@@ -36,8 +36,46 @@ pub(crate) fn prune_evicted_objects(
     Ok(())
 }
 
+/// Where [`run`] reports project files it left out to stay under the object
+/// limit, so tests can read the reports.
+pub(crate) trait OmissionLog {
+    fn omitted(&mut self, restarting: bool, attempt: u64, detail: &str);
+}
+
+pub(crate) struct DaemonLog;
+
+impl OmissionLog for DaemonLog {
+    fn omitted(&mut self, restarting: bool, attempt: u64, detail: &str) {
+        if restarting {
+            tracing::info!(
+                n_attempt = attempt,
+                detail,
+                "project files do not fit in this backup; starting it again without them"
+            );
+        } else {
+            tracing::info!(
+                n_attempt = attempt,
+                detail,
+                "project files do not fit in this backup; going on without them"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+impl OmissionLog for Vec<u8> {
+    fn omitted(&mut self, restarting: bool, attempt: u64, detail: &str) {
+        let what = if restarting {
+            "restarting capture"
+        } else {
+            "without restarting"
+        };
+        self.extend_from_slice(format!("{what}: attempt={attempt} {detail}\n").as_bytes());
+    }
+}
+
 pub(crate) fn run<T>(
-    log: &mut dyn std::io::Write,
+    log: &mut dyn OmissionLog,
     mut capture: impl FnMut(&mut RepoBudget) -> T,
 ) -> T {
     let mut budget = RepoBudget::default();
@@ -47,11 +85,7 @@ pub(crate) fn run<T>(
         budget.changed = false;
         let result = capture(&mut budget);
         for omitted in budget.in_place.drain(..) {
-            let _ = writeln!(
-                log,
-                "engram: omitted repo entries at the final object-cap gate without restarting: \
-                 attempt={attempt} {omitted}"
-            );
+            log.omitted(false, attempt, &omitted);
         }
         if !budget.changed {
             return result;
@@ -283,9 +317,9 @@ impl RepoBudget {
         }
     }
 
-    pub fn log_replan(&self, attempt: u64, log: &mut dyn std::io::Write) {
+    pub fn log_replan(&self, attempt: u64, log: &mut dyn OmissionLog) {
         if let Some(replan) = &self.replan {
-            let _ = writeln!(log, "engram: restarting capture after repo object-cap replan: attempt={attempt} {replan}");
+            log.omitted(true, attempt, replan);
         }
     }
 

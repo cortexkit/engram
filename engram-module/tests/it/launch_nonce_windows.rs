@@ -19,7 +19,7 @@ async fn a_supervised_module_registers_through_the_private_pipe() {
         return;
     }
     let daemon = start_daemon().await;
-    let _module = support::spawn_supervised_engram(&daemon, None);
+    let _module = support::spawn_supervised_engram(&daemon);
     wait_for_registration(&daemon.registry, MODULE_ID, STARTUP_WAIT).await;
     let manifest = daemon
         .registry
@@ -48,6 +48,7 @@ async fn a_nonce_never_substitutes_for_a_missing_or_unavailable_registration_pip
             .arg("--subc")
             .arg(&daemon.connection_file_path)
             .env("SUBC_MODULE_ID", MODULE_ID)
+            .envs([support::data_home_env(&daemon.temp_dir)])
             .env(DAEMON_PID_ENV, std::process::id().to_string())
             .env(LAUNCH_NONCE_ENV, "legacy-nonce")
             .env_remove(REGISTRATION_FD_ENV)

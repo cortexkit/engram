@@ -275,7 +275,14 @@ pub(crate) async fn handle_control_request(
                     None
                 };
             if let Some(reason) = reason {
-                eprintln!("engram: route.bind refused: {reason}");
+                // The caller decides how often it tries.
+                static LIMIT: LogLimit = LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        detail = %reason,
+                        "refused a connection that may not manage backups"
+                    );
+                }
                 let body = serde_json::to_vec(&ErrorBody::new("management_bind_forbidden", reason))
                     .map_err(ModuleError::Json)?;
                 let refusal = Frame::build_with_version(
@@ -516,7 +523,11 @@ pub(crate) async fn handle_management_request_from(
             )
             .await;
         };
-        return match backup_join::handle(state, computer, &request.method, request.params).await {
+        let operation = logged_operation(&request.method);
+        let started = std::time::Instant::now();
+        let answer = backup_join::handle(state, computer, &request.method, request.params).await;
+        log_operation(operation, started, refusal_code(&answer));
+        return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(error) => crate::backup_app::jobs::refuse(writer, &frame, error).await,
         };
@@ -619,6 +630,8 @@ pub(crate) async fn handle_management_request_from(
     }
 
     let method = request.method.as_str();
+    let operation = logged_operation(method);
+    let started = std::time::Instant::now();
     if method == ENROLL_OP && !crate::enrollment::CALLER_ENROLLMENT_ALLOWED {
         return send_route_error(
             writer,
@@ -679,7 +692,9 @@ pub(crate) async fn handle_management_request_from(
         };
     }
     if setup_op {
-        return match crate::backup_enable::handle(state, method, request.params).await {
+        let answer = crate::backup_enable::handle(state, method, request.params).await;
+        log_operation(operation, started, refusal_code(&answer));
+        return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(error) => jobs::refuse(writer, &frame, error).await,
         };
@@ -698,31 +713,29 @@ pub(crate) async fn handle_management_request_from(
     }
     if method == project_files::BRING {
         let _in_flight = InFlightOp::track(state, corr, method);
-        return match project_files::bring(state, writer, &frame, request.params, peer.as_deref())
-            .await
-        {
+        let answer =
+            project_files::bring(state, writer, &frame, request.params, peer.as_deref()).await;
+        log_operation(operation, started, refusal_code(&answer));
+        return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(error) => jobs::refuse(writer, &frame, error).await,
         };
     }
     if request.method == delete_restore_points::OPERATION {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
-        return match delete_restore_points::handle(state, writer, &frame, request.params).await {
+        let answer = delete_restore_points::handle(state, writer, &frame, request.params).await;
+        log_operation(operation, started, refusal_code(&answer));
+        return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(error) => jobs::refuse(writer, &frame, error).await,
         };
     }
     if pause {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
-        return match backup_app::pause::handle(
-            state,
-            writer,
-            &frame,
-            &request.method,
-            request.params,
-        )
-        .await
-        {
+        let answer =
+            backup_app::pause::handle(state, writer, &frame, &request.method, request.params).await;
+        log_operation(operation, started, refusal_code(&answer));
+        return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(error) => jobs::refuse(writer, &frame, error).await,
         };
@@ -748,6 +761,19 @@ pub(crate) async fn handle_management_request_from(
             |summary| state.operator.confirm(writer, &frame, summary, None),
         )
         .await;
+        log_operation(
+            operation,
+            started,
+            match &result {
+                Ok(_) => None,
+                Err(crate::enrollment::recovery_move::MoveRefusal::Operation((code, _))) => {
+                    Some(code)
+                }
+                Err(crate::enrollment::recovery_move::MoveRefusal::Confirmation(refusal)) => {
+                    Some(refusal.code)
+                }
+            },
+        );
         return match result {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
             Err(crate::enrollment::recovery_move::MoveRefusal::Operation(error)) => {
@@ -799,7 +825,10 @@ pub(crate) async fn handle_management_request_from(
                     None => Ok(()),
                 };
                 match permission {
-                    Err(refusal) => return refusal.send(writer, &frame).await,
+                    Err(refusal) => {
+                        log_operation(operation, started, Some(refusal.code));
+                        return refusal.send(writer, &frame).await;
+                    }
                     Ok(()) => {
                         run_management_op(
                             Arc::clone(state),
@@ -827,6 +856,11 @@ pub(crate) async fn handle_management_request_from(
             ),
         ))
     };
+    log_operation(
+        operation,
+        started,
+        result.as_ref().err().map(|(code, _)| code.as_str()),
+    );
     if let Err((code, message)) = &result {
         let waiting_backup = code == crate::publication::waiting::WAITING_BACKUP_CODE;
         if code == backup_app::credit::REFUSAL || waiting_backup || backup_app_read {
@@ -941,6 +975,77 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     ROOTS_OP,
 ];
 
+/// The operations that change something or read a whole backup, so a log shows
+/// what was asked for on a given day. Status reads, session writes and watches
+/// come too often, and `backup.run` logs its own start and result.
+const LOGGED_OPS: &[&str] = &[
+    crate::backup_enable::ENABLE,
+    crate::backup_enable::CANCEL,
+    crate::backup_enable::JOIN,
+    backup_join::REQUEST,
+    backup_app::delete_restore_points::OPERATION,
+    archive::ops::DELETE_OP,
+    archive::import::COMMIT_OP,
+    backup_app::pause::PAUSE,
+    backup_app::pause::RESUME,
+    project_files::BRING,
+    BACKUP_PUBLISH_OP,
+    EXPORT_GENERATION_OP,
+    GENERATION_RETIREMENT_BACKFILL_OP,
+    RESTORE_RUN_OP,
+    RETENTION_SET_OP,
+    RELEASE_ENTRY_FLOORS_OP,
+    ENROLL_OP,
+    RECOVER_OP,
+    ENROLL_REQUEST_OP,
+    ENROLL_CHALLENGE_OP,
+    ENROLL_APPROVE_OP,
+    ENROLL_COMPLETE_OP,
+    REVOKE_OP,
+    RECOVERY_CONFIRM_OP,
+    RECOVERY_MOVE_OP,
+    PURGE_OP,
+    BACKUP_WIPE_OP,
+    UNENROLL_OP,
+    QUOTA_SET_OP,
+    VERIFY_OP,
+    SESSION_HANDOFF_OP,
+    SESSION_FORCE_TAKE_OP,
+    SESSION_PARK_REPAIR_OP,
+    SESSION_FORK_PUBLISH_OP,
+];
+
+/// The name to log for an operation, or `None` for one that logs nothing. It
+/// comes from the list above, never from the caller.
+fn logged_operation(method: &str) -> Option<&'static str> {
+    LOGGED_OPS.iter().copied().find(|op| *op == method)
+}
+
+fn refusal_code(answer: &backup_app::request_keys::Answer) -> Option<&str> {
+    answer.as_ref().err().map(|refusal| refusal.code.as_str())
+}
+
+/// `refusal` is the code an operation was refused with, if it was.
+fn log_operation(
+    operation: Option<&'static str>,
+    started: std::time::Instant,
+    refusal: Option<&str>,
+) {
+    let Some(kind) = operation else {
+        return;
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match refusal {
+        None => tracing::info!(kind, elapsed_ms, "a requested operation is done"),
+        Some(code) => tracing::warn!(
+            kind,
+            code,
+            elapsed_ms,
+            "a requested operation was refused or failed"
+        ),
+    }
+}
+
 /// Run one management op on the blocking pool and turn every outcome into
 /// a reply. Every op here does blocking file, SQLite or HTTP work, and the
 /// long ones (capture, publish, restore, the Argon2id ceremonies) would park
@@ -986,7 +1091,11 @@ pub(crate) async fn run_management_op(
             } else {
                 format!("the task was cancelled: {join}")
             };
-            eprintln!("engram: management op {method} panicked: {reason}");
+            tracing::error!(
+                operation = %method,
+                detail = %reason,
+                "a request stopped on an internal failure"
+            );
             Err((
                 "internal_error".to_string(),
                 format!("{method} stopped on an internal failure: {reason}"),

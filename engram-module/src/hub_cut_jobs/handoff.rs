@@ -217,7 +217,13 @@ fn pass_with(
             let mut defects = state.hub_cuts.handoff_defects.lock().unwrap();
             if let Some(detail) = defect {
                 if defects.get(&key) != Some(&detail) {
-                    eprintln!("engram: {detail}");
+                    tracing::warn!(
+                        session = %crate::hex16(&step.session_ref),
+                        move_id = %crate::hex16(&step.cut_id),
+                        detail = %detail,
+                        "the cloud did not confirm that this computer gave up a session that is \
+                        moving away; trying again"
+                    );
                     defects.insert(key, detail);
                 }
             } else if outcome != Outcome::Unavailable {
@@ -269,11 +275,26 @@ pub(super) async fn run(state: Arc<EngramState>) {
             Ok(Some(Ok(had_work))) => had_work,
             Ok(None) => false,
             Ok(Some(Err(error))) => {
-                eprintln!("engram: hub handoff journal: {error}");
+                // A database fault lasts, and this loop runs every few seconds.
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = %error,
+                        "giving up sessions that are moving away waits, because the local \
+                        database could not be used"
+                    );
+                }
                 true
             }
             Err(error) => {
-                eprintln!("engram: hub handoff task: {error}");
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = %error,
+                        "giving up sessions that are moving away stopped unexpectedly; trying \
+                        again"
+                    );
+                }
                 true
             }
         };

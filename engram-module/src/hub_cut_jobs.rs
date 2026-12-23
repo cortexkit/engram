@@ -791,7 +791,10 @@ impl Driver {
         access: &impl HubAccess,
     ) -> Result<(), EngramStoreError> {
         if let Err(error) = delete_objects(store, access).await {
-            eprintln!("hub cut deletes deferred: {error:?}");
+            tracing::warn!(
+                error = %error,
+                "could not delete the shared copies of moved sessions yet; trying again"
+            );
         }
         self.uploads(store, access, &Runtime::default())
             .await
@@ -840,14 +843,18 @@ impl Driver {
             let result = upload(store, access, &source, self.source_state.as_ref()).await;
             match &result {
                 Err(UploadStop::Failed { code, step, cause }) => {
-                    log_upload_stop(id, "failed", step, code, cause);
+                    log_upload_stop(id, false, step, code, cause);
                     self.failures.insert(id, (code, step));
                 }
                 Err(UploadStop::Retry { step, cause }) => {
-                    log_upload_stop(id, "retrying", step, "unavailable", cause);
+                    log_upload_stop(id, true, step, "unavailable", cause);
                     self.retrying.insert(id, step);
                     runtime.upload_retries.lock().unwrap().defer(id);
                 }
+                Ok(()) => tracing::info!(
+                    move_id = %crate::hex16(&id),
+                    "sessions are ready for another computer to receive"
+                ),
                 _ => {}
             }
             {
@@ -876,12 +883,24 @@ impl Driver {
     }
 }
 
-fn log_upload_stop(id: [u8; 16], outcome: &str, step: &str, code: &str, cause: &str) {
-    eprintln!(
-        "engram: hub cut {} upload {outcome} at {step} ({code}): {}",
-        crate::hex16(&id),
-        cause.escape_debug(),
-    );
+fn log_upload_stop(id: [u8; 16], retrying: bool, step: &str, code: &str, cause: &str) {
+    let move_id = crate::hex16(&id);
+    if retrying {
+        tracing::warn!(
+            move_id = %move_id,
+            step,
+            detail = cause,
+            "sending sessions to another computer was interrupted; trying again"
+        );
+    } else {
+        tracing::error!(
+            move_id = %move_id,
+            code,
+            step,
+            detail = cause,
+            "sending sessions to another computer failed"
+        );
+    }
 }
 
 async fn run_uploads(state: &Arc<EngramState>, store: &EngramStore) {
@@ -898,7 +917,15 @@ async fn run_uploads(state: &Arc<EngramState>, store: &EngramStore) {
         let had_work = match driver.uploads(store, &access, &state.hub_cuts).await {
             Ok(had_work) => had_work,
             Err(error) => {
-                eprintln!("hub cut driver: {error:?}");
+                // A database fault lasts, and this loop runs every few seconds.
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        error = %error,
+                        "sending sessions to another computer waits, because the local \
+                        database could not be used"
+                    );
+                }
                 true
             }
         };
@@ -944,7 +971,10 @@ async fn run_delete_passes<F: std::future::Future<Output = Result<bool, DeleteEr
                 wait_for_work(wake, had_work).await;
             }
             Err(error) => {
-                eprintln!("hub cut deletes deferred: {error:?}");
+                tracing::warn!(
+                    error = %error,
+                    "could not delete the shared copies of moved sessions yet; trying again"
+                );
                 // New work stays queued; it must not bypass a failed pass's backoff.
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX);

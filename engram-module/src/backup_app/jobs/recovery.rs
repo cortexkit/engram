@@ -9,7 +9,11 @@ pub(crate) fn recover(state: &EngramState) -> Result<(), ModuleError> {
         Err(error) if error.code == "keystore_unreadable" => {
             // Journal recovery still runs without the vault. If the account
             // itself cannot be read, it cannot authorize a job table update.
-            eprintln!("engram: backup job recovery deferred: {}", error.detail);
+            tracing::warn!(
+                detail = %error.detail,
+                "interrupted restores and exports are not looked at yet, because the backup setup \
+                could not be read"
+            );
             Ok(())
         }
         Err(error) => Err(error),
@@ -29,9 +33,10 @@ fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
         let mut status: Status = match serde_json::from_slice(&row.status) {
             Ok(status) => status,
             Err(error) => {
-                eprintln!(
-                    "engram: this build can't read backup job {}; left unchanged: {error}",
-                    crate::hex16(&row.job_id)
+                tracing::warn!(
+                    job_id = %crate::hex16(&row.job_id),
+                    error = %error,
+                    "this version cannot read a restore or export record; it is left unchanged"
                 );
                 continue;
             }

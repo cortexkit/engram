@@ -475,23 +475,31 @@ pub(crate) fn base_piece_reuse_map(
         .join(hex16(&base.manifest_object_id));
     let wire = match std::fs::read(&staging_path) {
         Ok(wire) => Some(wire),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match cloud {
-                Some(target) => match target.get_object(
-                    &base.manifest_object_id,
-                    cloud::object_read_metrics::ObjectReadCaller::Capture,
-                ) {
-                    Ok(wire) => wire,
-                    Err(error) => {
-                        eprintln!("engram: base manifest cloud read failed, sealing pieces fresh: {error:?}");
-                        return Default::default();
-                    }
-                },
-                None => return Default::default(),
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match cloud {
+            Some(target) => match target.get_object(
+                &base.manifest_object_id,
+                cloud::object_read_metrics::ObjectReadCaller::Capture,
+            ) {
+                Ok(wire) => wire,
+                Err(error) => {
+                    tracing::warn!(
+                        reason = "cloud_read_failed",
+                        error = ?error,
+                        "no part of the previous backup's contents list is reused; all of it is \
+                        written again"
+                    );
+                    return Default::default();
+                }
+            },
+            None => return Default::default(),
+        },
         Err(error) => {
-            eprintln!("engram: base manifest staging read failed ({error}), sealing pieces fresh");
+            tracing::warn!(
+                reason = "local_read_failed",
+                error = %error,
+                "no part of the previous backup's contents list is reused; all of it is written \
+                again"
+            );
             return Default::default();
         }
     };
@@ -499,7 +507,10 @@ pub(crate) fn base_piece_reuse_map(
         return Default::default();
     };
     let Some(bmk) = ks.bmk_for_epoch(base.key_epoch) else {
-        eprintln!("engram: base manifest key epoch is not held, sealing pieces fresh");
+        tracing::warn!(
+            reason = "key_missing",
+            "no part of the previous backup's contents list is reused; all of it is written again"
+        );
         return Default::default();
     };
     let context = engram_core::envelope::ObjectContext {
@@ -513,7 +524,12 @@ pub(crate) fn base_piece_reuse_map(
     let plaintext = match engram_core::envelope::open(&bmk, &context, &wire) {
         Ok(plaintext) => plaintext,
         Err(error) => {
-            eprintln!("engram: base manifest does not open, sealing pieces fresh: {error:?}");
+            tracing::warn!(
+                reason = "not_decrypted",
+                error = ?error,
+                "no part of the previous backup's contents list is reused; all of it is written \
+                again"
+            );
             return Default::default();
         }
     };
@@ -528,8 +544,12 @@ pub(crate) fn base_piece_reuse_map(
     ) {
         Ok(authenticated) => authenticated,
         Err((code, detail)) => {
-            eprintln!(
-                "engram: base manifest does not verify, sealing pieces fresh: [{code}] {detail}"
+            tracing::warn!(
+                reason = "not_verified",
+                code = %code,
+                error = %detail,
+                "no part of the previous backup's contents list is reused; all of it is written \
+                again"
             );
             return Default::default();
         }
@@ -769,8 +789,10 @@ impl EngramState {
         let observed = match target.read_publish_head(&ks.account_id, &ks.device_pseudonym) {
             Ok(observed) => observed,
             Err(error @ (cloud::CloudError::Http(_) | cloud::CloudError::Rejected(..))) => {
-                eprintln!(
-                    "engram: capture head reconciliation unavailable ({error:?}); continuing capture against the local newest published head"
+                tracing::warn!(
+                    error = ?error,
+                    "could not ask the cloud for the newest backup; continuing with the newest \
+                    one known here"
                 );
                 // Publication admission still checks the cloud head before claims.
                 return Ok(());

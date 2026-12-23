@@ -385,13 +385,14 @@ pub(crate) fn recover_stale_publish_plan(
     }
     .map_err(repair_failed)?;
     let recovery_detail = if removed == 0 {
-        eprintln!(
-            "engram: stale object-id recovery: no map entry matched; the condemned id is staged-local; re-capture will mint fresh object ids"
+        tracing::info!(
+            "the cloud no longer has some data of a waiting backup; making the backup again"
         );
         "no dedup-map entry matched because the condemned id is staged-local".to_string()
     } else {
-        eprintln!(
-            "engram: stale object-id recovery: evicted {removed} matching dedup-map entries; re-capture will mint fresh object ids"
+        tracing::info!(
+            n_objects = removed,
+            "the cloud no longer has some data that was already backed up; making the backup again"
         );
         format!("evicted {removed} matching dedup-map entries")
     };
@@ -591,17 +592,32 @@ pub(crate) fn finish_staged_plan_retirement(
 ) {
     let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
     match std::fs::remove_dir_all(&staging_dir) {
-        Ok(()) => eprintln!(
-            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason})",
-            hex16(&pub_id)
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => eprintln!(
-            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason}; staging was already absent)",
-            hex16(&pub_id)
-        ),
-        Err(error) => eprintln!(
-            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason}; staging cleanup failed: {error})",
-            hex16(&pub_id)
-        ),
+        Ok(()) => {
+            tracing::info!(
+                generation_ref = device_seq,
+                pub_id = %hex16(&pub_id),
+                detail = reason,
+                "gave up a waiting backup that can no longer be uploaded"
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(
+                generation_ref = device_seq,
+                pub_id = %hex16(&pub_id),
+                detail = reason,
+                "gave up a waiting backup that can no longer be uploaded; its files were already \
+                gone"
+            )
+        }
+        Err(error) => {
+            tracing::warn!(
+                generation_ref = device_seq,
+                pub_id = %hex16(&pub_id),
+                detail = reason,
+                error = %error,
+                "gave up a waiting backup that can no longer be uploaded, but could not remove \
+                its files"
+            )
+        }
     }
 }

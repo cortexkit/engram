@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 //! engram's module-owned SQLite store, opened through cortexkit-store
 //! (lease-guarded single writer, versioned migrations — the fleet
@@ -37,6 +38,8 @@ mod backup_join;
 pub use backup_join::{BackupJoinOffer, BackupJoinPhase};
 mod generation_capture;
 pub use generation_capture::{GenerationScope, GenerationTrigger};
+mod log_limit;
+pub use log_limit::LogLimit;
 mod retention;
 mod revoke_journal;
 pub use retention::*;
@@ -2877,10 +2880,11 @@ impl EngramStore {
         // cannot safely query this store. A later schema can also introduce
         // serialized values this binary cannot decode.
         if outcome.store_ahead() {
-            eprintln!(
-                "engram store: store_ahead -- schema {} recorded, binary chain max {} \
-                 (store ahead; compatibility is not guaranteed, schema 47 rollback floor)",
-                outcome.recorded, outcome.chain_max
+            tracing::warn!(
+                database_version = outcome.recorded,
+                program_version = outcome.chain_max,
+                "a newer version of this program changed the local database; this version may not \
+                work with it"
             );
         }
         Ok(Self {

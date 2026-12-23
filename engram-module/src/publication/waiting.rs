@@ -127,9 +127,11 @@ impl EngramState {
         let Err((code, detail)) = result else {
             return Ok(());
         };
-        eprintln!(
-            "engram: full backup {} could not upload before a partial one [{code}]: {detail}",
-            waiting.device_seq
+        tracing::warn!(
+            generation_ref = waiting.device_seq,
+            code = %code,
+            detail = %detail,
+            "a waiting full backup could not upload before a partial one"
         );
         let reason = if code == backup_app::credit::PAUSED {
             detail

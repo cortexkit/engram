@@ -69,9 +69,10 @@ fn delete_objects(files: &[PathBuf]) {
         }
     }
     if let Some((file, error)) = failed {
-        eprintln!(
-            "engram: uploaded staging object {} not removed, a later pass retries it: {error}",
-            file.display()
+        tracing::warn!(
+            path = %file.display(),
+            error = %error,
+            "could not remove the local copy of uploaded data; trying again later"
         );
     }
 }
@@ -95,14 +96,22 @@ impl EngramState {
             }
             Ok(None) => return Vec::new(),
             Err(error) => {
-                eprintln!("engram: uploaded staging kept, the enrollment is unreadable: {error}");
+                tracing::warn!(
+                    reason = "setup_unreadable",
+                    error = %error,
+                    "the local copies of uploaded data are kept for now"
+                );
                 return Vec::new();
             }
         }
         let published = match store.published_pub_ids_before(i64::MAX as u64) {
             Ok(published) => published,
             Err(error) => {
-                eprintln!("engram: uploaded staging kept, the ledger is unreadable: {error}");
+                tracing::warn!(
+                    reason = "database_unreadable",
+                    error = %error,
+                    "the local copies of uploaded data are kept for now"
+                );
                 return Vec::new();
             }
         };
@@ -120,9 +129,10 @@ impl EngramState {
             .filter_map(|dir| match data_objects(&dir) {
                 Ok(files) => (!files.is_empty()).then_some((dir, files)),
                 Err(error) => {
-                    eprintln!(
-                        "engram: uploaded staging {} not cleaned: {error}",
-                        dir.display()
+                    tracing::warn!(
+                        path = %dir.display(),
+                        error = %error,
+                        "could not look for local copies of uploaded data"
                     );
                     None
                 }

@@ -10,17 +10,40 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn log_history_verification(session_ref: [u8; 16], kind: &str, reason: &str) {
+/// How a session's uploaded history was checked before this computer writes to
+/// it again.
+#[derive(Clone, Copy)]
+enum HistoryCheck {
+    /// Only the newest state, which this computer uploaded itself.
+    Newest,
+    /// Everything, read from the cloud, for the given reason.
+    Whole(&'static str),
+}
+
+fn log_history_verification(session_ref: [u8; 16], check: HistoryCheck) {
     let session = hex16(&session_ref);
-    let line = format_args!("engram: session {session} history verification {kind}: {reason}");
-    eprintln!("{line}");
+    match check {
+        HistoryCheck::Newest => tracing::debug!(
+            session = %session,
+            "a session's newest uploaded state matches this computer"
+        ),
+        HistoryCheck::Whole(reason) => tracing::info!(
+            session = %session,
+            detail = reason,
+            "checking the whole uploaded history of a session"
+        ),
+    }
     #[cfg(test)]
     HISTORY_VERIFICATION_LOG.with(|log| {
         if let Some(lines) = log.borrow().as_ref() {
+            let check = match check {
+                HistoryCheck::Newest => "newest state".to_owned(),
+                HistoryCheck::Whole(reason) => format!("whole history: {reason}"),
+            };
             lines
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(line.to_string());
+                .push(format!("session {session} checked {check}"));
         }
     });
 }
@@ -252,7 +275,7 @@ impl EngramState {
         let covered_seq = read_session_coverage(store, &target, &ks, session_ref).ok();
         let fence = self.session_handoff_fence_for(session_ref);
         let _fence = fence.lock().unwrap_or_else(|error| {
-            eprintln!("engram: recovering poisoned session handoff fence");
+            log_recovered_lock("session_handoff");
             fence.clear_poison();
             error.into_inner()
         });
@@ -421,10 +444,12 @@ impl EngramState {
         store
             .backfill_generation_retirement(device_seq, pub_id, commit_hash, &cause)
             .map_err(store_error)?;
-        eprintln!(
-            "engram: OPERATOR BACKFILL recorded retired generation {device_seq} (pub_id {}, commit {}) ({evidence}); generation_seq_watermark unchanged",
-            hex16(&pub_id),
-            hex32(&commit_hash)
+        tracing::warn!(
+            generation_ref = device_seq,
+            pub_id = %hex16(&pub_id),
+            detail = %evidence,
+            commit_hash = %hex32(&commit_hash),
+            "a retired backup was recorded by hand"
         );
         Ok(json!({
             "deviceSeq": device_seq,
@@ -843,7 +868,7 @@ impl EngramState {
                                 session_ref,
                                 crate::state::SessionPhase::Verifying,
                             );
-                            log_history_verification(session_ref, "full walk", reason);
+                            log_history_verification(session_ref, HistoryCheck::Whole(reason));
                             let verified = verify_local_session_extension(
                                 store,
                                 target,
@@ -1025,11 +1050,7 @@ impl EngramState {
             ));
         }
         if exact_receipt.is_some() {
-            log_history_verification(
-                session_ref,
-                "exact-head",
-                "confirmed own head and local stream digests match",
-            );
+            log_history_verification(session_ref, HistoryCheck::Newest);
         }
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.previous_lease_waits.remove(&session_ref);

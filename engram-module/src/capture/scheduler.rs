@@ -374,7 +374,10 @@ pub(crate) fn capture_failure_gate_holds(
                 .is_some_and(|previous| environment.matches_latched(previous))
         })),
         Some(Err(error)) => {
-            eprintln!("engram scheduler: capture failure gate not evaluated: {error}");
+            tracing::warn!(
+                error = %error,
+                "could not check whether backups are halted after repeated failures"
+            );
             None
         }
     }
@@ -464,6 +467,55 @@ where
     })
 }
 
+/// Log when scheduled backups start or stop being paused, not every time the
+/// scheduler looks.
+fn log_pause(paused: bool) {
+    static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PAUSED.swap(paused, std::sync::atomic::Ordering::Relaxed) == paused {
+        return;
+    }
+    if paused {
+        tracing::info!("scheduled backups are paused");
+    } else {
+        tracing::info!("scheduled backups are no longer paused");
+    }
+}
+
+fn log_scheduled_verify(row: &engram_store::ScheduledVerifyRow) {
+    use engram_store::ScheduledVerifyOutcome as Outcome;
+    let generation_ref = row.generation;
+    let n_objects = row.objects_checked;
+    let detail = row.skip_reason.as_deref().or(row.scope.as_deref());
+    match row.outcome {
+        Outcome::Ok => tracing::info!(
+            generation_ref,
+            n_objects,
+            detail,
+            "the daily check of a cloud backup found no problem"
+        ),
+        Outcome::Failed => tracing::error!(
+            generation_ref,
+            n_objects,
+            n_failures = row.failure_count,
+            detail,
+            "the daily check found missing or damaged data in a cloud backup"
+        ),
+        Outcome::Skipped => {
+            tracing::info!(
+                generation_ref,
+                detail,
+                "the daily check of a cloud backup was skipped"
+            )
+        }
+        Outcome::Inconclusive | Outcome::Unknown => tracing::warn!(
+            generation_ref,
+            n_objects,
+            detail,
+            "the daily check of a cloud backup could not be finished"
+        ),
+    }
+}
+
 async fn record_scheduler_skip(state: &Arc<EngramState>, code: &'static str, reason: &'static str) {
     let state = Arc::clone(state);
     if let Err(error) = tokio::task::spawn_blocking(move || {
@@ -480,7 +532,10 @@ async fn record_scheduler_skip(state: &Arc<EngramState>, code: &'static str, rea
     })
     .await
     {
-        eprintln!("engram scheduler: skip history write panicked: {error}");
+        tracing::warn!(
+            error = %error,
+            "saving a skipped backup to the history stopped unexpectedly"
+        );
     }
 }
 
@@ -508,10 +563,7 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         return;
     };
     if gate.halted().is_none() {
-        eprintln!(
-            "engram scheduler: the capture failure gate could not be evaluated; \
-                     deferring this capture until the store can be read"
-        );
+        tracing::warn!("no backup is made until the local database can be read");
         record_scheduler_skip(
             &state,
             "store_failed",
@@ -521,11 +573,10 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         return;
     }
     if gate.halted() == Some(true) {
-        eprintln!(
-            "engram scheduler: capture=HALTED after {} consecutive failures; \
-                     no capture work will run until the executable, capture contract, or \
-                     source identity/availability changes, or staged publication recovers",
-            CAPTURE_FAILURE_CEILING
+        tracing::error!(
+            n_failures = CAPTURE_FAILURE_CEILING,
+            "backups are halted after repeated failures, until an update, a setting or a module's \
+            data changes"
         );
         record_scheduler_skip(
             &state,
@@ -537,7 +588,7 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         if let Err(join) =
             tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await
         {
-            eprintln!("engram scheduler: health refresh panicked: {join}");
+            tracing::warn!(error = %join, "refreshing the health summary stopped unexpectedly");
         }
         return;
     }
@@ -552,34 +603,40 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     let mint_state = Arc::clone(&state);
     let mint_params = params.clone();
     let upload = network_upload
-                && tokio::task::spawn_blocking(move || {
-                    // Any failure here stages the capture without uploading;
-                    // the generation stays publishable and the drain retries.
-                    // The mint error is logged so a stage-only run has a cause.
-                    match mint_state.cloud_target(&mint_params).zip(mint_state.enrollment()) {
-                        Some((target, ks)) => {
-                            match ensure_worker_token_resyncing(
-                                &target,
-                                &ks,
-                                mint_state.keystore.as_ref(),
-                            ) {
-                                Ok(_) => true,
-                                Err(error) => {
-                                    eprintln!(
-                                        "engram scheduler: worker token mint failed, capturing stage-only: {error:?}"
-                                    );
-                                    false
-                                }
-                            }
+        && tokio::task::spawn_blocking(move || {
+            // Any failure here stages the capture without uploading;
+            // the generation stays publishable and the drain retries.
+            // The mint error is logged so a stage-only run has a cause.
+            match mint_state
+                .cloud_target(&mint_params)
+                .zip(mint_state.enrollment())
+            {
+                Some((target, ks)) => {
+                    match ensure_worker_token_resyncing(&target, &ks, mint_state.keystore.as_ref())
+                    {
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = ?error,
+                                "could not get a cloud access token; this backup stays on \
+                                this computer for now"
+                            );
+                            false
                         }
-                        None => false,
                     }
-                })
-                .await
-                .unwrap_or_else(|join| {
-                    eprintln!("engram scheduler: worker token mint panicked: {join}");
-                    false
-                });
+                }
+                None => false,
+            }
+        })
+        .await
+        .unwrap_or_else(|join| {
+            tracing::warn!(
+                error = %join,
+                "getting a cloud access token stopped unexpectedly; this backup stays on \
+                this computer for now"
+            );
+            false
+        });
     if !upload {
         params["stageOnly"] = json!(true);
     }
@@ -593,16 +650,11 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     })
     .await;
     match outcome {
-        Ok(Ok(r)) => {
-            eprintln!(
-                "engram scheduler: capture ok (generation {}, published {})",
-                r["generation"], r["published"]
-            );
-        }
+        Ok(Ok(_)) => {}
         // A manual run is in flight; the next tick retries.
         Ok(Err((code, _))) if code == "busy" || code == backup_app::pause::PAUSED => {}
-        Ok(Err((code, msg))) => {
-            eprintln!("engram scheduler: capture failed [{code}]: {msg}");
+        // `backup_run` has logged the failure itself.
+        Ok(Err(_)) => {
             // CloudTarget owns a blocking reqwest runtime. Construct and
             // drop it on the blocking pool; dropping it on this async task
             // panics and would kill the scheduler after a capture failure.
@@ -610,10 +662,10 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
             if let Err(join) =
                 tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
             {
-                eprintln!("engram scheduler: quota diagnostic panicked: {join}");
+                tracing::warn!(error = %join, "reading the cloud storage use stopped unexpectedly");
             }
         }
-        Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
+        Err(join) => tracing::error!(error = %join, "the scheduled backup stopped unexpectedly"),
     }
 }
 
@@ -636,7 +688,7 @@ pub(crate) fn staged_backlog_count(state: &EngramState) -> Option<u64> {
         None => Some(0),
         Some(Ok(count)) => Some(count),
         Some(Err(error)) => {
-            eprintln!("engram scheduler: staged backlog unreadable: {error}");
+            tracing::warn!(error = %error, "could not count the backups that wait to upload");
             None
         }
     }
@@ -743,23 +795,38 @@ pub(crate) async fn scheduler_loop_with_params(
                 let (store, ks) = state.store.as_ref().zip(state.enrollment())?;
                 // This sweep is independent of taking backups. In particular,
                 // pausing must not change the restore journal retention policy.
-                state.sweep_restore_retention(unix_now_secs()).log("scheduler restore retention");
+                state.sweep_restore_retention(unix_now_secs()).log();
                 let now_ms = backup_app::now_ms();
                 match backup_app::pause::scheduled_is_paused(&state, store, ks.account_id, now_ms) {
-                    Ok(true) => return None,
-                    Err(error) => {
-                        eprintln!("engram scheduler: backup pause could not be read: {error}");
+                    Ok(true) => {
+                        log_pause(true);
                         return None;
                     }
-                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "no backup is made, because it could not be read whether backups are \
+                            paused"
+                        );
+                        return None;
+                    }
+                    Ok(false) => log_pause(false),
                 }
                 // An unreadable capture time reads as "never captured", which
                 // makes a capture due. That errs toward attempting a backup,
                 // and the capture's own store writes then fail loudly.
-                let last_full_unix = match state.store.as_ref().map(|store| store.latest_full_capture_unix()) {
+                let last_full_unix = match state
+                    .store
+                    .as_ref()
+                    .map(|store| store.latest_full_capture_unix())
+                {
                     Some(Ok(unix)) => unix,
                     Some(Err(error)) => {
-                        eprintln!("engram scheduler: latest full capture time unreadable, treating a capture as due: {error}");
+                        tracing::warn!(
+                            error = %error,
+                            "could not read when the last full backup was made; a backup is \
+                            treated as due"
+                        );
                         0
                     }
                     None => 0,
@@ -768,12 +835,16 @@ pub(crate) async fn scheduler_loop_with_params(
                 // A config that does not parse leaves metered uploads off,
                 // the conservative default; the parse error is logged so the
                 // operator's opt-in is not silently ignored.
-                let metered_optin = state.settings.get().is_ok_and(|cfg| cfg.metered_upload_optin);
+                let metered_optin = state
+                    .settings
+                    .get()
+                    .is_ok_and(|cfg| cfg.metered_upload_optin);
                 // Sample each signal once: the scheduler inputs and the
                 // status's last sample then describe the same moment.
                 let power = signals::sample_power_status();
                 let network_cost = signals::sample_network_cost();
-                let flags = signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
+                let flags =
+                    signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
                 state.signals.record(now_unix, power, network_cost);
                 let inputs = engram_core::scheduler::SchedulerInputs {
                     now_ms,
@@ -822,12 +893,15 @@ pub(crate) async fn scheduler_loop_with_params(
             tokio::task::spawn_blocking(move || staged_backlog_count(&backlog_state))
                 .await
                 .unwrap_or_else(|join| {
-                    eprintln!("engram scheduler: backlog count panicked: {join}");
+                    tracing::warn!(
+                        error = %join,
+                        "counting the backups that wait to upload stopped unexpectedly"
+                    );
                     None
                 });
         if staged_backlog.is_none() {
-            eprintln!(
-                "engram scheduler: staged backlog unknown; skipping capture until it can be read"
+            tracing::warn!(
+                "no backup is made until the backups that wait to upload can be counted"
             );
             if prepared_capture.is_some() && !drained {
                 record_scheduler_skip(
@@ -840,9 +914,9 @@ pub(crate) async fn scheduler_loop_with_params(
         } else if let Some(staged_backlog) =
             staged_backlog.filter(|count| *count >= BACKPRESSURE_CAPTURE_LIMIT)
         {
-            eprintln!(
-                "engram scheduler: {staged_backlog} staged generations await publish; \
-                 skipping capture until the backlog drains"
+            tracing::warn!(
+                n_waiting = staged_backlog,
+                "no new backup is made until the waiting backups have uploaded"
             );
             if prepared_capture.is_some() && !drained {
                 record_scheduler_skip(&state, "capture_halted", backlog_skip_reason(&inputs)).await;
@@ -869,20 +943,12 @@ pub(crate) async fn scheduler_loop_with_params(
             if let Some(row) =
                 verify_state.scheduled_verify_tick(&verify_params, now_unix, network_allowed)
             {
-                eprintln!(
-                    "engram scheduler: scheduled cloud verify of generation {:?}: {} ({})",
-                    row.generation,
-                    row.outcome.as_str(),
-                    row.skip_reason
-                        .as_deref()
-                        .or(row.scope.as_deref())
-                        .unwrap_or("")
-                );
+                log_scheduled_verify(&row);
             }
         })
         .await;
         if let Err(join) = verified {
-            eprintln!("engram scheduler: scheduled verify panicked: {join}");
+            tracing::warn!(error = %join, "the daily check of a cloud backup stopped unexpectedly");
         }
     }
 }

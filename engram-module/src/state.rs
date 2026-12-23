@@ -551,7 +551,10 @@ impl EngramState {
             })
             .await
             {
-                eprintln!("engram: the vault retry stopped: {error}");
+                tracing::error!(
+                    error = %error,
+                    "asking the vault for the backup keys stopped unexpectedly"
+                );
                 return;
             }
         }
@@ -584,7 +587,15 @@ impl EngramState {
         match self.enrollment_checked() {
             Ok(enrollment) => enrollment,
             Err((code, detail)) => {
-                eprintln!("engram: [{code}] {detail}");
+                // Many paths ask for the setup, some of them every few seconds.
+                static LIMIT: LogLimit = LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        code = %code,
+                        detail = %detail,
+                        "the backup setup or its keys could not be read"
+                    );
+                }
                 None
             }
         }

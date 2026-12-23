@@ -56,6 +56,7 @@ async fn start_daemon(worker_url: &str, account_url: &str) -> Daemon {
         args: vec![],
         env: vec![
             ("XDG_CONFIG_HOME".into(), config_home.display().to_string()),
+            support::data_home_env(&base),
             support::dev_cloud_env(&config_home),
             ("ENGRAM_DEV_ACCOUNT_URL".into(), account_url.into()),
         ],

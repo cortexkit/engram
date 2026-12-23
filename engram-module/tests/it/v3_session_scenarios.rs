@@ -243,6 +243,7 @@ async fn start_supervised_door(
                 "XDG_CONFIG_HOME".into(),
                 daemon.temp_dir.join("config").display().to_string(),
             ),
+            crate::support::data_home_env(&daemon.temp_dir),
             crate::support::dev_cloud_env(&daemon.temp_dir.join("config")),
         ],
         reserved: true,

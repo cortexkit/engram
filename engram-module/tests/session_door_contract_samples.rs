@@ -464,6 +464,7 @@ async fn session_door_contract_samples_match_production_replies() {
                 "XDG_CONFIG_HOME".into(),
                 temp_dir.join("config").display().to_string(),
             ),
+            support::data_home_env(temp_dir),
             support::dev_cloud_env(&temp_dir.join("config")),
         ],
         true,
@@ -545,7 +546,7 @@ async fn session_door_contract_samples_match_production_replies() {
             frame.header.ty,
             FrameType::Response,
             "route.open: {body}\n{}",
-            fs::read_to_string(temp_dir.join("logs/engram.stderr.log")).unwrap_or_default()
+            support::module_output(temp_dir, &temp_dir.join("logs"))
         );
         break body;
     };

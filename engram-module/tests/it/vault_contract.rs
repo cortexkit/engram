@@ -609,12 +609,19 @@ async fn no_file_engram_writes_holds_a_key_after_migration() {
         String::from_utf8_lossy(&frame.body)
     );
 
-    // Everything engram wrote: its data directory and the managed store both
-    // live under `data`, and its log is captured under `module-logs`.
+    // Everything engram wrote: its data directory with the log in it and the
+    // managed store live under `data`; its stderr is captured under
+    // `module-logs`.
     let data = daemon.temp_dir.join("data");
     let logs = daemon.temp_dir.join("module-logs");
     assert!(keystore_path(&daemon).is_file());
     assert!(logs.join("engram.stderr.log").is_file());
+    assert!(
+        support::log_lines(&daemon.temp_dir)
+            .iter()
+            .any(|line| line.contains("a backup is done")),
+        "the log that is scanned below covers the backup"
+    );
     assert!(support::secret_scan::file_count(&data) > 2);
     let mut after = support::secret_scan::scan_tree(&data, &secrets);
     after.extend(support::secret_scan::scan_tree(&logs, &secrets));

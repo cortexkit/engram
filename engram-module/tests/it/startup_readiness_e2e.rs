@@ -71,7 +71,7 @@ async fn route_open_waits_for_engram_to_declare_ready_after_opening_its_store() 
     }
     let daemon = support::start_daemon_with_storage_and_bind_budget(BIND_BUDGET).await;
     let store_lock = hold_engram_store(&daemon);
-    let _module = support::spawn_supervised_engram(&daemon, None);
+    let _module = support::spawn_supervised_engram(&daemon);
 
     // Registered: the daemon has answered engram's HELLO. Engram is now
     // blocked opening its store, so it must not have declared itself ready.

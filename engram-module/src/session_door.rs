@@ -1366,7 +1366,7 @@ pub(crate) fn append_admitted_record<T>(
 ) -> Result<Option<T>> {
     let fence = state.session_handoff_fence_for(session_ref);
     let _fence = fence.lock().unwrap_or_else(|error| {
-        eprintln!("engram: recovering poisoned session handoff fence");
+        crate::log_recovered_lock("session_handoff");
         fence.clear_poison();
         error.into_inner()
     });

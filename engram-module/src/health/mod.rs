@@ -1823,7 +1823,7 @@ impl EngramState {
             None => store.clear_last_publish_failure(),
         };
         if let Err(error) = result {
-            eprintln!("engram: could not persist last publish failure: {error}");
+            tracing::warn!(error = %error, "could not save the last upload failure");
         }
     }
 
@@ -1840,7 +1840,7 @@ impl EngramState {
             Ok(Some(failure)) => failure,
             Ok(None) => return None,
             Err(error) => {
-                eprintln!("engram: startup could not read last publish failure: {error}");
+                tracing::warn!(error = %error, "could not read the last upload failure");
                 return None;
             }
         };
@@ -1855,12 +1855,15 @@ impl EngramState {
             }),
             Ok(None) => {
                 if let Err(error) = store.clear_last_publish_failure() {
-                    eprintln!("engram: could not clear obsolete last publish failure: {error}");
+                    tracing::warn!(error = %error, "could not clear an old upload failure");
                 }
                 None
             }
             Err(error) => {
-                eprintln!("engram: startup could not validate last publish failure: {error}");
+                tracing::warn!(
+                    error = %error,
+                    "could not check whether the last upload failure still applies"
+                );
                 Some(PublishFailure {
                     generation_seq: failure.generation_seq,
                     code: failure.code,
@@ -1998,7 +2001,7 @@ impl EngramState {
     }
 
     fn record_store_refresh_failure(&self, detail: String) {
-        eprintln!("engram: health refresh skipped, {detail}");
+        tracing::warn!(detail = %detail, "the health summary could not be refreshed");
         if let Ok(mut snapshot) = self.health_cache.write() {
             let now = tokio::time::Instant::now();
             let first_failed_at = snapshot
@@ -2084,7 +2087,11 @@ impl EngramState {
             }
             Ok(None) => PublishHealth::default(),
             Err(error) => {
-                eprintln!("engram: health refresh kept prior publish progress: {error}");
+                tracing::warn!(
+                    kind = "upload_progress",
+                    error = %error,
+                    "part of the health summary could not be refreshed; it keeps the older value"
+                );
                 self.health_cache
                     .read()
                     .map(|previous| previous.publish)
@@ -2101,7 +2108,12 @@ impl EngramState {
             ) {
                 (Ok(last), Ok(run)) => (last, run),
                 (Err(error), _) | (_, Err(error)) => {
-                    eprintln!("engram: health refresh kept prior scheduled verify: {error}");
+                    tracing::warn!(
+                        kind = "daily_check",
+                        error = %error,
+                        "part of the health summary could not be refreshed; it keeps the older \
+                        value"
+                    );
                     self.health_cache
                         .read()
                         .map(|previous| {
@@ -2152,7 +2164,11 @@ impl EngramState {
                 }
             }
             Some(Err(error)) => {
-                eprintln!("engram: health refresh kept prior journal sizes: {error}");
+                tracing::warn!(
+                    kind = "record_sizes",
+                    error = %error,
+                    "part of the health summary could not be refreshed; it keeps the older value"
+                );
                 prior_journal
             }
             _ => None,
@@ -2172,7 +2188,11 @@ impl EngramState {
                 .collect(),
             Some(Ok(Some(_))) => Vec::new(),
             Some(Err(error)) => {
-                eprintln!("engram: health refresh kept prior descriptor rejection: {error}");
+                tracing::warn!(
+                    kind = "rejected_backup_lists",
+                    error = %error,
+                    "part of the health summary could not be refreshed; it keeps the older value"
+                );
                 self.health_cache
                     .read()
                     .map(|previous| previous.descriptor_rejections.clone())
@@ -2222,7 +2242,11 @@ impl EngramState {
                 )
             }
             Some(Err(error)) => {
-                eprintln!("engram: health refresh kept prior capture skips: {error}");
+                tracing::warn!(
+                    kind = "left_out_files",
+                    error = %error,
+                    "part of the health summary could not be refreshed; it keeps the older value"
+                );
                 self.health_cache
                     .read()
                     .map(|previous| {

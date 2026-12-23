@@ -190,8 +190,43 @@ impl Job {
             }
         }
         progress.status.eta_seconds = None;
+        self.log_end(&progress.status, kind);
         self.save(&progress.status);
         self.terminal.send_replace(true);
+    }
+
+    fn log_end(&self, status: &Status, kind: BackupJobKind) {
+        let kind = match kind {
+            BackupJobKind::Restore => "restore",
+            BackupJobKind::Export => "export",
+        };
+        let job_id = crate::hex16(&self.id);
+        let elapsed_ms = now_ms().saturating_sub(status.started_at);
+        match (&status.phase, &status.refusal) {
+            (Phase::Cancelled, _) => {
+                tracing::info!(
+                    kind,
+                    job_id = %job_id,
+                    elapsed_ms,
+                    "a restore or export was cancelled"
+                )
+            }
+            (_, Some(refusal)) => tracing::warn!(
+                kind,
+                job_id = %job_id,
+                elapsed_ms,
+                code = %refusal.code,
+                "a restore or export failed"
+            ),
+            _ => tracing::info!(
+                kind,
+                job_id = %job_id,
+                elapsed_ms,
+                n_objects = status.objects_done,
+                transferred_bytes = status.bytes_done,
+                "a restore or export is done"
+            ),
+        }
     }
 
     fn save(&self, status: &Status) {
@@ -202,7 +237,14 @@ impl Job {
                 write.update_job_status(self.id, &status.encode(), now_ms())
             })
         {
-            eprintln!("engram: cannot update backup job status: {error}");
+            // Every progress step saves, so a failing database would fill the log.
+            static LIMIT: crate::LogLimit = crate::LogLimit::new();
+            if LIMIT.allow() {
+                tracing::warn!(
+                    error = %error,
+                    "could not save the progress of a restore or export"
+                );
+            }
         }
     }
 }

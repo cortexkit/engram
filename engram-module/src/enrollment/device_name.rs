@@ -124,7 +124,7 @@ fn publish_name(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore, name: &s
         name,
         kf.machine.as_ref().map(MachineId::as_str),
     ) else {
-        eprintln!("engram: could not seal the computer name");
+        tracing::warn!("could not encrypt the computer name");
         return;
     };
     match target.put_device_name(&ks.account_id, &record) {
@@ -133,13 +133,15 @@ fn publish_name(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore, name: &s
             // start. Keep the ciphertext rather than writing the name to disk.
             let bytes = serde_json::to_vec(&record).expect("sealed name record serializes");
             if engram_core::private_fs::write(kf.data_dir().join(MARKER), bytes).is_err() {
-                eprintln!("engram: could not record the last published computer name");
+                tracing::warn!("could not save which computer name was published last");
             }
         }
         Err(CloudError::Rejected(404, _)) => {
-            eprintln!("engram: Worker does not support computer names (PUT /device-name returned 404); will retry on next start");
+            tracing::warn!(
+                "the cloud does not support computer names yet; trying again at the next start"
+            );
         }
-        Err(_) => eprintln!("engram: could not publish the sealed computer name"),
+        Err(_) => tracing::warn!("could not publish the encrypted computer name"),
     }
 }
 

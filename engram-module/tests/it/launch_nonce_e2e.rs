@@ -95,6 +95,7 @@ fn spawn_supervised_program(
                 "XDG_CONFIG_HOME".to_string(),
                 daemon.temp_dir.join("config").display().to_string(),
             ),
+            support::data_home_env(&daemon.temp_dir),
             support::dev_cloud_env(&daemon.temp_dir.join("config")),
         ],
         reserved: true,
@@ -215,6 +216,7 @@ async fn a_registration_descriptor_with_the_wrong_inode_is_a_startup_error() {
         .arg("--subc")
         .arg(&daemon.connection_file_path)
         .env("SUBC_MODULE_ID", MODULE_ID)
+        .envs([support::data_home_env(&daemon.temp_dir)])
         .env(DAEMON_PID_ENV, std::process::id().to_string())
         .env(REGISTRATION_FD_ENV, wrong)
         .env(LAUNCH_NONCE_ENV, "nonce-in-the-environment")

@@ -117,7 +117,7 @@ impl SiblingDirs {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
                 Err(error) => {
                     let problem = format!("listing staging {}: {error}", self.root.display());
-                    eprintln!("engram: {problem}");
+                    tracing::warn!(detail = %problem, "could not list the local backup files");
                     Err(problem)
                 }
             })
@@ -597,9 +597,11 @@ pub(crate) fn manifest_verifier_for_local_read(
 ) -> Result<Option<ManifestVerifier>, (String, String)> {
     match fetch_manifest_verifier(target, account_id) {
         Err((code, detail)) if code == "cloud_unreachable" => {
-            eprintln!(
-                "engram: {context}: the control chain is unreachable ({detail}); verifying \
-                 against the current roster instead"
+            tracing::warn!(
+                operation = context,
+                detail = %detail,
+                "the account's signed history could not be read; checking the backup with the \
+                computers known here instead"
             );
             Ok(None)
         }
@@ -691,14 +693,18 @@ pub(crate) fn log_restore_origin(
         .collect::<Vec<_>>()
         .join(", ");
     if origin.this_machine == Some(false) {
-        eprintln!(
-            "engram: {operation}: generation signer {} is another machine; selected entries: {selected}",
-            hex16(&origin.author)
+        tracing::info!(
+            operation,
+            device_id = %hex16(&origin.author),
+            detail = %selected,
+            "reading a backup of another computer"
         );
     } else {
-        eprintln!(
-            "engram: {operation}: generation origin is unknown (claimed author {}); selected entries: {selected}",
-            hex16(&origin.author)
+        tracing::info!(
+            operation,
+            device_id = %hex16(&origin.author),
+            detail = %selected,
+            "reading a backup, but it is not known which computer made it"
         );
     }
 }

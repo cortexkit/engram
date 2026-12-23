@@ -375,9 +375,64 @@ const STARTUP_TIME_LIMIT: Duration = Duration::from_secs(20);
 /// this runs. The store is usable afterwards whatever happens here, so
 /// failures are logged and startup goes on.
 pub(crate) fn compact_at_startup(store: &EngramStore, data: &Path) {
-    if let Some(line) = startup_compaction(store, data, disk::space) {
-        eprintln!("engram: {line}");
+    let Some(outcome) = startup_compaction(store, data, disk::space) else {
+        return;
+    };
+    match outcome {
+        StartupCompaction::Skipped(detail) => tracing::info!(
+            detail = %detail,
+            "the local database has unused space, but it is not freed now"
+        ),
+        StartupCompaction::Done {
+            before_bytes,
+            after_bytes,
+            elapsed_ms,
+        } => tracing::info!(
+            before_bytes,
+            after_bytes,
+            elapsed_ms,
+            "freed the unused space of the local database"
+        ),
+        StartupCompaction::FileKeptByReader {
+            after_bytes,
+            elapsed_ms,
+        } => tracing::info!(
+            after_bytes,
+            elapsed_ms,
+            "freed the unused space of the local database; the file shrinks once no other program \
+             reads it"
+        ),
+        StartupCompaction::Failed {
+            before_bytes,
+            elapsed_ms,
+            error,
+        } => tracing::warn!(
+            before_bytes,
+            elapsed_ms,
+            error = %error,
+            "could not free the unused space of the local database; it is unchanged"
+        ),
     }
+}
+
+/// What happened to the unused space of the store at startup.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StartupCompaction {
+    Skipped(String),
+    Done {
+        before_bytes: u64,
+        after_bytes: u64,
+        elapsed_ms: u64,
+    },
+    FileKeptByReader {
+        after_bytes: u64,
+        elapsed_ms: u64,
+    },
+    Failed {
+        before_bytes: u64,
+        elapsed_ms: u64,
+        error: String,
+    },
 }
 
 enum Startup {
@@ -413,40 +468,45 @@ fn startup_plan(usage: PageUsage, space: impl FnOnce() -> io::Result<Space>) -> 
     }
 }
 
-/// Returns the line to log, or `None` when there is nothing to reclaim.
+/// `None` when there is nothing to free.
 pub(super) fn startup_compaction(
     store: &EngramStore,
     data: &Path,
     space: impl Fn(&Path) -> io::Result<Space>,
-) -> Option<String> {
+) -> Option<StartupCompaction> {
     let usage = match store.page_usage() {
         Ok(usage) => usage,
-        Err(error) => return Some(format!("store compaction skipped: {error}")),
+        Err(error) => return Some(StartupCompaction::Skipped(error.to_string())),
     };
     match startup_plan(usage, || space(data)) {
         Startup::NotNeeded => return None,
-        Startup::Skip(reason) => return Some(format!("store compaction skipped: {reason}")),
+        Startup::Skip(reason) => return Some(StartupCompaction::Skipped(reason)),
         Startup::Compact => {}
     }
     let file_bytes = || std::fs::metadata(data.join(DB)).map_or(0, |meta| meta.len());
-    let before = file_bytes();
+    let before_bytes = file_bytes();
     let started = Instant::now();
     let outcome = store.compact(STARTUP_TIME_LIMIT);
-    let ms = started.elapsed().as_millis();
-    let after = file_bytes();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let after_bytes = file_bytes();
     Some(match outcome {
-        Ok(Compaction::Done) => {
-            format!("store compacted from {before} to {after} bytes in {ms} ms")
+        Ok(Compaction::Done) => StartupCompaction::Done {
+            before_bytes,
+            after_bytes,
+            elapsed_ms,
+        },
+        Ok(Compaction::FileKeptByReader) => StartupCompaction::FileKeptByReader {
+            after_bytes,
+            elapsed_ms,
+        },
+        Ok(Compaction::SkippedForReader) => {
+            StartupCompaction::Skipped("another program is reading it".into())
         }
-        Ok(Compaction::FileKeptByReader) => format!(
-            "store compacted in {ms} ms; another process is reading it, so the file stays at {after} bytes until that ends"
-        ),
-        Ok(Compaction::SkippedForReader) => format!(
-            "store compaction skipped after {ms} ms: another process is reading the store ({before} bytes)"
-        ),
-        Err(error) => format!(
-            "store compaction failed after {ms} ms, store unchanged ({before} bytes): {error}"
-        ),
+        Err(error) => StartupCompaction::Failed {
+            before_bytes,
+            elapsed_ms,
+            error: error.to_string(),
+        },
     })
 }
 

@@ -140,7 +140,12 @@ impl Session {
                 match serde_json::from_slice::<ConfigChanged>(&frame.body) {
                     Ok(hint) if hint.project_id.is_none() => self.changed.notify_one(),
                     Ok(_) => {} // Engram has no project settings to refresh.
-                    Err(error) => eprintln!("engram: malformed config.changed: {error}"),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "could not read a notice about changed settings"
+                        )
+                    }
                 }
                 return true;
             }

@@ -76,7 +76,7 @@ pub(crate) fn initialize_catalog(data_dir: &Path) -> Option<String> {
         Ok(()) => None,
         Err(error) => {
             let reason = format!("catalog_write_failed: {error}");
-            eprintln!("engram: warning: {reason}");
+            tracing::error!(error = %error, "could not write this module's own backup list");
             Some(reason)
         }
     }

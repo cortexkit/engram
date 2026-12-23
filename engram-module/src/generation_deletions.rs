@@ -186,7 +186,11 @@ impl EngramState {
                 if !allow_offline()? {
                     return Err(cloud_read_error(error));
                 }
-                eprintln!("engram: control chain unavailable ({error:?}); relying on the local generation ledger");
+                tracing::warn!(
+                    error = ?error,
+                    "the account's signed history could not be read; using the backup records on \
+                    this computer instead"
+                );
                 return Ok(None);
             }
         };
@@ -195,7 +199,7 @@ impl EngramState {
         if !own.is_empty() {
             if let Err(error) = self.forget_deleted_ranks(ks.account_id, ks.device_pseudonym, &own)
             {
-                eprintln!("engram: could not clean up deleted restore points: {error:?}");
+                tracing::warn!(error = ?error, "could not clean up the records of deleted backups");
             }
         }
         Ok(Some(chain))
@@ -248,7 +252,7 @@ impl SyncCleanup {
             ks.device_pseudonym,
             &own.collect::<Vec<_>>(),
         ) {
-            eprintln!("engram: could not clean up deleted restore points: {error:?}");
+            tracing::warn!(error = ?error, "could not clean up the records of deleted backups");
         }
     }
 }

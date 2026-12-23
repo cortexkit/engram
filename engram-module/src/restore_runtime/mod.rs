@@ -1017,8 +1017,10 @@ impl EngramState {
                 &kf.data_dir().join("restore"),
                 &restore_hex,
             ) {
-                eprintln!(
-                    "engram: restore {restore_hex} left its work directory in place: {error:?}"
+                tracing::warn!(
+                    restore_id = %restore_hex,
+                    error = ?error,
+                    "could not remove the temporary files of a finished restore"
                 );
             }
         }
@@ -1035,8 +1037,7 @@ impl EngramState {
                     .map(|dir| (labels.selector(id).to_owned(), dir))
             })
             .collect();
-        self.sweep_restore_retention(unix_now_secs())
-            .log("restore completion");
+        self.sweep_restore_retention(unix_now_secs()).log();
         let mut result = json!({
             "generation": generation_label,
             "origin": origin.json(),

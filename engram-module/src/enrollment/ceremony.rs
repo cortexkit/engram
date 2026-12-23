@@ -187,7 +187,12 @@ fn reconcile_expired_intents(
         Ok(read) => read,
         Err((code, detail)) => {
             // No proof is better than treating a missing or stale read as absence.
-            eprintln!("engram: enrollment intent reconciliation deferred ({code}): {detail}");
+            tracing::warn!(
+                code = %code,
+                detail = %detail,
+                "an unfinished enrollment step stays open for now, because the account's signed \
+                history could not be read"
+            );
             return Ok(());
         }
     };
@@ -278,9 +283,18 @@ impl EngramState {
         match tokio::task::spawn_blocking(move || state.reconcile_ceremony_vault()).await {
             Ok(Ok(())) => {}
             Ok(Err((code, detail))) => {
-                eprintln!("engram: scheduled ceremony cleanup deferred ({code}): {detail}");
+                tracing::warn!(
+                    code = %code,
+                    detail = %detail,
+                    "cleaning up unfinished enrollment steps is put off"
+                );
             }
-            Err(join) => eprintln!("engram: scheduled ceremony cleanup panicked: {join}"),
+            Err(join) => {
+                tracing::warn!(
+                    error = %join,
+                    "cleaning up unfinished enrollment steps stopped unexpectedly"
+                )
+            }
         }
     }
 }

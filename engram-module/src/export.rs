@@ -704,7 +704,10 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
                     }
                     return Ok(Some(VerifiedObject { wire, plaintext }));
                 }
-                eprintln!("engram export: staged object {name} failed verification");
+                tracing::warn!(
+                    object_id = %name,
+                    "backup data on this computer is damaged; reading it from the cloud instead"
+                );
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -718,11 +721,15 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
                     }
                     return Ok(Some(VerifiedObject { wire, plaintext }));
                 }
-                eprintln!("engram export: cloud object {name} failed verification");
+                tracing::error!(object_id = %name, "backup data in the cloud is damaged");
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("engram export: object {name} unavailable: {error:?}");
+                tracing::warn!(
+                    object_id = %name,
+                    error = ?error,
+                    "backup data could not be read from the cloud"
+                );
                 self.unreadable().insert(object.object_id);
             }
         }
@@ -1206,9 +1213,10 @@ impl Drop for UnfinishedExport<'_> {
                 if let Some(job) = self.job {
                     job.export_cleanup_failed();
                 }
-                eprintln!(
-                    "engram export: failed to remove incomplete export {}: {error}",
-                    dir.display()
+                tracing::warn!(
+                    path = %dir.display(),
+                    error = %error,
+                    "could not remove an incomplete export"
                 );
             }
         }

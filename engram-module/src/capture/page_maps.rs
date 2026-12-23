@@ -186,10 +186,10 @@ pub(crate) fn materialize_and_cache_head_map(
         known,
     )?;
     if let Err(error) = cache.store(key, &map) {
-        eprintln!(
-            "engram: page-map cache for {} not written: {error}; the next capture rebuilds \
-             the head map from map objects",
-            key.entry_id
+        tracing::warn!(
+            entry_id = %key.entry_id,
+            error = %error,
+            "could not save the cached page list of a database; the next backup rebuilds it"
         );
     }
     Ok(map)
@@ -316,7 +316,9 @@ pub(crate) fn refresh_page_map_cache_after_landing(
     tips: HeadMapTips,
 ) {
     let Some(bmk_epoch0) = ks.bmk_for_epoch(0) else {
-        eprintln!("engram: page-map cache not refreshed: the epoch-zero base key is not held");
+        tracing::warn!(
+            "the cached page lists of the databases are not refreshed, because a key is missing"
+        );
         return;
     };
     let cache = page_map_cache(kf, ks, &bmk_epoch0);
@@ -343,10 +345,12 @@ pub(crate) fn refresh_page_map_cache_after_landing(
             continue;
         }
         if let Err(error) = materialize_and_cache_head_map(&cache, &reader, &key, &tip) {
-            eprintln!(
-                "engram: page-map cache for {} not refreshed after generation {} landed: \
-                 {error}; the next capture rebuilds it",
-                key.entry_id, generation.device_seq
+            tracing::warn!(
+                entry_id = %key.entry_id,
+                generation_ref = generation.device_seq,
+                error = %error,
+                "could not refresh the cached page list of a database after an upload; the next \
+                backup rebuilds it"
             );
         }
     }
@@ -369,15 +373,18 @@ impl EngramState {
         if !cache_dir.is_dir() {
             return Vec::new();
         }
-        let backups = match store
-            .newest_published_full_generations(FULL_BACKUPS_WITHOUT_ENTRY as u32)
-        {
-            Ok(backups) => backups,
-            Err(error) => {
-                eprintln!("engram: page-map cache not pruned: the ledger is unreadable: {error}");
-                return Vec::new();
-            }
-        };
+        let backups =
+            match store.newest_published_full_generations(FULL_BACKUPS_WITHOUT_ENTRY as u32) {
+                Ok(backups) => backups,
+                Err(error) => {
+                    tracing::warn!(
+                        reason = "database_unreadable",
+                        error = %error,
+                        "unused cached page lists are kept for now"
+                    );
+                    return Vec::new();
+                }
+            };
         if backups.len() < FULL_BACKUPS_WITHOUT_ENTRY {
             return Vec::new();
         }
@@ -394,7 +401,11 @@ impl EngramState {
         };
         let discovery = fleet::discover(&data_home);
         if let Some(error) = discovery.error {
-            eprintln!("engram: page-map cache not pruned: module discovery failed: {error}");
+            tracing::warn!(
+                reason = "modules_not_listed",
+                error = %error,
+                "unused cached page lists are kept for now"
+            );
             return Vec::new();
         }
         for module in discovery.modules {
@@ -403,9 +414,11 @@ impl EngramState {
                     used.extend(plan.include.into_iter().map(|entry| entry.entry_id));
                 }
                 fleet::ModuleCatalog::Invalid { module_id, error } => {
-                    eprintln!(
-                        "engram: page-map cache not pruned: the catalog of {module_id} is \
-                         unreadable: {error}"
+                    tracing::warn!(
+                        reason = "backup_list_unreadable",
+                        module_id = %module_id,
+                        error = %error,
+                        "unused cached page lists are kept for now"
                     );
                     return Vec::new();
                 }
@@ -418,7 +431,11 @@ impl EngramState {
             used.iter().map(String::as_str),
         )
         .unwrap_or_else(|error| {
-            eprintln!("engram: page-map cache not pruned: listing it failed: {error}");
+            tracing::warn!(
+                reason = "folder_unreadable",
+                error = %error,
+                "unused cached page lists are kept for now"
+            );
             Vec::new()
         })
     }
@@ -429,12 +446,17 @@ impl EngramState {
     pub(crate) fn delete_unused_page_maps(&self) {
         for file in self.unused_page_maps() {
             match std::fs::remove_file(&file) {
-                Ok(()) => eprintln!("engram: removed unused page-map cache {}", file.display()),
+                Ok(()) => {
+                    tracing::debug!(path = %file.display(), "removed an unused cached page list")
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!(
-                    "engram: unused page-map cache {} not removed: {error}",
-                    file.display()
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %file.display(),
+                        error = %error,
+                        "could not remove an unused cached page list"
+                    )
+                }
             }
         }
     }
@@ -460,10 +482,11 @@ pub(crate) fn warm_local_head_members(
     let entries = match entries {
         Ok(entries) => entries,
         Err(error) => {
-            eprintln!(
-                "engram: local generation {} manifest is unreadable ({error}); filetree packs \
-                 are sealed afresh",
-                generation.device_seq
+            tracing::warn!(
+                generation_ref = generation.device_seq,
+                error = %error,
+                "the contents list of a local backup is unreadable; its small files are encrypted \
+                again"
             );
             return;
         }
@@ -476,7 +499,10 @@ pub(crate) fn warm_local_head_members(
     let staging_dirs: Vec<std::path::PathBuf> = match std::fs::read_dir(&staging_root) {
         Ok(dirs) => dirs.flatten().map(|dir| dir.path()).collect(),
         Err(error) => {
-            eprintln!("engram: staging root unlistable, no filetree members reused: {error}");
+            tracing::warn!(
+                error = %error,
+                "could not list the local backup files; no small files are reused"
+            );
             Vec::new()
         }
     };
@@ -489,10 +515,11 @@ pub(crate) fn warm_local_head_members(
             })
         })
     });
-    eprintln!(
-        "engram: {} filetree pack members reusable from local generation {} ({dropped} whose \
-         pack is missing from local staging dropped; {warmed:?})",
-        dedup.members.len(),
-        generation.device_seq
+    tracing::debug!(
+        generation_ref = generation.device_seq,
+        n_files = dedup.members.len(),
+        n_missing = dropped,
+        detail = ?warmed,
+        "small files of a local backup can be reused"
     );
 }

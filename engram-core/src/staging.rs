@@ -1658,7 +1658,12 @@ impl Staging<'_> {
                                  emptied in this snapshot: {refusal}",
                                 tables.join(", ")
                             );
-                            eprintln!("engram: {}: {reason}", entry.entry_id);
+                            tracing::warn!(
+                                entry_id = %entry.entry_id,
+                                detail = %reason,
+                                "a database is left out of this backup, because the tables it \
+                                excludes cannot be emptied"
+                            );
                             journal.record_skip(
                                 entry.entry_id.clone(),
                                 CaptureSkipCause::PageDbExclusionRefused,
@@ -2481,11 +2486,11 @@ impl Staging<'_> {
             fh.write_all(&wire)?;
             before_publish()
         })?;
-        eprintln!(
-            "engram: staging journal {} plaintext_bytes={} sealed_bytes={}",
-            journal.module_id,
-            body.len(),
-            wire.len()
+        tracing::debug!(
+            module_id = %journal.module_id,
+            plaintext_bytes = body.len(),
+            sealed_bytes = wire.len(),
+            "saved the backup's working record"
         );
         Ok((wire.len() as u64).saturating_add(20))
     }

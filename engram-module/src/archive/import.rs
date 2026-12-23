@@ -304,7 +304,7 @@ fn truncate_part(file: &File, landed: u64) -> io::Result<()> {
 
 fn rollback_append(file: &File, landed: u64) {
     if let Err(error) = truncate_part(file, landed) {
-        eprintln!("archive import: could not truncate failed append: {error}");
+        tracing::warn!(error = %error, "could not undo a failed write while importing an archive");
     }
 }
 
@@ -599,8 +599,19 @@ pub(crate) async fn expiry_loop(state: Arc<EngramState>) {
         let state = Arc::clone(&state);
         match tokio::task::spawn_blocking(move || expire_idle(&state)).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("archive import expiry: {error}"),
-            Err(error) => eprintln!("archive import expiry task: {error}"),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = %error,
+                    "could not clean up unfinished archive imports; trying again in an hour"
+                )
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "cleaning up unfinished archive imports stopped unexpectedly; trying again in \
+                    an hour"
+                )
+            }
         }
     }
 }

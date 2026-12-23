@@ -685,7 +685,7 @@ fn restart_exact_head_queue(change_queued_term: bool) {
     assert!(
         lines
             .iter()
-            .all(|line| line.contains("verification exact-head:")),
+            .all(|line| line.contains("checked newest state")),
         "{lines:?}"
     );
     if change_queued_term {
@@ -927,10 +927,7 @@ fn assert_exact_writer_history(id: [u8; 16], slab_gets: usize, lines: &[String])
     );
     assert_eq!(
         lines,
-        [format!(
-            "engram: session {} history verification exact-head: confirmed own head and local stream digests match",
-            hex16(&id)
-        )]
+        [format!("session {} checked newest state", hex16(&id))]
     );
 }
 
@@ -1217,7 +1214,7 @@ fn recovery_full_walks_when_receipt_disappears_during_activation_real_worker() {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("history verification full walk:")),
+            .any(|line| line.contains("checked whole history:")),
         "{lines:?}"
     );
     assert_eq!(
@@ -2215,7 +2212,7 @@ fn writer_history_full_walks_on_forced_take_after_lost_cas_reply_real_worker() {
     assert_eq!(
         lines,
         [format!(
-            "engram: session {} history verification full walk: full verification required for this acquisition",
+            "session {} checked whole history: full verification required for this acquisition",
             hex16(&id)
         )]
     );
@@ -2481,7 +2478,7 @@ fn receipt_ancestry_bounds_writer_and_wake_gets_after_200_folds_real_worker() {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("verification exact-head:")),
+            .any(|line| line.contains("checked newest state")),
         "{lines:?}"
     );
     assert_eq!(
@@ -2694,10 +2691,7 @@ fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
     assert_eq!(slab_gets, 0, "idle wake replayed folded history: {lines:?}");
     assert_eq!(
         lines,
-        [format!(
-            "engram: session {} history verification exact-head: confirmed own head and local stream digests match",
-            hex16(&id)
-        )]
+        [format!("session {} checked newest state", hex16(&id))]
     );
 }
 
@@ -2762,7 +2756,7 @@ fn idle_wake_after_handoff_and_take_reuses_exact_head_real_worker() {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("history verification exact-head:")),
+            .any(|line| line.contains("checked newest state")),
         "{lines:?}"
     );
     assert_eq!(
@@ -2836,7 +2830,7 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
     assert_eq!(
         lines,
         [format!(
-            "engram: session {} history verification full walk: head signed by another device",
+            "session {} checked whole history: head signed by another device",
             hex16(&id)
         )]
     );
@@ -2978,7 +2972,7 @@ fn idle_wake_for_trim_walks_slabs_real_worker() {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("history verification full walk:")),
+            .any(|line| line.contains("checked whole history:")),
         "{lines:?}"
     );
     assert_eq!(trim().unwrap()["requestedFloor"], floor);

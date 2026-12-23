@@ -110,7 +110,7 @@ fn item(run: BackupRun) -> Value {
 
 pub(crate) fn record(store: &EngramStore, account: [u8; 16], run: BackupRun) {
     if let Err(error) = store.with_backup_app_write(account, |write| write.record_run(&run)) {
-        eprintln!("engram: backup history row not recorded: {error}");
+        tracing::warn!(error = %error, "could not add a backup to the history");
     }
 }
 

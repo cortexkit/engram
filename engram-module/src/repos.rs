@@ -625,7 +625,11 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
     discovery.roots = match result {
         Ok(roots) => roots,
         Err((cause, reason)) => {
-            eprintln!("engram: {}: repo backup skipped: {reason}", cause.as_str());
+            tracing::warn!(
+                cause = cause.as_str(),
+                detail = %reason,
+                "project files are not backed up"
+            );
             skip(&mut discovery.skips, "repo", cause, reason);
             return discovery;
         }

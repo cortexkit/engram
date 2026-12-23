@@ -293,7 +293,7 @@ pub(crate) async fn start(
         };
         state.offsets_watches.finish(key, &token);
         if let Err(error) = result {
-            eprintln!("engram: offsets watch delivery failed: {error}");
+            tracing::warn!(error = %error, "could not send session progress to a module");
         }
     });
     Ok(())

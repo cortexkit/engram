@@ -303,8 +303,11 @@ impl EngramState {
         phase: CleanupPhase,
         reason: &str,
     ) {
-        eprintln!(
-            "engram: restore cleanup pending for {restore_id} (entry {entry_id:?}): {reason}"
+        tracing::warn!(
+            restore_id,
+            entry_id,
+            detail = reason,
+            "cleaning up after a restore is not finished"
         );
         let mut pending = self
             .restore_cleanup_pending
@@ -643,7 +646,12 @@ impl EngramState {
                             .remove(entry_id)
                             .unwrap_or_default(),
                     };
-                    eprintln!("engram: {}", ambiguity.sentence());
+                    tracing::error!(
+                        restore_id = %hex16(&restore_id),
+                        entry_id = %entry_id,
+                        detail = %ambiguity.sentence(),
+                        "an interrupted restore left files that a person has to check"
+                    );
                     ambiguities.push(ambiguity);
                 }
                 Ok(Some(RecoveredRestoreRun {
@@ -663,9 +671,10 @@ impl EngramState {
                             error.to_string().chars().take(512).collect(),
                         ));
                     }
-                    eprintln!(
-                        "engram: restore_recovery_failed restore_id={} reason={error}",
-                        hex16(&restore_id)
+                    tracing::error!(
+                        restore_id = %hex16(&restore_id),
+                        error = %error,
+                        "an interrupted restore could not be undone"
                     );
                     if first_error.is_none() {
                         first_error = Some(error);

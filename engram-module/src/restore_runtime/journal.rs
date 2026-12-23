@@ -76,27 +76,27 @@ pub(crate) struct RestoreRetentionSweep {
 }
 
 impl RestoreRetentionSweep {
-    pub(crate) fn log(&self, context: &str) {
+    pub(crate) fn log(&self) {
         for path in &self.removed_work_dirs {
-            eprintln!(
-                "engram: {context} removed finished restore work {}",
-                path.display()
+            tracing::debug!(
+                path = %path.display(),
+                "removed the temporary files of a finished restore"
             );
         }
         for path in &self.removed_pre_restore_copies {
-            eprintln!(
-                "engram: {context} removed expired pre-restore copy {}",
-                path.display()
+            tracing::info!(
+                path = %path.display(),
+                "removed originals that a restore had kept, because their time ran out"
             );
         }
         for restore_id in &self.pruned_runs {
-            eprintln!(
-                "engram: {context} pruned restore journal run {}",
-                hex16(restore_id)
+            tracing::debug!(
+                restore_id = %hex16(restore_id),
+                "removed the record of an old restore"
             );
         }
         for refusal in &self.refused {
-            eprintln!("engram: {context} left in place {refusal}");
+            tracing::warn!(detail = %refusal, "files of a restore are left in place");
         }
     }
 }

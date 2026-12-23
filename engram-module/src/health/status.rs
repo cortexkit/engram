@@ -149,57 +149,59 @@ pub(crate) fn cap_escalation_json(
     }
 }
 
-/// The log line written when a PageDb entry finishes capturing: how big the
-/// database is, how many pages were copied while its read transaction was
-/// held (changed pages plus unchanged pages of slabs being repacked) and in
-/// how many contiguous runs, how many free pages were backed up as zeros
-/// instead of their leftover deleted bytes, and how long that hold lasted. A
-/// module owner asks these to judge what a capture costs their database.
+/// Log that a PageDb entry finished capturing: how big the database is, how
+/// many pages were copied while its read transaction was held (changed pages
+/// plus unchanged pages of slabs being repacked) and in how many contiguous
+/// runs, how many free pages were backed up as zeros instead of their leftover
+/// deleted bytes, and how long that hold lasted. A module owner asks these to
+/// judge what a capture costs their database.
 ///
-/// `base` says whether the capture wrote a whole new page map. With no slab
+/// `is_base` says whether the capture wrote a whole new page map. With no slab
 /// or page escalated, a Base may still have been cap escalation's choice: it
 /// drops the predecessor maps from the closure without moving a page.
 ///
-/// For an entry with `exclude_tables` it also names the excluded tables, how
-/// many b-trees and pages were emptied, and every trigger that writes across
-/// the exclusion boundary, so the owner sees what a restore will need.
-pub(crate) fn page_db_capture_log_line(
+/// For an entry with `exclude_tables` a second line names the excluded tables,
+/// how many b-trees and pages were emptied, and every trigger that writes
+/// across the exclusion boundary, so the owner sees what a restore will need.
+pub(crate) fn log_page_db_capture(
     entry_id: &str,
     status: &engram_core::staging::PageDbStatus,
     exclusion: Option<&engram_core::staging::PageDbExclusionStatus>,
-) -> String {
+) {
     let (escalated_slabs, escalated_pages) = status
         .cap_escalation
         .map_or((0, 0), |cap| (cap.slabs_repacked, cap.pages_moved));
-    let mut line = format!(
-        "engram: page-db capture {entry_id} pages={} copied={} ranges={} zeroed={} \
-         read_began={} read_ended={} read_hold_ms={:.3} age_repacked_slabs={} \
-         base={} escalated_slabs={escalated_slabs} escalated_pages={escalated_pages}",
-        status.page_count,
-        status.selected_pages,
-        status.selected_ranges,
-        status.zeroed_pages,
-        page_db_timestamp(status.read_began),
-        page_db_timestamp(status.read_ended),
-        status.read_transaction_hold.as_secs_f64() * 1000.0,
-        status.age_repacked_slabs,
-        status.is_base,
+    let unix_ms = |time: Option<std::time::SystemTime>| {
+        time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_millis() as u64)
+    };
+    tracing::info!(
+        entry_id,
+        n_pages = status.page_count,
+        n_copied_pages = status.selected_pages,
+        n_ranges = status.selected_ranges,
+        n_zeroed_pages = status.zeroed_pages,
+        read_began_at_ms = unix_ms(status.read_began),
+        read_ended_at_ms = unix_ms(status.read_ended),
+        read_hold_ms = status.read_transaction_hold.as_secs_f64() * 1000.0,
+        n_old_parts_rewritten = status.age_repacked_slabs,
+        is_base = status.is_base,
+        n_parts_rewritten_for_limit = escalated_slabs,
+        n_pages_moved_for_limit = escalated_pages,
+        "read a database for the backup"
     );
     if let Some(exclusion) = exclusion {
-        line.push_str(&format!(
-            " excluded_tables={} excluded_trees={} excluded_tree_pages={} free_pages={} \
-             warnings={}",
-            exclusion.tables.join(","),
-            exclusion.trees.len(),
-            exclusion.tree_pages,
-            exclusion.free_pages,
-            exclusion.warnings.len(),
-        ));
-        for warning in &exclusion.warnings {
-            line.push_str(&format!(" warning={warning:?}"));
-        }
+        tracing::info!(
+            entry_id,
+            tables = %exclusion.tables.join(","),
+            n_trees = exclusion.trees.len(),
+            n_tree_pages = exclusion.tree_pages,
+            n_free_pages = exclusion.free_pages,
+            n_warnings = exclusion.warnings.len(),
+            detail = %exclusion.warnings.join("; "),
+            "left tables out of a database's backup, as its module asked"
+        );
     }
-    line
 }
 
 /// The `excludeTables` block of one PageDb entry in `backup.run` and
@@ -220,15 +222,6 @@ pub(crate) fn page_db_exclusion_json(
             "warnings": exclusion.warnings,
         }),
     }
-}
-
-pub(crate) fn page_db_timestamp(timestamp: Option<std::time::SystemTime>) -> String {
-    timestamp
-        .map(|timestamp| {
-            chrono::DateTime::<chrono::Utc>::from(timestamp)
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        })
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Assign each additional payload object to one entry for budget planning.

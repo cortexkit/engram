@@ -45,7 +45,7 @@ pub(crate) fn block_on_bounded<F: Future>(
         {
             Ok(runtime) => runtime.block_on(bounded),
             Err(error) => {
-                eprintln!("engram: no runtime for an owner call and none could be built: {error}");
+                tracing::warn!(error = %error, "could not start a call to another module");
                 return Err(Duration::ZERO);
             }
         },

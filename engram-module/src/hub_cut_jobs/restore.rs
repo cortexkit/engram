@@ -349,7 +349,10 @@ pub(super) async fn import(
                 }
                 Err(error) if crate::state::keys_can_load_later(&error) => {
                     let (_, detail) = crate::enrollment_load_failure(error);
-                    eprintln!("archive restore deferred: {detail}");
+                    tracing::warn!(
+                        detail = %detail,
+                        "restoring an archive waits for the backup keys"
+                    );
                     return context.guard.defer_stream(job.id, KEYS);
                 }
                 Err(_) => return Err(Stop::code("verify_failed")),

@@ -58,9 +58,10 @@ impl EngramState {
         let newest_published = match store.newest_publication_head() {
             Ok(generation) => generation,
             Err(error) => {
-                eprintln!(
-                    "engram: skipped stale staged-generation sweep: published head is unknown \
-                     ({error})"
+                tracing::warn!(
+                    error = %error,
+                    "outdated waiting backups are kept, because the newest uploaded backup could \
+                    not be read"
                 );
                 return;
             }
@@ -96,11 +97,12 @@ impl EngramState {
                         Err(error) => {
                             // A scheduler or post-publish sweep must keep making
                             // progress, but an unknown journal state cannot justify deletion.
-                            eprintln!(
-                                "engram: skipped stale staged generation {} (pub_id {}): \
-                                 staging journal state is unknown ({error:?})",
-                                generation.device_seq,
-                                hex16(&generation.pub_id)
+                            tracing::warn!(
+                                generation_ref = generation.device_seq,
+                                pub_id = %hex16(&generation.pub_id),
+                                error = ?error,
+                                "a waiting backup is kept, because its working record could not \
+                                be read"
                             );
                             continue;
                         }
@@ -115,10 +117,9 @@ impl EngramState {
                 generation,
                 newest_published.as_ref(),
             ) {
-                eprintln!(
-                    "engram: kept staged full generation {}: only a partial backup replaced its \
-                     base",
-                    generation.device_seq
+                tracing::debug!(
+                    generation_ref = generation.device_seq,
+                    "a waiting full backup is kept, because only a partial backup is newer"
                 );
                 continue;
             }
@@ -126,25 +127,27 @@ impl EngramState {
             if let Err(error) =
                 store.delete_generation(generation.device_seq, "stale_generation_sweep")
             {
-                eprintln!(
-                    "engram: stale generation {} not retired, kept for the next sweep: {error}",
-                    generation.device_seq
+                tracing::warn!(
+                    generation_ref = generation.device_seq,
+                    error = %error,
+                    "could not remove an outdated waiting backup; trying again later"
                 );
             } else {
                 // With the row gone, a directory left behind here is
                 // unindexed staging, which the boot reclaim removes.
                 if let Err(error) = std::fs::remove_dir_all(&staging_dir) {
                     if error.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!(
-                            "engram: stale staging {} not removed: {error}",
-                            staging_dir.display()
+                        tracing::warn!(
+                            path = %staging_dir.display(),
+                            error = %error,
+                            "could not remove the files of an outdated waiting backup"
                         );
                     }
                 }
-                eprintln!(
-                    "engram: swept stale staged generation {} (pub_id {})",
-                    generation.device_seq,
-                    hex16(&generation.pub_id)
+                tracing::info!(
+                    generation_ref = generation.device_seq,
+                    pub_id = %hex16(&generation.pub_id),
+                    "removed an outdated waiting backup"
                 );
             }
         }
