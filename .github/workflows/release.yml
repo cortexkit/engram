@@ -137,7 +137,9 @@ jobs:
           persist-credentials: false
 
       - name: Install native Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        # The license step reads the versions of the standard library's own crates
+        # from its sources.
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -255,6 +257,24 @@ jobs:
           python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" \
             --page docs/module/engram.md "${flags[@]}"
 
+      # Every CortexKit module's release has the same title and text. For a tag,
+      # the step also refuses a documentation address that doesn't answer.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: engram
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/engram.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-text
+          path: release-text/
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets
@@ -275,6 +295,11 @@ jobs:
           name: release-assets
           path: release-assets
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-text
+          path: release-text
+
       - name: Upload to a draft, verify remote bytes, then publish
         shell: bash
         env:
@@ -283,7 +308,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
-            --title "Backup and Restore $GITHUB_REF_NAME" --generate-notes
+            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
           gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
           tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)

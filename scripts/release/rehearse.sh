@@ -83,6 +83,9 @@ for target in "$@"; do
             bash scripts/release-build.sh
             release_dir=${CARGO_TARGET_DIR:-target}/$rust_target/release
         fi
+        # The license step reads the versions of the standard library's own crates
+        # from its sources.
+        rustup component add rust-src
         notices=target/THIRD-PARTY-NOTICES.md
         "$python" scripts/release/third_party_notices.py generate --target "$rust_target" \
             --output "$notices"

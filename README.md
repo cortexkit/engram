@@ -43,7 +43,7 @@ a runtime; `ck-engram.exe`'s import tables show what the final link requires.
 Pushing a tag `v<version>` runs `.github/workflows/release.yml`, which builds one
 archive for each of darwin-arm64, linux-x64, linux-arm64, windows-x64 and
 windows-arm64. Each `ck-engram-<target>.zip` holds the program and
-`THIRD-PARTY-NOTICES.md`, the license texts of everything in it. The release
+`THIRD-PARTY-NOTICES.md`, our own license and the license texts of everything in it. The release
 also carries a `.sha256` file per archive, the module page and
 `release-manifest.json`, which the CortexKit installer reads.
 
@@ -54,6 +54,10 @@ A tag is published only when all of this holds:
   an older commit, so tag a commit whose own run finished.
 - `ENGRAM_REQUIRES_CORE` in the workflow names the oldest CortexKit core that
   accepts this version.
+- The documentation page, `https://docs.cortexkit.io/engram/`, answers.
+- From the second version on, `.cortexkit/release-notes/v<version>.md` says what
+  is new, in a few lines for the people who use Backup and Restore. The rest of
+  the release's title and text comes from a step that all CortexKit modules share.
 - The license of every library and tool in the program is known. The license step
   stops at an unknown one; its version is pinned in
   `scripts/release/third_party_notices.py`.
