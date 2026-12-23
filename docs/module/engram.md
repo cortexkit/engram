@@ -201,9 +201,9 @@ To read it, see [Read the log](#read-the-log).
 
 ### Retention
 
-You choose how many recent backups to keep for each computer and, if you like, a number of days. A backup stays while it is among that many newest, or while it is younger than that many days. The newest backup of each computer always stays. Until you set a policy, the cloud keeps every backup.
+The cloud keeps the last 7 days of backups for each computer. A backup stays while it is among that computer's 7 newest, or while it is younger than 7 days. The newest backup of each computer always stays.
 
-A backup that falls outside the policy is set aside for two days and then retired. A restore can start during those two days, and a backup is not retired while a restore is using it. The daily cleanup deletes its data later, once it has seen the data unused twice and at least 48 hours and 8 minutes have passed since the first sighting.
+A backup that falls outside this rule is set aside for two days and then retired. A restore can start during those two days, and a backup is not retired while a restore is using it. The daily cleanup deletes its data later, once it has seen the data unused twice and at least 48 hours and 8 minutes have passed since the first sighting.
 
 A backup also keeps the last copy of anything that later stopped being backed up, such as data from a removed computer. Releasing old backups drops that hold. The data is deleted after normal retention and a grace period. Other backups that still use the same data keep it.
 

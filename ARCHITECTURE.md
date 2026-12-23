@@ -584,7 +584,9 @@ to list, copy, import and delete the files.
 ## Reclamation and retention
 
 Retention policy in core `cloud/v3/decide.rs` and worker `v3/retention.rs`
-advances generations through Retained, Quarantined, Retired and Removing.
+advances generations through Retained, Quarantined, Retired and Removing. An
+account starts with the policy 7 generations and 7 days; without a policy, no
+generation is ever retired.
 The quarantine keeps the full closure eligible for new restore pins for two
 days after retention ends.
 Entry floors and full/entry restore pins protect the relevant sets. Generation

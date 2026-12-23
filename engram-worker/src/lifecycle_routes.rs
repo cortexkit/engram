@@ -34,6 +34,13 @@ use worker::{Method, Request, Response, Result};
 #[path = "lifecycle_routes/enable_genesis.rs"]
 mod enable_genesis;
 
+/// The retention policy an account starts with: a backup stays while it is
+/// among its computer's 7 newest or younger than 7 days. An account without a
+/// policy keeps every backup until its storage limit refuses new ones. Setting
+/// a policy takes a signed act, so a person who never does that needs this one.
+const NEW_ACCOUNT_KEEP_GENERATIONS: u64 = 7;
+const NEW_ACCOUNT_KEEP_DAYS: u32 = 7;
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum LifecycleRequest {
@@ -424,6 +431,8 @@ fn lifecycle_effects(
             getrandom::getrandom(&mut registers.account_incarnation)
                 .map_err(|error| RowsError::Storage(error.to_string()))?;
             registers.quota_bytes = quota_bytes;
+            registers.retention_keep_generations = NEW_ACCOUNT_KEEP_GENERATIONS;
+            registers.retention_keep_days = Some(NEW_ACCOUNT_KEEP_DAYS);
             // Bootstrap uploads precede quota enrollment; charge those accepted
             // bytes now, without discarding any starting usage in the registers.
             // `quota_bytes` is the account's fixed storage safety ceiling, not
@@ -1545,5 +1554,43 @@ mod bootstrap_usage_tests {
         rows.apply(&effects).unwrap();
         assert_eq!(rows.registers().unwrap().used_bytes, 103);
         assert_eq!(rows.registers().unwrap().wrapper_bytes, 96);
+    }
+
+    /// Without a policy the retention pass never retires a backup, so an
+    /// account nobody configures would fill up to its storage limit.
+    #[test]
+    fn a_new_account_keeps_seven_backups_and_seven_days() {
+        let mut rows = MemRows::new();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &key,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [3; 16],
+                keyset_id: [4; 16],
+                device_pseudonym: [5; 16],
+                recovery_authority_pubkey: key.verifying_key().to_bytes(),
+                bmk_commitment: [6; 32],
+                wrapper_locator: [1; 32],
+                ts: 1,
+            },
+        );
+        let effects = lifecycle_effects(
+            &rows,
+            [3; 16],
+            LifecycleRequest::GenesisCreate {
+                account_generation: 1,
+                quota_bytes: 1000,
+                device: [5; 16],
+                control_head: engram_core::control::record_hash(&record),
+                control_record: engram_core::control::record_to_bytes(&record),
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        let registers = rows.registers().unwrap();
+        assert_eq!(registers.retention_keep_generations, 7);
+        assert_eq!(registers.retention_keep_days, Some(7));
     }
 }
