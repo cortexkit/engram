@@ -302,7 +302,17 @@ pub(crate) async fn finish_egress(
     cap: std::time::Duration,
 ) -> Result<(), ModuleError> {
     match tokio::time::timeout(cap, writer).await {
-        Ok(Ok(result)) => result,
+        // The loop has ended, so the service may be gone already, for example
+        // when the computer shuts down. That is an ordinary end, not a fault.
+        Ok(Ok(result)) => {
+            if let Err(error) = result {
+                tracing::info!(
+                    detail = %error,
+                    "the CortexKit service closed the connection before the last answers were sent"
+                );
+            }
+            Ok(())
+        }
         Ok(Err(join)) => Err(ModuleError::Message(join.to_string())),
         Err(_) => {
             tracing::warn!(

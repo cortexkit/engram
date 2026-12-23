@@ -123,6 +123,28 @@ fn paired_desktop_method(method: &str) -> bool {
     ) || desktop_project_method(method)
 }
 
+/// Whether this build serves [`raw_session_op`] operations.
+pub(crate) const RAW_SESSIONS_ALLOWED: bool = cfg!(any(test, debug_assertions));
+
+/// Operations that read or write a conversation's records, or move its lease,
+/// without asking anybody. Modules use the session door instead, which knows
+/// which module calls and lets it at its own streams only. These know only that
+/// the caller runs as the same user, so any program that a Fonso starts could
+/// use them on another Fonso's conversation. They exist for tests and
+/// diagnosis; a released program refuses them.
+fn raw_session_op(method: &str) -> bool {
+    matches!(
+        method,
+        SESSION_ADMIT_OP
+            | SESSION_READ_OP
+            | SESSION_STOP_EVAL_OP
+            | SESSION_SEED_FENCE_OP
+            | SESSION_REGISTER_OP
+            | SESSION_HANDOFF_OP
+            | SESSION_FORK_PUBLISH_OP
+    )
+}
+
 fn local_project_method(method: &str) -> bool {
     matches!(method, project_files::SOURCES | project_files::WATCH)
 }
@@ -489,7 +511,7 @@ pub(crate) async fn handle_management_request_from(
     };
 
     if let Some(error) =
-        cloud_address_override_refusal(&request.params, cloud_address::REQUEST_OVERRIDE_ALLOWED)
+        development_member_refusal(&request.params, cloud_address::REQUEST_OVERRIDE_ALLOWED)
     {
         return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
     }
@@ -632,6 +654,9 @@ pub(crate) async fn handle_management_request_from(
     let method = request.method.as_str();
     let operation = logged_operation(method);
     let started = std::time::Instant::now();
+    if raw_session_op(method) && !RAW_SESSIONS_ALLOWED {
+        return caller_forbidden().await;
+    }
     if method == ENROLL_OP && !crate::enrollment::CALLER_ENROLLMENT_ALLOWED {
         return send_route_error(
             writer,
@@ -879,23 +904,42 @@ pub(crate) async fn handle_management_request_from(
     send_route_result(writer, ver, channel, epoch, corr, result).await
 }
 
-/// The refusal for a request that names its own cloud Worker in a build that
-/// talks only to the built-in cloud address. Sending such a request to the
-/// built-in address instead would act on a different server than the caller
-/// named, so it is refused, naming the field.
-fn cloud_address_override_refusal(
+/// Members of a request that only development builds take, with the reason a
+/// released one refuses them. Ignoring them instead would act on another
+/// server, or back up other folders, than the caller named.
+const DEVELOPMENT_MEMBERS: [(&str, &str); 3] = [
+    (
+        "workerUrl",
+        "this build uses only the built-in cloud address",
+    ),
+    // Any program of the same user could otherwise put its own files into the
+    // backup under another module's name, and a later restore would trust them.
+    (
+        "descriptorPath",
+        "this build backs up only what the installed modules declare",
+    ),
+    (
+        "sourceRoot",
+        "this build backs up only what the installed modules declare",
+    ),
+];
+
+fn development_member_refusal(
     params: &serde_json::Value,
     allowed: bool,
 ) -> Option<serde_json::Value> {
-    if allowed || params.get("workerUrl").is_none() {
+    if allowed {
         return None;
     }
+    let (field, reason) = DEVELOPMENT_MEMBERS
+        .iter()
+        .find(|(field, _)| params.get(field).is_some())?;
     let mut error = serde_json::to_value(ErrorBody::new(
         "invalid_request",
-        "workerUrl is not accepted: this build uses only the built-in cloud address",
+        format!("{field} is not accepted: {reason}"),
     ))
     .expect("an error body serializes");
-    error["detail"] = json!({"field": "workerUrl"});
+    error["detail"] = json!({"field": field});
     Some(error)
 }
 
@@ -1183,28 +1227,60 @@ mod project_desktop_tests {
     use subc_protocol::scope::{FederatedAttributes, RemoteClaim, ScopeAttributes, ScopeKind};
     use subc_protocol::Principal;
 
-    /// A release build refuses any request that names its own Worker, with
-    /// the field named; a development build lets it through so tests can
-    /// drive a local Worker.
+    /// A release build refuses any request that names its own Worker or its
+    /// own folders to back up, with the field named; a development build lets
+    /// it through so tests can drive a local Worker and made-up modules.
     #[test]
     fn a_request_worker_address_is_refused_only_when_overrides_are_off() {
         let named = json!({"workerUrl": "https://elsewhere.example", "generation": 1});
-        let refusal = cloud_address_override_refusal(&named, false).unwrap();
+        let refusal = development_member_refusal(&named, false).unwrap();
         assert_eq!(refusal["code"], "invalid_request");
         assert_eq!(refusal["detail"], json!({"field": "workerUrl"}));
-        assert!(cloud_address_override_refusal(&named, true).is_none());
+        assert!(development_member_refusal(&named, true).is_none());
+        for field in ["descriptorPath", "sourceRoot"] {
+            let named = json!({field: "/tmp/not-a-module", "captureOnly": true});
+            let refusal = development_member_refusal(&named, false).unwrap();
+            assert_eq!(refusal["code"], "invalid_request");
+            assert_eq!(refusal["detail"], json!({"field": field}));
+            assert!(development_member_refusal(&named, true).is_none());
+        }
         let recover = json!({"workerUrl": "https://elsewhere.example", "accountJwt": "token"});
-        let refusal = cloud_address_override_refusal(&recover, false).unwrap();
+        let refusal = development_member_refusal(&recover, false).unwrap();
         assert_eq!(refusal["detail"], json!({"field": "workerUrl"}));
-        assert!(cloud_address_override_refusal(&json!({"accountJwt": "token"}), false).is_none());
+        assert!(development_member_refusal(&json!({"accountJwt": "token"}), false).is_none());
         assert_eq!(
-            cloud_address_override_refusal(&recover, cloud_address::REQUEST_OVERRIDE_ALLOWED),
+            development_member_refusal(&recover, cloud_address::REQUEST_OVERRIDE_ALLOWED),
             (!cfg!(debug_assertions)).then_some(refusal),
         );
         assert_eq!(
             cloud_address::REQUEST_OVERRIDE_ALLOWED,
             cfg!(debug_assertions),
             "only development builds accept a request's own Worker"
+        );
+    }
+
+    /// A released program serves no operation that touches a conversation
+    /// without a question; the ones that remain only read its state or ask.
+    #[test]
+    fn a_released_program_refuses_raw_session_operations() {
+        assert_eq!(
+            RAW_SESSIONS_ALLOWED,
+            cfg!(any(test, debug_assertions)),
+            "only development builds serve them"
+        );
+        let served = MANAGEMENT_OPS
+            .iter()
+            .copied()
+            .filter(|method| method.starts_with("session.") && !raw_session_op(method))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            served,
+            [
+                session_door::OFFSETS_WATCH,
+                SESSION_STATUS_OP,
+                SESSION_FORCE_TAKE_OP,
+                SESSION_PARK_REPAIR_OP,
+            ]
         );
     }
 

@@ -556,6 +556,14 @@ Windows gaps of restore:
 
 ## Session lifecycle
 
+`session.admit`, `session.read`, `session.stop_eval`, `session.seed_fence`,
+`session.register`, `session.handoff` and `session.fork_publish` on the
+management surface are for tests and diagnosis. Only development builds serve
+them; a released program refuses them with `caller_forbidden`. Modules read
+and write conversations through the `session-door` service.
+`session.status` works in every build, and `session.force_take` and
+`session.park_repair` ask the person first.
+
 ### `session.admit`
 
 Request: `{ "sessionRef": "<32 hex>", "walBytes"?: "<hex>",
@@ -1194,7 +1202,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |
 | `browse_path_not_found`, `browse_not_directory` | Browse could not resolve an entry/directory path (including a path to a file), or was asked for children of a database entry. |
 | `request_key_reused` | Same operation and key, different parameters. |
-| `waiting_backup_not_uploaded` | `backup.project_run`, or `backup.run` for one module (`descriptorPath` with `sourceRoot`): the last full backup is still waiting and could not upload first. Nothing was captured. `detail.retryable` is `true`. |
+| `waiting_backup_not_uploaded` | `backup.project_run`, or `backup.run` for one module (`descriptorPath` with `sourceRoot`, which only development builds take): the last full backup is still waiting and could not upload first. Nothing was captured. `detail.retryable` is `true`. |
 | `restore_point_changed` | DeleteGenerations: the point is missing or no longer matches the preview. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `changed`. |
 | `restore_point_deleted` | DeleteGenerations: the point is already Removing. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `removing`. A restore, export, or verify refused because of a signed deletion has no `detail.ranks`. |
 | `restore_point_is_newest` | DeleteGenerations: the point is the computer's head. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `newest`. |

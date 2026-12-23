@@ -428,6 +428,31 @@ fn export_generation_refuses_a_non_file_staged_manifest() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// The service can go away before the module, for example when the computer
+/// shuts down. That must not end in a log line that reads like a fault.
+#[tokio::test]
+async fn a_connection_that_closed_before_the_last_answers_is_an_ordinary_end() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (module_side, subc_side) = tokio::io::duplex(1024);
+    drop(subc_side);
+    let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
+    let writer = tokio::spawn(drain_writer(module_side, rx));
+    tx.send(management_bind_frame(json!({"kind":"direct"}), json!(null)))
+        .await
+        .unwrap();
+    drop(tx);
+    finish_egress(writer, std::time::Duration::from_secs(5))
+        .await
+        .expect("nobody is left to read the answer");
+    let panicked = tokio::spawn(async { panic!("a defect of the writer") });
+    assert!(
+        finish_egress(panicked, std::time::Duration::from_secs(5))
+            .await
+            .is_err(),
+        "a defect stays an error"
+    );
+}
+
 #[tokio::test]
 async fn shutdown_stops_waiting_for_replies_of_requests_still_in_flight() {
     let _kdf_slot = crate::test_support::kdf();
