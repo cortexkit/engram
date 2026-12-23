@@ -202,14 +202,14 @@ pub(crate) fn account_id_from_jwt_sub(jwt: &str) -> Result<[u8; 16], (String, St
 }
 
 impl EngramState {
-    /// `engram.enroll` — the §2.5 genesis ceremony, local half: mint
-    /// the device and backup keys, then return the new account's recovery
+    /// `engram.enroll` — the genesis ceremony, local half (see
+    /// `ARCHITECTURE.md` "Lifecycle, enrollment, recovery"): mint the
+    /// device and backup keys, then return the new account's recovery
     /// copy locator and the hash of its first control record.
-    /// The account identity is ADOPTED from the
-    /// Account service JWT's `sub` (the account ULID): the Worker edge
-    /// binds every operation to `sub == account`, so a self-minted id
-    /// could never write. `localOnly: true` (tests/dev, no cloud)
-    /// self-mints explicitly instead.
+    /// The account identity is adopted from the account service JWT's
+    /// `sub` (the account ULID): the Worker edge binds every operation
+    /// to `sub == account`, so a self-minted id could never write.
+    /// `localOnly: true` (tests/dev, no cloud) self-mints explicitly instead.
     pub(crate) fn enroll(
         &self,
         params: &serde_json::Value,

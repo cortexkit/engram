@@ -1,4 +1,4 @@
-//! Generation export for the destructive Cloud Plane v2 cutover.
+//! Generation export (`engram.export_generation`).
 //!
 //! The export is a self-contained ciphertext object directory that holds no
 //! key. Beside the objects it carries the enrollment's secret-free state (whose

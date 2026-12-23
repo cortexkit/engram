@@ -1227,24 +1227,23 @@ supplied `sentence` even if the app does not recognize the code.
 
 ### Backup-app gap coverage
 
-The numbers match the internal **Backup and Restore in the app** gap list
-(`.cortexkit/internal-docs/designs/backup-app-gaps.md`). Each row describes
-the user need and the API that covers it.
+Each row pairs a user need of the backup app with the management API that
+covers it, and notes what is not covered yet.
 
-| Backup-app gap and user need | Current contract |
+| User need | Current contract |
 | --- | --- |
-| 1–2: storage and forecast | `backup.usage`, `backup.overview`, `backup.overview_watch`; no free-up schedule or deletion-adjusted forecast. |
-| 3: restore-point list | `backup.list`; total size and entry count for other computers' points are deferred. |
-| 4: browse a restore point | `backup.browse`; child restore is out of scope. |
-| 5: restore progress | `restore.start`, `restore.status`, `restore.cancel`, `job.watch`. |
-| 6: backup progress | `backup.status.progress`, `backup.overview`, `backup.overview_watch`; `backup.run` is unchanged. |
-| 7–8: pause and schedule | `backup.pause`, `backup.resume`, the `backupHour` setting, and overview/watch pause and schedule state. |
-| 9: included/skipped | Existing `backup.status` fields; no new members for this gap. |
-| 10: run history | `backup.history` (up to 100 rows). |
-| 12: delete restore points | `backup.delete_restore_points`; preview, confirm, then delete eligible restore points. |
-| 14: computers | `backup.computers` with optional names for all computers; last backup size for other computers is deferred. |
-| 16: export progress | `export.start`, `export.status`, `export.cancel`, `job.watch`. |
-| 17: recovery key status | `recoveryKey` in `backup.status` and overview/watch reports the key id from the current recovery copy. |
+| Storage and forecast | `backup.usage`, `backup.overview`, `backup.overview_watch`; no free-up schedule or deletion-adjusted forecast. |
+| Restore-point list | `backup.list`; total size and entry count for other computers' points are deferred. |
+| Browse a restore point | `backup.browse`; child restore is out of scope. |
+| Restore progress | `restore.start`, `restore.status`, `restore.cancel`, `job.watch`. |
+| Backup progress | `backup.status.progress`, `backup.overview`, `backup.overview_watch`; `backup.run` is unchanged. |
+| Pause and schedule | `backup.pause`, `backup.resume`, the `backupHour` setting, and overview/watch pause and schedule state. |
+| Included and skipped items | Existing `backup.status` fields; no additional fields are added. |
+| Run history | `backup.history` (up to 100 rows). |
+| Delete restore points | `backup.delete_restore_points`; preview, confirm, then delete eligible restore points. |
+| Computers | `backup.computers` with optional names for all computers; last backup size for other computers is deferred. |
+| Export progress | `export.start`, `export.status`, `export.cancel`, `job.watch`. |
+| Recovery key status | `recoveryKey` in `backup.status` and overview/watch reports the key id from the current recovery copy. |
 
 ## Agent archives
 

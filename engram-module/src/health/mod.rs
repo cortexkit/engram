@@ -171,9 +171,9 @@ pub(crate) struct StoreRefreshFailure {
 /// Last-known module state served on the health lane. The supervisor's
 /// health probe has a 5s deadline and runs while long operations hold the
 /// store, so the health path must NEVER touch SQLite, the keystore file,
-/// or config on disk (Health-Path-Rule v2: a busy-but-alive module reads
-/// degraded-at-worst, never unresponsive). The cache refreshes at startup,
-/// after every run, and on scheduler ticks — all off the probe path.
+/// or config on disk (a busy-but-alive module must read degraded-at-worst,
+/// never unresponsive). The cache refreshes at startup, after every run,
+/// and on scheduler ticks — all off the probe path.
 #[derive(Default, Clone)]
 pub(crate) struct HealthSnapshot {
     pub(crate) account_id: Option<[u8; 16]>,

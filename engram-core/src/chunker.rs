@@ -1,12 +1,11 @@
-//! Content-defined chunking (design §5.1): FastCDC with an
-//! ACCOUNT-KEYED gear table.
+//! Content-defined chunking: FastCDC with an account-keyed gear table.
 //!
 //! The gear table — the 256 random u64s driving the rolling hash — is
 //! derived per account via HKDF(bmk[0], info="engram/v1/cdc-gear")
 //! instead of the algorithm's published constants, so chunk boundaries
 //! (and therefore chunk-size patterns) are not comparable across
 //! accounts or against public corpora. This is the first-line
-//! mitigation for known-content confirmation (F28) and the reason the
+//! mitigation for known-content confirmation and the reason the
 //! stock fastcdc crate is not used: it hard-codes the public gear.
 //!
 //! Parameters are format constants (changing them = new fmt):
@@ -40,7 +39,7 @@ const fn mask(bits: u32) -> u64 {
 const MASK_S: u64 = mask(22);
 const MASK_L: u64 = mask(18);
 
-/// Account-keyed gear table (§5.1).
+/// Account-keyed gear table.
 pub struct Gear {
     table: [u64; 256],
 }
@@ -118,7 +117,7 @@ impl Gear {
     }
 }
 
-/// Incremental CDC (design §5.1 over a stream): the memory-bounded
+/// Incremental CDC over a stream: the memory-bounded
 /// front end for capture paths that must not read whole files —
 /// `feed` emits once the UNREAD region (`buf[start..]`) holds more than
 /// MAX_CHUNK bytes of lookahead, `finish` flushes the sub-minimum tail.
@@ -222,7 +221,7 @@ mod tests {
         assert_eq!(lens, g.chunk_lengths(&d), "must be deterministic");
     }
 
-    /// The account-keying property itself (F28): same bytes, different
+    /// The account-keying property itself: same bytes, different
     /// account key ⇒ different boundaries. This is the negative test
     /// that stock (public-gear) FastCDC would fail.
     #[test]
@@ -269,9 +268,9 @@ mod tests {
         assert_eq!(g.chunk_lengths(&d), vec![10_000]);
     }
 
-    /// The streaming front end must produce EXACTLY the batch
+    /// The streaming front end must produce exactly the batch
     /// boundaries regardless of feed granularity, with bounded
-    /// buffering — the §5.1 incremental-sealing obligation's core.
+    /// buffering, so incremental sealing matches batch sealing.
     #[test]
     fn stream_matches_batch_at_any_feed_size() {
         let g = gear(5);

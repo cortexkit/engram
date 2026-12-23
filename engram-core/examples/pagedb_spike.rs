@@ -76,7 +76,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).expect("scratch dir");
 
-    // A fixed key: this spike never publishes, so the material only has to be
+    // A fixed key: this probe never publishes, so the material only has to be
     // consistent across the two captures within one run.
     let bmk = [0x5au8; 32];
     let capture = Staging {

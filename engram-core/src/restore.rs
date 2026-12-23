@@ -1,25 +1,24 @@
-//! Restore engine (design §9): the one canonical recipe.
+//! Restore engine.
 //!
 //! PREPARED (temp tree complete + digest-verified) → per entry:
 //! INSTALLED (rename-swap, prior state parked in an undo dir, never
-//! deleted) → VALIDATED_OFFLINE (caller's offline hook) → [SEEDED →
-//! post-start validate, live modules — module-layer concern] →
+//! deleted) -> VALIDATED_OFFLINE (caller's offline hook) -> [SEEDED ->
+//! post-start validate, live modules — module-layer concern] ->
 //! COMMITTED (undo dropped) or ROLLED_BACK (undo swapped back).
 //!
 //! Crash discipline: every state lands in the durable journal BEFORE
 //! the corresponding filesystem step; recovery reads the journal and
 //! rolls back any entry past INSTALLED but short of COMMITTED.
 //!
-//! Manifests are DATA, not instructions (F21): every item path is
-//! re-validated as a slash-separated canonical relative path before any byte
-//! lands in the temp tree; out-of-root symlink targets materialize as
-//! placeholder files, never as links (V25).
+//! Manifests are data, not instructions: every item path is re-validated
+//! as a slash-separated canonical relative path before any byte lands in
+//! the temp tree; out-of-root symlink targets materialize as placeholder
+//! files, never as links.
 //!
-//! Spike scope: filetree entries restored from a chunk resolver (the
-//! staging dir today, the cloud GET path later — same trait). Live-
-//! module ordering (disable → seed → enable) is module-layer work
-//! wired over the subc wire; the engine exposes the between-states
-//! hooks it needs.
+//! Chunks resolve from local staging or the cloud behind `ChunkSource`.
+//! Live-module ordering (disable → seed → enable) belongs to the module's
+//! daemon RPC layer; the engine exposes the between-states hooks it needs.
+//! See `RESTORE_CONTRACT.md` and `ARCHITECTURE.md` "Restore and verify".
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -85,12 +84,12 @@ pub struct PreparedNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreState {
     Prepared,
-    /// Durable INTENT recorded BEFORE any live-tree mutation (§9
-    /// journal-before-mutation). A crash anywhere in the install
+    /// Durable INTENT recorded before any live-tree mutation
+    /// (journal-before-mutation). A crash anywhere in the install
     /// window is observed as Installing and rolled back; without this
     /// state the window sat at Prepared, which recover() ignores —
     /// leaving the parked prior state stranded and the live path empty
-    /// (the restore data-loss class).
+    /// (data loss).
     Installing,
     Installed,
     ValidatedOffline,
@@ -162,7 +161,8 @@ pub enum RestoreError {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// Digest mismatch, missing object, length mismatch — §4.6 collapse.
+    /// Digest mismatch, missing object, or length mismatch — all reported
+    /// as one remote-integrity failure without revealing which check failed.
     ObjectCorrupt([u8; 16]),
     /// The source could not say whether the object is intact or absent.
     ObjectReadUnavailable(ObjectReadError),
@@ -1731,9 +1731,8 @@ impl RestoreRun<'_> {
                         std::os::unix::fs::symlink(target, &dest)?;
                         // Non-unix has no symlink primitive here — never
                         // silently drop the item; materialize the target
-                        // as a visible placeholder and report it (§11
-                        // honesty; stage-1 fleet is unix, this is the
-                        // safe degradation if ever run elsewhere).
+                        // as a visible placeholder file and push a report
+                        // entry so the placeholder is surfaced to the caller.
                         #[cfg(not(unix))]
                         {
                             use std::io::Write as _;
@@ -1917,11 +1916,11 @@ impl RestoreRun<'_> {
             None => {}
         }
 
-        // INTENT BEFORE MUTATION (§9): record Installing while the
-        // live tree is still untouched, so a crash ANYWHERE in the swap
-        // window is observed and rolled back. Without this the window
-        // sat at Prepared — which recover() skips — stranding the parked
-        // prior state and leaving the live path empty (data loss).
+        // INTENT BEFORE MUTATION: record Installing while the live tree
+        // is still untouched, so a crash anywhere in the swap window is
+        // observed and rolled back. Without this the window stays at
+        // Prepared — which recover() skips — stranding the parked prior
+        // state and leaving the live path empty (data loss).
         journal.record(entry_id, RestoreState::Installing)?;
 
         // If a swap fails, reconcile now while the owner is still stopped;
@@ -4924,7 +4923,7 @@ mod tests {
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
     }
 
-    /// §9 journal-before-mutation: a crash ANYWHERE in the install
+    /// Journal-before-mutation: a crash anywhere in the install
     /// window must not lose the pristine original. This drives the two
     /// dangerous sub-windows explicitly against the durable journal.
     #[test]
@@ -5209,7 +5208,7 @@ mod tests {
         assert!(run.absence_marker("configs/tree").unwrap().exists());
     }
 
-    /// F21: hostile manifest paths abort before any byte lands.
+    /// Hostile manifest paths abort before any byte lands.
     #[test]
     fn hostile_paths_rejected() {
         let work = tempdir("hostile-work");
@@ -5234,7 +5233,7 @@ mod tests {
         }
     }
 
-    /// V25: an out-of-root symlink target becomes a placeholder file;
+    /// An out-of-root symlink target becomes a placeholder file;
     /// an in-root one restores as a real symlink.
     #[test]
     fn symlink_placeholder_rule() {

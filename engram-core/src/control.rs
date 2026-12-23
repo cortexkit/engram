@@ -1,23 +1,23 @@
-//! Control chain (design §2A.2 / §6.6): the per-account signed hash
-//! chain holding account governance — roster, key epochs, recovery
-//! authority, GC visibility.
+//! Control chain: the per-account signed hash chain holding account
+//! governance — roster, key epochs, backup master key (BMK) commitments,
+//! recovery authority, and garbage-collection visibility.
 //!
-//! Encoding follows the commit rules (§6.1): fixed field order,
+//! Encoding follows the commit rules: fixed field order,
 //! little-endian ints, no optionals, domain-separated signatures
 //! ("engram/v1/control"). Records are deliberately NOT encrypted: the
 //! Worker must read them to enforce device-signed mutations; contents
 //! are structural only (pubkeys, pseudonyms, epochs, timestamps).
 //!
-//! The verifier is a ROSTER STATE MACHINE: replaying records from
+//! The verifier is a roster state machine: replaying records from
 //! GENESIS yields, at every seq, the set of authorized device keys,
 //! the current recovery authority, the current key epoch, and each
-//! pseudonym's binding history. Membership is evaluated AT EACH SEQ
-//! (REQ-2A-2) — a revoked key's later signatures fail, while its
-//! historical ones verify.
+//! pseudonym's binding history. Membership is evaluated at each sequence
+//! number — a revoked key's later signatures fail, while its historical
+//! ones verify.
 //!
-//! Pseudonym lifetime contract (REQ-2A-29): ROSTER_REKEY (signed by
-//! the OLD key) rebinds new_pubkey → SAME pseudonym; the old key is
-//! invalid for new signatures from that seq forward. Revocation breaks
+//! Pseudonym lifetime contract: ROSTER_REKEY (signed by the old key)
+//! rebinds new_pubkey to the same pseudonym; the old key is invalid for
+//! new signatures from that sequence number forward. Revocation breaks
 //! the binding; re-enrollment mints a fresh pseudonym.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 pub const CTX_CONTROL: &str = "engram/v1/control";
 pub const CTX_BMK_COMMIT: &str = "engram/v1/bmk-commit";
 
-/// §6.6 bmk_commitment: non-secret, keyset+epoch-bound.
+/// Backup master key commitment (`bmk_commitment`): non-secret, bound to keyset id and key epoch.
 pub fn bmk_commitment(keyset_id: &[u8; 16], epoch: u32, bmk: &[u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(CTX_BMK_COMMIT.as_bytes());
@@ -555,8 +555,8 @@ pub fn record_to_bytes(r: &ControlRecord) -> Vec<u8> {
     w
 }
 
-/// Decode one record from wire form (strict: exact length, known type,
-/// §12.3's 1 MiB control-record cap applies at the transport layer).
+/// Decode one record from wire form (strict: exact length, known type;
+/// the 1 MiB control-record cap applies at the transport layer).
 pub fn record_from_bytes(wire: &[u8]) -> Option<ControlRecord> {
     // canonical = tag(1) + parent(32) + seq(8) + signer(32) + body
     const HEAD: usize = 1 + 32 + 8 + 32;
@@ -839,8 +839,8 @@ impl RosterFold {
                 ..
             } => {
                 // Genesis self-signs: the signer becomes the first
-                // roster device. (The step-up attestation that gates
-                // genesis server-side is REQ-2A-8 — Worker territory.)
+                // roster device. The step-up attestation that gates
+                // genesis server-side is checked by the Worker.
                 self.used_pseudonyms.insert(*device_pseudonym);
                 self.state.account_id = *account_id;
                 self.state.keyset_id = *keyset_id;
@@ -1431,8 +1431,8 @@ mod tests {
         }
     }
 
-    /// One valid chain exercising all seven record types (the §6.6
-    /// golden-chain shape), replayed to the expected roster state.
+    /// One valid chain exercising all seven record types,
+    /// replayed to the expected roster state.
     #[test]
     fn valid_chain_all_seven_types() {
         let d1 = key(1); // genesis device
@@ -1589,7 +1589,8 @@ mod tests {
         );
     }
 
-    /// The four REQ-2A-29 negative vectors.
+    /// Negative vectors for ROSTER_REKEY: signed by a key other than old_pubkey,
+    /// carrying a changed pseudonym, or rekeying a revoked key.
     #[test]
     fn rekey_negative_vectors() {
         let d1 = key(1);
@@ -2058,8 +2059,8 @@ mod tests {
         ));
     }
 
-    /// The enrollment BMK check (§11): a transferred BMK verifies
-    /// against the chain's commitment; a MITM-substituted one fails.
+    /// Enrollment BMK check: a transferred BMK verifies against the
+    /// chain's commitment; a MITM-substituted one fails.
     #[test]
     fn bmk_commitment_verifies_enrollment_transfer() {
         let keyset = [0xBB; 16];

@@ -1,4 +1,4 @@
-//! The account object's usage buffer (`METERING.md`): open-hour counters,
+//! The account object's usage buffer (`engram-worker/METERING.md`): open-hour counters,
 //! pending facts, and the register row holding the storage fold, the open
 //! floor and the emission watermark.
 //!

@@ -714,9 +714,8 @@ impl EngramState {
         // explicit in its manifest refs and fragmentation status.
         let chunk_policy = engram_store::ChunkPolicy::ContentDefined;
 
-        // Dedup map from the store blob (fail-open to empty — §5.3:
-        // a missing/corrupt cache costs duplicate uploads, never
-        // correctness).
+        // Dedup map from the store blob (fail-open to empty: a missing
+        // or corrupt cache costs duplicate uploads, never correctness).
         let mut dedup = engram_core::dedup::DedupMap::default();
         let mut published_tips = HeadMapTips::new();
         // Capture-time dedup truth: ALWAYS reset the map to the newest
@@ -1006,8 +1005,9 @@ impl EngramState {
             )
         })?;
         let mut staging_cleanup = ProvisionalDirectory::new(staging_dir.clone());
-        // Seal under the MATCHED (epoch, BMK) pair — never bmk[0]-key
-        // with bmk.last()-stamp (audit #10).
+        // Seal under the MATCHED (epoch, BMK) pair — never a key from one
+        // epoch with a key-epoch stamp from another epoch, which would seal
+        // ciphertext under a key its header epoch does not name.
         let (write_epoch, write_bmk) = ks
             .write_key()
             .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
@@ -1098,8 +1098,7 @@ impl EngramState {
         };
         // Fleet pass order is declared once in staging. The unbudgeted entries
         // establish the exact initial closure; all remaining passes share the
-        // closure budget (`CLOUD_PLANE_V2_PAGEMAP.md` §4 and
-        // `FILETREE_PACKING.md`, apportioned by `PageDbClosureBudget`).
+        // closure budget (`FILETREE_PACKING.md`, apportioned by `PageDbClosureBudget`).
         let entries_total = capture_set
             .iter()
             .map(|(_, plan, _)| plan.include.len() as u64)

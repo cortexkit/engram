@@ -1,11 +1,11 @@
-//! The full LOCAL loop, end to end: catalog descriptor → capture plan
-//! → filetree walk → keyed chunking → envelope-sealed staging +
-//! encrypted journal → dedup split → signed §6 commit → §9 restore
-//! (staging dir as the chunk source) → byte-identical tree.
+//! The full local backup loop, end to end: catalog descriptor -> capture plan
+//! -> filetree walk -> keyed chunking -> envelope-sealed staging +
+//! encrypted journal -> dedup split -> signed commit -> restore
+//! (staging dir as the chunk source) -> byte-identical tree.
 //!
-//! This is the stage-1 pipeline minus the cloud plane: everything a
-//! backup IS, proven as one flow rather than per-module units. The
-//! restore half deliberately consumes ONLY artifacts a real restore
+//! This runs the local pipeline without the cloud plane: everything a
+//! local backup produces, proven as one flow rather than per-module units.
+//! The restore half deliberately consumes only artifacts a real restore
 //! would hold: the commit entries and the staged ciphertext objects —
 //! never the in-memory capture state.
 

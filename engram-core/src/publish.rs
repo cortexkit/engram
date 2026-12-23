@@ -1,9 +1,9 @@
-//! The local half of the publication pipeline (design §7): bridge a
-//! STAGED journal into a signed §6 commit, and bind the whole
-//! publication into the intent digest the reservation carries.
+//! The local half of the publication pipeline: bridge a staged journal
+//! into a signed commit, and bind the whole publication into the intent
+//! digest the reservation carries.
 //!
-//! Cloud interactions (reserve/upload/CAS) are the account-DO model's
-//! job (src/cloud/account.rs, schedule-tested); this module produces
+//! Cloud interactions (reserve/upload/CAS) belong to the cloud plane
+//! (`src/cloud/gateway.rs`, `src/cloud/v3/publish_wire.rs`); this module produces
 //! the two artifacts they consume:
 //! - the SignedCommit (manifest object plaintext), and
 //! - the intent digest binding {upload set, pin set, manifest ref,
@@ -94,7 +94,7 @@ pub struct V3ReclamationStatus {
     pub sweep: V3SweepStatus,
 }
 
-/// The dedup split of a journal (§5.3): which staged payload objects upload
+/// The dedup split of a journal: which staged payload objects upload
 /// and which become pins on already-remote objects.
 pub struct DedupSplit {
     pub entries: Vec<Entry>,
@@ -103,7 +103,7 @@ pub struct DedupSplit {
     /// Staged object_ids that must upload (map miss).
     pub upload_ids: Vec<[u8; 16]>,
     /// Remote object_ids reused by reference (map hit) — the intent's
-    /// pin set; the DO verifies existence at reservation (§7).
+    /// pin set; the DO verifies existence at reservation.
     pub pin_ids: Vec<[u8; 16]>,
 }
 
@@ -273,7 +273,7 @@ pub fn publication_closure(
         .collect()
 }
 
-/// Everything the reservation binds (§7 RESERVED). `upload_set` is
+/// Everything the reservation binds. `upload_set` is
 /// (object_id, wire_len) for objects this publication PUTs; `pin_set`
 /// is object_ids reused by reference (dedup).
 pub struct PublicationIntent {
@@ -288,7 +288,7 @@ pub struct PublicationIntent {
 }
 
 impl PublicationIntent {
-    /// Canonical intent digest (§7): BLAKE3(ctx || canonical encoding).
+    /// Canonical intent digest: BLAKE3(ctx || canonical encoding).
     /// Sets are sorted before encoding — the digest must not depend on
     /// upload scheduling order.
     pub fn digest(&self) -> [u8; 32] {
@@ -401,11 +401,11 @@ pub fn publication_declaration(
     Ok(declaration)
 }
 
-/// Build the signed commit + intent for a STAGED journal. The dedup
+/// Build the signed commit + intent for a staged journal. The dedup
 /// map splits staged chunks into the upload set (map miss; wire_len
-/// looked up from staging) and the pin set (map hit; the DO verifies
-/// existence at reservation — §5.3's stale-cache-surfaces-at-publish
-/// rule).
+/// looked up from staging) and the pin set (map hit). Because the map is
+/// a local cache, the DO still verifies pin existence at reservation and
+/// a stale hit fails there rather than producing a dangling manifest.
 #[allow(clippy::too_many_arguments)]
 pub fn build_publication(
     journal: &Journal,
@@ -861,9 +861,9 @@ mod tests {
         assert!(intent.pin_set.is_empty());
     }
 
-    /// §5.3: a dedup hit moves the chunk from upload set to pin set and
-    /// the manifest references the REMOTE object; the digest changes
-    /// accordingly (pin set binds).
+    /// A dedup hit moves the chunk from upload set to pin set and
+    /// the manifest references the remote object; the intent digest
+    /// changes accordingly because the pin set is bound.
     #[test]
     fn dedup_hit_pins_instead_of_uploading() {
         let key = SigningKey::from_bytes(&[7; 32]);
@@ -919,9 +919,9 @@ mod tests {
         assert_ne!(intent.digest(), intent2.digest());
     }
 
-    /// The complete-intent-binding property (§7): ANY component change
-    /// — upload set, totals, manifest ref, expected head — changes the
-    /// digest, so a divergent retry is rejectable server-side.
+    /// Complete-intent binding: any component change — upload set,
+    /// totals, manifest ref, expected head — changes the digest, so a
+    /// divergent retry is rejectable server-side.
     #[test]
     fn intent_digest_binds_every_component() {
         let key = SigningKey::from_bytes(&[7; 32]);

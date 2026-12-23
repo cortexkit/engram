@@ -1,14 +1,12 @@
-//! Account ceremonies (design §2.5 genesis, §11 enrollment): the pure
-//! client-side assembly of everything the earlier modules provide —
-//! BMK minting, device keys, recovery code + wrapper, GENESIS record,
-//! and the enrollment-side BMK verification.
+//! Account ceremonies: the pure client-side assembly of everything the
+//! earlier modules provide — backup master key (BMK) minting, device keys,
+//! recovery code and wrapper, GENESIS record, and enrollment-side BMK
+//! verification.
 //!
 //! Everything here is deterministic given the caller-supplied entropy
 //! (tests pin it; production draws from the OS CSPRNG) — no I/O, no
 //! network. The cloud half of these ceremonies (attestation-gated
-//! GENESIS_CREATE, wrapper PUT, approver flow) rides the signed_req
-//! plane.
-
+//! GENESIS_CREATE, wrapper PUT, approver flow) uses the signed_req module.
 use ed25519_dalek::SigningKey;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -46,8 +44,8 @@ pub struct GenesisOutput {
     pub bmk: Zeroizing<[u8; 32]>,
     pub device_key: SigningKey,
     pub recovery_key: SigningKey,
-    /// Display form (grouped); shown ONCE, mandatory typed re-entry
-    /// (§0 S0.3 UX contract — enforcement is module-layer).
+    /// Display form (grouped); shown ONCE, with mandatory typed re-entry
+    /// enforced by the module layer.
     pub recovery_code: Zeroizing<String>,
     pub wrapper_wire: Vec<u8>,
     pub wrapper_locator: [u8; 32],
@@ -68,10 +66,8 @@ pub struct GenesisEntropy {
     pub locator_salt: [u8; 32],
 }
 
-/// The §4.5 wrapper payload (canonical fixed-order encoding, §6.1
-/// rules): keyset, epoch set, BMKs, recovery privkey, genesis hash.
-/// Roster/roots snapshots join as those planes go live — the encoding
-/// is length-prefixed per section so additions are structural.
+/// The recovery wrapper payload in canonical fixed-order encoding:
+/// keyset id, BMK epoch/key pairs, recovery private key seed, and genesis hash.
 pub fn build_wrapper_payload(
     keyset_id: &[u8; 16],
     bmks: &[(u32, [u8; 32])],
@@ -92,7 +88,7 @@ pub fn build_wrapper_payload(
     p
 }
 
-/// The parsed §4.5 wrapper payload (recovery path).
+/// The parsed wrapper payload (recovery path).
 pub struct WrapperPayload {
     pub bmks: Vec<(u32, [u8; 32])>,
     pub recovery_seed: [u8; 32],
@@ -125,7 +121,7 @@ pub fn parse_wrapper_payload(payload: &[u8]) -> Option<WrapperPayload> {
     let _keyset = take(&mut at, 16)?;
     let count = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
     if count > 4096 {
-        return None; // parser cap, §4.3 spirit
+        return None; // parser cap: bound allocation from untrusted count
     }
     let mut parsed = WrapperPayload {
         bmks: Vec::with_capacity(count),
@@ -147,10 +143,10 @@ pub fn parse_wrapper_payload(payload: &[u8]) -> Option<WrapperPayload> {
     Some(parsed)
 }
 
-/// The genesis ceremony (§2.5): mint everything, seal the wrapper,
+/// The genesis ceremony: mint everything, seal the wrapper,
 /// sign the GENESIS record. The wrapper seals AFTER the record is
-/// signed so the payload can carry the genesis hash (the §12.4
-/// locator + freshness anchor for recovery).
+/// signed so the payload can carry the genesis hash, which binds the
+/// recovery copy to its account history.
 pub fn create_account(
     account_id: [u8; 16],
     e: GenesisEntropy,
@@ -161,8 +157,8 @@ pub fn create_account(
     let recovery_key = SigningKey::from_bytes(&e.recovery_seed);
     let recovery_code = generate_code(&e.code);
 
-    // Opaque wrapper locator (§12.4): random-salt-derived, server sees
-    // a fixed random-looking name it cannot derive.
+    // Opaque wrapper locator: derived from a random salt, so the server
+    // sees a fixed random-looking name it cannot derive from known inputs.
     let mut h = blake3::Hasher::new();
     h.update(&e.locator_salt);
     h.update(b"engram/v1/wrapper");
@@ -211,13 +207,13 @@ pub fn create_account(
 #[derive(Debug, PartialEq, Eq)]
 pub enum EnrollError {
     /// Transferred BMK fails the chain's commitment — MITM or
-    /// corruption; never trust it (§11).
+    /// corruption; never trust it.
     BmkCommitmentMismatch { epoch: u32 },
     /// The chain carries no commitment for a transferred epoch.
     UnknownEpoch { epoch: u32 },
 }
 
-/// Enrollment-side BMK verification (§11): every transferred epoch
+/// Enrollment-side BMK verification: every transferred epoch
 /// key must match the chain's commitment BEFORE the new device trusts
 /// or stores it. The approver flow that DELIVERS the transfer (QR /
 /// short-code channel) is module-layer; this is the gate.
@@ -431,10 +427,10 @@ pub enum RecoverError {
     /// The frame or the decrypted payload is invalid.
     WrapperRejected,
     /// The wrapper's genesis hash does not match this chain — the
-    /// server paired a valid wrapper with the wrong chain (§4.5's
-    /// chain-names-the-wrapper rule, inverted check).
+    /// server paired a valid wrapper with the wrong chain (the inverse
+    /// of the chain naming the wrapper locator).
     WrapperChainMismatch,
-    /// A transferred BMK fails its chain commitment (§11 gate).
+    /// A transferred BMK fails its chain commitment.
     BmkMismatch,
     /// The current recovery wrapper omits one or more committed BMK epochs.
     RecoveryWrapperIncomplete,

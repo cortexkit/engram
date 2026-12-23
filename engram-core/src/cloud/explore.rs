@@ -1,4 +1,4 @@
-//! A small exhaustive schedule explorer (§18 suite 4).
+//! A small exhaustive schedule explorer.
 //!
 //! Every network call in a modeled protocol run passes through a
 //! `Delivery` decision point with three outcomes: the call is delivered

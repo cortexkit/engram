@@ -217,9 +217,9 @@ impl EngramState {
             let mut settlement_waits = 0;
             while !is_fold || !covered {
                 // Drive the final fold now rather than refusing: handoff is the
-                // one caller allowed to fold on demand (§16.4 requires the
-                // released head to carry a fold so the successor seeds from a
-                // complete archive index).
+                // one caller allowed to fold on demand because the released head
+                // must carry a fold so the successor seeds from a complete
+                // archive index.
                 self.drive_session_writer_in_store(&target, &ks, session_ref, true, store)?
                     .require_upload()?;
                 let refreshed = target
@@ -361,8 +361,8 @@ impl EngramState {
             let reply = driver
                 .acquire_takeover(true)
                 .map_err(|error| ("force_take_failed".into(), format!("{error:?}")))?;
-            // The acquire lands in TAKEOVER_VERIFY; §16.4 verification is
-            // what makes the lease ACTIVE and opens the publication axis.
+            // The acquire lands in TAKEOVER_VERIFY; verification below is
+            // what makes the lease ACTIVE and allows publication.
             self.complete_forced_takeover_verify(&target_for_verify, &ks, session_ref)?;
             let lease_state = store
                 .get_lease_state(session_ref)
@@ -631,10 +631,10 @@ impl EngramState {
         Ok(())
     }
 
-    /// §16.4 steps 2-3, run after every successful acquire: verify the
-    /// cloud head (or accept an empty session), then check publication
-    /// headroom. The lease only becomes ACTIVE — and the writer gate only
-    /// opens — when both succeed; verification failure parks the lease.
+    /// Run after every successful acquire: verify the cloud head (or accept
+    /// an empty session), then check publication headroom. The lease only
+    /// becomes ACTIVE — and the writer gate only opens — when both succeed;
+    /// verification failure parks the lease. See `SESSION_WRITER_CONTRACT.md`.
     pub(crate) fn complete_takeover_verify(
         &self,
         target: &cloud::CloudTarget,

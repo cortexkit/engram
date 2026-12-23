@@ -1,7 +1,6 @@
-# engram-worker — the engram cloud plane (standalone Worker project,
-# design §12.1). Deploy discipline (account-service precedent): CI runs
-# `wrangler deploy --dry-run` only; production deploys are manual; no
-# prod tokens live in CI. Secrets via `wrangler secret put`.
+# engram-worker — the engram cloud plane (standalone Cloudflare Worker project).
+# Deploy discipline: CI runs `wrangler deploy --dry-run` only; production deploys
+# are manual; no prod tokens live in CI. Secrets via `wrangler secret put`.
 
 name = "engram-worker"
 main = "entrypoint.mjs"

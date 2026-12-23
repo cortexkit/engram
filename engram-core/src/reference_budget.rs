@@ -96,7 +96,7 @@ pub struct ClosureEntryConsumption {
     pub horizon: HorizonState,
 }
 
-/// The values safe to render on `backup.status.generationClosure` (C4, A10).
+/// The values safe to render on `backup.status.generationClosure`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GenerationClosureReport {
     pub limit: u64,
@@ -211,11 +211,11 @@ pub fn classify_generation_closure(
         top_consumers,
     }
 }
-/// The v2 fleet-wide admission limit on total closure objects per generation
-/// (CP2P §3): the limit a generation can actually publish
-/// (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`). The capture gate and
-/// `backup.status.generationClosure` both read it, so a generation the gate
-/// admits is one the Worker accepts.
+/// The fleet-wide admission limit on total closure objects per generation
+/// (65,536 objects; see `ARCHITECTURE.md` "Capture" — Object cap): the limit
+/// a generation can actually publish (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`).
+/// The capture gate and `backup.status.generationClosure` both read it,
+/// so a generation the gate admits is one the Worker accepts.
 pub const GENERATION_CLOSURE_LIMIT: u64 =
     crate::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64;
 
@@ -239,7 +239,7 @@ pub struct GenerationClosureProjection {
 }
 
 /// Typed refusal emitted when a generation's projected closure exceeds
-/// [`GENERATION_CLOSURE_LIMIT`] (CP2P §3).
+/// [`GENERATION_CLOSURE_LIMIT`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("generation_closure_over_cap: projected {used} objects exceed limit {limit} ({detail})")]
 pub struct GenerationClosureOverCap {
@@ -253,7 +253,7 @@ pub struct GenerationClosureOverCap {
 /// [`GENERATION_CLOSURE_LIMIT`].
 ///
 /// This is the single projection function gating capture and driving
-/// `backup.status.generationClosure` (CP2P §3, C4, A10).
+/// `backup.status.generationClosure`.
 pub fn generation_closure_over_cap(
     entries: &BTreeMap<String, u64>,
 ) -> Result<GenerationClosureProjection, GenerationClosureOverCap> {
@@ -328,8 +328,7 @@ fn check_generation_closure(
     }
 }
 
-/// The closure one PageDb capture is asked to fit (`CLOUD_PLANE_V2_PAGEMAP.md`
-/// §4, cap escalation).
+/// The closure one PageDb capture is asked to fit (cap escalation).
 ///
 /// The capture extends its repack selection past the usual rule until its
 /// projected closure is at most `target`. `limit` is the most it may take

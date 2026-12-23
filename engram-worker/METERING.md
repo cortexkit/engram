@@ -2,7 +2,7 @@
 
 Engram measures each account's cloud usage and delivers it as
 `CloudUsageFact` events to the account service's usage ledger, per the
-contract in `subconscious/docs/cloud-usage-accounting.md`. Pricing reads the
+usage-ledger contract summarized in this document. Pricing reads the
 ledger; this worker only measures and delivers raw quantities.
 
 The pieces:

@@ -1,14 +1,14 @@
 //! Device-local enrollment state and key custody for ck-engram.
 //!
-//! The §4.1 secrets (the backup master keys, BMKs, by epoch; the device
+//! The secrets (the backup master keys, BMKs, by epoch; the device
 //! Ed25519 seed; and a pending rekey seed) live in the vault as one item,
 //! `keys` (see `keys_item`). The rest of
 //! the enrollment (ids, control root, roster, wrapper, flags) is plain state in
 //! `keystore.json`, a 0600 file in engram's own data dir. In memory the two are
-//! assembled into one [`Keystore`], so every reader sees the same struct it
-//! always did. Two structural protections hold for the file:
-//! - it lives OUTSIDE every catalog root, so it can never be captured into a
-//!   backup (vault-excluded-structurally rule);
+//! assembled into one [`Keystore`], so every reader sees one struct.
+//! Two structural protections hold for the file:
+//! - it lives outside every catalog root, so it can never be captured into a
+//!   backup;
 //! - it is unreadable by other users (0600, checked on load — a loosened mode
 //!   refuses to load rather than serve).
 //!
@@ -103,9 +103,9 @@ pub struct Keystore {
     pub pending_device_seed: Option<[u8; 32]>,
     /// BMK epochs, ascending. Never written anywhere unencrypted but the vault.
     pub bmks: Vec<(u32, [u8; 32])>,
-    /// The §12.4 opaque wrapper locator (non-secret, cached).
+    /// The opaque wrapper locator (non-secret, cached).
     pub wrapper_locator: [u8; 32],
-    /// Last-seen control-chain head + seq (the §2 persisted root).
+    /// Last-seen control-chain head and sequence number (the persisted verified root).
     pub control_head: [u8; 32],
     pub control_seq: u64,
     /// Key epoch at the verified control root, independent of the keys held.
@@ -192,9 +192,9 @@ impl std::fmt::Debug for Keystore {
 
 impl Drop for Keystore {
     /// Scrub the secret key material (device seed + every epoch's BMK)
-    /// from memory on drop (audit #9 — defense in depth; the vault is the
-    /// custodian, this closes the residual in-memory copy). Non-secret
-    /// fields need no scrubbing.
+    /// from memory on drop (defense in depth: the vault is the custodian,
+    /// and this closes the residual in-memory copy). Non-secret fields
+    /// need no scrubbing.
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.device_seed.zeroize();
@@ -1759,12 +1759,12 @@ fn listed_keys(session: &mut dyn VaultSession) -> Result<Option<u64>, KeystoreEr
         .map(|item| item.version))
 }
 
-/// The one rule every control-root write obeys (§2: a device persists its
-/// last-seen head, and regression is rollback evidence). A lower sequence
-/// number moves the root backwards. A DIFFERENT head at the SAME sequence
-/// number is a fork of the chain the device already accepted, which is the
-/// same evidence, so it is refused too. Rewriting the identical root is an
-/// idempotent replay and is allowed.
+/// The one rule every control-root write obeys: a device persists its
+/// last-seen head, and regression from it is rollback evidence. A lower
+/// sequence number moves the root backwards. A DIFFERENT head at the SAME
+/// sequence number is a fork of the chain the device already accepted, which
+/// is the same evidence, so it is refused too. Rewriting the identical root
+/// is an idempotent replay and is allowed.
 fn check_control_advance(
     state: &PersistedState,
     head: [u8; 32],

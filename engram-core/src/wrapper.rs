@@ -17,9 +17,9 @@
 //! presentation; normalization strips separators, uppercases, folds
 //! I/L→1 and O→0, and verifies the checksum BEFORE the expensive KDF.
 //!
-//! Floors and ceilings (F7): writing params below m=256 MiB / t=3 /
-//! p=1 is refused; opening a wrapper CLAIMING m>1 GiB or t>10 is
-//! refused as KDF-DoS (attacker-influenceable claims, §4.4).
+//! KDF parameter floors and ceilings: writing params below m=256 MiB / t=3 /
+//! p=1 is refused; opening a wrapper claiming m>1 GiB or t>10 is refused
+//! as a KDF-DoS guard because header claims are attacker-influenceable.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -120,7 +120,7 @@ pub fn generate_code(entropy: &[u8; 16]) -> Zeroizing<String> {
     display
 }
 
-/// Normalize + checksum-verify a typed code (§4.5): strip separators
+/// Normalize + checksum-verify a typed code: strip separators
 /// and whitespace, uppercase, fold I/L→1 and O→0, verify the 2-symbol
 /// checksum. Returns the canonical 28-symbol string.
 pub fn normalize_code(input: &str) -> Result<Zeroizing<String>, WrapperError> {
@@ -161,8 +161,8 @@ pub struct ArgonParams {
 }
 
 impl Default for ArgonParams {
-    /// The write floor is the default; creation calibrates UP from
-    /// here to ≥1s on the creating device (§4.5), never down.
+    /// The write floor is the default; creation calibrates upward from
+    /// here to >=1s on the creating device, never down.
     fn default() -> Self {
         Self {
             m_kib: ARGON_M_FLOOR_KIB,
@@ -208,10 +208,9 @@ fn encode_frame(wrapper_epoch: u32, p: ArgonParams, salt: &[u8; 16], nonce: &[u8
     f
 }
 
-/// Seal a wrapper. `payload` is the §4.5 inside (keyset, bmk epochs,
-/// recovery privkey, roster + roots snapshots, genesis statement) —
-/// serialized by the caller; this function is payload-agnostic.
-#[allow(clippy::too_many_arguments)] // §4.5's frame fields, all required
+/// Seal a wrapper. `payload` is the caller-serialized plaintext (for recovery
+/// payloads, `account::build_wrapper_payload`); this function is payload-agnostic.
+#[allow(clippy::too_many_arguments)]
 pub fn seal_wrapper(
     code: &str,
     account_id: &[u8; 16],
@@ -307,9 +306,9 @@ pub fn open_wrapper(
         t: u32::from_le_bytes(frame[14..18].try_into().unwrap()),
         p: u32::from_le_bytes(frame[18..22].try_into().unwrap()),
     };
-    // Ceiling check BEFORE the KDF (KDF-DoS guard, F7). Floor check
-    // too: a below-floor CLAIM is hostile (§4.4 — claims are
-    // attacker-influenceable; our own writes never go below floor).
+    // Ceiling check BEFORE the KDF (KDF-DoS guard). Floor check too:
+    // a below-floor claim in a header is hostile because frame params are
+    // attacker-controlled; our own writes never go below the floor.
     if !params.allowed() {
         return Err(WrapperError::ParamsOutOfBounds);
     }

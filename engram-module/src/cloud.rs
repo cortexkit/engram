@@ -1,7 +1,6 @@
-//! The module's cloud client: drives a STAGED publication through the
-//! deployed Worker — reserve → Worker-claimed staged uploads → manifest
-//! head CAS (which finalizes the reservation server-side,
-//! design §7 PUBLISHING).
+//! The module's cloud client: drives a staged publication through the
+//! deployed Worker (reserve, claim, upload objects with claim receipts,
+//! then commit pages and commit; see `ARCHITECTURE.md` "Publish").
 //!
 //! Configuration is explicit (no ambient discovery): `backup.run`
 //! params or module config supply {workerUrl, accountJwt}. The JWT is
@@ -1582,14 +1581,14 @@ pub enum CloudError {
         code: &'static str,
         detail: String,
     },
-    /// §7 AMBIGUOUS case 2: the CAS returned success but the readback
-    /// shows our head did NOT move to the published commit (still at the
-    /// expected/prior value). The publication is NOT durable; never
-    /// mark PUBLISHED. Retryable on the same pub_id/attempt.
+    /// Ambiguous commit outcome: the compare-and-swap (CAS) returned success
+    /// but the readback shows our head did NOT move to the published commit
+    /// (still at the expected/prior value). The publication is NOT durable;
+    /// never mark PUBLISHED. Retryable on the same pub_id/attempt.
     CasNotLanded,
-    /// §2 rollback/equivocation EVIDENCE: the readback shows our device
-    /// head at a value that is neither the commit we published, the head we
-    /// expected. Surface it loudly and never silently continue.
+    /// Rollback or equivocation evidence: the readback shows our device
+    /// head at a value that is neither the commit we published nor the head
+    /// we expected. Surface it loudly and never silently continue.
     Equivocation(#[allow(dead_code)] String),
     /// A staged wire file could not be read at PUT time (deleted under
     /// us, swept, or never written). Caller maps this to the typed

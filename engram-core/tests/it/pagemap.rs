@@ -1,20 +1,20 @@
-//! Comprehensive test suite for PageDb page maps (CP2P, C13-7).
+//! Test suite for PageDb page maps.
 //!
 //! Covers:
-//! - Acceptance criteria 4: `generation_closure_over_cap` typed refusal at planning boundary
-//!   against fixture one object over `GENERATION_CLOSURE_LIMIT` and one object under it;
-//! - Acceptance criteria 5: CP2P §6 Test 2 (31-capture chain with 30 Patches then a Base,
-//!   byte-exact restore against capture-time snapshot image with offsets 27/95 masked,
-//!   declared closure count assertion, and four injected arms);
-//! - Acceptance criteria 5: CP2P §6 Test 9 (Repack progress on both panel counterexamples,
-//!   dichotomy assertion, no stall, burst lag, cap escalation, no row names selected slab);
-//! - Acceptance criteria 6: Durable self-audit row, restore-point enumerator map-only audit,
-//!   two sweeps under one read transaction, CP2P §4 predicate rule;
-//! - Acceptance criteria 7: Superseded map objects deletion eligibility (refcount 0);
-//! - CP2P §6 Test 6: step-4 checks (`page_digest_mismatch` verify-before-write,
+//! - `generation_closure_over_cap` typed refusal at the planning boundary
+//!   against fixture one object over `GENERATION_CLOSURE_LIMIT` and one under;
+//! - 31-capture chain with 30 Patches then a Base, byte-exact restore against
+//!   the capture-time snapshot image with offsets 27/95 masked, declared
+//!   closure count assertion, and four injected failure arms;
+//! - Repack progress on two counterexample geometries, dichotomy assertion,
+//!   no stall, burst lag, cap escalation, and no row naming a selected slab;
+//! - Durable self-audit row, restore-point enumerator map-only audit, two sweeps
+//!   under one read transaction, and the pre-seal Reuse predicate rule;
+//! - Superseded map objects reaching deletion eligibility (refcount 0);
+//! - Range and digest checks (`page_digest_mismatch` verify-before-write,
 //!   `page_map_row_out_of_range`, pre-seal Reuse check against head map);
-//! - CP2P §6 Test 8: broken chain typed refusals (`page_map_chain_broken`);
-//! - CP2P §6 Test 3: shrink tombstones and totality check (`page_map_incomplete`).
+//! - Broken chain typed refusals (`page_map_chain_broken`);
+//! - Shrink tombstones and totality check (`page_map_incomplete`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -291,7 +291,7 @@ fn unknown_page_map_format_version_is_refused_by_name() {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Acceptance Criteria 4: generation_closure_over_cap at planning boundary
+// 1. generation_closure_over_cap at the planning boundary
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -342,7 +342,7 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Acceptance Criteria 4 & A10: Status & Horizon no-false-zero rules
+// 2. Generation closure status and horizon no-false-zero rules
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -402,7 +402,7 @@ fn test_generation_closure_status_and_horizon_no_false_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Acceptance Criteria 5 & CP2P §6 Test 2: 31 captures + 4 injected arms
+// 3. 31-capture Base/Patch chain + 4 injected arms
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -768,7 +768,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Acceptance Criteria 5 & CP2P §6 Test 9: Repack progress & counterexamples
+// 4. Repack progress & counterexamples
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1047,7 +1047,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Acceptance Criteria 6: Two sweeps under one transaction
+// 5. Two sweeps under one read transaction
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1081,7 +1081,7 @@ fn test_pagemap_two_sweeps_under_one_read_transaction() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Acceptance Criteria 6: Durable self-audit and restore-point enumerator
+// 6. Durable self-audit and restore-point enumerator
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1164,7 +1164,7 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Acceptance Criteria 7: Superseded map objects deletion eligibility
+// 7. Superseded map objects reach refcount zero
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1217,7 +1217,7 @@ fn test_pagemap_superseded_map_objects_reach_refcount_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. CP2P §6 Test 6: Step-4 range & digest checks and pre-seal Reuse checks
+// 8. Range & digest checks and pre-seal Reuse checks
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1329,7 +1329,7 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. CP2P §6 Test 8: Broken chain typed failures
+// 9. Broken chain typed refusals
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1507,7 +1507,7 @@ fn test_pagemap_broken_chain_typed_refusal() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. CP2P §6 Test 3: Shrink & Totality
+// 10. Shrink tombstones & totality
 // ---------------------------------------------------------------------------
 
 #[test]

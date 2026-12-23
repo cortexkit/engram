@@ -1,19 +1,18 @@
-//! Local dedup map (design §5.3): the digest → object reference cache.
+//! Local dedup map: the plaintext digest to object reference cache.
 //!
-//! Content addressing exists ONLY client-side. This map is a CACHE:
+//! Content addressing exists only client-side. This map is a cache:
 //! rebuildable at any time by walking the account's decrypted manifest
 //! DAG, so losing it costs duplicate uploads, never correctness. Two
 //! devices racing on identical content upload duplicates under distinct
 //! ids — both valid, quota budgets the slack.
 //!
-//! Reuse discipline: a map hit turns a chunk into a PIN-SET member of
+//! Reuse discipline: a map hit turns a chunk into a pin-set member of
 //! the publication intent rather than an upload. Whether the pinned
-//! object still exists is verified SERVER-SIDE at reservation time (the
+//! object still exists is verified server-side at reservation time (the
 //! DO refuses pins on quarantined/deleted/unknown objects), forcing
-//! re-upload NOW rather than a dangling manifest later — the map never
-//! has to be right, only helpful.
+//! re-upload rather than a dangling manifest later.
 //!
-//! At rest the map is one envelope-sealed object under the INDEX role
+//! At rest the map is one envelope-sealed object under the Index role
 //! (same at-rest posture as the staging journal): it names plaintext
 //! digests, which must not sit readable on disk.
 
@@ -247,9 +246,9 @@ impl DedupMap {
         before - (self.rows.len() + self.members.len())
     }
 
-    /// Warm the map from decrypted manifest entries (§5.3: rebuildable
-    /// by walking the DAG). Later epochs never overwrite earlier rows —
-    /// any live object is equally reusable and stability wins.
+    /// Warm the map from decrypted manifest entries (rebuildable by
+    /// walking the manifest DAG). Later epochs never overwrite earlier
+    /// rows — any live object is equally reusable and stability wins.
     pub fn warm_from_entries(&mut self, entries: &[Entry]) {
         for entry in entries {
             for item in &entry.items {

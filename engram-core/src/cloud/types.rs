@@ -15,8 +15,8 @@ pub struct CommitRef {
     pub commit_hash: u64,
 }
 
-/// §2A signed-request envelope, model view: the fields the DO's
-/// authorization decision consumes (REQ-2A-4/-7/-26).
+/// Signed-request envelope, model view: the fields the account object's
+/// authorization decision consumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Envelope {
     pub device: DeviceId,

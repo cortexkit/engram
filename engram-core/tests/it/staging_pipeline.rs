@@ -1,5 +1,5 @@
-//! §7 CAPTURING → STAGED pipeline tests: walker → keyed chunker →
-//! envelope → staged ciphertext + encrypted journal, with the crash
+//! Staged-capture pipeline tests (capturing to staged): walker -> keyed chunker ->
+//! envelope -> staged ciphertext + encrypted journal, with the crash
 //! and plaintext-hygiene invariants.
 
 use std::fs;
@@ -88,9 +88,9 @@ fn capture_stage_resume_roundtrip() {
     assert_eq!(*blake3::hash(&reassembled).as_bytes(), big.digest);
 }
 
-/// F43: staging holds ciphertext only — no plaintext byte sequence from
-/// the source (including the DEVICE-LOCAL file, which must not appear
-/// AT ALL) exists anywhere in the staging dir.
+/// Staging holds ciphertext only — no plaintext byte sequence from
+/// the source (including a device-local file, which must not appear
+/// at all) exists anywhere in the staging dir.
 #[test]
 fn staging_dir_holds_no_plaintext() {
     let tmp = tempdir();
@@ -119,8 +119,8 @@ fn staging_dir_holds_no_plaintext() {
     }
 }
 
-/// §7 crash table, CAPTURING row: a journal that never reached the
-/// STAGED barrier (missing or incomplete) must resume as Incomplete —
+/// Capture crash before the staged barrier: a journal that never reached the
+/// staged barrier (missing or incomplete) resumes as Incomplete —
 /// the caller discards and restarts, never trusts partial staging.
 #[test]
 fn crash_before_journal_resumes_incomplete() {
@@ -133,7 +133,7 @@ fn crash_before_journal_resumes_incomplete() {
     assert!(matches!(st.resume(), Err(StageError::Incomplete)));
 }
 
-/// Journal tamper (bit flip) fails closed — it is a §4 object.
+/// Journal tamper (bit flip) fails closed — journals are sealed objects under the Index role.
 #[test]
 fn tampered_journal_fails_closed() {
     let tmp = tempdir();

@@ -1,9 +1,7 @@
-//! The cryptographic envelope (design §4, normative).
-//!
-//! This module implements exactly two things in the first spike slice:
-//! role-separated key derivation (§4.1) and the object frame
-//! encode/decode with its mandatory decode order (§4.3). Golden vectors
-//! (§4.7) pin every byte; see `tests/vectors.rs` once generated.
+//! The cryptographic envelope: role-separated key derivation and the
+//! sealed object frame's encode/decode with its mandatory decode order.
+//! Golden vectors pin every wire byte; see `tests/it/golden_vectors.rs`
+//! and `tests/vectors/`.
 
 #[cfg(feature = "client")]
 use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
@@ -15,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::fmt;
 
-/// Key-derivation roles (§4.1). A key derived for one role MUST never
+/// Key-derivation roles. A key derived for one role must never
 /// be used in another — enforced by construction: the role tag is part
 /// of the HKDF info string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +37,8 @@ impl Role {
     }
 }
 
-/// Object types (§4.3 header field). The closed set for fmt = 1;
-/// unknown values fail closed at decode (§4.4).
+/// Object types (a header field). Closed set for fmt = 1;
+/// unknown values fail closed at decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ObjectType {
@@ -51,15 +49,15 @@ pub enum ObjectType {
     Token = 4,
     JournalIntent = 5,
     TokenHeaderArchive = 6,
-    /// LOCAL-ONLY (§7 STAGED): the encrypted staging journal. Never
+    /// LOCAL-ONLY: the encrypted staging journal. Never
     /// uploaded — the Worker rejects this type; it exists so the
-    /// at-rest journal rides the same envelope + INDEX role (V2).
+    /// at-rest journal rides the same envelope and Index role.
     StagingJournal = 7,
-    /// LOCAL-ONLY (§5.3): the encrypted digest→object dedup map. Never
-    /// uploaded; INDEX role (it names plaintext digests).
+    /// LOCAL-ONLY: the encrypted digest→object dedup map. Never
+    /// uploaded; Index role (it names plaintext digests).
     DedupMap = 8,
-    /// PageDb page map (base or patch) or page map chunk (§1, OA3).
-    /// Index role, GC-collectible, 16 MiB caps.
+    /// PageDb page map (base or patch) or page map chunk.
+    /// Index role, GC-collectible, 16 MiB plaintext cap.
     PageMap = 9,
     /// One piece of a generation's split index: a run of entries' items
     /// named by the signed root manifest. Index role and PageMap's caps;
@@ -116,7 +114,7 @@ impl ObjectType {
     }
 }
 
-/// Encoding ids (§4.3): 0 = raw, 1 = zstd. Closed set for fmt = 1.
+/// Encoding ids: 0 = raw, 1 = zstd. Closed set for fmt = 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Encoding {
@@ -134,7 +132,7 @@ impl Encoding {
     }
 }
 
-/// Everything that binds a per-object key (§4.2). The key is bound to
+/// Everything that binds a per-object key. The key is bound to
 /// the protocol version, account, key epoch, object type, object id,
 /// and encoding — a server that swaps blob A for blob B produces an
 /// AEAD failure, not a confused parser.
@@ -150,7 +148,7 @@ pub struct ObjectContext {
 /// Maximum plaintext length of the local, never-uploaded staging journal.
 pub const STAGING_JOURNAL_PLAINTEXT_CAP: u64 = 256 * 1024 * 1024;
 
-/// Per-type plaintext caps (§4.3/§12.3). Anything over cap is rejected
+/// Per-type plaintext caps. Anything over cap is rejected
 /// before allocation.
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
 fn raw_len_cap(object_type: ObjectType) -> u64 {
@@ -201,7 +199,7 @@ pub fn check_upload_wire_length(
     Ok(())
 }
 
-/// Per-type whole-wire caps (§12.3: `wire_len = 43 + ct_len`).
+/// Per-type whole-wire caps (`wire_len = 43 + ct_len`, where 43 is the object header length).
 /// Read-side caps include the header and can exceed the smaller seal ceiling.
 pub const fn wire_cap(object_type: ObjectType) -> u64 {
     const H: u64 = fmt::OBJECT_HEADER_LEN as u64;
@@ -227,10 +225,11 @@ pub const fn wire_cap(object_type: ObjectType) -> u64 {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EnvelopeError {
-    /// The single collapsed remote-integrity outcome (§4.6). All
+    /// The single collapsed remote-integrity outcome. All
     /// integrity failures — tag, digest, decompression, caps — map here
     /// before anything crosses a wire or a log boundary; the detailed
-    /// cause below exists for LOCAL diagnostics only (§15 redaction).
+    /// cause below exists for local diagnostics only, so remote errors
+    /// do not leak which check failed.
     #[error("object corrupt")]
     ObjectCorrupt,
     #[error("unknown critical field (fail closed, §4.4)")]
@@ -243,7 +242,7 @@ pub enum EnvelopeError {
     Malformed,
 }
 
-/// Derive the role subkey, then the per-object key (§4.1/§4.2).
+/// Derive the role subkey, then the per-object key.
 ///
 /// `info = "engram/v1/" || role || "/" || fmt || account || epoch ||
 /// object_type || object_id || encoding` — every field that must bind
@@ -290,7 +289,7 @@ pub(crate) fn role_key(
     okm
 }
 
-/// §5.2 bucket table over ct_len: 4 KiB steps to 64 KiB, 16 KiB steps
+/// Ciphertext-length bucket table: 4 KiB steps to 64 KiB, 16 KiB steps
 /// to 256 KiB, 64 KiB steps to 1 MiB, 256 KiB steps to 4 MiB, one 5 MiB
 /// guard bucket. Per-type bounds and the local-only upper buckets are
 /// applied by `bucket_ct_len_for`; this table stays the chunk-class shape.
@@ -406,7 +405,7 @@ fn compress_payload(object_type: ObjectType, content: &[u8]) -> Result<Vec<u8>, 
     Ok(encoded)
 }
 
-/// Encode one object (§4.3): compress per encoding, build the canonical
+/// Encode one object: compress per encoding, build the canonical
 /// plaintext `encoded_len | raw_len | payload | padding`, pad the
 /// ciphertext length to its bucket, AEAD-seal with the header as AAD.
 ///
@@ -527,9 +526,9 @@ fn encode_header(ctx: &ObjectContext, nonce: &[u8; 24], ct_len: u64) -> Vec<u8> 
     h
 }
 
-/// Parse a header with hard field limits (§4.3 decode order step 1).
-/// Unknown object_type / encoding / fmt fail CLOSED (§4.4) — a v1
-/// reader must cleanly refuse a fmt=2 object, never misparse it.
+/// Parse a header with hard field limits (first step of the decode order).
+/// Unknown object_type / encoding / fmt fail closed — a format-1
+/// reader must cleanly refuse a format-2 object, never misparse it.
 pub fn parse_header(wire: &[u8]) -> Result<Header, EnvelopeError> {
     if wire.len() < fmt::OBJECT_HEADER_LEN {
         return Err(EnvelopeError::Malformed);
@@ -546,7 +545,7 @@ pub fn parse_header(wire: &[u8]) -> Result<Header, EnvelopeError> {
     let nonce: [u8; 24] = wire[11..35].try_into().unwrap();
     let ct_len = u64::from_le_bytes(wire[35..43].try_into().unwrap());
 
-    // Cap check BEFORE any allocation sized by ct_len (§4.3).
+    // Cap check BEFORE any allocation sized by ct_len.
     if (fmt::OBJECT_HEADER_LEN as u64)
         .checked_add(ct_len)
         .is_none_or(|len| len > wire_cap(object_type))
@@ -562,15 +561,15 @@ pub fn parse_header(wire: &[u8]) -> Result<Header, EnvelopeError> {
     })
 }
 
-/// Decode one object under the MANDATORY order (§4.3): parse header →
-/// derive key → AEAD verify+decrypt → read canonical lengths →
-/// decompress with pre-allocation cap → caller verifies BLAKE3 against
-/// the manifest entry. Decompression of unauthenticated bytes never
+/// Decode one object under the mandatory order: parse header,
+/// derive key, AEAD verify+decrypt, read canonical lengths,
+/// decompress with pre-allocation cap, and let the caller verify BLAKE3
+/// against the manifest entry. Decompression of unauthenticated bytes never
 /// happens: the AEAD open precedes any zstd call.
 ///
 /// `expected` carries the binding fields the caller knows from the
 /// manifest ref; a swapped blob fails the AEAD because the key context
-/// differs (§4.2).
+/// differs.
 #[cfg(feature = "client")]
 pub fn open(
     bmk: &[u8; 32],
@@ -579,7 +578,7 @@ pub fn open(
 ) -> Result<Vec<u8>, EnvelopeError> {
     let header = parse_header(wire)?;
     // Header fields must agree with the expected context; a mismatch is
-    // treated identically to a tag failure (one collapsed outcome, §4.6).
+    // treated identically to an AEAD tag failure (one collapsed outcome).
     if header.object_type != expected.object_type
         || header.key_epoch != expected.key_epoch
         || header.encoding != expected.encoding
@@ -601,8 +600,8 @@ pub fn open(
         )
         .map_err(|_| EnvelopeError::ObjectCorrupt)?;
 
-    // Canonical length framing (V13/REQ-ENV-PAD): consume exactly
-    // encoded_len, verify raw_len exactly, reject bad length relations.
+    // Canonical length framing: consume exactly encoded_len, verify
+    // raw_len exactly, and reject inconsistent length relations.
     if plaintext.len() < fmt::PLAINTEXT_PREFIX_LEN {
         return Err(EnvelopeError::ObjectCorrupt);
     }
@@ -832,8 +831,8 @@ mod tests {
         let wire = seal(&BMK, &c_a, &NONCE, &content).unwrap();
         let mut c_b = ctx(ObjectType::Chunk, Encoding::Raw);
         c_b.object_id = [0xCD; 16];
-        // Same header bytes, different expected id → different key → tag
-        // failure. This is REQ-4-1's "server swaps blob A for B" case.
+        // Same header bytes, different expected id -> different key -> AEAD tag
+        // failure: a server swapping one stored blob for another is detected.
         assert_eq!(
             open(&BMK, &c_b, &wire).unwrap_err(),
             EnvelopeError::ObjectCorrupt

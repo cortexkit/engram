@@ -7,9 +7,8 @@
 //! dependency, no network. The `engram-module` crate wires this into
 //! the fleet.
 //!
-//! The normative source for every rule implemented here is
-//! `.cortexkit/internal-docs/designs/engram-design-v3.md` (frozen 2026-07-11). Requirement IDs in
-//! comments (REQ-*) refer to `.cortexkit/internal-docs/designs/requirements.tsv` rows.
+//! Public contracts for the wire formats and cloud-plane rules implemented
+//! here are collected in `ARCHITECTURE.md` under "Deeper documents".
 
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
@@ -102,9 +101,9 @@ pub(crate) fn join_test_thread<T>(thread: std::thread::JoinHandle<T>) -> std::th
 
 /// Object format constants pinned by `ENGRAM_FMT = 1` and shared framing constants.
 ///
-/// A change to any value here is a format break and requires fmt = 2
-/// (design §4: the format version pins the entire suite; nothing is
-/// negotiated).
+/// A change to any value here is a format break and requires a new format
+/// version: the format version pins the entire encoding and crypto suite,
+/// and nothing is negotiated.
 pub mod fmt {
     /// The current object format version. Recovery wrappers are versioned separately.
     pub const ENGRAM_FMT: u8 = 1;
@@ -115,7 +114,7 @@ pub mod fmt {
     /// Recovery wrapper magic ("ENGW") — its own frame, never an object.
     pub const WRAPPER_MAGIC: [u8; 4] = *b"ENGW";
 
-    /// §4.3 object header length: magic 4 + fmt 1 + object_type 1 +
+    /// Object header length: magic 4 + fmt 1 + object_type 1 +
     /// key_epoch 4 + encoding_id 1 + nonce 24 + ct_len 8.
     pub const OBJECT_HEADER_LEN: usize = 43;
 

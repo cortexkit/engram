@@ -1,22 +1,22 @@
-//! Pinning tests for PageMap wire type, caps, role, and GC-collectibility (C13-2).
+//! Pinning tests for PageMap wire type, caps, role, and GC-collectibility.
 //!
-//! Acceptance criteria (C13-2):
-//! - ObjectType::PageMap = 9 in engram-core/src/envelope.rs, persisted numerically,
-//!   with from_u8 still failing closed; pinned by a discriminant round-trip test
-//!   and a test that an unknown byte is still refused.
-//! - PageMap retains a 16 MiB read cap for existing envelopes, but seal is
+//! Pinned properties:
+//! - `ObjectType::PageMap` = 9 in engram-core/src/envelope.rs, persisted numerically,
+//!   with `from_u8` failing closed on unknown bytes; pinned by a discriminant
+//!   round-trip test and a test that an unknown byte is refused.
+//! - PageMap retains a 16 MiB read cap for existing envelopes, but sealing is
 //!   bounded by the smaller edge PUT buffer ceiling. A 6 MiB sealed map cannot
 //!   traverse the only upload path and must be refused before staging.
 //! - The HKDF role selector gives PageMap the Index role, the same subkey family as the
-//!   existing Index role; a named test asserts a PageMap seal derives under the Index subkey
-//!   family and not the payload family, and the C8 four-property command stays green.
-//! - ObjectType::is_gc_collectible is TRUE for PageMap (OA2 item 1). Collectibility and
-//!   closure membership remain two separate predicates in code, neither implemented in
-//!   terms of the other, and are asserted separately: PageMap is gc-collectible, a type
-//!   outside the collectible list is not, and the two predicates are pinned by distinct
-//!   tests.
-//! - No retained-page-map-bytes bound is introduced anywhere in this slice; the accepted
-//!   branch is deletion of superseded maps to refcount 0 (A4/A8a).
+//!   existing Index role; a named test asserts a PageMap seal derives under the Index
+//!   subkey family and not the payload family.
+//! - `ObjectType::is_gc_collectible` is true for PageMap. Collectibility and
+//!   closure membership remain two separate predicates in code, neither
+//!   implemented in terms of the other, and are asserted separately: PageMap
+//!   is GC-collectible, a type outside the collectible list is not, and the
+//!   two predicates are pinned by distinct tests.
+//! - Superseded maps are deleted once their refcount reaches 0, rather than
+//!   bounded by a separate retained-page-map-bytes limit.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -93,7 +93,7 @@ fn from_u8_unknown_byte_still_refused() {
 
 #[test]
 fn pagemap_is_gc_collectible() {
-    // OA2 item 1: PageMap is gc-collectible
+    // PageMap is GC-collectible.
     assert!(
         ObjectType::PageMap.is_gc_collectible(),
         "PageMap must be gc-collectible"
@@ -146,7 +146,7 @@ fn non_collectible_types_refused_by_gc_predicate() {
 
 #[test]
 fn pagemap_derives_under_index_role_and_not_payload_family() {
-    // HKDF role selector gives PageMap the Index role (OA3)
+    // HKDF role selector gives PageMap the Index role.
     assert_eq!(
         ObjectType::PageMap.role(),
         Role::Index,

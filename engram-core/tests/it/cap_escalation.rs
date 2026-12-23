@@ -1,4 +1,4 @@
-//! Cap escalation for PageDb captures (`CLOUD_PLANE_V2_PAGEMAP.md` §4).
+//! Cap escalation tests for PageDb captures.
 //!
 //! When a generation's projected closure would exceed the limit, each PageDb
 //! capture extends its repack selection past the ordinary `2C` rule until it

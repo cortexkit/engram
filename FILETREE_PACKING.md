@@ -1,6 +1,6 @@
 # Filetree packing
 
-Filetree packing is implemented. On a 313-file session-log test fixture, the entry's closure fell from 307 objects to 40.
+Small files of a filetree entry are packed into shared slab objects instead of costing one closure object per file. On a 313-file session-log test fixture, the entry's closure fell from 307 objects to 40.
 
 ## Problem
 
@@ -16,7 +16,7 @@ Regular files of 1 byte to `PACK_MEMBER_MAX` = 1 MiB in a Filetree entry. The cu
 
 ### Pack objects
 
-A pack is a sealed object holding the concatenated plaintext of its members, Zstd-compressed, sealed as `ObjectType::Slab`: the same type, key derivation, size buckets and digest-over-plaintext as page-db slabs (`seal_slab` loses its `capture-db` feature gate). Slab is effectively required, not only convenient: `DataRef::Slice` carries no object type, `visit_refs` and `restore::data_ref_parts` map every Slice to Slab, and the type is bound into the AEAD key, so a separate Pack type would be a manifest format change. The review found nothing that treats Slab as page-db: every page-db check keys on the item (`is_db`, `ItemKind::Db`), and session tails already use Slab under their own provenance.
+A pack is a sealed object holding the concatenated plaintext of its members, Zstd-compressed, sealed as `ObjectType::Slab` (sealed by `seal_slab` in engram-core `staging.rs`): the same type, key derivation, size buckets and digest-over-plaintext as page-db slabs. Slab is required by the manifest format: `DataRef::Slice` carries no object type, `visit_refs` and `restore::data_ref_parts` map every Slice to Slab, and the object type is bound into the derived encryption key's HKDF info string, so a separate Pack type would be a manifest format change. Every page-db check keys on the item (`is_db`, `ItemKind::Db`), not on the Slab type, and session tails already use Slab under their own provenance.
 
 **Packing rule.** Members are appended in a deterministic order, one packing stream per temperature class (below); a pack is closed as soon as its plaintext reaches `PACK_TARGET` = 1 MiB. So every closed pack holds at least `PACK_TARGET` and at most `PACK_TARGET + PACK_MEMBER_MAX` = 2 MiB (under the 4 MiB raw cap), and only the last pack of each stream can be smaller. A member never spans two packs. The packs a class occupies are therefore at most `floor(S_class / PACK_TARGET) + 1` when the class is non-empty, and every projection below sums that over the non-empty classes.
 
@@ -28,17 +28,18 @@ A pack is a sealed object holding the concatenated plaintext of its members, Zst
 
 A packed file is an item whose data is exactly one `DataRef::Slice { slab: pack, offset, len }` with `len == raw_len`; the item keeps the file's own `digest`. Restore verifies each item's streamed digest end to end, so a wrong offset or length fails that item and the restore does not commit.
 
-`journal_to_entries` (engram-core `publish.rs`) emits a Slice only when `staged.is_db` and otherwise a `Whole` ref, applying `dedup.to_objref` to it. As shipped, a pack member would publish as `Whole{pack}`, pass `validate_reference_inventory` (it compares ids only), and fail AEAD at restore: a generation that publishes cleanly and never restores. Routing becomes three-way:
-- a reference with a slice becomes a `Slice`, with no dedup substitution;
-- an `is_db` item's `Whole` refs (page-map tips) keep today's behaviour exactly;
-- any other `Whole` ref gets `to_objref` substitution only when its `object_type` is `Chunk`, mirroring `publication_closure`, so the manifest and the closure always name the same ids (`build_publication` would otherwise panic).
-A slice ref's `key_epoch` follows the same rule as a Whole ref's today: the current epoch when the pack was sealed by this capture, the pack's recorded epoch when it is reused. A test must restore a packed file after publish.
+`journal_to_entries` (engram-core `publish.rs`) routes references three ways, keyed on the reference and mirroring `publication_closure` so the manifest and the closure name the same object ids:
+- a reference with a slice (a page-db run or a filetree pack member) becomes a `Slice` of the staged object, with no dedup substitution;
+- an `is_db` item's `Whole` reference (its page-map tip) is published as staged, without dedup substitution;
+- any other `Whole` reference gets dedup substitution only when its `object_type` is `Chunk`, the one type `publication_closure` substitutes.
+
+A slice ref's `key_epoch` is the current epoch when the pack was sealed by this capture (`staged_locally = true`), and the pack's recorded epoch when it was reused. Routing a pack member on `is_db` instead would publish it as `Whole{pack}`, which fails decryption at restore because a Slab is not opened with a Chunk's key context.
 
 A reused pack reaches the closure already resolved: its `ChunkRef` carries the remote object id, `wire_len` and `wire_b3` and `staged_locally = false`, so it is pinned, not uploaded (`publication_closure` substitutes only Chunk-typed refs).
 
 ### Reuse of unchanged files
 
-The dedup map gets a separate filetree-member namespace. It is not a new kind of `MapSlice`: `MapSlice` documents that it exists only after `validate_slab` ran on the bytes, and `carry_forward_head_slabs` relies on that. A member row is keyed by (entry id, the file's plaintext digest) and holds the pack's full `ObjRef` plus `offset` and `len`. It is never persisted: it is derived from the head this capture builds on at the start of each capture. For a cloud-enrolled device that is the published head, and when it cannot be read (`DedupRebuildOutcome::Unreadable`) there is no member reuse and every small file is packed afresh. For a local-only device (no cloud quota) it is the newest local generation, the one the new generation chains from, and each pack must also be present in local staging with its expected wire length, since no server will refuse a missing object. A cloud-enrolled device never warms from local staging. It is built only by a new warm path over that head's manifest, for the entry's own items, and a row is inserted only when:
+The dedup map keeps a separate filetree-member namespace. It is not a new kind of `MapSlice`: `MapSlice` documents that it exists only after `validate_slab` ran on the bytes, and `carry_forward_head_slabs` relies on that. A member row is keyed by (entry id, the file's plaintext digest) and holds the pack's full `ObjRef` plus `offset` and `len`. It is never persisted: it is derived from the head this capture builds on at the start of each capture. For a cloud-enrolled device that is the published head, and when it cannot be read (`DedupRebuildOutcome::Unreadable`) there is no member reuse and every small file is packed afresh. For a local-only device (no cloud quota) it is the newest local generation, the one the new generation chains from, and each pack must also be present in local staging with its expected wire length, since no server will refuse a missing object. A cloud-enrolled device never warms from local staging. It is built by warming over that head's manifest, for the entry's own items, and a row is inserted only when:
 - the item's data is exactly one Slice;
 - `len == item.raw_len`;
 - `offset + len <= pack raw_len`;
@@ -46,7 +47,7 @@ The dedup map gets a separate filetree-member namespace. It is not a new kind of
 
 During capture, a file up to `PACK_MEMBER_MAX` looks up only member rows for its own entry. It ignores whole rows, so the first packed capture rewrites small files even in static trees. A pack selected for repack in this capture is excluded from every lookup.
 
-Liveness: the member rows come only from the published head, and ClaimBatch refuses reuse of an object that is not exactly Live. The client answers that refusal by evicting the object id and re-planning (the existing bounded self-heal in `evict_dedup_object_ids`, engram-module `main.rs`). That function purges only the chunk rows today; it must also purge every member row naming the evicted pack. On the re-plan those files are new members and are re-read from local files and sealed into new packs, so a refused pack never needs its old bytes. A binding that is live but wrong (an in-bounds range that does not hash to the item digest) is caught by `backup.verify` and at restore (below), never by publish, which makes the verify change load-bearing.
+Liveness: the member rows come from the parent generation's manifest, and claim admission refuses reuse of an object that is not exactly Live (`ARCHITECTURE.md` "Publish"). The client answers that refusal by evicting the object id and re-planning (`evict_dedup_object_ids`, engram-module `publication/recovery.rs`). Member rows are never persisted in the durable map, and the re-plan also records the evicted object ids as exclusions, so member rows rebuilt from the head for those packs are not reused. On the re-plan those files are re-read from local files and sealed into new packs, so a refused pack never needs its old bytes. A binding that is live but wrong (an in-bounds range that does not hash to the item digest) is caught by `backup.verify` and at restore, never by publish.
 
 ### Repack
 
@@ -69,26 +70,25 @@ The rules that keep the two passes consistent:
 
 ### Cap escalation
 
-Only the pack part of a filetree entry is budgeted; its large-file chunks are charged exactly, because a stat walk cannot prove a large file unchanged (a manifest item carries no mtime, and a same-size rewrite re-chunks differently), and a worst-case bound (`ceil(size / MIN_CHUNK)`, up to 4x the usual count) could refuse a fleet that captures today. Today `PageDbClosureBudget` (engram-core `reference_budget.rs`) assumes every non-page-db entry is captured first and charged as fixed closure; the Filetree arm never calls `closure_cap` or `record_closure`; the budget trait and the page-db preflight sit behind the `capture-db` feature; and `main.rs` orders captures as `CapturePass::ExceptPageDb` then `PageDbOnly`. New order and wiring:
-1. Unbudgeted entries (whole-db, excluded, skipped), charged exactly.
-2. A pre-scan of every filetree entry (a stat walk plus the parent head) gives each its pack reserve `C`. Page-db reserves come from the existing preflight.
-3. Filetree entries are captured next. Each gets a pack share from the spare after every other budgeted entry's reserve, extends its repack selection past under-half packs until its packs fit that share, and records its actual distinct closure (packs plus exact large-file chunks).
-4. Page-db entries are captured last against what remains, as today.
+Only the pack part of a filetree entry is budgeted; its large-file chunks are charged exactly, because a stat walk cannot prove a large file unchanged (a manifest item carries no mtime, and a same-size rewrite re-chunks differently).
 
-The reserves are conservative, not mathematical minima, so a refusal means no consolidation within those reserves fits, not that none could. A refusal in step 3 or 4 happens after the earlier steps have staged. The promise is that no generation is sealed over the limit (every entry checks its actual count after sealing, as page-db does now), not that nothing is ever staged.
+- A pre-scan of filetree entries (`filetree_pack_reserves` in engram-core `staging.rs`) gives each entry its pack reserve `C`. Page-db reserves come from the PageDb budget preflight (`PageDbClosureBudget`).
+- Fleet captures walk `FLEET_CAPTURE_PASSES` (`staging.rs`, `ARCHITECTURE.md` "Capture"): unbudgeted entries, then filetree entries without `after_databases`, then PageDb entries, then `after_databases` filetrees. Each budgeted entry fits its share of the remaining budget (`PageDbClosureCap`): a filetree entry repacks more packs than the under-half rule selects, and a PageDb capture extends its repack selection or takes a new Base.
+
+The reserves are conservative, not mathematical minima, so a refusal means no consolidation within those reserves fits, not that none could. The generation-wide hard limit is 65,536 closure objects (`ARCHITECTURE.md` "Capture", Object cap): repo entries that push a generation over the cap are left out largest first with `repo_over_backup_limit` skips, module entries are never left out, and if module entries alone exceed the cap the capture refuses `generation_closure_over_cap`.
 
 ### Verify and restore
 
-- `plan_entry_verification` collapses all ranges on one object into one `VerifyObject::Data` with the first item's path. It must carry, per range, the item path, digest and length. `verify_object` hashes a range and compares it with the item digest only when the item's data is exactly that one ref and `len == raw_len` (a multi-chunk item's range digest is not its item digest). A failure names the member's own path.
+- `plan_entry_verification` (engram-core `restore/verification.rs`) groups ranges on the same object into one `VerifyObject::Data`. Each `VerifyRange` carries the item's path, offset and length, and carries the item's digest and length for comparison only when the item's data is exactly that one ref and its length equals `raw_len` (a multi-chunk item's range digest is not its item digest). A failure names the member's own path.
 - Restore groups the items being materialised by pack: fetch a pack once, write its members, drop it. This avoids fetching, decrypting and hashing the whole pack for each member without keeping the tree's whole plaintext in a cache. A bounded cache of a few packs serves the paths that cannot group. Grouping keeps every per-item check: path validation, the duplicate-destination check and the streamed digest check.
 
 ### Tooling
 
-`examples/entry_churn.rs` treats a Slice as meaning page-db and pools slice lengths as page runs. It must key on `ItemKind::Db`.
+`examples/entry_churn.rs` keys on `ItemKind::Db` so only a `Db` item's slices count as page runs; a non-`Db` item's slice is a filetree pack member and is counted separately.
 
 ### Deployment
 
-Pre-release: a clean switch, no dual path. The first capture after the change packs every small file of every filetree entry. Old generations' small files stay whole Chunks and still restore.
+No format flag selects packing: every new capture packs eligible small files of filetree entries. Older generations whose small files were stored as whole Chunks still restore.
 
 ## Proof
 
@@ -100,41 +100,9 @@ Pre-release: a clean switch, no dual path. The first capture after the change pa
   - a pack selected for repack is not reused;
   - a row whose `len != raw_len` or whose pack is not in the parent head is not inserted.
 - Repack: churn until packs exceed 2C; the capture repacks under-half packs, restores byte-exact, and the count converges.
-- Escalation: a filetree entry pressed by a lowered generation limit consolidates within its share and restores. A fleet whose minima cannot fit is refused before staging.
+- Escalation: a filetree entry pressed by a lowered generation limit consolidates within its share and restores. If module entries alone exceed the cap, capture refuses `generation_closure_over_cap`.
 - Verify detects an in-bounds wrong member range in a valid pack.
 - A restore of a large packed tree fetches each pack once.
 - The pack count stays within `C` (per-class sum) after full consolidation, including a capture with both classes non-empty.
 - A refused pinned pack is evicted from the member rows and its files are re-packed on the re-plan.
 - A file appended between the passes is captured with its pass-2 bytes and restores byte-exact. A file that grew past `PACK_MEMBER_MAX` between the passes is chunked. A file deleted between the passes is left out without failing the capture.
-
-## Open questions
-
-Open after round 2, for the implementation to check:
-- whether a new page-db tip can share a plaintext digest with the head tip (the three-way routing is safe either way; this only decides whether the old code could have panicked);
-- whether restore removes a partially written destination file after an item's digest check fails;
-
-## Draft 1 review findings addressed
-
-- Blocker: `journal_to_entries` routes on `is_db`, so a pack member would publish as a Whole ref and never restore. It now routes on the reference's slice, with a restore regression test.
-- The dedup-map slice row carries a page-db-only write-path invariant and a global, first-writer-wins keyspace. Member rows now use a separate namespace, entry-scoped, vouched at warm time against the parent head, and exclude packs selected for repack.
-- Self-contradiction: accepting whole rows would pack nothing. Small files now ignore whole rows.
-- `C = ceil(live / PACK_TARGET)` was a lower bound the non-spanning packer cannot reach. It is now close-at-target packing with `C = floor(S / PACK_TARGET) + 1` over all post-capture small-file bytes.
-- The 2C rule guarantees progress, not a post-capture 2C state. Stated so, with escalation as the hard bound.
-- Budget integration needed a pre-scan, bounds on large-file chunks and a new capture order. Specified.
-- The verify plan loses per-range item digests. Specified.
-- An unbounded restore cache. Restore now groups by pack.
-- Repack source: local files, two passes.
-- `entry_churn` tooling.
-- Hot/cold segregation for actively appended files.
-
-## Draft 2 review findings addressed
-
-- Blocker: hot/cold segregation means two packing streams with two short tails, so `floor(S/PACK_TARGET)+1` under-reserved one pack per entry. `C` is now summed per class, and the 2C selection counts new packs per class.
-- The self-heal (`evict_dedup_object_ids`) purges only chunk rows, so a refused pack stayed in the member rows and was re-pinned on every re-plan. It now purges member rows too, and the evicted files are re-packed from local files.
-- Two-pass capture must take every sealed item's digest, length and size class from the sealing read; pass 2 re-classifies size; a file deleted between passes is left out, not fatal.
-- Routing on the slice alone sent page-map tips into the substitution arm, which `build_publication` would panic on. Routing is three-way, substitution is gated on `Chunk`, and the slice `key_epoch` rule is stated.
-- The large-file bound from a stat walk was unsound (no mtime in the manifest). Large-file chunks are now charged exactly, with filetrees captured before page-db; only packs are budgeted.
-- Budget wiring: the capture-pass partition, the feature gate and the post-seal count check are named, and the refusal promise is restated honestly.
-- Verify compares a range with the item digest only for single-ref items, and names the member's path.
-- Restore grouping keeps every per-item check.
-- Member rows are never persisted; with an unreadable head there is no reuse.

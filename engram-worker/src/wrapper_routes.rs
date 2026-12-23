@@ -1,6 +1,6 @@
 //! Recovery-wrapper storage: PUT at enroll/rotation, GET at total-loss
-//! recovery. The wrapper has its own frame (not a §4.3 object) and its
-//! own R2 keyspace under the account. Write-once per locator — a
+//! recovery. The wrapper has its own frame (not a sealed object envelope)
+//! and its own R2 keyspace under the account. Write-once per locator — a
 //! rotation writes a NEW locator (the chain names the current one);
 //! overwriting in place is structurally refused, same digest-compare
 //! discipline as the object plane.

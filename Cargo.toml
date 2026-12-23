@@ -22,7 +22,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 # engram-worker wasm build depends on this).
 engram-core = { path = "engram-core", default-features = false }
 
-# Crypto — boring on purpose (design §4 E7): RustCrypto + BLAKE3 + dalek.
+# Crypto primitives: RustCrypto, BLAKE3 and dalek.
 blake3 = "1"
 chacha20poly1305 = "0.10"
 hpke = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
@@ -38,10 +38,8 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 getrandom = { version = "0.2", features = ["js"] }
 
 # subc wire and the in-process daemon the module's E2E tests run, from
-# crates.io. These were path deps into the subconscious monorepo; every
-# sibling version bump then invalidated this lock without a byte changing
-# here and killed gates mid-run. Registry pins move only when engram moves
-# them.
+# crates.io. Registry pins move only when engram moves them, never implicitly
+# from a sibling checkout on disk.
 subc-protocol = "0.39.3"
 subc-transport = "0.19.1"
 subc-client-rs = "~0.47.3"
@@ -67,8 +65,8 @@ tokio-util = "0.7"
 # Compression / chunking
 zstd = "0.13"
 
-# Serialization (canonical encodings are hand-rolled per design §6.1;
-# serde only for local config/state, never for wire formats)
+# Serialization (canonical wire encodings are hand-rolled so signed and hashed
+# bytes are deterministic; serde only for local config/state, never for wire formats)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "blocking"] }

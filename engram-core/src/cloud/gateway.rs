@@ -78,9 +78,9 @@ pub fn retired_object_tombstone_token(body: &[u8]) -> Option<[u8; 16]> {
 }
 
 /// Server-side ceiling on a signed request's declared freshness window
-/// (§2A: proofs are ~2-minute artifacts). Without this cap a captured
+/// (client proofs use a ~2-minute lifetime). Without this cap a captured
 /// envelope with an attacker-chosen distant `expiry_do_ms` would stay
-/// replayable until that expiry AND pin its nonce in the durable nonce
+/// replayable until that expiry and pin its nonce in the durable nonce
 /// map for the same unbounded window. A small allowance above the
 /// client's 120s covers clock skew between client mint and DO receipt.
 pub const MAX_ENVELOPE_WINDOW_MS: u64 = 5 * 60 * 1_000;

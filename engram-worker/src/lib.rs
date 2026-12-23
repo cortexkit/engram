@@ -1260,11 +1260,11 @@ fn account_do_url(
     }
 }
 
-/// Route a request to the account's DO instance. The JWT gate runs
-/// HERE (Worker edge) so the DO only ever sees authenticated traffic;
-/// the DO then runs the §2A signed-request verification that actually
-/// authorizes mutations (the JWT is transport-level identity, never
-/// mutation authority).
+/// Route a request to the account's Durable Object instance. The JWT
+/// check runs at the Worker edge so the Durable Object only ever sees
+/// authenticated traffic; the Durable Object then runs signed-request
+/// verification (roster signature, control-head and generation fences)
+/// that actually authorizes mutations (the JWT is transport identity only).
 async fn forward_to_account_do(
     mut req: Request,
     env: &Env,

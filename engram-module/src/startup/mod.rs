@@ -122,10 +122,10 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
         tracing::info!(path = %path.display(), "removed the files of an unfinished backup");
     }
 
-    // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
-    // snapshots and definite-incomplete staging dirs from a crashed
-    // capture are removed BEFORE any new work — not lazily at the next
-    // capture, which might never run.
+    // Boot-time plaintext hygiene sweep: stranded WholeDb snapshots and
+    // definite-incomplete staging dirs from a crashed capture are removed
+    // before any new work — not lazily at the next capture, which might
+    // never run. See ARCHITECTURE.md Capture (Staging).
     // The boot sweep needs the BMK, which comes from the vault through a self
     // claim, and the frame loop that reads the claim's reply starts beside
     // this recovery. A sweep that cannot get keys is skipped and logged.

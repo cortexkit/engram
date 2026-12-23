@@ -1,20 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Module skeleton exit gate: prove the management surface end-to-end
-//! over the REAL subc wire, against an IN-PROCESS subc daemon.
+//! Module skeleton end-to-end test: prove the management surface end-to-end
+//! over the subc wire, against an in-process subc daemon.
 //!
-//! Topology (consumer → subc → ck-engram → back):
+//! Topology (consumer -> subc -> ck-engram -> back):
 //!   - stand up an in-process subc daemon (loopback TCP + HMAC auth,
 //!     the real `serve_listener` + `Router` + `ControlHandler`);
-//!   - spawn the REAL `ck-engram` binary as a subc client; it
+//!   - spawn the real `ck-engram` binary as a subc client; it
 //!     HELLO-registers a ManagementSurface and connects back;
 //!   - authenticate a consumer, `catalog.list`, `route.open` the
 //!     surface, then drive the three ops on the route channel;
 //!   - assert `backup.status` answers the honest not-enrolled shape,
 //!     `backup.run` refuses with the typed `not_enrolled` error, and
-//!     an unknown method gets `unknown_method` — the design's
-//!     stop-loudly discipline observed on the wire, not just in unit
-//!     tests.
+//!     an unknown method gets `unknown_method` — fail-closed refusal
+//!     observed on the wire, not just in unit tests.
 
 use crate::support;
 
@@ -212,9 +211,9 @@ async fn enroll_and_backup_over_the_wire() {
         "first run: nothing to pin"
     );
 
-    // Run again: device_seq advances (the §6 per-device chain), and
+    // Run again: device_seq advances along this device's chain, and
     // the dedup map warmed by run 1 turns every unchanged chunk into a
-    // pin — nothing re-uploads for identical content (§5.3).
+    // pin — nothing re-uploads for identical content.
     let frame = route_request(
         &mut consumer,
         route_channel,

@@ -276,9 +276,10 @@ pub(crate) const SCHEDULED_VERIFY_SAMPLE_PER_ENTRY: u64 = 8;
 pub(crate) const SCHEDULED_VERIFY_FAILURES_KEPT: usize = 5;
 
 impl EngramState {
-    /// `backup.verify` — §15 restorability check: for the chosen generation
-    /// (latest by default), fetch, open and check the objects its manifest
-    /// references, without writing anything to any target.
+    /// `backup.verify` — restorability check (see `ARCHITECTURE.md` "Restore
+    /// and verify"): for the chosen generation (latest by default), fetch,
+    /// open and check the objects its manifest references, without writing
+    /// anything to any target.
     ///
     /// Each entry is read the way restore reads it
     /// (`engram_core::restore::plan_entry_verification`): a page-db item's
@@ -290,7 +291,7 @@ impl EngramState {
     /// (`engram_core::restore::spread_sample`). Page maps are still read in
     /// full, because they are what name the slabs. Without `sample` every
     /// object is checked. The scope label states exactly what was and was not
-    /// checked (§15: a sampled verify never claims full coverage).
+    /// checked: a sampled verify never claims full coverage.
     ///
     /// `source: "cloud"` reads every object, the manifest included, from the
     /// cloud and never from local staging; the default `"local"` reads staging

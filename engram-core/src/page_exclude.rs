@@ -13,9 +13,8 @@
 //!
 //! PageDb capture (`crate::capture_db`) calls it for an entry that declares
 //! `exclude_tables`, inside the read transaction its sweep reads, and backs up
-//! the masked image. The design, the file-format facts it relies on, and
-//! measurements on a production store are in
-//! `.cortexkit/internal-docs/designs/pagedb-exclude-tables.md`.
+//! the masked image. Page layout, b-trees and overflow chains follow
+//! SQLite's public file format specification.
 //!
 //! Page numbers in this module are SQLite's 1-based page numbers.
 

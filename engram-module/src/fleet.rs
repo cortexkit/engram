@@ -44,7 +44,7 @@ pub fn layout_divergence(delivered: &Path, module_id: &str) -> Option<String> {
 /// One module's discovery outcome.
 #[derive(Debug)]
 pub enum ModuleCatalog {
-    /// Parsed + validated capture plan, ready for the §7 pipeline.
+    /// Parsed + validated capture plan, ready for local staging.
     Enrolled {
         module_id: String,
         data_dir: PathBuf,

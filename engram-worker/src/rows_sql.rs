@@ -1,4 +1,4 @@
-//! Cloud Plane v2 SqlRows and Counting Wrapper (`CLOUD_PLANE_V2.md` §2).
+//! `SqlRows` and `CountingSql` over Durable Object SQL storage.
 //!
 //! Route handlers receive exactly one storage handle: `CountingSql`, constructed
 //! once per request. The unwrapped interface is not in scope for handlers.

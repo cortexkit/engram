@@ -36,7 +36,7 @@ impl RestoreJournalDetail {
     }
 }
 
-/// Store-backed §9 restore journal: every state lands durably in the
+/// Store-backed restore journal: every state lands durably in the
 /// module store before the corresponding filesystem step.
 pub(crate) struct StoreJournal<'a> {
     pub(crate) job: Option<&'a crate::backup_app::jobs::Job>,

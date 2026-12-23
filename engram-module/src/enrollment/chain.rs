@@ -167,12 +167,12 @@ pub(crate) fn hex_decode(value: &str) -> Option<Vec<u8>> {
     cloud::hex_decode_public(value)
 }
 
-/// Sync the control chain from the cloud before any signed operation
-/// (design §2 discipline): fetch, re-verify from genesis, prove our
-/// persisted root APPEARS at its seq (a served chain that does not
-/// descend from what this device once verified is rollback evidence —
-/// hard stop, never adoption), then advance the persisted root and
-/// roster snapshot. Returns the verified current head for the ops.
+/// Sync the control chain from the cloud before any signed operation:
+/// fetch, re-verify from genesis, prove our persisted root appears at
+/// its seq (a served chain that does not descend from what this device
+/// once verified is rollback evidence — hard stop, never adoption),
+/// then advance the persisted root and roster snapshot. Returns the
+/// verified current head for the ops.
 pub(crate) fn sync_chain(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,

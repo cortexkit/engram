@@ -829,11 +829,11 @@ impl EngramState {
         ))
     }
 
-    /// `backup.status` — the design's status contract (§13/§15 of
-    /// .cortexkit/internal-docs/designs/engram-design-v3.md): every field reported from real
-    /// state, never aspirational. Staleness is LOUD (§14/§15): an account
-    /// never captured, or stale past the hard bound the loud label names,
-    /// reads as an error-class status, not a quiet field.
+    /// `backup.status` fields (see `SCHEMAS.stage2.md` "`backup.status` signals"
+    /// and `ARCHITECTURE.md` "Capture"): every field reported from real state,
+    /// never aspirational. Staleness is surfaced loudly: an account never
+    /// captured, or stale past the hard bound, reads as an error-class status,
+    /// not a quiet field.
     pub(crate) fn repo_roots(
         &self,
     ) -> Result<Vec<PathBuf>, (engram_store::GenerationCaptureSkipCause, String)> {

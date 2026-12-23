@@ -1,19 +1,18 @@
-//! Manifest commits (design §6): canonical encoding, header/body
-//! split, state root, Ed25519 signing.
+//! Manifest commits: canonical encoding, header/body split, state root,
+//! Ed25519 signing.
 //!
-//! Canonical rules (6.1): fixed field order, little-endian fixed-width
-//! ints, u32 length prefixes for byte strings and lists, no optional
-//! fields, no maps. Byte-identical re-encode is a golden-vector
-//! requirement (F37). Domain separation: every hash/signature is
-//! blake3(context || bytes) with the §6.1 context strings.
+//! Canonical rules: fixed field order, little-endian fixed-width ints,
+//! u32 length prefixes for byte strings and lists, no optional fields,
+//! no maps. Byte-identical re-encode is pinned by golden vectors.
+//! Domain separation: every hash/signature is blake3(context || bytes)
+//! with this module's `CTX_*` context strings.
 //!
-//! The signature covers the HEADER ONLY (gate-3 finding 8); the header
-//! commits to the body via `entries_hash`, so a header record
-//! `{commit_header, sig}` self-verifies forever after body pruning.
+//! The signature covers the header only; the header commits to the body
+//! via `entries_hash`, so a header record `{commit_header, sig}`
+//! self-verifies forever after body pruning.
 //!
-//! Spike scope: FullSnapshot payloads (deltas are §6.3 and arrive with
-//! the retention slice — the wire variant tag is reserved here so the
-//! encoding is forward-stable).
+//! Payloads are FullSnapshot (wire variant tag 0); tag 1 is reserved
+//! for deltas so the encoding stays forward-stable.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -31,7 +30,7 @@ pub const CTX_ENTRIES: &str = "engram/v1/entries";
 pub const CTX_ROOT_LEAF: &str = "engram/v1/state-root/leaf";
 pub const CTX_ROOT_NODE: &str = "engram/v1/state-root/node";
 
-/// §6.0: the universal commit reference.
+/// The universal commit reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRef {
     pub object_id: [u8; 16],
@@ -40,7 +39,7 @@ pub struct CommitRef {
     pub encoding_id: u8,
 }
 
-/// §6.0: chunk/slab object reference.
+/// Chunk/slab object reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjRef {
     pub object_id: [u8; 16],
@@ -170,7 +169,7 @@ pub struct SessionCommit {
     pub open_super_index: Option<ObjRef>,
     pub open_leaf: Option<ObjRef>,
     pub open_slab: Option<ObjRef>,
-    /// Last WAL sequence incorporated into the indexed record history (F).
+    /// Last WAL sequence incorporated into the indexed record history.
     pub folded_seq: u64,
     /// First WAL sequence of the open slab; local pruning must keep records
     /// from this sequence onward so that the slab can be rewritten.
@@ -304,14 +303,14 @@ impl SignedSessionCommit {
     }
 }
 
-/// §6.1a DataRef: whole object or slab slice (gate-3 finding 9).
+/// DataRef: whole object or slab slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataRef {
     Whole { obj: ObjRef },
     Slice { slab: ObjRef, offset: u64, len: u64 },
 }
 
-/// §6.1a Item kinds — closed set for fmt=1.
+/// Item kinds — closed set for fmt=1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ItemKind {
@@ -319,7 +318,7 @@ pub enum ItemKind {
     Symlink = 1,
     Db = 2,
     WalSegment = 3,
-    /// Canonical deletion marker (gate-3 finding 10) — no data fields.
+    /// Canonical deletion marker — no data fields.
     Tombstone = 4,
 }
 
@@ -342,8 +341,8 @@ pub struct Entry {
     pub class: u8,
     pub capture_stamp: u64,
     pub cursor_authority: u8,
-    /// Spike: FullSnapshot only (variant tag 0 on the wire; tag 1 =
-    /// DeltaRef, reserved for the retention slice).
+    /// FullSnapshot only on the wire (payload variant tag 0; tag 1, DeltaRef,
+    /// is reserved and refused by the decoder).
     pub items: Vec<Item>,
 }
 
@@ -359,12 +358,11 @@ pub struct CommitHeader {
     pub state_root: [u8; 32],
     pub checkpoint: bool,
     pub checkpoint_anchors: Vec<CommitRef>,
-    /// ArchiveRef list — empty on non-checkpoints (spike: always empty;
-    /// archives arrive with the retention slice).
+    /// Header archive references; empty on non-checkpoints.
     pub header_archives: Vec<(ObjRef, [u8; 16], u64, u64)>,
 }
 
-/// Canonical little-endian writer (6.1 rules).
+/// Canonical little-endian writer.
 #[derive(Default)]
 struct Enc(Vec<u8>);
 
@@ -601,10 +599,10 @@ pub fn entries_hash(body_bytes: &[u8]) -> [u8; 32] {
     ctx_hash(CTX_ENTRIES, body_bytes)
 }
 
-/// §6.1b: Merkle root over resolved entries. Leaf = hash(ctx || entry_id
+/// Merkle root over resolved entries. Leaf = hash(ctx || entry_id
 /// || canonical FullSnapshot bytes); sorted by entry_id (encode order);
 /// odd node promoted.
-/// Entry ids remain unprefixed because this is the frozen v1 root format;
+/// Entry ids remain unprefixed in the v1 root format;
 /// entries_hash independently binds the length-prefixed complete entry body.
 pub fn state_root(entries: &[Entry]) -> [u8; 32] {
     #[cfg(test)]
@@ -672,7 +670,7 @@ impl SignedCommit {
         Ok(Self { header, sig })
     }
 
-    /// `commit_hash` = the signature's digest (§6.1: one value).
+    /// `commit_hash` = the signature's digest (the header hash signed by Ed25519).
     pub fn commit_hash(&self) -> [u8; 32] {
         ctx_hash(CTX_COMMIT, &header_bytes(&self.header))
     }
@@ -689,7 +687,7 @@ impl SignedCommit {
         pubkey.verify_strict(&digest, &sig).is_ok()
     }
 
-    /// Body validation (§6.1): entries_hash must match the decoded body.
+    /// Body validation: `entries_hash` and `state_root` must match the decoded body.
     pub fn body_matches(&self, entries: &[Entry]) -> bool {
         encode_body(entries).is_ok_and(|body| {
             entries_hash(&body) == self.header.entries_hash
@@ -697,7 +695,7 @@ impl SignedCommit {
         })
     }
 
-    /// Stored manifest plaintext: {header, sig, body} (§6.1).
+    /// Stored manifest plaintext: {header, sig, body}.
     pub fn to_manifest_plaintext(&self, entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
         if self.header.fmt_features & PIECED_INDEX != 0 {
             return Err("manifest_pieced_bit_on_unpieced_body");
@@ -713,7 +711,7 @@ impl SignedCommit {
 
 /// Strict decoder for the canonical encodings (the restore path and
 /// any cold reader). Every read is bounds-checked; counts are capped
-/// per the §6.1 bounds BEFORE allocation; trailing bytes reject.
+/// before allocation; trailing bytes reject.
 mod decode {
     use super::*;
 
@@ -757,7 +755,7 @@ mod decode {
         pub fn bytes(&mut self) -> Option<&'a [u8]> {
             let len = self.u32()? as usize;
             if len > 4096 {
-                return None; // §6.1 bound: utf8 fields ≤ 4 KiB
+                return None; // bound: UTF-8 fields ≤ 4 KiB
             }
             let v = self.b.get(self.at..self.at + len)?;
             self.at += len;
@@ -841,7 +839,7 @@ mod decode {
         }
         let item_count = c.u32()? as usize;
         if item_count > 1 << 20 {
-            return None; // §6.1 bound
+            return None; // bound: at most 2^20 items per entry
         }
         let mut items = Vec::with_capacity(item_count.min(4096));
         for _ in 0..item_count {
@@ -883,7 +881,7 @@ fn decode_header(bytes: &[u8]) -> Option<CommitHeader> {
     let control_head = c.fixed()?;
     let parent_count = c.u32()? as usize;
     if parent_count > 64 {
-        return None; // §6.1 bound
+        return None; // bound: at most 64 parents
     }
     let mut parents = Vec::with_capacity(parent_count);
     for _ in 0..parent_count {
@@ -1674,7 +1672,7 @@ mod tests {
         assert!(!sc.verify(&key().verifying_key()));
     }
 
-    /// §6.1b: equal resolved state ⇒ equal root, and the root is
+    /// Equal resolved state implies an equal root, and the root is
     /// sensitive to any item change.
     #[test]
     fn state_root_deterministic_and_sensitive() {
@@ -1756,8 +1754,8 @@ mod tests {
 
     /// Different writers signing identical content produce distinct
     /// commit hashes (writer is in the header) — equivocation evidence
-    /// requires SAME writer+seq, different content; that pair is what
-    /// §2 detects. Here: same content, same seq, two devices = fine.
+    /// requires the same writer and sequence number with different
+    /// content. Here: same content, same seq, two devices is fine.
     #[test]
     fn commit_hash_binds_writer() {
         let entries = vec![entry("a", vec![item("x", 1)])];

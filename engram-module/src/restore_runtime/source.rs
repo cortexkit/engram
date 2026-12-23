@@ -355,9 +355,9 @@ impl StagingSource {
             }
             return Ok(None);
         };
-        // Cloud fallback — the AEAD open below authenticates; a
-        // malicious/corrupt response cannot slip past it (the object
-        // key binds account/keyset/object_id/type, design §4.2).
+        // Cloud fallback — authenticated encryption (AEAD) open below
+        // verifies integrity, so a malicious or corrupt response cannot
+        // slip past it: the object key binds account, keyset, object id and type.
         match cloud.get_object_with_restore_pin(
             object_id,
             self.restore_pin.as_ref(),

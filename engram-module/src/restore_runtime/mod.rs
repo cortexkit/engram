@@ -248,7 +248,8 @@ fn private_target_requested(params: &serde_json::Value) -> Result<bool, (String,
 }
 
 impl EngramState {
-    /// `restore.run` — the §9 canonical recipe over a local generation:
+    /// `restore.run` — restore a generation (see `RESTORE_CONTRACT.md`
+    /// "Selective restore" and "Restore install and recovery"):
     /// decode + verify the sealed manifest from staging → prepare
     /// (digest-verified temp tree) → install with undo → offline
     /// validate → commit; every state durable in the store journal.
@@ -371,9 +372,9 @@ impl EngramState {
         let mut cloud = self.cloud_worker_target_for_read(params, &ks)?;
 
         // Generation source: the local ledger (this device only), else the
-        // cloud — recovered machines have no ledger, which is exactly why
-        // head cells carry full CommitRefs (design §6.2): cold traversal
-        // starts from the cell alone.
+        // cloud — recovered machines have no ledger, which is why head
+        // cells carry full CommitRefs: a restore can start from the cell
+        // alone.
         let local = if for_this_device {
             store
                 .generation(seq)

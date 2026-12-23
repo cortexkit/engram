@@ -1,11 +1,10 @@
-//! Catalog descriptors (design §3): the fleet-wide device-local state
-//! contract, parsed fail-closed.
+//! Catalog descriptors: the fleet-wide device-local state contract,
+//! parsed fail-closed.
 //!
 //! Every backup-eligible module ships an `engram-catalog.json`. Engram
 //! never guesses: absence of a descriptor, an unknown schema version,
 //! an unknown class, or an unknown capture mechanism all mean the
-//! module is skipped with a loud status — never a best-effort walk
-//! (REQ-3-*, §3.4 fail-closed rule).
+//! module is skipped with a loud status — never a best-effort walk.
 //!
 //! A `page-db` entry may also name tables whose rows engram must not back up,
 //! with `"exclude_tables": ["table", ...]`. Capture then backs the database up
@@ -51,9 +50,9 @@ pub enum CaptureMechanism {
     PageDb,
     /// Module-owned `engram.export` op (mixed-class stores).
     OwnerExport,
-    /// File-level capture per §8 class rules.
+    /// File-level capture for portable entries.
     Filetree,
-    /// Append-only log stream with a cursor (§8.3).
+    /// Append-only log stream with a cursor.
     LogStream,
 }
 
@@ -99,8 +98,8 @@ pub enum CursorAuthority {
     /// Byte offsets are authoritative (default).
     #[default]
     Offset,
-    /// Record seq is authoritative; offsets are hints (B2 — owners with
-    /// torn-tail/truncation-on-open semantics MUST declare this).
+    /// Record seq is authoritative; offsets are hints. Owners with
+    /// torn-tail/truncation-on-open semantics must declare this.
     Seq,
 }
 
@@ -224,7 +223,7 @@ where
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CatalogError {
-    /// Unknown schema version: fail-closed skip + loud status (§3.4).
+    /// Unknown schema version: fail-closed skip with a loud status.
     UnsupportedSchema(u32),
     Malformed(String),
     /// Entry ownership must be recoverable from the ID without a descriptor.
@@ -553,7 +552,7 @@ fn is_plain_identifier(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// §9/F21 path rules, applied at declaration time too: root-relative,
+/// Root-relative path rules, applied at declaration time too:
 /// no absolute paths, no `..`, no empty components.
 fn validate_rel_path(p: &str) -> Option<PathBuf> {
     if !crate::restore::validate_restore_path(p) {

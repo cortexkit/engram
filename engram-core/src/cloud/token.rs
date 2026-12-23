@@ -1,4 +1,4 @@
-//! Canonical checkpoint-token wire types (design §16.1 and erratum E1).
+//! Canonical checkpoint-token wire types.
 //!
 //! Token hashes are over the plaintext canonical body.  Token blobs are
 //! opaque to a session DO, while the separately signed ancestry header lets

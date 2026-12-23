@@ -848,8 +848,8 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         self.apply(LeaseEvent::OperatorAbandon)
     }
 
-    /// §16.4 steps 2-3 succeeded: the cloud token chain verified against
-    /// the roster (or the session is empty). TAKEOVER_VERIFY → ACTIVE.
+    /// Token-chain verification succeeded: the cloud token chain verified
+    /// against the roster (or the session is empty). TakeoverVerify -> Active.
     #[cfg(test)]
     pub fn takeover_verified(&mut self) -> Result<(), DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify {
@@ -862,8 +862,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         Ok(())
     }
 
-    /// §16.4 verification failed — the head cannot be trusted. The lease
-    /// parks (finding 18's transition) and repair is operator-directed.
+    /// Verification failed — the head cannot be trusted. Moves the lease to
+    /// Parked with SurfaceCorruption and StopHeartbeats effects; repair is
+    /// operator-directed.
     pub fn takeover_failed(&mut self) -> Result<(), DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify {
             return Err(DriverError::AdmissionRefused(

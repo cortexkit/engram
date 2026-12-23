@@ -13,11 +13,11 @@
 //!
 //! Tables (one namespace, `engram`):
 //! - `dedup_map_meta` / `dedup_map_chunks` — sealed, chunked digest→object cache.
-//! - `restore_journal` — the §9 restore-transaction rows: one row per
+//! - `restore_journal` — the restore-transaction rows: one row per
 //!   (restore_id, entry_id) carrying the durable state machine
-//!   (PREPARED → INSTALLED → VALIDATED_OFFLINE → SEEDED → COMMITTED |
-//!   ROLLED_BACK).
-//! - `lease_state` — the §16.2 durable lease-state row per session
+//!   (Prepared, Installing, Installed, ValidatedOffline, Committed, RolledBack;
+//!   see `RESTORE_CONTRACT.md` "Restore install and recovery").
+//! - `lease_state` — the durable lease-state row per session
 //!   (state, classification, token hash and acquire ID, persisted before network calls).
 //! - `rotation_wal` — non-secret retry data for a signed key change; no backup keys or codes.
 //! - `generation_seq_watermark` — the durable high-water mark reserved before
@@ -1758,7 +1758,7 @@ pub enum SessionRecordAppend {
     },
 }
 
-/// The ten §16.2 lease states as stored. Conversions are total in both
+/// The ten durable lease states as stored. Conversions are total in both
 /// directions so a bad row is unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseState {
@@ -1853,7 +1853,7 @@ impl LeaseLossCause {
     }
 }
 
-/// A durable lease row (§16.2 / gate-4 S3).
+/// A durable lease row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseRow {
     pub session_ref: [u8; 16],
@@ -2084,7 +2084,7 @@ impl DescriptorRejectionStatus {
     }
 }
 
-/// A restore-journal row (§9).
+/// A restore-journal row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreRow {
     pub restore_id: [u8; 16],
@@ -2942,7 +2942,7 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    // ---- generations (§6 device chain, local ledger) --------------------
+    // ---- generations (local ledger) -----------------------------------
 
     /// Reserve the next signed generation identity and snapshot its parent in
     /// one writer-fenced transaction. Use the last reconciled cloud head, not an
@@ -3094,7 +3094,7 @@ impl EngramStore {
             .collect()
     }
 
-    /// This device's §12.4 journal-chain cursor: (next_seq,
+    /// This device's journal-chain cursor: (next_seq,
     /// prev_record_object_id). Zeros before the first record.
     pub fn journal_cursor(&self) -> Result<(u64, [u8; 16]), EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
@@ -4030,7 +4030,7 @@ impl EngramStore {
         Ok(())
     }
 
-    // ---- dedup map (§5.3) ----------------------------------------------
+    // ---- dedup map ----------------------------------------------------
 
     /// Replace the chunked dedup map atomically.
     ///
@@ -4134,7 +4134,7 @@ impl EngramStore {
         Ok(Some((object_id, chunks, body_digest)))
     }
 
-    // ---- restore journal (§9) -------------------------------------------
+    // ---- restore journal ----------------------------------------------
 
     /// Record small progress rows, creating shared recovery metadata in the
     /// same transaction as the first state. Old runs retain their per-row
@@ -4247,8 +4247,8 @@ impl EngramStore {
         })
     }
 
-    /// Record an entry's restore state. States only advance through the
-    /// §9 machine; the caller owns ordering, the table owns durability.
+    /// Record an entry's restore state. The caller owns transition ordering;
+    /// the table owns durability.
     pub fn put_restore_state(&self, row: &RestoreRow) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
@@ -4266,7 +4266,7 @@ impl EngramStore {
     }
 
     /// All rows of a restore run — crash recovery reads this to decide
-    /// what rolls back (INSTALLED-not-COMMITTED per §9).
+    /// what rolls back (Installed but not Committed).
     pub fn restore_rows(&self, restore_id: [u8; 16]) -> Result<Vec<RestoreRow>, EngramStoreError> {
         let (mut rows, detail) = self.restore_rows_shared(restore_id)?;
         if let Some(detail) = detail {
@@ -4533,7 +4533,7 @@ impl EngramStore {
         Ok(())
     }
 
-    // ---- lease state (§16.2, gate-4 S3) ----------------------------------
+    // ---- lease state --------------------------------------------------
 
     /// Persist a lease row — called BEFORE the corresponding network
     /// call (the durability contract that makes every state resumable).

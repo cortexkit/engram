@@ -6,8 +6,8 @@
 //!
 //! Lifecycle (the canonical module handshake, same shape as every
 //! shipped sibling):
-//!   1. `--version` prints and exits BEFORE any runtime setup — the
-//!      fleet E2E provenance contract;
+//!   1. `--version` prints and exits before any runtime setup so packaging
+//!      can smoke-check the binary before placement (scripts/stage-binary.sh);
 //!   2. read `--subc <connection-file>`, HMAC-authenticate to subc;
 //!   3. send `HELLO { manifest }` registering a ManagementSurface
 //!      (`backup.status` query; `backup.run`, `backup.publish`, and
@@ -15,10 +15,10 @@
 //!   4. serve channel-0 control (route.bind → ack, PING → PONG,
 //!      health.check) and route-channel management requests.
 //!
-//! All logic lives in engram-core; this binary is wire glue. The
-//! design doc (.cortexkit/internal-docs/designs/engram-design-v3.md, frozen) governs every op this
-//! surface will expose; ops answer honestly from real state or return
-//! typed not-implemented errors — never fabricated results.
+//! Domain logic lives in engram-core; this binary is wire glue. Public
+//! management operation schemas and refusal codes are specified in
+//! `SCHEMAS.stage2.md` and `RESTORE_CONTRACT.md`; ops answer from real
+//! state or return typed errors, never fabricated results.
 
 mod approval;
 mod archive;
@@ -527,10 +527,10 @@ where
                     joined = &mut boot_task, if !boot_finished => {
                         boot_finished = true;
                         let allow_work = boot_outcome(joined)?;
-                        // §14 scheduler: a background cadence loop sampling OS
-                        // signals and driving fleet captures. It lives exactly
-                        // as long as the module loop (aborted on exit) and
-                        // shares the run guard with manual runs.
+                        // Background capture scheduler: a cadence loop sampling OS
+                        // signals and driving fleet captures. It lives as long
+                        // as the module loop (aborted on exit) and shares the
+                        // run guard with manual runs. See ARCHITECTURE.md Capture.
                         if allow_work {
                             background_tasks.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(publication::uploaded_staging::free_disk_at_startup(Arc::clone(&state))));
@@ -1136,9 +1136,10 @@ pub(crate) fn control_flags() -> Flags {
 
 /// The module's capability manifest: a ManagementSurface exposing the
 /// backup ops. Project-scoped identity (backups are per-project catalog
-/// entries; §3 descriptors are read per project root). Storage is the
-/// module-owned SQLite the §7/§9 journals and the §5.3 dedup map live
-/// in (owns_schema: true — engram defines those tables).
+/// entries; `engram-catalog.json` descriptors are read per project root).
+/// Storage is the module-owned SQLite holding generations, publication
+/// state, the restore journal and the dedup map (owns_schema: true —
+/// engram defines those tables; see `ARCHITECTURE.md` "Crates").
 pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // Built through the builder rather than a struct literal because
     // ModuleManifest is #[non_exhaustive]: builder setters are additive, so a

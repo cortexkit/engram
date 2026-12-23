@@ -1,5 +1,5 @@
-//! Local staging pipeline (design §7, CAPTURING → STAGED): capture catalog
-//! entries, seal payload objects, and commit a durable encrypted journal.
+//! Local staging pipeline (capturing to staged): capture catalog entries,
+//! seal payload objects, and commit a durable encrypted journal.
 //!
 //! Filetree and WholeDb items use content-defined chunks. PageDb contributes
 //! a map tip and indirect map/slab support. Every mechanism shares the same ciphertext-only
@@ -48,7 +48,7 @@ pub struct ChunkRef {
     #[serde(default = "default_object_type", with = "staged_object_type")]
     pub object_type: ObjectType,
     pub object_id: [u8; 16],
-    /// BLAKE3 of the complete chunk or slab plaintext (§6.0 ObjRef).
+    /// BLAKE3 of the complete chunk or slab plaintext.
     pub digest: [u8; 32],
     /// Plaintext length of the complete chunk or slab object.
     pub raw_len: u64,
@@ -355,8 +355,7 @@ pub struct FiletreeStatus {
     pub closure_objects: u64,
 }
 
-/// What cap escalation did for one PageDb capture
-/// (`CLOUD_PLANE_V2_PAGEMAP.md` §4), so its cost is visible.
+/// What cap escalation did for one PageDb capture, so its cost is visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CapEscalationStatus {
     /// Closure objects the capture was asked to fit.
@@ -554,7 +553,7 @@ impl PageDbHeadMaps for NoPublishedHead {
 impl PageDbHeadMaps for NoPublishedHead {}
 
 /// The staging journal: the would-be commit body plus enough state to
-/// resume (§7 STAGED). Serialized, then sealed under the INDEX role.
+/// resume. Serialized, then sealed under the Index role.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "JournalRead")]
 pub struct Journal {
@@ -588,9 +587,9 @@ pub struct Journal {
     /// the attempt latch, so an old journal is never presented as a measurement.
     #[serde(default)]
     pub capture_cost: CaptureCost,
-    /// Set only when every object is sealed and fsynced — the STAGED
-    /// barrier. An unset flag on resume means CAPTURING crashed:
-    /// discard and restart (§7 crash table).
+    /// Set only when every object is sealed and fsynced — the staged barrier.
+    /// An unset flag on resume means capture crashed before the barrier:
+    /// discard the directory and restart rather than trusting partial staging.
     pub complete: bool,
 }
 
@@ -2380,15 +2379,15 @@ impl Staging<'_> {
         Ok(item)
     }
 
-    /// Boot-time capture hygiene (§7): leave `restore-unit` to restore-journal
+    /// Boot-time capture hygiene: leave `restore-unit` to restore-journal
     /// recovery, which knows whether its handoff trees are still needed. For
     /// capture directories, remove `snapshot/` subdirs (a crash between WholeDb
     /// snapshot and delete-after-seal strands one) and any staging dir
-    /// whose journal is absent/incomplete (CAPTURING crashed: the §7
-    /// crash table says discard, and the discard must happen even if
-    /// no new capture ever runs). Sealed-object dirs with complete
-    /// journals are untouched (they are ciphertext: an unpublished backup, or
-    /// the index the next capture reuses). Returns the removed paths for the status log.
+    /// whose journal is absent or incomplete (capture crashed before its
+    /// staged barrier; discard even if no new capture ever runs). Sealed-object
+    /// dirs with complete journals are untouched (they are ciphertext: an
+    /// unpublished backup, or the index the next capture reuses). Returns the
+    /// removed paths for the status log.
     pub fn sweep_staging_root(
         staging_root: &Path,
         bmk: &[u8; 32],
@@ -2439,7 +2438,7 @@ impl Staging<'_> {
         removed
     }
 
-    /// Commit a STAGED journal encrypted under the INDEX role (V2).
+    /// Commit a staged journal encrypted under the Index role.
     ///
     /// The ordering is the crash contract: sync every staged object (including
     /// caller-supplied artifacts), write and sync the framed journal, then sync
@@ -3591,10 +3590,9 @@ mod sweep_tests {
         );
     }
 
-    /// The boot sweep removes exactly the §7 discard classes: stranded
-    /// plaintext snapshots and definite-incomplete staging dirs —
-    /// while complete staging and undecryptable-but-present journals
-    /// survive untouched.
+    /// The boot sweep removes exactly the discardable leftovers: stranded
+    /// plaintext snapshots and incomplete staging dirs — while complete
+    /// staging and undecryptable-but-present journals survive untouched.
     #[test]
     fn sweep_removes_only_definite_leftovers() {
         let root = tempdir("root");
@@ -3677,10 +3675,10 @@ mod sweep_tests {
         assert_eq!(removed.len(), 2);
     }
 
-    /// §11 honesty: a declared owner-export entry the walk cannot
-    /// capture is RECORDED in journal.skip_reports, never silently omitted
-    /// from a "complete" generation. The filetree sibling still
-    /// captures — the skip is per-entry, not fatal.
+    /// An owner-export entry the walk cannot capture is recorded in
+    /// journal.skip_reports, never silently omitted from a "complete"
+    /// generation. Other entries still capture — a skip is per-entry,
+    /// not fatal to the fleet.
     #[test]
     fn owner_export_entry_is_visibly_skipped_not_silently_dropped() {
         let src = tempdir("oe-src");

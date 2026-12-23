@@ -2313,12 +2313,12 @@ async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
     assert_eq!(body["code"], "cloud_plane_version_mismatch", "{body}");
 }
 
-/// RB-1 runs the export against the pre-v2 worker on purpose: it precedes the
-/// worker deploy and only reads objects. So the export must NOT be gated by the
-/// cloud-plane version preflight that refuses mutation above. The control arm
+/// Export is tested against a version-one worker on purpose: it only reads
+/// objects and precedes the worker upgrade. The export must NOT be gated by
+/// the cloud-plane version preflight that refuses mutations. The control test
 /// (`rb2_preflight_refuses_version_one_before_cloud_mutation`) proves the same
-/// worker does refuse a mutating call; this arm proves the export gets past the
-/// preflight and fails, if at all, on something later than the version.
+/// worker does refuse a mutating call; this test proves the export gets past
+/// the preflight and fails, if at all, on something later than the version.
 #[tokio::test]
 async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
     if crate::support::run_as_ckdev_test() {

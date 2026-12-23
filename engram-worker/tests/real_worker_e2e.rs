@@ -3379,15 +3379,15 @@ fn assert_equal<T: std::fmt::Debug + PartialEq>(
 }
 
 // ---------------------------------------------------------------------------
-// Reclamation scheduler trials (CLOUD_PLANE_V2_RECLAMATION.md §7.3-7.4).
+// Reclamation scheduler tests (see `ARCHITECTURE.md` "Reclamation and retention"
+// and `CLOUD_PLANE_V3.md` "Mark and sweep").
 //
 // The account Durable Object's alarm must take a generation that falls outside
 // the retention registers, and an abandoned upload, all the way to "R2 object
 // gone, row Deleted" with no client involved. The grace window
 // (`RECLAMATION_GRACE_MS`) is measured on the server clock, which the runtime
-// cannot fake, so the trials advance the
-// account's stored clock with `age_account_clock` and then let the real alarm
-// run.
+// cannot fake, so the tests advance the account's stored clock with
+// `age_account_clock` and then let the real alarm run.
 
 struct GenObject {
     id: [u8; 16],

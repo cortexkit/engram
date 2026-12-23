@@ -45,7 +45,7 @@ pub enum JwtError {
     /// No sub claim — no account identity, nothing to gate on.
     NoSubject,
     /// An attestation's purpose/tuple claim is missing, malformed, or
-    /// not 32 bytes (§2A.5a bootstrap tuple).
+    /// not 32 bytes (the bootstrap tuple claims must each be 32 bytes).
     BadBinding,
 }
 
@@ -98,7 +98,7 @@ pub struct Claims {
     pub ent: Vec<String>,
 }
 
-/// A verified engram-enable step-up attestation (§2A.5a). The bootstrap
+/// A verified engram-enable step-up attestation. The bootstrap
 /// tuple is decoded to raw bytes so callers compare against the values
 /// their op carries (locator, BLAKE3(wrapper), genesis hash) directly —
 /// no base64 re-encoding on the hot path.
@@ -116,11 +116,11 @@ pub struct Attestation {
 pub const ENGRAM_ENABLE_AUD: &str = "cortexkit-account:engram-enable";
 pub const ENGRAM_ENABLE_PURPOSE: &str = "engram-enable";
 
-/// Verify an engram-enable attestation (§2A.5a bootstrap authorization):
+/// Verify an engram-enable attestation (bootstrap authorization):
 /// full JWT verification (EdDSA, kid, exp, iss) with the audience pinned
 /// to ENGRAM_ENABLE_AUD, `purpose` = ENGRAM_ENABLE_PURPOSE, and the
 /// three bootstrap-tuple claims present and 32 bytes each. Returns the
-/// decoded tuple; the caller enforces tuple EQUALITY against the op it
+/// decoded tuple; the caller enforces tuple equality against the op it
 /// authorizes (that binding is what stops a stolen resting JWT).
 pub fn verify_attestation(
     token: &str,

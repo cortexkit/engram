@@ -1928,7 +1928,7 @@ fn snapshot_busy_retry_stops_at_capture_deadline() {
     }
 }
 
-/// §8.2: capture works while a writer holds the live DB (WAL mode
+/// Capture works while a writer holds the live DB (WAL mode
 /// readers don't block) and never touches the live -wal/-shm.
 #[test]
 fn captures_while_live_writer_holds_db() {

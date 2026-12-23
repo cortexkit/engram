@@ -1,17 +1,16 @@
-//! Backup scheduling (design §14): pure decision logic, simulated in
-//! tests (REQ-14-1). The module layer supplies real inputs (clock,
-//! power state, network class, event triggers) and executes the
-//! decisions; nothing in here does IO.
+//! Backup scheduling: pure decision logic, simulated in tests.
+//! The module layer supplies real inputs (clock, power state, network
+//! class, event triggers) and executes the decisions; nothing in here does I/O.
 //!
-//! Policy (§14, Q1 as ratified):
+//! Policy:
 //! - AC + unmetered: event triggers + daily cadence, full catalog.
 //! - Battery has the same daily cadence and event triggers: no WAL/log-tail
 //!   capture mechanism exists yet. Page and pack reuse already bound daily work;
 //!   revisit the power policy when a real increment mechanism is implemented.
-//! - HARD BOUND: no store snapshot older than 72h regardless of power —
+//! - Hard bound: no store snapshot older than 72h regardless of power —
 //!   a bounded catch-up run executes even on battery when hit.
 //! - Metered network: uploads opt-in; staging continues locally.
-//! - Staleness beyond bounds is a LOUD status (§15), never silent.
+//! - Staleness beyond bounds is a loud status, never silent.
 
 /// Inputs the module layer samples before each scheduling decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +24,7 @@ pub struct SchedulerInputs {
     pub last_full_capture_ms: u64,
     /// Last COMPLETED capture of any kind (0 = never).
     pub last_any_capture_ms: u64,
-    /// A debounced filesystem/event trigger is pending (§8.6).
+    /// A debounced filesystem/event trigger is pending.
     pub event_trigger_pending: bool,
 }
 
@@ -55,7 +54,7 @@ pub const CAPTURE_BEHIND_MS: u64 = 2 * FULL_CAPTURE_CADENCE_MS;
 /// a full day between the warning and loud failure if daily attempts fail.
 pub const HARD_BOUND_MS: u64 = 3 * FULL_CAPTURE_CADENCE_MS;
 
-/// The §14 decision function. Deterministic in its inputs.
+/// Scheduling decision function. Deterministic in its inputs.
 pub fn decide(i: &SchedulerInputs) -> Decision {
     // Future timestamps mean clock skew, not a fresh capture. Force a catch-up
     // rather than suppressing work indefinitely until the clock catches up.
@@ -74,7 +73,7 @@ pub fn decide(i: &SchedulerInputs) -> Decision {
     Decision::Idle
 }
 
-/// The upload gate (§14 metered rule) — independent of what ran.
+/// The upload gate (metered-network rule) — independent of what ran.
 pub fn upload_gate(i: &SchedulerInputs) -> UploadGate {
     if i.network_metered && !i.metered_upload_optin {
         UploadGate::StageOnly
@@ -83,7 +82,7 @@ pub fn upload_gate(i: &SchedulerInputs) -> UploadGate {
     }
 }
 
-/// Staleness classification for §15 status (LOUD beyond bounds).
+/// Staleness classification for backup status (loud beyond bounds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Staleness {
     Fresh,
@@ -117,7 +116,7 @@ pub const PUBLISH_BEHIND_MS: u64 = 2 * FULL_CAPTURE_CADENCE_MS;
 /// catch-up bound while still detecting multi-day publication outages.
 pub const PUBLISH_STALE_MS: u64 = 3 * FULL_CAPTURE_CADENCE_MS;
 
-/// Publish-side staleness for §15 status, kept distinct from capture
+/// Publish-side staleness for backup status, kept distinct from capture
 /// `Staleness` because a generation that captures and never publishes is not
 /// a backup: capture age and publish age diverge exactly when publication is
 /// broken while captures look healthy.
@@ -168,9 +167,9 @@ mod tests {
         }
     }
 
-    /// REQ-14-1: a 144h simulated timeline — AC by day, battery by
-    /// night, one long all-battery stretch — asserting the 72h hard
-    /// bound is NEVER exceeded by more than one decision interval and
+    /// 144h simulated timeline — AC by day, battery by night,
+    /// one long all-battery stretch — asserting the 72h hard bound
+    /// is never exceeded by more than one decision interval and
     /// daily captures continue throughout battery time.
     #[test]
     fn simulation_144h_hard_bound_holds() {

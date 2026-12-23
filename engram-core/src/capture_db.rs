@@ -686,7 +686,7 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
     Ok(())
 }
 
-/// `PRAGMA integrity_check` on the finished snapshot (§8.2 MUST).
+/// Run `PRAGMA integrity_check` on the finished snapshot before chunking it.
 pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| DbCaptureError::Open(format!("open snapshot for check: {e}")))?;
@@ -1928,14 +1928,13 @@ impl<'a> CaptureClosureModel<'a> {
         self.dirty + self.moved + self.tombstones
     }
 
-    /// The capture's own Base rule (`CLOUD_PLANE_V2_PAGEMAP.md` §2), which
-    /// counts dirty pages only. A capture that repacks (any rule selected a
-    /// slab, or escalation fired) also takes a Base when its changed rows
-    /// (dirty plus moved) reach half the file, the rule as the spec states it:
-    /// a Patch that rewrites most rows costs as many map objects as a Base and
-    /// keeps the whole predecessor chain in the closure as well. This matters
-    /// for any rule, because one slot can carry millions of rows: repacking
-    /// the slab that holds it moves them all.
+    /// The capture's own Base rule, which counts dirty pages only. A capture
+    /// that repacks (any rule selected a slab, or escalation fired) also
+    /// takes a Base when its changed rows (dirty plus moved) reach half the
+    /// file: a Patch that rewrites most rows costs as many map objects as a
+    /// Base and keeps the whole predecessor chain in the closure as well.
+    /// This matters for any rule, because one slot can carry millions of
+    /// rows: repacking the slab that holds it moves them all.
     ///
     /// `force_base` takes a Base below that share. The redundancy rule sets it
     /// whenever it fires. Cap escalation sets it when dropping the predecessor
@@ -2065,7 +2064,7 @@ impl<'a> CaptureClosureModel<'a> {
     }
 }
 
-/// Choose the slabs one capture repacks (`CLOUD_PLANE_V2_PAGEMAP.md` §4).
+/// Choose the slabs one capture repacks.
 ///
 /// First the `2C` rule, then the page-version age rule, then the redundancy
 /// rule (see [`plan_repack_selection_with_age`] for the last two).
@@ -4412,7 +4411,7 @@ impl Staging<'_> {
 
     /// Capture one WholeDb entry: snapshot → integrity check → chunk +
     /// seal via the normal staging path → DELETE the plaintext
-    /// snapshot (§7: delete-after-seal; the 0700 subdir is removed
+    /// snapshot (delete-after-seal; the 0700 subdir is removed
     /// before returning, success or error).
     pub fn capture_whole_db(
         &self,

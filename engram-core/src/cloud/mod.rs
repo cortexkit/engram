@@ -1,7 +1,7 @@
-//! In-memory models of the cloud plane (design §7, §12, §16).
+//! In-memory models of the cloud plane.
 //!
 //! The account and session gateways are deterministic state machines. Their
-//! shells persist prepared drains and perform network delivery; this crate
+//! callers apply the returned effects and do the network delivery; this crate
 //! contains no I/O.
 
 pub mod explore;

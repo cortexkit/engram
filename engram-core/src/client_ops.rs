@@ -1,4 +1,4 @@
-//! Client-side builders for the §2A mutating operations: each function
+//! Client-side builders for the mutating operations: each function
 //! produces the exact two-part wire body (`req_len u32 || signed_req
 //! wire || op body`) the account-DO gateway decodes. One encoding,
 //! defined once, used by both sides — the gateway tests already prove
@@ -221,7 +221,7 @@ fn build(
     assemble(&req, &op_body)
 }
 
-/// DEVICE_AUTH (§2A): body = aud_suffix_len u8 || ASCII audience suffix ||
+/// DEVICE_AUTH: body = aud_suffix_len u8 || ASCII audience suffix ||
 /// requested TTL seconds as little-endian u32. The idempotency key is caller
 /// chosen because a retry must be distinguishable from a fresh mint.
 pub fn device_auth(

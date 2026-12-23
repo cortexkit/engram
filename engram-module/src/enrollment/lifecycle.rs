@@ -530,12 +530,11 @@ impl EngramState {
         Ok(unenrolled_reply(&marker.account_id))
     }
 
-    /// `engram.quota_set` — set the account's data quota (arm-(a) bridge
-    /// primitive). Params: `{quotaBytes: <u64>}`. Sent as a device-signed
-    /// `QuotaLower` or `QuotaRaise` act under this device's worker token, so
-    /// no account JWT is needed. The gateway enforces the monotonic floor: a
-    /// lower below current `used_bytes` is refused, so this can never strand
-    /// the account over-quota.
+    /// `engram.quota_set` — set the account's data quota. Params: `{quotaBytes: <u64>}`.
+    /// Sent as a device-signed `QuotaLower` or `QuotaRaise` act under this
+    /// device's worker token, so no account JWT is needed. The gateway enforces
+    /// the monotonic floor: a lower below current `used_bytes` is refused, so
+    /// this can never strand the account over-quota. See `DESTRUCTIVE_AUTH.md`.
     pub(crate) fn quota_set(
         &self,
         params: &serde_json::Value,

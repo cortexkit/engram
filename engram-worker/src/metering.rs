@@ -4,7 +4,7 @@
 //! This module is pure: no SQL and no I/O. The pending-fact buffer lives in
 //! the account Durable Object's SQL database (`usage_rows.rs`), and the drain
 //! that sends it to the `USAGE_INGEST` service binding lives in the Durable
-//! Object (`account_do.rs`). `METERING.md` describes the whole design.
+//! Object (`account_do.rs`). `engram-worker/METERING.md` describes the whole design.
 
 use serde::{Deserialize, Serialize};
 

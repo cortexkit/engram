@@ -1,14 +1,14 @@
-//! §4.7 golden vectors — the envelope's wire bytes, pinned forever.
+//! Envelope golden vectors — the wire bytes, pinned across releases.
 //!
 //! Vectors live in tests/vectors/ as committed files. A missing file
-//! fails its test; GENERATION is a one-time explicit act (see
-//! `committed_vector`). CI runs the CHECK tests, which fail if any code
+//! fails its test; generation is a one-time explicit act (see
+//! `committed_vector`). CI runs the check tests, which fail if any code
 //! change alters derived keys, header bytes, bucket arithmetic, or
-//! gear-table derivation. A legitimate
-//! format change (fmt=2) adds NEW vector files — historic vectors are
-//! never deleted or regenerated (§18 suite 2 rule).
+//! gear-table derivation. A legitimate format change adds new vector
+//! files and a new format version; historic vectors are never deleted
+//! or regenerated to match changed code.
 //!
-//! seal() takes the nonce explicitly (callers draw it from the OS
+//! `seal()` takes the nonce explicitly (callers draw it from the OS
 //! CSPRNG; tests fix it), so every vector here is fully deterministic:
 //! the seal path is pinned end-to-end, byte-exact.
 
@@ -150,7 +150,7 @@ fn vector_bucket_table() {
     check_pinned("bucket_table.txt", &lines);
 }
 
-/// (§5.1) account-keyed gear: first 8 table entries + chunk lengths of
+/// Account-keyed gear: first 8 table entries + chunk lengths of
 /// a fixed pseudo-random 8 MiB input, pinned.
 #[test]
 fn vector_keyed_gear() {
@@ -182,9 +182,9 @@ const WRITE_MISSING_VECTORS_ENV: &str = "ENGRAM_WRITE_MISSING_GOLDEN_VECTORS";
 /// test: comparing the code under test with output it has just written
 /// would pin nothing. `current` is the implementation's output, written
 /// only in the explicit generation mode described on
-/// `WRITE_MISSING_VECTORS_ENV`.
-/// Deleting a vector file to "fix" a failure is the §18 anti-pattern —
-/// a mismatch means the wire format changed and must become fmt=2.
+/// `WRITE_MISSING_VECTORS_ENV`. Deleting a vector file to make a mismatch
+/// go away is refused by policy — a mismatch means the wire format changed
+/// and requires a new format version and new vectors.
 pub(crate) fn committed_vector(name: &str, current: &[u8]) -> Vec<u8> {
     let path = vec_dir().join(name);
     match fs::read(&path) {
@@ -227,8 +227,8 @@ fn vector_entry_pseudonym() {
     check_pinned("entry_pseudonym.txt", &lines);
 }
 
-/// Commit encoding (design §6), pinned byte-exact — the design makes
-/// canonical byte-identical re-encode a golden-vector requirement. Covers: header encoding with parents/anchors,
+/// Commit encoding pinned byte-exact so canonical re-encoding stays
+/// byte-identical. Covers: header encoding with parents/anchors,
 /// body encoding with every DataRef/ItemKind variant incl. tombstone +
 /// slice, entries_hash, state_root, commit_hash, and the signature
 /// (Ed25519 is deterministic — same key, same digest, same sig bytes).
@@ -436,10 +436,10 @@ fn recorded_signatures_accept_strict_verification() {
     assert_eq!(token_count, 8);
 }
 
-/// Control-chain golden vector (§6.6): a valid chain exercising all
-/// seven record types, canonical bytes + record hashes pinned. The
-/// signature bytes are deterministic (Ed25519, fixed keys), so the
-/// whole chain pins byte-exact.
+/// Control-chain golden vector: a valid chain exercising all seven
+/// record types, canonical bytes + record hashes pinned. The signature
+/// bytes are deterministic (Ed25519, fixed keys), so the whole chain
+/// pins byte-exact.
 #[test]
 fn vector_control_chain() {
     use engram_core::control::*;

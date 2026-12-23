@@ -1,14 +1,13 @@
-//! Signed mutating requests (design §2A.4): THE primitive every cloud
-//! mutation rides. One canonical envelope, signed by a roster device
-//! key, verified by the account DO against the control chain.
+//! Signed mutating requests: the primitive every cloud mutation rides.
+//! One canonical envelope, signed by a roster device key, verified by the
+//! account Durable Object against the control chain.
 //!
 //! This module owns the envelope's canonical bytes, signing, and the
-//! CLIENT+VERIFIER-side checks that don't need DO state (signature,
-//! roster membership at head, generation comparison). The DO-side
-//! checks that need durable ledgers (nonce replay window, expiry
-//! against DO time, current-head freshness) are the cloud plane's:
-//! the in-memory account-DO model enforces them today, the Worker/DO
-//! port will inherit both.
+//! client- and verifier-side checks that do not need Durable Object state
+//! (signature, roster membership at head, generation comparison). The
+//! checks that need durable ledgers (nonce replay window, expiry against
+//! Durable Object time, current-head freshness) live in the cloud plane:
+//! the in-memory account model and the Worker both enforce them.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -36,11 +35,11 @@ pub enum Operation {
     AccountPurgeRequest = 13,
     RestorePin = 14,
     TokenHeadCas = 15,
-    /// Post-reseed head confirmation (§12.4 REOPEN RULE): a roster
+    /// Post-reseed head confirmation: a roster
     /// device asserts its authoritative head cell so writes can reopen
     /// only once every device has confirmed (or been overridden).
     ReseedConfirm = 16,
-    /// Recovery-authority override (§12.4 REOPEN RULE): force-confirm
+    /// Recovery-authority override: force-confirm
     /// the named lost/unreachable devices so a sole-survivor account
     /// is not dead-ended waiting on a device that will never return.
     ReseedOverride = 17,
@@ -51,15 +50,14 @@ pub enum Operation {
     SessionRootsAttest = 19,
     /// Device possession proof used to mint a short-lived worker token.
     DeviceAuth = 20,
-    /// Fleet-management quota adjustment (arm-(a) bridge primitive): set
-    /// the account's data quota to a new byte count. Roster-device-signed
-    /// (same authority class as purge), worker-token-refused at the edge.
-    /// A LOWER is refused below current `used_bytes` (monotonic floor) so
-    /// the account can never be stranded over-quota by a bad lower; a
-    /// RAISE always admits. Nonce-protected, so a replay is refused.
+    /// Fleet-management quota adjustment: set the account's data quota to
+    /// a new byte count. Roster-device-signed (same authority class as
+    /// purge), worker-token-refused at the edge. A LOWER is refused below
+    /// current `used_bytes` (monotonic floor) so the account can never be
+    /// stranded over-quota by a bad lower; a RAISE always admits.
+    /// Nonce-protected, so a replay is refused.
     QuotaAdjust = 21,
-    /// Account-wide manifest retirement claims. Q and D are phases in the
-    /// signed body; they are intentionally not separate operation values.
+    /// Account-wide manifest retirement claims; encoded under one operation value.
     ManifestRetire = 22,
     /// Rescue one quarantined manifest registry entry.
     ManifestRescue = 23,
@@ -205,8 +203,8 @@ impl Operation {
         ]
     }
 
-    /// Ops validated by a typed BOOTSTRAP predicate instead of
-    /// roster-membership-at-current-head (REQ-2A-4(b)).
+    /// Ops validated by a typed bootstrap predicate instead of
+    /// roster-membership-at-current-head (GenesisCreate and DoReseed).
     pub fn is_bootstrap(self) -> bool {
         matches!(self, Self::GenesisCreate | Self::DoReseed)
     }
@@ -229,8 +227,7 @@ pub struct SignedReq {
     pub sig: [u8; 64],
 }
 
-/// Canonical envelope bytes — everything the signature covers, §2A.4
-/// field order exactly.
+/// Canonical envelope bytes — everything the signature covers, in fixed field order.
 #[allow(clippy::too_many_arguments)]
 fn encode(
     account_id: &[u8; 16],
@@ -377,7 +374,7 @@ pub enum ReqError {
     /// head (STALE_CONTROL_HEAD) — closes the revocation race.
     StaleControlHead,
     /// Envelope generation differs from the verifier's current generation
-    /// (STALE_GENERATION, REQ-2A-7b).
+    /// (STALE_GENERATION).
     StaleGeneration,
     /// Body bytes don't hash to body_digest.
     BodyMismatch,
@@ -446,10 +443,9 @@ pub fn verify_req(
         if !roster.devices.contains_key(&req.signer_pubkey) {
             return Err(ReqError::UnauthorizedSigner);
         }
-        // EQUALITY, not >= (Oracle B3): accepting a FUTURE generation
-        // would let an envelope forged/replayed against a not-yet-
-        // reseeded state pass the fence a reseed depends on. The
-        // generation is a fence, not a floor.
+        // EQUALITY, not >=: accepting a FUTURE generation would let an
+        // envelope forged/replayed against a not-yet-reseeded state pass
+        // the fence a reseed depends on. The generation is a fence, not a floor.
         if req.account_generation != current_generation {
             return Err(ReqError::StaleGeneration);
         }
@@ -545,8 +541,8 @@ mod tests {
         assert_eq!(verify_req(&req, body, &roster, 1), Ok(()));
     }
 
-    /// REQ-2A-1: JWT-only (unsigned / non-roster-signed) mutation
-    /// attempts fail on every surface — here, a non-roster key.
+    /// Non-roster-signed mutations fail: a signer key outside the roster
+    /// is refused with UnauthorizedSigner.
     #[test]
     fn non_roster_signer_fails() {
         let d = key(1);
@@ -574,7 +570,7 @@ mod tests {
         );
     }
 
-    /// REQ-2A-7b: older-generation envelopes are rejected.
+    /// Older-generation envelopes are rejected as StaleGeneration.
     #[test]
     fn stale_generation_fails() {
         let d = key(1);
@@ -650,8 +646,8 @@ mod tests {
         assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
-    /// Every closed-enum value round-trips; Q and D share ManifestRetire and
-    /// the next byte after the assigned range is rejected.
+    /// Every closed-enum value round-trips, and the next byte after the
+    /// assigned range is rejected.
     #[test]
     fn operation_enum_closed() {
         let device = key(1);
