@@ -282,10 +282,15 @@ fn unavailable(code: &str) -> Refusal {
     Refusal::new("operator_presence_unavailable", code)
 }
 
+/// The daemon refuses a longer prompt.
+const SUMMARY_LIMIT: usize = 200;
+
 pub(crate) fn summary(summary: String) -> Result<String, (String, String)> {
-    // Refuse, rather than truncate, an effect the person could not see in full.
+    // Refuse, rather than cut off, an effect the person could not see in full.
+    // Only folder paths and names may be shortened before this, visibly and in
+    // their middle: see `quoted_to_fit`.
     if summary.is_empty()
-        || summary.len() > 200
+        || summary.len() > SUMMARY_LIMIT
         || summary.trim() != summary
         || !summary.bytes().all(|b| (b' '..=b'~').contains(&b))
     {
@@ -295,6 +300,44 @@ pub(crate) fn summary(summary: String) -> Result<String, (String, String)> {
         ));
     }
     Ok(summary)
+}
+
+/// Quotes `values` for a prompt whose other words take `words` characters.
+/// Short values stay whole and the long ones share the room that is left, so
+/// that a deep folder or a non-Latin name, which takes six characters per
+/// letter, cannot make the request impossible.
+pub(crate) fn quoted_to_fit<const N: usize>(words: usize, values: [&str; N]) -> [String; N] {
+    let mut fitted = values.map(quoted);
+    let mut order: [usize; N] = std::array::from_fn(|index| index);
+    order.sort_by_key(|&index| fitted[index].len());
+    let mut left = SUMMARY_LIMIT.saturating_sub(words);
+    for (done, index) in order.into_iter().enumerate() {
+        let share = left / (N - done);
+        if fitted[index].len() > share {
+            fitted[index] = quoted_without_middle(values[index], share);
+        }
+        left = left.saturating_sub(fitted[index].len());
+    }
+    fitted
+}
+
+/// The start of a path names its disk or home folder and the end the folder
+/// itself; the person needs both, and the end more.
+fn quoted_without_middle(value: &str, limit: usize) -> String {
+    let characters = value.chars().collect::<Vec<_>>();
+    for kept in (1..characters.len().min(limit)).rev() {
+        let (start, end) = (kept / 3, characters.len() - (kept - kept / 3));
+        let shortened = characters[..start]
+            .iter()
+            .chain(&['.'; 3])
+            .chain(&characters[end..])
+            .collect::<String>();
+        let shortened = quoted(&shortened);
+        if shortened.len() <= limit {
+            return shortened;
+        }
+    }
+    quoted("...")
 }
 
 pub(crate) fn quoted(value: &str) -> String {
@@ -319,6 +362,46 @@ pub(crate) fn quoted(value: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn long_values_lose_their_middle_and_short_ones_stay_whole() {
+        let deep = format!("/Users/ada/{}/Restore here", "a folder/".repeat(40));
+        let [short, long] = quoted_to_fit(60, ["/tmp/x", &deep]);
+        assert_eq!(short, "\"/tmp/x\"");
+        assert!(long.starts_with("\"/Users/ada/"), "{long}");
+        assert!(long.contains("..."), "{long}");
+        assert!(long.ends_with("/Restore here\""), "{long}");
+        assert_eq!(60 + short.len() + long.len(), SUMMARY_LIMIT);
+
+        // Neither of two long values may take the other's room.
+        let [first, second] = quoted_to_fit(80, [&deep, &deep]);
+        assert_eq!((first.len(), second.len()), (60, 60));
+
+        // Whatever fits stays exactly as it was asked for.
+        assert_eq!(
+            quoted_to_fit(60, ["/a/b", "C:\\c"]),
+            [quoted("/a/b"), quoted("C:\\c")]
+        );
+    }
+
+    #[test]
+    fn a_non_latin_path_is_shortened_between_its_escaped_letters() {
+        let path = format!(
+            "/home/\u{438}\u{432}\u{430}\u{43d}/{}",
+            "\u{4e2d}\u{6587}".repeat(40)
+        );
+        let [fitted] = quoted_to_fit(100, [&path]);
+        assert!(fitted.len() <= 100 && fitted.len() > 90, "{fitted}");
+        assert!(fitted.starts_with("\"/home/\\u0438"), "{fitted}");
+        assert!(fitted.ends_with("\\u4e2d\\u6587\""), "{fitted}");
+        let shown: String = serde_json::from_str(&fitted).expect("no letter was cut in two");
+        assert!(shown.contains("..."), "{shown}");
+    }
+
+    #[test]
+    fn a_prompt_without_room_still_quotes_something() {
+        assert_eq!(quoted_to_fit(200, ["/a/long/path"]), ["\"...\""]);
+    }
 
     #[test]
     fn confirmation_wire_classifies_every_gated_operation() {

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{
     enrollment::recovery_seal::{CopySeal, SealPlan},
-    operator_confirm::{quoted, summary},
+    operator_confirm::{quoted, quoted_to_fit, summary},
     *,
 };
 
@@ -749,10 +749,11 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             let generation = number(params, "generationSeq")?;
             let dir = text(params, "dir")?;
             requested_generation_device(params)?;
-            format!(
-                "export generation {generation} including private account keys into {}",
-                quoted(dir)
-            )
+            let effect = |dir: &str| {
+                format!("export generation {generation} including private account keys into {dir}")
+            };
+            let [dir] = quoted_to_fit(effect("").len(), [dir]);
+            effect(&dir)
         }
         GENERATION_RETIREMENT_BACKFILL_OP => {
             let generation = number(params, "deviceSeq")?;
@@ -863,13 +864,22 @@ pub(crate) fn project_files_summary(
     let generation = request
         .generation
         .map_or_else(|| "latest".into(), |rank| rank.to_string());
-    let source = quoted(request.source_path());
-    let target = quoted(&request.target_root.to_string_lossy());
-    let asked = peer.map_or_else(String::new, |name| format!("; asked from {}", quoted(name)));
-    summary(format!(
-        "Bring files from {} {source} ({generation}) into {target}; keep local edits{asked}",
-        &computer[..8]
-    ))
+    let effect = |source: &str, target: &str, name: &str| {
+        let asked = peer.map_or_else(String::new, |_| format!("; asked from {name}"));
+        format!(
+            "Bring files from {} {source} ({generation}) into {target}; keep local edits{asked}",
+            &computer[..8]
+        )
+    };
+    let [source, target, name] = quoted_to_fit(
+        effect("", "", "").len(),
+        [
+            request.source_path(),
+            &request.target_root.to_string_lossy(),
+            peer.unwrap_or(""),
+        ],
+    );
+    summary(effect(&source, &target, &name))
 }
 
 fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Refusal> {
@@ -1259,6 +1269,34 @@ mod tests {
     }
 
     #[test]
+    fn deep_project_folders_and_a_long_app_name_still_fit_the_bring_prompt() {
+        let base = if cfg!(windows) {
+            "C:/Users/ada"
+        } else {
+            "/Users/ada"
+        };
+        let deep = "Work/clients/a customer with a long name/".repeat(4);
+        let params = json!({
+            "projectId": "p",
+            "from": {"computer": "ab".repeat(16), "path": format!("/home/bob/{deep}shop")},
+            "targetRoot": format!("{base}/{deep}shop"),
+        });
+        let request = crate::project_files::Request::parse(&params).unwrap();
+        let phone = "\u{130}smet\u{2019}s MacBook Pro in the office";
+        for peer in [None, Some(phone)] {
+            let effect = project_files_summary(&request, &params, peer).unwrap();
+            assert!(
+                effect.starts_with("Bring files from abababab \"/home/bob/"),
+                "{effect}"
+            );
+            assert!(effect.contains(&format!("into \"{base}/")), "{effect}");
+            assert_eq!(effect.matches("/shop\"").count(), 2, "{effect}");
+            assert!(effect.contains("; keep local edits"), "{effect}");
+            assert_eq!(effect.contains("; asked from "), peer.is_some(), "{effect}");
+        }
+    }
+
+    #[test]
     fn effect_summaries_name_targets_values_and_backup_expiry_without_injection() {
         let state = EngramState::default();
         assert!(describe(
@@ -1292,12 +1330,16 @@ mod tests {
             .unwrap()
             .unwrap()
             .contains("4096 bytes"));
-        assert!(describe(
+        let deep = format!("/Volumes/Backup/{}/exports", "a folder/".repeat(40));
+        let effect = describe(
             &state,
             EXPORT_GENERATION_OP,
-            &json!({"generationSeq":1,"dir":"x".repeat(201)})
+            &json!({"generationSeq":1,"dir":deep}),
         )
-        .is_err());
+        .unwrap()
+        .expect("a deep folder must not make an export impossible");
+        assert!(effect.contains("\"/Volumes/Backup/"), "{effect}");
+        assert!(effect.ends_with("/exports\""), "{effect}");
         let code = engram_core::wrapper::generate_code(&[8; 16]);
         assert!(!describe(
             &state,
