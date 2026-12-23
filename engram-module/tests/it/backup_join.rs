@@ -323,8 +323,19 @@ fn backup_join_publishes_a_second_computers_first_backup_on_the_real_local_worke
                 let expected_card = waiting["setup"]["confirmByMs"].clone();
                 let (mut joined, joined_route) = peer_route(&a.connection_file_path, "computer").await.unwrap();
                 let id = cards.lock().unwrap().pending.as_ref().unwrap()["binding"]["request"].clone();
-                let (ty, persisted) = call(&mut joined, joined_route, 2, STATUS, json!({"request":id})).await;
-                assert_eq!(ty, FrameType::Response);
+                // Right after the restart the module may still answer `busy`; a
+                // joining computer keeps asking then, so this does as well.
+                let asked = Instant::now();
+                let mut corr = 2;
+                let (ty, persisted) = loop {
+                    let (ty, reply) = call(&mut joined, joined_route, corr, STATUS, json!({"request":id})).await;
+                    if ty != FrameType::Error || reply["code"] != "busy" || asked.elapsed() >= WAIT {
+                        break (ty, reply);
+                    }
+                    corr += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                assert_eq!(ty, FrameType::Response, "{persisted}");
                 assert_eq!(persisted["result"], json!({"state":"waiting_for_person", "expiresAtMs":expected_card}));
             }
             cards.lock().unwrap().answer(choice);
