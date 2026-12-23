@@ -932,6 +932,18 @@ fn expects_operator_prompt(body: &Value) -> bool {
     }
 }
 
+/// Whether a refusal only says that engram has just started: first it isn't
+/// ready for routes, then it finishes interrupted restores. A client asks
+/// again, and so does a test.
+pub(crate) fn still_starting(refusal: &Value) -> bool {
+    let message = refusal["message"].as_str().unwrap_or_default();
+    match refusal["code"].as_str() {
+        Some("module_warming") => true,
+        Some("busy") => message.starts_with("boot recovery is running"),
+        _ => false,
+    }
+}
+
 pub(crate) fn prompt_events(path: &Path) -> Vec<Value> {
     match std::fs::read_to_string(path) {
         Ok(contents) => contents

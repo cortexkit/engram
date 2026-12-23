@@ -175,9 +175,7 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
             if frame.header.ty == FrameType::Response {
                 break body["result"].clone();
             }
-            assert!(body["code"] == "busy"
-                && body["message"].as_str().is_some_and(|message| message.starts_with("boot recovery is running"))
-                && Instant::now() < deadline,
+            assert!(support::still_starting(&body) && Instant::now() < deadline,
                 "engram.enroll: {body}");
             corr += 1;
             sleep(Duration::from_millis(20)).await;

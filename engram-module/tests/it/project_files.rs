@@ -134,7 +134,7 @@ impl Daemon {
                 }
             }
             assert!(
-                body["code"] == "module_warming" && Instant::now() < deadline,
+                support::still_starting(&body) && Instant::now() < deadline,
                 "desktop route: {body}"
             );
             sleep(Duration::from_millis(20)).await;

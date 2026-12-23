@@ -531,13 +531,7 @@ async fn session_door_contract_samples_match_production_replies() {
             "consumer_identity":identity, "identity":BindIdentity::new("engram-session-samples", "session-1"),
         })).await;
         let body: Value = serde_json::from_slice(&frame.body).unwrap();
-        if (body["code"] == "module_warming"
-            || (body["code"] == "busy"
-                && body["message"]
-                    .as_str()
-                    .is_some_and(|message| message.starts_with("boot recovery is running"))))
-            && Instant::now() < deadline
-        {
+        if support::still_starting(&body) && Instant::now() < deadline {
             corr += 1;
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;

@@ -465,7 +465,7 @@ async fn open_route(
         )
         .await;
         let body: Value = serde_json::from_slice(&frame.body).unwrap();
-        if body["code"] == "module_warming" && Instant::now() < deadline {
+        if support::still_starting(&body) && Instant::now() < deadline {
             corr += 1;
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
