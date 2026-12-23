@@ -329,12 +329,20 @@ async fn transfer_params(stream: &mut TcpStream, route: Route) -> Value {
     json!({"challengeBlob":engram_core::jwt::b64url_encode(&challenge),"approveBlob":engram_core::jwt::b64url_encode(&approve)})
 }
 
-/// Whether `text` shows `path` as the prompt prints it: as a JSON string
-/// literal, so a Windows separator is doubled, and the verbatim `\\?\` form is
-/// doubled twice.
+/// Whether the prompt says that its files go into `path`. A temporary folder
+/// can be so deep that the prompt leaves out the middle of its path.
 fn shows_path(text: &str, path: &Value) -> bool {
-    let quoted = serde_json::to_string(path.as_str().unwrap()).unwrap();
-    text.contains(&quoted)
+    let path = path.as_str().unwrap();
+    let (_, rest) = text
+        .split_once(" into \"")
+        .expect("the prompt names a folder");
+    let (shown, _) = rest.split_once('"').unwrap();
+    match shown.split_once("...") {
+        None => shown == path,
+        Some((start, end)) => {
+            start.len() > 3 && end.len() > 3 && path.starts_with(start) && path.ends_with(end)
+        }
+    }
 }
 
 async fn decline_preserves_state(method: &str, kind: Setup) {
@@ -385,14 +393,11 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
             "recovery codes must not enter presence prompts"
         );
     }
-    // Paths reach the prompt through `quoted`, which writes a JSON string
-    // literal: Windows `\` separators arrive doubled, and a path over the
-    // Windows path limit keeps its `\\?\` prefix.
     match method {
         "restore.run" => {
             assert!(text.contains("magic-context/store"));
             assert!(shows_path(text, &params["targetRoot"]));
-            assert!(text.contains("backup=none"));
+            assert!(text.contains("existing files are replaced or deleted, without a copy"));
         }
         "engram.retention_set" => {
             assert!(text.contains("3 generations"));
