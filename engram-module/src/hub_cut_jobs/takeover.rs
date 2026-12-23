@@ -379,12 +379,12 @@ impl Stop {
         }
     }
 
-    fn defer(context: &str, error: impl std::fmt::Display) -> Self {
+    fn defer(step: &'static str, error: impl std::fmt::Display) -> Self {
         // Some of these steps are tried again within seconds.
         static LIMIT: crate::LogLimit = crate::LogLimit::new();
         if LIMIT.allow() {
             tracing::warn!(
-                step = context,
+                step_code = crate::logging::step_code(step),
                 error = %error,
                 "receiving a session is put off; trying again"
             );

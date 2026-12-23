@@ -883,12 +883,13 @@ impl Driver {
     }
 }
 
-fn log_upload_stop(id: [u8; 16], retrying: bool, step: &str, code: &str, cause: &str) {
+fn log_upload_stop(id: [u8; 16], retrying: bool, step: &'static str, code: &str, cause: &str) {
     let move_id = crate::hex16(&id);
+    let step_code = crate::logging::step_code(step);
     if retrying {
         tracing::warn!(
             move_id = %move_id,
-            step,
+            step_code,
             detail = cause,
             "sending sessions to another computer was interrupted; trying again"
         );
@@ -896,7 +897,7 @@ fn log_upload_stop(id: [u8; 16], retrying: bool, step: &str, code: &str, cause: 
         tracing::error!(
             move_id = %move_id,
             code,
-            step,
+            step_code,
             detail = cause,
             "sending sessions to another computer failed"
         );

@@ -40,6 +40,12 @@ pub(crate) fn crates() -> Crates {
     Crates::new().own(["ck_engram", "engram_core", "engram_store"])
 }
 
+/// The name of a step as a code, which a public report keeps. Only for names
+/// that are fixed in the source: they can't hold private data.
+pub(crate) fn step_code(name: &'static str) -> String {
+    name.replace(' ', "_")
+}
+
 /// Note that a lock was held by a task that panicked. The data behind it is
 /// still used, and the caller clears the lock's mark, so each panic logs once.
 pub(crate) fn log_recovered_lock(kind: &'static str) {

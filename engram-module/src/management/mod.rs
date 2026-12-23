@@ -1092,7 +1092,7 @@ pub(crate) async fn run_management_op(
                 format!("the task was cancelled: {join}")
             };
             tracing::error!(
-                operation = %method,
+                kind = MANAGEMENT_OPS.iter().find(|op| **op == method),
                 detail = %reason,
                 "a request stopped on an internal failure"
             );
