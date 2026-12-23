@@ -2766,7 +2766,7 @@ fn idle_wake_after_handoff_and_take_reuses_exact_head_real_worker() {
 }
 
 #[test]
-fn idle_wake_walks_slabs_once_after_each_foreign_write_real_worker() {
+fn idle_wake_reads_a_foreign_head_whole_only_until_it_is_proven_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
@@ -2846,7 +2846,18 @@ fn idle_wake_walks_slabs_once_after_each_foreign_write_real_worker() {
     };
     let newest = vec![format!("session {} checked newest state", hex16(&id))];
     // Nobody has written here, so the head still has the other computer's
-    // signature. It was read once and must not be read again at every wake.
+    // signature. The first check had to import its record and saved no proof.
+    // The second one compares everything and saves it, and from then on the
+    // history must not be read again at every wake.
+    let (lines, reads) = wake(offset + 2);
+    assert_eq!(
+        lines,
+        [format!(
+            "session {} checked whole history: missing receipt, local history differs, or local ownership changed",
+            hex16(&id)
+        )]
+    );
+    assert!(reads > 0);
     assert_eq!(wake(offset + 2), (newest.clone(), 0));
     // This computer's own next head continues that proof.
     assert_eq!(
