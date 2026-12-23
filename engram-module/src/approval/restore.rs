@@ -312,6 +312,19 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_any_length_fits_whether_named_or_counted() {
+        // Growing by one part at a time meets the limit from both sides.
+        for name in ["a", "a-longer-name"] {
+            let mut selectors = vec!["claustrum/store".to_string()];
+            for n in 0..40 {
+                selectors.push(format!("{name}{n}/store"));
+                ask(&selectors, Some("/tmp/x"));
+                ask(&selectors, None);
+            }
+        }
+    }
+
+    #[test]
     fn no_folder_is_too_deep_or_too_foreign_to_restore() {
         let deep = "Kunden/\u{4e2d}\u{6587}\u{6587}\u{4ef6} \u{30}/".repeat(30);
         let folder = format!("/Users/ada/{deep}shop");
