@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The oldest public core that accepts engram's registration. Older ones refuse
-  # its settings because of their safety-level marks. A tagged release without
-  # this value is refused; a manual run works without it.
-  ENGRAM_REQUIRES_CORE: '0.25.12'
+  # The oldest public core whose hub removes the files of a finished move when
+  # engram asks for it. With an older one they stay for seven days. A tagged
+  # release without this value is refused; a manual run works without it.
+  ENGRAM_REQUIRES_CORE: '0.25.19'
 
 jobs:
   verify:
