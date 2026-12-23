@@ -1,7 +1,7 @@
 mod fixture;
 mod jwt;
 
-pub(crate) use fixture::{Federation, HubRules};
+pub(crate) use fixture::Federation;
 
 use std::time::Duration;
 
@@ -12,16 +12,16 @@ use async_nats::jetstream::{
 
 use super::super::nats::NatsHubObjects;
 use super::{write, *};
-const PACK: &str = "commons-federation-76ed125e";
+const PACK: &str = "commons-federation-bfb0eeb5";
 
 async fn launch() -> (Federation, NatsHubObjects, Stream) {
     let federation = Federation::launch().await;
-    let stream = create_ready_stream(&federation, cuts_config(HubRules::SendersWrite)).await;
+    let stream = create_ready_stream(&federation, cuts_config()).await;
     let hub = federation.hub(SENDER).await;
     (federation, hub, stream)
 }
 
-pub(crate) fn cuts_config(rules: HubRules) -> Config {
+pub(crate) fn cuts_config() -> Config {
     let golden = crate::hub_test_vectors::json(PACK, "hub.json");
     assert_eq!(golden["domain"], "hub");
     let spec = &golden["streams"]["cuts"];
@@ -34,10 +34,7 @@ pub(crate) fn cuts_config(rules: HubRules) -> Config {
         max_age: Duration::from_secs(spec["max_age_seconds"].as_u64().unwrap()),
         discard: DiscardPolicy::New,
         storage: StorageType::File,
-        allow_rollup: match rules {
-            HubRules::Pinned => spec["allow_rollup_hdrs"].as_bool().unwrap(),
-            HubRules::SendersWrite => false,
-        },
+        allow_rollup: spec["allow_rollup_hdrs"].as_bool().unwrap(),
         allow_direct: spec["allow_direct"].as_bool().unwrap(),
         deny_delete: spec["deny_delete"].as_bool().unwrap(),
         ..Default::default()
@@ -192,11 +189,9 @@ async fn a_release_leaves_the_other_files_of_the_stream_alone() {
 
 #[tokio::test]
 async fn an_unanswered_release_waits_only_for_its_deadline() {
-    // The pinned permissions refuse the request, so no reply ever comes.
-    let federation = Federation::launch_pinned(1024 * 1024).await;
-    let stream = create_ready_stream(&federation, cuts_config(HubRules::Pinned)).await;
-    let hub = federation.hub(SENDER).await;
+    let (federation, hub, stream) = launch().await;
     write(&hub, &object(1), &[vec![1]]).await;
+    federation.drop_next_release_answer();
     let started = std::time::Instant::now();
     assert_eq!(hub.release(&object(1)).await, Err(HubError::Unavailable));
     let waited = started.elapsed();
@@ -208,13 +203,13 @@ async fn an_unanswered_release_waits_only_for_its_deadline() {
         waited < RELEASE_DEADLINE + Duration::from_secs(5),
         "{waited:?}"
     );
-    assert_eq!(message_count(&stream).await, 2);
+    assert_eq!(message_count(&stream).await, 0);
 }
 
 #[tokio::test]
 async fn stream_discard_new_is_a_typed_storage_refusal() {
     let federation = Federation::launch().await;
-    let mut cfg = cuts_config(HubRules::SendersWrite);
+    let mut cfg = cuts_config();
     cfg.max_bytes = 1024;
     create_ready_stream(&federation, cfg).await;
     let hub = federation.hub(SENDER).await;

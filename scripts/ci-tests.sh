@@ -150,7 +150,7 @@ nats_runtime_skips() {
   for skip in \
     hub_cut_jobs::tests::delayed_hub_acks_fill_but_do_not_exceed_the_upload_window \
     hub_cut_jobs::tests::real_nats::a_four_mbit_uplink_seals_a_cut_larger_than_the_ack_window \
-    hub_cut_jobs::tests::real_nats::a_move_finishes_on_the_pinned_hub_and_its_releases_wait_for_an_update \
+    hub_cut_jobs::tests::real_nats::a_move_finishes_while_nothing_on_the_hub_answers_its_releases \
     hub_cut_jobs::tests::real_nats::a_move_that_fits_gets_store_full_until_other_objects_are_removed \
     hub_cut_jobs::tests::real_nats::a_release_without_its_answer_succeeds_on_a_new_empty_hub \
     hub_cut_jobs::tests::real_nats::a_restart_in_the_middle_of_an_upload_leaves_nothing_on_the_hub \

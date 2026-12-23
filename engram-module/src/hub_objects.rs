@@ -13,6 +13,7 @@ pub(crate) mod tests;
 use std::{fmt, pin::Pin, time::Duration};
 
 use async_trait::async_trait;
+use cortexkit_bus_naming::federation::{BoxId, HubFile};
 use engram_core::{
     hub_cut::{object_id, CutIdentity, ObjectIndex, SealedKey, FRAME_WIRE_LEN},
     wire_hex,
@@ -75,6 +76,21 @@ impl ObjectRef {
             id: id.to_owned(),
         })
     }
+
+    /// The name that every module on the hub builds the same way. It gives the
+    /// subjects of the chunks, the description and the release.
+    fn hub_file(&self) -> HubFile {
+        HubFile::new(
+            machine_id(&self.sender),
+            machine_id(&self.receiver),
+            &self.id,
+        )
+        .expect("an object id has 22 characters that a file id may have")
+    }
+}
+
+fn machine_id(id: &[u8; 16]) -> BoxId {
+    BoxId::parse(&crate::hex16(id)).expect("16 bytes in lowercase hex are a machine id")
 }
 
 impl fmt::Display for ObjectRef {

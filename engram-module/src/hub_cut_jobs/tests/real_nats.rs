@@ -4,14 +4,9 @@ use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deser
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::hub_objects::{
-    tests::{
-        nats::{
-            create_ready_stream, cuts_config, message_count, object_messages, Federation, HubRules,
-        },
-        object, write, SENDER,
-    },
-    RELEASE_DEADLINE,
+use crate::hub_objects::tests::{
+    nats::{create_ready_stream, cuts_config, message_count, object_messages, Federation},
+    object, write, SENDER,
 };
 
 const B: &str = "reserved:b";
@@ -78,7 +73,7 @@ impl TakeoverAccess for NatsAccess {
 
 async fn ready() -> (Federation, Stream) {
     let federation = Federation::launch().await;
-    let stream = create_ready_stream(&federation, cuts_config(HubRules::SendersWrite)).await;
+    let stream = create_ready_stream(&federation, cuts_config()).await;
     (federation, stream)
 }
 
@@ -229,9 +224,9 @@ async fn three_frame_streams_round_trip_and_abort_and_release_empty_the_stream()
 }
 
 #[tokio::test]
-async fn a_move_finishes_on_the_pinned_hub_and_its_releases_wait_for_an_update() {
-    let mut federation = Federation::launch_pinned(1024 * 1024).await;
-    let stream = create_ready_stream(&federation, cuts_config(HubRules::Pinned)).await;
+async fn a_move_finishes_while_nothing_on_the_hub_answers_its_releases() {
+    let mut federation = Federation::launch_without_responder(1024 * 1024).await;
+    let stream = create_ready_stream(&federation, cuts_config()).await;
     let source_access = access(&federation, AUTHOR).await;
     let receiver_access = access(&federation, RECEIVER).await;
     let (_source_dir, source_descriptor, source) = setup();
@@ -278,13 +273,11 @@ async fn a_move_finishes_on_the_pinned_hub_and_its_releases_wait_for_an_update()
         }
     }
 
-    let started = std::time::Instant::now();
     let (by_source, by_receiver) = tokio::join!(
         release_objects(source_store, &source_access),
         release_objects(receiver_store, &receiver_access),
     );
     assert!(by_source.is_err() && by_receiver.is_err());
-    assert!(started.elapsed() < RELEASE_DEADLINE * 2);
     assert_eq!(source_store.hub_outstanding_delete_count().unwrap(), 4);
     assert_eq!(receiver_store.hub_outstanding_delete_count().unwrap(), 2);
     // Two files per move, each with its chunks and its description.
@@ -293,9 +286,7 @@ async fn a_move_finishes_on_the_pinned_hub_and_its_releases_wait_for_an_update()
     drop(source);
     let source_store = EngramStore::open(&source_descriptor).unwrap();
     source_store.recover_hub_source_uploads().unwrap();
-    federation.update_hub().await;
-    let source_access = access(&federation, AUTHOR).await;
-    let receiver_access = access(&federation, RECEIVER).await;
+    federation.start_responder().await;
     release_and_assert_gone(receiver_store, &receiver_access, &stream, &objects[1]).await;
     release_and_assert_gone(&source_store, &source_access, &stream, &objects.concat()).await;
     assert_eq!(message_count(&stream).await, 0);
@@ -717,7 +708,7 @@ async fn many_one_byte_streams_fit_in_a_partly_filled_hub() {
     let access = access(&federation, AUTHOR).await;
     let (other, other_hub) = (object(1), federation.hub(SENDER).await);
     write(&other_hub, &other, &[vec![2; FRAME_WIRE_LEN]]).await;
-    let mut config = cuts_config(HubRules::SendersWrite);
+    let mut config = cuts_config();
     config.max_bytes = stream.info().await.unwrap().state.bytes as i64 + 1024 * 1024;
     federation.admin.update_stream(config).await.unwrap();
 
@@ -742,7 +733,7 @@ async fn a_move_that_fits_gets_store_full_until_other_objects_are_removed() {
     let access = access(&federation, AUTHOR).await;
     let (other, other_hub) = (object(1), federation.hub(SENDER).await);
     write(&other_hub, &other, &[vec![0; 8 * 1024]]).await;
-    let mut config = cuts_config(HubRules::SendersWrite);
+    let mut config = cuts_config();
     config.max_bytes = stream.info().await.unwrap().state.bytes as i64 + 1024;
     federation.admin.update_stream(config).await.unwrap();
 
@@ -800,7 +791,7 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
             Interrupt::DiscardNew => {
                 // Shrink the stream only after the job has checked its
                 // original limit and received its first publish ack.
-                let mut config = cuts_config(HubRules::SendersWrite);
+                let mut config = cuts_config();
                 config.max_bytes =
                     i64::try_from(stream.info().await.unwrap().state.bytes).unwrap() + 1024;
                 federation.admin.update_stream(config).await.unwrap();
@@ -874,7 +865,7 @@ async fn assert_message_size_failure(
 #[tokio::test]
 async fn hub_upload_reports_stream_message_size_limit_distinctly_from_store_full() {
     let federation = Federation::launch().await;
-    let mut config = cuts_config(HubRules::SendersWrite);
+    let mut config = cuts_config();
     config.max_message_size = 32 * 1024;
     assert_message_size_failure(&federation, config).await;
 }
@@ -882,7 +873,7 @@ async fn hub_upload_reports_stream_message_size_limit_distinctly_from_store_full
 #[tokio::test]
 async fn hub_upload_reports_client_payload_limit_distinctly_from_store_full() {
     let federation = Federation::launch_with_leaf_max_payload(32 * 1024).await;
-    assert_message_size_failure(&federation, cuts_config(HubRules::SendersWrite)).await;
+    assert_message_size_failure(&federation, cuts_config()).await;
 }
 
 #[tokio::test]
@@ -962,7 +953,7 @@ async fn engram_may_write_only_its_own_files_and_ask_only_in_its_own_name() {
     }
     assert_eq!(message_count(&stream).await, 0);
 
-    // The hub answers a release only to one of the file's two computers.
+    // Only one of a file's two computers can release it.
     let hub = federation.hub(AUTHOR).await;
     let foreign = ObjectRef::parse(&format!("{other}.{}.{id}", crate::hex16(&SENDER))).unwrap();
     assert!(matches!(

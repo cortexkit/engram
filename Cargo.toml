@@ -52,7 +52,7 @@ subc-os = "0.1.60"
 # claustrum's client on a self-claim consumer (module_secret.* methods).
 cortexkit-claustrum-client = "0.19.0"
 cortexkit-bus-client = "=0.5.1"
-cortexkit-bus-naming = "=0.5.4"
+cortexkit-bus-naming = "=0.5.30"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
 
 # The module owns its schema; cortexkit-store owns leases and migrations.

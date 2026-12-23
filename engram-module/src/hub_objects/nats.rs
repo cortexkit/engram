@@ -12,7 +12,7 @@ use async_nats::jetstream::{
     ErrorCode,
 };
 use cortexkit_bus_client::{BusClientOptions, HubClient};
-use cortexkit_bus_naming::federation::{CUTS_BUCKET, CUTS_STREAM};
+use cortexkit_bus_naming::federation::{BoxId, CUTS_STREAM};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use subc_client_rs::SubcConsumer;
@@ -162,14 +162,11 @@ impl NatsHubObjects {
     }
 
     /// The machine id the hub knows this computer's login by.
-    fn own_id(&self) -> Result<String, HubError> {
+    fn own_id(&self) -> Result<BoxId, HubError> {
         match &self.connection {
-            Connection::Hub(hub) => hub
-                .box_id()
-                .map(|id| id.as_str().to_owned())
-                .ok_or(HubError::Unavailable),
+            Connection::Hub(hub) => hub.box_id().ok_or(HubError::Unavailable),
             #[cfg(test)]
-            Connection::Direct { box_id, .. } => Ok(crate::hex16(box_id)),
+            Connection::Direct { box_id, .. } => Ok(machine_id(box_id)),
         }
     }
 }
@@ -200,14 +197,6 @@ fn map_publish(error: PublishError) -> HubError {
         _ if error.kind() == PublishErrorKind::MaxPayloadExceeded => HubError::MessageTooLarge,
         _ => HubError::Unavailable,
     }
-}
-
-fn chunk_subject(object: &ObjectRef) -> String {
-    format!("$O.{CUTS_BUCKET}.C.{object}")
-}
-
-fn meta_subject(object: &ObjectRef) -> String {
-    format!("$O.{CUTS_BUCKET}.M.{object}")
 }
 
 /// The message that follows a file's chunks. Readers ignore members they
@@ -250,7 +239,7 @@ async fn read_description(
         .get_stream_no_info(CUTS_STREAM)
         .await
         .map_err(|_| HubError::Unavailable)?
-        .get_last_raw_message_by_subject(&meta_subject(object))
+        .get_last_raw_message_by_subject(&object.hub_file().description_subject())
         .await
         .map_err(|error| match error.kind() {
             LastRawMessageErrorKind::NoMessageFound => HubError::NotFound,
@@ -298,7 +287,7 @@ impl HubObjects for NatsHubObjects {
         js.set_timeout(self.chunk_ack_timeout);
         let len = bytes.len() as u64;
         let ack = js
-            .publish(chunk_subject(&object.0), bytes.into())
+            .publish(object.0.hub_file().content_subject(), bytes.into())
             .await
             .map_err(map_publish)?;
         #[cfg(test)]
@@ -340,11 +329,14 @@ impl HubObjects for NatsHubObjects {
             size: meta.size,
         })
         .map_err(|_| HubError::VerifyFailed)?;
-        js.publish(meta_subject(&object.0), description.into())
-            .await
-            .map_err(map_publish)?
-            .await
-            .map_err(map_publish)?;
+        js.publish(
+            object.0.hub_file().description_subject(),
+            description.into(),
+        )
+        .await
+        .map_err(map_publish)?
+        .await
+        .map_err(map_publish)?;
         Ok(())
     }
 
@@ -367,7 +359,7 @@ impl HubObjects for NatsHubObjects {
         }
         let reader = ChunkReader {
             client,
-            subject: chunk_subject(object),
+            subject: object.hub_file().content_subject(),
             next_seq: 1,
             remaining_chunks: meta.chunks,
             remaining_size: meta.size,
@@ -382,9 +374,14 @@ impl HubObjects for NatsHubObjects {
 
     async fn release(&self, object: &ObjectRef) -> Result<ReleaseAnswer, HubError> {
         let (client, _) = self.snapshot()?;
-        let subject = format!("hubcuts.release.{}.{object}", self.own_id()?);
-        // The hub's message bus answers this request. If nobody does, or the
-        // server refuses the request, only the deadline ends the wait.
+        let subject = match object.hub_file().release_subject(&self.own_id()?) {
+            Ok(subject) => subject,
+            // Neither the sender nor the receiver: the hub would refuse it, too.
+            Err(error) => return Ok(ReleaseAnswer::Invalid(error.to_string())),
+        };
+        // The hub's message bus answers this request. Without any listener it
+        // fails at once. When the server doesn't permit it, or the answer gets
+        // lost, only the deadline ends the wait.
         let request = async_nats::Request::new().timeout(Some(RELEASE_DEADLINE));
         let message = client
             .send_request(subject, request)

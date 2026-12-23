@@ -11,7 +11,7 @@ use std::{
 };
 
 use async_nats::{jetstream, Client, ConnectOptions, Event};
-use cortexkit_bus_naming::federation::{hub_module_grant, module_deliver_prefix, BoxId};
+use cortexkit_bus_naming::federation::{hub_module_grant, module_deliver_prefix, BoxId, HubFile};
 use cortexkit_test_support::ScratchDir;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -25,64 +25,31 @@ use crate::hub_objects::nats::NatsHubObjects;
 
 const VERSION: &str = "nats-server: v2.15.3";
 
-/// What the hub permits engram's login, and how it keeps the shared stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HubRules {
-    /// The permissions and the stream configuration in the JSON files under
-    /// `tests/vectors`, which every CortexKit module shares.
-    Pinned,
-    /// The same, changed by `senders_write_and_the_hub_deletes` and without
-    /// rollup headers.
-    SendersWrite,
-}
-
-/// A computer writes only files it sends and asks the hub to remove files. The
-/// shared JSON files don't contain these permissions yet; drop this override
-/// when they do.
-fn senders_write_and_the_hub_deletes(publish: &[String], box_id: &str) -> Vec<String> {
-    let replaced = ["$O.cuts.>", "$JS.hub.API.STREAM.PURGE.OBJ_cuts"];
-    for subject in replaced {
-        assert!(publish.iter().any(|allowed| allowed == subject));
-    }
-    publish
-        .iter()
-        .filter(|subject| !replaced.contains(&subject.as_str()))
-        .cloned()
-        .chain([
-            format!("$O.cuts.C.{box_id}.>"),
-            format!("$O.cuts.M.{box_id}.>"),
-            format!("hubcuts.release.{box_id}.>"),
-        ])
-        .collect()
-}
-
 pub(crate) struct Federation {
     leaf: Option<Server>,
     _hub: Server,
     executable: OsString,
     leaf_config: String,
     operator: Operator,
-    rules: HubRules,
     leaf_addr: String,
     responder: Option<Responder>,
     pub(crate) admin: jetstream::Context,
 }
 
 impl Federation {
-    /// A hub that answers release requests and applies `SendersWrite`.
+    /// A hub that answers release requests.
     pub(crate) async fn launch() -> Self {
         Self::launch_with_leaf_max_payload(1024 * 1024).await
     }
 
     pub(crate) async fn launch_with_leaf_max_payload(max_payload: usize) -> Self {
-        let mut federation = Self::launch_pinned(max_payload).await;
-        federation.rules = HubRules::SendersWrite;
+        let mut federation = Self::launch_without_responder(max_payload).await;
         federation.start_responder().await;
         federation
     }
 
-    /// A hub with the pinned permissions, where nothing answers a release.
-    pub(crate) async fn launch_pinned(max_payload: usize) -> Self {
+    /// A hub where nothing answers a release until `start_responder`.
+    pub(crate) async fn launch_without_responder(max_payload: usize) -> Self {
         engram_module::install_tls_provider();
         let executable =
             std::env::var_os("ENGRAM_NATS_SERVER").unwrap_or_else(|| "nats-server".into());
@@ -147,7 +114,6 @@ impl Federation {
             executable,
             leaf_config,
             operator,
-            rules: HubRules::Pinned,
             leaf_addr: String::new(),
             responder: None,
             admin: jetstream::with_domain(admin, "hub"),
@@ -166,19 +132,7 @@ impl Federation {
         }
     }
 
-    /// Switch the running hub from the pinned rules to `SendersWrite`. Logins
-    /// made from now on get the new permissions.
-    pub(crate) async fn update_hub(&mut self) {
-        assert_eq!(self.rules, HubRules::Pinned);
-        self.rules = HubRules::SendersWrite;
-        self.admin
-            .update_stream(super::cuts_config(self.rules))
-            .await
-            .unwrap();
-        self.start_responder().await;
-    }
-
-    async fn start_responder(&mut self) {
+    pub(crate) async fn start_responder(&mut self) {
         let client = self.admin.client();
         let requests = client.subscribe("hubcuts.release.>").await.unwrap();
         client.flush().await.unwrap();
@@ -266,14 +220,8 @@ impl Federation {
                 .map(|deny| &deny.subject)
                 .collect::<Vec<_>>()
         };
-        let publish = match self.rules {
-            HubRules::Pinned => grant.publish.clone(),
-            HubRules::SendersWrite => {
-                senders_write_and_the_hub_deletes(&grant.publish, box_id.as_str())
-            }
-        };
         self.operator.user(json!({
-            "pub": {"allow": publish, "deny": denies_for("publish")},
+            "pub": {"allow": grant.publish, "deny": denies_for("publish")},
             "sub": {"allow": grant.subscribe, "deny": denies_for("subscribe")},
         }))
     }
@@ -353,10 +301,12 @@ async fn answer_releases(
     drop_next_answer: Arc<AtomicBool>,
 ) {
     while let Some(request) = requests.next().await {
-        let answer = match released_file(&request.subject) {
-            None => json!({"error":{"code":"invalid_release","message":"not a release"}}),
-            Some(file) if remove(&admin, &file).await => json!({"released":true}),
-            Some(_) => json!({"error":{"code":"release_failed","message":"not removed"}}),
+        let answer = match HubFile::parse_release(&request.subject) {
+            Err(error) => {
+                json!({"error":{"code":"invalid_release","message":error.to_string()}})
+            }
+            Ok((file, _)) if remove(&admin, &file).await => json!({"released":true}),
+            Ok(_) => json!({"error":{"code":"release_failed","message":"not removed"}}),
         };
         let valid = answer["error"]["code"] != "invalid_release";
         if valid && drop_next_answer.swap(false, Ordering::Relaxed) {
@@ -369,29 +319,10 @@ async fn answer_releases(
     }
 }
 
-/// `<sender>.<receiver>.<id>` when one of the two asks for it.
-fn released_file(subject: &str) -> Option<String> {
-    let ["hubcuts", "release", releaser, sender, receiver, id] =
-        subject.split('.').collect::<Vec<_>>()[..]
-    else {
-        return None;
-    };
-    let valid = [sender, receiver]
-        .map(BoxId::parse)
-        .iter()
-        .all(Result::is_ok)
-        && (16..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        && [sender, receiver].contains(&releaser);
-    valid.then(|| format!("{sender}.{receiver}.{id}"))
-}
-
-async fn remove(admin: &jetstream::Context, file: &str) -> bool {
+async fn remove(admin: &jetstream::Context, file: &HubFile) -> bool {
     let stream = admin.get_stream_no_info("OBJ_cuts").await.unwrap();
-    for kind in ["C", "M"] {
-        let purge = stream.purge().filter(format!("$O.cuts.{kind}.{file}"));
+    for subject in [file.content_subject(), file.description_subject()] {
+        let purge = stream.purge().filter(subject);
         if !matches!(purge.await, Ok(purged) if purged.success) {
             return false;
         }

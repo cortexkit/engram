@@ -15,13 +15,13 @@ pub(super) const A: &str = "reserved:a";
 #[tokio::test]
 async fn delayed_hub_acks_fill_but_do_not_exceed_the_upload_window() {
     use crate::hub_objects::tests::{
-        nats::{create_ready_stream, cuts_config, Federation, HubRules},
+        nats::{create_ready_stream, cuts_config, Federation},
         object, SENDER,
     };
     use futures_util::StreamExt;
 
     let federation = Federation::launch().await;
-    let _stream = create_ready_stream(&federation, cuts_config(HubRules::SendersWrite)).await;
+    let _stream = create_ready_stream(&federation, cuts_config()).await;
     let hub = federation.hub(SENDER).await;
     let object = object(1);
     let probe = hub.delay_chunk_acks();
