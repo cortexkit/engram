@@ -692,9 +692,19 @@ container can have at most 16 reserving cuts. The source verifies the retained
 WAL bytes while sealing and reserves the containers locally. Before reading
 those bytes, it uses the local stream index to check that the encrypted streams
 and manifest can fit in the provisioned 4 GiB hub store, with room for the chunk
-messages and object metadata. It uploads encrypted objects to the hub in the
+messages and object descriptions. It uploads encrypted objects to the hub in the
 background, without uploading the local WAL to the cloud or folding it into a
 cloud backup.
+
+An object on the hub belongs to one sender and one receiver. Its chunks are
+messages under `$O.cuts.C.<sender>.<receiver>.<id>`, and one description,
+`{"chunks":…,"sha256":"<64 hex>","size":…}`, follows them under
+`$O.cuts.M.<sender>.<receiver>.<id>`. Both box IDs are 32 lowercase hex
+digits. Both computers compute the 22-character `id` from the cut ID, the
+sealed key and the object's index, so it is in no request or reply. Every
+upload attempt seals a new key and therefore writes under new names. Only the
+sender writes an object, and only the hub removes it: a computer releases it
+with a request to `hubcuts.release.<own box ID>.<sender>.<receiver>.<id>`.
 Items are canonicalized by `(sessionRef, stream)`; submission order does not
 affect the seal identity. An identical seal returns saved progress;
 changing its items or receiver under the same ID refuses `id_reused`.
@@ -798,14 +808,18 @@ receiver accept and before release. For an abandoned move it instead calls
 succeeds, release refuses `cut_handoff_required` without lifting the fence
 or dropping the reservation. The handoff job can continue after release;
 the source can still release an unsealed cut as `aborted`.
-Release durably queues hub object deletes. Unenroll, purge and backup wipe
-leave hub cuts, their latches, transfer jobs and outstanding deletes intact.
+Release durably queues a release request to the hub for each object of the cut.
+Both computers send theirs; the second one for the same object succeeds as well.
+Unenroll, purge and backup wipe leave hub cuts, their latches, transfer jobs and outstanding releases intact.
 Hub `cut.abort` also replies `{outcome, reservationDropped: true}` on success:
 `aborted`, or `failed` when cleaning up a failed source upload. Old hub
-rows remain available for replay, but only cuts with pending uploads or deletes
+rows remain available for replay, but only cuts with pending uploads or releases
 are selected by those background
-loops. Deletes remain queued after an abort reply and across restart. Failed
-delete passes back off from one second to five minutes, resetting on success.
+loops. Releases remain queued after an abort reply and across restart until the
+hub answers. A pass that gets no answer backs off from one second to five
+minutes, resetting on success. No cut method waits for the hub's answer, so a
+move also completes on a hub that doesn't answer releases yet. The hub removes
+any object seven days after it was written, released or not.
 
 After retiring an agent whose moved data is still waiting for a module on this
 computer, Agents and Projects can use [`cut.discard_waiting`](#participant-door) without
@@ -993,7 +1007,7 @@ can include its original code as `detail.vaultCode`.
 | --- | --- | --- | --- | --- |
 | Source upload | `cut_range_not_local` | Stop | The frozen range is unavailable from both the WAL and eligible cloud history. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_digest_mismatch` | Stop | A source record disagrees with the verified index for the frozen range. | Call `cut.abort`; do not reseal. |
-| Source upload | `cut_store_full` | Retry | The cut fits in the hub store by itself but the store does not have enough free space now. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `cut_store_full` | Retry | The cut fits in the hub store by itself but the store does not have enough free space now. If files of the cut's own earlier attempt are still on the hub, the upload waits about a minute for them before it fails. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_move_too_large` | Stop | The cut exceeds the live hub store's whole capacity, even if it is empty. | Call `cut.abort`; do not reseal. |
 | Source upload | `hub_message_too_large` | Stop | A hub or stream message-size limit rejected the upload. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_upload_interrupted` | Retry | A restart interrupted the upload. | Call `cut.abort`, then seal with a new cut ID. |

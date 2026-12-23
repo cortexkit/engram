@@ -1,17 +1,18 @@
-use async_nats::{
-    jetstream::{
-        object_store::GetErrorKind,
-        stream::{DirectGetErrorKind, Stream},
-    },
-    Event, ServerError,
-};
+use async_nats::{jetstream::stream::Stream, Event, ServerError};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem};
-use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::hub_objects::tests::nats::{create_ready_stream, cuts_config, Federation};
+use crate::hub_objects::{
+    tests::{
+        nats::{
+            create_ready_stream, cuts_config, message_count, object_messages, Federation, HubRules,
+        },
+        object, write, SENDER,
+    },
+    RELEASE_DEADLINE,
+};
 
 const B: &str = "reserved:b";
 
@@ -75,11 +76,14 @@ impl TakeoverAccess for NatsAccess {
     }
 }
 
-async fn ready() -> (Federation, async_nats::Client, Stream) {
+async fn ready() -> (Federation, Stream) {
     let federation = Federation::launch().await;
-    let (client, _) = federation.engram().await;
-    let stream = create_ready_stream(&federation.admin, &client, cuts_config()).await;
-    (federation, client, stream)
+    let stream = create_ready_stream(&federation, cuts_config(HubRules::SendersWrite)).await;
+    (federation, stream)
+}
+
+async fn access(federation: &Federation, box_id: [u8; 16]) -> NatsAccess {
+    NatsAccess(federation.hub(box_id).await)
 }
 
 fn command(state: &EngramState, box_id: [u8; 16], method: &str, params: &Value) -> Value {
@@ -110,48 +114,50 @@ fn three_frames(salt: usize) -> Vec<u8> {
         .collect()
 }
 
-async fn assert_chunks_gone(stream: &Stream, token: &str) {
-    assert_eq!(
-        stream
-            .direct_get_last_for_subject(format!("$O.cuts.C.{token}"))
-            .await
-            .unwrap_err()
-            .kind(),
-        DirectGetErrorKind::NotFound,
-        "chunk subject for {token} was not reclaimed",
-    );
-}
-
-async fn drain_and_assert_deleted(
+async fn release_and_assert_gone(
     store: &EngramStore,
     access: &NatsAccess,
-    federation: &Federation,
     stream: &Stream,
-    expected: &[String],
+    expected: &[ObjectRef],
 ) {
-    let deletes = store.hub_outstanding_deletes().unwrap();
-    assert_eq!(
-        deletes.iter().map(|d| &d.name).collect::<Vec<_>>(),
-        expected.iter().collect::<Vec<_>>(),
-    );
-    delete_objects(store, access).await.unwrap();
-    assert!(store.hub_outstanding_deletes().unwrap().is_empty());
-    let stock = federation.admin.get_object_store("cuts").await.unwrap();
-    for delete in deletes {
-        assert_chunks_gone(stream, &delete.chunk_token).await;
-        assert_eq!(
-            stock.get(&delete.name).await.unwrap_err().kind(),
-            GetErrorKind::NotFound
-        );
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let names = |objects: &[ObjectRef]| sorted(objects.iter().map(ToString::to_string).collect());
+    assert_eq!(names(&owed_objects(store)), names(expected));
+    release_objects(store, access).await.unwrap();
+    assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
+    for object in expected {
+        assert_eq!(object_messages(stream, object).await, [0, 0]);
     }
 }
 
+fn offer(id: [u8; 16], status: &Value) -> Value {
+    json!({
+        "cutId":crate::hex16(&id), "author":crate::hex16(&AUTHOR),
+        "manifestSha256":status["manifestSha256"], "sealedKey":status["sealedKey"],
+    })
+}
+
+async fn take_over(state: &EngramState, dir: &std::path::Path, access: &NatsAccess, offer: &Value) {
+    assert_eq!(
+        command(state, RECEIVER, "cut.takeover", offer)["takeover"],
+        "in_progress"
+    );
+    let store = state.store.as_ref().unwrap();
+    takeover::tick(state, store, access, dir, |_| Ok(u64::MAX))
+        .await
+        .unwrap();
+    let taken = command(state, RECEIVER, "cut.status", offer);
+    assert_eq!(taken["takeover"]["state"], "taken", "{taken}");
+}
+
 #[tokio::test]
-async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() {
-    let (federation, source_client, stream) = ready().await;
-    let source_access = NatsAccess(NatsHubObjects::direct(source_client));
-    let (receiver_client, _) = federation.engram().await;
-    let receiver_access = NatsAccess(NatsHubObjects::direct(receiver_client));
+async fn three_frame_streams_round_trip_and_abort_and_release_empty_the_stream() {
+    let (federation, stream) = ready().await;
+    let source_access = access(&federation, AUTHOR).await;
+    let receiver_access = access(&federation, RECEIVER).await;
     let (_source_dir, _, source) = setup();
     let (receiver_dir, _, receiver) = setup();
     let source_store = source.store.as_ref().unwrap();
@@ -161,7 +167,6 @@ async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() 
         admit_stream(&source, A, &bytes[0]),
         admit_stream(&source, B, &bytes[1]),
     ];
-    let stock = federation.admin.get_object_store("cuts").await.unwrap();
 
     for (id, abort) in [([0xb0; 16], true), ([0xb1; 16], false)] {
         assert_eq!(seal(&source, id, &items).unwrap()["state"], "pending");
@@ -171,24 +176,24 @@ async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() 
             .unwrap();
         let status = source_status(source_store, id).unwrap();
         assert_eq!(status["state"], "sealed", "{status}");
-        let prefix = crate::hex16(&id);
-        let names = ["0", "1", "manifest"].map(|suffix| format!("{prefix}/{suffix}"));
-        for name in &names[..2] {
-            let info = stock.info(name).await.unwrap();
-            assert_eq!(info.chunks, 3);
+        // What the receiver computes from the offer names what the sender wrote.
+        let objects = sealed_objects(id, &status, 2);
+        for object in &objects[..2] {
+            assert_eq!(object_messages(&stream, object).await, [3, 1]);
             assert_eq!(
-                info.size,
+                receiver_access.0.info(object).await.unwrap().size as usize,
                 2 * FRAME_WIRE_LEN + 19 + FRAME_WIRE_LEN - FRAME_PLAIN_LEN
             );
         }
-        let lookup = json!({"cutId":prefix});
+        assert_eq!(object_messages(&stream, &objects[2]).await, [1, 1]);
+        let lookup = json!({"cutId":crate::hex16(&id)});
         if abort {
             assert_eq!(
                 command(&source, AUTHOR, "cut.abort", &lookup)["outcome"],
                 "aborted"
             );
-            drain_and_assert_deleted(source_store, &source_access, &federation, &stream, &names)
-                .await;
+            release_and_assert_gone(source_store, &source_access, &stream, &objects).await;
+            assert_eq!(message_count(&stream).await, 0);
             continue;
         }
 
@@ -196,25 +201,8 @@ async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() 
             command(&source, AUTHOR, "cut.handoff", &lookup)["state"],
             "released"
         );
-        let offer = json!({
-            "cutId":prefix, "author":crate::hex16(&AUTHOR),
-            "manifestSha256":status["manifestSha256"], "sealedKey":status["sealedKey"],
-        });
-        assert_eq!(
-            command(&receiver, RECEIVER, "cut.takeover", &offer)["takeover"],
-            "in_progress"
-        );
-        takeover::tick(
-            &receiver,
-            receiver_store,
-            &receiver_access,
-            &receiver_dir.0,
-            |_| Ok(u64::MAX),
-        )
-        .await
-        .unwrap();
-        let taken = command(&receiver, RECEIVER, "cut.status", &lookup);
-        assert_eq!(taken["takeover"]["state"], "taken", "{taken}");
+        let offer = offer(id, &status);
+        take_over(&receiver, &receiver_dir.0, &receiver_access, &offer).await;
         for (item, expected) in items.iter().zip(&bytes) {
             for (frame, expected) in expected.chunks(FRAME_PLAIN_LEN).enumerate() {
                 let from = frame * FRAME_PLAIN_LEN;
@@ -229,20 +217,141 @@ async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() 
             command(&receiver, RECEIVER, "cut.release", &lookup)["outcome"],
             "published"
         );
-        drain_and_assert_deleted(
-            receiver_store,
-            &receiver_access,
-            &federation,
-            &stream,
-            &names,
-        )
-        .await;
+        release_and_assert_gone(receiver_store, &receiver_access, &stream, &objects).await;
+        assert_eq!(message_count(&stream).await, 0);
         assert_eq!(
             command(&source, AUTHOR, "cut.release", &lookup)["outcome"],
             "published"
         );
-        drain_and_assert_deleted(source_store, &source_access, &federation, &stream, &names).await;
+        // The receiver was first. The source's releases succeed as well.
+        release_and_assert_gone(source_store, &source_access, &stream, &objects).await;
     }
+}
+
+#[tokio::test]
+async fn a_move_finishes_on_the_pinned_hub_and_its_releases_wait_for_an_update() {
+    let mut federation = Federation::launch_pinned(1024 * 1024).await;
+    let stream = create_ready_stream(&federation, cuts_config(HubRules::Pinned)).await;
+    let source_access = access(&federation, AUTHOR).await;
+    let receiver_access = access(&federation, RECEIVER).await;
+    let (_source_dir, source_descriptor, source) = setup();
+    let (receiver_dir, _, receiver) = setup();
+    let source_store = source.store.as_ref().unwrap();
+    let receiver_store = receiver.store.as_ref().unwrap();
+    let bytes = three_frames(7);
+    let items = [admit_stream(&source, A, &bytes)];
+
+    // An aborted move first: its files stay, and the next one still goes.
+    let aborted = [0xb0; 16];
+    let moved = [0xb1; 16];
+    let mut objects = Vec::new();
+    for id in [aborted, moved] {
+        seal(&source, id, &items).unwrap();
+        Driver::default()
+            .uploads(source_store, &source_access, &source.hub_cuts)
+            .await
+            .unwrap();
+        let status = source_status(source_store, id).unwrap();
+        assert_eq!(status["state"], "sealed", "{status}");
+        objects.push(sealed_objects(id, &status, 1));
+        let lookup = json!({"cutId":crate::hex16(&id)});
+        if id == aborted {
+            assert_eq!(
+                command(&source, AUTHOR, "cut.abort", &lookup)["outcome"],
+                "aborted"
+            );
+            continue;
+        }
+        let offer = offer(id, &status);
+        take_over(&receiver, &receiver_dir.0, &receiver_access, &offer).await;
+        assert_eq!(
+            read(&receiver, id, A, 0, FRAME_PLAIN_LEN)["bytes"],
+            crate::hex_bytes(&bytes[..FRAME_PLAIN_LEN])
+        );
+        command(&source, AUTHOR, "cut.handoff", &lookup);
+        command(&receiver, RECEIVER, "cut.accept", &lookup);
+        for (state, box_id) in [(&receiver, RECEIVER), (&source, AUTHOR)] {
+            assert_eq!(
+                command(state, box_id, "cut.release", &lookup)["outcome"],
+                "published"
+            );
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let (by_source, by_receiver) = tokio::join!(
+        release_objects(source_store, &source_access),
+        release_objects(receiver_store, &receiver_access),
+    );
+    assert!(by_source.is_err() && by_receiver.is_err());
+    assert!(started.elapsed() < RELEASE_DEADLINE * 2);
+    assert_eq!(source_store.hub_outstanding_delete_count().unwrap(), 4);
+    assert_eq!(receiver_store.hub_outstanding_delete_count().unwrap(), 2);
+    // Two files per move, each with its chunks and its description.
+    assert_eq!(message_count(&stream).await, 2 * (3 + 1 + 1 + 1));
+
+    drop(source);
+    let source_store = EngramStore::open(&source_descriptor).unwrap();
+    source_store.recover_hub_source_uploads().unwrap();
+    federation.update_hub().await;
+    let source_access = access(&federation, AUTHOR).await;
+    let receiver_access = access(&federation, RECEIVER).await;
+    release_and_assert_gone(receiver_store, &receiver_access, &stream, &objects[1]).await;
+    release_and_assert_gone(&source_store, &source_access, &stream, &objects.concat()).await;
+    assert_eq!(message_count(&stream).await, 0);
+}
+
+#[tokio::test]
+async fn a_restart_in_the_middle_of_an_upload_leaves_nothing_on_the_hub() {
+    let (federation, stream) = ready().await;
+    let access = access(&federation, AUTHOR).await;
+    let (_dir, descriptor, source) = setup();
+    let store = source.store.as_ref().unwrap();
+    let items = [admit_stream(&source, A, &three_frames(81))];
+    seal(&source, ID, &items).unwrap();
+
+    let paused = access.0.pause_after_chunk_ack();
+    let mut driver = Driver::default();
+    let mut pass = Box::pin(driver.tick(store, &access));
+    let (interrupted, _resume) = tokio::select! {
+        paused = paused => paused.unwrap(),
+        result = &mut pass => panic!("the upload did not pause: {result:?}"),
+    };
+    assert_eq!(object_messages(&stream, &interrupted).await, [1, 0]);
+    drop(pass);
+    drop(source);
+
+    let source = EngramState {
+        store: Some(EngramStore::open(&descriptor).unwrap()),
+        ..Default::default()
+    };
+    let store = source.store.as_ref().unwrap();
+    store.recover_hub_source_uploads().unwrap();
+    assert_eq!(source_status(store, ID).unwrap()["state"], "failed");
+    // The next attempt doesn't wait until the first one's file is gone.
+    let next = [5; 16];
+    seal(&source, next, &items).unwrap();
+    Driver::default()
+        .uploads(store, &access, &source.hub_cuts)
+        .await
+        .unwrap();
+    let status = source_status(store, next).unwrap();
+    assert_eq!(status["state"], "sealed", "{status}");
+    let objects = sealed_objects(next, &status, 1);
+    assert!(!objects.contains(&interrupted));
+
+    release_and_assert_gone(store, &access, &stream, &[interrupted]).await;
+    assert_eq!(object_messages(&stream, &objects[0]).await, [3, 1]);
+    call_abort(&source, next);
+    release_and_assert_gone(store, &access, &stream, &objects).await;
+    assert_eq!(message_count(&stream).await, 0);
+}
+
+fn call_abort(state: &EngramState, id: [u8; 16]) {
+    assert_eq!(
+        lifecycle::call(state, "cut.abort", id).unwrap()["outcome"],
+        "aborted"
+    );
 }
 
 #[test]
@@ -294,9 +403,10 @@ fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() 
         .enable_all()
         .build()
         .unwrap();
-    let (federation, access) = runtime.block_on(async {
-        let (federation, client, _) = ready().await;
-        (federation, NatsAccess(NatsHubObjects::direct(client)))
+    let (federation, access, _stream) = runtime.block_on(async {
+        let (federation, stream) = ready().await;
+        let access = access(&federation, AUTHOR).await;
+        (federation, access, stream)
     });
     let mut driver = Driver {
         source_state: Some(Arc::clone(&source)),
@@ -310,13 +420,18 @@ fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() 
     assert!(proxy.take_requests().iter().any(|request| request.refused));
     assert_eq!(source_status(store, ID).unwrap()["state"], "pending");
     assert!(
-        !store.hub_source_upload_ready(ID).unwrap(),
-        "old tokens must be cleaned before retrying"
+        store.hub_source_owes_releases(ID).unwrap(),
+        "the interrupted attempt's files must be released"
     );
+    let interrupted = owed_objects(store);
     proxy.set_refusal(None);
     runtime.block_on(driver.tick(store, &access)).unwrap();
+    assert!(!store.hub_source_owes_releases(ID).unwrap());
     let status = source_status(store, ID).unwrap();
     assert_eq!(status["state"], "sealed", "{status}");
+    for object in sealed_objects(ID, &status, 1) {
+        assert!(!interrupted.contains(&object));
+    }
     let page = read(&source, ID, A, 17, FRAME_PLAIN_LEN);
     assert_eq!(
         page["bytes"],
@@ -352,25 +467,11 @@ fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() 
         .unwrap();
     drop(index);
 
-    let offer = json!({"cutId":crate::hex16(&ID),"author":crate::hex16(&AUTHOR),"manifestSha256":status["manifestSha256"],"sealedKey":status["sealedKey"]});
     let (receiver_dir, _, receiver) = setup();
-    let receiver_store = receiver.store.as_ref().unwrap();
-    assert_eq!(
-        command(&receiver, RECEIVER, "cut.takeover", &offer)["takeover"],
-        "in_progress"
-    );
     runtime.block_on(async {
-        let (client, _) = federation.engram().await;
-        let receiver_access = NatsAccess(NatsHubObjects::direct(client));
-        takeover::tick(
-            &receiver,
-            receiver_store,
-            &receiver_access,
-            &receiver_dir.0,
-            |_| Ok(u64::MAX),
-        )
-        .await
-        .unwrap();
+        let receiver_access = NatsAccess(federation.hub(RECEIVER).await);
+        let offer = offer(ID, &status);
+        take_over(&receiver, &receiver_dir.0, &receiver_access, &offer).await;
     });
     for (page, expected) in bytes.chunks(FRAME_PLAIN_LEN).enumerate() {
         let reply = read(&receiver, ID, A, page * FRAME_PLAIN_LEN, expected.len());
@@ -429,10 +530,16 @@ fn received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_
         .enable_all()
         .build()
         .unwrap();
-    let (_federation, access) = runtime.block_on(async {
-        let (federation, client, _) = ready().await;
-        (federation, NatsAccess(NatsHubObjects::direct(client)))
+    let (_federation, author_access, receiver_access) = runtime.block_on(async {
+        let (federation, _) = ready().await;
+        let author_access = access(&federation, AUTHOR).await;
+        let receiver_access = access(&federation, RECEIVER).await;
+        (federation, author_access, receiver_access)
     });
+    let access_of = |box_id| match box_id {
+        AUTHOR => &author_access,
+        _ => &receiver_access,
+    };
     let transfer = |from: (&Arc<EngramState>, [u8; 16]),
                     to: (&Arc<EngramState>, [u8; 16], &std::path::Path),
                     id,
@@ -453,7 +560,9 @@ fn received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_
             source_state: Some(Arc::clone(source)),
             ..Driver::default()
         };
-        runtime.block_on(driver.tick(store, &access)).unwrap();
+        runtime
+            .block_on(driver.tick(store, access_of(author)))
+            .unwrap();
         let status = source_status(store, id).unwrap();
         assert_eq!(status["state"], "sealed", "{status}");
         let offer = json!({"cutId":crate::hex16(&id),"author":crate::hex16(&author),"manifestSha256":status["manifestSha256"],"sealedKey":status["sealedKey"]});
@@ -462,9 +571,13 @@ fn received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_
             "in_progress"
         );
         runtime
-            .block_on(takeover::tick(receiver, dest, &access, path, |_| {
-                Ok(u64::MAX)
-            }))
+            .block_on(takeover::tick(
+                receiver,
+                dest,
+                access_of(recipient),
+                path,
+                |_| Ok(u64::MAX),
+            ))
             .unwrap();
         let lookup = json!({"cutId":crate::hex16(&id)});
         let status = command(receiver, recipient, "cut.status", &lookup);
@@ -573,12 +686,13 @@ fn received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_
 
 #[tokio::test]
 async fn a_four_mbit_uplink_seals_a_cut_larger_than_the_ack_window() {
-    let (federation, _, _) = ready().await;
+    let (federation, _) = ready().await;
     // Up to MAX_PENDING_CHUNKS frames wait for acks at once, about 4 MiB.
     // At 4 Mbit/s the last of them lands roughly 8 s after the window
     // fills, which a 5 s ack deadline would report as a hub outage.
     let access = NatsAccess(NatsHubObjects::direct(
-        federation.engram_over_uplink(4_000_000).await,
+        federation.engram_over_uplink(AUTHOR, 4_000_000).await,
+        AUTHOR,
     ));
     let (_dir, _, state) = setup();
     let store = state.store.as_ref().unwrap();
@@ -599,15 +713,11 @@ fn read(state: &EngramState, id: [u8; 16], stream: &str, from: usize, limit: usi
 
 #[tokio::test]
 async fn many_one_byte_streams_fit_in_a_partly_filled_hub() {
-    let (federation, client, mut stream) = ready().await;
-    let access = NatsAccess(NatsHubObjects::direct(client));
-    let stock = federation.admin.get_object_store("cuts").await.unwrap();
-    let old_name = "e0131122223333444455556666777700/0";
-    stock
-        .put(old_name, &mut three_frames(2).as_slice())
-        .await
-        .unwrap();
-    let mut config = cuts_config();
+    let (federation, mut stream) = ready().await;
+    let access = access(&federation, AUTHOR).await;
+    let (other, other_hub) = (object(1), federation.hub(SENDER).await);
+    write(&other_hub, &other, &[vec![2; FRAME_WIRE_LEN]]).await;
+    let mut config = cuts_config(HubRules::SendersWrite);
     config.max_bytes = stream.info().await.unwrap().state.bytes as i64 + 1024 * 1024;
     federation.admin.update_stream(config).await.unwrap();
 
@@ -621,28 +731,18 @@ async fn many_one_byte_streams_fit_in_a_partly_filled_hub() {
     let status = source_status(store, ID).unwrap();
     assert_eq!(status["state"], "sealed", "{status}");
     assert_eq!(status["objectCount"], 513);
-    assert_eq!(
-        stock
-            .info(&format!("{}/511", crate::hex16(&ID)))
-            .await
-            .unwrap()
-            .size,
-        41
-    );
-    assert!(stock.info(old_name).await.is_ok());
+    let objects = sealed_objects(ID, &status, 512);
+    assert_eq!(access.0.info(&objects[511]).await.unwrap().size, 41);
+    assert!(other_hub.info(&other).await.is_ok());
 }
 
 #[tokio::test]
 async fn a_move_that_fits_gets_store_full_until_other_objects_are_removed() {
-    let (federation, client, mut stream) = ready().await;
-    let access = NatsAccess(NatsHubObjects::direct(client));
-    let stock = federation.admin.get_object_store("cuts").await.unwrap();
-    let other_name = "e0131122223333444455556666777700/0";
-    stock
-        .put(other_name, &mut [0_u8; 8 * 1024].as_slice())
-        .await
-        .unwrap();
-    let mut config = cuts_config();
+    let (federation, mut stream) = ready().await;
+    let access = access(&federation, AUTHOR).await;
+    let (other, other_hub) = (object(1), federation.hub(SENDER).await);
+    write(&other_hub, &other, &[vec![0; 8 * 1024]]).await;
+    let mut config = cuts_config(HubRules::SendersWrite);
     config.max_bytes = stream.info().await.unwrap().state.bytes as i64 + 1024;
     federation.admin.update_stream(config).await.unwrap();
 
@@ -658,7 +758,7 @@ async fn a_move_that_fits_gets_store_full_until_other_objects_are_removed() {
     assert_eq!(status["failure"]["code"], "cut_store_full", "{status}");
 
     abort_source(&state, store, ID).unwrap();
-    stock.delete(other_name).await.unwrap();
+    assert_eq!(other_hub.release(&other).await, Ok(ReleaseAnswer::Released));
     let retry = [5; 16];
     assert_eq!(seal(&state, retry, &items).unwrap()["state"], "pending");
     driver.tick(store, &access).await.unwrap();
@@ -672,18 +772,15 @@ enum Interrupt {
 }
 
 async fn interrupted_upload(interrupt: Interrupt, code: &str) {
-    let (mut federation, client, mut stream) = ready().await;
+    let (mut federation, mut stream) = ready().await;
     // A killed leaf leaves the queued acks unanswered until their deadline;
     // the production 60 s would only slow this test down.
-    let access =
-        NatsAccess(NatsHubObjects::direct(client).with_chunk_ack_timeout(Duration::from_secs(5)));
-    let stock = federation.admin.get_object_store("cuts").await.unwrap();
-    let live_name = "e0131122223333444455556666777700/0";
-    let live_bytes = three_frames(33);
-    let live = stock
-        .put(live_name, &mut live_bytes.as_slice())
-        .await
-        .unwrap();
+    let hub = federation.hub(AUTHOR).await;
+    let access = NatsAccess(hub.with_chunk_ack_timeout(Duration::from_secs(5)));
+    let live = object(1);
+    let live_chunk = vec![33; 1000];
+    let live_hub = federation.hub(SENDER).await;
+    let live_meta = write(&live_hub, &live, std::slice::from_ref(&live_chunk)).await;
     let (_dir, _, source) = setup();
     let store = source.store.as_ref().unwrap();
     let item = admit_stream(&source, A, &three_frames(81));
@@ -693,10 +790,9 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
     let mut driver = Driver::default();
     let pass = driver.tick(store, &access);
     let interrupt_after_ack = async {
-        let (token, resume) = paused.await.unwrap();
-        assert_ne!(token.as_str(), live.nuid);
+        let (interrupted, resume) = paused.await.unwrap();
         let raw = stream
-            .get_last_raw_message_by_subject(&format!("$O.cuts.C.{}", token.as_str()))
+            .get_last_raw_message_by_subject(&format!("$O.cuts.C.{interrupted}"))
             .await
             .unwrap();
         assert_eq!(raw.payload.len(), FRAME_WIRE_LEN);
@@ -704,7 +800,7 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
             Interrupt::DiscardNew => {
                 // Shrink the stream only after the job has checked its
                 // original limit and received its first publish ack.
-                let mut config = cuts_config();
+                let mut config = cuts_config(HubRules::SendersWrite);
                 config.max_bytes =
                     i64::try_from(stream.info().await.unwrap().state.bytes).unwrap() + 1024;
                 federation.admin.update_stream(config).await.unwrap();
@@ -712,9 +808,9 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
             Interrupt::LostConnection => federation.kill_leaf(),
         }
         resume.send(()).unwrap();
-        token
+        interrupted
     };
-    let (result, token) = tokio::time::timeout(Duration::from_secs(20), async {
+    let (result, interrupted) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(pass, interrupt_after_ack)
     })
     .await
@@ -725,43 +821,34 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
     assert_eq!(status["failure"]["code"], code, "{status}");
     let accepted = match interrupt {
         // The small last frame fits after the second full frame is refused.
-        // Both belong to the same incomplete object and its recorded token.
+        // Both belong to the same incomplete object.
         Interrupt::DiscardNew => FRAME_WIRE_LEN + 19 + FRAME_WIRE_LEN - FRAME_PLAIN_LEN,
         Interrupt::LostConnection => FRAME_WIRE_LEN,
     };
     assert_eq!(status["upload"]["bytes"], accepted, "{status}");
     let deletes = store.hub_outstanding_deletes().unwrap();
     assert_eq!(deletes.len(), 1);
-    assert_eq!(deletes[0].chunk_token, token.as_str());
+    assert_eq!(deletes[0].name, interrupted.to_string());
     assert!(!deletes[0].complete);
 
     let cleanup = match interrupt {
         Interrupt::DiscardNew => access,
         Interrupt::LostConnection => {
             // The hub stayed up; only replace the dead client connection so
-            // the queued deletes run against the same JetStream data.
+            // the queued releases run against the same JetStream data.
             federation.start_leaf().await;
-            let (client, _) = federation.engram().await;
-            NatsAccess(NatsHubObjects::direct(client))
+            NatsAccess(federation.hub(AUTHOR).await)
         }
     };
-    let expected = [format!("{}/0", crate::hex16(&ID))];
-    drain_and_assert_deleted(store, &cleanup, &federation, &stream, &expected).await;
-    let after = stock.info(live_name).await.unwrap();
-    assert_eq!(after.nuid, live.nuid);
-    let mut actual = Vec::new();
-    stock
-        .get(live_name)
-        .await
-        .unwrap()
-        .read_to_end(&mut actual)
-        .await
-        .unwrap();
-    assert_eq!(actual, live_bytes);
+    release_and_assert_gone(store, &cleanup, &stream, &[interrupted]).await;
+    assert_eq!(message_count(&stream).await, 2);
+    let mut after = cleanup.0.get(&live).await.unwrap();
+    assert_eq!(after.meta, live_meta);
+    assert_eq!(after.chunks.next().await.unwrap().unwrap(), live_chunk);
 }
 
 #[tokio::test]
-async fn discard_new_after_the_first_chunk_fails_the_cut_and_reclaims_the_token() {
+async fn discard_new_after_the_first_chunk_fails_the_cut_and_releases_the_file() {
     interrupted_upload(Interrupt::DiscardNew, "cut_store_full").await;
 }
 
@@ -769,9 +856,8 @@ async fn assert_message_size_failure(
     federation: &Federation,
     config: async_nats::jetstream::stream::Config,
 ) {
-    let (client, _) = federation.engram().await;
-    create_ready_stream(&federation.admin, &client, config).await;
-    let access = NatsAccess(NatsHubObjects::direct(client));
+    create_ready_stream(federation, config).await;
+    let access = access(federation, AUTHOR).await;
     let (_dir, _, source) = setup();
     let store = source.store.as_ref().unwrap();
     let item = admit_stream(&source, A, &vec![0x41; FRAME_PLAIN_LEN]);
@@ -788,7 +874,7 @@ async fn assert_message_size_failure(
 #[tokio::test]
 async fn hub_upload_reports_stream_message_size_limit_distinctly_from_store_full() {
     let federation = Federation::launch().await;
-    let mut config = cuts_config();
+    let mut config = cuts_config(HubRules::SendersWrite);
     config.max_message_size = 32 * 1024;
     assert_message_size_failure(&federation, config).await;
 }
@@ -796,71 +882,41 @@ async fn hub_upload_reports_stream_message_size_limit_distinctly_from_store_full
 #[tokio::test]
 async fn hub_upload_reports_client_payload_limit_distinctly_from_store_full() {
     let federation = Federation::launch_with_leaf_max_payload(32 * 1024).await;
-    assert_message_size_failure(&federation, cuts_config()).await;
+    assert_message_size_failure(&federation, cuts_config(HubRules::SendersWrite)).await;
 }
 
 #[tokio::test]
-async fn losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_token() {
+async fn losing_the_leaf_after_the_first_chunk_fails_the_cut_and_releases_the_file() {
     interrupted_upload(Interrupt::LostConnection, "hub_unavailable").await;
 }
 
 #[tokio::test]
-async fn retried_hub_delete_succeeds_on_a_new_empty_hub() {
-    // A hub move points engram at a fresh, empty OBJ_cuts built by the same
-    // fixture, so the engram publish/subscribe allows and denies match hub A.
-    // A delete the old hub never confirmed must still clear on the new hub
-    // without touching neighbouring objects.
-    let (federation_a, client_a, stream_a) = ready().await;
-    let access_a = NatsAccess(NatsHubObjects::direct(client_a));
+async fn a_release_without_its_answer_succeeds_on_a_new_empty_hub() {
+    // A hub move points engram at a fresh, empty OBJ_cuts. A release that the
+    // old hub never confirmed must still clear on the new hub without touching
+    // neighbouring objects.
+    let (federation_a, stream_a) = ready().await;
+    let access_a = access(&federation_a, AUTHOR).await;
     let (_dir, _, source) = setup();
     let store = source.store.as_ref().unwrap();
     assert_eq!(seal(&source, ID, &[]).unwrap()["state"], "pending");
     Driver::default().tick(store, &access_a).await.unwrap();
-    assert_eq!(source_status(store, ID).unwrap()["state"], "sealed");
-    assert_eq!(
-        command(
-            &source,
-            AUTHOR,
-            "cut.abort",
-            &json!({"cutId": crate::hex16(&ID)})
-        )["outcome"],
-        "aborted"
-    );
-    let deletes = store.hub_outstanding_deletes().unwrap();
-    assert_eq!(deletes.len(), 1);
-    let name = deletes[0].name.clone();
-    let token = deletes[0].chunk_token.clone();
-    // Start the production delete on hub A and stop before confirmation.
-    // The tombstone lands, but the retry journal keeps the entry.
-    access_a.0.fail_next_delete_after_tombstone();
-    assert!(delete_objects(store, &access_a).await.is_err());
-    assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 1);
-    let stock_a = federation_a.admin.get_object_store("cuts").await.unwrap();
-    assert!(stock_a.info(&name).await.unwrap().deleted);
-    assert_eq!(
-        stream_a
-            .direct_get_last_for_subject(format!("$O.cuts.C.{token}"))
-            .await
-            .unwrap_err()
-            .kind(),
-        DirectGetErrorKind::NotFound,
-    );
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["state"], "sealed");
+    call_abort(&source, ID);
+    // Hub A removes the file, but its answer is lost. The row stays.
+    federation_a.drop_next_release_answer();
+    assert!(release_objects(store, &access_a).await.is_err());
+    assert_eq!(owed_objects(store), sealed_objects(ID, &status, 0));
+    assert_eq!(message_count(&stream_a).await, 0);
 
-    // Fresh hub B: the same fixture rebuilds the engram allows and denies on
-    // an empty stream. A canary object proves the retry leaves neighbours alone.
-    let (federation_b, client_b, mut stream_b) = ready().await;
-    let access_b = NatsAccess(NatsHubObjects::direct(client_b));
-    let stock_b = federation_b.admin.get_object_store("cuts").await.unwrap();
-    let live_name = "e0131122223333444455556666777700/0";
-    let live_bytes = vec![42; 64];
-    let live = stock_b
-        .put(live_name, &mut live_bytes.as_slice())
-        .await
-        .unwrap();
-    let before_bytes = stream_b.info().await.unwrap().state.bytes;
-    // The normal retry path, not a direct HubObjects delete call.
-    delete_objects(store, &access_b).await.unwrap();
-    assert!(store.hub_outstanding_deletes().unwrap().is_empty());
+    // A canary object proves that the repeated release leaves neighbours alone.
+    let (federation_b, stream_b) = ready().await;
+    let access_b = access(&federation_b, AUTHOR).await;
+    let live = object(1);
+    let live_hub = federation_b.hub(SENDER).await;
+    let live_meta = write(&live_hub, &live, &[vec![42; 64]]).await;
+    release_objects(store, &access_b).await.unwrap();
     assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
     source.refresh_hub_cut_delete_count();
     assert!(source
@@ -868,43 +924,27 @@ async fn retried_hub_delete_succeeds_on_a_new_empty_hub() {
         .2
         .get("hubCutDeletesOutstanding")
         .is_none());
-    // The missing object counts as confirmed, and only its own subjects
-    // could have been addressed. The stream byte count and the canary prove
-    // nothing else was written or reclaimed.
-    assert_eq!(
-        stock_b.get(&name).await.unwrap_err().kind(),
-        GetErrorKind::NotFound
-    );
-    assert_eq!(
-        stream_b
-            .direct_get_last_for_subject(format!("$O.cuts.C.{token}"))
-            .await
-            .unwrap_err()
-            .kind(),
-        DirectGetErrorKind::NotFound,
-    );
-    assert_eq!(stream_b.info().await.unwrap().state.bytes, before_bytes);
-    let mut actual = Vec::new();
-    stock_b
-        .get(live_name)
-        .await
-        .unwrap()
-        .read_to_end(&mut actual)
-        .await
-        .unwrap();
-    assert_eq!(actual, live_bytes);
-    assert_eq!(stock_b.info(live_name).await.unwrap().nuid, live.nuid);
+    assert_eq!(message_count(&stream_b).await, 2);
+    let mut after = live_hub.get(&live).await.unwrap();
+    assert_eq!(after.meta, live_meta);
+    assert_eq!(after.chunks.next().await.unwrap().unwrap(), vec![42; 64]);
 }
 
 #[tokio::test]
-async fn engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete() {
-    let (federation, _, _) = ready().await;
-    let (client, mut events) = federation.engram().await;
+async fn engram_may_write_only_its_own_files_and_ask_only_in_its_own_name() {
+    let (federation, stream) = ready().await;
+    let (client, mut events) = federation.engram(AUTHOR).await;
+    let (own, other) = (crate::hex16(&AUTHOR), crate::hex16(&RECEIVER));
+    let id = "x".repeat(22);
     for subject in [
-        "$O.not_cuts.C.outside",
-        "$JS.hub.API.STREAM.DELETE.OBJ_cuts",
+        "$O.not_cuts.C.outside".to_owned(),
+        format!("$O.cuts.C.{other}.{own}.{id}"),
+        format!("$O.cuts.M.{other}.{own}.{id}"),
+        format!("hubcuts.release.{other}.{other}.{own}.{id}"),
+        "$JS.hub.API.STREAM.PURGE.OBJ_cuts".to_owned(),
+        "$JS.hub.API.STREAM.DELETE.OBJ_cuts".to_owned(),
     ] {
-        client.publish(subject, "".into()).await.unwrap();
+        client.publish(subject.clone(), "".into()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(event) = events.recv().await {
                 if let Event::ServerError(ServerError::Other(error)) = event {
@@ -920,5 +960,13 @@ async fn engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete
         .await
         .unwrap_or_else(|_| panic!("server did not deny a publish to {subject}"));
     }
-    federation.admin.get_stream("OBJ_cuts").await.unwrap();
+    assert_eq!(message_count(&stream).await, 0);
+
+    // The hub answers a release only to one of the file's two computers.
+    let hub = federation.hub(AUTHOR).await;
+    let foreign = ObjectRef::parse(&format!("{other}.{}.{id}", crate::hex16(&SENDER))).unwrap();
+    assert!(matches!(
+        hub.release(&foreign).await,
+        Ok(ReleaseAnswer::Invalid(_))
+    ));
 }

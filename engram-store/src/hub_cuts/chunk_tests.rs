@@ -10,7 +10,10 @@ const LATER: [u8; 16] = [9; 16];
 const SESSION: [u8; 16] = [4; 16];
 const OTHER: [u8; 16] = [5; 16];
 const STREAM: &str = "reserved:a";
-const TOKEN: &str = "1111111111111111111111";
+const MANIFEST_FILE: &str =
+    "01010101010101010101010101010101.02020202020202020202020202020202.manifest-of-this-cut__";
+const STREAM_FILE: &str =
+    "01010101010101010101010101010101.02020202020202020202020202020202.stream-0-of-this-cut__";
 const MIB: usize = 1024 * 1024;
 const RECORDS: usize = 33;
 
@@ -73,15 +76,21 @@ impl Stream {
         before_read: impl Fn(usize, usize) -> io::Result<()>,
     ) -> Result<bool, EngramStoreError> {
         let mut pass = 0;
-        store.import_hub_takeover_stream(id, &self.item(), TOKEN, self.record_len + 64, || {
-            pass += 1;
-            Ok(Spool {
-                pass,
-                at: 0,
-                end: self.record_len * self.records.len(),
-                before_read: &before_read,
-            })
-        })
+        store.import_hub_takeover_stream(
+            id,
+            &self.item(),
+            STREAM_FILE,
+            self.record_len + 64,
+            || {
+                pass += 1;
+                Ok(Spool {
+                    pass,
+                    at: 0,
+                    end: self.record_len * self.records.len(),
+                    before_read: &before_read,
+                })
+            },
+        )
     }
 }
 
@@ -127,7 +136,9 @@ fn install(store: &EngramStore, id: [u8; 16], items: &[HubImportItem<'_>]) {
         )
         .unwrap();
     assert!(matches!(
-        store.install_hub_manifest(id, items, TOKEN).unwrap(),
+        store
+            .install_hub_manifest(id, items, MANIFEST_FILE)
+            .unwrap(),
         HubManifestInstall::Ready
     ));
 }

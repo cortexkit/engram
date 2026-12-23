@@ -720,9 +720,12 @@ pub struct HubSourceCut {
     pub handoff: BTreeMap<String, String>,
 }
 
+/// One file this computer still has to release on the hub.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HubOutstandingDelete {
     pub cut_id: [u8; 16],
+    /// `<sender>.<receiver>.<id>`, or `<cut id>/<index>` in rows that an older
+    /// version wrote. No request can release those.
     pub name: String,
     pub chunk_token: String,
     pub complete: bool,
@@ -1909,18 +1912,23 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Old metadata and chunks must be removed before reusing object names.
-    pub fn hub_source_upload_ready(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            if pending_source(conn, id)?.is_none() {
-                return Ok(false);
-            }
-            conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM session_hub_outstanding_deletes WHERE cut_id=?1)", params![id], |row| row.get(0))
-        }).map_err(Into::into)
+    /// Whether files of this cut's earlier attempts may still take up space on
+    /// the hub.
+    pub fn hub_source_owes_releases(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM session_hub_outstanding_deletes WHERE cut_id=?1)",
+                    params![id],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(Into::into)
     }
 
-    /// Start a fresh upload after clearing a partial attempt. Keep the cut
-    /// pending and its history reserved while the old tokens are reclaimed.
+    /// Queue the release of a partial attempt's files and let a new attempt
+    /// start. Keep the cut pending and its history reserved. The new attempt
+    /// writes under new names, so it does not wait for the old files to go.
     pub fn reset_hub_source_upload(
         &self,
         id: [u8; 16],
@@ -2126,13 +2134,16 @@ impl EngramStore {
         })
     }
 
-    pub fn record_hub_source_token(
+    /// Record a file, named `<sender>.<receiver>.<id>`, before its first byte
+    /// goes to the hub.
+    pub fn record_hub_source_object(
         &self,
         id: [u8; 16],
         name: &str,
-        token: &str,
     ) -> Result<bool, EngramStoreError> {
         self.with_conn_fenced(|conn| {
+            let token = hub_object_id(name)
+                .ok_or_else(|| index_error("hub upload object has an invalid name"))?;
             if pending_source(conn, id)?.is_none() {
                 return Ok(false);
             }
@@ -2580,26 +2591,29 @@ pub(crate) fn latest_receiver_stream_end(
     Ok(latest)
 }
 
-fn record_receipt(
-    conn: &rusqlite::Connection,
-    id: [u8; 16],
-    index: Option<usize>,
-    token: &str,
-) -> rusqlite::Result<()> {
-    if token.len() != 22 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(store_conflict("verify_failed"));
-    }
-    let suffix = index.map_or_else(|| "manifest".into(), |i| i.to_string());
-    let name = format!("{}/{suffix}", cut_hex(&id));
-    let changed = conn.execute(
+/// The id that ends a file's name, `<sender>.<receiver>.<id>`.
+fn hub_object_id(name: &str) -> Option<&str> {
+    let mut parts = name.split('.');
+    let (sender, receiver, id) = (parts.next()?, parts.next()?, parts.next()?);
+    let machine = |id: &str| engram_core::wire_hex::decode::<16>(id).is_some();
+    (parts.next().is_none()
+        && machine(sender)
+        && machine(receiver)
+        && id.len() == 22
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then_some(id)
+}
+
+/// Remember a downloaded file, which `cut.release` releases on the hub.
+fn record_receipt(conn: &rusqlite::Connection, id: [u8; 16], name: &str) -> rusqlite::Result<()> {
+    let token = hub_object_id(name).ok_or_else(|| store_conflict("verify_failed"))?;
+    conn.execute(
         "INSERT INTO session_hub_object_receipts(cut_id,name,chunk_token) VALUES(?1,?2,?3)
-         ON CONFLICT(cut_id,name) DO UPDATE SET chunk_token=excluded.chunk_token
-         WHERE chunk_token=excluded.chunk_token",
+         ON CONFLICT(cut_id,name) DO NOTHING",
         params![id, name, token],
     )?;
-    if changed == 0 {
-        return Err(store_conflict("verify_failed"));
-    }
     Ok(())
 }
 
@@ -3011,14 +3025,15 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Install verified items and record a receipt only for a hub download.
+    /// Install verified items. A hub download also passes the manifest file's
+    /// name, `<sender>.<receiver>.<id>`, and gets a receipt for it.
     pub fn install_hub_manifest<'a>(
         &self,
         id: [u8; 16],
         manifest: &[HubImportItem<'_>],
-        token: impl Into<Option<&'a str>>,
+        name: impl Into<Option<&'a str>>,
     ) -> Result<HubManifestInstall, EngramStoreError> {
-        let token = token.into();
+        let name = name.into();
         let items: Vec<_> = manifest
             .iter()
             .map(|i| CutItem {
@@ -3035,8 +3050,8 @@ impl EngramStore {
             }
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing takeover"))?;
             if job.manifest_verified {
-                if let Some(token) = token {
-                    record_receipt(conn, id, None, token)?;
+                if let Some(name) = name {
+                    record_receipt(conn, id, name)?;
                 }
                 return Ok(HubManifestInstall::Ready);
             }
@@ -3084,8 +3099,8 @@ impl EngramStore {
                     conn.execute(&format!("INSERT INTO {table}(cut_id,session_ref) VALUES(?1,?2)"), params![id, session])?;
                 }
             }
-            if let Some(token) = token {
-                record_receipt(conn, id, None, token)?;
+            if let Some(name) = name {
+                record_receipt(conn, id, name)?;
             }
             conn.execute("UPDATE session_hub_takeover_jobs SET manifest_verified=1,phase=CASE WHEN ?2=0 THEN 'taken' ELSE phase END WHERE cut_id=?1", params![id, sql_u64(items.len())?])?;
             Ok(HubManifestInstall::Ready)
@@ -3417,7 +3432,10 @@ mod tests {
 
     const MOVE_BACK_CUT: [u8; 16] = [9; 16];
     const MOVE_BACK_SESSION: [u8; 16] = [7; 16];
-    const MOVE_BACK_TOKEN: &str = "1111111111111111111111";
+    const MOVE_BACK_MANIFEST: &str =
+        "01010101010101010101010101010101.02020202020202020202020202020202.manifest-of-this-cut__";
+    const MOVE_BACK_STREAM: &str =
+        "01010101010101010101010101010101.02020202020202020202020202020202.stream-0-of-this-cut__";
     const MOVE_BACK_PAYLOAD: &[u8] = b"returned";
     const MOVE_BACK_RECORDS: &[(u64, u64)] = &[(2, MOVE_BACK_PAYLOAD.len() as u64)];
     const LEGACY_WAL: &[u8] = b"unframed local history";
@@ -3483,7 +3501,11 @@ mod tests {
     fn move_back_manifest_ignores_only_unframed_wal() {
         let (_dir, store, item) = move_back_fixture("manifest-move-back-wal");
         let install = || {
-            store.install_hub_manifest(MOVE_BACK_CUT, std::slice::from_ref(&item), MOVE_BACK_TOKEN)
+            store.install_hub_manifest(
+                MOVE_BACK_CUT,
+                std::slice::from_ref(&item),
+                MOVE_BACK_MANIFEST,
+            )
         };
 
         seed_move_back_wal(&store, &corrupt_move_back_record(&item));
@@ -3501,14 +3523,18 @@ mod tests {
         let (_dir, store, item) = move_back_fixture("import-move-back-wal");
         assert_eq!(
             store
-                .install_hub_manifest(MOVE_BACK_CUT, std::slice::from_ref(&item), MOVE_BACK_TOKEN)
+                .install_hub_manifest(
+                    MOVE_BACK_CUT,
+                    std::slice::from_ref(&item),
+                    MOVE_BACK_MANIFEST
+                )
                 .unwrap(),
             HubManifestInstall::Ready
         );
 
         // Seed after installing the manifest to exercise the separate import check.
         let import = || {
-            store.import_hub_takeover_stream(MOVE_BACK_CUT, &item, MOVE_BACK_TOKEN, 128, || {
+            store.import_hub_takeover_stream(MOVE_BACK_CUT, &item, MOVE_BACK_STREAM, 128, || {
                 Ok(MOVE_BACK_PAYLOAD)
             })
         };

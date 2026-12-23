@@ -1,4 +1,4 @@
-//! Runs hub uploads, takeovers, lease handoffs and object reclamation.
+//! Runs hub uploads, takeovers, lease handoffs and the release of shared files.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +20,10 @@ use engram_store::hub_cuts::HubSourceReadError;
 use engram_store::{
     CutOutcome, CutRow, CutState, EngramStore, EngramStoreError, HubFrameRange, HubSourceCut,
 };
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{
+    stream::{self, FuturesUnordered},
+    Stream, StreamExt,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::SubcConsumer;
@@ -28,15 +31,20 @@ use tokio::sync::{Notify, OnceCell};
 
 use crate::{
     hub_keys,
-    hub_objects::{nats::NatsHubObjects, ChunkToken, HubError, HubObjects, ObjectWriter},
+    hub_objects::{
+        nats::NatsHubObjects, HubError, HubObjects, ObjectRef, ObjectWriter, ReleaseAnswer,
+    },
     EngramState,
 };
 
 const STEP_UNAVAILABLE: &str = "hub_cut_step_unavailable";
+const CAPACITY_STEP: &str = "stream capacity";
 pub(crate) const MOVE_TOO_LARGE: &str = "hub_move_too_large";
 // The provisioned byte cap for the hub's OBJ_cuts object store. Upload also
 // checks the live stream config in case its limit is different.
 pub(crate) const CUTS_STORE_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// A finished move can owe one release per moved session.
+const MAX_PENDING_RELEASES: usize = 8;
 const ACTIVE_POLL: Duration = Duration::from_secs(1);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 type DoorResult<T> = Result<T, Value>;
@@ -418,9 +426,18 @@ enum UploadStop {
         step: &'static str,
         cause: String,
     },
+    /// The hub has no room, but still holds files that this cut has released.
+    /// Nothing of this attempt was written.
+    WaitsForRoom {
+        cause: String,
+    },
 }
 
 impl UploadStop {
+    fn store_full(cause: String) -> Self {
+        Self::failed("cut_store_full", CAPACITY_STEP, cause)
+    }
+
     fn failed(code: &'static str, step: &'static str, cause: impl std::fmt::Display) -> Self {
         Self::Failed {
             code,
@@ -535,16 +552,17 @@ async fn write_object(
     store: &EngramStore,
     hub: &dyn HubObjects,
     id: [u8; 16],
-    name: String,
+    object: ObjectRef,
     frames: impl Stream<Item = UploadResult<Vec<u8>>> + Send,
 ) -> UploadResult<()> {
     let journal = UploadStop::unavailable("object journal");
     let write = UploadStop::hub("object write");
     let pending = || gate(store.hub_source_upload_pending(id).map_err(&journal)?);
-    let mut writer = ObjectWriter::begin(hub, name.clone(), |name, token| {
+    let name = object.to_string();
+    let mut writer = ObjectWriter::begin(hub, object, |_| {
         gate(
             store
-                .record_hub_source_token(id, name, token.as_str())
+                .record_hub_source_object(id, &name)
                 .map_err(&journal)?,
         )
     })?;
@@ -571,8 +589,8 @@ async fn write_object(
         Ok(())
     }
     .await;
-    // Let issued publishes settle before the driver allows deletion of this
-    // token's chunks. An error stops dispatch, but later frames can still land.
+    // Let issued publishes settle before the driver allows the release of this
+    // object. An error stops dispatch, but later frames can still land.
     while let Some(ack) = writer.acknowledge_next().await {
         let recorded = record_ack(ack);
         result = result.and(recorded);
@@ -638,19 +656,23 @@ async fn upload(
         if estimate > limit {
             return Err(UploadStop::failed(
                 MOVE_TOO_LARGE,
-                "stream capacity",
+                CAPACITY_STEP,
                 format!("cut needs {estimate} bytes, capacity is {limit}"),
             ));
         }
         if info.bytes_used.saturating_add(estimate) > limit {
-            return Err(UploadStop::failed(
-                "cut_store_full",
-                "stream capacity",
-                format!(
-                    "cut needs {estimate} bytes, {} of {limit} bytes already used",
-                    info.bytes_used
-                ),
-            ));
+            let cause = format!(
+                "cut needs {estimate} bytes, {} of {limit} bytes already used",
+                info.bytes_used
+            );
+            let owes_releases = store
+                .hub_source_owes_releases(id)
+                .map_err(UploadStop::unavailable("upload journal"))?;
+            return Err(if owes_releases {
+                UploadStop::WaitsForRoom { cause }
+            } else {
+                UploadStop::store_full(cause)
+            });
         }
     }
     let generate_key = || {
@@ -666,11 +688,11 @@ async fn upload(
         .map_err(UploadStop::peer_key)?;
     let sealed = hub_cut::seal_key(&key, &identity, &peer)
         .map_err(|error| UploadStop::failed("receiver_key_unavailable", "key seal", error))?;
-    let prefix = crate::hex16(&id);
     for item in &manifest.items {
-        let sealer = FrameSealer::new(&key, &id, ObjectIndex::Stream(item.index));
+        let index = ObjectIndex::Stream(item.index);
+        let object = ObjectRef::new(&identity, &sealed, index);
+        let sealer = FrameSealer::new(&key, &id, index);
         let count = item.plain_length.div_ceil(FRAME_PLAIN_LEN as u64).max(1);
-        let name = format!("{prefix}/{}", item.index);
         let item = Arc::new(item.clone());
         let reader = Arc::new(Mutex::new(source::Reader::default()));
         let frames = stream::unfold((0, sealer), |(frame, mut sealer)| {
@@ -709,7 +731,7 @@ async fn upload(
                 Some((result, (frame + 1, sealer)))
             }
         });
-        write_object(store, hub, id, name, frames).await?;
+        write_object(store, hub, id, object, frames).await?;
     }
     let frames = hub_cut::seal_frames(&key, &id, ObjectIndex::Manifest, &plaintext)
         .map(|frame| frame.map_err(UploadStop::unavailable("manifest frame seal")));
@@ -717,7 +739,7 @@ async fn upload(
         store,
         hub,
         id,
-        format!("{prefix}/manifest"),
+        ObjectRef::new(&identity, &sealed, ObjectIndex::Manifest),
         stream::iter(frames),
     )
     .await?;
@@ -731,44 +753,62 @@ async fn upload(
 type DeleteError = Box<dyn std::error::Error + Send + Sync>;
 
 #[cfg(test)]
-async fn delete_objects(store: &EngramStore, access: &impl HubAccess) -> Result<(), DeleteError> {
-    delete_objects_observed(store, access, &mut false).await
+async fn release_objects(store: &EngramStore, access: &impl HubAccess) -> Result<(), DeleteError> {
+    release_objects_observed(store, access, &mut false).await
 }
 
-async fn delete_objects_observed(
+/// Ask the hub to remove every file this computer owes a release for. The
+/// first request without a final answer ends the pass once the requests
+/// already sent are settled, so a hub that doesn't answer costs one deadline.
+async fn release_objects_observed(
     store: &EngramStore,
     access: &impl HubAccess,
     changed: &mut bool,
 ) -> Result<(), DeleteError> {
-    let deletes = store.hub_outstanding_deletes()?;
-    if deletes.is_empty() {
+    let mut owed = Vec::new();
+    for row in store.hub_outstanding_deletes()? {
+        if let Some(object) = ObjectRef::parse(&row.name) {
+            owed.push((row, object));
+        } else {
+            // A file that an older version wrote. Its name fits no release
+            // request, and the stream's age limit removes it.
+            store.complete_hub_outstanding_delete(&row)?;
+            *changed = true;
+        }
+    }
+    if owed.is_empty() {
         return Ok(());
     }
     let hub = access.objects().await?;
-    let confirmed = |result| match result {
-        Ok(()) | Err(HubError::NotFound) => Ok(()),
-        Err(error) => Err(error),
-    };
+    let mut owed = owed.into_iter();
+    let mut pending = FuturesUnordered::new();
     let mut failure = None;
-    for delete in deletes {
-        let token = ChunkToken::parse(&delete.chunk_token)?;
-        let object = confirmed(hub.delete(&delete.name, &token).await);
-        // Metadata can be missing even when the recorded token has chunks.
-        let chunks = confirmed(hub.purge_chunks(&token).await);
-        let meta = if delete.complete {
-            Ok(())
-        } else {
-            confirmed(hub.purge_meta(&delete.name).await)
+    loop {
+        while failure.is_none() && pending.len() < MAX_PENDING_RELEASES {
+            let Some((row, object)) = owed.next() else {
+                break;
+            };
+            pending.push(async move { (row, hub.release(&object).await) });
+        }
+        let Some((row, answer)) = pending.next().await else {
+            break;
         };
-        match object.and(chunks).and(meta) {
-            Ok(()) => {
-                store.complete_hub_outstanding_delete(&delete)?;
-                *changed = true;
-            }
+        match answer {
+            Ok(ReleaseAnswer::Released) => {}
+            Ok(ReleaseAnswer::Invalid(message)) => tracing::warn!(
+                move_id = %crate::hex16(&row.cut_id),
+                code = "invalid_release",
+                detail = message,
+                "the hub did not accept a request to delete a shared copy of moved sessions; \
+                the copy goes away on its own within a week"
+            ),
             Err(error) => {
                 failure.get_or_insert(error);
+                continue;
             }
         }
+        store.complete_hub_outstanding_delete(&row)?;
+        *changed = true;
     }
     failure.map_or(Ok(()), |error| Err(error.into()))
 }
@@ -777,7 +817,8 @@ async fn delete_objects_observed(
 struct Driver {
     source_state: Option<Arc<EngramState>>,
     // If local storage refused a failure transaction, retry only that
-    // transaction. Reusing the object names would race with delayed deletes.
+    // transaction. The upload has ended, and the transaction records that
+    // together with the releases its files need.
     failures: BTreeMap<[u8; 16], (&'static str, &'static str)>,
     retrying: BTreeMap<[u8; 16], &'static str>,
     stopped: BTreeSet<[u8; 16]>,
@@ -790,7 +831,7 @@ impl Driver {
         store: &EngramStore,
         access: &impl HubAccess,
     ) -> Result<(), EngramStoreError> {
-        if let Err(error) = delete_objects(store, access).await {
+        if let Err(error) = release_objects(store, access).await {
             tracing::warn!(
                 error = %error,
                 "could not delete the shared copies of moved sessions yet; trying again"
@@ -835,12 +876,22 @@ impl Driver {
             let id = source.row.cut_id;
             {
                 let mut live = runtime.uploading.lock().unwrap();
-                if !store.hub_source_upload_ready(id)? {
+                if !store.hub_source_upload_pending(id)? {
                     continue;
                 }
                 *live = Some(id);
             }
-            let result = upload(store, access, &source, self.source_state.as_ref()).await;
+            let mut result = upload(store, access, &source, self.source_state.as_ref()).await;
+            if let Err(UploadStop::WaitsForRoom { cause }) = result {
+                let waits = runtime.upload_retries.lock().unwrap().defer_full(id);
+                result = Err(if waits {
+                    log_upload_stop(id, true, CAPACITY_STEP, "cut_store_full", &cause);
+                    self.retrying.insert(id, CAPACITY_STEP);
+                    UploadStop::WaitsForRoom { cause }
+                } else {
+                    UploadStop::store_full(cause)
+                });
+            }
             match &result {
                 Err(UploadStop::Failed { code, step, cause }) => {
                     log_upload_stop(id, false, step, code, cause);
@@ -875,6 +926,10 @@ impl Driver {
                     store.reset_hub_source_upload(id, step)?;
                     self.retrying.remove(&id);
                     runtime.delete_wake.notify_one();
+                }
+                Err(UploadStop::WaitsForRoom { .. }) => {
+                    store.reset_hub_source_upload(id, CAPACITY_STEP)?;
+                    self.retrying.remove(&id);
                 }
                 _ => {}
             }
@@ -949,7 +1004,7 @@ async fn run_deletes(state: &EngramState, store: &EngramStore) {
             objects: OnceCell::new(),
         };
         let mut changed = false;
-        let result = delete_objects_observed(store, &access, &mut changed).await;
+        let result = release_objects_observed(store, &access, &mut changed).await;
         if changed {
             state.refresh_hub_cut_delete_count();
         }

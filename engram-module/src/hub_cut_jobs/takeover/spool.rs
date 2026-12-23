@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
 use super::{FrameOpener, ObjectIndex, Result, Stop, FRAME_PLAIN_LEN, FRAME_WIRE_LEN};
-use crate::hub_objects::{ChunkToken, ImportObject};
+use crate::hub_objects::{ImportObject, ObjectRef};
 
 const FRAME_OVERHEAD: u64 = (FRAME_WIRE_LEN - FRAME_PLAIN_LEN) as u64;
 pub(crate) const DISK_MARGIN: u64 = 16 * 1024 * 1024;
@@ -88,8 +88,8 @@ impl Download {
         self.object.wire_len
     }
 
-    pub(super) fn token(&self) -> Option<ChunkToken> {
-        self.object.token.clone()
+    pub(super) fn hub_object(&self) -> Option<ObjectRef> {
+        self.object.hub_object.clone()
     }
 
     pub(super) async fn next(&mut self) -> Result<Option<(Vec<u8>, bool)>> {

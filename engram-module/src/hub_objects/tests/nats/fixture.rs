@@ -3,12 +3,17 @@ use std::{
     fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
 use async_nats::{jetstream, Client, ConnectOptions, Event};
 use cortexkit_bus_naming::federation::{hub_module_grant, module_deliver_prefix, BoxId};
 use cortexkit_test_support::ScratchDir;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,26 +21,68 @@ use tokio::{
 };
 
 use super::{jwt::Operator, PACK};
+use crate::hub_objects::nats::NatsHubObjects;
 
 const VERSION: &str = "nats-server: v2.15.3";
+
+/// What the hub permits engram's login, and how it keeps the shared stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubRules {
+    /// The permissions and the stream configuration in the JSON files under
+    /// `tests/vectors`, which every CortexKit module shares.
+    Pinned,
+    /// The same, changed by `senders_write_and_the_hub_deletes` and without
+    /// rollup headers.
+    SendersWrite,
+}
+
+/// A computer writes only files it sends and asks the hub to remove files. The
+/// shared JSON files don't contain these permissions yet; drop this override
+/// when they do.
+fn senders_write_and_the_hub_deletes(publish: &[String], box_id: &str) -> Vec<String> {
+    let replaced = ["$O.cuts.>", "$JS.hub.API.STREAM.PURGE.OBJ_cuts"];
+    for subject in replaced {
+        assert!(publish.iter().any(|allowed| allowed == subject));
+    }
+    publish
+        .iter()
+        .filter(|subject| !replaced.contains(&subject.as_str()))
+        .cloned()
+        .chain([
+            format!("$O.cuts.C.{box_id}.>"),
+            format!("$O.cuts.M.{box_id}.>"),
+            format!("hubcuts.release.{box_id}.>"),
+        ])
+        .collect()
+}
 
 pub(crate) struct Federation {
     leaf: Option<Server>,
     _hub: Server,
     executable: OsString,
     leaf_config: String,
-    engram_creds: String,
-    inbox_prefix: String,
+    operator: Operator,
+    rules: HubRules,
     leaf_addr: String,
+    responder: Option<Responder>,
     pub(crate) admin: jetstream::Context,
 }
 
 impl Federation {
+    /// A hub that answers release requests and applies `SendersWrite`.
     pub(crate) async fn launch() -> Self {
         Self::launch_with_leaf_max_payload(1024 * 1024).await
     }
 
     pub(crate) async fn launch_with_leaf_max_payload(max_payload: usize) -> Self {
+        let mut federation = Self::launch_pinned(max_payload).await;
+        federation.rules = HubRules::SendersWrite;
+        federation.start_responder().await;
+        federation
+    }
+
+    /// A hub with the pinned permissions, where nothing answers a release.
+    pub(crate) async fn launch_pinned(max_payload: usize) -> Self {
         engram_module::install_tls_provider();
         let executable =
             std::env::var_os("ENGRAM_NATS_SERVER").unwrap_or_else(|| "nats-server".into());
@@ -50,30 +97,7 @@ impl Federation {
         assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), VERSION);
 
         let operator = Operator::new();
-        let fixture = crate::hub_test_vectors::json(PACK, "hub-module-grants.json");
-        let box_id = BoxId::parse(fixture["box_id"].as_str().unwrap()).unwrap();
-        let grant = hub_module_grant(&box_id, "engram").unwrap();
-        let denies: Vec<_> = grant
-            .denies
-            .iter()
-            .map(|deny| json!({"operation": deny.operation.as_str(), "subject": deny.subject}))
-            .collect();
-        assert_eq!(
-            fixture["grants"]["engram"],
-            json!({"publish": grant.publish, "subscribe": grant.subscribe, "denies": denies})
-        );
-        let denies_for = |operation| {
-            grant
-                .denies
-                .iter()
-                .filter(|deny| deny.operation.as_str() == operation)
-                .map(|deny| &deny.subject)
-                .collect::<Vec<_>>()
-        };
-        let engram_creds = operator.user(json!({
-            "pub": {"allow": grant.publish, "deny": denies_for("publish")},
-            "sub": {"allow": grant.subscribe, "deny": denies_for("subscribe")},
-        }));
+        assert_pinned_grant();
         // A fixed file-store limit: left unset, nats-server reserves 75% of
         // free disk, and the 4 GiB cut stream then fails to create on a CI
         // runner whose disk is mostly build output ("insufficient storage
@@ -122,9 +146,10 @@ impl Federation {
             _hub: hub,
             executable,
             leaf_config,
-            engram_creds,
-            inbox_prefix: module_deliver_prefix(&box_id, "engram").unwrap(),
+            operator,
+            rules: HubRules::Pinned,
             leaf_addr: String::new(),
+            responder: None,
             admin: jetstream::with_domain(admin, "hub"),
         };
         federation.start_leaf().await;
@@ -136,6 +161,68 @@ impl Federation {
         let leaf = Server::spawn(&self.executable, &self.leaf_config).await;
         self.leaf_addr.clone_from(&leaf.addr);
         self.leaf = Some(leaf);
+        if self.responder.is_some() {
+            self.wait_for_responder().await;
+        }
+    }
+
+    /// Switch the running hub from the pinned rules to `SendersWrite`. Logins
+    /// made from now on get the new permissions.
+    pub(crate) async fn update_hub(&mut self) {
+        assert_eq!(self.rules, HubRules::Pinned);
+        self.rules = HubRules::SendersWrite;
+        self.admin
+            .update_stream(super::cuts_config(self.rules))
+            .await
+            .unwrap();
+        self.start_responder().await;
+    }
+
+    async fn start_responder(&mut self) {
+        let client = self.admin.client();
+        let requests = client.subscribe("hubcuts.release.>").await.unwrap();
+        client.flush().await.unwrap();
+        let drop_next_answer = Arc::new(AtomicBool::new(false));
+        self.responder = Some(Responder {
+            task: tokio::spawn(answer_releases(
+                self.admin.clone(),
+                requests,
+                Arc::clone(&drop_next_answer),
+            )),
+            drop_next_answer,
+        });
+        self.wait_for_responder().await;
+    }
+
+    /// Let the hub remove the next file without telling the computer that
+    /// asked.
+    pub(crate) fn drop_next_release_answer(&self) {
+        let responder = self.responder.as_ref().unwrap();
+        responder.drop_next_answer.store(true, Ordering::Relaxed);
+    }
+
+    /// The responder's interest must reach the leaf before a computer asks.
+    async fn wait_for_responder(&self) {
+        let client = ConnectOptions::with_credentials(&self.operator.user(json!({})))
+            .unwrap()
+            .connect(&self.leaf_addr)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // An unanswered probe and a malformed subject change nothing.
+            while !matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(250),
+                    client.request("hubcuts.release.probe", "".into())
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the release responder did not become reachable through the leaf");
     }
 
     pub(crate) fn kill_leaf(&mut self) {
@@ -144,24 +231,63 @@ impl Federation {
         assert!(!leaf.child.wait().unwrap().success());
     }
 
-    pub(crate) async fn engram(&self) -> (Client, mpsc::UnboundedReceiver<Event>) {
-        self.engram_at(&self.leaf_addr).await
+    pub(crate) async fn engram(
+        &self,
+        box_id: [u8; 16],
+    ) -> (Client, mpsc::UnboundedReceiver<Event>) {
+        self.engram_at(box_id, &self.leaf_addr).await
+    }
+
+    /// The product's hub connection, as this computer.
+    pub(crate) async fn hub(&self, box_id: [u8; 16]) -> NatsHubObjects {
+        NatsHubObjects::direct(self.engram(box_id).await.0, box_id)
     }
 
     /// Connect engram to the leaf through a local proxy that paces
     /// engram-to-leaf bytes at `bits_per_second`, like a slow uplink between a
     /// computer and its hub. Replies from the leaf are not limited.
-    pub(crate) async fn engram_over_uplink(&self, bits_per_second: u64) -> Client {
+    pub(crate) async fn engram_over_uplink(
+        &self,
+        box_id: [u8; 16],
+        bits_per_second: u64,
+    ) -> Client {
         let upstream = self.leaf_addr.trim_start_matches("nats://").to_owned();
         let proxy = limited_uplink(upstream, bits_per_second).await;
-        self.engram_at(&proxy).await.0
+        self.engram_at(box_id, &proxy).await.0
     }
 
-    async fn engram_at(&self, addr: &str) -> (Client, mpsc::UnboundedReceiver<Event>) {
+    fn engram_creds(&self, box_id: &BoxId) -> String {
+        let grant = hub_module_grant(box_id, "engram").unwrap();
+        let denies_for = |operation| {
+            grant
+                .denies
+                .iter()
+                .filter(|deny| deny.operation.as_str() == operation)
+                .map(|deny| &deny.subject)
+                .collect::<Vec<_>>()
+        };
+        let publish = match self.rules {
+            HubRules::Pinned => grant.publish.clone(),
+            HubRules::SendersWrite => {
+                senders_write_and_the_hub_deletes(&grant.publish, box_id.as_str())
+            }
+        };
+        self.operator.user(json!({
+            "pub": {"allow": publish, "deny": denies_for("publish")},
+            "sub": {"allow": grant.subscribe, "deny": denies_for("subscribe")},
+        }))
+    }
+
+    async fn engram_at(
+        &self,
+        box_id: [u8; 16],
+        addr: &str,
+    ) -> (Client, mpsc::UnboundedReceiver<Event>) {
+        let box_id = BoxId::parse(&crate::hex16(&box_id)).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
-        let engram = ConnectOptions::with_credentials(&self.engram_creds)
+        let engram = ConnectOptions::with_credentials(&self.engram_creds(&box_id))
             .unwrap()
-            .custom_inbox_prefix(&self.inbox_prefix)
+            .custom_inbox_prefix(module_deliver_prefix(&box_id, "engram").unwrap())
             .request_timeout(Some(Duration::from_secs(2)))
             .event_callback(move |event| {
                 let tx = tx.clone();
@@ -192,6 +318,85 @@ impl Federation {
         .expect("federation leaf did not route the granted JetStream request");
         (engram, rx)
     }
+}
+
+fn assert_pinned_grant() {
+    let fixture = crate::hub_test_vectors::json(PACK, "hub-module-grants.json");
+    let box_id = BoxId::parse(fixture["box_id"].as_str().unwrap()).unwrap();
+    let grant = hub_module_grant(&box_id, "engram").unwrap();
+    let denies: Vec<_> = grant
+        .denies
+        .iter()
+        .map(|deny| json!({"operation": deny.operation.as_str(), "subject": deny.subject}))
+        .collect();
+    assert_eq!(
+        fixture["grants"]["engram"],
+        json!({"publish": grant.publish, "subscribe": grant.subscribe, "denies": denies})
+    );
+}
+
+struct Responder {
+    task: tokio::task::JoinHandle<()>,
+    drop_next_answer: Arc<AtomicBool>,
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Stands in for the hub's message bus, which alone may remove files.
+async fn answer_releases(
+    admin: jetstream::Context,
+    mut requests: async_nats::Subscriber,
+    drop_next_answer: Arc<AtomicBool>,
+) {
+    while let Some(request) = requests.next().await {
+        let answer = match released_file(&request.subject) {
+            None => json!({"error":{"code":"invalid_release","message":"not a release"}}),
+            Some(file) if remove(&admin, &file).await => json!({"released":true}),
+            Some(_) => json!({"error":{"code":"release_failed","message":"not removed"}}),
+        };
+        let valid = answer["error"]["code"] != "invalid_release";
+        if valid && drop_next_answer.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        if let Some(reply) = request.reply {
+            let answer = answer.to_string().into();
+            let _ = admin.client().publish(reply, answer).await;
+        }
+    }
+}
+
+/// `<sender>.<receiver>.<id>` when one of the two asks for it.
+fn released_file(subject: &str) -> Option<String> {
+    let ["hubcuts", "release", releaser, sender, receiver, id] =
+        subject.split('.').collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    let valid = [sender, receiver]
+        .map(BoxId::parse)
+        .iter()
+        .all(Result::is_ok)
+        && (16..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && [sender, receiver].contains(&releaser);
+    valid.then(|| format!("{sender}.{receiver}.{id}"))
+}
+
+async fn remove(admin: &jetstream::Context, file: &str) -> bool {
+    let stream = admin.get_stream_no_info("OBJ_cuts").await.unwrap();
+    for kind in ["C", "M"] {
+        let purge = stream.purge().filter(format!("$O.cuts.{kind}.{file}"));
+        if !matches!(purge.await, Ok(purged) if purged.success) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Forward every connection to `upstream`, sleeping after each piece sent

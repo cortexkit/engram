@@ -540,9 +540,11 @@ it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 ## Agent moves
 
 Agents and Projects drives the move. Computer-to-computer moves use encrypted objects in the shared hub's
-`OBJ_cuts` bucket, whether or not either computer uses cloud backup. Engram
-freezes the source ranges from the local record index and seals the manifest
-for the named receiver. A cloud-enrolled source can read records pruned after
+`OBJ_cuts` bucket, whether or not either computer uses cloud backup. An
+object's subject names its sender and receiver. Only the sender writes it, and
+only the hub removes it, after one of the two released it or after seven days.
+Engram freezes the source ranges from the local record index and seals the
+manifest for the named receiver. A cloud-enrolled source can read records pruned after
 a confirmed fold from its cloud history, verifying them against the local
 index without writing them back to the WAL. This applies to moves, archives,
 and cut-bound `session.read` on the source. The receiver verifies and imports
@@ -561,9 +563,12 @@ Releasing a sealed hub cut that was neither handed off nor aborted refuses
 `cut_handoff_required` and keeps the source fenced; abort it first.
 A hub seal refuses containers that are already handed off or fenced by an
 incoming cut. Old hub cut rows remain the source of answers for their ids;
-the upload and delete loops select only rows with indexed outstanding work.
-Pending deletes survive restart and back off from one second to five minutes
-on failure, even after the cut has answered `aborted`.
+the upload and release loops select only rows with indexed outstanding work.
+Owed releases survive restart and back off from one second to five minutes
+while the hub does not answer, even after the cut has answered `aborted`. An
+upload that starts again uses new object names and does not wait for the
+releases of its earlier attempt, except for up to about a minute when the hub
+has no room.
 
 Archiving uses the source half of a move with a local encrypted `.ckagent`
 file instead of a hub receiver. Engram writes and verifies the file before

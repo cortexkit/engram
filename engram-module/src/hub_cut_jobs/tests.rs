@@ -14,26 +14,28 @@ pub(super) const A: &str = "reserved:a";
 
 #[tokio::test]
 async fn delayed_hub_acks_fill_but_do_not_exceed_the_upload_window() {
-    use crate::hub_objects::tests::nats::{create_ready_stream, cuts_config, Federation};
+    use crate::hub_objects::tests::{
+        nats::{create_ready_stream, cuts_config, Federation, HubRules},
+        object, SENDER,
+    };
     use futures_util::StreamExt;
 
     let federation = Federation::launch().await;
-    let (client, _) = federation.engram().await;
-    let _stream = create_ready_stream(&federation.admin, &client, cuts_config()).await;
-    let hub = NatsHubObjects::direct(client);
+    let _stream = create_ready_stream(&federation, cuts_config(HubRules::SendersWrite)).await;
+    let hub = federation.hub(SENDER).await;
+    let object = object(1);
     let probe = hub.delay_chunk_acks();
     let (_dir, _, state) = setup();
     let store = state.store.as_ref().unwrap();
     seal(&state, ID, &[]).unwrap();
-    let name = format!("{}/manifest", crate::hex16(&ID));
 
     let frames = stream::iter((0..17).map(|i| Ok(vec![i; FRAME_WIRE_LEN])));
-    write_object(store, &hub, ID, name.clone(), frames)
+    write_object(store, &hub, ID, object.clone(), frames)
         .await
         .unwrap();
 
     assert_eq!(probe.peak(), 8, "peak outstanding publish acknowledgements");
-    let mut object = hub.get(&name).await.unwrap();
+    let mut object = hub.get(&object).await.unwrap();
     for i in 0..17 {
         assert_eq!(
             object.chunks.next().await.unwrap().unwrap(),
@@ -278,6 +280,30 @@ pub(super) fn append_to(
     }
 }
 
+/// The files of a sealed cut, manifest last, from what the receiver is given.
+fn sealed_objects(id: [u8; 16], status: &Value, streams: usize) -> Vec<ObjectRef> {
+    let identity = CutIdentity {
+        author_box: AUTHOR,
+        cut_id: id,
+        receiver_box: RECEIVER,
+    };
+    let key = hub_cut::SealedKey::from_hex(status["sealedKey"].as_str().unwrap()).unwrap();
+    (0..streams)
+        .map(ObjectIndex::Stream)
+        .chain([ObjectIndex::Manifest])
+        .map(|index| ObjectRef::new(&identity, &key, index))
+        .collect()
+}
+
+fn owed_objects(store: &EngramStore) -> Vec<ObjectRef> {
+    store
+        .hub_outstanding_deletes()
+        .unwrap()
+        .iter()
+        .map(|delete| ObjectRef::parse(&delete.name).unwrap())
+        .collect()
+}
+
 fn params(id: [u8; 16], items: &[CutItem]) -> Value {
     json!({"cutId":crate::hex16(&id),"receiver":crate::hex16(&RECEIVER),"items":items.iter().map(|i| json!({
         "stream":i.stream,"sessionRef":crate::hex16(&i.session_ref),"endOffset":i.end_offset,"digest":crate::hex_bytes(&i.digest)
@@ -364,10 +390,10 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     let defer_delete = || {
         access
             .objects
-            .inject(Operation::Tombstone, Fault::Fail(HubError::Unavailable));
+            .inject(Operation::Release, Fault::Fail(HubError::Unavailable));
     };
     defer_delete();
-    assert!(delete_objects(store, &access).await.is_err());
+    assert!(release_objects(store, &access).await.is_err());
     assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 1);
     assert_hub_work(&descriptor);
 
@@ -425,7 +451,7 @@ async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
     tokio::select! {
         () = run_delete_passes(&wake, || async {
             let mut changed = false;
-            let result = delete_objects_observed(store, &access, &mut changed).await;
+            let result = release_objects_observed(store, &access, &mut changed).await;
             assert_hub_work(&descriptor);
             tx.send((tokio::time::Instant::now(), result.is_ok(), store.hub_outstanding_deletes().unwrap().len())).unwrap();
             result.map(|()| changed)
@@ -473,12 +499,9 @@ async fn seals_zero_one_and_three_streams_with_manifest_last_and_replays_after_r
         assert!(state.enrollment().is_none());
         Driver::default().tick(store, &access).await.unwrap();
         let prefix = crate::hex16(&ID);
-        let expected: Vec<_> = (0..count)
-            .map(|n| format!("{prefix}/{n}"))
-            .chain([format!("{prefix}/manifest")])
-            .collect();
-        assert_eq!(access.objects.published_names(), expected);
         let status = source_status(store, ID).unwrap();
+        let expected = sealed_objects(ID, &status, count);
+        assert_eq!(access.objects.published(), expected);
         assert_eq!(
             cut_ops::execute(
                 &state,
@@ -499,8 +522,8 @@ async fn seals_zero_one_and_three_streams_with_manifest_last_and_replays_after_r
         assert_eq!(cut["author"], crate::hex16(&AUTHOR));
         assert_eq!(cut["items"].as_array().unwrap().len(), count);
         let mut wire_bytes = 0;
-        for name in expected {
-            wire_bytes += access.objects.info(&name).await.unwrap().size;
+        for object in &expected {
+            wire_bytes += access.objects.info(object).await.unwrap().size;
         }
         assert_eq!(
             status,
@@ -672,17 +695,9 @@ async fn mid_upload_refusal_leaves_receipts_and_deletes_even_the_incomplete_obje
     );
     assert!(store.session_cut_fence(SESSION).unwrap().is_none());
     assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
-    let deletes = store.hub_outstanding_deletes().unwrap();
-    let prefix = crate::hex16(&ID);
-    assert_eq!(
-        deletes.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
-        [format!("{prefix}/0"), format!("{prefix}/1")]
-    );
-    let tokens: Vec<_> = deletes
-        .iter()
-        .map(|d| ChunkToken::parse(&d.chunk_token).unwrap())
-        .collect();
-    assert!(tokens.iter().all(|t| access.objects.has_chunks(t)));
+    let owed = owed_objects(store);
+    assert_eq!(owed.len(), 2);
+    assert!(owed.iter().all(|object| access.objects.has_chunks(object)));
     state.refresh_hub_cut_delete_count();
     assert_eq!(state.health_report().2["hubCutDeletesOutstanding"], 2);
     driver.tick(store, &access).await.unwrap();
@@ -693,19 +708,17 @@ async fn mid_upload_refusal_leaves_receipts_and_deletes_even_the_incomplete_obje
         .get("hubCutDeletesOutstanding")
         .is_none());
     assert!(store.hub_outstanding_deletes().unwrap().is_empty());
-    assert!(tokens.iter().all(|t| !access.objects.has_chunks(t)));
-    assert!(matches!(
-        access.objects.get(&format!("{prefix}/0")).await,
-        Err(HubError::NotFound)
-    ));
-    assert!(matches!(
-        access.objects.get(&format!("{prefix}/1")).await,
-        Err(HubError::NotFound)
-    ));
+    assert!(access.objects.is_empty());
+    for object in owed {
+        assert!(matches!(
+            access.objects.get(&object).await,
+            Err(HubError::NotFound)
+        ));
+    }
 }
 
 #[tokio::test]
-async fn restart_fails_pending_uploads_with_or_without_a_token_and_reclaims_old_names() {
+async fn restart_fails_pending_uploads_and_releases_what_they_wrote() {
     let (_dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let access = FixtureHub::default();
@@ -738,27 +751,27 @@ async fn restart_fails_pending_uploads_with_or_without_a_token_and_reclaims_old_
         .session_reserving_cuts(SESSION)
         .unwrap()
         .is_empty());
-    let deletes = restarted.hub_outstanding_deletes().unwrap();
-    assert_eq!(deletes.len(), 1);
-    let token = ChunkToken::parse(&deletes[0].chunk_token).unwrap();
-    assert!(access.objects.has_chunks(&token));
+    let owed = owed_objects(&restarted);
+    assert_eq!(owed.len(), 1);
+    assert!(access.objects.has_chunks(&owed[0]));
     let retry = [6; 16];
     restarted
         .seal_hub_session_cut(retry, &[item], AUTHOR, RECEIVER)
         .unwrap();
-    // Let the new upload finish even though the previous cut's delete failed.
+    // Let the new upload finish even though the previous cut's release failed.
     access
         .objects
-        .inject(Operation::Tombstone, Fault::Fail(HubError::Unavailable));
+        .inject(Operation::Release, Fault::Fail(HubError::Unavailable));
     let mut driver = Driver::default();
     driver.tick(&restarted, &access).await.unwrap();
     assert_eq!(source_status(&restarted, retry).unwrap()["state"], "sealed");
-    let names = access.objects.published_names();
+    let published = access.objects.published();
+    assert!(!published.contains(&owed[0]));
     driver.tick(&restarted, &access).await.unwrap();
-    assert_eq!(access.objects.published_names(), names);
-    assert!(!access.objects.has_chunks(&token));
-    for name in names {
-        assert!(access.objects.get(&name).await.is_ok());
+    assert_eq!(access.objects.published(), published);
+    assert!(!access.objects.has_chunks(&owed[0]));
+    for object in published {
+        assert!(access.objects.get(&object).await.is_ok());
     }
 }
 
@@ -938,6 +951,7 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
 
 pub(super) mod lifecycle;
 mod real_nats;
+mod releases;
 
 pub(super) struct FoldedSource {
     pub worker: engram_worker_harness::WorkerHarness,

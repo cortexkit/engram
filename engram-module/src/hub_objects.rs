@@ -1,4 +1,8 @@
-//! Object-store access for Hub cuts. Jobs own durable upload and delete state.
+//! Files of a move in the stream that computers share on the hub. The jobs own
+//! the durable upload and release state.
+//!
+//! A file's subject names its sender and its receiver. Only the sender writes
+//! it, and only the hub removes it, when one of the two releases it.
 
 #[cfg(test)]
 pub(crate) mod memory;
@@ -6,12 +10,18 @@ pub(crate) mod nats;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::pin::Pin;
+use std::{fmt, pin::Pin, time::Duration};
 
 use async_trait::async_trait;
-use engram_core::hub_cut::{ObjectIndex, FRAME_WIRE_LEN};
+use engram_core::{
+    hub_cut::{object_id, CutIdentity, ObjectIndex, SealedKey, FRAME_WIRE_LEN},
+    wire_hex,
+};
 use futures_util::{future::BoxFuture, stream::FuturesOrdered, Stream, StreamExt};
 use sha2::{Digest, Sha256};
+
+/// How long one release request waits for the hub's answer.
+pub(crate) const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum HubError {
@@ -29,29 +39,62 @@ pub(crate) enum HubError {
     VerifyFailed,
 }
 
+/// One file on the hub. Displayed as `<sender>.<receiver>.<id>`, which ends
+/// its subjects and names it in the local database.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ChunkToken(String);
+pub(crate) struct ObjectRef {
+    sender: [u8; 16],
+    receiver: [u8; 16],
+    id: String,
+}
 
-impl ChunkToken {
-    pub(crate) fn parse(value: &str) -> Result<Self, HubError> {
-        if value.len() != 22 || !value.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return Err(HubError::VerifyFailed);
+impl ObjectRef {
+    /// Both computers compute the same name: the id comes from the sealed key,
+    /// which the receiver gets with the takeover.
+    pub(crate) fn new(identity: &CutIdentity, key: &SealedKey, index: ObjectIndex) -> Self {
+        Self {
+            sender: identity.author_box,
+            receiver: identity.receiver_box,
+            id: object_id(&identity.cut_id, key, index),
         }
-        Ok(Self(value.to_owned()))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        let mut parts = name.split('.');
+        let (sender, receiver, id) = (parts.next()?, parts.next()?, parts.next()?);
+        let valid_id = id.len() == 22
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if !valid_id || parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            sender: wire_hex::decode(sender)?,
+            receiver: wire_hex::decode(receiver)?,
+            id: id.to_owned(),
+        })
     }
 }
 
-/// A write capability. Unlike a token parsed for cleanup, this can only be
+impl fmt::Display for ObjectRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.{}.{}",
+            crate::hex16(&self.sender),
+            crate::hex16(&self.receiver),
+            self.id
+        )
+    }
+}
+
+/// A write capability. Unlike a name parsed for a release, this can only be
 /// created by the writer once its recording callback has succeeded.
-pub(crate) struct RecordedToken(ChunkToken);
+pub(crate) struct RecordedObject(ObjectRef);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObjectMeta {
-    pub(crate) token: ChunkToken,
     pub(crate) chunks: u64,
     pub(crate) size: u64,
     pub(crate) sha256: [u8; 32],
@@ -62,7 +105,6 @@ pub(crate) type ChunkAck = BoxFuture<'static, Result<u64, HubError>>;
 pub(crate) const MAX_PENDING_CHUNKS: usize = 8;
 
 pub(crate) struct HubObject {
-    /// Metadata from the version being streamed, not a second lookup by name.
     pub(crate) meta: ObjectMeta,
     pub(crate) chunks: ObjectChunks,
 }
@@ -73,41 +115,47 @@ pub(crate) struct StreamInfo {
     pub(crate) max_bytes: i64,
 }
 
+/// The hub's final answer to a release request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseAnswer {
+    /// The file is gone, now or since an earlier release.
+    Released,
+    /// The hub doesn't accept this request. Asking again can't change that.
+    Invalid(String),
+}
+
 #[async_trait]
 pub(crate) trait HubObjects: Send + Sync {
     /// Dispatch in caller order and return the separate acknowledgement.
     async fn queue_chunk(
         &self,
-        token: &RecordedToken,
+        object: &RecordedObject,
         bytes: Vec<u8>,
     ) -> Result<ChunkAck, HubError>;
+    /// Publish the object's description, after all of its chunks.
     async fn publish_meta(
         &self,
-        name: &str,
-        token: &RecordedToken,
+        object: &RecordedObject,
         meta: &ObjectMeta,
     ) -> Result<(), HubError>;
-    async fn get(&self, name: &str) -> Result<HubObject, HubError>;
-    async fn info(&self, name: &str) -> Result<ObjectMeta, HubError>;
-    /// Tombstone the name and purge its recorded chunks. A retry against a
-    /// tombstone finishes the purge before returning `NotFound`. Chunks can
-    /// also exist without metadata, so cleanup must still call `purge_chunks`
-    /// on `NotFound`.
-    async fn delete(&self, name: &str, token: &ChunkToken) -> Result<(), HubError>;
-    async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError>;
-    async fn purge_meta(&self, name: &str) -> Result<(), HubError>;
+    async fn get(&self, object: &ObjectRef) -> Result<HubObject, HubError>;
+    async fn info(&self, object: &ObjectRef) -> Result<ObjectMeta, HubError>;
+    /// Ask the hub to remove the object, complete or not. An error says
+    /// nothing about the object: ask again later.
+    async fn release(&self, object: &ObjectRef) -> Result<ReleaseAnswer, HubError>;
     async fn stream_info(&self) -> Result<StreamInfo, HubError>;
 }
 
 pub(crate) struct ImportObject {
     pub(crate) wire_len: u64,
     pub(crate) frame_count: u64,
-    pub(crate) token: Option<ChunkToken>,
+    /// The file on the hub that the receiver releases later. A local archive
+    /// has none.
+    pub(crate) hub_object: Option<ObjectRef>,
     pub(crate) chunks: ObjectChunks,
 }
 
-/// Reads the wire frames of a single manifest or stream object. Only hub
-/// objects supply a chunk token; it identifies the same version as the frames.
+/// Reads the wire frames of a single manifest or stream object.
 #[async_trait]
 pub(crate) trait ImportObjectSource: Send + Sync {
     async fn get(&self, index: ObjectIndex) -> Result<ImportObject, HubError>;
@@ -115,33 +163,29 @@ pub(crate) trait ImportObjectSource: Send + Sync {
 
 pub(crate) struct HubImportSource<'a> {
     pub(crate) hub: &'a dyn HubObjects,
-    pub(crate) cut_id: [u8; 16],
+    pub(crate) identity: CutIdentity,
+    pub(crate) key: &'a SealedKey,
 }
 
 #[async_trait]
 impl ImportObjectSource for HubImportSource<'_> {
     async fn get(&self, index: ObjectIndex) -> Result<ImportObject, HubError> {
-        let suffix = match index {
-            ObjectIndex::Manifest => "manifest".into(),
-            ObjectIndex::Stream(index) => index.to_string(),
-        };
-        let name = format!("{}/{suffix}", crate::hex16(&self.cut_id));
-        let HubObject { meta, chunks } = self.hub.get(&name).await?;
+        let object = ObjectRef::new(&self.identity, self.key, index);
+        let HubObject { meta, chunks } = self.hub.get(&object).await?;
         Ok(ImportObject {
             wire_len: meta.size,
             frame_count: meta.chunks,
-            token: Some(meta.token),
+            hub_object: Some(object),
             chunks,
         })
     }
 }
 
 /// Writes one object in order, with a bounded acknowledgement window. Dropping
-/// the writer or losing a publish ack leaves the token available for cleanup.
+/// the writer or losing a publish ack leaves the recorded name for a release.
 pub(crate) struct ObjectWriter<'a> {
     hub: &'a dyn HubObjects,
-    name: String,
-    token: RecordedToken,
+    object: RecordedObject,
     size: u64,
     chunks: u64,
     sha256: Sha256,
@@ -150,19 +194,17 @@ pub(crate) struct ObjectWriter<'a> {
 }
 
 impl<'a> ObjectWriter<'a> {
-    /// `record` must durably save the name and token in the upload job before
+    /// `record` must durably save the object in the upload job before
     /// returning success. A refusal (including an abort) creates no writer.
     pub(crate) fn begin<E>(
         hub: &'a dyn HubObjects,
-        name: String,
-        record: impl FnOnce(&str, &ChunkToken) -> Result<(), E>,
+        object: ObjectRef,
+        record: impl FnOnce(&ObjectRef) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let token = ChunkToken(nuid::next().to_string());
-        record(&name, &token)?;
+        record(&object)?;
         Ok(Self {
             hub,
-            name,
-            token: RecordedToken(token),
+            object: RecordedObject(object),
             size: 0,
             chunks: 0,
             sha256: Sha256::new(),
@@ -180,7 +222,7 @@ impl<'a> ObjectWriter<'a> {
         self.chunks += 1;
         self.sha256.update(&bytes);
         self.pending
-            .push_back(self.hub.queue_chunk(&self.token, bytes).await?);
+            .push_back(self.hub.queue_chunk(&self.object, bytes).await?);
         self.failed = false;
         Ok(())
     }
@@ -209,14 +251,11 @@ impl<'a> ObjectWriter<'a> {
             return Err(HubError::VerifyFailed);
         }
         let meta = ObjectMeta {
-            token: self.token.0.clone(),
             chunks: self.chunks,
             size: self.size,
             sha256: self.sha256.finalize().into(),
         };
-        self.hub
-            .publish_meta(&self.name, &self.token, &meta)
-            .await?;
+        self.hub.publish_meta(&self.object, &meta).await?;
         Ok(meta)
     }
 }

@@ -44,17 +44,21 @@ pub(super) fn import_cut(state: &EngramState, id: [u8; 16], cut: [u8; 16], retur
             seq_head: if returned { 3 } else { 2 },
         });
     }
+    // `<sender>.<receiver>.<id>`, the names of the files on the hub.
+    let file = |id: &str| {
+        assert_eq!(id.len(), 22);
+        format!("{}.{}.{id}", crate::hex16(&[3; 16]), crate::hex16(&[6; 16]))
+    };
     assert_eq!(
         store
-            .install_hub_manifest(cut, &items, "aaaaaaaaaaaaaaaaaaaaaa")
+            .install_hub_manifest(cut, &items, file("manifest-of-this-cut__").as_str())
             .unwrap(),
         HubManifestInstall::Ready
     );
     for (item, (_, bytes, _)) in items.iter().zip(streams) {
+        let name = file(&format!("stream-{}-of-this-cut__", item.index));
         assert!(store
-            .import_hub_takeover_stream(cut, item, "bbbbbbbbbbbbbbbbbbbbbb", 1024, || Ok(
-                std::io::Cursor::new(bytes)
-            ))
+            .import_hub_takeover_stream(cut, item, &name, 1024, || Ok(std::io::Cursor::new(bytes)))
             .unwrap());
     }
 }

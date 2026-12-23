@@ -430,7 +430,7 @@ fn publish_stream(
     conn: &rusqlite::Connection,
     id: [u8; 16],
     item: &HubImportItem<'_>,
-    token: Option<&str>,
+    name: Option<&str>,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3)
@@ -438,8 +438,8 @@ fn publish_stream(
         params![item.session_ref, item.stream, sql_u64(item.end_offset)?],
     )?;
     raise_sequence_floor(conn, item.session_ref, item.seq_head)?;
-    if let Some(token) = token {
-        record_receipt(conn, id, Some(item.index), token)?;
+    if let Some(name) = name {
+        record_receipt(conn, id, name)?;
     }
     conn.execute("UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
     conn.execute("UPDATE session_hub_takeover_jobs SET failure_index=NULL,failure_code=NULL,failure_detail=NULL
@@ -542,14 +542,14 @@ impl EngramStore {
         &self,
         id: [u8; 16],
         item: &HubImportItem<'_>,
-        token: &str,
+        name: &str,
         max_record_bytes: usize,
         open_stream: impl FnMut() -> std::io::Result<R>,
     ) -> Result<bool, EngramStoreError> {
         self.import_hub_takeover_stream_with_progress(
             id,
             item,
-            Some(token),
+            Some(name),
             max_record_bytes,
             open_stream,
             || {},
@@ -558,13 +558,14 @@ impl EngramStore {
 
     /// Like `import_hub_takeover_stream`, with a notification after a chunk
     /// durably adds records or publishes the stream. Replayed chunks with no
-    /// new rows do not count as progress. Local sources do not supply a token
-    /// and do not record a hub receipt.
+    /// new rows do not count as progress. A hub download passes its file's
+    /// name, `<sender>.<receiver>.<id>`, and gets a receipt for it. A local
+    /// source has no such file.
     pub fn import_hub_takeover_stream_with_progress<R: Read>(
         &self,
         id: [u8; 16],
         item: &HubImportItem<'_>,
-        token: Option<&str>,
+        name: Option<&str>,
         max_record_bytes: usize,
         mut open_stream: impl FnMut() -> std::io::Result<R>,
         mut on_progress: impl FnMut(),
@@ -619,7 +620,7 @@ impl EngramStore {
                 }
                 let wrote = write_chunk(conn, item, overlap.local_floor, &records)?;
                 if last {
-                    publish_stream(conn, id, item, token)?;
+                    publish_stream(conn, id, item, name)?;
                 } else {
                     expected = Fingerprint::read(conn, item)?;
                 }

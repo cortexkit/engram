@@ -1,7 +1,7 @@
 //! In-memory transport with one-shot, explicitly synchronized faults.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -16,10 +16,7 @@ pub(crate) enum Operation {
     Meta,
     Get,
     Info,
-    Tombstone,
-    DeletePurge,
-    Purge,
-    PurgeMeta,
+    Release,
     StreamInfo,
 }
 
@@ -63,26 +60,28 @@ pub(crate) struct MemoryHubObjects(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     calls: Vec<Operation>,
-    published_names: Vec<String>,
+    published: Vec<ObjectRef>,
     max_bytes: Option<i64>,
+    /// Whether anything on this hub answers release requests.
+    silent_releases: bool,
+    refused_releases: HashSet<ObjectRef>,
     faults: HashMap<Operation, VecDeque<Fault>>,
-    read_faults: HashMap<String, VecDeque<(usize, ReadFault)>>,
-    objects: HashMap<String, StoredMeta>,
-    chunks: HashMap<ChunkToken, Vec<Vec<u8>>>,
+    read_faults: HashMap<ObjectRef, VecDeque<(usize, ReadFault)>>,
+    objects: HashMap<ObjectRef, StoredMeta>,
+    chunks: HashMap<ObjectRef, Vec<Vec<u8>>>,
 }
 
 enum StoredMeta {
     Live(ObjectMeta),
-    Deleted,
     Malformed,
 }
 
 impl State {
-    fn info(&self, name: &str) -> Result<ObjectMeta, HubError> {
-        match self.objects.get(name) {
+    fn info(&self, object: &ObjectRef) -> Result<ObjectMeta, HubError> {
+        match self.objects.get(object) {
             Some(StoredMeta::Live(meta)) => Ok(meta.clone()),
             Some(StoredMeta::Malformed) => Err(HubError::VerifyFailed),
-            None | Some(StoredMeta::Deleted) => Err(HubError::NotFound),
+            None => Err(HubError::NotFound),
         }
     }
 }
@@ -92,8 +91,24 @@ impl MemoryHubObjects {
         self.0.lock().unwrap().max_bytes = Some(max_bytes);
     }
 
-    pub(crate) fn published_names(&self) -> Vec<String> {
-        self.0.lock().unwrap().published_names.clone()
+    /// Let release requests run into their deadline, like a hub without a
+    /// responder for them.
+    pub(crate) fn set_silent_releases(&self, silent: bool) {
+        self.0.lock().unwrap().silent_releases = silent;
+    }
+
+    /// Answer every release of this object with `invalid_release`.
+    pub(crate) fn refuse_release(&self, object: ObjectRef) {
+        self.0.lock().unwrap().refused_releases.insert(object);
+    }
+
+    pub(crate) fn published(&self) -> Vec<ObjectRef> {
+        self.0.lock().unwrap().published.clone()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        state.objects.is_empty() && state.chunks.is_empty()
     }
 
     pub(crate) fn inject(&self, operation: Operation, fault: Fault) {
@@ -106,38 +121,38 @@ impl MemoryHubObjects {
             .push_back(fault);
     }
 
-    pub(crate) fn pause_read(&self, name: String, index: usize, gate: Arc<Gate>) {
-        self.inject_read(name, index, ReadFault::Pause(gate));
+    pub(crate) fn pause_read(&self, object: ObjectRef, index: usize, gate: Arc<Gate>) {
+        self.inject_read(object, index, ReadFault::Pause(gate));
     }
 
-    pub(crate) fn fail_read(&self, name: String, index: usize, error: HubError) {
-        self.inject_read(name, index, ReadFault::Fail(error));
+    pub(crate) fn fail_read(&self, object: ObjectRef, index: usize, error: HubError) {
+        self.inject_read(object, index, ReadFault::Fail(error));
     }
 
-    fn inject_read(&self, name: String, index: usize, fault: ReadFault) {
+    fn inject_read(&self, object: ObjectRef, index: usize, fault: ReadFault) {
         self.0
             .lock()
             .unwrap()
             .read_faults
-            .entry(name)
+            .entry(object)
             .or_default()
             .push_back((index, fault));
     }
 
-    pub(crate) fn set_malformed_meta(&self, name: &str) {
+    pub(crate) fn set_malformed_meta(&self, object: ObjectRef) {
         self.0
             .lock()
             .unwrap()
             .objects
-            .insert(name.into(), StoredMeta::Malformed);
+            .insert(object, StoredMeta::Malformed);
     }
 
     pub(crate) fn calls(&self) -> Vec<Operation> {
         self.0.lock().unwrap().calls.clone()
     }
 
-    pub(crate) fn has_chunks(&self, token: &ChunkToken) -> bool {
-        self.0.lock().unwrap().chunks.contains_key(token)
+    pub(crate) fn has_chunks(&self, object: &ObjectRef) -> bool {
+        self.0.lock().unwrap().chunks.contains_key(object)
     }
 
     async fn step<T: Send + 'static>(
@@ -181,28 +196,19 @@ impl MemoryHubObjects {
             }
         }
     }
-
-    async fn purge(&self, operation: Operation, token: &ChunkToken) -> Result<(), HubError> {
-        let token = token.clone();
-        self.step(operation, move |state| {
-            state.chunks.remove(&token);
-            Ok(())
-        })
-        .await
-    }
 }
 
 #[async_trait]
 impl HubObjects for MemoryHubObjects {
     async fn queue_chunk(
         &self,
-        token: &RecordedToken,
+        object: &RecordedObject,
         bytes: Vec<u8>,
     ) -> Result<ChunkAck, HubError> {
-        let token = token.0.clone();
+        let object = object.0.clone();
         let len = bytes.len() as u64;
         self.step(Operation::Chunk, move |state| {
-            state.chunks.entry(token).or_default().push(bytes);
+            state.chunks.entry(object).or_default().push(bytes);
             Ok(())
         })
         .await?;
@@ -211,27 +217,25 @@ impl HubObjects for MemoryHubObjects {
 
     async fn publish_meta(
         &self,
-        name: &str,
-        token: &RecordedToken,
+        object: &RecordedObject,
         meta: &ObjectMeta,
     ) -> Result<(), HubError> {
-        let (name, token, mut meta) = (name.to_owned(), token.0.clone(), meta.clone());
-        meta.token = token;
+        let (object, meta) = (object.0.clone(), meta.clone());
         self.step(Operation::Meta, move |state| {
-            state.published_names.push(name.clone());
-            state.objects.insert(name, StoredMeta::Live(meta));
+            state.published.push(object.clone());
+            state.objects.insert(object, StoredMeta::Live(meta));
             Ok(())
         })
         .await
     }
 
-    async fn get(&self, name: &str) -> Result<HubObject, HubError> {
-        let name = name.to_owned();
+    async fn get(&self, object: &ObjectRef) -> Result<HubObject, HubError> {
+        let object = object.clone();
         self.step(Operation::Get, move |state| {
-            let meta = state.info(&name)?;
+            let meta = state.info(&object)?;
             let chunks = state
                 .chunks
-                .get(&meta.token)
+                .get(&object)
                 .ok_or(HubError::VerifyFailed)?
                 .clone();
             let mut hash = Sha256::new();
@@ -246,7 +250,7 @@ impl HubObjects for MemoryHubObjects {
             }
             let fault = state
                 .read_faults
-                .get_mut(&name)
+                .get_mut(&object)
                 .and_then(VecDeque::pop_front);
             Ok(HubObject {
                 meta,
@@ -275,47 +279,32 @@ impl HubObjects for MemoryHubObjects {
         .await
     }
 
-    async fn info(&self, name: &str) -> Result<ObjectMeta, HubError> {
-        let name = name.to_owned();
-        self.step(Operation::Info, move |state| state.info(&name))
+    async fn info(&self, object: &ObjectRef) -> Result<ObjectMeta, HubError> {
+        let object = object.clone();
+        self.step(Operation::Info, move |state| state.info(&object))
             .await
     }
 
-    async fn delete(&self, name: &str, token: &ChunkToken) -> Result<(), HubError> {
-        let name = name.to_owned();
-        let already_deleted = self
-            .step(Operation::Tombstone, move |state| {
-                match state.objects.get_mut(&name) {
-                    Some(meta @ (StoredMeta::Live(_) | StoredMeta::Malformed)) => {
-                        *meta = StoredMeta::Deleted;
-                        Ok(false)
-                    }
-                    Some(StoredMeta::Deleted) => Ok(true),
-                    None => Err(HubError::NotFound),
+    async fn release(&self, object: &ObjectRef) -> Result<ReleaseAnswer, HubError> {
+        let object = object.clone();
+        let silent = self.0.lock().unwrap().silent_releases;
+        let answer = self
+            .step(Operation::Release, move |state| {
+                if silent {
+                    return Err(HubError::Unavailable);
                 }
+                if state.refused_releases.contains(&object) {
+                    return Ok(ReleaseAnswer::Invalid("refused by the test".into()));
+                }
+                state.objects.remove(&object);
+                state.chunks.remove(&object);
+                Ok(ReleaseAnswer::Released)
             })
-            .await?;
-        self.purge(Operation::DeletePurge, token).await?;
-        if already_deleted {
-            return Err(HubError::NotFound);
+            .await;
+        if silent {
+            tokio::time::sleep(RELEASE_DEADLINE).await;
         }
-        Ok(())
-    }
-
-    async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError> {
-        self.purge(Operation::Purge, token).await
-    }
-
-    async fn purge_meta(&self, name: &str) -> Result<(), HubError> {
-        let name = name.to_owned();
-        self.step(Operation::PurgeMeta, move |state| {
-            state
-                .objects
-                .remove(&name)
-                .map(|_| ())
-                .ok_or(HubError::NotFound)
-        })
-        .await
+        answer
     }
 
     async fn stream_info(&self) -> Result<StreamInfo, HubError> {

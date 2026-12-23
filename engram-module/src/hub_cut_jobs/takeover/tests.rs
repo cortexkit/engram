@@ -103,16 +103,24 @@ fn released() -> Value {
     json!({"outcome":"published","reservationDropped":true})
 }
 
-fn request(id: [u8; 16], manifest_hash: [u8; 32]) -> Value {
+/// One fixed envelope per cut. The fake vault doesn't look inside, but the
+/// names of the cut's files on the hub depend on it.
+fn sealed_key(id: [u8; 16]) -> SealedKey {
+    SealedKey::from_bytes(&[&[1][..], &id.repeat(5)].concat()).unwrap()
+}
+
+fn object(id: [u8; 16], index: ObjectIndex) -> ObjectRef {
     let identity = CutIdentity {
         author_box: AUTHOR,
         cut_id: id,
         receiver_box: RECEIVER,
     };
-    let public = x25519_dalek::x25519([8; 32], x25519_dalek::X25519_BASEPOINT_BYTES);
-    let sealed_key = hub_cut::seal_key(&KEY, &identity, &public).unwrap();
+    ObjectRef::new(&identity, &sealed_key(id), index)
+}
+
+fn request(id: [u8; 16], manifest_hash: [u8; 32]) -> Value {
     json!({"cutId":crate::hex16(&id),"author":crate::hex16(&AUTHOR),
-        "manifestSha256":crate::hex_bytes(&manifest_hash),"sealedKey":sealed_key.to_hex()})
+        "manifestSha256":crate::hex_bytes(&manifest_hash),"sealedKey":sealed_key(id).to_hex()})
 }
 
 fn started() -> Value {
@@ -218,7 +226,7 @@ async fn hub_seal_refuses_a_container_while_the_receiver_import_is_in_progress()
     // container fenced and only the first stream present in the local WAL.
     let gate = Arc::new(Gate::default());
     hub.objects
-        .pause_read(format!("{}/1", crate::hex16(&ID)), 0, Arc::clone(&gate));
+        .pause_read(object(ID, ObjectIndex::Stream(1)), 0, Arc::clone(&gate));
     let id = [0x56; 16];
     let (_, reply) = tokio::join!(drive(&state, &hub, &dir.0), async {
         tokio::time::timeout(Duration::from_secs(5), gate.entered())
@@ -273,12 +281,8 @@ fn item(
 }
 
 async fn publish(hub: &Hub, id: [u8; 16], idx: ObjectIndex, plain: &[u8]) {
-    let suffix = match idx {
-        ObjectIndex::Manifest => "manifest".into(),
-        ObjectIndex::Stream(i) => i.to_string(),
-    };
-    let name = format!("{}/{suffix}", crate::hex16(&id));
-    let mut writer = ObjectWriter::begin(&hub.objects, name, |_, _| Ok::<(), ()>(())).unwrap();
+    let mut writer =
+        ObjectWriter::begin(&hub.objects, object(id, idx), |_| Ok::<(), ()>(())).unwrap();
     for chunk in hub_cut::seal_frames(&KEY, &id, idx, plain) {
         writer.write_chunk(chunk.unwrap()).await.unwrap();
     }
@@ -335,7 +339,6 @@ async fn imports_interleaved_streams_restores_pruned_bytes_and_raises_sequence_f
         ],
     )
     .await;
-    // Give each object a unique token, like the live uploader.
     publish(&hub, ID, ObjectIndex::Stream(0), b"onethree").await;
     publish(&hub, ID, ObjectIndex::Stream(1), b"twofour").await;
     assert_eq!(command(&state, "cut.takeover", &params).unwrap(), started());
@@ -396,14 +399,14 @@ async fn imports_interleaved_streams_restores_pruned_bytes_and_raises_sequence_f
         .unwrap()
         .map(|r| r.unwrap())
         .collect();
-    assert_eq!(
-        names,
-        [
-            format!("{}/0", crate::hex16(&ID)),
-            format!("{}/1", crate::hex16(&ID)),
-            format!("{}/manifest", crate::hex16(&ID))
-        ]
-    );
+    let mut expected = [
+        ObjectIndex::Stream(0),
+        ObjectIndex::Stream(1),
+        ObjectIndex::Manifest,
+    ]
+    .map(|index| object(ID, index).to_string());
+    expected.sort();
+    assert_eq!(names, expected);
     assert!(store.put_writer_uploaded_through(SESSION, 8).is_err());
     assert_eq!(store.writer_uploaded_through(SESSION).unwrap(), None);
     assert!(store
@@ -474,7 +477,7 @@ async fn missing_manifest_and_malformed_info_never_install_protections_or_receip
     );
     let id = [5; 16];
     hub.objects
-        .set_malformed_meta(&format!("{}/manifest", crate::hex16(&id)));
+        .set_malformed_meta(object(id, ObjectIndex::Manifest));
     let params = request(id, [0; 32]);
     command(&state, "cut.takeover", &params).unwrap();
     drive(&state, &hub, &dir.0).await;
@@ -730,7 +733,7 @@ async fn restart_discards_partial_ciphertext_and_resumes_at_first_pending_stream
     command(&state, "cut.takeover", &params).unwrap();
     let gate = Arc::new(Gate::default());
     hub.objects
-        .pause_read(format!("{}/1", crate::hex16(&ID)), 1, Arc::clone(&gate));
+        .pause_read(object(ID, ObjectIndex::Stream(1)), 1, Arc::clone(&gate));
     let mut download = Box::pin(drive(&state, &hub, &root));
     tokio::select! {
         () = &mut download => panic!("second stream should still be downloading"),
@@ -1012,7 +1015,7 @@ async fn abort_during_a_stream_discards_its_spool_and_never_records_the_receipt(
     command(&state, "cut.takeover", &params).unwrap();
     let gate = Arc::new(Gate::default());
     hub.objects
-        .pause_read(format!("{}/0", crate::hex16(&ID)), 1, Arc::clone(&gate));
+        .pause_read(object(ID, ObjectIndex::Stream(0)), 1, Arc::clone(&gate));
     let db = db(&descriptor);
     tokio::join!(drive(&state, &hub, &root), async {
         gate.entered().await;
@@ -1166,10 +1169,7 @@ async fn accept_and_cut_reads_follow_import_progress_and_abort_keeps_imported_ro
         read_session(&state, ID, B, 0).unwrap_err()["error"],
         "cut_takeover_closed"
     );
-    assert!(!hub.objects.calls().iter().any(|op| matches!(
-        op,
-        Operation::Tombstone | Operation::DeletePurge | Operation::Purge | Operation::PurgeMeta
-    )));
+    assert!(!hub.objects.calls().contains(&Operation::Release));
 }
 
 #[tokio::test]
@@ -1237,7 +1237,8 @@ async fn receiver_release_after_restart_queues_exact_receipts_once_and_drops_res
         assert_eq!((&delete.name, &delete.chunk_token), (&name, &token));
         assert!(delete.complete);
     }
-    delete_objects(store, &hub).await.unwrap();
+    release_objects(store, &hub).await.unwrap();
+    assert!(hub.objects.is_empty());
     drop(state);
     let restarted = EngramState {
         store: Some(EngramStore::open(&descriptor).unwrap()),
@@ -1334,7 +1335,7 @@ async fn hub_stream_restarts_after_blips_and_only_fails_once_retries_are_exhaust
         publish(&hub, ID, ObjectIndex::Stream(0), &payload).await;
         for _ in 0..errors {
             hub.objects
-                .fail_read(format!("{}/0", crate::hex16(&ID)), 1, HubError::Unavailable);
+                .fail_read(object(ID, ObjectIndex::Stream(0)), 1, HubError::Unavailable);
         }
         command(&state, "cut.takeover", &params).unwrap();
         let started = tokio::time::Instant::now();

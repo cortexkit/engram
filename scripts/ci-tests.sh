@@ -150,23 +150,26 @@ nats_runtime_skips() {
   for skip in \
     hub_cut_jobs::tests::delayed_hub_acks_fill_but_do_not_exceed_the_upload_window \
     hub_cut_jobs::tests::real_nats::a_four_mbit_uplink_seals_a_cut_larger_than_the_ack_window \
+    hub_cut_jobs::tests::real_nats::a_move_finishes_on_the_pinned_hub_and_its_releases_wait_for_an_update \
     hub_cut_jobs::tests::real_nats::a_move_that_fits_gets_store_full_until_other_objects_are_removed \
-    hub_cut_jobs::tests::real_nats::discard_new_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
-    hub_cut_jobs::tests::real_nats::engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete \
+    hub_cut_jobs::tests::real_nats::a_release_without_its_answer_succeeds_on_a_new_empty_hub \
+    hub_cut_jobs::tests::real_nats::a_restart_in_the_middle_of_an_upload_leaves_nothing_on_the_hub \
+    hub_cut_jobs::tests::real_nats::discard_new_after_the_first_chunk_fails_the_cut_and_releases_the_file \
+    hub_cut_jobs::tests::real_nats::engram_may_write_only_its_own_files_and_ask_only_in_its_own_name \
     hub_cut_jobs::tests::real_nats::hub_upload_reports_client_payload_limit_distinctly_from_store_full \
     hub_cut_jobs::tests::real_nats::hub_upload_reports_stream_message_size_limit_distinctly_from_store_full \
-    hub_cut_jobs::tests::real_nats::losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
+    hub_cut_jobs::tests::real_nats::losing_the_leaf_after_the_first_chunk_fails_the_cut_and_releases_the_file \
     hub_cut_jobs::tests::real_nats::many_one_byte_streams_fit_in_a_partly_filled_hub \
     hub_cut_jobs::tests::real_nats::pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats \
     hub_cut_jobs::tests::real_nats::received_session_folds_and_moves_back_with_its_pruned_prefix_real_worker_and_nats \
-    hub_cut_jobs::tests::real_nats::retried_hub_delete_succeeds_on_a_new_empty_hub \
-    hub_cut_jobs::tests::real_nats::three_frame_streams_round_trip_and_abort_and_release_reclaim_objects \
+    hub_cut_jobs::tests::real_nats::three_frame_streams_round_trip_and_abort_and_release_empty_the_stream \
     hub_objects::tests::nats::a_large_object_download_requests_only_one_chunk_per_poll \
-    hub_objects::tests::nats::invalid_hub_size_digest_link_and_short_reads_fail_verification \
-    hub_objects::tests::nats::malformed_hub_token_cannot_purge_neighbouring_cut_chunks \
-    hub_objects::tests::nats::retry_delete_finishes_purge_after_tombstone_on_nats \
-    hub_objects::tests::nats::stock_and_engram_object_stores_interoperate_under_the_pinned_grant \
-    hub_objects::tests::nats::stream_discard_new_is_a_typed_storage_refusal; do
+    hub_objects::tests::nats::a_release_leaves_the_other_files_of_the_stream_alone \
+    hub_objects::tests::nats::a_repeated_description_changes_nothing_and_goes_with_the_release \
+    hub_objects::tests::nats::an_unanswered_release_waits_only_for_its_deadline \
+    hub_objects::tests::nats::invalid_descriptions_and_short_reads_fail_verification \
+    hub_objects::tests::nats::stream_discard_new_is_a_typed_storage_refusal \
+    hub_objects::tests::nats::the_receiver_reads_and_releases_what_the_sender_wrote; do
     printf '%s\n' "$skip"
   done
 }

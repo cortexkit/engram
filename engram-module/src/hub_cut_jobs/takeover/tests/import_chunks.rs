@@ -6,7 +6,10 @@ use super::*;
 
 const MIB: usize = 1024 * 1024;
 const RECORD_BYTES: usize = 256 * 1024;
-const TOKEN: &str = "1111111111111111111111";
+const MANIFEST_FILE: &str =
+    "01010101010101010101010101010101.02020202020202020202020202020202.manifest-of-this-cut__";
+const STREAM_FILE: &str =
+    "01010101010101010101010101010101.02020202020202020202020202020202.stream-0-of-this-cut__";
 
 struct Spool<F> {
     at: usize,
@@ -36,7 +39,7 @@ fn hub_takeover_admits_other_session_while_partial_rows_stay_hidden() {
     let manifest = item(0, A, b"", &parts, parts.len() as u64);
     command(&state, "cut.takeover", &request(ID, [9; 32])).unwrap();
     store
-        .install_hub_manifest(ID, &[import_item(&manifest)], TOKEN)
+        .install_hub_manifest(ID, &[import_item(&manifest)], MANIFEST_FILE)
         .unwrap();
     let other_session = crate::hex16(&[19; 16]);
 
@@ -56,7 +59,7 @@ fn hub_takeover_admits_other_session_while_partial_rows_stay_hidden() {
             store.import_hub_takeover_stream(
                 ID,
                 &import_item(&manifest),
-                TOKEN,
+                STREAM_FILE,
                 RECORD_BYTES + 64,
                 || {
                     Ok(Spool {

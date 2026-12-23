@@ -7,6 +7,10 @@ use std::path::Path;
 
 const A: &str = "reserved:mc";
 const B: &str = "reserved:other";
+const HUB_MANIFEST_FILE: &str =
+    "01010101010101010101010101010101.02020202020202020202020202020202.manifest-of-this-cut__";
+const HUB_STREAM_FILE: &str =
+    "01010101010101010101010101010101.02020202020202020202020202020202.stream-0-of-this-cut__";
 
 fn admit(
     state: &EngramState,
@@ -682,12 +686,12 @@ fn take_verified_hub_stream(
     };
     assert_eq!(
         store
-            .install_hub_manifest(cut, std::slice::from_ref(&item), "aaaaaaaaaaaaaaaaaaaaaa")
+            .install_hub_manifest(cut, std::slice::from_ref(&item), HUB_MANIFEST_FILE)
             .unwrap(),
         HubManifestInstall::Ready
     );
     assert!(store
-        .import_hub_takeover_stream(cut, &item, "bbbbbbbbbbbbbbbbbbbbbb", 1024, || Ok(
+        .import_hub_takeover_stream(cut, &item, HUB_STREAM_FILE, 1024, || Ok(
             std::io::Cursor::new(payload.as_slice())
         ))
         .unwrap());
@@ -1029,12 +1033,12 @@ fn writer_passes_skip_a_partly_imported_container_and_its_abort_latch() {
     });
     assert_eq!(
         store
-            .install_hub_manifest(cut, &items, "aaaaaaaaaaaaaaaaaaaaaa")
+            .install_hub_manifest(cut, &items, HUB_MANIFEST_FILE)
             .unwrap(),
         HubManifestInstall::Ready
     );
     assert!(store
-        .import_hub_takeover_stream(cut, &items[0], "bbbbbbbbbbbbbbbbbbbbbb", 1024, || Ok(
+        .import_hub_takeover_stream(cut, &items[0], HUB_STREAM_FILE, 1024, || Ok(
             std::io::Cursor::new(b"first")
         ))
         .unwrap());
@@ -1234,13 +1238,10 @@ fn sealed_hub_source(
             .outcome,
         engram_store::CutOutcome::Row(_)
     ));
-    for suffix in ["0", "manifest"] {
-        let name = format!("{}/{suffix}", hex16(&cut));
-        assert!(store
-            .record_hub_source_token(cut, &name, "cccccccccccccccccccccc")
-            .unwrap());
-        assert!(store.record_hub_source_chunk(cut, &name, 1).unwrap());
-        assert!(store.complete_hub_source_object(cut, &name).unwrap());
+    for name in [HUB_STREAM_FILE, HUB_MANIFEST_FILE] {
+        assert!(store.record_hub_source_object(cut, name).unwrap());
+        assert!(store.record_hub_source_chunk(cut, name, 1).unwrap());
+        assert!(store.complete_hub_source_object(cut, name).unwrap());
     }
     let identity = engram_core::hub_cut::CutIdentity {
         author_box: author,

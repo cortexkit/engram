@@ -45,6 +45,32 @@ fn frame_aad_pins_domain_and_position() {
 }
 
 #[test]
+fn object_id_pins_its_input_and_encoding() {
+    let mut key = vec![0x01];
+    key.extend(0x40..0x90);
+    let key = SealedKey::from_bytes(&key).unwrap();
+    let cut_id = std::array::from_fn(|i| i as u8);
+    for (index, id) in [
+        (ObjectIndex::Manifest, "Mi0SysIU8XvFzGKcNtOwrQ"),
+        (ObjectIndex::Stream(0), "JtQXJH04hT1fyyrTWDizjw"),
+        (ObjectIndex::Stream(1), "nM7RdGFy8KoSmdruRGoqnQ"),
+        (ObjectIndex::Stream(12), "YeBonfbFvjD87HOlWhQ-0A"),
+    ] {
+        assert_eq!(object_id(&cut_id, &key, index), id);
+    }
+}
+
+#[test]
+fn object_ids_differ_between_attempts_with_the_same_content_key() {
+    let recipient = x25519_dalek::x25519([8; 32], x25519_dalek::X25519_BASEPOINT_BYTES);
+    let [first, second] = [(); 2].map(|()| {
+        let key = seal_key(&KEY, &IDENTITY, &recipient).unwrap();
+        object_id(&IDENTITY.cut_id, &key, ObjectIndex::Manifest)
+    });
+    assert_ne!(first, second);
+}
+
+#[test]
 fn frame_boundaries_round_trip() {
     let index = ObjectIndex::Stream(2);
     for (len, sizes) in [

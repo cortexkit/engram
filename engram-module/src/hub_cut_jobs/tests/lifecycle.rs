@@ -14,7 +14,7 @@ pub(in crate::hub_cut_jobs) fn call(
 }
 
 #[tokio::test]
-async fn blocked_publish_holds_abort_deletes_until_success_or_error_returns() {
+async fn blocked_publish_holds_abort_releases_until_success_or_error_returns() {
     for fail in [false, true] {
         let (_dir, _, state) = setup();
         let store = state.store.as_ref().unwrap();
@@ -38,8 +38,8 @@ async fn blocked_publish_holds_abort_deletes_until_success_or_error_returns() {
             assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
             assert_eq!(store.hub_outstanding_delete_count().unwrap(), 1);
             assert!(store.hub_outstanding_deletes().unwrap().is_empty());
-            delete_objects(store, &access).await.unwrap();
-            assert!(!access.objects.calls().contains(&Operation::Tombstone));
+            release_objects(store, &access).await.unwrap();
+            assert!(!access.objects.calls().contains(&Operation::Release));
             blocked.release();
         };
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -54,18 +54,9 @@ async fn blocked_publish_holds_abort_deletes_until_success_or_error_returns() {
         let deletions = store.hub_outstanding_deletes().unwrap();
         assert_eq!(deletions.len(), 1);
         assert!(!deletions[0].complete);
-        delete_objects(store, &access).await.unwrap();
-        assert!(access
-            .objects
-            .calls()
-            .ends_with(&[Operation::Purge, Operation::PurgeMeta]));
-        assert!(matches!(
-            access.objects.info(&deletions[0].name).await,
-            Err(HubError::NotFound)
-        ));
-        assert!(!access
-            .objects
-            .has_chunks(&ChunkToken::parse(&deletions[0].chunk_token).unwrap()));
+        release_objects(store, &access).await.unwrap();
+        assert!(access.objects.calls().ends_with(&[Operation::Release]));
+        assert!(access.objects.is_empty());
         assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
     }
 }
@@ -90,7 +81,8 @@ async fn sealed_abort_and_failed_abort_return_the_persisted_outcomes() {
             store.hub_outstanding_delete_count().unwrap(),
             if fail { 1 } else { 2 }
         );
-        delete_objects(store, &access).await.unwrap();
+        release_objects(store, &access).await.unwrap();
+        assert!(access.objects.is_empty());
         assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
         assert_eq!(call(&state, "cut.abort", ID).unwrap(), reply);
         assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
@@ -164,7 +156,7 @@ async fn peer_runtimes_not_ready_retries_same_upload() {
     assert_eq!(queued["upload"]["detail"], "receiver key");
     assert!(queued.get("failure").is_none());
     assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
-    assert!(access.objects.published_names().is_empty());
+    assert!(access.objects.published().is_empty());
 
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(driver
@@ -397,17 +389,12 @@ async fn release_after_handoff_preserves_latch_when_hub_is_down_and_replays_afte
     assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
     let deletes = store.hub_outstanding_deletes().unwrap();
     assert_eq!(deletes.len(), 2);
-    for operation in [
-        Operation::Tombstone,
-        Operation::Purge,
-        Operation::Tombstone,
-        Operation::Purge,
-    ] {
+    for _ in 0..2 {
         access
             .objects
-            .inject(operation, Fault::Fail(HubError::Unavailable));
+            .inject(Operation::Release, Fault::Fail(HubError::Unavailable));
     }
-    assert!(delete_objects(store, &access).await.is_err());
+    assert!(release_objects(store, &access).await.is_err());
     state.refresh_hub_cut_delete_count();
     let (status, _, metrics) = state.health_report();
     assert_eq!(status, healthy);
@@ -436,51 +423,39 @@ async fn release_after_handoff_preserves_latch_when_hub_is_down_and_replays_afte
         read(&state, ID, A, 1).unwrap_err()["error"],
         "cut_takeover_closed"
     );
-    delete_objects(store, &access).await.unwrap();
+    release_objects(store, &access).await.unwrap();
+    assert!(access.objects.is_empty());
     assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
     assert_eq!(call(&state, "cut.release", ID).unwrap(), reply);
     assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
 }
 
 #[tokio::test]
-async fn interrupted_delete_retries_the_chunk_filter_after_its_tombstone() {
+async fn an_interrupted_release_is_asked_again_after_a_restart() {
     let (_dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let access = FixtureHub::default();
     seal(&state, ID, &[]).unwrap();
     Driver::default().tick(store, &access).await.unwrap();
     call(&state, "cut.abort", ID).unwrap();
-    let item = store.hub_outstanding_deletes().unwrap().pop().unwrap();
-    let token = ChunkToken::parse(&item.chunk_token).unwrap();
+    let object = owed_objects(store).pop().unwrap();
     let gate = Arc::new(Gate::default());
     access
         .objects
-        .inject(Operation::DeletePurge, Fault::Block(Arc::clone(&gate)));
-    let mut job = Box::pin(delete_objects(store, &access));
+        .inject(Operation::Release, Fault::Block(Arc::clone(&gate)));
+    let mut job = Box::pin(release_objects(store, &access));
     tokio::select! {
         () = gate.entered() => {},
-        result = &mut job => panic!("delete did not reach chunk purge: {result:?}"),
-        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("timed out waiting for delete"),
+        result = &mut job => panic!("the release did not reach the hub: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("timed out waiting for the release"),
     }
     drop(job);
-    assert!(matches!(
-        access.objects.info(&item.name).await,
-        Err(HubError::NotFound)
-    ));
-    assert!(access.objects.has_chunks(&token));
+    assert!(access.objects.has_chunks(&object));
     drop(state);
     let reopened = EngramStore::open(&descriptor).unwrap();
-    // A tombstone can make the ObjectStore delete return NotFound without
-    // touching chunks. The independent filtered step must still run.
-    access
-        .objects
-        .inject(Operation::Tombstone, Fault::Fail(HubError::NotFound));
-    delete_objects(&reopened, &access).await.unwrap();
-    assert!(access
-        .objects
-        .calls()
-        .ends_with(&[Operation::Tombstone, Operation::Purge]));
-    assert!(!access.objects.has_chunks(&token));
+    assert_eq!(reopened.hub_outstanding_delete_count().unwrap(), 1);
+    release_objects(&reopened, &access).await.unwrap();
+    assert!(access.objects.is_empty());
     assert_eq!(reopened.hub_outstanding_delete_count().unwrap(), 0);
 }
 
@@ -521,16 +496,16 @@ fn release_replays_after_process_is_killed_with_a_held_abort() {
                     );
                     assert_eq!(store.hub_outstanding_delete_count().unwrap(), 1);
                     assert!(store.hub_outstanding_deletes().unwrap().is_empty());
-                    let token: String = db(&descriptor)
+                    let name: String = db(&descriptor)
                         .query_row(
-                            "SELECT chunk_token FROM session_hub_object_tokens WHERE cut_id=?1",
+                            "SELECT name FROM session_hub_object_tokens WHERE cut_id=?1",
                             [ID],
                             |r| r.get(0),
                         )
                         .unwrap();
                     std::fs::write(
                         std::path::Path::new(&path).with_extension("abort_committed"),
-                        token,
+                        name,
                     )
                     .unwrap();
                     std::future::pending::<()>().await;
@@ -567,9 +542,8 @@ fn release_replays_after_process_is_killed_with_a_held_abort() {
     store.recover_hub_source_uploads().unwrap();
     let deletes = store.hub_outstanding_deletes().unwrap();
     assert_eq!(deletes.len(), 1);
-    assert_eq!(deletes[0].name, format!("{}/0", crate::hex16(&ID)));
     assert_eq!(
-        deletes[0].chunk_token,
+        deletes[0].name,
         std::fs::read_to_string(path.with_extension("abort_committed")).unwrap()
     );
     let state = EngramState {
@@ -585,10 +559,7 @@ fn release_replays_after_process_is_killed_with_a_held_abort() {
         .block_on(async {
             Driver::default().tick(store, &access).await.unwrap();
         });
-    assert_eq!(
-        access.objects.calls(),
-        [Operation::Tombstone, Operation::Purge, Operation::PurgeMeta]
-    );
+    assert_eq!(access.objects.calls(), [Operation::Release]);
     assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
     assert_eq!(
         call(&state, "cut.abort", ID).unwrap(),

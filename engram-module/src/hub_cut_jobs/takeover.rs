@@ -15,7 +15,7 @@ use engram_store::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::hub_objects::{HubImportSource, ImportObjectSource};
+use crate::hub_objects::{HubImportSource, ImportObjectSource, ObjectRef};
 use crate::session_door::invalid_field;
 
 #[path = "restore.rs"]
@@ -36,7 +36,7 @@ tokio::task_local! {
 struct PreparedManifest {
     key: zeroize::Zeroizing<[u8; 32]>,
     items: Arc<[ManifestItem]>,
-    token: Option<ChunkToken>,
+    hub_object: Option<ObjectRef>,
 }
 
 #[derive(Default)]
@@ -484,7 +484,7 @@ async fn receive_manifest(
     ids: ImportIds,
     key: &[u8; 32],
     cancel: &CancellationToken,
-) -> Result<(Vec<u8>, Option<ChunkToken>)> {
+) -> Result<(Vec<u8>, Option<ObjectRef>)> {
     let object = cancellable(cancel, source.get(ObjectIndex::Manifest)).await??;
     let mut download = spool::Download::new(object)?;
     let mut opener = FrameOpener::new(key, &ids.frame_id, ObjectIndex::Manifest);
@@ -494,7 +494,7 @@ async fn receive_manifest(
         bytes.extend(opener.open_frame(&wire, last)?);
     }
     opener.finish()?;
-    Ok((bytes, download.token()))
+    Ok((bytes, download.hub_object()))
 }
 
 async fn verify_manifest(
@@ -502,7 +502,7 @@ async fn verify_manifest(
     store: &EngramStore,
     id: [u8; 16],
     manifest_items: Arc<[ManifestItem]>,
-    token: Option<ChunkToken>,
+    hub_object: Option<ObjectRef>,
 ) -> Result<()> {
     let sessions: BTreeSet<_> = manifest_items.iter().map(|i| i.session_ref).collect();
     let lanes: Vec<_> = sessions
@@ -523,7 +523,8 @@ async fn verify_manifest(
             })
             .collect::<Result<Vec<_>>>()?;
         let items: Vec<_> = manifest_items.iter().map(import_item).collect();
-        match store.install_hub_manifest(id, &items, token.as_ref().map(ChunkToken::as_str))? {
+        let name = hub_object.map(|object| object.to_string());
+        match store.install_hub_manifest(id, &items, name.as_deref())? {
             HubManifestInstall::Ready => Ok(()),
             HubManifestInstall::CompactionInFlight => Err(Stop::Deferred),
             HubManifestInstall::Closed => Err(Stop::Closed),
@@ -581,7 +582,7 @@ async fn import_stream(
 
     let store = store.clone();
     let key = key.clone();
-    let token = download.token();
+    let name = download.hub_object().map(|object| object.to_string());
     let size = download.size();
     let retries = Arc::clone(&context.guard.active.retries);
     tokio::task::spawn_blocking(move || {
@@ -589,7 +590,7 @@ async fn import_stream(
         let imported = store.import_hub_takeover_stream_with_progress(
             job_id,
             &import_item(item),
-            token.as_ref().map(ChunkToken::as_str),
+            name.as_deref(),
             crate::session::writer::MAX_RECORD_BYTES,
             || spool.reader(&key, frame_id, index, size),
             || retries.lock().unwrap().progress(job_id, index),
@@ -619,43 +620,43 @@ async fn hub_takeover(
     let cancel = &context.guard.cancel;
     let connect = || async { Ok(cancellable(cancel, access.objects()).await??) };
     let active = context.guard.active;
+    let identity = CutIdentity {
+        cut_id: job.id,
+        author_box: job.request.author,
+        receiver_box: job.receiver,
+    };
+    let sealed = SealedKey::from_bytes(&job.request.sealed_key).map_err(|error| match error {
+        SealedKeyError::Malformed => Stop::code("verify_failed"),
+        SealedKeyError::UnsupportedScheme => Stop::Failure(HubTakeoverFailure {
+            index: None,
+            code: "invalid_request".into(),
+            detail: Some(json!({"field":"sealedKey","message":error.to_string()})),
+        }),
+    })?;
     let mut hub = None;
     let prepared = match active.take_manifest(job.id) {
         Some(prepared) => prepared,
         None => {
-            let identity = CutIdentity {
-                cut_id: job.id,
-                author_box: job.request.author,
-                receiver_box: job.receiver,
-            };
-            let sealed =
-                SealedKey::from_bytes(&job.request.sealed_key).map_err(|error| match error {
-                    SealedKeyError::Malformed => Stop::code("verify_failed"),
-                    SealedKeyError::UnsupportedScheme => Stop::Failure(HubTakeoverFailure {
-                        index: None,
-                        code: "invalid_request".into(),
-                        detail: Some(json!({"field":"sealedKey","message":error.to_string()})),
-                    }),
-                })?;
             let key = cancellable(cancel, access.open_key(&sealed, &identity)).await??;
             let objects = retry_hub(store, job.id, cancel, connect).await?;
             hub = Some(objects);
             let source = HubImportSource {
                 hub: objects,
-                cut_id: job.id,
+                identity,
+                key: &sealed,
             };
-            let (manifest, token) = retry_hub(store, job.id, cancel, || async {
-                let (bytes, token) = receive_manifest(store, &source, ids, &key, cancel).await?;
+            let (manifest, hub_object) = retry_hub(store, job.id, cancel, || async {
+                let (bytes, object) = receive_manifest(store, &source, ids, &key, cancel).await?;
                 Ok((
                     Manifest::decode(&bytes, &identity, &job.request.manifest_sha256)?,
-                    token,
+                    object,
                 ))
             })
             .await?;
             PreparedManifest {
                 key,
                 items: manifest.items.into(),
-                token,
+                hub_object,
             }
         }
     };
@@ -664,7 +665,7 @@ async fn hub_takeover(
         store,
         job.id,
         Arc::clone(&prepared.items),
-        prepared.token.clone(),
+        prepared.hub_object.clone(),
     )
     .await;
     if matches!(result, Err(Stop::Deferred)) {
@@ -684,7 +685,8 @@ async fn hub_takeover(
         };
         let source = HubImportSource {
             hub: objects,
-            cut_id: job.id,
+            identity,
+            key: &sealed,
         };
         let result = retry_hub(store, job.id, cancel, || {
             import_stream(
@@ -873,13 +875,13 @@ mod source_tests {
     use crate::hub_objects::ImportObject;
     use cortexkit_store_types::StorageBackend;
 
-    struct TokenlessSource {
+    struct LocalSource {
         manifest: Vec<u8>,
         stream: Vec<u8>,
     }
 
     #[async_trait::async_trait]
-    impl ImportObjectSource for TokenlessSource {
+    impl ImportObjectSource for LocalSource {
         async fn get(&self, index: ObjectIndex) -> std::result::Result<ImportObject, HubError> {
             let frame = match index {
                 ObjectIndex::Manifest => self.manifest.clone(),
@@ -889,14 +891,14 @@ mod source_tests {
             Ok(ImportObject {
                 wire_len: frame.len() as u64,
                 frame_count: 1,
-                token: None,
+                hub_object: None,
                 chunks: Box::pin(futures_util::stream::iter([Ok(frame)])),
             })
         }
     }
 
     #[tokio::test]
-    async fn tokenless_source_uses_frame_id_but_imports_under_job_id() {
+    async fn local_source_uses_frame_id_but_imports_under_job_id() {
         let (dir, descriptor, state) = setup();
         let store = state.store.as_ref().unwrap();
         let ids = ImportIds {
@@ -944,12 +946,12 @@ mod source_tests {
                 .unwrap()
                 .unwrap()
         };
-        let source = TokenlessSource {
+        let source = LocalSource {
             manifest: frame(ObjectIndex::Manifest, &manifest),
             stream: frame(ObjectIndex::Stream(0), payload),
         };
         let guard = state.hub_cuts.importing.start(ids.job_id);
-        let (bytes, token) = receive_manifest(store, &source, ids, &key, &guard.cancel)
+        let (bytes, hub_object) = receive_manifest(store, &source, ids, &key, &guard.cancel)
             .await
             .unwrap();
         let items: Arc<[_]> = Manifest::decode(&bytes, &identity, &request.manifest_sha256)
@@ -957,9 +959,15 @@ mod source_tests {
             .items
             .into();
         for _ in 0..2 {
-            verify_manifest(&state, store, ids.job_id, Arc::clone(&items), token.clone())
-                .await
-                .unwrap();
+            verify_manifest(
+                &state,
+                store,
+                ids.job_id,
+                Arc::clone(&items),
+                hub_object.clone(),
+            )
+            .await
+            .unwrap();
         }
         let free_space = |_: &Path| Ok(u64::MAX);
         let context = ImportContext {

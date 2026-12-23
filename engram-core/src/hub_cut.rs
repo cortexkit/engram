@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hpke::{
@@ -23,6 +26,7 @@ pub const FRAME_PLAIN_LEN: usize = FRAME_WIRE_LEN - FRAME_OVERHEAD;
 
 const INFO_PREFIX: &str = "ck-bus-seal/v1/engram/";
 const KEY_AAD: &[u8] = b"engram-cut-key/v1";
+const OBJECT_ID_DOMAIN: &[u8] = b"engram-cut-object/v1";
 const ENC_LEN: usize = 32;
 const HPKE_PAYLOAD_LEN: usize = ENC_LEN + 32 + 16;
 const LEGACY_SEALED_KEY_LEN: usize = 80;
@@ -50,6 +54,35 @@ pub enum ObjectIndex {
     Manifest,
 }
 
+impl ObjectIndex {
+    fn label(self) -> String {
+        match self {
+            Self::Stream(index) => index.to_string(),
+            Self::Manifest => "manifest".into(),
+        }
+    }
+}
+
+/// The last part of an object's name on the hub: 22 characters of
+/// `[A-Za-z0-9_-]`. The sender and the receiver each compute it, because both
+/// have the sealed key. Every upload attempt seals its key with new randomness,
+/// so no two attempts share an id.
+///
+/// The hash input is the domain string, the cut id (16 bytes), the sealed key
+/// without its scheme byte (80 bytes), and the index label after one byte with
+/// its length.
+pub fn object_id(cut_id: &[u8; 16], key: &SealedKey, index: ObjectIndex) -> String {
+    let KeyEnvelope::HpkeX25519(sealed) = &key.0;
+    let label = index.label();
+    let mut hash = Sha256::new();
+    hash.update(OBJECT_ID_DOMAIN);
+    hash.update(cut_id);
+    hash.update(sealed);
+    hash.update([u8::try_from(label.len()).expect("an index has at most 20 digits")]);
+    hash.update(label);
+    URL_SAFE_NO_PAD.encode(&hash.finalize()[..16])
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
 
@@ -61,13 +94,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn frame_aad(cut_id: &[u8; 16], index: ObjectIndex, frame: usize, last: bool) -> String {
-    let index = match index {
-        ObjectIndex::Stream(index) => index.to_string(),
-        ObjectIndex::Manifest => "manifest".into(),
-    };
     format!(
-        "engram-cut-frame/v1|{}|{index}|{frame}|{}",
+        "engram-cut-frame/v1|{}|{}|{frame}|{}",
         hex(cut_id),
+        index.label(),
         u8::from(last)
     )
 }
@@ -507,8 +537,8 @@ impl Manifest {
     pub fn estimated_store_bytes(&self, manifest_len: u64) -> u64 {
         fn object_bytes(plain: u64) -> u64 {
             // JetStream counts the chunk subject and message bookkeeping as well
-            // as its encrypted payload. ObjectStore also writes one metadata
-            // message per object. Leave room for both in the stream's byte cap.
+            // as its encrypted payload. One description message follows per
+            // object. Leave room for both in the stream's byte cap.
             const MESSAGE_ALLOWANCE: u64 = 128;
             const METADATA_ALLOWANCE: u64 = 1024;
             let frames = plain.div_ceil(FRAME_PLAIN_LEN as u64).max(1);
