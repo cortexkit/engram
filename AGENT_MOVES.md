@@ -85,7 +85,11 @@ backup off. Follow the [hub cut wire contract](SESSION_WRITER_CONTRACT.md#hub-cu
 for request and reply fields, limits and polling states. The driver orders the
 steps as follows:
 
-1. Prepare and freeze participant data before `cut.seal` on the source. Poll
+1. Prepare and freeze participant data before `cut.seal` on the source. A
+   participant is prepared once `session.admit` answers a `durableOffset` at or
+   past the end of its stream. Do not wait for `cloudOffset` and do not call
+   `session.cover`: without cloud backup that offset stays zero, and the move
+   would never go on. The files reach the hub only after the seal. Poll
    `cut.status` until the cut is sealed before forwarding the cut credentials.
 2. Start `cut.takeover` on the receiver before staging any imports. If the job
    failure is retryable, repeat the identical takeover request. Wait for

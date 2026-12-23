@@ -200,9 +200,7 @@ pub(crate) fn read_verified_session_head(
             "current token holder signature is invalid".into(),
         ));
     }
-    let receipt = store
-        .and_then(|store| store.session_history_receipt(session_ref).ok().flatten())
-        .filter(|receipt| receipt.device == ks.device_pseudonym);
+    let receipt = store.and_then(|store| store.session_history_receipt(session_ref).ok().flatten());
     let head_seq = status["tokenSeq"].as_u64();
     if !receipt
         .as_ref()

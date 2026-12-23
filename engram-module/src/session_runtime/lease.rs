@@ -656,10 +656,12 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
-        // A fresh acquisition may reuse only an eligible receipt naming this
-        // device. Foreign loss and destructive history transitions invalidate
-        // that proof; a signed head belonging to another device also prevents
-        // the receipt from being reused.
+        // Reads the whole history unless a receipt says it was read already.
+        // The store deletes a receipt when another computer took the lease or
+        // when this computer gave the conversation away. A fresh acquisition
+        // reuses only a receipt whose head this device signed. Recovery and an
+        // idle wake continue a lease of this device, so they may also reuse one
+        // whose head another device signed.
         let own_receipt = store
             .session_history_receipt(session_ref)
             .map_err(store_error)?
@@ -847,9 +849,9 @@ impl EngramState {
                     let identity = (token.body.token_seq, blob.object_id, blob.object_b3());
                     let mut fence =
                         TakeoverImportFence::new(store, target, ks, session_ref, Some(identity));
-                    let own_head = own_history_head(ks, &blob, &token, &ancestry_status);
+                    let head = history_head(ks, &blob, &token, &ancestry_status);
                     let exact = if allow_exact {
-                        own_head.clone().and_then(|head| {
+                        head.clone().and_then(|head| {
                             exact_history_extension(store, target, ks, &token, &cache, head)
                         })
                     } else {
@@ -857,7 +859,7 @@ impl EngramState {
                     };
                     extension = match exact {
                         Ok(extension) => {
-                            if let Ok(mut head) = own_head {
+                            if let Ok(mut head) = head {
                                 head.streams.clone_from(&extension.streams);
                                 exact_receipt = Some(head);
                             }
@@ -877,7 +879,7 @@ impl EngramState {
                                 &token,
                                 &cache,
                             )?;
-                            if let (Ok(mut head), Some(verified)) = (own_head, verified.as_ref()) {
+                            if let (Ok(mut head), Some(verified)) = (head, verified.as_ref()) {
                                 head.streams.clone_from(&verified.streams);
                                 history_receipt = Some(head);
                             }

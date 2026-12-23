@@ -1685,7 +1685,6 @@ impl CloudTokenCasPublisher<'_> {
                 || previous.head.token_digest.map(|hash| hash.0) != Some(receipt.token_hash)
                 || previous.head.header_hash.map(|hash| hash.0) != Some(receipt.header_hash)
                 || previous.closure_digest.0 != receipt.closure_digest
-                || receipt.device != device
             {
                 return None;
             }

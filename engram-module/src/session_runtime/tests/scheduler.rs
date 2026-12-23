@@ -2766,7 +2766,7 @@ fn idle_wake_after_handoff_and_take_reuses_exact_head_real_worker() {
 }
 
 #[test]
-fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
+fn idle_wake_walks_slabs_once_after_each_foreign_write_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
@@ -2830,13 +2830,50 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
     assert_eq!(
         lines,
         [format!(
-            "session {} checked whole history: head signed by another device",
+            "session {} checked whole history: receipt names a different cloud head",
+            hex16(&id)
+        )]
+    );
+
+    // Wakes and returns what the check said and how many slabs it read.
+    let wake = |end: u64| {
+        release_for_idle_wake(&state, &target, id);
+        proxy.take_requests();
+        let refusal = door_admit(&state, id, end, b"zz").unwrap_err();
+        assert_eq!(refusal["error"], "lease_acquiring");
+        let lines = finish_door_wake(&state);
+        (lines, count_idle_wake_slab_gets(&proxy, &slabs))
+    };
+    let newest = vec![format!("session {} checked newest state", hex16(&id))];
+    // Nobody has written here, so the head still has the other computer's
+    // signature. It was read once and must not be read again at every wake.
+    assert_eq!(wake(offset + 2), (newest.clone(), 0));
+    // This computer's own next head continues that proof.
+    assert_eq!(
+        door_admit(&state, id, offset + 2, b"cc").unwrap()["durableOffset"],
+        offset + 4
+    );
+    session_idle_settle(&state, &target, id);
+    assert_eq!(wake(offset + 4), (newest, 0));
+
+    // Another write over there ends it: the history is read again.
+    release_for_idle_wake(&state, &target, id);
+    session_fix_acquire(&foreign, &foreign_target, id);
+    door_admit(&foreign, id, offset + 4, b"dd").unwrap();
+    session_idle_settle(&foreign, &foreign_target, id);
+    release_for_idle_wake(&foreign, &foreign_target, id);
+    let refusal = door_admit(&state, id, offset + 4, b"ee").unwrap_err();
+    assert_eq!(refusal["error"], "lease_acquiring");
+    assert_eq!(
+        finish_door_wake(&state),
+        [format!(
+            "session {} checked whole history: receipt names a different cloud head",
             hex16(&id)
         )]
     );
     assert_eq!(
-        door_admit(&state, id, offset + 2, b"cc").unwrap()["durableOffset"],
-        offset + 4
+        door_admit(&state, id, offset + 6, b"ee").unwrap()["durableOffset"],
+        offset + 8
     );
     drop(foreign);
     drop(state);

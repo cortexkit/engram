@@ -153,15 +153,24 @@ pub(crate) struct VerifiedSessionExtension {
     pub(crate) streams: Vec<engram_store::SessionHistoryStream>,
 }
 
-pub(crate) fn own_history_head(
+/// The cloud head as a receipt, for a head that this computer may write after
+/// without reading the history again once it has read it. The signer can be
+/// another computer: a conversation that moved here keeps its last head until
+/// somebody writes in it, and reading all of it at every start proves nothing
+/// new. The receipt names the signer, and an exact match is still required of
+/// the head, this computer's own lease and its local index.
+pub(crate) fn history_head(
     ks: &keystore::Keystore,
     blob: &engram_core::cloud::token::TokenBlob,
     token: &engram_core::cloud::token::SignedToken,
     status: &serde_json::Value,
 ) -> Result<engram_store::SessionHistoryReceipt, &'static str> {
-    let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key();
-    if token.body.holder != ks.device_pseudonym || !token.verify(&own_key) {
-        return Err("head signed by another device");
+    let signer = token.body.holder;
+    if !ks.roster_devices.iter().any(|(key, device)| {
+        *device == signer
+            && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
+    }) {
+        return Err("head signed by a device outside the account");
     }
     if !status["handoffTo"].is_null()
         || !status["cutId"].is_null()
@@ -195,7 +204,7 @@ pub(crate) fn own_history_head(
             .as_str()
             .and_then(hex_to_16)
             .ok_or("missing closure digest")?,
-        device: ks.device_pseudonym,
+        device: signer,
         covered_seq: token.body.last_seq,
         streams: Vec::new(),
     })
