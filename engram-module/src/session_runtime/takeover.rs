@@ -721,6 +721,13 @@ pub(crate) fn save_takeover_binding(
             .put_session_protected_union(session_ref, blob.object_id, token.body.token_seq, &union)
             .map_err(store_error)?;
     }
+    // The history up to here is stored on this computer and in the cloud. Only
+    // the writer notes the first of the two otherwise, and it has nothing to do
+    // for a conversation that moved here and is only read. Without the note its
+    // lease would never be released, and every start would check it again.
+    store
+        .put_durable_watermark(session_ref, token.body.last_seq)
+        .map_err(store_error)?;
     confirm_session_coverage(store, session_ref, token.body.last_seq)
         .map_err(|error| ("takeover_verification_failed".into(), error))
 }
