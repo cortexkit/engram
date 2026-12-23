@@ -20,7 +20,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::process::Command;
+use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -149,6 +149,33 @@ pub(crate) fn write_workerd_wrapper(wrangler: &Path) -> Result<PathBuf, String> 
     cached_workerd_wrapper(&real_workerd(wrangler)?)
 }
 
+/// Write a script that can be started right away. Another process writes it,
+/// because Linux refuses to start a file that anybody has open for writing
+/// ("Text file busy"): a program that another test thread starts meanwhile
+/// would briefly inherit this process's open file.
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) -> std::io::Result<()> {
+    let mut shell = Command::new("/bin/sh")
+        .args(["-c", r#"umask 077 && cat > "$1" && chmod 700 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = shell
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(script.as_bytes());
+    let status = shell.wait()?;
+    written?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "the shell ended with {status}"
+        )))
+    }
+}
+
 #[cfg(unix)]
 fn cached_workerd_wrapper(real: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
@@ -181,15 +208,8 @@ exec {real} "$@" \
                 .as_nanos()
         ));
         let result = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(|error| format!("create temporary workerd wrapper: {error}"))?;
-            file.write_all(script.as_bytes())
+            write_executable(&temporary, &script)
                 .map_err(|error| format!("write workerd wrapper: {error}"))?;
-            file.set_permissions(fs::Permissions::from_mode(0o700))
-                .map_err(|error| format!("secure workerd wrapper: {error}"))?;
             match fs::rename(&temporary, &path) {
                 Ok(()) => Ok(()),
                 Err(_) if path.exists() => {
@@ -506,13 +526,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wrapper_cache_reuses_path_and_inode() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::MetadataExt;
         let dir = std::env::temp_dir().join(format!("engram-wrapper-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let binary = dir.join("fake-workerd");
-        fs::write(&binary, "#!/bin/sh\necho fake-workerd-output\n").unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&binary, "#!/bin/sh\necho fake-workerd-output\n").unwrap();
         let first = cached_workerd_wrapper(&binary).unwrap();
         let second = cached_workerd_wrapper(&binary).unwrap();
         assert_eq!(first, second);
