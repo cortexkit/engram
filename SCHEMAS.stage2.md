@@ -121,9 +121,12 @@ and no approval is cached. One operation asks once: a call without `fresh`
 that resumes this device's recorded, unfinished `engram.backup_wipe`, and an
 `engram.purge` call that resumes this device's recorded purge, ask nothing,
 because the person already approved that exact recorded act and the resume
-sends no new one. A fresh operation asks again. Long or unsafe summaries
-are refused with `invalid_request`, never truncated. Caller-provided values
-are quoted and control, invisible and non-ASCII characters are escaped.
+sends no new one. A fresh operation asks again. A question holds at most
+200 characters. A long folder path or name loses its middle, shown as `...`,
+and a long list of restored parts becomes a complete count. Anything else that
+is too long is refused with `invalid_request`, never cut off. Values from the
+caller stand in quotation marks; a quotation mark, a control character or an
+invisible one inside them shows as its code, such as `\u{22}`.
 
 ## First-computer backup setup
 
