@@ -14,8 +14,11 @@ On every branch push and pull request:
 
 - Preflight: train-branch workflow preconditions, internal layout, Cargo path
   dependencies and Rust file sizes, plus their self-tests, the CI test partition
-  self-test, formatting, tooling regression tests, and locked Cargo metadata.
-  It must pass before compilation.
+  self-test, formatting, tooling regression tests, locked Cargo metadata, and
+  the doctor manifest. It must pass before compilation.
+- `scripts/check-doctor-manifest.sh` refuses an `engram-module/doctor-manifest.json`
+  that doesn't match our logging calls. After changing the text or the fields of
+  one, run it with `--write` and commit the result.
 - Workers run `scripts/check-file-sizes.sh` before delivery and
   `scripts/check-file-sizes.selftest.sh` when changing the file-size gate.
 - Parallel native and Windows Clippy (all workspace targets) and wasm build/Clippy.
