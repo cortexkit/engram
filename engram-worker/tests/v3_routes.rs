@@ -207,3 +207,17 @@ fn wrangler_deletes_session_class_without_a_binding() {
     assert!(!bindings.contains("EngramSessionDo"));
     assert!(config.contains("deleted_classes = [\"EngramSessionDo\"]"));
 }
+
+/// Cloudflare's per-request log holds a customer's IP address beside the
+/// account number in the URL, and it is on unless the config turns it off.
+#[test]
+fn wrangler_keeps_no_log_of_customers_requests() {
+    let logs = include_str!("../wrangler.toml")
+        .split_once("[observability.logs]")
+        .unwrap()
+        .1
+        .split("\n[")
+        .next()
+        .unwrap();
+    assert!(logs.lines().any(|line| line == "invocation_logs = false"));
+}

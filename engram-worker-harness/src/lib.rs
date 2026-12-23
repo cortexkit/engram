@@ -3122,7 +3122,7 @@ version = "0.2.126"
             .filter(|line| !line.starts_with("main ="))
             .collect();
         assert_eq!(kept, expected);
-        assert!(derived.contains("[observability]"));
+        assert!(derived.contains("[observability.logs]"));
         assert!(derived.contains("[[migrations]]"));
     }
 

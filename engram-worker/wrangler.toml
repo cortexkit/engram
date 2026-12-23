@@ -22,12 +22,17 @@ routes = [{ pattern = "backup.cortexkit.io", custom_domain = true }]
 # that feature compiles in the runtime-test controls.
 command = "cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml && cargo install -q worker-build --version 0.8.7 --locked && worker-build --release"
 
-# Keep Worker and Durable Object logs, exceptions included, for later reading.
-# Without this the only witness to a failed request is a live `wrangler tail`,
-# and a Durable Object that dies while nobody is tailing leaves nothing but a
+# Keep our own log lines and uncaught exceptions for later reading. Without
+# this the only witness to a failed request is a live `wrangler tail`, and a
+# Durable Object that dies while nobody is tailing leaves nothing but a
 # `scriptThrewException` count in analytics.
-[observability]
+#
+# Cloudflare's own line for every request stays off: it would store a
+# customer's IP address beside their account number. The edge logs each failed
+# request itself, with its route and error.
+[observability.logs]
 enabled = true
+invocation_logs = false
 
 [durable_objects]
 bindings = [
