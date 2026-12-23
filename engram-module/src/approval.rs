@@ -1266,6 +1266,49 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_names_this_computer_even_when_the_request_gives_its_id() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let own = state.enrollment().unwrap().device_pseudonym;
+        let target = if cfg!(windows) { "C:/tmp/x" } else { "/tmp/x" };
+        let ask = |device: &[u8; 16], options: Value| {
+            let mut params = json!({
+                "device": hex16(device), "generation": 3, "paths": ["a/b"], "targetRoot": target,
+            });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            prepare(&state, RESTORE_RUN_OP, &params).unwrap()
+        };
+        let question = |computer: &str, files: &str| {
+            Some(format!(
+                "restore \"a/b\" from backup 3 of {computer} into \"{target}\"; {files}"
+            ))
+        };
+        let untouched = "no existing file is replaced";
+        let replaced = "existing files are replaced or deleted";
+        assert_eq!(ask(&own, json!({})), question("this computer", untouched));
+        assert_eq!(
+            ask(&[0xCD; 16], json!({"overwrite": false})),
+            question("computer cdcdcdcd", untouched)
+        );
+        assert_eq!(
+            ask(&own, json!({"overwrite": true})),
+            question("this computer", &format!("{replaced}, copies stay 7 days"))
+        );
+        assert_eq!(
+            ask(&own, json!({"overwrite": true, "keepBackup": false})),
+            question("this computer", &format!("{replaced}, without a copy"))
+        );
+        assert_eq!(ask(&own, json!({"dryRun": true})), None);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn deep_project_folders_and_a_long_app_name_still_fit_the_bring_prompt() {
         let base = if cfg!(windows) {
             "C:/Users/ada"
