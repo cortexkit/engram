@@ -33,7 +33,24 @@ impl DeleteBlocker {
     }
 }
 
+/// Whether the account's current roster lists this computer. The caller's
+/// transaction decides, so a computer that is on the roster when the signed
+/// act lands is protected whatever the signer saw before.
+fn on_roster<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<bool> {
+    Ok(!query::<_, serde::de::IgnoredAny>(
+        rows,
+        "SELECT 1 FROM v2_roster WHERE device=? LIMIT 1",
+        &[blob(device)],
+    )?
+    .is_empty())
+}
+
 /// An incomplete source scan cannot establish that a generation is unused.
+///
+/// "Newest" and "holds the last copy" protect a computer that will back up
+/// again. A computer that was taken off the account never does, so nothing
+/// newer would ever release its last backup; there only a running restore or
+/// publication blocks. The roster is read only when one of the two would block.
 pub(super) fn delete_blocker<B: SqlBackend>(
     rows: &SqlRows<B>,
     key: GenerationKey,
@@ -49,13 +66,16 @@ pub(super) fn delete_blocker<B: SqlBackend>(
         .head(key.device)
         .map_err(core_error)?
         .is_some_and(|id| id.as_slice() == manifest)
+        && on_roster(rows, key.device)?
     {
         Some(DeleteBlocker::Newest)
     } else if sources.is_none_or(|sources| sources.contains(&key))
         || alarm_pages::live_pin(rows, key, rows.request_time())?
     {
         Some(DeleteBlocker::InUse)
-    } else if alarm_pages::active_floor_with_legacy(rows, key, legacy)? {
+    } else if alarm_pages::active_floor_with_legacy(rows, key, legacy)?
+        && on_roster(rows, key.device)?
+    {
         Some(DeleteBlocker::HoldsLastCopy)
     } else {
         None
@@ -135,6 +155,9 @@ impl DeleteGenerations {
             }));
         }
 
+        if !on_roster(rows, self.device)? {
+            release_removed_computer(rows, self.device, &self.ranks)?;
+        }
         let scan = alarm_pages::scan_number(rows)?;
         for (rank, _) in self.ranks {
             transition(
@@ -150,6 +173,57 @@ impl DeleteGenerations {
         arm(rows, now)?;
         Ok(None)
     }
+}
+
+/// Let go of what else holds the named generations of a computer that is no
+/// longer on the roster. Removal waits while an entry floor or the stored head
+/// names a generation, and for this computer no later backup would move them.
+///
+/// The rows keep the shape every earlier Worker reads: a floor released at its
+/// own rank, and a floors row without a head, as before a first publication.
+fn release_removed_computer<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    ranks: &[(u64, Id)],
+) -> R<()> {
+    let named: BTreeSet<u64> = ranks.iter().map(|(rank, _)| *rank).collect();
+    let mut legacy = legacy_floors(rows, device)?;
+    let held: Vec<Id> = legacy
+        .iter()
+        .filter(|(_, floor)| named.contains(&floor.captured) && floor.captured != floor.released)
+        .map(|(entry, _)| *entry)
+        .collect();
+    // A keyed row is newer than the legacy entry it masks.
+    let masked = named_floor_rows(rows, device, &held)?;
+    for entry in &held {
+        let floor = legacy.remove(entry).ok_or_else(corrupt)?;
+        if !masked.contains_key(entry) {
+            let released = floor.captured;
+            put_floor(rows, device, *entry, Floor { released, ..floor })?;
+        }
+    }
+    if !held.is_empty() {
+        write_legacy_floors(rows, device, &legacy)?;
+    }
+    for rank in &named {
+        exec(
+            rows,
+            "UPDATE v3_entry_floors INDEXED BY v3_entry_floors_active_rank
+             SET released=rank WHERE device=? AND rank=? AND rank<>released",
+            &[blob(device), number(*rank)?],
+        )?;
+    }
+    let head = super::super::store::SqlStore::existing(rows)
+        .head(device)
+        .map_err(core_error)?;
+    if head.is_some_and(|head| ranks.iter().any(|(_, manifest)| *manifest == head)) {
+        exec(
+            rows,
+            "UPDATE v3_floors SET head=NULL WHERE device=?",
+            &[blob(device)],
+        )?;
+    }
+    Ok(())
 }
 
 fn first_blocker<B: SqlBackend>(

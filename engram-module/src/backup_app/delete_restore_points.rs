@@ -161,6 +161,9 @@ fn prepare(
     let answer = if query.dry_run {
         let mut reply = plan.reply(None);
         reply["viewDigest"] = json!(digest);
+        if plan.removes_last {
+            reply["removesLast"] = json!(true);
+        }
         Ok(reply)
     } else if let Some(refusal) = matches!(query.selector, Selector::Ranks(_))
         .then(|| plan::rank_refusal(&plan.keep))

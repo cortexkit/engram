@@ -1,5 +1,6 @@
-use super::super::list::{Blocker, Generation, GenerationPage};
+use super::super::list::{Blocker, Generation, GenerationPage, GenerationState};
 use super::{invalid, Cloud, Refusal};
+use crate::enrollment::device_name::in_words;
 use crate::{cloud, hex16, hex32};
 use engram_core::control::DELETE_GENERATIONS_MAX;
 use serde::{Deserialize, Serialize};
@@ -65,7 +66,14 @@ impl Query {
 
     pub fn plan(&self, cloud: &Cloud) -> Result<Plan, Refusal> {
         let rows = read_rows(cloud, self.device, &self.selector)?;
-        Plan::resolve(self, cloud.ks.account_generation, rows)
+        let mut plan = Plan::resolve(self, cloud.ks.account_generation, rows)?;
+        // The Worker blocks the newest point of every computer on the account,
+        // so a plan can only cover all points of a computer that was removed.
+        if !plan.is_empty() {
+            let all = read_rows(cloud, self.device, &Selector::OlderThan(u64::MAX))?;
+            plan.removes_last = plan.covers(&all);
+        }
+        Ok(plan)
     }
 }
 
@@ -130,6 +138,10 @@ pub(super) struct Plan {
     pub keep: Vec<Kept>,
     remaining: usize,
     estimate: Option<u64>,
+    /// Nothing of this computer stays in the cloud after the deletion. A
+    /// journal from an older daemon doesn't say.
+    #[serde(default)]
+    pub removes_last: bool,
 }
 
 impl Plan {
@@ -189,6 +201,14 @@ impl Plan {
             keep,
             remaining,
             estimate,
+            removes_last: false,
+        })
+    }
+
+    /// Whether every point in `rows` is in this plan or already being deleted.
+    fn covers(&self, rows: &BTreeMap<u64, Generation>) -> bool {
+        rows.values().all(|row| {
+            row.state == GenerationState::Removing || self.points.iter().any(|p| p.rank == row.rank)
         })
     }
 
@@ -236,6 +256,23 @@ impl Plan {
     }
 
     pub fn summary(&self, own: [u8; 16]) -> Result<String, Refusal> {
+        if self.removes_last {
+            let points = match self.points.len() {
+                1 => "the last restore point".into(),
+                all => format!("all {all} restore points"),
+            };
+            // An unknown name gives the bare start of the computer's ID.
+            let name = in_words(&self.device, 80);
+            let kind = if name.starts_with('"') {
+                ""
+            } else {
+                "computer "
+            };
+            return crate::operator_confirm::summary(format!(
+                "Delete {points} of {kind}{name}? Nothing of that computer stays in the cloud."
+            ))
+            .map_err(Into::into);
+        }
         let device = hex16(&self.device);
         let local = (self.device == own)
             .then(crate::enrollment::device_name::system_name)
@@ -400,5 +437,53 @@ mod tests {
                 {"generation":2,"reason":"changed"}, {"generation":3,"reason":"newest"},
             ])
         );
+    }
+    #[test]
+    fn removes_last_only_if_every_other_point_is_already_going() {
+        let select = |ranks: &[u64]| Query {
+            device: [17; 16],
+            selector: Selector::Ranks(ranks.iter().copied().collect()),
+            dry_run: true,
+        };
+        let mut all = BTreeMap::from([
+            (1, row(1, 1, Value::Null, json!(10))),
+            (2, row(2, 2, Value::Null, json!(10))),
+        ]);
+        let picked = |ranks: &[u64], all: &BTreeMap<u64, Generation>| {
+            let rows = ranks
+                .iter()
+                .map(|rank| {
+                    (
+                        *rank,
+                        row(*rank, all[rank].captured_at, Value::Null, json!(10)),
+                    )
+                })
+                .collect();
+            let mut plan = Plan::resolve(&select(ranks), 8, rows).unwrap();
+            plan.removes_last = plan.covers(all);
+            plan
+        };
+        let one_of_two = picked(&[2], &all).summary([0; 16]).unwrap();
+        assert!(
+            one_of_two.starts_with("Delete 1 restore points of"),
+            "{one_of_two}"
+        );
+        assert!(!one_of_two.contains("Nothing"), "{one_of_two}");
+        assert_eq!(
+            picked(&[1, 2], &all).summary([0; 16]).unwrap(),
+            "Delete all 2 restore points of computer 11111111? \
+             Nothing of that computer stays in the cloud."
+        );
+
+        all.get_mut(&1).unwrap().state = GenerationState::Removing;
+        assert_eq!(
+            picked(&[2], &all).summary([0; 16]).unwrap(),
+            "Delete the last restore point of computer 11111111? \
+             Nothing of that computer stays in the cloud."
+        );
+        // A journal written before this field existed still decodes.
+        let mut old = serde_json::to_value(picked(&[2], &all)).unwrap();
+        old.as_object_mut().unwrap().remove("removes_last");
+        assert!(!serde_json::from_value::<Plan>(old).unwrap().removes_last);
     }
 }

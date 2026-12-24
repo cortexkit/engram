@@ -2,10 +2,8 @@ use super::*;
 
 #[path = "delete_generations/reclamation.rs"]
 mod reclamation;
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+#[path = "delete_generations/removed_computer.rs"]
+mod removed_computer;
 
 fn report(t: &Test, key: &SigningKey, version: u32) {
     let pubkey = hex(key.verifying_key().as_bytes());
@@ -122,6 +120,7 @@ fn delete_generations_refuses_pin_open_source_overflow_and_manifest_races() {
 #[test]
 fn delete_generations_reports_first_reason_per_rank_and_highest_code() {
     let (_h, t) = setup();
+    t.enroll(DEVICE);
     let now = t.now();
     t.pause_at(now);
     report(&t, &t.key, 1);

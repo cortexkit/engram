@@ -1094,6 +1094,12 @@ fn backup_app_contract_samples_match_production_replies() {
         &first,
         head,
     ));
+    runtime.block_on(removed_computer_replies(
+        &mut route,
+        &mut samples,
+        &client,
+        account,
+    ));
     runtime.block_on(quota_replies(&mut route, &mut samples));
     runtime.block_on(left_out_replies(&mut route, &mut samples, account));
     runtime.block_on(credit_replies(&mut route, &mut samples, account));
@@ -1409,6 +1415,49 @@ async fn left_out_replies(route: &mut Route, samples: &mut Samples<'_>, account:
         )
         .await;
     record(None, None);
+}
+
+/// The last backup of a computer that is no longer on the account.
+async fn removed_computer_replies(
+    route: &mut Route,
+    samples: &mut Samples<'_>,
+    client: &WorkerClient,
+    account: [u8; 16],
+) {
+    const GONE: [u8; 16] = [0x66; 16];
+    let computer = crate::hex16(&GONE);
+    let hook = |request| tokio::task::block_in_place(|| worker_hook(client, account, request));
+    let (manifest, entry) = ([0x67u8; 16], [0x68u8; 16]);
+    hook(json!({"operation":"retention_fixture", "data":{
+        "action":"seed", "device":GONE, "rank":5, "manifest":manifest, "full":[manifest],
+        "generation_section":[manifest], "sections":[[entry, [manifest]]],
+        "state":0, "published_at":SAMPLE_AT, "head":true, "captured":[entry],
+    }}));
+    let list = route
+        .call(
+            samples,
+            "restore-points-removed-computer",
+            "backup.list",
+            json!({"computer":computer}),
+            None,
+        )
+        .await;
+    assert_eq!(list["result"]["items"][0]["deletable"], true);
+    let preview = route
+        .call(
+            samples,
+            "delete-preview-removed-computer",
+            "backup.delete_restore_points",
+            json!({"computer":computer,"generations":[5],"dryRun":true,"requestKey":"gone"}),
+            None,
+        )
+        .await;
+    assert_eq!(preview["result"]["removesLast"], true);
+    for table in ["v3_generations", "v3_entry_floors", "v3_floors"] {
+        hook(json!({"operation":"sweep_fixture", "data":{
+            "action":"sql", "sql":format!("DELETE FROM {table} WHERE device=x'{computer}'"),
+        }}));
+    }
 }
 
 async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {

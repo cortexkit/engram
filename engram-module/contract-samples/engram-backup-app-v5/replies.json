@@ -303,6 +303,25 @@
         }
       }
     },
+    "delete-preview-removed-computer": {
+      "frame": "response",
+      "method": "backup.delete_restore_points",
+      "reply": {
+        "result": {
+          "computer": "66666666666666666666666666666666",
+          "delete": [
+            {
+              "generation": 5,
+              "manifestId": "67676767676767676767676767676767"
+            }
+          ],
+          "keep": [],
+          "remaining": 0,
+          "removesLast": true,
+          "viewDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
     "delete-unsupported-computers": {
       "frame": "error",
       "method": "backup.delete_restore_points",
@@ -1179,6 +1198,25 @@
               "state": "kept",
               "thisComputer": true,
               "uploadedBytes": 12417
+            }
+          ]
+        }
+      }
+    },
+    "restore-points-removed-computer": {
+      "frame": "response",
+      "method": "backup.list",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "capturedAt": 1800000000000,
+              "computer": "66666666666666666666666666666666",
+              "deletable": true,
+              "deletableReason": null,
+              "generation": 5,
+              "state": "kept",
+              "thisComputer": false
             }
           ]
         }

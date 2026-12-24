@@ -9,6 +9,7 @@ use std::time::Duration;
 use subc_protocol::{session::OperatorConfirmReply, FrameType};
 
 mod read_refusals;
+mod removed_computer;
 
 #[test]
 fn worker_refusal_preserves_the_full_ranks_detail() {

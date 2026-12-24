@@ -934,7 +934,9 @@ action result.
   `capturedAt`, `state`, `deletable`, and `deletableReason`. A deletable row
   has `deletableReason:null`. Otherwise the reason is `newest`, `in_use`,
   `holds_last_copy`, or `removing`; `not_available` means the Worker did not
-  report deletion eligibility. Use `deletable`, not `state`, for selection.
+  report deletion eligibility. `newest` and `holds_last_copy` apply only to a
+  computer that is on the account: the points of a removed computer can all be
+  deleted. Use `deletable`, not `state`, for selection.
   `retained` maps to `kept`, `quarantined` to `restorable_until`, and both
   `retired` and `removing` to `removing` (no longer restorable). Removed rows
   are not listed. `restorableUntil` requires a quarantined row and a deadline
@@ -985,7 +987,8 @@ action result.
   for the others. `restorePoints` counts the restore points the cloud keeps,
   without those being deleted or about to expire. It always comes from the
   cloud read, for this computer too. Unknown summaries are
-  omitted. For a known summary, `state` is `up_to_date` if the last backup
+  omitted. A removed computer isn't listed here; its restore points are in
+  `backup.list` until they are deleted. For a known summary, `state` is `up_to_date` if the last backup
   is under 36 hours old, otherwise `behind` (including no backup). For this
   computer, `lastBackupAt` and `state` count only full backups. The cloud does
   not record which backups are full, so another computer's row counts any.
@@ -1116,6 +1119,9 @@ Storage is reclaimed later by the sweep, not by this call.
   manifest ID pairs in `delete`. Show those pairs for approval, then send the
   same selector and digest with a new `requestKey` and `dryRun:false` (the
   default). Treat the digest as opaque.
+  `removesLast:true` says that nothing of that computer stays in the cloud
+  after exactly this selection. It is judged by all of the computer's points as
+  the Worker lists them, and otherwise left out.
 - A real call with explicit `generations` refuses if any of them would be
   kept. With `olderThan`, it skips the `keep` rows. If there is nothing to
   delete it returns `deleted:false` without a prompt or control record.
@@ -1126,6 +1132,10 @@ Storage is reclaimed later by the sweep, not by this call.
   it verifies and reconciles the new control head so `backup.list` can report
   the points as removing at once. `landed_unreconciled` means the deletion
   landed but that local sync failed.
+  If the selection is all that is left of a removed computer, the prompt says
+  that nothing of that computer stays in the cloud, and it names the computer
+  if this daemon has read its name since it started. Otherwise it shows the
+  start of its ID.
   The act is all or nothing. Retry a lost reply with the same `requestKey`
   and parameters to get the first answer without signing a second deletion.
   For a new attempt after a rank refusal, preview again with a new key.
@@ -1252,9 +1262,9 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `waiting_backup_not_uploaded` | `backup.project_run`, or `backup.run` for one module (`descriptorPath` with `sourceRoot`, which only development builds take): the last full backup is still waiting and could not upload first. Nothing was captured. `detail.retryable` is `true`. |
 | `restore_point_changed` | DeleteGenerations: the point is missing or no longer matches the preview. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `changed`. |
 | `restore_point_deleted` | DeleteGenerations: the point is already Removing. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `removing`. A restore, export, or verify refused because of a signed deletion has no `detail.ranks`. |
-| `restore_point_is_newest` | DeleteGenerations: the point is the computer's head. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `newest`. |
+| `restore_point_is_newest` | DeleteGenerations: the point is the head of a computer on the account. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `newest`. |
 | `restore_point_in_use` | DeleteGenerations: a restore pin, open upload reservation, or local restore, export, or verify protects the point, or the reservation scan cannot rule out a source. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `in_use`. |
-| `restore_point_holds_last_copy` | DeleteGenerations: the point holds an active entry floor. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `holds_last_copy`. |
+| `restore_point_holds_last_copy` | DeleteGenerations: the point holds an active entry floor of a computer on the account. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `holds_last_copy`. |
 | `delete_not_supported_by_all_computers` | DeleteGenerations: at least one active computer has not reported a control-chain decoder version (`controlReader`), or its latest signed device-auth report gives a value below `1`, the first version that decodes the act. `detail` is `{computers: [hex pseudonym, ...]}`. |
 | `generation_required`, `restore_paths_unmatched` | Restore of another computer's point without a generation, or a requested restore path that matches no entry or item. |
 | `device_not_local`, `export_failed`, `export_cloud_not_configured` | Export from another computer, invalid/failed export (e.g. unknown generation or existing destination), or no cloud configured for export. |

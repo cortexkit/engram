@@ -145,9 +145,9 @@ and cannot use the chain's last eight reserved slots.
 | An active roster device has never reported `controlReader` or its latest report is below the required version | `delete_not_supported_by_all_computers` | `{computers: [hex pseudonym, ...]}` |
 | The generation is missing or its manifest ID differs | `restore_point_changed` | `{ranks: [{generation, reason}, ...]}`; reason `changed` |
 | The generation is already Removing | `restore_point_deleted` | `{ranks: [{generation, reason}, ...]}`; reason `removing` |
-| The generation is the computer's head | `restore_point_is_newest` | `{ranks: [{generation, reason}, ...]}`; reason `newest` |
+| The generation is the head of a computer on the roster | `restore_point_is_newest` | `{ranks: [{generation, reason}, ...]}`; reason `newest` |
 | A live restore pin or an open reservation protects the generation, or the open reservation scan exceeds its cap | `restore_point_in_use` | `{ranks: [{generation, reason}, ...]}`; reason `in_use` |
-| An active entry floor protects the generation | `restore_point_holds_last_copy` | `{ranks: [{generation, reason}, ...]}`; reason `holds_last_copy` |
+| An active entry floor protects the generation of a computer on the roster | `restore_point_holds_last_copy` | `{ranks: [{generation, reason}, ...]}`; reason `holds_last_copy` |
 
 The Worker checks reader compatibility before the rank checks. Among the rank
 checks, the first match in table order determines each rank's reason. The
@@ -156,7 +156,18 @@ lists every failing rank, including those with a different reason. Nothing
 changes on refusal. On success the Worker atomically moves the named rows to
 Removing, stamps `quarantined_at` with the completed-scan counter, arms the
 retention task, and appends the record. The act does not delete objects
-directly. Removing rows no longer contribute to a new sweep mark; a mark
+directly.
+
+A computer that was taken off the account gets no newer backup, so its head and
+its entry floors would hold its last backups for good. For a target device that
+isn't on the roster, those two checks therefore don't apply, and the act also
+releases the entry floors at the named ranks and clears the stored head if a
+named generation is the head. The roster is read in the transaction that takes
+in the act, whatever the signer saw before. Generations that the act doesn't
+name stay and age by the retention policy. Only the signed act does this:
+leaving the roster alone changes no protection.
+
+Removing rows no longer contribute to a new sweep mark; a mark
 taken before the act still protects them until the next daily mark. Object
 deletion still requires a second sighting and a claim-time check for live
 contributors.

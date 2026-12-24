@@ -6,7 +6,7 @@ use engram_core::{
     control::{self, EntryFloor, LifecycleAct, RecordBody},
 };
 use engram_worker_harness::{
-    runtime_or_skip, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
+    hex, runtime_or_skip, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
 };
 use serde_json::{json, Value};
 use std::sync::{
@@ -148,6 +148,20 @@ impl Test {
     ) {
         self.fixture(json!({"action":"seed","device":device,"rank":rank,"manifest":id16(rank as u8),"full":vec![id16(10),id16(11),id16(12),id16(13)],"generation_section":vec![id16(10)],"sections":vec![(ENTRY,vec![id16(11)]),(id16(21),vec![id16(12)])],"state":state,"at":at,"published_at":published,"head":head,"captured":if captured {vec![ENTRY]} else {vec![]}}));
     }
+    /// Lists `device` on the roster with a key whose daemon reads deletions,
+    /// so the Worker treats its backups as those of a current computer.
+    fn enroll(&self, device: [u8; 16]) {
+        let device = hex(&device);
+        for sql in [
+            format!("INSERT INTO v2_roster(device) VALUES(x'{device}')"),
+            format!(
+                "INSERT INTO v2_roster_keys(device,pubkey) VALUES(x'{device}',x'{device}{device}')"
+            ),
+            format!("INSERT INTO v2_control_readers VALUES(x'{device}{device}',1)"),
+        ] {
+            self.sql(sql);
+        }
+    }
     fn policy(&self, keep: u64, days: Option<u32>) {
         self.fixture(json!({"action":"policy","keep":keep,"days":days}));
     }
@@ -208,7 +222,6 @@ impl Test {
         response
     }
     fn mirror(&self, rank: u64) -> bool {
-        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         self.fixture(json!({"action":"mirror","key":format!("{}/gen/{}/{rank:016}/{}",hex(&self.account),hex(&DEVICE),hex(&[rank as u8;16]))}))["exists"].as_bool().unwrap()
     }
     fn sweep_fixture(&self, data: Value) -> Value {
@@ -1050,6 +1063,7 @@ fn c1_retention_reads_all_metadata_pages() {
 #[test]
 fn c1_generations_report_delete_blockers() {
     let (_h, t) = setup();
+    t.enroll(DEVICE);
     let now = t.now();
     t.pause_at(now);
     t.seed(DEVICE, 1, 2, None, 0, false, true);
