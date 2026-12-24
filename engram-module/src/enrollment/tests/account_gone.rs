@@ -4,6 +4,7 @@ use super::household::{Home, Household, ACCOUNT};
 use super::replace::{locked, CONVERSATION};
 use crate::backup_app::{ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE};
 use crate::enrollment::account_gone::ACCOUNT_EXISTS;
+use crate::enrollment::replace::FellOut;
 use crate::keystore::{crash_at, CrashPoint};
 use crate::test_support::{door_admit, kdf};
 use crate::*;
@@ -315,4 +316,182 @@ fn only_an_unenroll_after_a_purge_erases_earlier_keys() {
     assert_eq!(kept(), 2);
     b.state.unenroll(&unenroll()).unwrap();
     assert_eq!(kept(), 0);
+}
+
+/// A computer that lost its keys can't sign in, so it asks without a signature
+/// whether its account is there. Only the two answers for a gone account count.
+#[test]
+fn a_computer_without_keys_learns_that_its_account_is_gone() {
+    let _slot = kdf();
+    for answer in GONE {
+        let home = Household::new();
+        let b = &home.b;
+        b.file().lose_keys_for_test();
+        let file = b.state_file();
+        let lost = || {
+            assert_eq!(b.state.fell_out(), Some(FellOut::KeysLost { alone: false }));
+            assert_eq!(b.state_file(), file);
+            // Another computer could have the conversation open.
+            door_admit(&b.state, CONVERSATION, 0, b"hello").unwrap_err();
+        };
+        let removed = (403, r#"{"code":"device_not_enrolled"}"#);
+        for other in NO_EVIDENCE.into_iter().chain([removed]) {
+            cloud_says(&home, Some(other));
+            b.state.check_membership();
+            lost();
+            b.state.set_old_setup_aside().unwrap_err();
+            lost();
+        }
+        cloud_says(&home, None);
+        b.state.check_membership();
+        lost();
+        assert_eq!(b.state.set_old_setup_aside().unwrap_err().0, ACCOUNT_EXISTS);
+
+        cloud_says(&home, Some(answer));
+        let asked = requests(&home).len();
+        b.state.check_membership();
+        let sent = requests(&home).split_off(asked);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].0 == "GET" && sent[0].1.ends_with("/sync-challenge"));
+        assert_page_of_a_gone_account(b, answer.1);
+        assert_eq!(b.state_file(), file, "only remembered");
+        door_admit(&b.state, CONVERSATION, 0, b"hello").unwrap();
+        b.state.look_for_a_gone_account();
+        assert_eq!(requests(&home).len(), asked + 1, "it has just looked");
+
+        // The cloud takes it back, and then says it again.
+        cloud_says(&home, None);
+        b.state.check_membership();
+        assert_eq!(b.state.fell_out(), Some(FellOut::KeysLost { alone: false }));
+        assert_eq!(b.state.set_old_setup_aside().unwrap_err().0, ACCOUNT_EXISTS);
+        cloud_says(&home, Some(answer));
+        b.state.set_old_setup_aside().unwrap();
+        assert!(b.file().load().unwrap().is_none());
+        assert!(b.file().earlier_keys().unwrap().is_empty());
+        door_admit(&b.state, CONVERSATION, 5, b"hello").unwrap();
+    }
+}
+
+/// Locked, silent and starting are no loss, so nothing is asked without a
+/// signature. A computer with its keys always signs.
+#[test]
+fn only_a_computer_whose_keys_are_lost_asks_without_a_signature() {
+    let _slot = kdf();
+    let home = Household::new();
+    let b = &home.b;
+    let vault = b.file().test_vault();
+    cloud_says(&home, Some(GONE[1]));
+    let file = b.state_file();
+    let asks_nothing = |what: &str| {
+        let asked = requests(&home);
+        b.file().forget_cached_keys();
+        b.state.check_membership();
+        b.state.set_old_setup_aside().unwrap_err();
+        assert_eq!(requests(&home), asked, "{what}");
+        assert!(b.state.setup_of_a_gone_account().is_none(), "{what}");
+        assert_eq!(b.state_file(), file, "{what}");
+    };
+    vault.state().refuse_all = Some(locked());
+    asks_nothing("locked");
+    vault.state().refuse_all = None;
+    b.file().simulate_vault_outage();
+    asks_nothing("silent");
+    b.file().end_vault_outage();
+    let items = std::mem::take(&mut vault.state().items);
+    asks_nothing("the first empty answer");
+    vault.state().items = items;
+    b.load();
+
+    let asked = requests(&home).len();
+    b.state.check_membership();
+    let sent = requests(&home).split_off(asked);
+    assert!(sent[0].1.ends_with("/auth"), "it signs in: {sent:?}");
+    assert!(b.state.setup_of_a_gone_account().is_some());
+}
+
+/// The real cloud gives both answers before it looks at the key: to a computer
+/// that was on the list until the end, and to one that had been removed.
+#[test]
+fn a_gone_account_answers_every_key_the_same_real_worker() {
+    let _slot = kdf();
+    let account = [0xC9; 16];
+    let Some((mut worker, _path, a, _)) = super::wrapper_signed::enrolled_worker(account) else {
+        return;
+    };
+    for marker in ["account-erase-test", "account-erase-enabled"] {
+        std::fs::write(worker.persist_dir().join(marker), "").unwrap();
+    }
+    worker.restart().unwrap();
+    let url = worker.base_url();
+    let (_other_path, b) = crate::test_support::ceremony_test_state();
+    let request = b
+        .enroll_request(&json!({"accountId": hex16(&account)}))
+        .unwrap();
+    let challenge = a
+        .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
+        .unwrap();
+    let approval = a
+        .enroll_approve(&json!({
+            "confirm": true, "challengeId": challenge["challengeId"], "workerUrl": url,
+        }))
+        .unwrap();
+    b.enroll_complete(&json!({
+        "challengeBlob": challenge["challengeBlob"], "approveBlob": approval["approveBlob"],
+        "workerUrl": url,
+    }))
+    .unwrap();
+    let key = |state: &EngramState| {
+        let seed = state.enrollment().unwrap().device_seed;
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes()
+    };
+    let (listed, removed) = (key(&a), key(&b));
+    let ask = |account, key| {
+        let target = cloud::CloudTarget::new(worker.base_url(), String::new(), None);
+        target.ask_without_keys(account, key)
+    };
+    let answers = |account| [listed, removed].map(|key| ask(account, key));
+    assert!(answers(account).iter().all(Result::is_ok));
+    a.revoke(&json!({
+        "confirm": true, "devicePseudonym": approval["devicePseudonym"], "workerUrl": url,
+    }))
+    .unwrap();
+    let [there, not_listed] = answers(account);
+    there.unwrap();
+    let not_listed = not_listed.unwrap_err();
+    assert!(
+        not_listed.is_device_not_enrolled_refusal(),
+        "{not_listed:?}"
+    );
+
+    let purge = json!({
+        "confirmPhrase": "delete my cloud backups permanently", "workerUrl": url,
+    });
+    assert_eq!(a.purge(&purge).unwrap()["purged"], true);
+    for answer in answers(account) {
+        let answer = answer.unwrap_err();
+        assert!(answer.is_account_gone_refusal(), "purged: {answer:?}");
+        assert!(matches!(answer, cloud::CloudError::Rejected(404, _)));
+    }
+
+    let order = json!({
+        "account_id": engram_core::ulid::encode(account),
+        "deletion_id": engram_core::ulid::encode([0x72; 16]),
+        "started_at_ms": 0,
+    });
+    let deleted = engram_worker_harness::local_http_client()
+        .build()
+        .unwrap()
+        .post(format!("{}/__account-erase-test/erase", worker.base_url()))
+        .header("content-type", "application/json")
+        .body(order.to_string())
+        .send()
+        .unwrap();
+    assert_eq!(deleted.status(), 200, "{}", deleted.text().unwrap());
+    for answer in answers(account) {
+        let answer = answer.unwrap_err();
+        assert!(answer.is_account_gone_refusal(), "deleted: {answer:?}");
+        assert!(matches!(answer, cloud::CloudError::Rejected(403, _)));
+    }
 }

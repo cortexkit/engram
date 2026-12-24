@@ -703,8 +703,7 @@ pub(crate) fn require_entorhinal(stream: &str) -> Result<()> {
 /// "not enrolled" would admit records without checking the device lease.
 pub(crate) fn checked_enrollment(state: &EngramState) -> Result<Option<crate::keystore::Keystore>> {
     state
-        .enrollment_checked()
-        .map(|enrollment| enrollment.filter(|ks| !ks.cloud_purged))
+        .enrollment_for_writing()
         .map_err(|(_, message)| storage(message))
 }
 fn storage(error: impl std::fmt::Display) -> Value {

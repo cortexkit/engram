@@ -873,19 +873,21 @@ route and no implemented server reconstruction from R2 mirrors. See
 - **An account that is gone.** Once the account was deleted, the old enrollment
   is worth nothing, and nobody takes it away. A device knows that from its own
   purge, or from the cloud's answer to its sign-in: `403 account_deleted` or
-  `404 account not found`, and no other one. That answer is kept in memory only
-  (`enrollment/membership.rs`). As long as it stands, the enrollment reads as
-  purged everywhere, conversations are written locally, the schedule makes no
-  backups, and only a look, at most every five minutes, asks the cloud again.
-  Setup treats the device as one without an enrollment. `engram.backup_enable`
-  after the person's yes, and `engram.backup_join` before its request, ask the
-  cloud once more and set the old enrollment aside
-  (`enrollment/account_gone.rs`): its backup keys go into the vault item
-  `earlier-keys`, the store forgets the account's rows except the running setup
-  request, and the erasure of unenroll follows. Its marker says that nobody has
-  to call unenroll to finish it. The attestation of a new account is saved after
-  that, so a draft with one never lies beside an older enrollment, and one
-  without was never sent.
+  `404 account not found`, and no other one. A device whose vault lost the keys
+  can't sign in; it asks for a sync challenge with its public key alone, and
+  only those two answers count, which the cloud gives before it looks at the
+  key. That answer is kept in memory only (`enrollment/membership.rs`). As long
+  as it stands, the enrollment reads as purged everywhere, conversations are
+  written locally, the schedule makes no backups, and only a look, at most every
+  five minutes, asks the cloud again. Setup treats the device as one without an
+  enrollment. `engram.backup_enable` after the person's yes, and
+  `engram.backup_join` before its request, ask the cloud once more and set the
+  old enrollment aside (`enrollment/account_gone.rs`): its backup keys go into
+  the vault item `earlier-keys`, the store forgets the account's rows except the
+  running setup request, and the erasure of unenroll follows. Its marker says
+  that nobody has to call unenroll to finish it. The attestation of a new
+  account is saved after that, so a draft with one never lies beside an older
+  enrollment, and one without was never sent.
 - **Earlier keys.** The vault item `earlier-keys` (`keystore/earlier_keys.rs`)
   holds the backup keys of enrollments that were set aside, or replaced by one
   with another keyset, each with its account and keyset id. They open archive

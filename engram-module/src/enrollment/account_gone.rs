@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::keystore::erasure::ErasureMarker;
-use crate::keystore::PersistedState;
+use crate::keystore::{Keystore, PersistedState};
 use engram_store::EngramStore;
 
 type Refusal = (String, String);
@@ -34,6 +34,17 @@ impl EngramState {
     pub(crate) fn setup_of_a_gone_account(&self) -> Option<PersistedState> {
         let report = self.keystore.as_ref()?.reporting_enrollment(false).ok()??;
         Some(report.state).filter(|state| self.account_is_gone(state))
+    }
+
+    /// The setup whose lease a write to a conversation needs. Without its
+    /// account, a computer writes like one without a setup: nobody else can have
+    /// the conversation open. It needs no keys for that, either.
+    pub(crate) fn enrollment_for_writing(&self) -> Result<Option<Keystore>, Refusal> {
+        match self.enrollment_checked() {
+            Ok(enrollment) => Ok(enrollment.filter(|ks| !ks.cloud_purged)),
+            Err(_) if self.setup_of_a_gone_account().is_some() => Ok(None),
+            Err(refusal) => Err(refusal),
+        }
     }
 
     /// Ask the cloud now whether the account is gone. No answer is an error, and

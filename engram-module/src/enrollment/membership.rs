@@ -8,6 +8,7 @@
 
 use super::ensure_worker_token_resyncing;
 use crate::cloud::CloudError;
+use crate::keystore::{KeystoreError, KeystoreFile};
 use crate::state::enrollment_load_failure;
 use crate::{backup_app, EngramState};
 use serde_json::Value;
@@ -122,6 +123,7 @@ impl EngramState {
                 .ok()
                 .flatten()
                 .map(|ks| (ks.cloud_purged, ks.require_current_bmks().is_err()))
+                .or_else(|| Some((self.setup_of_a_gone_account().is_some(), true)))
         };
         let before = state();
         let _ = self.ask_about_place();
@@ -148,7 +150,13 @@ impl EngramState {
         let Some(kf) = &self.keystore else {
             return Ok(None);
         };
-        let Some(ks) = kf.load().map_err(enrollment_load_failure)? else {
+        let loaded = match kf.load() {
+            Err(KeystoreError::KeysMissing) if kf.keys_lost() => {
+                return self.ask_without_keys(kf);
+            }
+            loaded => loaded.map_err(enrollment_load_failure)?,
+        };
+        let Some(ks) = loaded else {
             return Ok(None);
         };
         if ks.cloud_purged || !ks.is_cloud_enrollment() {
@@ -159,6 +167,42 @@ impl EngramState {
         };
         let asked = ensure_worker_token_resyncing(&target.with_account_gone(false), &ks, Some(kf));
         Ok(Some(asked.map(|_| ())))
+    }
+
+    /// The vault says that it lost the keys, so this computer can't sign in. It
+    /// can still learn that its account is gone. Then there is nothing left to
+    /// get back into, and starting again can't lose anything, either. No other
+    /// answer is noted as one about this computer.
+    fn ask_without_keys(
+        &self,
+        kf: &KeystoreFile,
+    ) -> Result<Option<Result<(), CloudError>>, (String, String)> {
+        let Some(recorded) = kf
+            .reporting_enrollment(false)
+            .map_err(enrollment_load_failure)?
+        else {
+            return Ok(None);
+        };
+        let state = recorded.state;
+        let device = state.device_pseudonym;
+        let own = state.roster_devices.iter().find(|(_, id)| *id == device);
+        let Some((key, _)) = own.filter(|_| state.cloud_account && !state.cloud_purged) else {
+            return Ok(None);
+        };
+        let Some(target) = self.cloud_target_for_read(&Value::Null)? else {
+            return Ok(None);
+        };
+        let asked = target.ask_without_keys(state.account_id, *key);
+        match &asked {
+            Err(refusal) if refusal.is_account_gone_refusal() => {
+                self.membership.observe(device, Some(refusal));
+            }
+            Err(refusal) if !refusal.is_device_not_enrolled_refusal() => {}
+            // The account is there after all.
+            _ if self.membership.account_is_gone(device) => self.membership.observe(device, None),
+            _ => {}
+        }
+        Ok(Some(asked))
     }
 
     /// `explain_read_refusal` for the result of an operation as a whole.

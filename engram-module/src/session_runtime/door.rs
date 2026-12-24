@@ -37,8 +37,7 @@ impl EngramState {
         // under its own code: reading it as "not enrolled" would skip the
         // device-lease check below, admitting bytes to a session another
         // device may hold, and would mark the session `cloud_unconfigured`.
-        // Without its account, this computer writes as one without a setup.
-        let enrollment = self.enrollment_checked()?.filter(|ks| !ks.cloud_purged);
+        let enrollment = self.enrollment_for_writing()?;
         let target = self.cloud_target(params);
         let wal_bytes = params.get("walBytes").and_then(serde_json::Value::as_str);
         match (&enrollment, &target) {
@@ -182,7 +181,7 @@ impl EngramState {
             && idle_released(store, &row).map_err(|error| ("writer_fold_failed".into(), error))?
         {
             let (ks, target) = self
-                .enrollment_checked()?
+                .enrollment_for_writing()?
                 .zip(self.cloud_target(params))
                 .ok_or((
                     "lease_unavailable".into(),
@@ -223,7 +222,9 @@ impl EngramState {
             .map_err(store_error)?
             .map(|root| root.token_seq)
             .unwrap_or(0);
-        let cloud = self.enrollment_checked()?.zip(self.cloud_target(params));
+        let cloud = self
+            .enrollment_for_writing()?
+            .zip(self.cloud_target(params));
         let worker_token = cloud
             .as_ref()
             .map(|(ks, target)| ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()));

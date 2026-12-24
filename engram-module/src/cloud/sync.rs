@@ -61,6 +61,38 @@ impl CloudTarget {
         }
     }
 
+    /// Ask whether the account is there, with nothing but this computer's public
+    /// key. The cloud says that an account is gone before it looks at the key.
+    /// Every other answer is about the key, and proves nothing without a
+    /// signature.
+    pub(crate) fn ask_without_keys(
+        &self,
+        account_id: [u8; 16],
+        device_public: [u8; 32],
+    ) -> Result<(), CloudError> {
+        let reply = retrying("account check", || {
+            self.request_challenge(account_id, device_public)
+        })?;
+        if reply.status == 200 {
+            Ok(())
+        } else {
+            Err(CloudError::Rejected(reply.status, reply.error_text()))
+        }
+    }
+
+    fn request_challenge(
+        &self,
+        account_id: [u8; 16],
+        device_public: [u8; 32],
+    ) -> Result<HttpReply, AttemptError> {
+        let account = hex(&account_id);
+        exchange(
+            self.client()
+                .get(format!("{}/a/{account}/sync-challenge", self.base_url))
+                .header("x-engram-device-key", hex(&device_public)),
+        )
+    }
+
     fn sync_once(
         &self,
         account_id: [u8; 16],
@@ -70,11 +102,7 @@ impl CloudTarget {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
         let device_public = signing_key.verifying_key().to_bytes();
         let url = format!("{}/a/{}/sync", self.base_url, hex(&account_id));
-        let challenge_reply = exchange(
-            self.client()
-                .get(format!("{url}-challenge"))
-                .header("x-engram-device-key", hex(&device_public)),
-        )?;
+        let challenge_reply = self.request_challenge(account_id, device_public)?;
         if challenge_reply.status != 200 {
             observe_refusal(&challenge_reply);
             return Err(
