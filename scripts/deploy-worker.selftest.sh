@@ -241,4 +241,30 @@ fi
 assert_contains 'local-gate' "$gate_output" \
   'gate: local gate attested for 0123456789abcdef0123456789abcdef01234567'
 printf 'selftest: local-gate=deployed-without-ci\n'
+
+# A build made on another computer has to come from the checkout commit and be
+# one for production. The copy of the script looks at a build folder of its own.
+mkdir -p "$tmpdir/repo/scripts" "$tmpdir/repo/engram-worker/build"
+cp "$deploy_script" "$tmpdir/repo/scripts/deploy-worker.sh"
+deploy_script="$tmpdir/repo/scripts/deploy-worker.sh"
+wasm="$tmpdir/repo/engram-worker/build/index_bg.wasm"
+export ENGRAM_WORKER_PREBUILT=1
+printf '\0asm fedcba9876543210fedcba9876543210fedcba98' > "$wasm"
+assert_refused \
+  'prebuilt-wrong-commit' \
+  'engram-worker/build was not made from the checkout commit' \
+  0 1 1
+printf '\0asm 0123456789abcdef0123456789abcdef01234567 TEST_ROW_COUNTERS' > "$wasm"
+assert_refused \
+  'prebuilt-for-tests' \
+  'engram-worker/build was made for the tests' \
+  0 1 1
+printf '\0asm 0123456789abcdef0123456789abcdef01234567' > "$wasm"
+: > "$npx_log"
+if ! prebuilt_output="$(run_deploy 0 1 1 200 1 2>&1)"; then
+  printf '%s\n' "$prebuilt_output" >&2
+  fail 'a build of the checkout commit did not deploy'
+fi
+assert_contains 'prebuilt' "$prebuilt_output" ', built elsewhere'
+printf 'selftest: prebuilt=deployed\n'
 finished=1

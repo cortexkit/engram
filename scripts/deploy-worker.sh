@@ -78,6 +78,20 @@ fi
 worker_dir="$repo_root/engram-worker"
 cd "$worker_dir"
 
+# Set ENGRAM_WORKER_PREBUILT=1 to deploy the build/ folder as it is, made by
+# scripts/build-worker.sh on another computer. The program contains the commit
+# it was built from. Only a build for the tests contains the name of the switch
+# that turns their controls on.
+if [[ -n "${ENGRAM_WORKER_PREBUILT:-}" ]]; then
+  if ! grep -aqF "$commit" build/index_bg.wasm; then
+    refuse "engram-worker/build was not made from the checkout commit $commit"
+  fi
+  if grep -aqF TEST_ROW_COUNTERS build/index_bg.wasm; then
+    refuse 'engram-worker/build was made for the tests'
+  fi
+  gate_source="$gate_source, built elsewhere"
+fi
+
 if ! deployment_list="$(npx wrangler deployments list --json)"; then
   refuse 'could not read the currently deployed Worker version'
 fi

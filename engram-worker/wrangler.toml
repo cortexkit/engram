@@ -20,7 +20,9 @@ routes = [{ pattern = "backup.cortexkit.io", custom_domain = true }]
 # of this file with [build] removed; keep the two in step. The harness alone
 # adds `--features test-hooks`: this deploy build must never enable it, because
 # that feature compiles in the runtime-test controls.
-command = "cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml && cargo install -q worker-build --version 0.8.7 --locked && worker-build --release"
+# scripts/deploy-worker.sh can use a build made elsewhere. It checks that build
+# and sets ENGRAM_WORKER_PREBUILT, which leaves out these steps.
+command = "test -n \"$ENGRAM_WORKER_PREBUILT\" || { cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml && cargo install -q worker-build --version 0.8.7 --locked && worker-build --release; }"
 
 # Keep our own log lines and uncaught exceptions for later reading. Without
 # this the only witness to a failed request is a live `wrangler tail`, and a

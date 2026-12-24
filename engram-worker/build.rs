@@ -36,7 +36,12 @@ fn main() {
             }
         }
     }
-    let sha = git(&["rev-parse", "HEAD"])
+    // A build server's copy of the sources has no git history, so
+    // scripts/build-worker.sh names the commit.
+    println!("cargo:rerun-if-env-changed=ENGRAM_WORKER_GIT_SHA");
+    let sha = std::env::var("ENGRAM_WORKER_GIT_SHA")
+        .ok()
+        .or_else(|| git(&["rev-parse", "HEAD"]))
         .filter(|sha| sha.len() == 40)
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=ENGRAM_WORKER_GIT_SHA={sha}");
