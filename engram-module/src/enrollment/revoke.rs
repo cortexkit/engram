@@ -476,7 +476,8 @@ impl EngramState {
         if let Some(device) = listed.filter(|_| old != own.to_bytes()) {
             let newest = newest_backup(&target, &ks, device)?;
             let noted = ks.old_entry_quiet();
-            if newest.is_some() && noted.as_ref().is_some_and(|noted| noted.newest != newest) {
+            // An older one than noted only means that somebody deleted a backup.
+            if noted.as_ref().is_some_and(|noted| noted.newest < newest) {
                 tracing::info!(
                     "another computer backs up under this computer's earlier entry, so the entry \
                     stays on the account's list"

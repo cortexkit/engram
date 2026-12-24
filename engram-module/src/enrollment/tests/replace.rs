@@ -516,6 +516,35 @@ fn a_computer_that_still_backs_up_under_the_old_entry_keeps_it() {
     }
 }
 
+/// The backups of the earlier entry stay in the list like all others, and a
+/// person can delete them.
+#[test]
+fn deleting_old_backups_is_no_sign_of_another_computer() {
+    let _slot = kdf();
+    for left in [Some(3), None] {
+        let home = Household::new();
+        let key = home.b.signer().verifying_key().to_bytes();
+        let device = home.b.load().device_pseudonym;
+        for rank in [3, 4] {
+            backed_up(&home, device, rank);
+        }
+        let copy = new_computer_from_the_files_of_b(&home);
+        let start = copy.load().old_entry_quiet().unwrap().since_ms;
+        home.cloud.state.lock().unwrap().generations = Some(Vec::new());
+        if let Some(rank) = left {
+            backed_up(&home, device, rank);
+        }
+        copy.state.take_old_entry_off_at(start + 1).unwrap();
+        assert_eq!(copy.load().old_entry(), Some(key), "it is still quiet");
+        copy.state
+            .take_old_entry_off_at(start + QUIET_FOR_MS)
+            .unwrap();
+        assert_eq!(copy.load().old_entry(), None);
+        let roster = control::verify_chain(&home.chain()).unwrap();
+        assert!(!roster.devices.contains_key(&key));
+    }
+}
+
 #[test]
 fn without_an_answer_about_its_backups_the_old_entry_stays() {
     let _slot = kdf();
