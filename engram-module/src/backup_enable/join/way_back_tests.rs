@@ -612,6 +612,19 @@ async fn backup_join_changes_nothing_on_a_copied_computer_without_a_yes() {
     assert!(vault.item("engram.ceremony").is_none());
 }
 
+/// The call was let through as one from a copied computer, but meanwhile an
+/// upload has shown that this one has its entry for itself.
+#[tokio::test]
+async fn backup_join_asks_nobody_on_a_computer_with_an_entry_of_its_own() {
+    let (_directory, app) = enrolled().await;
+    let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |_| {
+        future::ready(Err(refused("operator_declined", "person")))
+    })
+    .await;
+    assert_eq!(answer.unwrap_err().code, "not_ready");
+    assert!(!app.state.backup_setup.busy());
+}
+
 #[tokio::test]
 async fn backup_join_question_ends_with_the_app_or_with_a_cancel() {
     let (_directory, mut app) = enrolled().await;
