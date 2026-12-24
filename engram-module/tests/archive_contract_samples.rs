@@ -906,8 +906,34 @@ async fn source_samples(
             None,
         )
         .await;
-    let items = json!([{"sessionRef":SESSION, "stream":STREAM, "endOffset":PAYLOAD.len(), "digest":hex(&Sha256::digest(PAYLOAD))}]);
-    let request = seal(0x10, Some(ticket), items);
+    let items = |session: &str| json!([{"sessionRef":session, "stream":STREAM, "endOffset":PAYLOAD.len(), "digest":hex(&Sha256::digest(PAYLOAD))}]);
+    // The older part of this session ended with the cloud backup.
+    device
+        .door
+        .call(
+            "session.admit",
+            json!({"sessionRef":id(0x0e), "fromOffset":0, "bytes":hex(PAYLOAD)}),
+            None,
+        )
+        .await;
+    device
+        .db()
+        .execute(
+            "INSERT INTO session_lost_prefixes(session_ref,stream,lost_through) VALUES(?1,?2,4)",
+            rusqlite::params![[0x0e_u8; 16], STREAM],
+        )
+        .unwrap();
+    device
+        .door
+        .sample(
+            samples,
+            "seal-history-lost",
+            "cut.seal",
+            seal(0x1a, Some(ticket), items(&id(0x0e))),
+            Some("cut_history_lost"),
+        )
+        .await;
+    let request = seal(0x10, Some(ticket), items(SESSION));
     device.door.call("cut.seal", request.clone(), None).await;
     let written = device
         .door

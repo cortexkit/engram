@@ -12,6 +12,7 @@ use super::{
 };
 
 mod import;
+pub(crate) mod lost;
 mod visibility;
 
 pub(crate) const MIGRATION_61: &str = r#"
@@ -233,6 +234,7 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_sequence_floors",
     "session_local_authority",
     "session_local_only_floors",
+    "session_lost_prefixes",
     "session_hub_latches",
     "session_hub_upload_jobs",
     "session_hub_object_tokens",
@@ -390,6 +392,7 @@ fn promote_pruned_floors(
     }
     for ((session, stream), (end, chaining, tail)) in highest {
         let session = fixed_bytes::<16>(session, "invalid record-index session")?;
+        lost::record(conn, session, &stream, end)?;
         conn.execute(
             "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
              VALUES(?1,?2,?3,?4,?5)
@@ -1440,6 +1443,12 @@ impl EngramStore {
                     return fail("cut_end_mismatch");
                 }
                 if hub_route {
+                    // The receiver's module would refuse the stream, or go on
+                    // without its older part, when this computer has given the
+                    // Fonso away already.
+                    if lost::lost_through(conn, item.session_ref, &item.stream)?.is_some() {
+                        return fail("cut_history_lost");
+                    }
                     if let Some((_, chaining, tail)) = retention::indexed_state(conn, item.session_ref, &item.stream, item.end_offset)? {
                         let indexed = RunningSha256::from_parts(fixed_bytes(chaining, "bad chaining")?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
                         if indexed.finish() != item.digest {

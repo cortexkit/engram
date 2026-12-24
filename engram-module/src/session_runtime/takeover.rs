@@ -555,6 +555,10 @@ pub(crate) fn import_verified_session_head(
                 &confirmed_session_state(state, token.body.last_seq),
             )
             .map_err(store_error)?;
+    } else {
+        store
+            .reopen_lost_session_streams(session_ref)
+            .map_err(store_error)?;
     }
     let offsets = session::state::visit_records(
         target,

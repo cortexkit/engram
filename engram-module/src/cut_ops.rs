@@ -19,6 +19,29 @@ fn storage(e: impl std::fmt::Display) -> Value {
 fn store(state: &EngramState) -> Result<&EngramStore> {
     state.store.as_ref().ok_or_else(|| refusal("unavailable"))
 }
+/// What a person reads when a move or an archive ends for good because of the
+/// history itself. The caller passes it on as it is.
+fn sentence(code: &str) -> Option<&'static str> {
+    match code {
+        "cut_history_lost" => Some(
+            "This Fonso can't be moved or archived: the older part of a long conversation was \
+             only in the cloud backup, and that has ended. The chat itself goes on working here.",
+        ),
+        "cut_history_untrusted" => Some(
+            "This Fonso can't be moved or archived: part of the older history of a conversation \
+             in the cloud backup couldn't be verified.",
+        ),
+        _ => None,
+    }
+}
+
+/// Give a refusal or a failure with this code its sentence, if it has one.
+pub(crate) fn add_sentence(answer: &mut Value, code: &str) {
+    if let Some(sentence) = sentence(code) {
+        answer["message"] = json!(sentence);
+    }
+}
+
 pub(crate) fn row(outcome: CutOutcome) -> Result<CutRow> {
     match outcome {
         CutOutcome::Row(row) => Ok(row),
@@ -27,9 +50,11 @@ pub(crate) fn row(outcome: CutOutcome) -> Result<CutRow> {
             session_ref,
             stream,
             end,
-        } => Err(
-            json!({"error":code,"sessionRef":session_ref.map(|v|crate::hex16(&v)),"stream":stream,"endOffset":end}),
-        ),
+        } => {
+            let mut refusal = json!({"error":code,"sessionRef":session_ref.map(|v|crate::hex16(&v)),"stream":stream,"endOffset":end});
+            add_sentence(&mut refusal, &code);
+            Err(refusal)
+        }
     }
 }
 fn id(params: &Value) -> Result<[u8; 16]> {

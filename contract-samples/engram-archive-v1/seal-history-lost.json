@@ -1,0 +1,12 @@
+{
+  "method": "cut.seal",
+  "reply": {
+    "code": "cut_history_lost",
+    "detail": {
+      "endOffset": 22,
+      "sessionRef": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+      "stream": "reserved:entorhinal"
+    },
+    "message": "This Fonso can't be moved or archived: the older part of a long conversation was only in the cloud backup, and that has ended. The chat itself goes on working here."
+  }
+}

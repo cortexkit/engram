@@ -949,6 +949,7 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
     );
 }
 
+mod ended_backup;
 pub(super) mod lifecycle;
 mod real_nats;
 mod releases;

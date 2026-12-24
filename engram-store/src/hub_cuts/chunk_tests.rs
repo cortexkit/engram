@@ -345,7 +345,14 @@ fn a_whole_stream_returns_whole_where_only_its_rest_was_left() {
     )
     .unwrap();
     store.clear_for_unenroll().unwrap();
+    let lost = || {
+        store
+            .inner
+            .with_conn(|conn| lost::lost_through(conn, SESSION, STREAM))
+            .unwrap()
+    };
     let rest = state(&db, SESSION);
+    assert_eq!(lost(), rest.floor);
     assert_eq!(rest.floor, Some(((RECORDS - KEPT) * MIB) as u64));
 
     install(&store, ID, &[stream.item()]);
@@ -353,10 +360,12 @@ fn a_whole_stream_returns_whole_where_only_its_rest_was_left() {
     let partial = state(&db, SESSION);
     assert_eq!(partial.wal, KEPT + 16);
     assert_eq!(partial.floor, rest.floor, "shown only once it is whole");
+    assert_eq!(lost(), rest.floor);
     assert!(stream.import(&store, ID, |_, _| Ok(())).unwrap());
     assert_complete(&stream, &store, &db, ID);
     assert_eq!(state(&db, SESSION).floor, None);
     assert!(!store.session_floor_is_local_only(SESSION, STREAM).unwrap());
+    assert_eq!(lost(), None);
 }
 
 #[test]

@@ -298,8 +298,17 @@ fn write_confirmed_state_inner(
     }
     for s in &state.streams {
         let local_only = super::hub_cuts::floor_is_local_only(conn, session, &s.label)?;
-        let keep_local = (local_only || preserve_floors)
-            && floor_state(conn, session, &s.label)?.is_some_and(|(floor, _, _)| floor > s.floor);
+        let local_floor = floor_state(conn, session, &s.label)?.map_or(0, |state| state.0);
+        let lost = super::hub_cuts::lost::lost_through(conn, session, &s.label)?;
+        // This computer is back in the account that has the older part, and the
+        // caller has compared the histories: the part is readable from the
+        // cloud again.
+        let found = local_only && lost == Some(local_floor);
+        let keep_local = (local_only || preserve_floors) && local_floor > s.floor && !found;
+        // The first copy in another account starts where the lost part ends.
+        if !keep_local && lost.is_some_and(|lost| lost != s.floor) {
+            super::hub_cuts::lost::forget(conn, session, &s.label)?;
+        }
         if !keep_local {
             conn.execute("INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
             if local_only {
@@ -879,6 +888,9 @@ impl EngramStore {
                     params![session, state.streams.iter().any(|s| s.floor > 0).then_some(1i64)],
                 )?;
             }
+            if state.is_none() && last_seq.is_some() {
+                hub_cuts::lost::reopen_from_start(conn, session)?;
+            }
             if let Some(last_seq) = last_seq {
                 conn.execute(
                     "INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2)
@@ -1158,6 +1170,11 @@ impl EngramStore {
             plane(plane_version)?;
             check_trim(conn, session, stream, floor)?;
             request_floor(conn, session, stream, floor)?;
+            if super::hub_cuts::lost::lost_through(conn, session, stream)?
+                .is_some_and(|lost| lost <= floor)
+            {
+                super::hub_cuts::lost::forget(conn, session, stream)?;
+            }
             trim_status(conn, session, stream)
         })
     }

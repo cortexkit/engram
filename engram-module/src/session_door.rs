@@ -497,6 +497,12 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
+        code: "cut_history_lost",
+        methods: &[CUT_SEAL],
+        meaning: "The older part of a stream was only in the cloud backup, and that has ended on this computer. Nothing was sealed, and the session goes on here. `message` is the sentence to show the person.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
         code: "cut_trim_in_flight",
         methods: &[CUT_SEAL],
         meaning: "A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears.",

@@ -140,7 +140,11 @@ fn fold_error(error: FoldReadError) -> Error {
 pub(super) fn door_error(error: Error) -> Value {
     match error {
         Error::Gone => serde_json::json!({"error":"cut_range_not_local"}),
-        Error::Untrusted => serde_json::json!({"error":"cut_history_untrusted"}),
+        Error::Untrusted => {
+            let mut refusal = serde_json::json!({"error":"cut_history_untrusted"});
+            crate::cut_ops::add_sentence(&mut refusal, "cut_history_untrusted");
+            refusal
+        }
         Error::Mismatch => serde_json::json!({"error":"cut_digest_mismatch"}),
         Error::Unavailable(message) => serde_json::json!({"error":"unavailable","message":message}),
         Error::Store(error) => super::door_store(error),

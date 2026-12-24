@@ -1390,6 +1390,7 @@ const MIGRATIONS: &[Migration] = &[
     project_files::MIGRATION,
     generation_capture::SCOPE_MIGRATION,
     backup_join::MIGRATION,
+    hub_cuts::lost::MIGRATION,
 ];
 
 mod backup_wipe;
@@ -13016,6 +13017,7 @@ mod tests {
                 "session_sequence_floors",
                 "session_local_authority",
                 "session_local_only_floors",
+                "session_lost_prefixes",
                 "session_hub_latches",
                 "session_hub_upload_jobs",
                 "session_hub_object_tokens",

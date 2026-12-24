@@ -11,17 +11,17 @@ use super::{tests::TestStore, *};
 use engram_core::session_index::encode_record_frame;
 
 const ID: [u8; 16] = [8; 16];
-const SESSION: [u8; 16] = [4; 16];
-const STREAM: &str = "reserved:a";
-const RECORD: usize = 4096;
-const RECORDS: usize = 24;
+pub(super) const SESSION: [u8; 16] = [4; 16];
+pub(super) const STREAM: &str = "reserved:a";
+pub(super) const RECORD: usize = 4096;
+pub(super) const RECORDS: usize = 24;
 
 fn payload(index: usize) -> Vec<u8> {
     vec![index as u8; RECORD]
 }
 
 /// One stream of `RECORDS` records, ready to seal.
-fn source(name: &str) -> (TestStore, EngramStore, CutItem) {
+pub(super) fn source(name: &str) -> (TestStore, EngramStore, CutItem) {
     let dir = TestStore::new(name);
     let store = EngramStore::open(&dir.descriptor()).unwrap();
     let mut sha = RunningSha256::new();
@@ -75,7 +75,7 @@ fn writer_reads_payload(store: &EngramStore, run: impl FnOnce()) -> bool {
     read.load(Ordering::Relaxed)
 }
 
-fn raw_db(dir: &TestStore) -> rusqlite::Connection {
+pub(super) fn raw_db(dir: &TestStore) -> rusqlite::Connection {
     let cortexkit_store_types::StorageBackend::Sqlite { path } = dir.descriptor().backend else {
         unreachable!("hub cut tests use SQLite stores")
     };
@@ -111,7 +111,7 @@ fn hub_seal_and_upload_check_read_no_payload_on_the_writer() {
     );
 }
 
-fn prune_confirmed_prefix(store: &EngramStore) {
+pub(super) fn prune_confirmed_prefix(store: &EngramStore) {
     store
         .put_lease_state(&crate::LeaseRow {
             session_ref: SESSION,
@@ -156,7 +156,7 @@ fn prune_confirmed_prefix(store: &EngramStore) {
     );
 }
 
-fn seal_source(store: &EngramStore, item: &CutItem) -> CutOutcome {
+pub(super) fn seal_source(store: &EngramStore, item: &CutItem) -> CutOutcome {
     store
         .seal_hub_session_cut(ID, std::slice::from_ref(item), [1; 16], [2; 16])
         .unwrap()

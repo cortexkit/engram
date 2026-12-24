@@ -150,6 +150,7 @@ impl EngramStore {
             if end == 0 {
                 return Ok(end);
             }
+            hub_cuts::lost::forget(conn, session, stream)?;
             // Only repair a missing cloud request for a prior discard. A floor
             // can also come from a cloud commit or an imported move or archive.
             if same_floor && (!cloud_backup

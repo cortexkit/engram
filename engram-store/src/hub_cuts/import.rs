@@ -506,6 +506,7 @@ fn publish_stream(
         params![item.session_ref, item.stream, sql_u64(item.end_offset)?],
     )?;
     raise_sequence_floor(conn, item.session_ref, item.seq_head)?;
+    lost::forget(conn, item.session_ref, item.stream)?;
     if let Some(name) = name {
         record_receipt(conn, id, name)?;
     }

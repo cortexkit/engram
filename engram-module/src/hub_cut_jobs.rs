@@ -242,6 +242,7 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
                     value["upload"]["code"] = json!(code);
                 }
                 value["failure"] = json!({"code":code});
+                crate::cut_ops::add_sentence(&mut value["failure"], &code);
             }
             if let Some(detail) = cut.failure_detail {
                 let section = if cut.row.state == CutState::Failed {

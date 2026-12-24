@@ -4,6 +4,7 @@
     "result": {
       "archive": {
         "code": "cut_history_untrusted",
+        "message": "This Fonso can't be moved or archived: part of the older history of a conversation in the cloud backup couldn't be verified.",
         "state": "failed"
       },
       "handoff": {

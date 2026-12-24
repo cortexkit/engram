@@ -261,6 +261,7 @@ pub(crate) fn status(store: &EngramStore, id: Id) -> DoorResult<Value> {
     let mut archive = json!({"state":archive_state});
     if let Some(code) = job.failure_code {
         archive["code"] = json!(code);
+        cut_ops::add_sentence(&mut archive, &code);
     }
     if let Some(detail) = job.failure_detail {
         archive["detail"] = json!(detail);

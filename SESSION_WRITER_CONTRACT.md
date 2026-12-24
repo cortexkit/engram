@@ -874,7 +874,7 @@ history leaves the job `writing` and is retried by the writer.
 | `verify_failed` | The write or read-back failed; `detail` names `write`, `fsync`, `publish` or `read_back`. Abort the cut. |
 | `interrupted` | A restart lost the password ticket, or the account-key job no longer has the admitting account (`detail: "account"`). Abort the cut. |
 | `cut_range_not_local` | The frozen range is unavailable from both the WAL and eligible cloud history. Abort the cut. |
-| `cut_history_untrusted` | The signed cloud history that holds part of the frozen range failed its check. Abort the cut. |
+| `cut_history_untrusted` | The signed cloud history that holds part of the frozen range failed its check; `message` is the sentence to show the person. Abort the cut. |
 | `cut_digest_mismatch` | A source record disagrees with the verified index for the frozen range. Abort the cut. |
 
 Release a `written` archive directly with `cut.release {cutId}`. It blocks
@@ -945,6 +945,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `container_handed_off` | `cut.seal` | A container named in a hub seal is latched or handed off on this device; do not seal it here. | Stop |
 | `cut_pending_handoff` | `cut.seal` | A container named in a hub seal is fenced by an incoming hub cut; do not seal it before accepting the incoming cut. | Stop |
 | `cut_range_not_local` | `cut.seal` | The source lacks the frozen range in both its WAL and eligible confirmed cloud history. | Stop |
+| `cut_history_lost` | `cut.seal` | The older part of a stream was only in the cloud backup, and that has ended on this computer. Nothing was sealed, and the session goes on here. `message` is the sentence to show the person. | Stop |
 | `cut_trim_in_flight` | `cut.seal` | A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears. | Retry |
 | `cut_reservations_full` | `cut.seal` | A named container has reached its cut reservation limit; retry after a reservation is dropped. | Retry |
 | `not_found` | `cut.handoff`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | This computer has no hub cut with that ID. | Stop |
@@ -1010,7 +1011,8 @@ retrying a mutation.
 
 These are **job outcomes**, not refusals of the call that started the job.
 In `cut.status`, an upload with `upload.state: "failed"` has a top-level
-`failure: {code}`; a failed handoff has `handoff: {state, sessionRef, code}`;
+`failure: {code}`, with a `message` for the person if the code is
+`cut_history_untrusted`; a failed handoff has `handoff: {state, sessionRef, code}`;
 a failed receiver import has `takeover: {state, manifestVerified, index, code, detail}`.
 On a receiver job failure, `index` and `detail` may be null; a vault refusal
 can include its original code as `detail.vaultCode`.
@@ -1078,7 +1080,8 @@ archive writer reads the pruned records from the cloud afterwards and checks
 each one against the index. A nonzero end on an unknown stream refuses
 `cut_item_unknown`; an indexed digest that disagrees refuses
 `cut_digest_mismatch`. A retained range with a record in neither place refuses
-`cut_range_not_local`.
+`cut_range_not_local`. A stream whose floor was raised because cloud backup
+ended, not because its module trimmed it, refuses `cut_history_lost`.
 
 Synthetic floor rows live separately from `session_record_index`, keyed by
 `(session_ref, stream)`, with `{floor, sha_chaining, sha_tail}`. They are written
