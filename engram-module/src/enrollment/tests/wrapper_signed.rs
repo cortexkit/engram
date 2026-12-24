@@ -96,7 +96,7 @@ fn vault_recovery_seal_retires_the_old_copy_on_the_real_worker() {
             assert!(approval
                 .summary
                 .unwrap()
-                .contains("the old backup code stops working"));
+                .contains("the old recovery code stops working"));
             let reply = state
                 .revoke_prepared(&params, approval.revoke.as_ref())
                 .unwrap();

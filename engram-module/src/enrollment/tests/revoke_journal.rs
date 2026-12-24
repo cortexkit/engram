@@ -350,7 +350,10 @@ fn vault_recovery_seal_revoke_moves_an_unmoved_account_with_its_approval() {
     let store = f.state.store.as_ref().unwrap();
     with_test_reply(VAULT_RECOVERY_KEY, || {
         let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
-        assert!(approval.summary.unwrap().contains("and moves backup recovery to your vault's recovery key; the old backup code stops working"));
+        assert!(approval
+            .summary
+            .unwrap()
+            .contains("use your vault's recovery key; the old recovery code stops working"));
         let reply = f
             .state
             .revoke_prepared(&f.params, approval.revoke.as_ref())
@@ -411,7 +414,7 @@ fn vault_recovery_seal_revoke_uses_code_and_reports_missing_key_on_an_unmoved_ac
     assert!(approval
         .summary
         .unwrap()
-        .contains("display the replacement recovery code"));
+        .contains("show a new recovery code; the old one stops working"));
     let reply = f
         .state
         .revoke_prepared(&f.params, approval.revoke.as_ref())
@@ -516,7 +519,7 @@ fn vault_recovery_seal_does_not_move_under_a_legacy_approval() {
     let f = Fixture::new(3);
     let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
     let prompt = approval.summary.unwrap();
-    assert!(prompt.contains("replacement recovery code"), "{prompt}");
+    assert!(prompt.contains("show a new recovery code"), "{prompt}");
     assert!(f.cloud.state.lock().unwrap().requests.is_empty());
     let (code, message) = with_test_reply(VAULT_RECOVERY_KEY, || {
         f.state.revoke_prepared(&f.params, approval.revoke.as_ref())
@@ -524,9 +527,10 @@ fn vault_recovery_seal_does_not_move_under_a_legacy_approval() {
     .unwrap_err();
     assert_eq!(code, "revoke_changed");
     assert!(
-        message.contains("old backup code stops working"),
+        message.contains("the old recovery code stops working"),
         "{message}"
     );
+    assert!(!message.contains(".."), "{message}");
     assert!(f.journal().is_none());
     let cloud = f.cloud.state.lock().unwrap();
     assert!(cloud.sent.is_empty());
@@ -553,7 +557,7 @@ fn vault_recovery_seal_rotating_a_moved_account_never_returns_to_format_one() {
     assert_eq!(f.cloud.state.lock().unwrap().sent.len(), before);
     with_test_reply(VAULT_RECOVERY_KEY, || {
         let approval = crate::approval::prepare_call(&f.state, REVOKE_OP, &f.params).unwrap();
-        assert!(!approval.summary.unwrap().contains("old backup code"));
+        assert!(!approval.summary.unwrap().contains("old recovery code"));
         let reply = f
             .state
             .revoke_prepared(&f.params, approval.revoke.as_ref())

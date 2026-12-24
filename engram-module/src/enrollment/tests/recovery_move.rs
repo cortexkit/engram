@@ -605,10 +605,10 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
             let approval = crate::approval::prepare_call(&a.state, REVOKE_OP, &revoke).unwrap();
             let summary = approval.summary.unwrap();
             assert!(
-                summary.contains("backup recovery uses your vault's recovery key"),
+                summary.contains("your recovery key still works"),
                 "{summary}"
             );
-            assert!(!summary.contains("old backup code"), "{summary}");
+            assert!(!summary.contains("old recovery code"), "{summary}");
             let reply = a
                 .state
                 .revoke_prepared(&revoke, approval.revoke.as_ref())

@@ -678,7 +678,7 @@ fn a_removal_started_with_the_old_code_finishes_after_the_account_moved() {
         .summary
         .as_ref()
         .unwrap()
-        .contains("replacement recovery code"));
+        .contains("show a new recovery code"));
     let refusal = with_vault(2, || {
         a.state.revoke_prepared(&params, stale.revoke.as_ref())
     })
