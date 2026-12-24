@@ -29,8 +29,10 @@ pub fn quarantine_ended(quarantined_at: u64, now: u64) -> bool {
     now >= quarantine_deadline(quarantined_at)
 }
 
-/// Leave time for the longest reservation and edge upload to end between
-/// sightings, as a backstop against references the mark did not account for.
+/// Leave time for the longest claim receipt and edge upload to end between
+/// sightings, as a backstop against references the mark did not account for. A
+/// reservation can be extended past this. Its objects don't depend on the time:
+/// every mark and every deletion claim reads the open claim batches.
 pub fn sighting_grace_passed(first_seen: u64, now: u64) -> Result<bool> {
     Ok(add(first_seen, SIGHTING_GRACE_MS)? <= now)
 }
@@ -200,6 +202,60 @@ pub fn reserve(s: &impl Store, reservation: Reservation, now: u64) -> Result<Vec
     charge(&mut r, reservation.unspent)?;
     r.unspent_allotment = add(r.unspent_allotment, reservation.unspent)?;
     Ok(vec![Effect::Reservation(reservation), Effect::Registers(r)])
+}
+
+/// Let an Open reservation last longer, up to `MAX_RESERVATION_MS` from now, when
+/// `reserve` found it stored with another expiry. An upload may need many of
+/// these periods, so nothing limits their number: the reservation is charged to
+/// the account's storage limit the whole time.
+///
+/// The claim batches get the same expiry, because a commit accepts no batch that
+/// has ended. Upload receipts don't carry an expiry and stay valid.
+pub fn extend_reservation(
+    s: &impl Store,
+    requested: &Reservation,
+    now: u64,
+) -> Result<Vec<Effect>> {
+    let mut p = s
+        .reservation(requested.pub_id)?
+        .ok_or(Refusal::ClaimBatchConflict)?;
+    if requested.expires_at > add(now, MAX_RESERVATION_MS)? {
+        return Err(Refusal::ReservationTooLong);
+    }
+    let mut batches = s.owner_batches(Domain::Publish, p.pub_id)?;
+    // The stored row keeps only the bytes that no claim has taken yet.
+    let claimed = batches
+        .iter()
+        .flat_map(|batch| &batch.claims)
+        .try_fold(0, |sum, claim| add(sum, claim.wire_len))?;
+    if p.state != ReservationState::Open
+        || p.expires_at <= now
+        || p.device != requested.device
+        || p.sources != requested.sources
+        || add(p.unspent, claimed)? != requested.unspent
+        || batches.iter().any(|batch| batch.state != BatchState::Open)
+    {
+        return Err(Refusal::ClaimBatchConflict);
+    }
+    // A repeated request, or an older one that arrives after a newer one, must
+    // not shorten the time that the newer one was promised.
+    if requested.expires_at <= p.expires_at {
+        return Ok(vec![]);
+    }
+    p.expires_at = requested.expires_at;
+    // The registers don't change here. Writing them together with the batches
+    // also raises the latest claim expiry, which purge and wipe wait for.
+    let mut effects = vec![
+        Effect::Registers(s.registers()?),
+        Effect::Reservation(p.clone()),
+    ];
+    if !batches.is_empty() {
+        for batch in &mut batches {
+            batch.expires_at = p.expires_at;
+        }
+        effects.push(batch_effect(s, batches, vec![])?);
+    }
+    Ok(effects)
 }
 
 #[derive(Debug, Clone)]

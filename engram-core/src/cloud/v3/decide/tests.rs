@@ -218,6 +218,101 @@ fn reservation_cap_and_upload_window_fit_sighting_grace() {
 }
 
 #[test]
+fn an_open_reservation_can_be_extended_but_never_changed_or_shortened() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let mut s = store();
+    let source = generation(1, 1, vec![id(30)]);
+    s.generations.insert(source.key, source.clone());
+    let reservation = Reservation {
+        pub_id: id(8),
+        device: id(1),
+        expires_at: 48 * HOUR,
+        unspent: 3,
+        sources: vec![source.key],
+        state: ReservationState::Open,
+    };
+    let effects = reserve(&s, reservation.clone(), 0).unwrap();
+    s.apply(&effects).unwrap();
+    let key = BatchKey {
+        domain: Domain::Publish,
+        owner: id(8),
+        seq_key: SeqKey::BatchSeq(0),
+    };
+    let effects = claim_admission(
+        &s,
+        ClaimRequest {
+            key,
+            batch_id: id(9),
+            device: id(1),
+            claims: vec![claim(id(20)), claim(id(21))],
+            writer: None,
+        },
+        0,
+    )
+    .unwrap();
+    s.apply(&effects).unwrap();
+    let receipt = proof(&s, key, id(20));
+    let registers = s.registers.clone();
+    let asked = |expires_at| Reservation {
+        expires_at,
+        ..reservation.clone()
+    };
+
+    let now = 40 * HOUR;
+    let effects = extend_reservation(&s, &asked(now + 48 * HOUR), now).unwrap();
+    s.apply(&effects).unwrap();
+    assert_eq!(s.reservations[&id(8)].expires_at, 88 * HOUR);
+    assert_eq!(s.reservations[&id(8)].unspent, 1, "claims stay deducted");
+    assert_eq!(s.batches[&key].expires_at, 88 * HOUR);
+    assert_eq!(s.registers, registers, "an extension charges nothing");
+    // A lost reply is asked again, and an older request can arrive last.
+    for late in [88 * HOUR, 60 * HOUR, 48 * HOUR] {
+        assert_eq!(extend_reservation(&s, &asked(late), now), Ok(vec![]));
+    }
+    // The upload receipt from before still proves the upload afterwards.
+    assert!(uploaded(&s, &receipt, auth(&keys()), 87 * HOUR).is_ok());
+
+    let conflict = Err(Refusal::ClaimBatchConflict);
+    let now = 41 * HOUR;
+    let later = asked(89 * HOUR);
+    for changed in [
+        Reservation {
+            unspent: 4,
+            ..later.clone()
+        },
+        Reservation {
+            sources: vec![],
+            ..later.clone()
+        },
+        Reservation {
+            device: id(2),
+            ..later.clone()
+        },
+        Reservation {
+            pub_id: id(7),
+            ..later.clone()
+        },
+    ] {
+        assert_eq!(extend_reservation(&s, &changed, now), conflict);
+    }
+    assert_eq!(
+        extend_reservation(&s, &asked(now + 48 * HOUR + 1), now),
+        Err(Refusal::ReservationTooLong)
+    );
+    // The reservation is over at its expiry, even before the alarm sees that.
+    assert_eq!(
+        extend_reservation(&s, &asked(120 * HOUR), 88 * HOUR),
+        conflict
+    );
+    let mut resolving = s.clone();
+    resolving.batches.get_mut(&key).unwrap().state = BatchState::Resolving;
+    assert_eq!(extend_reservation(&resolving, &later, now), conflict);
+    let effects = expire_reservation(&s, id(8)).unwrap();
+    s.apply(&effects).unwrap();
+    assert_eq!(extend_reservation(&s, &later, now), conflict);
+}
+
+#[test]
 fn only_bind_creates_and_lost_reply_is_idempotent() {
     let mut s = store();
     let request = ClaimRequest {

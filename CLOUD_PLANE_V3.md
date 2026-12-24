@@ -100,7 +100,19 @@ implementation is [`v3/publish.rs`](engram-worker/src/v3/publish.rs).
    charges the allotment against quota and refuses an expiry beyond 48 hours
    with `reservation_too_long`. The daemon asks for 48 hours less ten minutes,
    so that a computer whose clock runs ahead isn't refused. Exact retries are
-   idempotent. See
+   idempotent.
+
+   The same request with a later expiry **extends** an Open reservation that
+   hasn't ended, each time to at most 48 hours from then. Publication, device,
+   bytes and sources must be the same, and every claim batch still Open;
+   anything else is `claim_batch_conflict`. The reservation, its claim batches
+   and `claim_expiry_high_water` move in one transaction. An older request that
+   arrives late shortens nothing. The number of extensions has no limit: the
+   bytes count against the account's storage limit the whole time, and the
+   reserved sources stay retained. Upload receipts carry no expiry and stay
+   valid. Claim receipts carry one, so the daemon repeats `v3.claim_batch`,
+   which answers with receipts for the new expiry. A Worker without extensions
+   answers `claim_batch_conflict`. See
    `source_admission` and `reserve` in
    [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L152-L184).
 2. **Claim new objects** (`v3.claim_batch`). A batch is keyed by
@@ -164,8 +176,10 @@ uncharged-id record so a late PUT is not refunded again by the sweep. See
 `expire_reservation` and `settle` in
 [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L490-L595) and the alarm-driven
 [`v3/settlement.rs`](engram-worker/src/v3/settlement.rs). The longest
-reservation (48 hours) plus the edge-upload window (3 minutes) is shorter
-than the second-sighting grace by 5 minutes. This invariant does not apply to
+claim receipt (48 hours) plus the edge-upload window (3 minutes) is shorter
+than the second-sighting grace by 5 minutes. An extended reservation can last
+longer than that grace; its objects are protected by the open claim batches,
+which every mark and every deletion claim reads. This invariant does not apply to
 the separate quarantine grace ([constants](engram-core/src/cloud/v3/decide.rs#L17-L20)).
 
 Wrapper bytes are a separate register, not backup-object rows. The value

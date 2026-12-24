@@ -274,6 +274,10 @@ impl Account {
     fn write_sql(&self, sql: impl Into<String>) {
         self.sweep_fixture(json!({"action":"sql","sql":sql.into()}));
     }
+    /// Unlike `sql`, this leaves the Worker running, so its test clock stays.
+    fn query(&self, sql: &str) -> Value {
+        self.sweep_fixture(json!({"action":"query","sql":sql}))
+    }
     fn pause_alarms(&self) {
         self.hook(json!({"operation":"manual_alarms","paused":true}));
         self.hook(json!({"operation":"freeze_clock","now":self.at}));
@@ -390,6 +394,150 @@ fn dispatcher_open_reservation_cap_allows_exact_replay() {
     });
     assert_eq!(response.status().as_u16(), 409);
     refusal(response, "too_many_open_reservations");
+}
+
+#[test]
+fn an_upload_of_six_days_extends_its_reservation_and_commits_every_object_once() {
+    const HOUR: u64 = 60 * 60 * 1_000;
+    let mut a = Account::new();
+    a.pause_alarms();
+    let started = a.at;
+    let objects = (0..8)
+        .map(|n| {
+            object(
+                &a,
+                0x50 + n,
+                if n == 0 {
+                    ObjectType::Manifest
+                } else {
+                    ObjectType::Chunk
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let claims = objects.iter().map(|o| o.0.clone()).collect::<Vec<_>>();
+    let bytes = claims.iter().map(|c| c.wire_len).sum();
+    a.reserve(1, bytes, a.at + MAX_RESERVATION_MS);
+    // The cap on open reservations must not stop one that is already open.
+    for p in 2..=32 {
+        a.reserve(p, 0, a.at + MAX_RESERVATION_MS);
+    }
+    let first_expiry = a.at + MAX_RESERVATION_MS;
+    let (batch, _, first_receipts) = a.claim(1, claims.clone());
+
+    // One object every 20 hours. The daily cleanup and the expiry alarm run
+    // before each, as they would in the cloud.
+    let mut uploads = Vec::new();
+    for (n, (claim, body)) in objects.iter().enumerate() {
+        let alarms = |a: &Account| {
+            for _ in 0..40 {
+                success(a.alarm());
+            }
+        };
+        alarms(&a);
+        let expiry = a.at + MAX_RESERVATION_MS;
+        a.reserve(1, bytes, expiry);
+        // An older request that arrives last shortens nothing.
+        a.reserve(1, bytes, expiry - HOUR);
+        let (same_batch, claim_expiry, receipts) = a.claim(1, claims.clone());
+        assert_eq!((same_batch, claim_expiry), (batch, expiry));
+        let stored: Stored = serde_json::from_value(success(a.put(
+            claim,
+            body,
+            &header(claim, batch, claim_expiry, receipts[n]),
+        )))
+        .unwrap();
+        uploads.push(Upload {
+            claim: claim.clone(),
+            batch_id: batch.0,
+            receipt: stored.receipt.0,
+        });
+        assert_eq!(
+            a.query("SELECT claim_expiry_high_water AS at FROM v2_registers"),
+            json!([{"at":expiry}]),
+            "a purge would not wait for the newest receipt"
+        );
+        if n == 3 {
+            assert!(a.at > first_expiry);
+            refusal(
+                a.put(
+                    claim,
+                    body,
+                    &header(claim, batch, first_expiry, first_receipts[n]),
+                ),
+                "claim_expired",
+            );
+            // The other reservations ended in the meantime, this one didn't.
+            assert_eq!(
+                a.query("SELECT COUNT(*) AS n FROM v3_reservations WHERE state=0"),
+                json!([{"n":1}])
+            );
+        }
+        a.clock(a.at + 20 * HOUR);
+        alarms(&a);
+    }
+    assert!(a.at - started >= 3 * MAX_RESERVATION_MS);
+
+    let manifest = claims[0].object_id;
+    let members = claims[1..].iter().map(|c| c.object_id).collect();
+    let (begin, _) = a.stage(1, 1, manifest, None, vec![entry(1, 0, members)], uploads);
+    success(a.commit(&begin));
+    assert_eq!(
+        a.query("SELECT used_bytes,unspent_allotment FROM v2_registers"),
+        json!([{"used_bytes":bytes,"unspent_allotment":0}])
+    );
+    // The declaration only commits with a receipt for every object, and the
+    // cleanup has deleted none of them since.
+    a.clock(a.at + 72 * HOUR);
+    for _ in 0..200 {
+        success(a.alarm());
+    }
+    for claim in &claims {
+        let read = a
+            .http()
+            .get(format!(
+                "{}/o/{}",
+                a.harness.base_url(),
+                hex(&claim.object_id)
+            ))
+            .bearer_auth(a.client.worker_token().unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(read.status(), 200, "{} is gone", hex(&claim.object_id));
+    }
+}
+
+#[test]
+fn an_extension_never_reopens_a_reservation_that_has_ended() {
+    let mut a = Account::new();
+    a.pause_alarms();
+    let (claim, _) = object(&a, 0x51, ObjectType::Chunk);
+    let expiry = a.at + 60_000;
+    a.reserve(1, claim.wire_len, expiry);
+    a.claim(1, vec![claim.clone()]);
+    let extend = |a: &Account, bytes| {
+        a.post(Request::Reserve {
+            pub_id: Hex([1; 16]),
+            bytes,
+            expires_at: a.at + 120_000,
+            sources: vec![],
+        })
+    };
+    refusal(extend(&a, claim.wire_len + 1), "claim_batch_conflict");
+    // The request arrives in the same moment as the expiry, once before the
+    // alarm has seen it and once after.
+    a.clock(expiry);
+    refusal(extend(&a, claim.wire_len), "claim_batch_conflict");
+    a.run("PublishExpiry");
+    assert_eq!(
+        a.query("SELECT state FROM v3_reservations"),
+        json!([{"state":2}])
+    );
+    refusal(extend(&a, claim.wire_len), "claim_batch_conflict");
+    assert_eq!(
+        a.query("SELECT state,expires_at FROM v3_claim_batches"),
+        json!([{"state":2,"expires_at":expiry}])
+    );
 }
 
 fn due_resolution() -> Account {

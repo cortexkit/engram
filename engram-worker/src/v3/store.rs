@@ -1293,8 +1293,9 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             // there is one, so the common admission paths pay no extra row.
             let mut audit_pending = effects.iter().any(changes_audited_rows);
             let uploaded_before = if effects.iter().any(|e|matches!(e,Effect::Registers(_))) { Some(self.registers()?.uploaded_bytes) } else { None };
-            // An active batch keeps the expiry of its original receipt. Fold
-            // that expiry into the register write regardless of effect order.
+            // The mark must cover the latest receipt of every active batch,
+            // including one whose reservation was extended. Fold the expiries
+            // into the register write regardless of effect order.
             let issued_until = if uploaded_before.is_some() {
                 effects.iter().flat_map(|effect| match effect {
                     Effect::Batches { put, .. } => put.as_slice(),

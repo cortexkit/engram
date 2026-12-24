@@ -499,12 +499,23 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                     .collect(),
                 state: ReservationState::Open,
             };
-            let effects = decide::reserve(&store, reservation, now)?;
-            if !effects.is_empty()
-                && !super::settlement::reservation_capacity_available(rows).map_err(corrupt)?
-            {
-                return Err(Refusal::TooManyOpenReservations);
-            }
+            let effects = match decide::reserve(&store, reservation.clone(), now) {
+                // The publication is stored with other values. A later expiry
+                // extends it, and it already holds one of the open places.
+                Err(Refusal::ClaimBatchConflict) => {
+                    decide::extend_reservation(&store, &reservation, now)?
+                }
+                Err(refusal) => return Err(refusal),
+                Ok(effects) => {
+                    if !effects.is_empty()
+                        && !super::settlement::reservation_capacity_available(rows)
+                            .map_err(corrupt)?
+                    {
+                        return Err(Refusal::TooManyOpenReservations);
+                    }
+                    effects
+                }
+            };
             store.apply(&effects)?;
             super::settlement::arm(rows, now).map_err(corrupt)?;
             Ok(Reply::Reserved { pub_id })
