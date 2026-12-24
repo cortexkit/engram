@@ -1,7 +1,9 @@
 //! Hourly storage snapshots, sent independently of the billable usage ledger.
 
-use engram_core::cloud::rows::{effective_quota, AccountRows, RowsError, R};
+use engram_core::cloud::rows::{effective_quota, AccountRows, Registers, RowsError, R};
 use serde::Serialize;
+
+const SCHEMA: &str = "engram-account-state/v1";
 
 #[derive(Debug, Serialize)]
 pub(crate) struct AccountState {
@@ -15,7 +17,7 @@ pub(crate) struct AccountState {
     devices: Vec<Device>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct ObjectCounts {
     live: u64,
     delete_pending: u64,
@@ -78,7 +80,7 @@ pub(crate) fn build<S: AccountRows>(
         })
         .collect();
     Ok(AccountState {
-        schema: "engram-account-state/v1",
+        schema: SCHEMA,
         account,
         at_ms,
         used_bytes: registers.used_bytes,
@@ -87,6 +89,24 @@ pub(crate) fn build<S: AccountRows>(
         newest_generation,
         devices,
     })
+}
+
+/// The report of an account whose backups are being wiped, or that still waits
+/// for older upload receipts to end after a wipe. Its object counts are being
+/// rebuilt, but the account keeps its computers and keys. Without a report the
+/// account service takes it for an account that has no backup, and offers its
+/// other computers to turn backup on.
+pub(crate) fn wiping(registers: &Registers, account: String, at_ms: u64) -> AccountState {
+    AccountState {
+        schema: SCHEMA,
+        account,
+        at_ms,
+        used_bytes: registers.used_bytes,
+        quota_bytes: effective_quota(registers.quota_bytes),
+        objects: ObjectCounts::default(),
+        newest_generation: None,
+        devices: Vec::new(),
+    }
 }
 
 #[derive(Debug)]
@@ -189,7 +209,7 @@ mod tests {
     #[test]
     fn account_state_exact_json_text() {
         let record = AccountState {
-            schema: "engram-account-state/v1",
+            schema: SCHEMA,
             account: "01JTESTACCT00000000000000N".into(),
             at_ms: 1793280000000,
             used_bytes: 72800000000,

@@ -124,6 +124,11 @@ fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
 pub(crate) fn active<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     Ok(rows.account_wipe_state()? == Some(true))
 }
+/// Whether a wipe is deleting backups or still waits for the upload receipts
+/// issued before it.
+pub(crate) fn unfinished<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
+    Ok(active(rows)? || draining(rows)?.is_some())
+}
 pub(crate) fn refuse_write<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     if active(rows)? {
         return Err(RowsError::Conflict("backup_wipe_in_progress".into()));

@@ -431,7 +431,11 @@ Snapshot-only wakes are reporting overhead, like drain-only wakes. `v2_account_s
 the last attempted hour before building or sending: repeated drains and cold
 restarts cannot resend it, missed hours are not backfilled, and a refused or
 failed call waits for the next hour. Attempts are not delivery acknowledgements.
-Purging and absent accounts do not report snapshots.
+An account whose backups are being wiped, or that waits for older upload
+receipts after a wipe, reports zero objects, a null `newest_generation` and no
+devices: it still has its computers and keys, and the account service must not
+take it for an account without backup. Purging and absent accounts do not
+report snapshots.
 
 The raw Rust/wasm RPC bridge is isolated in `account_state::send`: it calls the
 named method with the binding as `this`, passing JSON text, and awaits its

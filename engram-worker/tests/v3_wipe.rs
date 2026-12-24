@@ -1324,6 +1324,74 @@ fn claim_admission_wipe_preserves_expiry_without_batch_rows() {
 }
 
 #[test]
+fn a_wiped_account_keeps_reporting_until_it_accepts_backups_again() {
+    let mut h = WorkerHarness::start(
+        runtime::runtime_or_skip().expect("wipe tests require workerd"),
+        &[],
+    )
+    .unwrap();
+    let flag = h.persist_dir().join("account-state-enabled");
+    h.with_worker_stopped(|_| std::fs::write(&flag, b"1").map_err(|e| e.to_string()))
+        .unwrap();
+    let mut a = Account::with_alarm_control(&h, false, true);
+    let id = engram_core::ulid::encode(a.id);
+    // An account answers hardly anything during a wipe, so ask through another.
+    let reader = Account::with_alarm_control(&h, false, true);
+    let reports = || -> Vec<Value> {
+        let received = expect(
+            &reader
+                .client
+                .post_v2(
+                    reader.id,
+                    "test-usage?quiet=1",
+                    &json!({"op":"stub","path":"/__stub/received","body":{"account":id}}),
+                    V2Credential::AccountJwt,
+                )
+                .unwrap(),
+            200,
+        );
+        received["accountStates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|report| serde_json::from_str(report.as_str().unwrap()).unwrap())
+            .collect()
+    };
+    // One alarm does one piece of work, and other tasks can come first.
+    let alarms_until_report = |a: &Account, count: usize| {
+        for _ in 0..20 {
+            a.fixture(json!({"action":"alarm"}));
+            if reports().len() == count {
+                return;
+            }
+        }
+        panic!("report {count} was never sent: {:?}", reports());
+    };
+    a.claim_only(80);
+    a.start();
+    alarms_until_report(&a, 1);
+    assert_eq!(a.reg()["backup_wiping"], 1, "the wipe must still run here");
+    a.finish();
+    assert_eq!(a.reg()["v3_ready"], 0, "the wipe must still wait here");
+    // One report an hour: forget the attempt instead of waiting for the next.
+    a.sql("DELETE FROM v2_account_state");
+    alarms_until_report(&a, 2);
+
+    let reports = reports();
+    for report in &reports {
+        assert_eq!(report["schema"], "engram-account-state/v1");
+        assert_eq!(
+            report["objects"],
+            json!({"live":0,"delete_pending":0,"claimed":0})
+        );
+        assert_eq!(report["newest_generation"], Value::Null);
+        assert_eq!(report["devices"], json!([]));
+        assert_eq!(report["quota_bytes"], 1_000_000);
+    }
+    assert_eq!(reports[1]["used_bytes"], a.reg()["wrapper_bytes"]);
+}
+
+#[test]
 fn g1a_repeat_wipe_drains_late_receipt_uploads_before_v3_is_ready() {
     use engram_core::cloud::v3::{publish_wire::Request, session::Hex};
     let h = harness();

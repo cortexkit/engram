@@ -1802,6 +1802,7 @@ impl EngramAccountDo {
             }
         }
         if account_state == Some(true) {
+            self.maybe_send_account_state(&mut rows, now).await;
             return crate::v3::wipe::alarm(
                 crate::v3::routes::AlarmTask::BackupWipe,
                 &rows,
@@ -1995,7 +1996,11 @@ impl EngramAccountDo {
         }
         let mut account = "unknown".to_owned();
         let prepared = (|| -> rows_sql::R<Option<String>> {
-            if !rows.account_exists()? || rows.registers()?.purging {
+            if !rows.account_exists()? {
+                return Ok(None);
+            }
+            let registers = rows.registers()?;
+            if registers.purging {
                 return Ok(None);
             }
             let Some(identity) = rows.account_identity()? else {
@@ -2015,11 +2020,15 @@ impl EngramAccountDo {
             // retry inside an hour. Missed hours are never backfilled.
             rows.apply(&[rows_sql::Effect::AccountStateAttempt(hour)])?;
             let started = rows_sql::wall_clock_ms();
-            use engram_core::cloud::v3::store::Store;
-            let counters = crate::v3::store::SqlStore::existing(rows)
-                .registers()
-                .map_err(|e| rows_sql::RowsError::Storage(e.code().into()))?;
-            let record = crate::account_state::build(rows, &counters, account.clone(), now)?;
+            let record = if !registers.v3_ready && crate::v3::wipe::unfinished(rows)? {
+                crate::account_state::wiping(&registers, account.clone(), now)
+            } else {
+                use engram_core::cloud::v3::store::Store;
+                let counters = crate::v3::store::SqlStore::existing(rows)
+                    .registers()
+                    .map_err(|e| rows_sql::RowsError::Storage(e.code().into()))?;
+                crate::account_state::build(rows, &counters, account.clone(), now)?
+            };
             if rows_sql::wall_clock_ms().saturating_sub(started)
                 > crate::account_state::READ_BUDGET_MS
             {
