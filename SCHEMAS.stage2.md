@@ -905,8 +905,8 @@ action result.
 - **What a full backup left out.** `backup.run`'s `skipped` and
   `lastGeneration.skips` name each omission with a `cause` and a `reason`; treat
   an unknown `cause` as a new one. `portable_source_unreadable`: a module's data
-  was there but could not be read (its database is closed because the module is
-  switched off, it is damaged, or this account may not read it). Only that entry
+  was there but could not be read (it is damaged, this account may not read it,
+  or the module opened a closed database while it was read). Only that entry
   is left out, its last good copy takes its place in the new backup, and the run
   counts as a full backup. `unreadablePortableSources` lists these entries as
   `{entryId, reason, everCaptured}`; `everCaptured:false` means there is no copy

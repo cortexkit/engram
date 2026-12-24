@@ -579,9 +579,8 @@ fn no_file_engram_writes_after_migration_holds_a_key() {
     let migrated = state.enrollment().unwrap();
     assert_eq!(migrated.pending_device_seed, legacy.pending_device_seed);
     assert_eq!(migrated.bmks, legacy.bmks);
-    // A capture after the migration writes the ledger and staging again. The
-    // PageDb entry is left out: capture refuses a WAL database whose -wal
-    // companion is gone, as it is once the fixture closed the database.
+    // A capture after the migration writes the ledger and staging again. One
+    // small entry is enough for that.
     fs::write(path.join("source/tree/data"), b"payload after migration").unwrap();
     let tree_only = path.join("catalog-tree.json");
     fs::write(

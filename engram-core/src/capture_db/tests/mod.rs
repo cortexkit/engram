@@ -2182,11 +2182,15 @@ fn page_db_source_mode_ro_enforces_read_only_dbpage() {
 /// been checkpointed. Capture must refuse it on the filesystem, because the
 /// connection will never object.
 ///
+/// SQLite removes the `-wal` and the `-shm` together when a module closes its
+/// database, and the file alone is then complete. A `-shm` that is still there
+/// shows that it wasn't closed.
+///
 /// Two arms over one database so the only variable is whether the companion
 /// is present. The intact arm is the control: a guard that refused
 /// unconditionally would satisfy the refusal arm alone.
 #[test]
-fn page_db_refuses_a_database_whose_wal_companion_is_absent() {
+fn page_db_refuses_a_database_that_lost_its_wal_without_being_closed() {
     let tmp = tempdir("wal-companion-refusal");
     let database = tmp.join("live.db");
     let connection = Connection::open(&database).unwrap();
@@ -2199,9 +2203,10 @@ fn page_db_refuses_a_database_whose_wal_companion_is_absent() {
             .unwrap();
     }
 
-    // The copy shape: main file only, taken while the writer holds the WAL.
+    // Everything but the log, taken while the writer holds it.
     let orphan = tmp.join("orphan.db");
     std::fs::copy(&database, &orphan).unwrap();
+    std::fs::copy(tmp.join("live.db-shm"), tmp.join("orphan.db-shm")).unwrap();
 
     // Precondition in its own copy: opening a companion-less database creates a
     // -wal, so proving staleness on the file under test would create exactly the
@@ -2886,20 +2891,8 @@ fn free_page_zeroing_one_gib_measurement() {
     for zero in [false, true] {
         let db = tmp.join("measured.db");
         fs::copy(&built, &db).unwrap();
-        // Page-db capture refuses a WAL database without its -wal file,
-        // because it could not see commits not yet checkpointed. The copy
-        // has none: SQLite deletes it when the last connection closes. A
-        // read through a connection recreates it, and keeping that
-        // connection open keeps it present while the captures run.
-        let keeper = Connection::open(&db).unwrap();
-        keeper
-            .query_row("SELECT COUNT(*) FROM messages", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
         let stage = tmp.join("stage");
         measure_free_page_zeroing(&db, &stage, zero);
-        drop(keeper);
         fs::remove_dir_all(&stage).unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(tmp.join(format!("measured.db{suffix}")));
@@ -3566,6 +3559,7 @@ fn a_refused_exclusion_stages_nothing_and_names_the_refusal() {
 include!("dedup.rs");
 include!("slab_target.rs");
 
+mod closed;
 mod escalation;
 mod leaf_packing;
 mod map_shape;

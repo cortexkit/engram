@@ -37,10 +37,14 @@ use crate::staging::{
     CapEscalationStatus, CaptureCost, ChunkRef, PageDbExclusionStatus, PageDbStatus, StageError,
     StagedItem, Staging,
 };
+use closed::ClosedDatabase;
 pub use map_leaves::page_map_objects_estimate;
 use map_leaves::{LeafBudget, LeafPacker, SlabNumbers};
 
+mod closed;
 mod map_leaves;
+#[cfg(any(test, feature = "test-support"))]
+pub use closed::while_reading;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -651,12 +655,19 @@ fn source_mode(source_db: &Path) -> Result<u16, DbCaptureError> {
 /// the copy holds a SHARED lock and blocks writers for its duration, which is
 /// preferable to an unbounded restart storm. Acquiring the read transaction
 /// retries every 50ms when busy/locked, bounded by `max_wall`.
+///
+/// A database that its module closed is copied from the file alone and refused
+/// if the module opens it meanwhile (see [`closed`]).
 fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), DbCaptureError> {
-    let src = Connection::open_with_flags(
-        source_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| DbCaptureError::Open(format!("open source read-only: {e}")))?;
+    let closed = ClosedDatabase::find(source_db)?;
+    let src = match &closed {
+        Some(closed) => closed.open()?,
+        None => Connection::open_with_flags(
+            source_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| DbCaptureError::Open(format!("open source read-only: {e}")))?,
+    };
     src.busy_timeout(Duration::ZERO)
         .map_err(|e| DbCaptureError::Open(format!("disable source busy timeout: {e}")))?;
     // SQLite inherits the database mode for its journal files.
@@ -665,7 +676,10 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
         .open(dest)?;
     let mut dst = Connection::open(dest)
         .map_err(|e| DbCaptureError::Snapshot(format!("open snapshot dest: {e}")))?;
-    copy_whole(&src, &mut dst, max_wall)
+    #[cfg(any(test, feature = "test-support"))]
+    while_reading::reached(&src);
+    copy_whole(&src, &mut dst, max_wall)?;
+    closed.map_or(Ok(()), |closed| closed.still_closed())
 }
 
 /// The one-step copy of [`snapshot_db`].
@@ -750,13 +764,7 @@ pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
 /// so treating it as unchangeable does not weaken the check. It also checks the
 /// file alone: a `-wal` already beside it is ignored rather than read.
 pub(crate) fn restored_integrity_check(db: &Path) -> Result<(), DbCaptureError> {
-    let conn = Connection::open_with_flags(
-        sqlite_uri(db, "mode=ro&immutable=1")?,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| DbCaptureError::Open(format!("open restored database for check: {e}")))?;
+    let conn = closed::open_file_alone(db)?;
     let result: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .map_err(|e| DbCaptureError::IntegrityFailed(format!("check query: {e}")))?;
@@ -824,7 +832,17 @@ fn sqlite_uri(path: &Path, query: &str) -> Result<String, DbCaptureError> {
 /// Open with URI processing and `mode=ro`. The open flags are intentionally
 /// read-write-capable so the URI guard is the property that makes every SQLite
 /// write surface, including the writable dbpage vtab, engine-enforced read-only.
+///
+/// A WAL database without its `-wal` is refused before opening: SQLite would
+/// read it at its last checkpoint without an error, and create the companion.
 fn open_page_source(path: &Path) -> Result<Connection, DbCaptureError> {
+    if header_declares_wal(path) && !wal_companion_present(path) {
+        return Err(DbCaptureError::PageSweep(format!(
+            "{}: the -wal companion is absent, so this database would be read at its last \
+             checkpoint and silently omit every commit after it",
+            path.display()
+        )));
+    }
     Connection::open_with_flags(
         sqlite_read_only_uri(path)?,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -834,27 +852,11 @@ fn open_page_source(path: &Path) -> Result<Connection, DbCaptureError> {
     .map_err(|error| DbCaptureError::Open(format!("open PageDb source mode=ro: {error}")))
 }
 
-/// A PageDb source's current page count and page size, read through the same
-/// `mode=ro` connection capture uses, without reading any page.
-///
-/// A WAL database whose `-wal` companion is absent is refused before opening,
-/// exactly as capture refuses it: opening could create the companion and hide
-/// the condition from the capture that follows.
-///
-/// A module that closes its database cleanly removes both the `-wal` and the
-/// `-shm`, and the file alone is then complete. This and the same check in
-/// `capture_page_db_excluding_with_age` are where such a database could be read
-/// as it is. Until then its last backed-up copy stands in, which is the same
-/// data unless the module was closed before its first backup.
+/// A PageDb source's current page count and page size, without reading any
+/// page. A database without its `-wal` is refused as capture refuses it, unless
+/// its module closed it.
 pub fn page_db_geometry(path: &Path) -> Result<(u64, u32), DbCaptureError> {
-    if header_declares_wal(path) && !wal_companion_present(path) {
-        return Err(DbCaptureError::PageSweep(format!(
-            "{}: the -wal companion is absent",
-            path.display()
-        )));
-    }
-    let connection = open_page_source(path)?;
-    read_page_geometry(&connection)
+    read_page_geometry(&closed::open_for_a_look(path)?)
 }
 
 fn read_page_geometry(connection: &Connection) -> Result<(u64, u32), DbCaptureError> {
@@ -894,9 +896,7 @@ fn header_declares_wal(path: &Path) -> bool {
 /// `-wal`, and SQLite recreates it. Measured on the bundled build: main+wal reads
 /// correctly, main+shm reads stale. The `-wal` is the load-bearing companion.
 pub fn wal_companion_present(path: &Path) -> bool {
-    let mut name = path.as_os_str().to_os_string();
-    name.push("-wal");
-    Path::new(&name).exists()
+    closed::companion(path, "-wal").exists()
 }
 
 /// The envelope encoding new page-db slabs are sealed with: the same Zstd
@@ -3485,20 +3485,14 @@ fn exclusion_status(
 /// Check a PageDb source's `exclude_tables` against the live database, read
 /// only, the way capture will: plan the exclusion from the current schema and
 /// walk every b-tree it would empty. Used by the catalog pre-flight so a
-/// refusal is visible before the next capture skips the entry. A WAL database
-/// whose `-wal` companion is absent is refused before opening, as capture
-/// refuses it.
+/// refusal is visible before the next capture skips the entry. A database
+/// without its `-wal` is refused as capture refuses it, unless its module
+/// closed it.
 pub fn check_page_db_exclusion(
     path: &Path,
     exclude_tables: &[String],
 ) -> Result<crate::page_exclude::MaskedExclusion, DbCaptureError> {
-    if header_declares_wal(path) && !wal_companion_present(path) {
-        return Err(DbCaptureError::PageSweep(format!(
-            "{}: the -wal companion is absent",
-            path.display()
-        )));
-    }
-    let mut connection = open_page_source(path)?;
+    let mut connection = closed::open_for_a_look(path)?;
     let transaction = connection
         .transaction()
         .map_err(|error| DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}")))?;
@@ -3537,6 +3531,10 @@ fn sweep_page_digests(
         let number: i64 = row
             .get(0)
             .map_err(|e| DbCaptureError::PageSweep(format!("read page number: {e}")))?;
+        #[cfg(any(test, feature = "test-support"))]
+        if number == 2 {
+            while_reading::reached(transaction);
+        }
         let page = row
             .get_ref(1)
             .and_then(|v| v.as_blob().map_err(Into::into))
@@ -3846,25 +3844,26 @@ impl Staging<'_> {
         age: PageVersionAge<'_>,
     ) -> Result<PageDbCapture, DbCaptureError> {
         let snapshot_dir = self.dir.join("snapshot");
+        let closed = ClosedDatabase::find(source_db)?;
 
         let result = (|| {
-            if header_declares_wal(source_db) && !wal_companion_present(source_db) {
-                return Err(DbCaptureError::PageSweep(format!(
-                    "{}: the -wal companion is absent, so this database would be read at its \
-                     last checkpoint and silently omit every commit after it",
-                    source_db.display()
-                )));
-            }
-
-            let mut connection = open_page_source(source_db)?;
-            let journal_mode: String = connection
-                .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
-                .map_err(|error| {
-                    DbCaptureError::PageSweep(format!("read journal_mode: {error}"))
-                })?;
-            if !journal_mode.eq_ignore_ascii_case("wal") {
-                return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
-            }
+            let mut connection = match &closed {
+                // Its header declares WAL, but SQLite opens no log here and
+                // would report another mode.
+                Some(closed) => closed.open()?,
+                None => {
+                    let connection = open_page_source(source_db)?;
+                    let journal_mode: String = connection
+                        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
+                        .map_err(|error| {
+                            DbCaptureError::PageSweep(format!("read journal_mode: {error}"))
+                        })?;
+                    if !journal_mode.eq_ignore_ascii_case("wal") {
+                        return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
+                    }
+                    connection
+                }
+            };
 
             // Both clocks start together so the wall-clock bounds and the
             // measured hold describe the same interval, whatever the scheduler
@@ -4019,6 +4018,9 @@ impl Staging<'_> {
             transaction.commit().map_err(|error| {
                 DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}"))
             })?;
+            if let Some(closed) = &closed {
+                closed.still_closed()?;
+            }
             let read_transaction_hold = hold_started.elapsed();
             let read_ended = SystemTime::now();
 
@@ -4444,6 +4446,15 @@ impl Staging<'_> {
             })
         })();
 
+        // A database that changes while it is read can look damaged, or as if
+        // its tables couldn't be left out. The cause is what gets reported. An
+        // error of writing the backup stays as it is, whatever the module does.
+        let result = match (&closed, result) {
+            (Some(closed), Err(error)) if error.is_source_fault() => {
+                Err(closed.still_closed().err().unwrap_or(error))
+            }
+            (_, result) => result,
+        };
         let cleanup = remove_plaintext_snapshot_dir(&snapshot_dir);
         match (result, cleanup) {
             (Ok(capture), Ok(())) => Ok(capture),

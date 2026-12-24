@@ -159,20 +159,105 @@ fn the_others_are_still_backed_up(
     std::fs::remove_dir_all(data_home).unwrap();
 }
 
+/// A database whose log is gone although it wasn't closed: SQLite removes both
+/// files or none.
+fn lose_the_log(database: &Path) {
+    assert!(
+        !database.with_file_name("store.db-wal").exists(),
+        "SQLite removes the log when the module closes its database"
+    );
+    std::fs::write(database.with_file_name("store.db-shm"), b"").unwrap();
+}
+
 #[test]
-fn a_switched_off_module_does_not_stop_the_others() {
+fn a_database_without_its_log_does_not_stop_the_others() {
     the_others_are_still_backed_up("spending", |data_home| {
         let database = data_home.join("spending/store.db");
         let connection = write_fleet_sparse_page_db_module(data_home, "spending", 20, 20);
         Box::new(move || {
             drop(connection);
-            assert!(
-                !database.with_file_name("store.db-wal").exists(),
-                "SQLite removes the log when the module closes its database"
-            );
+            lose_the_log(&database);
             Box::new(())
         })
     });
+}
+
+/// What was read may be half old and half new, so none of it is used.
+#[test]
+fn a_module_that_starts_during_the_backup_does_not_stop_the_others() {
+    the_others_are_still_backed_up("spending", |data_home| {
+        let database = data_home.join("spending/store.db");
+        drop(write_fleet_sparse_page_db_module(
+            data_home, "spending", 20, 20,
+        ));
+        Box::new(move || {
+            let module = Arc::new(std::sync::Mutex::new(None));
+            let (started, path) = (Arc::clone(&module), database.clone());
+            engram_core::capture_db::while_reading::once(&database, move || {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                connection
+                    .execute("INSERT INTO t VALUES (100, X'01')", [])
+                    .unwrap();
+                *started.lock().unwrap() = Some(connection);
+            });
+            Box::new(module)
+        })
+    });
+}
+
+/// Somebody who switches a module off expects its data to be safe, and that
+/// nothing complains for as long as it is off.
+#[test]
+fn a_switched_off_module_is_backed_up_without_a_word() {
+    let _kdf_slot = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, data_home, state, params)) = fleet_worker_fixture([0xe2; 16]) else {
+        return;
+    };
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    write_whole_db_module(&data_home, "approvals");
+    let pages = write_fleet_sparse_page_db_module(&data_home, "spending", 20, 20);
+    let whole = rusqlite::Connection::open(data_home.join("approvals/store.db")).unwrap();
+    assert_eq!(
+        state.backup_run_management(&params).unwrap()["published"],
+        true
+    );
+    for connection in [pages, whole] {
+        connection
+            .execute("INSERT INTO t VALUES (1000, 'the last write')", [])
+            .unwrap();
+    }
+
+    let run = state.backup_run_management(&params).unwrap();
+    assert_eq!(run["published"], true);
+    assert_eq!(run["skipped"], json!([]));
+    state.refresh_health_cache();
+    let (_, detail, _) = state.health_report();
+    assert!(!detail.contains("Left out"), "{detail}");
+    for module in ["approvals", "spending"] {
+        let mut files: Vec<_> = std::fs::read_dir(data_home.join(module))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["engram-catalog.json", "store.db"]);
+
+        let mut restore = params.clone();
+        restore["generation"] = run["generation"].clone();
+        restore["paths"] = json!([format!("{module}/store")]);
+        let target = data_home.join(format!("restored-{module}"));
+        restore["targetRoot"] = json!(target);
+        state.restore_run(&restore).unwrap();
+        let database = target.join(format!("{module}_store/store.db"));
+        let last: String = rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row("SELECT v FROM t WHERE id = 1000", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(last, "the last write", "{module}");
+    }
+    drop(worker);
 }
 
 #[test]
@@ -205,6 +290,7 @@ fn a_module_that_was_never_backed_up_is_named_as_such() {
     drop(write_fleet_sparse_page_db_module(
         &data_home, "spending", 20, 20,
     ));
+    lose_the_log(&data_home.join("spending/store.db"));
     let run = state
         .backup_run_management(&json!({"captureOnly": true}))
         .expect("alpha is backed up");
@@ -223,7 +309,7 @@ fn a_module_that_was_never_backed_up_is_named_as_such() {
         "{detail}"
     );
 
-    // Switched on again, it is backed up and the sentence goes away.
+    // Once the module opened it again, it is backed up and the sentence goes away.
     let connection = rusqlite::Connection::open(data_home.join("spending/store.db")).unwrap();
     connection
         .execute("INSERT INTO t VALUES (100, X'01')", [])
@@ -307,6 +393,7 @@ fn a_fault_on_our_side_still_fails_the_backup() {
     drop(write_fleet_sparse_page_db_module(
         &data_home, "spending", 20, 20,
     ));
+    lose_the_log(&data_home.join("spending/store.db"));
     let staging = data_home.join("engram/staging");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::write(&staging, b"").unwrap();
@@ -358,6 +445,7 @@ fn a_run_for_one_module_still_refuses_its_unreadable_data() {
     drop(write_fleet_sparse_page_db_module(
         &data_home, "spending", 20, 20,
     ));
+    lose_the_log(&data_home.join("spending/store.db"));
     let error = state
         .backup_run_management(&json!({
             "descriptorPath": data_home.join("spending/engram-catalog.json"),
@@ -388,10 +476,11 @@ fn the_overview_says_what_an_uploaded_backup_lacks() {
         true
     );
     drop(connection);
+    lose_the_log(&data_home.join("spending/store.db"));
     std::fs::write(data_home.join("alpha/tree/new.txt"), b"written later").unwrap();
     let run = state
         .backup_run_management(&params)
-        .expect("the switched-off module must not stop the upload");
+        .expect("the unreadable module must not stop the upload");
     assert_eq!(run["published"], true);
     *state.capture_failure_gate.write().unwrap() = CaptureFailureGateEvaluation::evaluated(false);
     state.refresh_health_cache();

@@ -579,6 +579,8 @@ fn a_returning_page_db_wal_reopens_the_capture_gate() {
     let wal = source.with_file_name("store.db-wal");
     drop(write_fleet_sparse_page_db_module(&path, "pagedb", 2, 2));
     assert!(!wal.exists(), "closing the only writer removes the WAL");
+    // Without this file the database would count as closed, and be readable.
+    std::fs::write(source.with_file_name("store.db-shm"), b"").unwrap();
     assert!(matches!(
         engram_core::capture_db::page_db_geometry(&source),
         Err(engram_core::capture_db::DbCaptureError::PageSweep(detail))

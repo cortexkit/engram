@@ -1,6 +1,6 @@
 //! Entries left out of a backup because their own data couldn't be read.
 //!
-//! One backup covers every module on the computer, so a switched-off or damaged
+//! One backup covers every module on the computer, so a locked or damaged
 //! module must not cost the others theirs. Its entry is left out, the copy from
 //! the last good backup takes its place, and the backup's list of skipped entries
 //! and health name it.

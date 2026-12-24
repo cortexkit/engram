@@ -184,7 +184,7 @@ fn setup(dir: &Path) {
     // Dirty a scattered few thousand pages so the measured capture patches.
     conn.execute("UPDATE t SET b = randomblob(440) WHERE id % 500 = 0", [])
         .unwrap();
-    // Keep the -wal companion: capture refuses a WAL database without it.
+    // Keep the database open, as its module does while a backup reads it.
     std::mem::forget(conn);
 }
 
