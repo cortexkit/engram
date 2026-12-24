@@ -205,6 +205,13 @@ impl From<(String, String)> for SyncChainFailure {
 
 impl SyncChainFailure {
     pub(crate) fn cloud(code: &str, error: cloud::CloudError) -> Self {
+        // No retry helps a computer that is no longer in the signed list, so
+        // this refusal keeps its own code, and health can say what happened.
+        let code = if error.is_device_not_enrolled_refusal() {
+            "device_not_enrolled"
+        } else {
+            code
+        };
         Self {
             reason: (code.into(), format!("{error:?}")),
             cloud: Some(Box::new(error)),

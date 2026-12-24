@@ -174,19 +174,55 @@ fn successful_genesis_only_sync_prevents_bootstrap_on_later_sync_failures() {
         worker.chain = rotated;
         worker.requests.clear();
     }
-    for fault in [
-        SyncFault::NotEnrolled,
-        SyncFault::Auth,
-        SyncFault::Transport,
-        SyncFault::Malformed,
+    for (fault, code) in [
+        (SyncFault::NotEnrolled, "device_not_enrolled"),
+        (SyncFault::Auth, "cloud_sync_failed"),
+        (SyncFault::Transport, "cloud_sync_failed"),
+        (SyncFault::Malformed, "cloud_sync_failed"),
     ] {
         cloud.state.lock().unwrap().sync_fault = Some(fault);
         let error = publish(&state, &generation, &cloud);
         assert_no_uploads(&cloud);
-        assert_eq!(error.0, "cloud_sync_failed", "{error:?}");
+        assert_eq!(error.0, code, "{error:?}");
         cloud.state.lock().unwrap().requests.clear();
     }
     assert!(kf.load().unwrap().unwrap().cloud_account);
+}
+
+#[test]
+fn a_removed_computer_says_that_it_was_removed() {
+    let _slot = kdf();
+    let (_path, state, capture) = primary();
+    let kf = state.keystore.as_ref().unwrap();
+    let ks = kf.load().unwrap().unwrap();
+    let cloud = TestCloud::start(
+        rotation(&ks)[..1].to_vec(),
+        Some(signer(&ks).verifying_key().to_bytes()),
+    );
+    sync_chain(&target(&cloud), &ks, kf).unwrap();
+    let generation = stage(&state, &capture);
+    cloud.state.lock().unwrap().sync_fault = Some(SyncFault::NotEnrolled);
+    let error = publish(&state, &generation, &cloud);
+    state.record_publish_outcome(generation.device_seq, &Err(error.clone()), None);
+
+    const SENTENCE: &str = "This computer was removed from your backups.";
+    state.refresh_health_cache();
+    let (_, detail, metrics, summary) = state.health_report_with_summary();
+    assert!(detail.contains(SENTENCE), "{detail}");
+    assert!(summary.is_some_and(|summary| summary.contains("was removed from your backups")));
+    assert_eq!(
+        metrics["lastPublishFailure"]["code"],
+        "publish_device_not_enrolled"
+    );
+    state.settings.test_cloud_url(&cloud.url);
+    assert_eq!(
+        state.backup_overview(&json!({})).unwrap()["sentence"],
+        SENTENCE
+    );
+    assert_eq!(
+        crate::health::backup_run_failure_sentence("publish_device_not_enrolled", 0, true),
+        SENTENCE
+    );
 }
 
 #[test]

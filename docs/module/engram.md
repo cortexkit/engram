@@ -274,7 +274,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it."** A wipe of your cloud backups started but stopped before it finished, and backups wait until it does. Start the same wipe again, and backups resume once it completes.
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.
 - **"Cloud backup failing: the cloud could not be reached."** Check your network connection.
-- **"Cloud backup paused: sign-in is required."** This computer couldn't get permission to upload.
+- **"This computer was removed from your backups."** Another computer took this one off your backup account, so it no longer uploads.
 - **"Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk."** Two computers hold the same setup, for example after a migration, and the other one made the newest backup. This computer stops backing up, so that neither overwrites the other's backups. Keep only one of the two in use.
 - **"Cloud backup failing: the cloud refused the backup."** The cloud turned down the upload. Check the verbose health output for the reason.
 - **"Cloud backup failing: local backup files are missing."** Files for a waiting backup are gone from the data folder.

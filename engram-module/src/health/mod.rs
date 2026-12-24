@@ -23,6 +23,7 @@ pub(crate) const STARTING_UP_HEALTH_SUMMARY: &str =
 /// neither history is lost. It keeps refusing until a person steps in.
 pub(crate) const COPIED_COMPUTER_SENTENCE: &str = "Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk.";
 const COPIED_COMPUTER_CODE: &str = "cloud_equivocation_detected";
+const REMOVED_COMPUTER_SENTENCE: &str = "This computer was removed from your backups.";
 
 // Declaration order is display order, not the precedence for classifying a session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -702,9 +703,7 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
         "publish_cloud_unreachable" | "publish_cloud_head_read_failed" => {
             "Cloud backup failing: the cloud could not be reached".into()
         }
-        "publish_cloud_token_missing" | "publish_cloud_token_expired" => {
-            "Cloud backup paused: sign-in is required".into()
-        }
+        "publish_device_not_enrolled" => REMOVED_COMPUTER_SENTENCE.into(),
         "publish_cloud_equivocation_detected" => COPIED_COMPUTER_SENTENCE.into(),
         "publish_cloud_publish_terminal" => {
             "Cloud backup failing: the cloud refused the backup".into()
