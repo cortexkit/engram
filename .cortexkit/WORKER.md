@@ -29,7 +29,8 @@ the filter is too broad. Narrow it rather than waiting on it, and don't loop
 
 ## Where and how to run tests
 
-- Run builds and tests on the build server (`runon: "linux,4c"`). Use 8 CPUs
+- Run builds and tests on the build server (`runon: "linux,4c"`), never on
+  this Mac: somebody works on it, and Rust builds make it unusable. Use 8 CPUs
   only when the brief asks for it.
 - Tests that start the local Worker runtime need it installed first:
   `npm ci --prefix engram-worker --ignore-scripts`. Set
@@ -39,8 +40,7 @@ the filter is too broad. Narrow it rather than waiting on it, and don't loop
   forces a cold build every run.
 - In build-server jobs, run cargo with `--locked` and formatting as
   `cargo fmt --check`. A job must not rewrite any tracked file. To regenerate a
-  tracked fixture or vector remotely, name it in `return_paths`, or regenerate
-  it locally.
+  tracked fixture or vector, name it in `return_paths`.
 
 ## Writing the change
 
