@@ -1340,3 +1340,22 @@ fn pending_backup_wipe_is_a_waiting_state() {
         "transient"
     );
 }
+
+/// Nothing retries while backups are paused, so no sentence may promise it.
+#[test]
+fn no_failed_upload_claims_to_be_retried_during_a_pause() {
+    for code in [
+        "stale_dedup_plan",
+        "stale_publication_base",
+        "publish_staging_incompatible",
+        "keys_out_of_date",
+        engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE,
+        "publish_reservation_expired",
+        "publish_reservation_refresh_failed",
+    ] {
+        let usual = crate::health::backup_run_failure_sentence(code, NOW, true);
+        assert!(usual.contains("retrying"), "{code}: {usual}");
+        let paused = crate::health::paused_failure_sentence(code).unwrap();
+        assert!(!paused.contains("retrying"), "{code}: {paused}");
+    }
+}

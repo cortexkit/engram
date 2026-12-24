@@ -620,3 +620,46 @@ fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_wor
 pub(super) fn decode_hex(value: &Value) -> [u8; 32] {
     engram_core::wire_hex::decode(value.as_str().unwrap()).unwrap()
 }
+
+/// Removing a computer changes the keys, so a backup that was waiting can't be
+/// uploaded any more. While backups are paused, nothing replaces it by itself.
+#[test]
+fn a_project_backup_replaces_a_waiting_backup_with_old_keys_on_the_real_local_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    with_family(|[mut a, mut b, _c], _| async move {
+        join(&mut b, &mut a, "laptop").await;
+        let waiting = a.call("backup.run", json!({"captureOnly": true})).await;
+        a.call("backup.pause", json!({"requestKey":"holiday"}))
+            .await;
+        remove(&mut a, &mut b).await;
+
+        let request = json!({"projectId":"workspace", "requestKey":"one"});
+        let (ty, reply) = a.app("backup.project_run", request).await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        let waiting = waiting["generation"].as_u64().unwrap();
+        assert_eq!(
+            reply["result"]["generation"],
+            waiting + 2,
+            "a new full backup comes before the project's"
+        );
+        let history = a.call("backup.history", json!({"limit": 3})).await;
+        let rows: Vec<_> = history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["trigger"].clone(), row["outcome"].clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (json!("manual"), json!("published")),
+                (json!("manual"), json!("published")),
+                (json!("retry"), json!("failed")),
+            ]
+        );
+        let shown = a.overview_until(|view| view["state"] == "paused").await;
+        assert!(shown["paused"].is_object(), "still paused: {shown}");
+    });
+}

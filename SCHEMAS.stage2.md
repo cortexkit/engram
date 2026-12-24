@@ -1104,6 +1104,9 @@ takes a folder, Git or not, only through its `.engram` list.
 If this computer's last full backup is still waiting to upload, it uploads
 first and the project backup then builds on it. Both appear in `backup.history`:
 the waiting backup as a `retry` row, then the project backup as a `manual` row.
+If the cloud can never take the waiting backup, for example because a computer
+was removed since and the keys changed, a new full backup is made and uploaded
+in its place, also while backups are paused. Its row stands between the two.
 While the waiting backup uploads, `progress` carries `waitingBackup: true`. If
 it can't upload, the request refuses `waiting_backup_not_uploaded` and captures
 nothing. That includes a metered network while `meteredUploadOptin` is off,

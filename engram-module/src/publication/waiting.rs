@@ -118,15 +118,19 @@ impl EngramState {
     }
 
     /// Upload the full backup that is still waiting, so that the partial backup
-    /// about to run builds on it. The caller holds the run guard for both. When
-    /// the upload is not possible the partial backup must not run: the refusal
-    /// says so, and the waiting backup keeps its place and its upload progress.
+    /// about to run builds on it. If the cloud can never take it, for example
+    /// because a computer was removed since and the keys changed, make and
+    /// upload a new full backup instead. The caller holds the run guard for all
+    /// of them. When neither is possible the partial backup must not run: the
+    /// refusal says so, and the waiting backup keeps its place and its upload
+    /// progress.
     pub(crate) fn upload_waiting_full_backup(
         &self,
         store: &EngramStore,
         account: [u8; 16],
         params: &serde_json::Value,
         waiting: &GenerationRow,
+        caller: engram_store::CaptureCaller,
     ) -> Result<(), (String, String)> {
         if self.metered_network_holds_uploads() {
             return Err((
@@ -137,7 +141,7 @@ impl EngramState {
         let activity = self.backup_activity.start_waiting_backup(account);
         let mut request = params.clone();
         request["generation"] = json!(waiting.device_seq);
-        let result = self.backup_publish_inner(&request).and_then(|reply| {
+        let uploaded = |reply: serde_json::Value| {
             if reply["published"] == true {
                 return Ok(reply);
             }
@@ -147,7 +151,8 @@ impl EngramState {
                 backup_app::credit::PAUSED.into(),
                 reply["detail"].as_str().unwrap_or_default().into(),
             ))
-        });
+        };
+        let mut result = self.backup_publish_inner(&request).and_then(uploaded);
         backup_app::history::completed(
             &activity,
             store,
@@ -158,6 +163,34 @@ impl EngramState {
             false,
         );
         drop(activity);
+        if result
+            .as_ref()
+            .is_err_and(|(code, _)| crate::health::needs_fresh_backup(code))
+        {
+            tracing::info!(
+                generation_ref = waiting.device_seq,
+                "a waiting full backup can't upload any more; making a new one"
+            );
+            let activity = self.backup_activity.start(account, true);
+            let mut request = params.clone();
+            // A development build can ask for one module; this run covers all.
+            if let Some(request) = request.as_object_mut() {
+                request.remove("descriptorPath");
+                request.remove("sourceRoot");
+            }
+            result = self
+                .backup_run_inner(&request, &mut None, caller)
+                .and_then(uploaded);
+            backup_app::history::completed(
+                &activity,
+                store,
+                account,
+                BackupRunTrigger::Capture(crate::capture::run::generation_trigger(caller)),
+                params,
+                &result,
+                false,
+            );
+        }
         self.refresh_health_cache();
         let Err((code, detail)) = result else {
             return Ok(());
@@ -171,7 +204,19 @@ impl EngramState {
         let reason = if code == backup_app::credit::PAUSED {
             detail
         } else {
-            crate::health::backup_run_failure_sentence(&code, unix_now_secs().max(0) as u64, true)
+            let paused = store
+                .backup_pause(account, backup_app::now_ms())
+                .is_ok_and(|pause| pause.is_some());
+            paused
+                .then(|| crate::health::paused_failure_sentence(&code))
+                .flatten()
+                .map_or_else(
+                    || {
+                        let now_unix = unix_now_secs().max(0) as u64;
+                        crate::health::backup_run_failure_sentence(&code, now_unix, true)
+                    },
+                    Into::into,
+                )
         };
         Err((
             WAITING_BACKUP_CODE.into(),

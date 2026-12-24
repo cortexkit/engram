@@ -135,7 +135,7 @@ impl EngramState {
             (scope, self.full_backup_to_upload_first(params, project)?)
         {
             if let Err((code, sentence)) =
-                self.upload_waiting_full_backup(store, account, params, &waiting)
+                self.upload_waiting_full_backup(store, account, params, &waiting, caller)
             {
                 // Nothing was captured, so neither the capture latch nor the
                 // nightly clock moves.

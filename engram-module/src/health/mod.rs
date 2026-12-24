@@ -748,6 +748,33 @@ pub(crate) fn wipe_draining_sentence(ready_at_ms: Option<u64>, now_ms: u64) -> S
     }
 }
 
+/// Whether a staged backup that was refused with `code` can never upload.
+/// `keys_out_of_date` here is about the waiting backup's key. An outdated key of
+/// this computer has a sentence of its own.
+pub(crate) fn needs_fresh_backup(code: &str) -> bool {
+    matches!(
+        code,
+        engram_store::STALE_DEDUP_PLAN_CODE
+            | "stale_publication_base"
+            | "publish_staging_incompatible"
+            | "keys_out_of_date"
+    )
+}
+
+/// What a failed upload means while backups are paused: nothing retries it then.
+pub(crate) fn paused_failure_sentence(code: &str) -> Option<&'static str> {
+    if needs_fresh_backup(code) {
+        return Some("The waiting backup can't be uploaded any more. Back up everything once");
+    }
+    matches!(
+        code,
+        engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE
+            | "publish_reservation_expired"
+            | "publish_reservation_refresh_failed"
+    )
+    .then_some("The last upload failed. It is tried again when backups resume")
+}
+
 fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
     use engram_core::cloud::v3::refusal::Refusal;
 
@@ -783,12 +810,9 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             "Cloud backup failing: the cloud refused the backup".into()
         }
         "staging_missing" => "Cloud backup failing: local backup files are missing".into(),
-        // `keys_out_of_date` here is about the waiting backup's key. An outdated
-        // key of this computer has a sentence of its own.
-        "stale_dedup_plan"
-        | "stale_publication_base"
-        | "publish_staging_incompatible"
-        | "keys_out_of_date" => "Cloud backup retrying: a fresh backup is needed".into(),
+        code if needs_fresh_backup(code) => {
+            "Cloud backup retrying: a fresh backup is needed".into()
+        }
         engram_store::RESERVATION_ENDED_CODE => {
             "Cloud backup starting over: the last upload wasn't finished in time".into()
         }
@@ -1598,7 +1622,12 @@ impl EngramState {
             _ if wipe_ready_at_ms.is_some() => {
                 Some(wipe_draining_sentence(wipe_ready_at_ms, now_ms))
             }
-            Some(failure) => Some(publish_failure_sentence(failure, now_unix)),
+            Some(failure) => Some(
+                pause_health
+                    .as_ref()
+                    .and_then(|_| paused_failure_sentence(&failure.code))
+                    .map_or_else(|| publish_failure_sentence(failure, now_unix), Into::into),
+            ),
             None => wipe_pending.then(|| WIPE_PENDING_SENTENCE.into()),
         };
         let health_text = health_text_with_publish_reason(
