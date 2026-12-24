@@ -596,7 +596,15 @@ transaction, and only after that sends the request. Whatever happens to the
 request, the next bind starts from what the cloud has, as after a backup wipe.
 A request that failed is sent again with growing pauses of up to six hours,
 unless the session has a lease again by then. Removed sessions have no lease
-row, so neither a start nor an idle tick asks the cloud about them. See
+row, so neither a start nor an idle tick asks the cloud about them.
+
+A container can also have been released although nothing was left in it, by an
+older daemon or because the Worker didn't know the operation then. No idle pass
+comes back to it. The scheduler therefore looks once through the inactive leases
+after each start, and once more when an older Worker's answer expires. The look
+is one indexed local query if there is nothing to remove, and only an idle
+release qualifies: a session that was handed off or lost its lease is left alone.
+A tick starts at most four removals. See
 [`container_removal.rs`](engram-store/src/container_removal.rs) in the store and
 [`container_removal.rs`](engram-module/src/session_runtime/container_removal.rs)
 in the daemon.

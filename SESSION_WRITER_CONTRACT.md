@@ -645,7 +645,12 @@ If the request can't be confirmed, the old container may still exist. The
 session is then in the same state on this computer; the next bind verifies the
 old head and takes it up again without uploading anything, and otherwise the
 removal is tried again later. With a Worker that doesn't know the operation, the
-container is released and stays.
+container is released, and removed once the Worker knows it.
+
+A module that gets its own older data back, for example on a computer restored
+from a backup, can admit such a session again. Engram's own store is not part of
+a backup, so the session is unknown there: it starts at offset zero and is
+uploaded as a new one.
 
 ### Shared pre-dispatch refusals
 

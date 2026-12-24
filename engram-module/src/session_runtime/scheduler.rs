@@ -47,6 +47,7 @@ pub(crate) struct SessionWriterScheduler {
     /// When to look again at another computer's wipe that couldn't be dealt
     /// with yet.
     wipe_recheck_at: Option<std::time::Instant>,
+    released_containers: super::container_removal::ReleasedContainers,
     #[cfg(test)]
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -1047,7 +1048,7 @@ impl EngramState {
                 let removable = ready
                     && folded
                     && store
-                        .container_removable(session_ref, term)
+                        .container_removable(session_ref, LeaseState::Active, term)
                         .map_err(|e| e.to_string())?
                     && session::device_lease::removal::supported(target, ks.account_id)
                         .map_err(|e| format!("{e:?}"))?;
@@ -1095,7 +1096,7 @@ impl EngramState {
         if remove
             && current.state == LeaseState::Active
             && store
-                .begin_container_removal(session_ref, term)
+                .begin_container_removal(session_ref, LeaseState::Active, term)
                 .map_err(|e| e.to_string())?
         {
             // A door call for this session needs only the local state from here.
@@ -1155,7 +1156,7 @@ impl EngramState {
         Ok(IdleSessionRelease::Released)
     }
 
-    fn clear_released_session_health(&self, session_ref: [u8; 16]) {
+    pub(super) fn clear_released_session_health(&self, session_ref: [u8; 16]) {
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.renewal_errors.remove(&session_ref);
             progress.recovery_retries.remove(&session_ref);
@@ -1874,7 +1875,15 @@ impl EngramState {
         };
         let release_work = scheduler.pending_binding_repairs(store);
         let removals = super::container_removal::due(store);
-        if !session_work && !bind_work() && release_work.is_none() && removals.is_empty() {
+        let released = scheduler
+            .released_containers
+            .next(target, store, removals.len());
+        if !session_work
+            && !bind_work()
+            && release_work.is_none()
+            && removals.is_empty()
+            && released.is_empty()
+        {
             self.retain_session_recovery_retries(&[]);
             // Idle sessions still contribute local deferrals and health.
             for row in &rows {
@@ -1981,6 +1990,14 @@ impl EngramState {
             self.release_handed_off_bindings(target, &ks, store, scheduler, batch);
         }
         self.retry_container_removals(target, &ks, store, removals);
+        // The rows of this tick still name the sessions whose lease is gone now.
+        deferred.extend(self.remove_released_containers(
+            target,
+            &ks,
+            store,
+            &mut scheduler.released_containers,
+            released,
+        ));
         #[cfg(test)]
         if let Some(before_uploads) = scheduler.before_uploads.take() {
             before_uploads();

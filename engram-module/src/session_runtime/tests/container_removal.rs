@@ -161,7 +161,13 @@ impl Rig {
         self.proxy.take_requests()
     }
 
+    /// The next process, on the store of the last one.
     fn restart(self) -> Self {
+        self.restart_with(|_| ())
+    }
+
+    /// The next process, after `change` had the data folder to itself.
+    fn restart_with(self, change: impl FnOnce(&std::path::Path)) -> Self {
         let Self {
             worker,
             client,
@@ -172,6 +178,8 @@ impl Rig {
             id,
         } = self;
         drop(state);
+        session::device_lease::removal::forget_answers();
+        change(&path);
         let (path, state) = ceremony_test_state_at(path);
         state.settings.test_cloud_url(&proxy.url());
         let target = state.cloud_target(&json!({})).unwrap();
@@ -184,6 +192,39 @@ impl Rig {
             target,
             id,
         }
+    }
+
+    /// The same account with an engram store that has never seen a session.
+    fn elsewhere(&self) -> (PathBuf, EngramState) {
+        let other = ceremony_test_dir();
+        std::fs::create_dir_all(&other).unwrap();
+        for entry in std::fs::read_dir(&self.path).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if entry.file_type().unwrap().is_file() && !name.starts_with("store.db") {
+                std::fs::copy(entry.path(), other.join(name)).unwrap();
+            }
+        }
+        let (other, elsewhere) = ceremony_test_state_at(other);
+        elsewhere.settings.test_cloud_url(&self.proxy.url());
+        (other, elsewhere)
+    }
+
+    /// Admit as a module does, which repeats a call that has to wait for a lease.
+    fn admit(&self, from: usize, bytes: &[u8]) -> serde_json::Value {
+        for _ in 0..5 {
+            match door_admit(&self.state, self.id, from as u64, bytes) {
+                Ok(admitted) => return admitted,
+                Err(refusal) => assert_eq!(refusal["error"], "lease_acquiring", "{refusal}"),
+            }
+            self.tick();
+        }
+        panic!("the session never became writable");
+    }
+
+    fn assert_healthy(&self) {
+        let (_, reason, detail) = self.state.health_report();
+        assert_eq!(detail["sessionBackupBlocked"], false, "{reason}");
     }
 
     fn hook(&self, body: serde_json::Value) -> serde_json::Value {
@@ -341,17 +382,7 @@ fn a_discarded_idle_session_leaves_nothing_in_the_cloud_real_worker() {
     }
 
     // A computer of the account that never held the session has no trace of it.
-    let other = ceremony_test_dir();
-    std::fs::create_dir_all(&other).unwrap();
-    for entry in std::fs::read_dir(&rig.path).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().into_string().unwrap();
-        if entry.file_type().unwrap().is_file() && !name.starts_with("store.db") {
-            std::fs::copy(entry.path(), other.join(name)).unwrap();
-        }
-    }
-    let (other, elsewhere) = ceremony_test_state_at(other);
-    elsewhere.settings.test_cloud_url(&rig.proxy.url());
+    let (other, elsewhere) = rig.elsewhere();
     let ask = |session: [u8; 16], method: &str, extra: serde_json::Value| {
         let mut params = json!({"sessionRef":hex16(&session)});
         for (name, value) in extra.as_object().unwrap() {
@@ -501,7 +532,10 @@ fn a_restart_before_or_after_the_request_finishes_the_removal_real_worker() {
                 .unwrap()
                 .classification_term
                 .unwrap();
-            assert!(rig.store().begin_container_removal(rig.id, term).unwrap());
+            assert!(rig
+                .store()
+                .begin_container_removal(rig.id, engram_store::LeaseState::Active, term)
+                .unwrap());
         }
         assert_eq!(rig.container().is_none(), landed);
         assert!(rig.removal_pending());
@@ -709,5 +743,212 @@ fn a_refused_question_does_not_mark_the_worker_as_older_real_worker() {
     rig.proxy.set_fault(None);
     assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
     assert_eq!(rig.container(), None);
+    rig.close();
+}
+
+fn unknown_operation() -> engram_worker_harness::proxy::FaultRule {
+    Box::new(|request| is_remove(request).then_some(ProxyFault::UnknownOperation))
+}
+
+/// Sessions that were discarded and released before anything could remove their
+/// containers have no lease that would lead an idle pass to them.
+#[test]
+fn containers_released_earlier_are_removed_after_a_start_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    let mut rig = rig!(*b"container-earlir");
+    let started = session_wall_now_ms();
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x61; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    rig.proxy.set_fault(Some(unknown_operation()));
+    let sessions: Vec<[u8; 16]> = (1..=5)
+        .map(|n| {
+            let mut id = *b"container-early0";
+            id[15] = n;
+            id
+        })
+        .collect();
+    for id in &sessions {
+        rig.id = *id;
+        rig.discarded();
+        assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+        assert!(rig.container().unwrap().released);
+    }
+    let answers = rig.answers();
+    // Inactive as well, but this computer never gave that container back.
+    let lost = *b"container-lostls";
+    rig.id = lost;
+    rig.discarded();
+    let mut row = rig.store().get_lease_state(lost).unwrap().unwrap();
+    row.state = engram_store::LeaseState::Inactive;
+    rig.store().put_lease_state(&row).unwrap();
+    let kept = rig.container().unwrap().head;
+
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x62; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+    rig.proxy.set_fault(None);
+    let mut rig = rig.restart();
+    let left = |rig: &Rig| {
+        sessions
+            .iter()
+            .filter(|id| rig.store().get_lease_state(**id).unwrap().is_some())
+            .count()
+    };
+    let mut scheduler = SessionWriterScheduler::default();
+    let mut tick = |rig: &Rig| {
+        rig.state
+            .session_writer_scheduler_tick(&rig.target, &mut scheduler);
+    };
+    tick(&rig);
+    assert_eq!(left(&rig), 1, "four containers in one tick");
+    tick(&rig);
+    assert_eq!(left(&rig), 0);
+    for id in &sessions {
+        rig.id = *id;
+        assert_eq!(rig.container(), None);
+        assert_eq!(rig.answers(), answers);
+    }
+    let later = rig.requests(|| {
+        tick(&rig);
+        tick(&rig);
+    });
+    assert!(later.is_empty(), "{later:?}");
+    rig.id = lost;
+    assert_eq!(rig.lease(), Some(engram_store::LeaseState::Inactive));
+    assert_eq!(rig.container().unwrap().head, kept);
+    rig.assert_healthy();
+    rig.close();
+}
+
+/// The Worker is updated while the daemon keeps running.
+#[test]
+fn a_worker_that_learns_the_operation_removes_what_it_only_released_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let rig = rig!(*b"container-learnt");
+    rig.discarded();
+    rig.proxy.set_fault(Some(unknown_operation()));
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    let mut scheduler = SessionWriterScheduler::default();
+    let mut tick = || {
+        rig.state
+            .session_writer_scheduler_tick(&rig.target, &mut scheduler);
+    };
+    let quiet = rig.requests(&mut tick);
+    assert!(quiet.is_empty(), "{quiet:?}");
+
+    // Still the old Worker when its answer expires: one question, no change.
+    session::device_lease::removal::forget_answers();
+    let asked = rig.requests(|| {
+        tick();
+        tick();
+    });
+    assert_eq!(asked.iter().filter(|r| is_remove(r)).count(), 1);
+    assert_eq!(rig.lease(), Some(engram_store::LeaseState::Inactive));
+
+    rig.proxy.set_fault(None);
+    session::device_lease::removal::forget_answers();
+    tick();
+    assert_eq!(rig.container(), None);
+    assert_eq!(rig.lease(), None);
+    assert!(!rig.removal_pending());
+    rig.assert_healthy();
+    rig.close();
+}
+
+/// A chat that comes back with the module's restored data. The restored
+/// computer's own engram store has never seen it.
+#[test]
+fn a_removed_session_restored_by_its_module_is_a_new_one_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let rig = rig!(*b"container-restor");
+    rig.discarded();
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert_eq!(rig.container(), None);
+
+    let (path, state) = rig.elsewhere();
+    let target = state.cloud_target(&json!({})).unwrap();
+    let restored = Rig {
+        path,
+        state,
+        target,
+        ..rig
+    };
+    assert_eq!(
+        restored.door("session.offsets", json!({}))["durableOffset"],
+        0
+    );
+    restored.admit(0, PAYLOAD);
+    session_idle_settle(&restored.state, &restored.target, restored.id);
+    assert_eq!(
+        restored.door("session.offsets", json!({}))["cloudOffset"],
+        PAYLOAD.len()
+    );
+    assert_eq!(restored.lease(), Some(engram_store::LeaseState::Active));
+    assert!(restored.container().unwrap().head.seq > 0);
+    restored.assert_healthy();
+    restored.close();
+    drop(rig.state);
+    std::fs::remove_dir_all(rig.path).unwrap();
+}
+
+/// A copy of the whole disk from before the discard also brings back engram's
+/// own records about a container that no longer exists.
+#[test]
+fn an_older_engram_store_uploads_a_removed_session_again_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    let rig = rig!(*b"container-oldsto");
+    let started = session_wall_now_ms();
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x71; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session_fix_acquire(&rig.state, &rig.target, rig.id);
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+    door_admit(&rig.state, rig.id, 0, PAYLOAD).unwrap();
+    session_idle_settle(&rig.state, &rig.target, rig.id);
+    let old = rig.path.join("old.db");
+    rusqlite::Connection::open(rig.path.join("store.db"))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [old.to_str().unwrap()])
+        .unwrap();
+    rig.door("session.discard", json!({}));
+    rig.settle();
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert_eq!(rig.container(), None);
+
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x72; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+    let rig = rig.restart_with(|path| {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(path.join(format!("store.db{suffix}")));
+        }
+        std::fs::rename(&old, path.join("store.db")).unwrap();
+    });
+    rig.tick();
+    rig.tick();
+    rig.assert_healthy();
+    rig.admit(PAYLOAD.len(), b" and more");
+    session_idle_settle(&rig.state, &rig.target, rig.id);
+    let whole = [PAYLOAD, b" and more".as_slice()].concat();
+    assert_eq!(
+        rig.door("session.offsets", json!({}))["cloudOffset"],
+        whole.len()
+    );
+    rig.assert_healthy();
+
+    // Another computer gets every byte from the cloud.
+    let (other, elsewhere) = rig.elsewhere();
+    let read = session_door::execute(
+        &elsewhere,
+        "reserved:mc",
+        "session.read",
+        &json!({"sessionRef":hex16(&rig.id),"fromOffset":0,"limit":100}),
+    );
+    assert_eq!(read.unwrap()["bytes"], hex_bytes(&whole));
+    drop(elsewhere);
+    std::fs::remove_dir_all(other).unwrap();
     rig.close();
 }

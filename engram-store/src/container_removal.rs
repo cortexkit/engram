@@ -16,7 +16,7 @@
 
 use super::{
     cut_fence, fixed_bytes, get_unsigned, hub_cuts, index_error, retention, sql_u64, EngramStore,
-    EngramStoreError, Migration, SESSION_WAL_HEAD_SQL,
+    EngramStoreError, LeaseState, Migration, SESSION_WAL_HEAD_SQL,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
@@ -37,6 +37,7 @@ pub(crate) const MIGRATION: Migration = Migration {
         ) STRICT;
         CREATE INDEX session_container_removals_pending
             ON session_container_removals(retry_at_ms) WHERE pending=1;
+        CREATE INDEX lease_state_inactive ON lease_state(session_ref) WHERE state='inactive';
     ",
 };
 
@@ -50,6 +51,15 @@ pub struct PendingContainerRemoval {
     /// How often the request has failed.
     pub failures: u32,
 }
+
+const DISCARDED_INACTIVE_SQL: &str = "SELECT l.session_ref FROM lease_state l
+     WHERE l.state='inactive' AND l.session_ref>?1
+       AND EXISTS(SELECT 1 FROM session_stream_floors f
+           WHERE f.session_ref=l.session_ref AND f.floor>0)
+       AND NOT EXISTS(SELECT 1 FROM session_stream_offsets o
+           LEFT JOIN session_stream_floors f USING(session_ref,stream)
+           WHERE o.session_ref=l.session_ref AND o.end_offset>COALESCE(f.floor,0))
+     ORDER BY l.session_ref LIMIT ?2";
 
 /// Clears also run on a store that an earlier program left at an older schema.
 fn ready(conn: &Connection) -> rusqlite::Result<bool> {
@@ -66,13 +76,21 @@ type EmptiedHead = ([u8; 16], BTreeMap<String, u64>);
 /// The head whose container can go, with the stream offsets it covers: every
 /// stream was discarded to its end in a head that the cloud confirmed, this
 /// computer holds nothing beyond that, and no upload, move or cut needs it.
+///
+/// `lease` is the state that the caller found the lease in, active or inactive.
+/// Inactive has several reasons, and only the caller can read whether this one
+/// is an idle release.
 fn removable(
     conn: &Connection,
     session: [u8; 16],
+    lease: LeaseState,
     term: u64,
 ) -> rusqlite::Result<Option<EmptiedHead>> {
+    if !matches!(lease, LeaseState::Active | LeaseState::Inactive) {
+        return Ok(None);
+    }
     let settled: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1 AND state='active'
+        "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1 AND state=?3
                 AND classification_term=?2 AND acquire_id IS NULL AND pub_ok='ok')
             AND NOT EXISTS(SELECT 1 FROM session_cas_intents_v3 WHERE session_ref=?1)
             AND NOT EXISTS(SELECT 1 FROM pending_tail_claims WHERE session_ref=?1)
@@ -87,7 +105,7 @@ fn removable(
             AND NOT EXISTS(SELECT 1 FROM session_trim_requests t
                 JOIN session_stream_offsets o USING(session_ref,stream)
                 WHERE t.session_ref=?1 AND t.requested_floor>o.end_offset)",
-        params![session, sql_u64(term)?],
+        params![session, sql_u64(term)?, lease.as_str()],
         |row| row.get(0),
     )?;
     if !settled
@@ -212,10 +230,11 @@ impl EngramStore {
     pub fn container_removable(
         &self,
         session: [u8; 16],
+        lease: LeaseState,
         term: u64,
     ) -> Result<bool, EngramStoreError> {
         self.inner
-            .with_conn(|conn| Ok(removable(conn, session, term)?.is_some()))
+            .with_conn(|conn| Ok(removable(conn, session, lease, term)?.is_some()))
             .map_err(Into::into)
     }
 
@@ -228,15 +247,20 @@ impl EngramStore {
     pub fn begin_container_removal(
         &self,
         session: [u8; 16],
+        lease: LeaseState,
         term: u64,
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
-            let Some((token, floors)) = removable(conn, session, term)? else {
+            let Some((token, floors)) = removable(conn, session, lease, term)? else {
                 return Ok(false);
             };
             let head: u64 =
                 conn.query_row(SESSION_WAL_HEAD_SQL, [session], |row| get_unsigned(row, 0))?;
-            // Sequence numbers go on after the ones in the removed container.
+            // The upload watermark deleted below can be the only record of how
+            // far the container's sequence numbers went: a session taken over
+            // after its discard has no local records. If they started again and
+            // the container then turned out to be still there, its head would
+            // cover new records that were never uploaded.
             hub_cuts::raise_sequence_floor(conn, session, head)?;
             conn.execute(
                 "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream)
@@ -262,6 +286,27 @@ impl EngramStore {
             )?;
             Ok(true)
         })
+    }
+
+    /// Conversations after `after` without an active lease in which every stream
+    /// was discarded to its end. Their containers may have been released before
+    /// this computer or the Worker could remove them. `removable` has the last
+    /// word, this only keeps every other conversation out of the caller's way.
+    pub fn discarded_inactive_containers(
+        &self,
+        after: Option<[u8; 16]>,
+        limit: u32,
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.prepare_cached(DISCARDED_INACTIVE_SQL)?
+                    .query_map(
+                        params![after.as_ref().map_or(&[][..], |id| &id[..]), limit],
+                        |row| fixed_bytes(row.get(0)?, "invalid lease session"),
+                    )?
+                    .collect()
+            })
+            .map_err(Into::into)
     }
 
     /// Removals to ask the cloud for at `now`, longest due first.

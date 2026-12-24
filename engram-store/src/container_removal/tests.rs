@@ -109,7 +109,9 @@ fn a_removed_container_leaves_offsets_digests_and_sequence_numbers_unchanged() {
     discarded(&s);
     let before = (offsets(&s, A), offsets(&s, B));
     assert_eq!(before, ((5, 5), (6, 6)));
-    assert!(s.begin_container_removal(SESSION, TERM).unwrap());
+    assert!(s
+        .begin_container_removal(SESSION, LeaseState::Active, TERM)
+        .unwrap());
 
     assert_eq!((offsets(&s, A), offsets(&s, B)), before);
     assert!(s.get_lease_state(SESSION).unwrap().is_none());
@@ -149,16 +151,47 @@ fn a_removed_container_leaves_offsets_digests_and_sequence_numbers_unchanged() {
     assert!(!s.container_given_up(SESSION).unwrap());
 }
 
+/// A computer that took a session over after its discard has nothing but the
+/// signed head: no records, and no discard of its own.
+#[test]
+fn sequence_numbers_go_on_after_the_container_of_a_session_taken_over_is_removed() {
+    let (_dir, s) = store();
+    lease(&s, LeaseState::Active, TERM);
+    confirm(&s, &signed(&[(A, b"alpha"), (B, b"beta!!")], vec![]));
+    assert!(s
+        .begin_container_removal(SESSION, LeaseState::Active, TERM)
+        .unwrap());
+    lease(&s, LeaseState::Active, TERM + 1);
+    assert_eq!(append(&s, A, 5, b"-omega"), 3);
+    assert_eq!(
+        s.session_stream_digest(SESSION, A, 11)
+            .unwrap()
+            .unwrap()
+            .digest,
+        sha(b"alpha-omega").finish()
+    );
+}
+
 #[test]
 fn a_container_stays_while_anything_still_needs_it() {
     let keep = |why: &str, change: &dyn Fn(&EngramStore)| {
         let (_dir, s) = store();
         discarded(&s);
-        assert!(s.container_removable(SESSION, TERM).unwrap());
+        assert!(s
+            .container_removable(SESSION, LeaseState::Active, TERM)
+            .unwrap());
         change(&s);
         let records = s.session_cloud_records().unwrap();
-        assert!(!s.container_removable(SESSION, TERM).unwrap(), "{why}");
-        assert!(!s.begin_container_removal(SESSION, TERM).unwrap(), "{why}");
+        assert!(
+            !s.container_removable(SESSION, LeaseState::Active, TERM)
+                .unwrap(),
+            "{why}"
+        );
+        assert!(
+            !s.begin_container_removal(SESSION, LeaseState::Active, TERM)
+                .unwrap(),
+            "{why}"
+        );
         assert_eq!(s.session_cloud_records().unwrap(), records, "{why}");
         assert!(s
             .due_container_removals(u64::MAX >> 1, 9)
@@ -203,6 +236,64 @@ fn a_container_stays_while_anything_still_needs_it() {
         sql(s, "UPDATE writer_upload_watermarks SET uploaded_through=1")
     });
 
+    // Each of these is caught by one condition only.
+    keep(
+        "a cut released here that the signed head still reserves",
+        &|s| {
+            confirm(s, &signed(&[(A, b"alpha"), (B, b"beta!!")], vec![[7; 16]]));
+            s.with_conn_fenced(|conn| {
+                conn.execute(
+                    "INSERT INTO session_released_cuts(cut_id,outcome) VALUES(?1,'aborted')",
+                    [[7; 16]],
+                )
+            })
+            .unwrap();
+            assert!(s
+                .inner
+                .with_conn(|conn| retention::reserving_cuts(conn, SESSION))
+                .unwrap()
+                .is_empty());
+        },
+    );
+    keep("a published cut that still fences the session", &|s| {
+        seal(s);
+        s.with_conn_fenced(|conn| {
+            let mut cut = crate::cut_load(conn, [9; 16])?.unwrap();
+            assert!(cut.fenced);
+            cut.state = crate::CutState::Published;
+            crate::cut_save(conn, &cut)?;
+            conn.execute("UPDATE session_cuts SET route='cloud'", [])?;
+            assert!(retention::reserving_cuts(conn, SESSION)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    });
+    // The head of the last fold doesn't know what tails added to the container.
+    keep("a record uploaded after the signed state", &|s| {
+        append(s, A, 5, b"new");
+        sql(s, "UPDATE writer_upload_watermarks SET uploaded_through=3");
+    });
+    keep("a stream uploaded after the signed state", &|s| {
+        append(s, "reserved:c", 0, b"new");
+        sql(s, "UPDATE writer_upload_watermarks SET uploaded_through=3");
+    });
+    keep("signed bytes that the local records don't know", &|s| {
+        let mut state = signed(&[(A, b"alpha"), (B, b"beta!!")], vec![]);
+        state.streams[1].end += 4;
+        confirm(s, &state);
+        sql(
+            s,
+            "UPDATE session_stream_offsets SET end_offset=6 WHERE stream='reserved:b'",
+        );
+    });
+
+    keep("a finished move to another computer", &|s| {
+        sql(
+            s,
+            "INSERT INTO session_handed_off(session_ref,cut_id) SELECT session_ref,zeroblob(16) FROM lease_state",
+        )
+    });
+
     // One stream that nobody discarded keeps the whole container.
     let (_dir, s) = store();
     lease(&s, LeaseState::Active, TERM);
@@ -214,7 +305,9 @@ fn a_container_stays_while_anything_still_needs_it() {
     state.streams[1].sha_chaining = RunningSha256::new().chaining_value();
     state.streams[1].sha_tail = vec![];
     confirm(&s, &state);
-    assert!(!s.begin_container_removal(SESSION, TERM).unwrap());
+    assert!(!s
+        .begin_container_removal(SESSION, LeaseState::Active, TERM)
+        .unwrap());
 }
 
 fn seal(s: &EngramStore) -> crate::CutOutcome {
@@ -237,7 +330,9 @@ fn seal(s: &EngramStore) -> crate::CutOutcome {
 fn a_cut_can_still_be_sealed_after_the_container_was_given_up() {
     let (_dir, s) = store();
     discarded(&s);
-    assert!(s.begin_container_removal(SESSION, TERM).unwrap());
+    assert!(s
+        .begin_container_removal(SESSION, LeaseState::Active, TERM)
+        .unwrap());
     assert!(
         matches!(seal(&s), crate::CutOutcome::Row(_)),
         "the discarded stream still has its end and digest"
@@ -248,7 +343,9 @@ fn a_cut_can_still_be_sealed_after_the_container_was_given_up() {
 fn a_new_lease_calls_an_unfinished_removal_off() {
     let (_dir, s) = store();
     discarded(&s);
-    assert!(s.begin_container_removal(SESSION, TERM).unwrap());
+    assert!(s
+        .begin_container_removal(SESSION, LeaseState::Active, TERM)
+        .unwrap());
     let pending = PendingContainerRemoval {
         session: SESSION,
         token_object_id: TOKEN,
@@ -295,7 +392,9 @@ fn a_clear_holds_only_conversations_whose_removal_is_unfinished() {
     for finished in [false, true] {
         let (_dir, s) = store();
         discarded(&s);
-        assert!(s.begin_container_removal(SESSION, TERM).unwrap());
+        assert!(s
+            .begin_container_removal(SESSION, LeaseState::Active, TERM)
+            .unwrap());
         if finished {
             s.finish_container_removal(SESSION).unwrap();
         }
@@ -314,6 +413,57 @@ fn a_clear_holds_only_conversations_whose_removal_is_unfinished() {
     }
 }
 
+/// An idle release leaves an inactive lease and every other record in place.
+#[test]
+fn a_released_container_is_found_and_removed_under_the_same_conditions() {
+    let (_dir, s) = store();
+    assert!(s.discarded_inactive_containers(None, 9).unwrap().is_empty());
+    discarded(&s);
+    assert!(
+        s.discarded_inactive_containers(None, 9).unwrap().is_empty(),
+        "an active lease has its own idle pass"
+    );
+    lease(&s, LeaseState::Inactive, TERM);
+    assert_eq!(s.discarded_inactive_containers(None, 9).unwrap(), [SESSION]);
+    assert!(s
+        .discarded_inactive_containers(Some(SESSION), 9)
+        .unwrap()
+        .is_empty());
+    let plan: Vec<String> = s
+        .inner
+        .with_conn(|conn| {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {DISCARDED_INACTIVE_SQL}"))?
+                .query_map(params![&[][..] as &[u8], 9], |row| row.get(3))?
+                .collect()
+        })
+        .unwrap();
+    assert!(plan[0].contains("lease_state_inactive"), "{plan:?}");
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN")),
+        "{plan:?}"
+    );
+
+    let inactive = LeaseState::Inactive;
+    assert!(!s.container_removable(SESSION, inactive, TERM + 1).unwrap());
+    // A finished move leaves an inactive lease too.
+    sql(
+        &s,
+        "INSERT INTO session_handed_off(session_ref,cut_id) SELECT session_ref,zeroblob(16) FROM lease_state",
+    );
+    assert!(!s.begin_container_removal(SESSION, inactive, TERM).unwrap());
+    sql(&s, "DELETE FROM session_handed_off");
+    assert!(s.begin_container_removal(SESSION, inactive, TERM).unwrap());
+    assert_eq!(s.due_container_removals(0, 9).unwrap().len(), 1);
+    assert_eq!(offsets(&s, A), (5, 5));
+
+    // Bytes that nobody discarded keep a released conversation out of the look.
+    let (_dir, s) = store();
+    discarded(&s);
+    append(&s, A, 5, b"new");
+    lease(&s, inactive, TERM);
+    assert!(s.discarded_inactive_containers(None, 9).unwrap().is_empty());
+}
+
 /// The program before this table reads the same store after a downgrade.
 #[test]
 fn the_previous_program_sees_an_ordinary_conversation_without_cloud_records() {
@@ -322,7 +472,9 @@ fn the_previous_program_sees_an_ordinary_conversation_without_cloud_records() {
     let descriptor = descriptor_at(&directory);
     let s = EngramStore::open(&descriptor).unwrap();
     discarded(&s);
-    assert!(s.begin_container_removal(SESSION, TERM).unwrap());
+    assert!(s
+        .begin_container_removal(SESSION, LeaseState::Active, TERM)
+        .unwrap());
     drop(s);
 
     let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();

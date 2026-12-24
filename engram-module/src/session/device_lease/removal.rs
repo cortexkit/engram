@@ -51,6 +51,16 @@ fn known(target: &CloudTarget) -> Option<bool> {
     }
 }
 
+/// As if the last answers had become too old, or the process had started again.
+#[cfg(test)]
+pub(crate) fn forget_answers() {
+    WORKERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
 pub(crate) fn known_unsupported(target: &CloudTarget) -> bool {
     known(target) == Some(false)
 }
@@ -64,9 +74,10 @@ pub(crate) fn supported(target: &CloudTarget, account: [u8; 16]) -> Result<bool,
         return Ok(known);
     }
     let runtime = target.session_runtime(account)?;
-    let lease = runtime
+    let mut lease = runtime
         .lock()
         .map_err(|_| invalid("device lease state unavailable"))?;
+    lease.acquire(target, account)?;
     let (term, instance) = lease.writer()?;
     let mut nobody = [0; 16];
     getrandom::getrandom(&mut nobody).map_err(|_| invalid("no random numbers"))?;
