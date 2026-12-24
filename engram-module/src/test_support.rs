@@ -524,6 +524,8 @@ pub(crate) fn mock_publish_server(release_second_batch: std::sync::mpsc::Receive
             session::Hex,
         };
         let mut committed: Option<([u8; 16], [u8; 32])> = None;
+        // A claim batch ends together with its reservation.
+        let mut reserved_until = 0;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(360);
         listener.set_nonblocking(true).unwrap();
         while std::time::Instant::now() < deadline {
@@ -557,7 +559,12 @@ pub(crate) fn mock_publish_server(release_second_batch: std::sync::mpsc::Receive
             } else {
                 let envelope: Envelope = serde_json::from_slice(&body).unwrap();
                 match envelope.request {
-                    Request::Reserve { pub_id, .. } => Reply::Reserved { pub_id },
+                    Request::Reserve {
+                        pub_id, expires_at, ..
+                    } => {
+                        reserved_until = expires_at;
+                        Reply::Reserved { pub_id }
+                    }
                     Request::ClaimBatch {
                         batch_seq, claims, ..
                     } => {
@@ -570,7 +577,7 @@ pub(crate) fn mock_publish_server(release_second_batch: std::sync::mpsc::Receive
                         }
                         Reply::Claimed {
                             batch_id: Hex([batch_seq as u8; 16]),
-                            expires_at: session_wall_now_ms() + 43_200_000,
+                            expires_at: reserved_until,
                             receipts: claims.iter().map(|_| Hex([0x32; 16])).collect(),
                         }
                     }
