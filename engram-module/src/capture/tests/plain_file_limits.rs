@@ -52,7 +52,8 @@ fn filetree_publishes_small_file_and_reports_oversized_file() {
     let (health, detail, _) = state.health_report();
     assert_eq!(health, HealthStatus::Ok, "{detail}");
     assert!(
-        detail.contains("1 file over 2 GB was not backed up: configs/tree / nested/large.bin"),
+        detail.contains("1 file over 2 GB was not backed up: nested/large.bin (")
+            && detail.contains(" bytes), in the data of configs"),
         "{detail}"
     );
     drop(state);
@@ -97,7 +98,8 @@ fn repo_publishes_small_file_and_reports_oversized_files() {
     let (health, detail, metrics) = state.health_report();
     assert_eq!(health, HealthStatus::Ok, "{detail}");
     assert!(
-        detail.contains("2 files over 2 GB were not backed up: repo project"),
+        detail.contains("2 files over 2 GB were not backed up: ")
+            && detail.contains(" bytes), in the project project"),
         "{detail}"
     );
     let skips = metrics["plainFileSkips"].as_array().unwrap();

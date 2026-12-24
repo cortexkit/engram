@@ -598,7 +598,7 @@
             "id": "98eb754175c8f03265af4994858466a0",
             "set": true
           },
-          "sentence": "Left out of the backup: notes's data couldn't be read; its last copy is kept.",
+          "sentence": "Left out of the backup: the data of Approvals couldn't be read; its last copy is kept.",
           "state": "failing",
           "usedBytes": 25019
         }
@@ -616,7 +616,7 @@
             "id": "98eb754175c8f03265af4994858466a0",
             "set": true
           },
-          "sentence": "Left out of the backup: notes's data couldn't be read and has never been backed up yet.",
+          "sentence": "Left out of the backup: the data of Approvals couldn't be read and has never been backed up yet.",
           "state": "failing",
           "usedBytes": 25019
         }
@@ -724,7 +724,7 @@
             "id": "98eb754175c8f03265af4994858466a0",
             "set": true
           },
-          "sentence": "Repo shop wasn't backed up: Git refuses the folder because another user owns it.",
+          "sentence": "The project shop wasn't backed up: Git refuses the folder because another user owns it.",
           "state": "failing",
           "usedBytes": 25019
         }
@@ -742,7 +742,7 @@
             "id": "98eb754175c8f03265af4994858466a0",
             "set": true
           },
-          "sentence": "Repo shop wasn't backed up: Git isn't installed, so its .engram file couldn't be checked.",
+          "sentence": "The project shop wasn't backed up: Git isn't installed, so its .engram file couldn't be checked.",
           "state": "failing",
           "usedBytes": 25019
         }
@@ -760,7 +760,7 @@
             "id": "98eb754175c8f03265af4994858466a0",
             "set": true
           },
-          "sentence": "Repo shop wasn't backed up: its .engram file isn't added to Git.",
+          "sentence": "The project shop wasn't backed up: its .engram file isn't added to Git.",
           "state": "failing",
           "usedBytes": 25019
         }
@@ -778,7 +778,7 @@
             "id": "98eb754175c8f03265af4994858466a0",
             "set": true
           },
-          "sentence": "Projects weren't backed up: Agents and Projects didn't answer, and their last copies are kept.",
+          "sentence": "Projects weren't backed up: Fonsos and Projects didn't answer, and their last copies are kept.",
           "state": "failing",
           "usedBytes": 25019
         }

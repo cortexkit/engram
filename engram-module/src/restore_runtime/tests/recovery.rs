@@ -1391,6 +1391,11 @@ fn ambiguous_restore_health_names_paths_and_manual_repair_allows_startup() {
     ] {
         assert!(detail.contains(name), "health should name {name}: {detail}");
     }
+    // The apps show this one as a stop: every backup of the folder is refused.
+    let account = [7; 16];
+    state.health_cache.write().unwrap().account_id = Some(account);
+    let problem = state.backup_health_problem_at(account, true, session_wall_now_ms(), None);
+    assert_eq!(problem.unwrap()["code"], "restore_recovery_pending");
     assert_eq!(state.status(&json!({}))["unrecoveredRestoreRuns"], 0);
     assert!(boot_recovery_allows_work(&state, Ok(())).unwrap());
     drop(state);

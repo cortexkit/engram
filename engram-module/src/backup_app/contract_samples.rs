@@ -1295,13 +1295,13 @@ async fn left_out_replies(route: &mut Route, samples: &mut Samples<'_>, account:
     for (name, entry_id, cause, reason) in [
         (
             "overview-module-left-out",
-            "notes/store",
+            "cingulate/store",
             Cause::PortableSourceUnreadable,
             "last good copy carried unchanged from generation 1",
         ),
         (
             "overview-module-never-backed-up",
-            "notes/store",
+            "cingulate/store",
             Cause::PortableSourceUnreadable,
             no_copy,
         ),

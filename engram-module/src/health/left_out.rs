@@ -1,7 +1,8 @@
 //! What the latest full backup left out, in the words health uses for it.
 
 use super::{
-    skips_with_cause, AbsentPortableSourceMetric, HealthReason, REPO_ROOT_UNREADABLE_HEALTH_SUMMARY,
+    module_names::module_name, skips_with_cause, AbsentPortableSourceMetric, HealthReason,
+    REPO_ROOT_UNREADABLE_HEALTH_SUMMARY,
 };
 use crate::capture::set_aside::{PROJECTS_KEPT, PROJECTS_LOST};
 use crate::*;
@@ -39,10 +40,25 @@ pub(crate) fn entry_label(entry_id: &str) -> String {
     match repo_name(entry_id) {
         // The report about a single listed file names that file itself.
         Some((name, included)) if included.is_empty() || entry_id.contains("/file/") => {
-            format!("repo {name}")
+            format!("the project {name}")
         }
-        Some((name, included)) => format!("repo {name}/{included}"),
-        None => entry_id.to_owned(),
+        Some((name, included)) => format!("the project {name}/{included}"),
+        None => owner_label(owner(entry_id)),
+    }
+}
+
+/// Whose data an entry is: a module, or the person's own settings folder.
+fn owner(entry_id: &str) -> &str {
+    match entry_id {
+        "engram/settings" => entry_id,
+        id => id.split_once('/').map_or(id, |(module, _)| module),
+    }
+}
+
+fn owner_label(owner: &str) -> String {
+    match owner {
+        "engram/settings" => "the CortexKit settings folder".into(),
+        module => format!("the data of {}", module_name(module)),
     }
 }
 
@@ -67,7 +83,7 @@ pub(crate) fn repo_problem(skip: &GenerationCaptureSkip) -> Option<(String, &'st
             return None;
         };
         return Some((
-            format!("Projects weren't backed up: Agents and Projects {projects}, and {copies}"),
+            format!("Projects weren't backed up: Fonsos and Projects {projects}, and {copies}"),
             "Projects weren't backed up, because there was no list of them.",
         ));
     }
@@ -98,13 +114,13 @@ pub(crate) fn repo_problem(skip: &GenerationCaptureSkip) -> Option<(String, &'st
         _ => return None,
     };
     let (name, included) = repo_name(&skip.entry_id)?;
-    let folder = if included.is_empty() {
-        name
+    let sentence = if included.is_empty() {
+        format!("The project {name} wasn't backed up: {words}")
     } else {
-        format!("{name}/{included}")
+        format!("In the project {name}, {included} wasn't backed up: {words}")
     };
     Some((
-        format!("Repo {folder} wasn't backed up: {words}"),
+        sentence,
         "A project folder wasn't backed up; the rest of the backup is fine.",
     ))
 }
@@ -200,26 +216,18 @@ impl LeftOut {
         // A module with two unreadable databases is one thing to look at.
         let mut owners = std::collections::BTreeMap::<&str, bool>::new();
         for source in &self.sources {
-            let owner = match source.entry_id.as_str() {
-                settings @ "engram/settings" => settings,
-                id => id.split_once('/').map_or(id, |(module, _)| module),
-            };
-            *owners.entry(owner).or_insert(true) &= source.ever_captured;
+            *owners.entry(owner(&source.entry_id)).or_insert(true) &= source.ever_captured;
         }
         let (first, copied) = owners.first_key_value()?;
-        let name = |owner: &str| match owner {
-            "engram/settings" => "the CortexKit settings folder".to_owned(),
-            module => format!("{module}'s data"),
-        };
         let never = owners.values().filter(|copied| !**copied).count();
         let detail = match (owners.len(), copied) {
             (1, true) => format!(
                 "Left out of the backup: {} couldn't be read; its last copy is kept",
-                name(first)
+                owner_label(first)
             ),
             (1, false) => format!(
                 "Left out of the backup: {} couldn't be read and has never been backed up yet",
-                name(first)
+                owner_label(first)
             ),
             (count, _) => {
                 let rest = match never {
@@ -229,7 +237,7 @@ impl LeftOut {
                 };
                 format!(
                     "Left out of the backup: {} and {} more couldn't be read; {rest}",
-                    name(first),
+                    owner_label(first),
                     count - 1
                 )
             }
@@ -301,7 +309,7 @@ mod tests {
         ] {
             assert_eq!(
                 whole(cause, reason).unwrap(),
-                format!("Repo shop wasn't backed up: {words}")
+                format!("The project shop wasn't backed up: {words}")
             );
         }
         assert_eq!(
@@ -311,9 +319,9 @@ mod tests {
                 ""
             )
             .unwrap(),
-            "Repo shop/docs/plan.md wasn't backed up: it couldn't be read"
+            "In the project shop, docs/plan.md wasn't backed up: it couldn't be read"
         );
-        assert_eq!(entry_label(&repos::entry_id(root, ".")), "repo shop");
+        assert_eq!(entry_label(&repos::entry_id(root, ".")), "the project shop");
         for quiet in [Cause::RepoRootMissing, Cause::RepoPathMissing] {
             assert_eq!(whole(quiet, "absent"), None);
         }

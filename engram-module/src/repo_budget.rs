@@ -333,13 +333,18 @@ impl RepoBudget {
             let name = std::path::Path::new(&checkout).file_name()
                 .unwrap_or_default().to_string_lossy();
             let label = if kind == "file" { "file" } else { "folder" };
+            let what = if included == "." {
+                format!("The project {name}")
+            } else {
+                format!("In the project {name}, the {label} {included}")
+            };
             let count = crate::format_thousands(*objects);
             let cap = crate::format_thousands(limit);
             let reason = if *objects > limit {
-                format!("Repo {label} {name}/{included} wasn't backed up: it needs {count} objects, over the backup limit of {cap}")
+                format!("{what} wasn't backed up: it needs {count} objects, over the backup limit of {cap}")
             } else {
                 let unit = if *objects == 1 { "object" } else { "objects" };
-                format!("Repo {label} {name}/{included} wasn't backed up: its {count} {unit} would put the backup over the {cap}-object limit")
+                format!("{what} wasn't backed up: its {count} {unit} would put the backup over the {cap}-object limit")
             };
             Some(GenerationCaptureSkip {
                 entry_id: id.clone(),

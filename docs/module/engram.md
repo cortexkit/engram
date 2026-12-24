@@ -16,7 +16,7 @@ Every backup includes your CortexKit settings folder. By default that is `~/.con
 
 ### Project folders you opt in
 
-A project's files are backed up only when its folder has a `.engram` file at the root. In a git checkout, git must track that file. A folder without one is never in the nightly backup. Only projects that Agents and Projects currently lists are included.
+A project's files are backed up only when its folder has a `.engram` file at the root. In a git checkout, git must track that file. A folder without one is never in the nightly backup. Only projects that Fonsos and Projects currently lists are included.
 
 The `.engram` file is a UTF-8 list of what to include:
 
@@ -42,7 +42,7 @@ A listed path that doesn't exist is noted at backup time. A missing checkout is 
 
 A restore never writes module data over the live copy. It places the restored files beside the live data, and the module that owns them imports them.
 
-Project files can go back to their original checkout, if Agents and Projects still lists it, or to a folder you choose.
+Project files can go back to their original checkout, if Fonsos and Projects still lists it, or to a folder you choose.
 
 ### Bringing project files from another computer
 
@@ -54,7 +54,7 @@ A file that is replaced keeps its permissions on this computer. A new file gets 
 
 Modules save their Fonsos' conversation logs through Backup and Restore. Each log is written on this computer first. With cloud backup on, new history uploads about every five minutes.
 
-That history is what lets a Fonso move between your computers. Agents and Projects runs the move. It travels as encrypted data through CortexKit's shared storage, not through your backup account, so it works with or without cloud backup.
+That history is what lets a Fonso move between your computers. Fonsos and Projects runs the move. It travels as encrypted data through CortexKit's shared storage, not through your backup account, so it works with or without cloud backup.
 
 Fonso archive files use the same history. Archiving writes one encrypted `.ckagent` file on this computer and checks it before the Fonso stops writing there. You can restore an archive on this computer or another one.
 
@@ -291,14 +291,14 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup failing: the latest attempt did not complete."** Check the verbose health output for the reason.
 - **"Backup verification failed."** The daily check found missing or damaged data in the cloud. The next backup uploads that data again, as long as it is still on this computer. Older backups keep the damage.
 - **"Daily backup check could not read the cloud."** or **"Backup verification was inconclusive."** The daily check couldn't finish. It runs again the next day.
-- **"…'s backup list was rejected"**, starting with a module's ID. That module's backup list is invalid, so each new backup carries its earlier copy.
+- **"The backup list of … was rejected."** The sentence names the module. That module's backup list is invalid, so each new backup carries its earlier copy.
 - **"Portable backup sources are missing."** Data that was backed up before is now missing, so its earlier copy is kept.
-- **"Left out of the backup: …'s data couldn't be read; its last copy is kept."** The sentence starts with the module's ID. Its data is damaged or not readable by your user account, or the module started while its database was being read; the next backup then has it. Everything else was backed up. Look in the [log](#read-the-log) for the reason. If the sentence ends with "has never been backed up yet", there is no copy of this data in any backup.
+- **"Left out of the backup: the data of … couldn't be read; its last copy is kept."** The sentence names the module. Its data is damaged or not readable by your user account, or the module started while its database was being read; the next backup then has it. Everything else was backed up. Look in the [log](#read-the-log) for the reason. If the sentence ends with "has never been backed up yet", there is no copy of this data in any backup.
 - **"Files in … could not be read: …"** These files in a project or in your settings folder were left out, because your user account can't read them. The rest of the folder was backed up, with the earlier copies of these files if there are any.
 - **"Table exclusions were refused."** A module asked to leave some tables out, and they couldn't be left out safely. That module's earlier copy is kept, so its newer data is not backed up.
-- **"Repo … wasn't backed up: …"** The reason follows the colon. For a project that would put the backup over its limit, narrow its `.engram` file. If `.engram` isn't added to Git, add it, or delete it to stop backing up the project. If Git isn't installed, install it; on a Mac, run `xcode-select --install`. With more than two projects, health shows how many there are and the first one.
-- **"Projects weren't backed up: Agents and Projects didn't answer, and their last copies are kept."** Without that module's list, Backup and Restore doesn't know which projects to back up. The new backup keeps the projects as they were in the last one. Turn on or restart Agents and Projects.
-- **"1 file over 2 GB was not backed up: …"** Files larger than 2 GiB are left out of folder and repo backups; the rest is backed up as usual.
+- **"The project … wasn't backed up: …"** The reason follows the colon. For a project that would put the backup over its limit, narrow its `.engram` file. If `.engram` isn't added to Git, add it, or delete it to stop backing up the project. If Git isn't installed, install it; on a Mac, run `xcode-select --install`. With more than two projects, health shows how many there are and the first one.
+- **"Projects weren't backed up: Fonsos and Projects didn't answer, and their last copies are kept."** Without that module's list, Backup and Restore doesn't know which projects to back up. The new backup keeps the projects as they were in the last one. Turn on or restart Fonsos and Projects.
+- **"1 file over 2 GB was not backed up: …"** Files larger than 2 GiB are left out; the rest of the folder or project is backed up as usual.
 - **"The backup catalog could not be written."** Backup and Restore couldn't write its own backup list in the data folder.
 - **"Sessions are saved locally only."** Session history is saved on this computer, but it isn't uploading because there is no cloud backup account.
 - **"Session backup is blocked."** Session history stopped uploading. Check the verbose health output.

@@ -1,5 +1,6 @@
 pub(crate) mod journal_summary;
 pub(crate) mod left_out;
+mod module_names;
 pub(crate) mod repos;
 pub(crate) mod status;
 
@@ -541,9 +542,9 @@ struct HealthText {
 }
 
 pub(crate) const REPO_LIMIT_HEALTH_SUMMARY: &str =
-    "A repository folder wasn't backed up because it has too many files; the rest of the backup is fine.";
+    "A project folder wasn't backed up because it has too many files; the rest of the backup is fine.";
 pub(crate) const REPO_ROOT_UNREADABLE_HEALTH_SUMMARY: &str =
-    "A repository folder couldn't be checked; the rest of the backup continued.";
+    "A project folder couldn't be checked; the rest of the backup continued.";
 pub(crate) const SESSION_UPLOAD_HEALTH_SUMMARY: &str = "A session upload failed.";
 const SESSION_RENEWAL_HEALTH_SUMMARY: &str = "A session lease renewal failed.";
 const SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY: &str = "A session lease renewal is overdue.";
@@ -951,7 +952,10 @@ fn health_text_with_publish_reason(
     }
     for (module, _) in &snap.descriptor_rejections {
         conditions.push(HealthReason::operator(
-            format!("{module}'s backup list was rejected"),
+            format!(
+                "The backup list of {} was rejected",
+                module_names::module_name(module)
+            ),
             "A module's backup list was rejected.",
         ));
     }
@@ -973,10 +977,10 @@ fn health_text_with_publish_reason(
         let label = entry_label(entry);
         let count = snap.plain_file_skips.len();
         let detail = if count == 1 {
-            format!("1 file over 2 GB was not backed up: {label} / {reason}")
+            format!("1 file over 2 GB was not backed up: {reason}, in {label}")
         } else {
             format!(
-                "{count} files over 2 GB were not backed up: {label} / {reason}, and {} more",
+                "{count} files over 2 GB were not backed up: {reason}, in {label}, and {} more",
                 count - 1
             )
         };
@@ -1641,6 +1645,9 @@ impl EngramState {
                 .map(|(_, sentence)| ("paused", sentence.as_str()))
         } else if let Some((code, _)) = &recovery_pending {
             Some((code.as_str(), detail.as_str()))
+        } else if !ambiguities.is_empty() {
+            // Every backup that would read the restored folder is refused.
+            Some(("restore_recovery_pending", detail.as_str()))
         } else if keystore_unreadable {
             Some(("keystore_unreadable", detail.as_str()))
         } else if let Some(failure) = &key_failure {
@@ -1686,7 +1693,6 @@ impl EngramState {
         } else if store_unreadable {
             Some(("store_failed", detail.as_str()))
         } else if sweep_halted.is_some()
-            || !ambiguities.is_empty()
             || journal_large
             || !snap.descriptor_rejections.is_empty()
             || absent_sources_degrade_health(&snap.absent_sources)

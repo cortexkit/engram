@@ -147,7 +147,7 @@ fn repo_over_backup_limit_health_sentence_and_metrics() {
     budget.skipped.insert(id, (73_253, true));
     let mut snap = backed_up(60);
     snap.repo_limit_skips = budget.skips(&Default::default(), 65_484);
-    assert_eq!(summary(&snap), "Repo folder broca/.cortexkit/internal-docs wasn't backed up: it needs 73,253 objects, over the backup limit of 65,484.");
+    assert_eq!(summary(&snap), "In the project broca, the folder .cortexkit/internal-docs wasn't backed up: it needs 73,253 objects, over the backup limit of 65,484.");
     // The live report uses the real clock; keep publication fresh so this
     // fixture isolates the repository omission rather than publish staleness.
     snap.last_publish_unix = Some(session_wall_now_ms() / 1000);
@@ -173,7 +173,7 @@ fn repo_root_unreadable_health_sentence_and_metrics() {
     let checkout = std::path::PathBuf::from("/example/Downloads");
     let id = repos::entry_id(&checkout, "");
     let reason = format!(
-        "Repository {} wasn't backed up because git rev-parse did not finish within 10 seconds",
+        "The project folder {} wasn't backed up because git rev-parse did not finish within 10 seconds",
         checkout.display()
     );
     let mut snap = backed_up(60);
@@ -301,7 +301,7 @@ fn descriptor_rejection() {
     backup.descriptor_rejections = vec![("magic-context".into(), "descriptor_invalid".into())];
     assert_eq!(
         summary(&backup),
-        "magic-context's backup list was rejected."
+        "The backup list of Context and Memory Manager was rejected."
     );
 }
 

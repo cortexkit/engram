@@ -105,7 +105,7 @@ fn one_unreadable_file_costs_a_project_nothing_but_its_newest_version() {
     }
     let (_, detail) = f.health();
     assert!(
-        detail.contains("Files in repo shop/docs could not be read: 'data'"),
+        detail.contains("Files in the project shop/docs could not be read: 'data'"),
         "{detail}"
     );
     assert_eq!(f.status_skip(&id)["cause"], "file_unreadable");
@@ -134,7 +134,7 @@ fn projects_stay_in_the_backup_while_nobody_can_list_them() {
     assert_eq!(health, HealthStatus::Degraded);
     assert!(
         detail.contains(
-            "Projects weren't backed up: Agents and Projects didn't answer, and their last copies \
+            "Projects weren't backed up: Fonsos and Projects didn't answer, and their last copies \
              are kept"
         ),
         "{detail}"
@@ -163,14 +163,14 @@ fn a_dropped_project_is_named_with_its_reason() {
     let notes = f.checkout("notes");
     register_test_roots(&f.state, vec![shop.clone(), blog.clone(), notes.clone()]);
     f.back_up();
-    assert!(!f.health().1.contains("Repo"), "{:?}", f.health());
+    assert!(!f.health().1.contains("project"), "{:?}", f.health());
 
     git(&shop, &["rm", "--quiet", "--cached", ".engram"]);
     f.back_up();
     let (health, detail) = f.health();
     assert_eq!(health, HealthStatus::Degraded);
     assert!(
-        detail.contains("Repo shop wasn't backed up: its .engram file isn't added to Git"),
+        detail.contains("The project shop wasn't backed up: its .engram file isn't added to Git"),
         "{detail}"
     );
     assert_eq!(
@@ -184,7 +184,7 @@ fn a_dropped_project_is_named_with_its_reason() {
     f.back_up();
     let (_, detail) = f.health();
     assert!(
-        detail.contains("3 project folders weren't backed up. Repo "),
+        detail.contains("3 project folders weren't backed up. The project "),
         "{detail}"
     );
     assert_eq!(detail.matches("wasn't backed up:").count(), 1, "{detail}");
@@ -216,7 +216,7 @@ fn a_folder_with_clashing_names_is_named() {
     let (_, detail) = f.health();
     assert!(
         detail.contains(
-            "Repo shop/docs wasn't backed up: it has file names that other computers can't tell \
+            "In the project shop, docs wasn't backed up: it has file names that other computers can't tell \
              apart or can't use"
         ),
         "{detail}"

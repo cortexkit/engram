@@ -222,7 +222,7 @@ fn probe_timeout_reason(root: &Path, step: &str, timeout: Duration, in_flight: b
         ""
     };
     format!(
-        "Repository {} wasn't backed up because {step} did not finish within {}{suffix}",
+        "The project folder {} wasn't backed up because {step} did not finish within {}{suffix}",
         root.display(),
         probe_limit(timeout)
     )
@@ -632,7 +632,7 @@ fn start_root_probe(root: &Path) -> Arc<RootProbe> {
                 RootProbeResult::failure(
                     Cause::RepoRootUnreadable,
                     format!(
-                        "Repository {} wasn't backed up because its probe stopped unexpectedly",
+                        "The project folder {} wasn't backed up because its probe stopped unexpectedly",
                         worker_root.display()
                     ),
                 )
@@ -645,7 +645,7 @@ fn start_root_probe(root: &Path) -> Arc<RootProbe> {
         probe.finish(RootProbeResult::failure(
             Cause::RepoRootUnreadable,
             format!(
-                "Repository {} wasn't backed up because starting its probe failed: {error}",
+                "The project folder {} wasn't backed up because starting its probe failed: {error}",
                 root.display()
             ),
         ));

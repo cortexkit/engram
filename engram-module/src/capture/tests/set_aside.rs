@@ -141,7 +141,7 @@ fn the_others_are_still_backed_up(
     assert_eq!(health, HealthStatus::Degraded, "{detail}");
     assert!(
         detail.contains(&format!(
-            "Left out of the backup: {broken}'s data couldn't be read; its last copy is kept"
+            "Left out of the backup: the data of {broken} couldn't be read; its last copy is kept"
         )),
         "{detail}"
     );
@@ -305,7 +305,7 @@ fn a_module_that_was_never_backed_up_is_named_as_such() {
     let (health, detail, _) = state.health_report();
     assert_eq!(health, HealthStatus::Degraded, "{detail}");
     assert!(
-        detail.contains("spending's data couldn't be read and has never been backed up yet"),
+        detail.contains("the data of spending couldn't be read and has never been backed up yet"),
         "{detail}"
     );
 
@@ -490,7 +490,7 @@ fn the_overview_says_what_an_uploaded_backup_lacks() {
         overview["sentence"]
             .as_str()
             .unwrap()
-            .contains("spending's data couldn't be read; its last copy is kept"),
+            .contains("the data of spending couldn't be read; its last copy is kept"),
         "{overview}"
     );
 
