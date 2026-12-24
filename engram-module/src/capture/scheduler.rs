@@ -653,11 +653,9 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         params["stageOnly"] = json!(true);
     }
     let run_state = Arc::clone(&state);
-    // backup_run performs blocking filesystem and network work, so run
-    // it on Tokio's blocking pool rather than the async runtime.
     // The scheduler decided this on its own cadence with nobody asking,
     // and it is the only caller the capture ceiling governs.
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = backup_thread::spawn(move || {
         run_state.backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
     })
     .await;
@@ -999,8 +997,8 @@ pub(crate) async fn scheduler_loop_with_params(
         let verify_state = Arc::clone(&state);
         let verify_params = scheduler_params.clone();
         // Cloud reads use a blocking HTTP client, which must be created and
-        // dropped on the blocking pool.
-        let verified = tokio::task::spawn_blocking(move || {
+        // dropped off the async runtime.
+        let verified = backup_thread::spawn(move || {
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs())

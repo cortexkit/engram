@@ -237,6 +237,11 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
         .as_ref()
 }
 
+/// Start the threads vault calls run on, if no call has done so yet.
+pub(crate) fn start_runtime() {
+    runtime();
+}
+
 pub(crate) fn run<T: Send + 'static>(
     future: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<T, VaultError> {

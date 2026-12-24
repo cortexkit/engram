@@ -2,8 +2,8 @@
 //! pace, refuse or drop each upload.
 
 use super::super::upload_lanes::{
-    LaneLimit, PendingUpload, UploadLanes, UploadPolicy, LANE_RECOVERY_UPLOADS, TEST_UPLOAD_POLICY,
-    UPLOAD_LANES,
+    LaneLimit, PendingUpload, UploadLanes, UploadPolicy, LANE_RECOVERY_UPLOADS, TEST_LANES_LOWERED,
+    TEST_UPLOAD_POLICY, UPLOAD_LANES,
 };
 use super::*;
 use engram_core::cloud::v3::{
@@ -1005,6 +1005,23 @@ fn eight_lanes_without_a_token_mint_one_between_them() {
     result.unwrap();
     assert_eq!(confirmed, UPLOAD_LANES);
     assert_eq!(edge.seen.mints.load(SeqCst), 1);
+}
+
+#[test]
+fn the_lanes_of_a_backup_give_way_as_the_backup_does() {
+    let (_edge, url) = Edge::answering(|_, _| PutReply::Stored);
+    let send = || {
+        let target = CloudTarget::new(url.clone(), "unused".into(), None);
+        *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
+        let lowered = Arc::new(Mutex::new(Vec::new()));
+        TEST_LANES_LOWERED.set(Some(Arc::clone(&lowered)));
+        send_one_object_per_lane(&target).1.unwrap();
+        TEST_LANES_LOWERED.set(None);
+        let lowered = lowered.lock().unwrap().clone();
+        lowered
+    };
+    assert_eq!(crate::backup_thread::run(send), [true; UPLOAD_LANES]);
+    assert_eq!(send(), [false; UPLOAD_LANES]);
 }
 
 #[test]

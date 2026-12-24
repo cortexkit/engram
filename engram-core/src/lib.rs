@@ -41,6 +41,8 @@ pub mod filetree_pack;
 #[cfg(feature = "client")]
 pub mod hub_cut;
 pub mod jwt;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod low_priority;
 #[cfg(all(feature = "client", target_os = "macos"))]
 pub mod macos_network;
 #[cfg(feature = "client")]

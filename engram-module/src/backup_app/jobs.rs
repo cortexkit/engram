@@ -361,14 +361,25 @@ pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce(&Arc<EngramState>) -> T + Send + 'static,
 ) -> Result<T, Refusal> {
     let state = Arc::clone(state);
-    tokio::task::spawn_blocking(move || f(&state))
-        .await
-        .map_err(|_| {
-            Refusal::new(
-                "internal_error",
-                "The job request stopped on an internal failure.",
-            )
-        })
+    joined(tokio::task::spawn_blocking(move || f(&state)).await)
+}
+
+/// [`blocking`] for a backup, which runs at a lower priority.
+pub(crate) async fn backup<T: Send + 'static>(
+    state: &Arc<EngramState>,
+    f: impl FnOnce(&Arc<EngramState>) -> T + Send + 'static,
+) -> Result<T, Refusal> {
+    let state = Arc::clone(state);
+    joined(crate::backup_thread::spawn(move || f(&state)).await)
+}
+
+fn joined<T>(result: Result<T, tokio::task::JoinError>) -> Result<T, Refusal> {
+    result.map_err(|_| {
+        Refusal::new(
+            "internal_error",
+            "The job request stopped on an internal failure.",
+        )
+    })
 }
 
 fn prepare(

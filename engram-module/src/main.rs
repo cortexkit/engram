@@ -26,6 +26,7 @@ mod backup_app;
 mod backup_enable;
 mod backup_join;
 use backup_app::project_files;
+mod backup_thread;
 mod backup_wipe;
 mod capture_hold;
 mod capture_manifest;

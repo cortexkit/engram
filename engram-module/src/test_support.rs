@@ -634,7 +634,7 @@ pub(crate) fn backup_acquisitions(state: &EngramState) -> usize {
         .lock()
         .unwrap()
         .iter()
-        .filter(|kind| **kind == RunKind::Backup)
+        .filter(|(kind, _)| *kind == RunKind::Backup)
         .count()
 }
 

@@ -3036,6 +3036,69 @@ mod tests {
         assert_eq!(own["durableOffset"], 1);
     }
 
+    /// Conversations are saved on pooled threads, and a backup is started from
+    /// one. With a single pooled thread, the save gets the one the backup had.
+    #[test]
+    fn a_conversation_is_saved_at_normal_priority_after_a_backup() {
+        use engram_core::low_priority::system_says_lowered;
+        let (_dir, state) = fixture();
+        let id = [7; 16];
+        active(&state, id);
+        state.session_routes.lock().unwrap().insert(
+            1,
+            Binding {
+                epoch: 1,
+                principal: Some(Principal::Reserved {
+                    module_id: "magic-context".into(),
+                }),
+                scoped: false,
+            },
+        );
+        // The store tells its watchers on the thread that saved.
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&saved);
+        let _watch = state.store.as_ref().unwrap().subscribe_session_changes(
+            id,
+            std::sync::Arc::new(move || seen.lock().unwrap().push(system_says_lowered())),
+        );
+        let state = std::sync::Arc::new(state);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            crate::control_flags(),
+            1,
+            1,
+            1,
+            serde_json::to_vec(&json!({"method":"session.admit","params":params(id, 0, b"a")}))
+                .unwrap(),
+        )
+        .unwrap();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(crate::backup_thread::spawn(system_says_lowered)
+                    .await
+                    .unwrap());
+                serve(frame, &tx, &state).await.unwrap();
+                let reply = rx.recv().await.unwrap();
+                assert_eq!(
+                    reply.header.ty,
+                    subc_protocol::FrameType::Response,
+                    "{}",
+                    String::from_utf8_lossy(&reply.body)
+                );
+            });
+        let saved = saved.lock().unwrap();
+        assert!(
+            !saved.is_empty() && saved.iter().all(|lowered| !lowered),
+            "{saved:?}"
+        );
+    }
+
     /// Send one request through the service's real dispatch as
     /// `reserved:entorhinal` and decode the refusal it returns.
     async fn entorhinal_refusal(method: &str, params: Value) -> subc_protocol::ErrorBody {

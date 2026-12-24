@@ -38,7 +38,7 @@ pub(crate) async fn handle(state: &Arc<EngramState>, mut params: Value) -> Answe
         .gate(scope.account, &request)
         .lock_owned()
         .await;
-    jobs::blocking(state, move |state| {
+    jobs::backup(state, move |state| {
         // Keep the key serialized even if the client drops the request while
         // the blocking capture is still running.
         let _locked = locked;

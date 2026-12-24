@@ -168,8 +168,7 @@ impl EngramState {
 /// databases that are no longer backed up.
 pub(crate) async fn free_disk_at_startup(state: Arc<EngramState>) {
     let listing = Arc::clone(&state);
-    let Ok(found) =
-        tokio::task::spawn_blocking(move || listing.uploaded_objects_in_staging()).await
+    let Ok(found) = backup_thread::spawn(move || listing.uploaded_objects_in_staging()).await
     else {
         return;
     };
@@ -189,7 +188,7 @@ pub(crate) async fn free_disk_at_startup(state: Arc<EngramState>) {
     // The walk over every module's catalog runs before the claim, so a start
     // with nothing to delete never makes another run wait.
     let listing = Arc::clone(&state);
-    let unused = tokio::task::spawn_blocking(move || listing.unused_page_maps()).await;
+    let unused = backup_thread::spawn(move || listing.unused_page_maps()).await;
     if unused.is_ok_and(|unused| !unused.is_empty()) {
         once_idle(&state, |state| {
             let _guard = RunGuard::acquire(state, RunKind::GarbageCollection).map_err(|_| ())?;
@@ -209,7 +208,7 @@ async fn once_idle(
     let attempt = Arc::new(attempt);
     loop {
         let (state, attempt) = (Arc::clone(state), Arc::clone(&attempt));
-        match tokio::task::spawn_blocking(move || attempt(&state)).await {
+        match backup_thread::spawn(move || attempt(&state)).await {
             Ok(Ok(())) => return true,
             Ok(Err(())) => tokio::time::sleep(BUSY_RETRY).await,
             Err(_) => return false,

@@ -1181,8 +1181,8 @@ pub(crate) fn dispatch_management_op(
         // asked for this capture, and such a run is exempt from the capture
         // ceiling. Recording that is what lets a streak past the ceiling be
         // read as operator traffic instead of a broken gate.
-        BACKUP_RUN_OP => state.backup_run_management(params),
-        BACKUP_PUBLISH_OP => state.backup_publish(params),
+        BACKUP_RUN_OP => backup_thread::run(|| state.backup_run_management(params)),
+        BACKUP_PUBLISH_OP => backup_thread::run(|| state.backup_publish(params)),
         EXPORT_GENERATION_OP => state.export_generation(params),
         GENERATION_RETIREMENT_BACKFILL_OP => state.generation_retirement_backfill(params),
         RESTORE_RUN_OP => state.restore_run(params),

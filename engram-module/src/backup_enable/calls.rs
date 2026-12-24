@@ -337,7 +337,7 @@ async fn finish(state: &Arc<EngramState>, mut outcome: flow::Outcome) {
 
 pub(super) async fn first_backup(state: &Arc<EngramState>) {
     loop {
-        let run = jobs::blocking(state, |state| state.backup_run_management(&json!({}))).await;
+        let run = jobs::backup(state, |state| state.backup_run_management(&json!({}))).await;
         if !matches!(run, Ok(Err((code, _))) if code == "busy") {
             break;
         }

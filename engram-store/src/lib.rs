@@ -28,7 +28,7 @@
 //!   module-level reasons. (Created as `capture_refusal_*` by migration 22,
 //!   when a rejected descriptor refused the whole capture; renamed by 52.)
 
-use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
+use cortexkit_store::{open_sqlite, Migration, StoreError};
 use cortexkit_store_types::StorageDescriptor;
 use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
@@ -47,6 +47,8 @@ pub use revoke_journal::RevokeJournal;
 mod sql_integer;
 use sql_integer::{get_optional_unsigned, get_unsigned, sql_u64};
 mod ceremony_scrub;
+mod shared_connection;
+use shared_connection::SharedConnection;
 mod compaction;
 pub use compaction::{Compaction, PageUsage};
 mod enrollment;
@@ -2564,7 +2566,7 @@ pub struct PublishedHistory {
 
 #[derive(Clone)]
 pub struct EngramStore {
-    inner: std::sync::Arc<SqliteStore>,
+    inner: std::sync::Arc<SharedConnection>,
     enrollment_generation: Option<i64>,
     session_changes: std::sync::Arc<session_changes::SessionChanges>,
     renewable_lease_hint: std::sync::Arc<session_local_state::RenewableLeaseHint>,
@@ -2853,7 +2855,7 @@ impl EngramStore {
         descriptor: &StorageDescriptor,
         chain: &'static [Migration],
     ) -> Result<Self, EngramStoreError> {
-        let inner = open_sqlite(descriptor)?;
+        let inner = SharedConnection::new(open_sqlite(descriptor)?);
         // Migration 36 removed the generic append journal. An unfinished old
         // operation must be recovered by its original binary before that journal
         // can be dropped; a later migration cannot rescue already-deleted bytes.

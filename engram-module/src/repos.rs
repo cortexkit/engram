@@ -622,9 +622,11 @@ fn start_root_probe(root: &Path) -> Arc<RootProbe> {
 
     let worker_probe = Arc::clone(&probe);
     let worker_root = root.to_path_buf();
+    let priority = crate::backup_thread::SamePriority::as_this_thread();
     if let Err(error) = std::thread::Builder::new()
         .name("engram-repo-probe".into())
         .spawn(move || {
+            priority.apply();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 probe_root(&worker_root, &worker_probe)
             }))

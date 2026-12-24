@@ -173,7 +173,7 @@ pub(crate) async fn drain_staged_backlog(
         let seq = row.device_seq;
         let mut params = publish_params.clone();
         params["generation"] = json!(seq);
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = backup_thread::spawn(move || {
             drain_state.backup_publish_for_caller(&params, engram_store::CaptureCaller::Scheduler)
         })
         .await;

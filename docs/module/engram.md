@@ -6,7 +6,7 @@ Backup and Restore keeps an encrypted backup of your CortexKit data and helps yo
 
 ### Daily backups of module data
 
-Each module tells Backup and Restore which of its data to back up. Backup and Restore reads that data while the modules keep running. By default, a new backup is due once the last capture is 24 hours old. Set a preferred local time with [`backupHour`](#backuphour). Data a module marks as rebuildable or device-only is left out. Backup and Restore's own database is rebuildable, so it is not backed up.
+Each module tells Backup and Restore which of its data to back up. Backup and Restore reads that data while the modules keep running. By default, a new backup is due once the last capture is 24 hours old. Set a preferred local time with [`backupHour`](#backuphour). The backup gives way when you use the computer. Data a module marks as rebuildable or device-only is left out. Backup and Restore's own database is rebuildable, so it is not backed up.
 
 If a module's backup list is rejected, or its data can't be read, the new backup carries that module's earlier copy, and every other module is backed up as usual. Health names it, so you know that its newest data isn't in the backup. The databases of a module that is switched off are backed up as the module left them.
 

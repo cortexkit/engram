@@ -44,6 +44,9 @@ thread_local! {
     /// Lets a test publish with other lane counts and shorter timeouts.
     pub(super) static TEST_UPLOAD_POLICY: std::cell::Cell<Option<UploadPolicy>> =
         const { std::cell::Cell::new(None) };
+    /// Collects whether each lane of this thread's publishes has the lower priority.
+    pub(super) static TEST_LANES_LOWERED: std::cell::RefCell<Option<std::sync::Arc<Mutex<Vec<bool>>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl UploadPolicy {
@@ -244,16 +247,27 @@ impl<'a> UploadLanes<'a> {
         let (jobs, queue) = mpsc::channel::<Attempt>();
         let queue = Mutex::new(queue);
         let (results, finished) = mpsc::channel();
+        let priority = crate::backup_thread::SamePriority::as_this_thread();
         std::thread::scope(|scope| {
             for _ in 0..limit.most.min(batch.len()) {
                 let results = results.clone();
                 let queue = &queue;
                 #[cfg(test)]
                 let clock = TEST_RESERVATION_CLOCK.with_borrow(Clone::clone);
+                #[cfg(test)]
+                let lowered = TEST_LANES_LOWERED.with_borrow(Clone::clone);
                 scope.spawn(move || {
                     #[cfg(test)]
                     TEST_RESERVATION_CLOCK.set(clock);
                     crate::thread_protection::protect_current_thread("backup upload");
+                    priority.apply();
+                    #[cfg(test)]
+                    if let Some(lowered) = lowered {
+                        lowered
+                            .lock()
+                            .unwrap()
+                            .push(engram_core::low_priority::system_says_lowered());
+                    }
                     loop {
                         let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
                         let Ok(attempt) = job else { return };

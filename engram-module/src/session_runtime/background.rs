@@ -494,6 +494,35 @@ mod tests {
         assert!(matches!(finished[0].1, RecoveryAttempt::Deferred(Some(_))));
     }
 
+    /// A backup before them changes nothing for a conversation's own checks and
+    /// uploads.
+    #[test]
+    fn session_jobs_are_never_lowered() {
+        let state = Arc::new(EngramState::default());
+        let spawner = DetachedSpawner {
+            state: Arc::clone(&state),
+        };
+        crate::backup_thread::run(|| {
+            assert!(engram_core::low_priority::system_says_lowered());
+        });
+        let (sender, lowered) = std::sync::mpsc::channel();
+        let upload = sender.clone();
+        spawner.schedule(
+            [1; 16],
+            Box::new(move |_| {
+                let _ = sender.send(engram_core::low_priority::system_says_lowered());
+                RecoveryAttempt::Ready
+            }),
+        );
+        spawner.schedule_upload(
+            [2; 16],
+            Box::new(move |_| {
+                let _ = upload.send(engram_core::low_priority::system_says_lowered());
+            }),
+        );
+        assert_eq!(lowered.iter().take(2).collect::<Vec<_>>(), [false, false]);
+    }
+
     #[test]
     fn shutdown_waits_for_an_active_upload_without_starting_queued_uploads() {
         use std::{sync::mpsc, time::Duration};

@@ -275,7 +275,7 @@ impl RunGuard {
         let guard = Self::claim(&state.run_slot, &state.active_run, kind, waited, check)?;
         #[cfg(test)]
         if let Ok(mut acquisitions) = state.run_acquisitions.lock() {
-            acquisitions.push(kind);
+            acquisitions.push((kind, engram_core::low_priority::system_says_lowered()));
         }
         Ok(guard)
     }
@@ -462,7 +462,8 @@ pub(crate) struct EngramState {
     pub(crate) restore_recovery_ambiguities:
         std::sync::Mutex<Vec<crate::restore_runtime::recovery::RestoreRecoveryAmbiguity>>,
     #[cfg(test)]
-    pub(crate) run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
+    /// Each run that took the guard, and whether its thread had the lower priority.
+    pub(crate) run_acquisitions: std::sync::Mutex<Vec<(RunKind, bool)>>,
     /// How many times `capture_environment_token` has run against this state.
     /// Deriving the token walks the fleet, so the count is the only thing that
     /// separates one derivation per capture attempt from two: both derivations

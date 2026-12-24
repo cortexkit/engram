@@ -1,4 +1,4 @@
-use super::{Migration, SqliteStore, StoreError};
+use super::{Migration, SharedConnection, StoreError};
 use rusqlite::{ErrorCode, OptionalExtension};
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ pub(super) const MIGRATION: Migration = Migration {
     "#,
 };
 
-pub(super) fn finish(store: &SqliteStore) -> Result<(), StoreError> {
+pub(super) fn finish(store: &SharedConnection) -> Result<(), StoreError> {
     store.with_conn(|conn| {
         conn.pragma_update(None, "secure_delete", "FAST")?;
         let has_marker = conn.query_row(
