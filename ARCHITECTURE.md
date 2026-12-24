@@ -369,7 +369,9 @@ control-head fence; commit pages have a binary body.
 
 1. `v3.reserve` names a publication, byte allotment, expiry and Retained source
    generations. It charges the allotment against quota and refuses an expiry
-   beyond 48 hours (`reservation_too_long`). At 32 Open reservations, the Worker
+   beyond 48 hours (`reservation_too_long`). The same request with a later expiry
+   extends the reservation, which the daemon does for as long as an upload runs
+   or waits. At 32 Open reservations, the Worker
    refuses a new one with `too_many_open_reservations`; the publisher waits
    rather than replanning.
 2. `v3.claim_batch` claims only new objects. Batches are keyed by domain, owner

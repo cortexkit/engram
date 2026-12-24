@@ -9,6 +9,7 @@
 //! caller, so the store is never touched by a lane. A lane makes one attempt at
 //! one object at a time and holds only that object's body.
 
+use super::reservation_extension::reservation_now_ms;
 use super::*;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -72,6 +73,15 @@ pub(super) struct ConfirmedUpload<'a> {
     pub(super) receipt: [u8; 16],
     /// Attempts made before the one that succeeded.
     pub(super) retries: u32,
+}
+
+/// How a batch ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sent {
+    Everything,
+    /// The caller asked for a pause. Nothing is in flight, and the objects
+    /// without a receipt are still to be sent.
+    Paused,
 }
 
 /// The upload lanes of one publish.
@@ -217,13 +227,17 @@ impl<'a> UploadLanes<'a> {
     /// before the error is returned. When several objects fail, a refusal is
     /// returned in preference to a lost connection, so a caller never retries a
     /// publish that the edge has refused.
+    ///
+    /// `pause` is asked on this thread after every upload. Once it says yes, no
+    /// new attempt starts, and the call returns when nothing is in flight.
     pub(super) fn send(
         &mut self,
         batch: &[PendingUpload<'_>],
         confirmed: impl FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>,
-    ) -> Result<(), CloudError> {
+        pause: impl FnMut() -> bool,
+    ) -> Result<Sent, CloudError> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(Sent::Everything);
         }
         let lane = &self.lane;
         let limit = &mut self.limit;
@@ -234,7 +248,11 @@ impl<'a> UploadLanes<'a> {
             for _ in 0..limit.most.min(batch.len()) {
                 let results = results.clone();
                 let queue = &queue;
+                #[cfg(test)]
+                let clock = TEST_RESERVATION_CLOCK.with_borrow(Clone::clone);
                 scope.spawn(move || {
+                    #[cfg(test)]
+                    TEST_RESERVATION_CLOCK.set(clock);
                     crate::thread_protection::protect_current_thread("backup upload");
                     loop {
                         let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
@@ -256,6 +274,8 @@ impl<'a> UploadLanes<'a> {
                 batch,
                 limit,
                 confirmed,
+                pause,
+                paused: false,
                 unsent: 0..batch.len(),
                 in_flight: Vec::new(),
                 tries: HashMap::new(),
@@ -270,10 +290,12 @@ impl<'a> UploadLanes<'a> {
 type LaneOutcome =
     std::thread::Result<Result<engram_core::cloud::v3::publish_wire::Stored, LaneError>>;
 
-struct Coordinator<'a, F> {
+struct Coordinator<'a, F, P> {
     batch: &'a [PendingUpload<'a>],
     limit: &'a mut LaneLimit,
     confirmed: F,
+    pause: P,
+    paused: bool,
     /// Objects not yet handed to a lane.
     unsent: std::ops::Range<usize>,
     in_flight: Vec<Attempt>,
@@ -284,23 +306,34 @@ struct Coordinator<'a, F> {
     failure: Option<(usize, CloudError)>,
 }
 
-impl<F: FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>> Coordinator<'_, F> {
+impl<F, P> Coordinator<'_, F, P>
+where
+    F: FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>,
+    P: FnMut() -> bool,
+{
     fn run(
         mut self,
         jobs: mpsc::Sender<Attempt>,
         finished: mpsc::Receiver<(Attempt, LaneOutcome)>,
-    ) -> Result<(), CloudError> {
+    ) -> Result<Sent, CloudError> {
         let stopped = || CloudError::Http("the upload lanes stopped".into());
         loop {
-            while self.failure.is_none() {
+            self.paused = self.paused || (self.pause)();
+            while self.failure.is_none() && !self.paused {
                 let Some(index) = self.next_object() else {
                     break;
                 };
                 let attempt = self.start(index);
                 jobs.send(attempt).map_err(|_| stopped())?;
             }
-            if self.in_flight.is_empty() && (self.failure.is_some() || self.waiting.is_empty()) {
-                return self.failure.map_or(Ok(()), |(_, error)| Err(error));
+            if self.in_flight.is_empty()
+                && (self.failure.is_some() || self.paused || self.waiting.is_empty())
+            {
+                return match self.failure {
+                    Some((_, error)) => Err(error),
+                    None if self.unfinished() > 0 => Ok(Sent::Paused),
+                    None => Ok(Sent::Everything),
+                };
             }
             let (attempt, outcome) = match self.next_retry_at() {
                 Some(at) => {
@@ -389,7 +422,7 @@ impl<F: FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>> Coordinator<'_, F>
 
     /// When the coordinator must wake to start a retry, if a lane is free.
     fn next_retry_at(&self) -> Option<Instant> {
-        if self.failure.is_some() {
+        if self.failure.is_some() || self.paused {
             return None;
         }
         self.waiting
@@ -450,7 +483,8 @@ impl<F: FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>> Coordinator<'_, F>
             LaneError::LinkLost(_) if attempt.sharing > 1 => {
                 tries.lost_while_sharing += 1;
                 let backoff = transport_backoff(1);
-                admit_retry(now_ms().saturating_add(backoff.as_millis() as u64)).map(|()| backoff)
+                admit_retry(reservation_now_ms().saturating_add(backoff.as_millis() as u64))
+                    .map(|()| backoff)
             }
             LaneError::LinkLost(detail) => tries
                 .budget
@@ -506,7 +540,7 @@ impl Lane<'_> {
         let claim = upload.claim;
         let wire = self.staged(claim)?;
         let bearer = self.token.bearer(self.target)?;
-        let now = now_ms();
+        let now = reservation_now_ms();
         if !claim_receipt_allows_upload(upload.claim_expires_at, now) {
             return Err(expired_upload_receipt(upload.claim_expires_at, now).into());
         }

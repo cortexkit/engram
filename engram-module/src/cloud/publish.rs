@@ -1,4 +1,7 @@
-use super::upload_lanes::{PendingUpload, UploadLanes, UploadPolicy};
+use super::reservation_extension::{
+    is_head_conflict, receipts_outlast_an_extension, reservation_now_ms, ExtensionTimer,
+};
+use super::upload_lanes::{PendingUpload, Sent, UploadLanes, UploadPolicy};
 use super::*;
 
 type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudError> + 'a;
@@ -182,11 +185,14 @@ impl CloudTarget {
             .map(Bytes::from)
             .map_err(|e| invalid(&e))
         };
-        let post = |request: Request| {
-            let upload_permission = matches!(
-                &request,
-                Request::Reserve { .. } | Request::ClaimBatch { .. }
-            );
+        let post_as = |request: Request, known_claims: bool| {
+            // The cloud answers claims it already holds even when the credit has
+            // run out, so asking for them again needs no credit check.
+            let upload_permission = !known_claims
+                && matches!(
+                    &request,
+                    Request::Reserve { .. } | Request::ClaimBatch { .. }
+                );
             let candidates = match &request {
                 Request::ClaimBatch { claims, .. } => claims.iter().map(|c| c.object_id).collect(),
                 _ => p.reused_object_ids.clone(),
@@ -201,6 +207,7 @@ impl CloudTarget {
             }
             result.map_err(|e| e.with_publish_candidates(candidates))
         };
+        let post = |request: Request| post_as(request, false);
         let sources: Vec<Source> = match p
             .store
             .publication_sources(p.pub_id)
@@ -237,51 +244,99 @@ impl CloudTarget {
                     .then_some((claim.object_id, claim.wire_len))
             }));
         }
+        // Another computer may have added a record to the account's signed
+        // history since this upload began, and the cloud accepts only requests
+        // that name the newest record. Then read the history and ask once more.
+        let extend = |reservation: &engram_store::PublicationReservationRow| {
+            let ask = || {
+                self.extend_publication_reservation(
+                    p.account_id,
+                    control_head.get(),
+                    p.store,
+                    reservation,
+                    &sources,
+                )
+            };
+            let answer = ask();
+            let moved = answer.as_ref().err().is_some_and(is_head_conflict);
+            let Some(refresh) = p.refresh_control_head.filter(|_| moved) else {
+                return answer;
+            };
+            match refresh()? {
+                Some(fresh) if fresh != control_head.get() => {
+                    control_head.set(fresh);
+                    ask()
+                }
+                _ => answer,
+            }
+        };
+        let reserved_before = p
+            .store
+            .publication_reserved(p.pub_id)
+            .map_err(|e| invalid(&e))?;
+        let timer;
         let reservation = match p
             .store
             .publication_reservation(p.pub_id)
             .map_err(|e| invalid(&e))?
         {
-            Some(r) => {
+            Some(mut r) => {
+                timer = ExtensionTimer::new(r.expires_at);
+                let mut unanswered = None;
                 let at = if p.test_lapse_stored_reservation {
                     r.expires_at
                 } else {
-                    now_ms()
+                    // Ask before judging the time that is left. Even an end that
+                    // has passed can be out of date: if the last answer was lost,
+                    // the cloud holds a later one.
+                    if reserved_before && timer.due() {
+                        let answer = extend(&r);
+                        if timer.answered(&answer) {
+                            r.expires_at = timer.expires_at();
+                        }
+                        unanswered = answer.err();
+                    }
+                    reservation_now_ms()
                 };
-                replayable_publication_reservation(
+                let replayable = replayable_publication_reservation(
                     r,
                     at,
                     unconfirmed_publication_objects(&claims, &receipts),
                     head_pages,
-                )?
+                );
+                match (replayable, unanswered) {
+                    // Without an answer it isn't known that the place is lost, so
+                    // keep what is uploaded and ask again on the next attempt.
+                    (Err(_), Some(error)) => return Err(error),
+                    (replayable, _) => replayable?,
+                }
             }
             None => {
                 let r = engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
                     bytes: plan.bytes,
-                    expires_at: now_ms().saturating_add(if p.test_expire_after_reserve {
-                        100
-                    } else {
-                        publication_reservation_lifetime_ms(claims.len() as u64, head_pages)?
-                    }),
+                    expires_at: reservation_now_ms().saturating_add(
+                        if p.test_expire_after_reserve {
+                            100
+                        } else {
+                            publication_reservation_lifetime_ms(claims.len() as u64, head_pages)?
+                        },
+                    ),
                 };
                 p.store
                     .put_publication_reservation(&r)
                     .map_err(|e| invalid(&e))?;
+                timer = ExtensionTimer::new(r.expires_at);
                 r
             }
         };
         v3_reservation_matches_plan(reservation.bytes, plan.bytes)?;
-        if !p
-            .store
-            .publication_reserved(p.pub_id)
-            .map_err(|e| invalid(&e))?
-        {
+        if !reserved_before {
             if post(Request::Reserve {
                 pub_id: Hex(p.pub_id),
                 bytes: reservation.bytes,
                 expires_at: reservation.expires_at,
-                sources,
+                sources: sources.clone(),
             })? != (Reply::Reserved {
                 pub_id: Hex(p.pub_id),
             }) {
@@ -320,93 +375,146 @@ impl CloudTarget {
             policy,
         );
         let mut uploads = Vec::new();
-        for (seq, batch) in claims.chunks(V3_PUBLISH_CLAIM_CAP).enumerate() {
-            let seq = seq as u64;
-            let reply: Reply = if let Some(row) = durable.get(&seq) {
-                let saved: Vec<client_ops::PublishClaim> =
-                    serde_json::from_slice(&row.claims_json).map_err(|e| invalid(&e))?;
-                if saved != batch {
-                    return Err(CloudError::Http("durable claims differ from plan".into()));
-                }
-                serde_json::from_slice(&row.reply_json).map_err(|e| invalid(&e))?
-            } else {
-                let reply = post(Request::ClaimBatch {
-                    pub_id: Hex(p.pub_id),
-                    batch_seq: seq,
-                    claims: batch.to_vec(),
-                })?;
-                p.store
-                    .put_publication_claim_batch(&engram_store::PublicationClaimBatchRow {
-                        pub_id: p.pub_id,
-                        batch_seq: seq,
-                        claims_json: serde_json::to_vec(batch).map_err(|e| invalid(&e))?,
-                        reply_json: serde_json::to_vec(&reply).map_err(|e| invalid(&e))?,
-                    })
-                    .map_err(|e| invalid(&e))?;
-                reply
-            };
-            let Reply::Claimed {
+        let claimed = |reply: Reply, objects: usize| match reply {
+            Reply::Claimed {
                 batch_id,
                 expires_at,
-                receipts: claim_receipts,
-            } = reply
-            else {
-                return Err(CloudError::Http("invalid claim reply".into()));
+                receipts,
+            } if receipts.len() == objects => Ok((batch_id, expires_at, receipts)),
+            Reply::Claimed { .. } => Err(CloudError::Http("claim receipt count differs".into())),
+            _ => Err(CloudError::Http("invalid claim reply".into())),
+        };
+        for (seq, batch) in claims.chunks(V3_PUBLISH_CLAIM_CAP).enumerate() {
+            let seq = seq as u64;
+            let ask_claims = |known_claims: bool| {
+                let reply = post_as(
+                    Request::ClaimBatch {
+                        pub_id: Hex(p.pub_id),
+                        batch_seq: seq,
+                        claims: batch.to_vec(),
+                    },
+                    known_claims,
+                )?;
+                let row = engram_store::PublicationClaimBatchRow {
+                    pub_id: p.pub_id,
+                    batch_seq: seq,
+                    claims_json: serde_json::to_vec(batch).map_err(|e| invalid(&e))?,
+                    reply_json: serde_json::to_vec(&reply).map_err(|e| invalid(&e))?,
+                };
+                if known_claims {
+                    p.store.refresh_publication_claim_batch(&row)
+                } else {
+                    p.store.put_publication_claim_batch(&row)
+                }
+                .map_err(|e| invalid(&e))?;
+                claimed(reply, batch.len())
             };
-            if claim_receipts.len() != batch.len() {
-                return Err(CloudError::Http("claim receipt count differs".into()));
-            }
+            let (batch_id, mut expires_at, mut claim_receipts) = match durable.get(&seq) {
+                Some(row) => {
+                    let saved: Vec<client_ops::PublishClaim> =
+                        serde_json::from_slice(&row.claims_json).map_err(|e| invalid(&e))?;
+                    if saved != batch {
+                        return Err(CloudError::Http("durable claims differ from plan".into()));
+                    }
+                    let reply = serde_json::from_slice(&row.reply_json).map_err(|e| invalid(&e))?;
+                    claimed(reply, batch.len())?
+                }
+                None => ask_claims(false)?,
+            };
             if let Some(progress) = p.progress {
                 progress(PublishProgress::Claimed {
                     generation: p.rank,
                     claimed: seq + 1,
                 });
             }
-            let mut pending = Vec::new();
-            for (claim, mac) in batch.iter().zip(claim_receipts) {
+            for claim in batch {
                 if receipts.contains_key(&claim.object_id) {
                     counts.resumed_objects += 1;
                     counts.resumed_bytes += claim.wire_len;
-                    continue;
                 }
-                let claim_header = ClaimHeader {
-                    batch_id: batch_id.0,
-                    object_type: claim.object_type,
-                    wire_len: claim.wire_len,
-                    wire_b3: claim.wire_b3,
-                    expires_at,
-                    mac: mac.0,
-                }
-                .encode();
-                pending.push(PendingUpload {
-                    claim,
-                    claim_header,
-                    claim_expires_at: expires_at,
-                });
             }
-            // Receipts are stored one by one as uploads are confirmed, so a
-            // crash loses only those of the uploads in flight. Those objects
-            // are sent again on resume, and the edge answers an identical
-            // stored object with its receipt.
-            lanes.send(&pending, |confirmed| {
-                let claim = confirmed.claim;
-                p.store
-                    .put_publication_upload_receipt(p.pub_id, claim.object_id, confirmed.receipt)
-                    .map_err(|e| invalid(&e))?;
-                receipts.insert(claim.object_id, confirmed.receipt);
-                counts.transferred_objects += 1;
-                counts.transferred_bytes += claim.wire_len;
-                if let Some(activity) = p.activity {
-                    activity.uploaded(claim.object_id, claim.wire_len);
+            // One round for each time the reservation is extended meanwhile.
+            loop {
+                let unsent = batch
+                    .iter()
+                    .any(|claim| !receipts.contains_key(&claim.object_id));
+                // Claim receipts end with the reservation they were made for, so
+                // an extension calls for new ones. The old ones still serve
+                // until they end.
+                if unsent && expires_at < timer.expires_at() {
+                    match ask_claims(true) {
+                        Ok((_, later, fresh)) => (expires_at, claim_receipts) = (later, fresh),
+                        Err(error) if !receipts_outlast_an_extension(expires_at) => {
+                            return Err(error)
+                        }
+                        Err(error) => {
+                            tracing::debug!(error = ?error, "could not renew the upload permissions yet")
+                        }
+                    }
                 }
-                counts.object_upload_retries += u64::from(confirmed.retries);
-                if p.test_stop_after_first_upload {
-                    return Err(CloudError::Http(
-                        "test stop after first confirmed upload".into(),
-                    ));
+                let mut pending = Vec::new();
+                for (claim, mac) in batch.iter().zip(&claim_receipts) {
+                    if receipts.contains_key(&claim.object_id) {
+                        continue;
+                    }
+                    let claim_header = ClaimHeader {
+                        batch_id: batch_id.0,
+                        object_type: claim.object_type,
+                        wire_len: claim.wire_len,
+                        wire_b3: claim.wire_b3,
+                        expires_at,
+                        mac: mac.0,
+                    }
+                    .encode();
+                    pending.push(PendingUpload {
+                        claim,
+                        claim_header,
+                        claim_expires_at: expires_at,
+                    });
                 }
-                Ok(())
-            })?;
+                // Receipts are stored one by one as uploads are confirmed, so a
+                // crash loses only those of the uploads in flight. Those objects
+                // are sent again on resume, and the edge answers an identical
+                // stored object with its receipt.
+                let sent = lanes.send(
+                    &pending,
+                    |confirmed| {
+                        let claim = confirmed.claim;
+                        p.store
+                            .put_publication_upload_receipt(
+                                p.pub_id,
+                                claim.object_id,
+                                confirmed.receipt,
+                            )
+                            .map_err(|e| invalid(&e))?;
+                        receipts.insert(claim.object_id, confirmed.receipt);
+                        counts.transferred_objects += 1;
+                        counts.transferred_bytes += claim.wire_len;
+                        if let Some(activity) = p.activity {
+                            activity.uploaded(claim.object_id, claim.wire_len);
+                        }
+                        counts.object_upload_retries += u64::from(confirmed.retries);
+                        if p.test_stop_after_first_upload {
+                            return Err(CloudError::Http(
+                                "test stop after first confirmed upload".into(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                    || timer.due(),
+                )?;
+                if sent == Sent::Everything {
+                    break;
+                }
+                if timer.answered(&extend(&reservation)) {
+                    if let Some(progress) = p.progress {
+                        progress(PublishProgress::Extended {
+                            generation: p.rank,
+                            expires_at_ms: timer.expires_at(),
+                        });
+                    }
+                }
+            }
             // Lanes finish in any order; the declaration follows the claims.
             for claim in batch {
                 let receipt = receipts

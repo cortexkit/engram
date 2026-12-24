@@ -1810,6 +1810,12 @@ impl EngramState {
                 }
                 // Events from a superseded publication (an older generation
                 // resumed late) must not scribble over the current one.
+                P::Extended {
+                    generation,
+                    expires_at_ms,
+                } if snap.publish.generation == Some(generation) => {
+                    snap.publish.reservation_expires_at_ms = Some(expires_at_ms);
+                }
                 P::Claimed {
                     generation,
                     claimed,

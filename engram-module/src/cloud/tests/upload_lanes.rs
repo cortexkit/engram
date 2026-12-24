@@ -7,18 +7,22 @@ use super::super::upload_lanes::{
 };
 use super::*;
 use engram_core::cloud::v3::{
+    claim::{ClaimHeader, CLAIM_HEADER},
     publish_wire::{Envelope, Reply, Request, Stored},
     session::Hex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PUB_ID: [u8; 16] = [0x5E; 16];
 const MANIFEST_ID: [u8; 16] = [0xAA; 16];
 const ONE_MINUTE: Duration = Duration::from_secs(60);
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+const MINTED: (u16, &str) = (200, r#"{"token":"hdr.eyJleHAiOjQxMDI0NDQ4MDB9.sig"}"#);
+const CLAIM_EXPIRED: &str = r#"{"code":"claim_expired"}"#;
 
 /// What the edge does with one PUT whose body it has read.
 enum PutReply {
@@ -65,8 +69,39 @@ impl Link {
     }
 }
 
+/// The time by which this thread's publishes and its edge judge a reservation.
+struct Clock(Arc<AtomicU64>);
+
+impl Clock {
+    fn start() -> Self {
+        let clock = Arc::new(AtomicU64::new(now_ms()));
+        TEST_RESERVATION_CLOCK.set(Some(Arc::clone(&clock)));
+        Self(clock)
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        TEST_RESERVATION_CLOCK.set(None);
+    }
+}
+
+/// The reservation as the Worker keeps it, on an edge that has a clock.
+#[derive(Default)]
+struct Held {
+    until: Option<u64>,
+    /// Every expiry asked for, in arrival order.
+    asked: Vec<u64>,
+    /// Refuse every change to a stored reservation, as an older Worker does.
+    no_extensions: bool,
+    /// Store what the next request asks for, but lose the answer.
+    lose_answer: bool,
+}
+
 #[derive(Default)]
 struct Seen {
+    clock: Option<Arc<AtomicU64>>,
+    held: Mutex<Held>,
     connections: AtomicUsize,
     in_flight: AtomicUsize,
     most_in_flight: AtomicUsize,
@@ -102,9 +137,33 @@ impl Edge {
             seen: Seen::default(),
             uplink,
             one_connection,
-            mint_reply: (200, r#"{"token":"hdr.eyJleHAiOjQxMDI0NDQ4MDB9.sig"}"#),
+            mint_reply: MINTED,
             on_put: Box::new(on_put),
         })
+    }
+
+    /// An edge that refuses expired claims and ended reservations.
+    fn with_clock(
+        clock: &Clock,
+        on_put: impl Fn(&Edge, &Put) -> PutReply + Send + Sync + 'static,
+    ) -> (Arc<Self>, String) {
+        Self::serve(Self {
+            seen: Seen {
+                clock: Some(Arc::clone(&clock.0)),
+                ..Seen::default()
+            },
+            uplink: None,
+            one_connection: None,
+            mint_reply: MINTED,
+            on_put: Box::new(on_put),
+        })
+    }
+
+    fn over(&self, end: Option<u64>) -> bool {
+        self.seen
+            .clock
+            .as_ref()
+            .is_some_and(|clock| end.is_some_and(|end| end <= clock.load(SeqCst)))
     }
 
     fn serve(self) -> (Arc<Self>, String) {
@@ -130,6 +189,7 @@ impl Edge {
             return None;
         }
         let mut length = 0;
+        let mut claim_end = None;
         loop {
             let mut line = String::new();
             reader.read_line(&mut line).ok()?;
@@ -138,6 +198,11 @@ impl Edge {
             };
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap();
+            }
+            if name.eq_ignore_ascii_case(CLAIM_HEADER) {
+                claim_end = ClaimHeader::decode(value.trim())
+                    .ok()
+                    .map(|claim| claim.expires_at);
             }
         }
         let mut words = request_line.split(' ');
@@ -168,7 +233,16 @@ impl Edge {
                 in_flight: arrived,
             };
             self.seen.puts.lock().unwrap().push(put.clone());
-            match (self.on_put)(self, &put) {
+            let reply = if self.over(claim_end) {
+                PutReply::Status(409, CLAIM_EXPIRED)
+            } else {
+                (self.on_put)(self, &put)
+            };
+            match reply {
+                // The upload may have outlasted its claim.
+                PutReply::Stored if self.over(claim_end) => {
+                    (409, CLAIM_EXPIRED.as_bytes().to_vec())
+                }
                 PutReply::Stored => {
                     let reply = serde_json::to_vec(&Stored {
                         stored: true,
@@ -197,7 +271,10 @@ impl Edge {
             let state = serde_json::json!({ "calling_device_head": head });
             (200, serde_json::to_vec(&state).unwrap())
         } else {
-            (200, serde_json::to_vec(&self.publish(body)).unwrap())
+            match self.publish(body)? {
+                Ok(reply) => (200, serde_json::to_vec(&reply).unwrap()),
+                Err(refusal) => (409, refusal.as_bytes().to_vec()),
+            }
         };
         left.leave();
         let mut answer = format!(
@@ -210,22 +287,40 @@ impl Edge {
         stream.write_all(&answer).ok()
     }
 
-    fn publish(&self, body: Vec<u8>) -> Reply {
+    /// Answer a publish request, or `None` to lose the answer.
+    fn publish(&self, body: Vec<u8>) -> Option<Result<Reply, &'static str>> {
         if body.starts_with(b"ECP3") {
             self.seen.publish_bodies.lock().unwrap().push(body);
-            return Reply::Staged;
+            return Some(Ok(Reply::Staged));
         }
         let envelope: Envelope = serde_json::from_slice(&body).unwrap();
         if !matches!(envelope.request, Request::Reserve { .. }) {
             self.seen.publish_bodies.lock().unwrap().push(body);
         }
-        match envelope.request {
-            Request::Reserve { pub_id, .. } => Reply::Reserved { pub_id },
+        let mut held = self.seen.held.lock().unwrap();
+        Some(Ok(match envelope.request {
+            Request::Reserve {
+                pub_id, expires_at, ..
+            } => {
+                held.asked.push(expires_at);
+                let changed = held.until.is_some_and(|until| until != expires_at);
+                if self.over(held.until) || (changed && held.no_extensions) {
+                    return Some(Err(r#"{"code":"claim_batch_conflict"}"#));
+                }
+                held.until = held.until.max(Some(expires_at));
+                if std::mem::take(&mut held.lose_answer) {
+                    return None;
+                }
+                Reply::Reserved { pub_id }
+            }
             Request::ClaimBatch {
                 batch_seq, claims, ..
             } => Reply::Claimed {
                 batch_id: Hex([batch_seq as u8 + 1; 16]),
-                expires_at: now_ms() + 43_200_000,
+                expires_at: match &self.seen.clock {
+                    Some(_) => held.until.unwrap(),
+                    None => now_ms() + 43_200_000,
+                },
                 receipts: claims.iter().map(|_| Hex([0x32; 16])).collect(),
             },
             Request::CommitBegin(_) => Reply::Staged,
@@ -238,7 +333,18 @@ impl Edge {
                 *self.seen.head.lock().unwrap() = Some((manifest_id.0, head_hash.0));
                 Reply::HeadCasCommitted { manifest_id, rank }
             }
-        }
+        }))
+    }
+
+    /// The objects that were stored, which must be `count` different ones.
+    fn assert_stored_once(&self, count: usize) {
+        let stored = self.seen.stored.lock().unwrap();
+        let different: BTreeSet<_> = stored.iter().collect();
+        assert_eq!(
+            (stored.len(), different.len()),
+            (count, count),
+            "{stored:?}"
+        );
     }
 
     fn put_ids(&self) -> Vec<String> {
@@ -417,6 +523,133 @@ fn eight_uploads_run_at_once_on_reused_connections() {
     assert!(
         connections <= 2 * UPLOAD_LANES,
         "{connections} connections carried 160 uploads"
+    );
+}
+
+#[test]
+fn an_upload_of_six_days_sends_every_object_once() {
+    let clock = Clock::start();
+    let started = clock.0.load(SeqCst);
+    let time = Arc::clone(&clock.0);
+    let (edge, url) = Edge::with_clock(&clock, move |_, _| {
+        time.fetch_add(18 * HOUR_MS, SeqCst);
+        PutReply::Stored
+    });
+    let (_directory, publication) = Publication::staged("six-days", &[2_000; 8]);
+    let response = publication.publish(&url, 1, ONE_MINUTE).unwrap();
+    assert!(clock.0.load(SeqCst) - started >= 3 * 48 * HOUR_MS);
+    assert_eq!(response["transferredObjects"], 9);
+    assert_eq!(edge.put_ids().len(), 9);
+    edge.assert_stored_once(9);
+    let held = edge.seen.held.lock().unwrap();
+    assert_eq!(
+        held.asked.len(),
+        9,
+        "the first request and eight extensions"
+    );
+    let stored = publication.store.publication_reservation(PUB_ID).unwrap();
+    assert_eq!(stored.map(|row| row.expires_at), held.until);
+}
+
+/// An upload of nine objects that stopped after three. Returns the switch that
+/// lets the edge accept the others.
+fn interrupted(name: &str, clock: &Clock) -> Interrupted {
+    let accept = Arc::new(AtomicBool::new(false));
+    let accepting = Arc::clone(&accept);
+    let (edge, url) = Edge::with_clock(clock, move |edge, _| {
+        if accepting.load(SeqCst) || edge.seen.stored.lock().unwrap().len() < 3 {
+            PutReply::Stored
+        } else {
+            PutReply::Status(400, r#"{"code":"invalid_request"}"#)
+        }
+    });
+    let (directory, publication) = Publication::staged(name, &[2_000; 8]);
+    publication.publish(&url, 1, ONE_MINUTE).unwrap_err();
+    assert_eq!(publication.receipts().len(), 3);
+    let end = edge.seen.held.lock().unwrap().until.unwrap();
+    Interrupted {
+        edge,
+        url,
+        accept,
+        end,
+        publication,
+        _directory: directory,
+    }
+}
+
+struct Interrupted {
+    edge: Arc<Edge>,
+    url: String,
+    accept: Arc<AtomicBool>,
+    end: u64,
+    publication: Publication,
+    _directory: crate::session::TestDirectory,
+}
+
+impl Interrupted {
+    fn resume(&self) -> Result<serde_json::Value, CloudError> {
+        self.publication.publish(&self.url, 1, ONE_MINUTE)
+    }
+
+    fn finish(&self) {
+        self.accept.store(true, SeqCst);
+        let response = self.resume().unwrap();
+        assert_eq!(response["resumedObjects"], 3);
+        self.edge.assert_stored_once(9);
+    }
+}
+
+#[test]
+fn a_resumed_upload_asks_for_more_time_before_it_judges_what_is_left() {
+    let clock = Clock::start();
+    let upload = interrupted("little-left", &clock);
+    // Less than the rest of any upload is expected to take.
+    clock.0.store(upload.end - 20 * 60 * 1_000, SeqCst);
+    upload.finish();
+}
+
+#[test]
+fn a_lost_answer_to_an_extension_costs_no_uploaded_object() {
+    let clock = Clock::start();
+    let upload = interrupted("lost-answer", &clock);
+    let lose_answer = || upload.edge.seen.held.lock().unwrap().lose_answer = true;
+    clock.0.fetch_add(7 * HOUR_MS, SeqCst);
+    lose_answer();
+    upload.resume().unwrap_err();
+    let stored = upload.publication.store.publication_reservation(PUB_ID);
+    assert_eq!(stored.unwrap().unwrap().expires_at, upload.end);
+
+    // The end stored here has passed, but the cloud holds a later one. While
+    // that isn't known, nothing is given up.
+    clock.0.store(upload.end + HOUR_MS, SeqCst);
+    lose_answer();
+    let error = upload.resume().unwrap_err();
+    assert!(!matches!(error, CloudError::PublishRefusal(_)), "{error:?}");
+    upload.finish();
+}
+
+#[test]
+fn an_older_worker_is_asked_once_and_changes_nothing() {
+    let clock = Clock::start();
+    let time = Arc::clone(&clock.0);
+    let (edge, url) = Edge::with_clock(&clock, move |_, _| {
+        time.fetch_add(9 * HOUR_MS, SeqCst);
+        PutReply::Stored
+    });
+    edge.seen.held.lock().unwrap().no_extensions = true;
+    let (_directory, publication) = Publication::staged("older-worker", &[2_000; 4]);
+    publication.publish(&url, 1, ONE_MINUTE).unwrap();
+    edge.assert_stored_once(5);
+    assert_eq!(edge.seen.held.lock().unwrap().asked.len(), 2);
+
+    let upload = interrupted("older-worker-resumed", &clock);
+    upload.edge.seen.held.lock().unwrap().no_extensions = true;
+    clock.0.store(upload.end - 20 * 60 * 1_000, SeqCst);
+    let error = upload.resume().unwrap_err();
+    assert!(
+        matches!(&error, CloudError::PublishRefusal(refusal)
+            if refusal.kind == PublishRefusalKind::ReservationExpired),
+        "{error:?}"
     );
 }
 
@@ -709,11 +942,15 @@ fn send_one_object_per_lane(target: &CloudTarget) -> (usize, Result<(), CloudErr
         (MANIFEST_ID, Bytes::new()),
         UploadPolicy::current(),
     )
-    .send(&pending, |_| {
-        confirmed += 1;
-        Ok(())
-    });
-    (confirmed, result)
+    .send(
+        &pending,
+        |_| {
+            confirmed += 1;
+            Ok(())
+        },
+        || false,
+    );
+    (confirmed, result.map(|_| ()))
 }
 
 #[test]

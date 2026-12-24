@@ -256,6 +256,76 @@ fn a_project_run_changes_nothing_when_the_waiting_backup_cannot_upload() {
 }
 
 #[test]
+fn a_backup_that_waits_for_a_week_keeps_what_it_uploaded() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            cloud::TEST_RESERVATION_CLOCK.set(None);
+        }
+    }
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc8) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    let params = f.with(json!({ "workerUrl": proxy.url() }));
+    let mut interrupt = params.clone();
+    interrupt["testStopAfterFirstUpload"] = json!(true);
+    assert!(f.state.backup_publish(&interrupt).is_err());
+    let mut sent = Vec::new();
+    let mut requests = || {
+        let requests = proxy.take_requests();
+        sent.extend(
+            requests
+                .iter()
+                .filter(|request| request.method == "PUT")
+                .map(|request| request.path.clone()),
+        );
+        requests
+    };
+    requests();
+
+    // The cloud and this computer agree that a week passes.
+    let clock = Arc::new(AtomicU64::new(backup_app::now_ms()));
+    let _reset = ResetClock;
+    cloud::TEST_RESERVATION_CLOCK.set(Some(Arc::clone(&clock)));
+    let time = Arc::clone(&clock);
+    proxy.set_fault(Some(Box::new(move |request| {
+        (request.path.starts_with("/o/") || request.path.ends_with("/publish"))
+            .then(|| ProxyFault::ForwardAt(time.load(SeqCst)))
+    })));
+    f.metered();
+    f.state.extend_waiting_reservations(&params);
+    assert!(requests().is_empty(), "there is nothing to ask for yet");
+    for _ in 0..7 {
+        clock.fetch_add(DAY_MS, SeqCst);
+        f.state.extend_waiting_reservations(&params);
+        let extensions = requests()
+            .iter()
+            .filter(|request| request.path.ends_with("/publish"))
+            .count();
+        assert_eq!(extensions, 1);
+    }
+
+    f.state.signals.last.lock().unwrap().take();
+    let published = f.state.backup_publish(&params).unwrap();
+    assert_eq!(published["generation"], 2);
+    assert_eq!(f.ledger(), [(1, true), (2, true)]);
+    requests();
+    let different: std::collections::BTreeSet<_> = sent.iter().collect();
+    assert!(sent.len() > 1);
+    assert_eq!(
+        different.len(),
+        sent.len(),
+        "an object was sent twice: {sent:?}"
+    );
+    clock.fetch_add(DAY_MS, SeqCst);
+    f.state.extend_waiting_reservations(&params);
+    assert!(proxy.take_requests().is_empty(), "nothing waits any more");
+}
+
+#[test]
 fn backing_up_one_module_uploads_the_waiting_full_backup_first() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xc3) else { return };

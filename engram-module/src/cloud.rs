@@ -746,6 +746,8 @@ pub enum PublishProgress {
         expires_at_ms: u64,
         total_batches: u64,
     },
+    /// The cloud holds the reservation longer. The batch counters go on.
+    Extended { generation: u64, expires_at_ms: u64 },
     /// Claim batches 0..claimed are durably claimed (rows in SQLite). Fired
     /// per batch whether this run claimed it or found it from an earlier run.
     Claimed { generation: u64, claimed: u64 },
@@ -758,6 +760,10 @@ pub enum PublishProgress {
 mod publish;
 pub(crate) use publish::{publish_blocking, PublishArgs};
 mod quota;
+mod reservation_extension;
+pub(crate) use reservation_extension::waiting_reservations_to_extend;
+#[cfg(test)]
+pub(crate) use reservation_extension::TEST_RESERVATION_CLOCK;
 mod session_request;
 mod state;
 pub(crate) use state::credit_refusal;
@@ -3395,6 +3401,7 @@ mod tests {
                 retries = Some(confirmed.retries);
                 Ok(())
             },
+            || false,
         )?;
         Ok(retries.expect("a sent object is confirmed"))
     }

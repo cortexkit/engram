@@ -24,6 +24,41 @@ impl EngramState {
                 .is_ok_and(|config| config.metered_upload_optin)
     }
 
+    /// Keep the cloud's place for backups that wait to upload, also while backups
+    /// are paused or the network is metered: the request is tiny, and without it
+    /// what is uploaded already would have to be sent again.
+    pub(crate) fn extend_waiting_reservations(&self, params: &serde_json::Value) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let waiting = match cloud::waiting_reservations_to_extend(store) {
+            Ok(waiting) if waiting.is_empty() => return,
+            Ok(waiting) => waiting,
+            Err(error) => {
+                tracing::debug!(error = %error, "could not read the reservations of waiting backups");
+                return;
+            }
+        };
+        let Some(ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
+            return;
+        };
+        let Ok(Some(target)) = self.cloud_target_for_publish(params) else {
+            return;
+        };
+        if let Err(error) = ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref()) {
+            tracing::debug!(error = ?error, "could not reach the cloud for a waiting backup");
+            return;
+        }
+        // Getting the token can bring the signed history up to date, and the
+        // cloud accepts only its newest record.
+        let Some(ks) = self.enrollment() else {
+            return;
+        };
+        for waiting in &waiting {
+            target.extend_waiting_reservation(ks.account_id, ks.control_head, store, waiting);
+        }
+    }
+
     /// Whether `generation` is a full backup whose base was replaced by a
     /// partial one. It can no longer upload, but nothing newer holds what it
     /// captured, so it stays until another full backup is published. If the
