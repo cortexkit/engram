@@ -658,6 +658,43 @@ everything it still holds is uploaded into a fresh container. A part that it no
 longer holds, and that its module never discarded or trimmed, counts as lost as
 after a backup wipe: reads below that point answer `below_floor`.
 
+#### Where a conversation lives
+
+A session is written on one computer. Data that a module gets back from a backup
+can name sessions that live elsewhere by now, so a module asks before it goes on
+with one that it finds there:
+
+`session.status {sessionRef}` returns `{sessionRef, place, inUse?, computerName?}`.
+It takes no lease, binds nothing and changes nothing. If this computer has a
+history of the session, the answer comes from the local store. Otherwise it costs
+one read of the container, and sometimes the account's list of computers.
+
+| `place` | Meaning | What the module does |
+| --- | --- | --- |
+| `this_computer` | The history is here, or it is arriving with a move. | Go on. |
+| `free` | The account has the session, and nobody else goes on with it. | Go on. While `inUse` is true, a write is refused with `lease_held_elsewhere`. |
+| `another_computer` | Another computer of the account has it. | Leave it alone. |
+| `moved_away` | It was moved to another computer or into an archive. | Leave it alone. |
+| `none` | No history here and nothing in the account, or cloud backup is off. | The session is new to Engram. |
+
+A session is `free` if the computer that has it in the cloud is
+
+- this one,
+- no longer listed in the account,
+- the one whose backup the calling module's data was restored from here, or
+- one that was listed when this computer recovered the account with the recovery
+  key, and that hasn't renewed its device lease since. The comparison allows an
+  hour for a wrong clock.
+
+So the answer can differ between modules. `inUse` comes with `free` and
+`another_computer`: the computer that has the session holds it right now.
+`computerName` comes with `another_computer` if the account knows the name.
+`unavailable` means that the question has no answer now. It is never a `none` or
+a `free`.
+
+The recorded replies are in the
+[session status samples](engram-module/contract-samples/engram-session-status-v1/README.md).
+
 ### Shared pre-dispatch refusals
 
 Restore recovery can refuse any participant-door call, including cut methods,
@@ -683,12 +720,12 @@ both surfaces.
 
 | code | methods | meaning | next |
 | --- | --- | --- | --- |
-| `invalid_request` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | A parameter is missing, malformed or out of range; fix `detail.field` before resending. | Stop |
-| `caller_forbidden` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | The caller needs a current, unscoped route binding with a daemon-attested module principal. | Stop |
-| `stream_label_too_long` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID. | Stop |
-| `unavailable` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available. | Retry |
+| `invalid_request` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | A parameter is missing, malformed or out of range; fix `detail.field` before resending. | Stop |
+| `caller_forbidden` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | The caller needs a current, unscoped route binding with a daemon-attested module principal. | Stop |
+| `stream_label_too_long` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID. | Stop |
+| `unavailable` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available. | Retry |
 | `record_too_large` | `session.admit`, `session.read` | The payload or read limit exceeds `detail.cap`; send a smaller admission or page. | Stop |
-| `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
+| `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
 | `offset_mismatch` | `session.admit` | The admission does not start at the current durable end; resend from `detail.expectedOffset`. | Stop |
 | `lease_acquiring` | `session.admit`, `session.cover` | A valid lease grant is not yet available, or takeover verification is pending. For admission, an expired or missing persisted deadline or a clock step can also invalidate the grant; retry to start recovery. | Retry |
 | `lease_unavailable` | `session.admit`, `session.cover`, `session.read` | Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease). | Retry |

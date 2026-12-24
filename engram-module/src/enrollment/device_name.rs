@@ -77,6 +77,14 @@ fn marker_matches(kf: &KeystoreFile, ks: &Keystore, epoch: u32, name: &str) -> b
 /// ID belongs to one computer of one account, so entries can't get mixed up.
 static KNOWN_NAMES: Mutex<BTreeMap<[u8; 16], String>> = Mutex::new(BTreeMap::new());
 
+pub(crate) fn known(device: &[u8; 16]) -> Option<String> {
+    KNOWN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(device)
+        .cloned()
+}
+
 /// How a question names `device`, in at most `limit` characters: by its name
 /// if that is known, otherwise by the start of its ID. If another computer has
 /// the same name, both appear, because the name alone could mean either.

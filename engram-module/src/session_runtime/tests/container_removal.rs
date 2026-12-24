@@ -22,18 +22,18 @@ fn is_remove(request: &ProxiedRequest) -> bool {
     operation(request) == Some(REMOVE)
 }
 
-struct Rig {
-    worker: WorkerHarness,
+pub(super) struct Rig {
+    pub(super) worker: WorkerHarness,
     client: WorkerClient,
-    path: PathBuf,
-    state: EngramState,
-    proxy: RecordingProxy,
-    target: cloud::CloudTarget,
-    id: [u8; 16],
+    pub(super) path: PathBuf,
+    pub(super) state: EngramState,
+    pub(super) proxy: RecordingProxy,
+    pub(super) target: cloud::CloudTarget,
+    pub(super) id: [u8; 16],
 }
 
 impl Rig {
-    fn new(id: [u8; 16]) -> Option<Self> {
+    pub(super) fn new(id: [u8; 16]) -> Option<Self> {
         let (worker, path, state, direct, _) = session_fix_worker_with_bindings(
             id,
             HarnessBindings {
@@ -61,15 +61,15 @@ impl Rig {
         })
     }
 
-    fn store(&self) -> &engram_store::EngramStore {
+    pub(super) fn store(&self) -> &engram_store::EngramStore {
         self.state.store.as_ref().unwrap()
     }
 
-    fn ks(&self) -> keystore::Keystore {
+    pub(super) fn ks(&self) -> keystore::Keystore {
         self.state.enrollment().unwrap()
     }
 
-    fn door(&self, method: &str, extra: serde_json::Value) -> serde_json::Value {
+    pub(super) fn door(&self, method: &str, extra: serde_json::Value) -> serde_json::Value {
         let mut params = json!({"sessionRef":hex16(&self.id)});
         for (name, value) in extra.as_object().unwrap() {
             params[name] = value.clone();
@@ -120,7 +120,7 @@ impl Rig {
     }
 
     /// The pass that finds the session idle.
-    fn idle_pass(&self) -> Result<IdleSessionRelease, String> {
+    pub(super) fn idle_pass(&self) -> Result<IdleSessionRelease, String> {
         session_idle_age(&self.state, self.id);
         let lane = self.state.session_lane_for(self.id);
         let _lane = lane.lock().unwrap();
@@ -128,18 +128,18 @@ impl Rig {
             .release_idle_session(&self.target, &self.ks(), self.id)
     }
 
-    fn tick(&self) {
+    pub(super) fn tick(&self) {
         self.state
             .session_writer_scheduler_tick(&self.target, &mut SessionWriterScheduler::default());
     }
 
-    fn container(&self) -> Option<engram_core::cloud::v3::session::Container> {
+    pub(super) fn container(&self) -> Option<engram_core::cloud::v3::session::Container> {
         session::device_lease::read(&self.target, self.ks().account_id, self.id)
             .unwrap()
             .1
     }
 
-    fn lease(&self) -> Option<engram_store::LeaseState> {
+    pub(super) fn lease(&self) -> Option<engram_store::LeaseState> {
         self.store()
             .get_lease_state(self.id)
             .unwrap()
@@ -155,14 +155,14 @@ impl Rig {
     }
 
     /// Everything after `run` that reached the cloud through the proxy.
-    fn requests(&self, run: impl FnOnce()) -> Vec<ProxiedRequest> {
+    pub(super) fn requests(&self, run: impl FnOnce()) -> Vec<ProxiedRequest> {
         self.proxy.take_requests();
         run();
         self.proxy.take_requests()
     }
 
     /// The next process, on the store of the last one.
-    fn restart(self) -> Self {
+    pub(super) fn restart(self) -> Self {
         self.restart_with(|_| ())
     }
 
@@ -195,7 +195,7 @@ impl Rig {
     }
 
     /// Another computer of the account.
-    fn second_computer(&self) -> Computer {
+    pub(super) fn second_computer(&self) -> Computer {
         let keys = super::fold::fold_scale_worker::second_device(&self.worker, &self.state);
         let (path, state) = ceremony_test_state();
         state
@@ -208,7 +208,7 @@ impl Rig {
 
     /// This computer's disk again, with `store` as engram's local records or
     /// without any.
-    fn copy(&self, store: Option<&std::path::Path>) -> Computer {
+    pub(super) fn copy(&self, store: Option<&std::path::Path>) -> Computer {
         let path = ceremony_test_dir();
         for entry in std::fs::read_dir(&self.path).unwrap() {
             let entry = entry.unwrap();
@@ -227,7 +227,7 @@ impl Rig {
         self.computer(path, state)
     }
 
-    fn computer(&self, path: PathBuf, state: EngramState) -> Computer {
+    pub(super) fn computer(&self, path: PathBuf, state: EngramState) -> Computer {
         state.settings.test_cloud_url(&self.proxy.url());
         let target = cloud::CloudTarget::new(self.proxy.url(), self.target.jwt.clone(), None);
         target
@@ -241,13 +241,13 @@ impl Rig {
     }
 
     /// Continue on the other computer.
-    fn switch(&mut self, other: &mut Computer) {
+    pub(super) fn switch(&mut self, other: &mut Computer) {
         std::mem::swap(&mut self.path, &mut other.path);
         std::mem::swap(&mut self.state, &mut other.state);
         std::mem::swap(&mut self.target, &mut other.target);
     }
 
-    fn snapshot(&self) -> PathBuf {
+    pub(super) fn snapshot(&self) -> PathBuf {
         let copy = self.path.join("old.db");
         rusqlite::Connection::open(self.path.join("store.db"))
             .unwrap()
@@ -267,7 +267,7 @@ impl Rig {
     }
 
     /// Admit as a module does, which repeats a call that has to wait for a lease.
-    fn admit(&self, from: usize, bytes: &[u8]) -> serde_json::Value {
+    pub(super) fn admit(&self, from: usize, bytes: &[u8]) -> serde_json::Value {
         for _ in 0..5 {
             match door_admit(&self.state, self.id, from as u64, bytes) {
                 Ok(admitted) => return admitted,
@@ -278,7 +278,7 @@ impl Rig {
         panic!("the session never became writable");
     }
 
-    fn assert_healthy(&self) {
+    pub(super) fn assert_healthy(&self) {
         let (_, reason, detail) = self.state.health_report();
         assert_eq!(detail["sessionBackupBlocked"], false, "{reason}");
     }
@@ -331,20 +331,20 @@ impl Rig {
         assert_eq!(self.sql("SELECT halted FROM v2_registers WHERE id=1"), 0);
     }
 
-    fn close(self) {
+    pub(super) fn close(self) {
         drop(self.state);
         std::fs::remove_dir_all(self.path).unwrap();
     }
 }
 
-struct Computer {
-    path: PathBuf,
-    state: EngramState,
-    target: cloud::CloudTarget,
+pub(super) struct Computer {
+    pub(super) path: PathBuf,
+    pub(super) state: EngramState,
+    pub(super) target: cloud::CloudTarget,
 }
 
 impl Computer {
-    fn close(self) {
+    pub(super) fn close(self) {
         drop(self.state);
         std::fs::remove_dir_all(self.path).unwrap();
     }

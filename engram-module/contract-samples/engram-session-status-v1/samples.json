@@ -1,0 +1,137 @@
+{
+  "another_computer": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "01010101010101010101010101010101"
+    },
+    "reply": {
+      "result": {
+        "computerName": "Studio",
+        "inUse": false,
+        "place": "another_computer",
+        "sessionRef": "01010101010101010101010101010101"
+      }
+    },
+    "when": "Another computer has it, but doesn't work on it now."
+  },
+  "another_computer_in_use": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "01010101010101010101010101010101"
+    },
+    "reply": {
+      "result": {
+        "computerName": "Studio",
+        "inUse": true,
+        "place": "another_computer",
+        "sessionRef": "01010101010101010101010101010101"
+      }
+    },
+    "when": "Another computer has it and works on it now."
+  },
+  "another_computer_without_name": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "02020202020202020202020202020202"
+    },
+    "reply": {
+      "result": {
+        "inUse": false,
+        "place": "another_computer",
+        "sessionRef": "02020202020202020202020202020202"
+      }
+    },
+    "when": "Another computer has it. The account doesn't know the computer's name."
+  },
+  "backup_off": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "01010101010101010101010101010101"
+    },
+    "reply": {
+      "result": {
+        "place": "none",
+        "sessionRef": "01010101010101010101010101010101"
+      }
+    },
+    "when": "Cloud backup is off on this computer, and it has no history of the conversation."
+  },
+  "cloud_unreachable": {
+    "error": {
+      "code": "unavailable",
+      "message": "unavailable"
+    },
+    "method": "session.status",
+    "params": {
+      "sessionRef": "01010101010101010101010101010101"
+    },
+    "when": "The cloud can't be reached. This is never an answer about the conversation; ask again later."
+  },
+  "free": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "01010101010101010101010101010101"
+    },
+    "reply": {
+      "result": {
+        "inUse": false,
+        "place": "free",
+        "sessionRef": "01010101010101010101010101010101"
+      }
+    },
+    "when": "The caller's data was restored from the computer that had it. The conversation can go on here."
+  },
+  "free_in_use": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "01010101010101010101010101010101"
+    },
+    "reply": {
+      "result": {
+        "inUse": true,
+        "place": "free",
+        "sessionRef": "01010101010101010101010101010101"
+      }
+    },
+    "when": "The caller's data was restored from the computer that has it, but that computer still works on it."
+  },
+  "moved_away": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "03030303030303030303030303030303"
+    },
+    "reply": {
+      "result": {
+        "place": "moved_away",
+        "sessionRef": "03030303030303030303030303030303"
+      }
+    },
+    "when": "The computer that had it moved it to another one."
+  },
+  "none": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "02020202020202020202020202020202"
+    },
+    "reply": {
+      "result": {
+        "place": "none",
+        "sessionRef": "02020202020202020202020202020202"
+      }
+    },
+    "when": "Neither this computer nor the account knows the conversation."
+  },
+  "this_computer": {
+    "method": "session.status",
+    "params": {
+      "sessionRef": "01010101010101010101010101010101"
+    },
+    "reply": {
+      "result": {
+        "place": "this_computer",
+        "sessionRef": "01010101010101010101010101010101"
+      }
+    },
+    "when": "This computer has the conversation."
+  }
+}

@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use subc_protocol::Principal;
 
 pub(crate) mod metrics;
+mod place;
 
 pub const SERVICE_ID: &str = "session-door";
 // Hex doubles opaque bytes in JSON. Leave room for fields and routing metadata
@@ -34,6 +35,7 @@ pub const METHODS: &[&str] = &[
     "session.digest",
     "session.checkpoint",
     "session.trim",
+    STATUS,
     DISCARD,
     CUT_SEAL,
     CUT_ABORT,
@@ -84,8 +86,9 @@ const ADMIT: &str = "session.admit";
 const COVER: &str = "session.cover";
 const READ: &str = "session.read";
 const OFFSETS: &str = "session.offsets";
+const STATUS: &str = "session.status";
 pub(crate) const OFFSETS_WATCH: &str = "session.offsets_watch";
-const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH];
+const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH, STATUS];
 
 #[cfg(test)]
 mod refusal_tables;
@@ -1632,6 +1635,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         // it answers while an upload of this session is in flight. Unlike
         // session.cover, it does not flush.
         "session.offsets" => offsets(state, session_ref, stream),
+        STATUS => place::status(state, session_ref, stream),
         "session.digest" => digest(state, session_ref, stream, params),
         "session.cover" => {
             // Local-only coverage never waits for a writer or contacts the cloud.

@@ -2824,6 +2824,12 @@ pub(crate) fn fleet_worker_fixture_with_bindings(
     Some((worker, path.parent().unwrap().into(), state, params))
 }
 
+thread_local! {
+    /// The recovery code of the account that the last Worker fixture made.
+    pub(crate) static WORKER_FIXTURE_RECOVERY_CODE: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
 fn session_worker_fixture_at(
     marker: [u8; 16],
     bindings: engram_worker_harness::HarnessBindings,
@@ -2852,6 +2858,7 @@ fn session_worker_fixture_at(
     state
         .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
         .unwrap();
+    WORKER_FIXTURE_RECOVERY_CODE.set(enrolled["recoveryCode"].as_str().unwrap().into());
     let ks = state.enrollment().unwrap();
     let target = cloud::CloudTarget::new(worker.base_url(), jwt.clone(), None);
     // Backup uploads skip bootstrap once genesis is on the Worker, so seed the

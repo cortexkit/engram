@@ -7,5 +7,6 @@ mod later_enrollment;
 mod lifecycle_clear;
 mod renewal;
 mod scheduler;
+mod session_status;
 mod wiped_elsewhere;
 mod writer;

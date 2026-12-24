@@ -8,7 +8,7 @@ use std::time::Instant;
 
 const CALLER_CAP: usize = 32;
 const MINUTES: usize = 10;
-const METHODS: [&str; 9] = [
+const METHODS: [&str; 10] = [
     super::ADMIT,
     super::OFFSETS,
     super::COVER,
@@ -17,6 +17,7 @@ const METHODS: [&str; 9] = [
     super::CHECKPOINT,
     super::TRIM,
     super::DISCARD,
+    super::STATUS,
     OFFSETS_WATCH,
 ];
 
