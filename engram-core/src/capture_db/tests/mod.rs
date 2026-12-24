@@ -1877,6 +1877,28 @@ fn one_step_snapshot_finishes_under_continuous_commits() {
     }
 }
 
+/// A full disk ends the whole backup, while an unreadable database is only left
+/// out of it. One call copies both ways, so the two must stay apart.
+#[test]
+fn no_room_for_the_copy_is_not_the_sources_fault() {
+    let source = Connection::open_in_memory().unwrap();
+    source
+        .execute_batch("CREATE TABLE t (v BLOB); INSERT INTO t VALUES (zeroblob(400000));")
+        .unwrap();
+    let tmp = tempdir("copy-without-room");
+    let mut full = Connection::open(tmp.join("copy.db")).unwrap();
+    full.execute_batch("PRAGMA max_page_count=10;").unwrap();
+    let error = copy_whole(&source, &mut full, Duration::from_secs(10)).unwrap_err();
+    assert!(matches!(error, DbCaptureError::Snapshot(_)), "{error:?}");
+
+    let damaged = tmp.join("damaged.db");
+    fs::write(&damaged, [7u8; 8192]).unwrap();
+    let error = snapshot_db(&damaged, &tmp.join("other.db"), Duration::from_secs(10)).unwrap_err();
+    assert!(matches!(error, DbCaptureError::Backup(_)), "{error:?}");
+    drop(full);
+    fs::remove_dir_all(tmp).unwrap();
+}
+
 #[test]
 fn snapshot_busy_retry_stops_at_capture_deadline() {
     let tmp = tempdir("busy-deadline");

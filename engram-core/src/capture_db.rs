@@ -665,9 +665,16 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
         .open(dest)?;
     let mut dst = Connection::open(dest)
         .map_err(|e| DbCaptureError::Snapshot(format!("open snapshot dest: {e}")))?;
+    copy_whole(&src, &mut dst, max_wall)
+}
 
-    let backup =
-        Backup::new(&src, &mut dst).map_err(|e| DbCaptureError::Backup(format!("init: {e}")))?;
+/// The one-step copy of [`snapshot_db`].
+fn copy_whole(
+    src: &Connection,
+    dst: &mut Connection,
+    max_wall: Duration,
+) -> Result<(), DbCaptureError> {
+    let backup = Backup::new(src, dst).map_err(|e| DbCaptureError::Backup(format!("init: {e}")))?;
     let deadline = std::time::Instant::now() + max_wall;
     loop {
         match backup.step(-1).map_err(|e| {
