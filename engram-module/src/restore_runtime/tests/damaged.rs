@@ -112,10 +112,8 @@ fn a_database_that_cant_be_checked_isnt_called_damaged() {
     let _ = std::fs::remove_dir_all(&f.home);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_private_restore_refuses_a_damaged_database_until_the_caller_takes_it() {
-    use std::os::unix::fs::DirBuilderExt;
     let _kdf_slot = kdf();
     for (index, sentence) in [
         (
@@ -130,10 +128,7 @@ fn a_private_restore_refuses_a_damaged_database_until_the_caller_takes_it() {
     ] {
         let f = backed_up(index);
         let target = f.home.join("private");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&target)
-            .unwrap();
+        engram_core::private_fs::create_dir(&target).unwrap();
         let mut request = f.request(&target);
         request["privateTarget"] = json!(true);
         for allow in [json!(null), json!(false)] {

@@ -1551,11 +1551,10 @@ fn paused_upload_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sample
 
 /// A module's database that was damaged when it was backed up.
 fn damaged_database_replies(runtime: &tokio::runtime::Runtime, samples: &mut Samples<'_>) {
-    use std::os::unix::fs::DirBuilderExt;
     let damaged = crate::restore_runtime::tests::damaged::backed_up("b");
     let home = damaged.home.clone();
     let private = home.join("private");
-    fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+    engram_core::private_fs::create_dir(&private).unwrap();
     let mut request = damaged.request(&home.join("restored"));
     let mut refused = damaged.request(&private);
     refused["privateTarget"] = json!(true);
