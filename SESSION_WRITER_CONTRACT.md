@@ -445,7 +445,9 @@ This is the same whether this device or another one ran the wipe.
 After any of the three, history below the local floor is gone from this computer.
 A hub or archive `cut.seal` that includes such a stream refuses
 `cut_history_lost`, unless the module had trimmed or discarded that part itself.
-Back in the same account, the first history check opens the part again.
+After an unenroll the cloud still has that part: once this computer is back in
+the same account, its first history check lowers the floor again, and reads and
+seals include the part as before. A wipe or a purge deletes it for good.
 
 Door `session.digest {sessionRef, end?}` returns
 `{end, digest, floor, midstate: {chaining, tail}}` for the daemon-attested

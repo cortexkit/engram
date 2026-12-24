@@ -5,6 +5,7 @@ use crate::test_support::*;
 use crate::*;
 use engram_worker_harness::{proxy::RecordingProxy, V2Credential, WorkerHarness};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const OLD: [u8; 16] = [0xa1; 16];
 const LATER: [u8; 16] = [0xa2; 16];
@@ -24,7 +25,11 @@ struct Computers {
 impl Computers {
     /// This computer has uploaded the conversation `OLD`: "old" and "kept".
     fn new(marker: u8) -> Option<Self> {
-        let (worker, home, state, params) = fleet_worker_fixture([marker; 16])?;
+        fleet_worker_fixture([marker; 16]).map(Self::on)
+    }
+
+    fn on(fixture: UploadRetryFixture) -> Self {
+        let (worker, home, state, params) = fixture;
         write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
         let target = cloud::CloudTarget::new(
             worker.base_url(),
@@ -52,7 +57,7 @@ impl Computers {
         computers.say(OLD, 3, b"kept");
         computers.upload(OLD).unwrap();
         assert_eq!(computers.offsets(OLD), (7, 7));
-        Some(computers)
+        computers
     }
 
     fn store(&self) -> &engram_store::EngramStore {
@@ -283,6 +288,88 @@ fn a_computer_without_a_backup_uploads_its_conversations_again_after_each_wipe_r
         .unwrap()
         .is_none());
     this.close();
+}
+
+/// The payload of a long conversation's older part is only in the cloud, so any
+/// wipe loses it. What is left is uploaded again, and that copy must not make
+/// the conversation look complete.
+#[test]
+fn a_long_conversation_is_not_sealed_after_a_wipe_here_or_elsewhere_real_worker() {
+    const LONG: [u8; 16] = [0xa3; 16];
+    const SIZE: usize = 900_000;
+    let _kdf = kdf();
+    let _serial = serial();
+    for (marker, wiped_here) in [(0xb8, true), (0xb9, false)] {
+        // A copy that starts above zero needs the cloud plane that production
+        // runs, not the harness's older default.
+        let bindings = engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        };
+        let Some(this) =
+            fleet_worker_fixture_with_bindings([marker; 16], bindings).map(Computers::on)
+        else {
+            return;
+        };
+        this.start(LONG);
+        let mut bytes = Vec::new();
+        for seed in 1..=4 {
+            let payload = vec![seed; SIZE];
+            this.store()
+                .append_session_record(
+                    LONG,
+                    "reserved:mc",
+                    Some(bytes.len() as u64),
+                    SIZE as u64,
+                    |offset| {
+                        engram_core::session_index::encode_record_frame(
+                            "reserved:mc",
+                            offset,
+                            &payload,
+                        )
+                        .map_err(|error| error.to_string())
+                    },
+                )
+                .unwrap();
+            bytes.extend(payload);
+        }
+        this.upload(LONG).unwrap();
+        let held = this.store().session_wal_held_range(LONG).unwrap();
+        assert_eq!(held, Some((4, 4)), "the older part is only in the cloud");
+
+        let wiping = if wiped_here { &this.state } else { &this.other };
+        if let Some(deadline) = this.start_wipe_on(wiping) {
+            this.finish_wipe_on(wiping, deadline);
+        }
+        this.daily_check();
+        let item = engram_core::cut::CutItem {
+            session_ref: LONG,
+            stream: "reserved:mc".into(),
+            end_offset: bytes.len() as u64,
+            digest: Sha256::digest(&bytes).into(),
+        };
+        let refusal = |archive: [u8; 16]| {
+            let mut request = cut_ops::view([0; 16], std::slice::from_ref(&item));
+            request["cutId"] = json!(hex16(&archive));
+            request["archive"] = json!({"label": {"agentId": "agent-1", "name": "Casey",
+                "computerName": "Desk", "participants": []}});
+            session_door::execute(&this.state, "reserved:entorhinal", "cut.seal", &request)
+                .unwrap_err()["error"]
+                .take()
+        };
+        if wiped_here {
+            assert_eq!(refusal([0xc1; 16]), "cut_history_lost");
+        }
+        // The rest is stored again, and the refusal stays.
+        this.tick_until(LONG, 4);
+        assert_eq!(this.offsets(LONG), (item.end_offset, item.end_offset));
+        assert_eq!(
+            refusal([0xc2; 16]),
+            "cut_history_lost",
+            "wiped here: {wiped_here}"
+        );
+        this.close();
+    }
 }
 
 #[test]

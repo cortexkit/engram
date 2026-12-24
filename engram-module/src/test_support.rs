@@ -2791,8 +2791,15 @@ pub(crate) fn session_worker_fixture_with_quota(
 /// so a full capture finds the test's modules and nothing else. Returns the
 /// data home; the daemon's own directory is `engram` inside it.
 pub(crate) fn fleet_worker_fixture(marker: [u8; 16]) -> Option<UploadRetryFixture> {
+    fleet_worker_fixture_with_bindings(marker, Default::default())
+}
+
+pub(crate) fn fleet_worker_fixture_with_bindings(
+    marker: [u8; 16],
+    bindings: engram_worker_harness::HarnessBindings,
+) -> Option<UploadRetryFixture> {
     let (worker, path, state, _target, params) =
-        session_worker_fixture_at(marker, Default::default(), 1_000_000_000, || {
+        session_worker_fixture_at(marker, bindings, 1_000_000_000, || {
             ceremony_test_dir().join("engram")
         })?;
     state.settings.test_cloud_url(&worker.base_url());

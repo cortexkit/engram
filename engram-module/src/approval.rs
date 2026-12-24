@@ -723,7 +723,9 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             } else {
                 "resume or start a wipe of"
             };
-            format!("{action} cloud backups and conversation-stream copies; clear local backup state; keep the account, enrolled devices, Fonso records and memory streams; re-upload locally held sessions")
+            // Uploads resume by themselves afterwards. The question has no room
+            // for that, because it has to name what is lost for good.
+            format!("{action} cloud backups and conversation copies; keep the account, enrolled devices, Fonso records and memory streams; long conversations can't be moved or archived afterwards")
         }
         UNENROLL_OP => {
             phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
@@ -1457,13 +1459,12 @@ mod tests {
             "operator summaries must fit the daemon's prompt: {effect}"
         );
         for named in [
-            "cloud backups and conversation-stream copies",
-            "clear local backup state",
+            "cloud backups and conversation copies",
             "keep the account",
             "enrolled devices",
             "Fonso records",
             "memory streams",
-            "re-upload locally held sessions",
+            "long conversations can't be moved or archived afterwards",
         ] {
             assert!(effect.contains(named), "{named}: {effect}");
         }
