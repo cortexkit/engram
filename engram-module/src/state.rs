@@ -68,14 +68,98 @@ impl RunKind {
 /// (three production kills with the same ~100s signature: first tick ≤30s
 /// in + three ~35s probe deadlines).
 pub(crate) struct RunGuard {
-    run_slot: Arc<std::sync::Mutex<Option<ActiveRun>>>,
+    run_slot: Arc<std::sync::Mutex<RunSlot>>,
     active_run: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// How long a person's request waits for an upload to step aside. The uploads
+/// in flight finish first; on a slow line that takes most of a minute.
+const STEP_ASIDE_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 10 } else { 60 });
+
+#[derive(Default)]
+pub(crate) struct RunSlot {
+    pub(crate) run: Option<ActiveRun>,
+    /// Requests that wait for an upload to step aside. Until they have had their
+    /// turn, nothing else may take the slot: the scheduler would otherwise start
+    /// its next backup in the moment between the two.
+    waiting: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ActiveRun {
     kind: RunKind,
     read_target: Option<([u8; 16], [u8; 16], u64)>,
+    upload: Upload,
+}
+
+/// Whether a run can give up the slot. Only an upload can: it continues later
+/// where it stopped, while reading the modules would have to start over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Upload {
+    /// Nothing is being uploaded.
+    No,
+    /// A person waits for this run's answer, so its upload doesn't step aside.
+    KeepsSlot,
+    Sending,
+    /// Somebody waits. The upload stops soon; the run ends a moment later.
+    SteppingAside,
+}
+
+/// A request's place in line for the slot.
+struct InLine<'a> {
+    run_slot: &'a std::sync::Mutex<RunSlot>,
+    counted: bool,
+}
+
+impl InLine<'_> {
+    /// Ask a running upload to step aside. `false` if there is nothing to wait
+    /// for, because the run in the slot isn't one that will.
+    fn ask(&mut self) -> bool {
+        let Ok(mut slot) = self.run_slot.lock() else {
+            return false;
+        };
+        match slot.run.as_mut() {
+            // It ended since the last look.
+            None => {}
+            Some(run) => match run.upload {
+                Upload::Sending => run.upload = Upload::SteppingAside,
+                Upload::SteppingAside => {}
+                Upload::No | Upload::KeepsSlot => return false,
+            },
+        }
+        if !self.counted {
+            slot.waiting += 1;
+            self.counted = true;
+        }
+        true
+    }
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            if let Ok(mut slot) = self.run_slot.lock() {
+                slot.waiting -= 1;
+            }
+        }
+    }
+}
+
+/// Marks the part of a run that uploads. After it, the run can no longer be
+/// asked to step aside, but a request that already asked keeps waiting for it.
+pub(crate) struct Uploading<'a>(&'a std::sync::Mutex<RunSlot>);
+
+impl Drop for Uploading<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            if let Some(run) = slot.run.as_mut() {
+                if run.upload == Upload::Sending {
+                    run.upload = Upload::No;
+                }
+            }
+        }
+    }
 }
 
 impl RunGuard {
@@ -92,17 +176,68 @@ impl RunGuard {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn check_available(state: &EngramState) -> Result<(), (String, String)> {
+        Self::check(state.run_slot.lock().unwrap().run)
+    }
+
+    /// Whether `acquire_over_upload` has a chance: the slot is free, or an
+    /// upload holds it that will step aside.
+    pub(crate) fn check_available_over_upload(state: &EngramState) -> Result<(), (String, String)> {
+        let run = state
+            .run_slot
+            .lock()
+            .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?
+            .run;
         Self::check(
-            *state
-                .run_slot
-                .lock()
-                .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?,
+            run.filter(|run| !matches!(run.upload, Upload::Sending | Upload::SteppingAside)),
         )
     }
 
     pub(crate) fn acquire(state: &EngramState, kind: RunKind) -> Result<Self, (String, String)> {
-        Self::acquire_checked(state, kind, Self::check)
+        Self::acquire_checked(state, kind, false, Self::check)
+    }
+
+    /// Take the slot for something a person asked for. A running upload is asked
+    /// to step aside, and this waits up to about a minute for it. Any other run
+    /// refuses with `busy` at once.
+    pub(crate) fn acquire_over_upload(
+        state: &EngramState,
+        kind: RunKind,
+    ) -> Result<Self, (String, String)> {
+        Self::over_upload(state, || {
+            Self::acquire_checked(state, kind, true, Self::check)
+        })
+    }
+
+    fn over_upload<E>(
+        state: &EngramState,
+        mut claim: impl FnMut() -> Result<Self, E>,
+    ) -> Result<Self, E> {
+        let deadline = std::time::Instant::now() + STEP_ASIDE_LIMIT;
+        let mut line = InLine {
+            run_slot: &state.run_slot,
+            counted: false,
+        };
+        loop {
+            let refusal = match claim() {
+                Ok(guard) => return Ok(guard),
+                Err(refusal) => refusal,
+            };
+            if std::time::Instant::now() >= deadline || !line.ask() {
+                return Err(refusal);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Keep the slot until this run ends, also while it uploads.
+    pub(crate) fn keep_slot(&self) {
+        if let Ok(mut slot) = self.run_slot.lock() {
+            if let Some(run) = slot.run.as_mut() {
+                run.upload = Upload::KeepsSlot;
+            }
+        }
     }
 
     pub(crate) fn acquire_for_deletion(
@@ -112,13 +247,15 @@ impl RunGuard {
         ranks: &[(u64, [u8; 16])],
     ) -> Result<Self, crate::backup_app::request_keys::Refusal> {
         let mut in_use = None;
-        Self::acquire_checked(state, RunKind::GarbageCollection, |slot| {
-            if let Some((a, d, rank)) = slot.and_then(|run| run.read_target) {
-                if (a, d) == (account, device) && ranks.iter().any(|entry| entry.0 == rank) {
-                    in_use = Some(rank);
+        Self::over_upload(state, || {
+            Self::acquire_checked(state, RunKind::GarbageCollection, true, |slot| {
+                if let Some((a, d, rank)) = slot.and_then(|run| run.read_target) {
+                    if (a, d) == (account, device) && ranks.iter().any(|entry| entry.0 == rank) {
+                        in_use = Some(rank);
+                    }
                 }
-            }
-            Self::check(slot)
+                Self::check(slot)
+            })
         })
         .map_err(|error| match in_use {
             Some(generation) => crate::backup_app::request_keys::Refusal {
@@ -132,9 +269,10 @@ impl RunGuard {
     fn acquire_checked(
         state: &EngramState,
         kind: RunKind,
+        waited: bool,
         check: impl FnOnce(Option<ActiveRun>) -> Result<(), (String, String)>,
     ) -> Result<Self, (String, String)> {
-        let guard = Self::claim(&state.run_slot, &state.active_run, kind, check)?;
+        let guard = Self::claim(&state.run_slot, &state.active_run, kind, waited, check)?;
         #[cfg(test)]
         if let Ok(mut acquisitions) = state.run_acquisitions.lock() {
             acquisitions.push(kind);
@@ -143,30 +281,39 @@ impl RunGuard {
     }
 
     pub(crate) fn for_sync_cleanup(
-        run_slot: &Arc<std::sync::Mutex<Option<ActiveRun>>>,
+        run_slot: &Arc<std::sync::Mutex<RunSlot>>,
         active_run: &Arc<std::sync::atomic::AtomicU8>,
     ) -> Result<Self, (String, String)> {
         Self::claim(
             run_slot,
             active_run,
             RunKind::GarbageCollection,
+            false,
             Self::check,
         )
     }
 
     fn claim(
-        run_slot: &Arc<std::sync::Mutex<Option<ActiveRun>>>,
+        run_slot: &Arc<std::sync::Mutex<RunSlot>>,
         active_run: &Arc<std::sync::atomic::AtomicU8>,
         kind: RunKind,
+        waited: bool,
         check: impl FnOnce(Option<ActiveRun>) -> Result<(), (String, String)>,
     ) -> Result<Self, (String, String)> {
         let mut slot = run_slot
             .lock()
             .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
-        check(*slot)?;
-        *slot = Some(ActiveRun {
+        check(slot.run)?;
+        if slot.waiting > 0 && !waited {
+            return Err((
+                "busy".into(),
+                "another request is waiting for a stopped upload to end".into(),
+            ));
+        }
+        slot.run = Some(ActiveRun {
             kind,
             read_target: None,
+            upload: Upload::No,
         });
         active_run.store(kind.metric_code(), std::sync::atomic::Ordering::Release);
         Ok(Self {
@@ -181,7 +328,7 @@ impl Drop for RunGuard {
     fn drop(&mut self) {
         let mut ended = None;
         if let Ok(mut slot) = self.run_slot.lock() {
-            ended = slot.take();
+            ended = slot.run.take();
             self.active_run
                 .store(0, std::sync::atomic::Ordering::Release);
         }
@@ -300,7 +447,7 @@ pub(crate) struct EngramState {
     pub(crate) connection_file_path: PathBuf,
     #[cfg(test)]
     pub(crate) repo_roots_override: std::sync::Mutex<Option<repos::RootReply>>,
-    pub(crate) run_slot: Arc<std::sync::Mutex<Option<ActiveRun>>>,
+    pub(crate) run_slot: Arc<std::sync::Mutex<RunSlot>>,
     pub(crate) active_run: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) backup_jobs: backup_app::jobs::Jobs,
     pub(crate) backup_request_keys: backup_app::request_keys::RequestKeys,
@@ -516,10 +663,30 @@ pub(crate) fn keys_can_load_later(error: &keystore::KeystoreError) -> bool {
 }
 
 impl EngramState {
+    /// From here on, the run in the slot uploads.
+    pub(crate) fn begin_upload(&self) -> Uploading<'_> {
+        if let Ok(mut slot) = self.run_slot.lock() {
+            if let Some(run) = slot.run.as_mut() {
+                if run.upload == Upload::No {
+                    run.upload = Upload::Sending;
+                }
+            }
+        }
+        Uploading(&self.run_slot)
+    }
+
+    /// Whether a person's request waits for the running upload to stop.
+    pub(crate) fn upload_must_step_aside(&self) -> bool {
+        self.run_slot.lock().is_ok_and(|slot| {
+            slot.run
+                .is_some_and(|run| run.upload == Upload::SteppingAside)
+        })
+    }
+
     /// Called by a restore, export or verify while it holds the run slot, once
     /// it knows the generation it is about to read.
     pub(crate) fn note_generation_read(&self, account: [u8; 16], device: [u8; 16], rank: u64) {
-        if let Some(run) = self.run_slot.lock().unwrap().as_mut() {
+        if let Some(run) = self.run_slot.lock().unwrap().run.as_mut() {
             if matches!(run.kind, RunKind::Restore | RunKind::Verify) {
                 run.read_target = Some((account, device, rank));
             }

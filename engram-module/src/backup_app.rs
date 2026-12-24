@@ -52,6 +52,10 @@ fn not_enrolled() -> Refusal {
 }
 
 pub(crate) const NO_CLOUD_CODE: &str = "publish_cloud_not_configured";
+/// An upload that stopped to make way for a person's request.
+pub(crate) const STEPPED_ASIDE_CODE: &str = "upload_stepped_aside";
+pub(crate) const STEPPED_ASIDE_SENTENCE: &str =
+    "The upload paused for something you asked for. It continues by itself.";
 pub(crate) const NO_CLOUD_SENTENCE: &str = "This computer isn't set up for cloud backup.";
 
 /// Why nothing uploads while the network is metered and the setting that would

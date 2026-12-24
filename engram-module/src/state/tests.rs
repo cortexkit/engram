@@ -531,6 +531,76 @@ fn lifecycle_ops_and_a_manual_verify_refuse_while_another_run_holds_the_guard() 
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// Between the end of a stopped upload and the request's turn, the scheduler
+/// must not start the next backup.
+#[test]
+fn a_waiting_request_gets_the_slot_before_anything_else() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, _) = enrolled_local_state();
+    let state = Arc::new(state);
+    let upload = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    let uploading = state.begin_upload();
+    assert!(!state.upload_must_step_aside(), "nobody has asked");
+    let waiting = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || RunGuard::acquire_over_upload(&state, RunKind::Restore))
+    };
+    while !state.upload_must_step_aside() {
+        assert!(!waiting.is_finished(), "the request didn't ask");
+        std::thread::yield_now();
+    }
+    // The run still has its result to save after the upload stopped.
+    drop(uploading);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        !waiting.is_finished(),
+        "the request waits for the whole run"
+    );
+    drop(upload);
+    for _ in 0..1_000 {
+        assert_eq!(
+            RunGuard::acquire(&state, RunKind::Backup).err().unwrap().0,
+            "busy"
+        );
+    }
+    drop(waiting.join().unwrap().unwrap());
+    drop(RunGuard::acquire(&state, RunKind::Backup).unwrap());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Reading the modules would have to start over, a project backup answers a
+/// person who waits for it, and one request doesn't push another one aside.
+#[test]
+fn everything_but_an_upload_answers_busy_at_once() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, _) = enrolled_local_state();
+    let refused_at_once = |state: &EngramState| {
+        let asked = std::time::Instant::now();
+        let refusal = RunGuard::acquire_over_upload(state, RunKind::Restore);
+        assert_eq!(refusal.err().unwrap().0, "busy");
+        assert!(asked.elapsed() < std::time::Duration::from_secs(2));
+        assert!(RunGuard::check_available_over_upload(state).is_err());
+        assert!(!state.upload_must_step_aside());
+    };
+    let reading = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    refused_at_once(&state);
+    drop(state.begin_upload());
+    refused_at_once(&state);
+    drop(reading);
+    let project = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    project.keep_slot();
+    let uploading = state.begin_upload();
+    refused_at_once(&state);
+    drop(uploading);
+    drop(project);
+    let restore = RunGuard::acquire_over_upload(&state, RunKind::Restore).unwrap();
+    refused_at_once(&state);
+    drop(restore);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// The allocator is asked to give memory back exactly once per run, whatever
 /// the outcome, and not by a caller that never ran.
 #[test]

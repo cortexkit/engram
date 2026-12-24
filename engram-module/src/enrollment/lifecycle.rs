@@ -266,7 +266,7 @@ impl EngramState {
         }
         // Held for the whole sweep: a publish in flight would keep uploading
         // objects into the account the sweep is deleting.
-        let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
+        let _guard = RunGuard::acquire_over_upload(self, RunKind::Lifecycle)?;
         let store = self
             .store
             .as_ref()
@@ -494,7 +494,7 @@ impl EngramState {
             return Ok(unenrolled_reply(&marker.account_id));
         }
 
-        let _run_guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let _run_guard = RunGuard::acquire_over_upload(self, RunKind::Backup)?;
         let store = self
             .store
             .as_ref()

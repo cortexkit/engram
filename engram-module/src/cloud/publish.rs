@@ -41,6 +41,8 @@ pub(crate) struct PublishArgs<'a> {
     /// Fetch and verify a new control head, returning none if the staged
     /// publication can no longer use the current backup key.
     pub refresh_control_head: Option<&'a RefreshPublishControlHead<'a>>,
+    /// Whether the upload must stop to make way for a person's request.
+    pub step_aside: Option<&'a dyn Fn() -> bool>,
 }
 
 /// Publish on the module's blocking pool.
@@ -384,7 +386,11 @@ impl CloudTarget {
             Reply::Claimed { .. } => Err(CloudError::Http("claim receipt count differs".into())),
             _ => Err(CloudError::Http("invalid claim reply".into())),
         };
+        let step_aside = || p.step_aside.is_some_and(|asked| asked());
         for (seq, batch) in claims.chunks(V3_PUBLISH_CLAIM_CAP).enumerate() {
+            if step_aside() {
+                return Err(CloudError::SteppedAside);
+            }
             let seq = seq as u64;
             let ask_claims = |known_claims: bool| {
                 let reply = post_as(
@@ -501,10 +507,13 @@ impl CloudTarget {
                         }
                         Ok(())
                     },
-                    || timer.due(),
+                    || timer.due() || step_aside(),
                 )?;
                 if sent == Sent::Everything {
                     break;
+                }
+                if step_aside() {
+                    return Err(CloudError::SteppedAside);
                 }
                 if timer.answered(&extend(&reservation)) {
                     if let Some(progress) = p.progress {

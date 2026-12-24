@@ -208,8 +208,10 @@ impl Jobs {
         kind: BackupJobKind,
         params: Value,
     ) -> Answer {
+        // Before the lock: this can wait for an upload to step aside, and the
+        // status of a job must stay readable meanwhile.
+        let guard = RunGuard::acquire_over_upload(state, RunKind::Restore);
         let active = state.backup_jobs.active.lock().unwrap();
-        let guard = RunGuard::acquire(state, RunKind::Restore);
         if let Err(refusal) = Self::check_idle(
             &active,
             &scope,
@@ -399,7 +401,7 @@ fn prepare(
     }
     let summary = approval::prepare(state, method, params)?;
     let active = state.backup_jobs.active.lock().unwrap();
-    Jobs::check_idle(&active, scope, RunGuard::check_available(state))?;
+    Jobs::check_idle(&active, scope, RunGuard::check_available_over_upload(state))?;
     Ok(summary)
 }
 

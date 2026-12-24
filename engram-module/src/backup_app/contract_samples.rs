@@ -1371,6 +1371,33 @@ async fn left_out_replies(route: &mut Route, samples: &mut Samples<'_>, account:
         .await;
     assert_eq!(reply["result"]["code"], code, "{reply}");
     assert_eq!(reply["result"]["sentence"], sentence);
+    let at = super::now_ms();
+    super::history::record(
+        store,
+        account,
+        engram_store::BackupRun {
+            started_at_ms: at,
+            ended_at_ms: at,
+            trigger: engram_store::BackupRunTrigger::Capture(
+                engram_store::GenerationTrigger::Scheduled,
+            ),
+            outcome: engram_store::BackupRunOutcome::Staged,
+            generation: Some(3),
+            bytes_uploaded: 4_194_304,
+            objects_uploaded: 7,
+            code: Some(super::STEPPED_ASIDE_CODE.into()),
+            reason: Some(super::STEPPED_ASIDE_SENTENCE.into()),
+        },
+    );
+    route
+        .call(
+            samples,
+            "history-upload-stepped-aside",
+            "backup.history",
+            json!({"limit":1}),
+            None,
+        )
+        .await;
     super::history::record_skip(store, account, code, crate::capture::space::SKIP_REASON);
     route
         .call(

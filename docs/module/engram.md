@@ -100,6 +100,8 @@ Run `ck health engram --verbose`. Its summary is one line, such as "Backed up 3 
 
 Choose a backup, or use the newest uploaded one, and choose what to restore. A trial run prepares the restore without changing anything and needs no confirmation. A real restore needs the person at the computer to confirm.
 
+You can restore while a backup is uploading. The upload pauses, which can take up to a minute, and goes on by itself afterwards. While a backup is still reading your data, the restore answers that another run is active; try again when the upload has started.
+
 Restoring or exporting an uploaded backup needs an internet connection, because this computer doesn't keep a full copy of the uploaded data.
 
 When a restore replaces files, it keeps the originals for seven days unless you ask it not to.

@@ -1615,6 +1615,9 @@ pub enum CloudError {
     /// The staged manifest file does not exist.
     StagingRootMissing,
     StagingRootInvalid(String),
+    /// The upload stopped to make way for a person's request. Everything the
+    /// cloud confirmed has its receipt, and the next attempt goes on from there.
+    SteppedAside,
     /// A publish operation was refused for a known reason; the module uses this
     /// classification to refresh a reservation, re-plan stale object IDs, or stop.
     PublishRefusal(PublishRefusal),
@@ -3126,6 +3129,7 @@ mod tests {
             test_stop_after_first_upload: false,
             progress: None,
             refresh_control_head: None,
+            step_aside: None,
         };
         // 65,535 payload objects plus the root pass admission and reach the
         // intentionally absent manifest; no credentials or network are needed.

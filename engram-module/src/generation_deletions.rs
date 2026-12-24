@@ -3,7 +3,7 @@ use std::sync::{atomic::AtomicU8, Arc, Mutex};
 use engram_core::control::{record_hash, ControlRecord, LifecycleAct, RecordBody};
 use engram_store::{EngramStore, GenerationRow};
 
-use crate::{cloud::CloudTarget, keystore::Keystore, ActiveRun, EngramState, RunGuard};
+use crate::{cloud::CloudTarget, keystore::Keystore, EngramState, RunGuard, RunSlot};
 
 type Id = [u8; 16];
 type ReadError = (String, String);
@@ -219,7 +219,7 @@ impl EngramState {
 pub(crate) struct SyncCleanup {
     store: EngramStore,
     keystore: crate::keystore::KeystoreFile,
-    run_slot: Arc<Mutex<Option<ActiveRun>>>,
+    run_slot: Arc<Mutex<RunSlot>>,
     active_run: Arc<AtomicU8>,
 }
 

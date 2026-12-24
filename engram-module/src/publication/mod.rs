@@ -229,7 +229,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        let _guard = RunGuard::acquire_over_upload(self, RunKind::Restore)?;
         self.export_generation_inner(params, None)
     }
 
@@ -524,14 +524,20 @@ impl EngramState {
                 "publish_cloud_not_configured".into(),
                 "this computer is not set up for cloud backup".into(),
             ))?,
-            Err((code, detail)) if code == backup_app::credit::PAUSED => {
-                return Ok(json!({
+            Err((code, detail))
+                if code == backup_app::credit::PAUSED || code == backup_app::STEPPED_ASIDE_CODE =>
+            {
+                let mut reply = json!({
                     "generation": generation.device_seq,
                     "commitHash": hex32(&generation.commit_hash),
                     "published": false,
                     "cloud": null,
                     "detail": detail,
-                }))
+                });
+                if code == backup_app::STEPPED_ASIDE_CODE {
+                    reply["uploadSteppedAside"] = json!(true);
+                }
+                return Ok(reply);
             }
             Err(error) => return Err(publish_phase_error(error)),
         };
@@ -991,6 +997,7 @@ impl EngramState {
         // Keep local staged rows until reading the cloud head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
         // plans only after that confirmation.
+        let uploading = self.begin_upload();
         let result = loop {
             let expire_initial_reservation = cfg!(debug_assertions)
                 && params["testExpireFirstReservation"].as_bool() == Some(true)
@@ -1050,8 +1057,16 @@ impl EngramState {
                     progress: Some(&|event| self.record_publish_progress(event)),
                     activity: Some(&self.backup_activity),
                     refresh_control_head: Some(&refresh_control_head),
+                    step_aside: Some(&|| self.upload_must_step_aside()),
                 },
             );
+            if matches!(result, Err(cloud::CloudError::SteppedAside)) {
+                tracing::info!("an upload stopped to make way for a request; it continues later");
+                return Err((
+                    backup_app::STEPPED_ASIDE_CODE.into(),
+                    backup_app::STEPPED_ASIDE_SENTENCE.into(),
+                ));
+            }
             if let Some(detail) = result.as_ref().err().and_then(cloud::credit_refusal) {
                 return Err((backup_app::credit::PAUSED.into(), detail.sentence()));
             }
@@ -1105,6 +1120,7 @@ impl EngramState {
             }
             break result;
         };
+        drop(uploading);
 
         if matches!(result, Err(cloud::CloudError::StagingRootMissing)) {
             return self.recover_unusable_staging(

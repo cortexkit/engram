@@ -5,6 +5,16 @@ use crate::*;
 
 const HOUR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+fn waiting(state: &EngramState) -> Vec<(u64, u32)> {
+    let store = state.store.as_ref().unwrap();
+    store
+        .list_unpublished_generations()
+        .unwrap()
+        .iter()
+        .map(|row| (row.device_seq, row.key_epoch))
+        .collect()
+}
+
 /// Run the scheduler as the daemon does, on virtual time.
 fn schedule(state: &Arc<EngramState>, params: &serde_json::Value, time: std::time::Duration) {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -58,15 +68,6 @@ fn three_waiting_backups_with_a_retired_key_let_a_new_backup_through() {
     let (_, detail, _) = state.health_report();
     assert!(!detail.contains("await upload"), "{detail}");
     schedule(&state, &params, HOUR);
-    let waiting = |state: &EngramState| {
-        let store = state.store.as_ref().unwrap();
-        store
-            .list_unpublished_generations()
-            .unwrap()
-            .iter()
-            .map(|row| (row.device_seq, row.key_epoch))
-            .collect::<Vec<_>>()
-    };
     // Nothing is deleted before the new backup is safe in the cloud, and a
     // waiting backup that can upload holds back the next one as before.
     assert_eq!(waiting(&state), [(1, 0), (2, 0), (3, 0), (4, 1)]);
@@ -75,6 +76,33 @@ fn three_waiting_backups_with_a_retired_key_let_a_new_backup_through() {
         detail.contains("Capture halted while 4 backups await upload"),
         "{detail}"
     );
+    f.state = Arc::into_inner(state).expect("the scheduler has stopped");
+    f.finish();
+}
+
+/// Removing a computer stops an upload, and the cloud no longer takes that
+/// backup. It is made again right away, not when the next one would be due.
+#[test]
+fn a_backup_that_waits_under_a_retired_key_is_made_again_at_once() {
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    let (source, descriptor) = backup_test_source(&f.path);
+    let params = json!({
+        "workerUrl": f.cloud.url,
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "captureOnly": true,
+    });
+    f.state.backup_run_management(&params).unwrap();
+    with_test_reply(super::VAULT_RECOVERY_KEY, || f.revoke()).unwrap();
+    count_generations_as_full(&f.state);
+    let state = Arc::new(f.state);
+    schedule(&state, &params, HOUR / 4);
+    assert_eq!(waiting(&state)[..2], [(1, 0), (2, 1)]);
+    count_generations_as_full(&state);
+    let made = waiting(&state).len();
+    schedule(&state, &params, HOUR);
+    assert_eq!(waiting(&state).len(), made, "and only once");
     f.state = Arc::into_inner(state).expect("the scheduler has stopped");
     f.finish();
 }

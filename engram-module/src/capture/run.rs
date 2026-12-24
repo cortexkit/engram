@@ -116,6 +116,10 @@ impl EngramState {
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
         let guard = RunGuard::acquire(self, RunKind::Backup)?;
+        if project.is_some() {
+            // Its answer is the finished upload, and a person waits for it.
+            guard.keep_slot();
+        }
         let scope = self.store.as_ref().zip(
             self.enrollment_checked()
                 .ok()
@@ -2191,10 +2195,15 @@ impl EngramState {
         // attempt's outcome for its whole duration.
         note_capture_phase(store, "publishing");
         let mut credit_pause = None;
+        let mut stepped_aside = false;
         let cloud_result = match self.publish_generation(params, &generation) {
             Ok(result) => result,
             Err((code, sentence)) if code == crate::backup_app::credit::PAUSED => {
                 credit_pause = Some(sentence);
+                None
+            }
+            Err((code, _)) if code == crate::backup_app::STEPPED_ASIDE_CODE => {
+                stepped_aside = true;
                 None
             }
             Err((code, _))
@@ -2369,7 +2378,7 @@ impl EngramState {
             })
             .collect::<Vec<_>>();
 
-        Ok(json!({
+        let mut reply = json!({
             "generation": seq,
             "commitHash": hex32(&commit_hash),
             "entries": entry_count,
@@ -2387,6 +2396,8 @@ impl EngramState {
             "filetree": filetree,
             "detail": if let Some(sentence) = &credit_pause {
                 sentence.as_str()
+            } else if stepped_aside {
+                crate::backup_app::STEPPED_ASIDE_SENTENCE
             } else if published {
                 "captured, committed, and published to the cloud plane"
             } else if params["captureOnly"].as_bool() == Some(true) {
@@ -2396,7 +2407,11 @@ impl EngramState {
             } else {
                 "captured + committed locally; run backup.publish after configuring cloud credentials"
             },
-        }))
+        });
+        if stepped_aside {
+            reply["uploadSteppedAside"] = json!(true);
+        }
+        Ok(reply)
     }
 }
 

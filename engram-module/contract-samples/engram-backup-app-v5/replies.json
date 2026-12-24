@@ -478,6 +478,28 @@
         }
       }
     },
+    "history-upload-stepped-aside": {
+      "frame": "response",
+      "method": "backup.history",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "bytesUploaded": 4194304,
+              "code": "upload_stepped_aside",
+              "endedAt": 1800000001000,
+              "generation": 3,
+              "objectsUploaded": 7,
+              "outcome": "staged",
+              "reason": "The upload paused for something you asked for. It continues by itself.",
+              "startedAt": 1800000000000,
+              "trigger": "scheduled"
+            }
+          ],
+          "nextCursor": "<opaque-cursor>"
+        }
+      }
+    },
     "job-watch-end": {
       "frame": "stream_end",
       "method": "job.watch",

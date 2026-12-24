@@ -261,7 +261,7 @@ pub(crate) async fn bring(
                 "only preview accepts a list selector",
             ));
         }
-        RunGuard::check_available(state).map_err(bring_error)?;
+        RunGuard::check_available_over_upload(state).map_err(bring_error)?;
         preflight(state, &request)?;
         let summary = approval::project_files_summary(&request, &params, peer.as_deref())?;
         Ok((key, scope, params, Ok((request, summary))))
@@ -286,7 +286,7 @@ pub(crate) async fn bring(
             reply
         })?;
     blocking(state, move |state| {
-        let _guard = RunGuard::acquire(state, RunKind::Restore).map_err(bring_error)?;
+        let _guard = RunGuard::acquire_over_upload(state, RunKind::Restore).map_err(bring_error)?;
         let Transfer {
             report,
             record,

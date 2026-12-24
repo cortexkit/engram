@@ -550,7 +550,8 @@ impl EngramState {
             ));
         }
         // Capture and publish must not keep using an epoch while a revoke retires it.
-        let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
+        // A backup whose upload steps aside for this is made again under the new key.
+        let _guard = RunGuard::acquire_over_upload(self, RunKind::Lifecycle)?;
         use crate::approval::RevokePlan;
         let mut plan = crate::approval::prepare_revoke(self, params)?;
         let check_plan = |plan: &RevokePlan| {

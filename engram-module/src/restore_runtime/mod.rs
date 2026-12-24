@@ -287,7 +287,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        let _guard = RunGuard::acquire_over_upload(self, RunKind::Restore)?;
         self.restore_run_inner(params, None)
     }
 

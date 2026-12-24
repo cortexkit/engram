@@ -80,6 +80,25 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Unix seconds of the newest full backup that is of use to an account whose
+    /// backup key is at `key_epoch` (0 = never). A backup that still waits under
+    /// an older key can never upload, so it doesn't count as made.
+    pub fn latest_usable_full_capture_unix(&self, key_epoch: u32) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT created_at FROM generations
+                     WHERE full_backup=1 AND (published=1 OR key_epoch>=?1)
+                     ORDER BY device_seq DESC LIMIT 1",
+                    [key_epoch],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+            })
+            .map(|unix| unix.unwrap_or(0).max(0) as u64)
+            .map_err(Into::into)
+    }
+
     /// Record a completed full generation when its capture trigger is unknown.
     #[allow(clippy::too_many_arguments)]
     pub fn record_generation_full(

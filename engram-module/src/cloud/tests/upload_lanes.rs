@@ -505,6 +505,7 @@ impl Publication {
                 progress: None,
                 activity: None,
                 refresh_control_head: newest_record,
+                step_aside: None,
             },
         );
         TEST_UPLOAD_POLICY.set(None);

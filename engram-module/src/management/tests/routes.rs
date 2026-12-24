@@ -355,7 +355,7 @@ async fn a_panicking_management_op_still_answers_its_caller() {
         body.message
     );
     assert!(
-        state.run_slot.lock().unwrap().is_none(),
+        state.run_slot.lock().unwrap().run.is_none(),
         "the panic unwound through the run guard and released it"
     );
     let _ = std::fs::remove_dir_all(path);

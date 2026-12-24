@@ -103,6 +103,7 @@ fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
                     progress: Some(sink),
                     activity: None,
                     refresh_control_head: None,
+                    step_aside: None,
                 },
             )
         });
@@ -250,6 +251,7 @@ fn v3_already_landed_head_ignores_expired_local_authority() {
             progress: None,
             activity: None,
             refresh_control_head: None,
+            step_aside: None,
         },
     )
     .unwrap();

@@ -58,7 +58,7 @@ pub(crate) fn handle(
     // Held for the whole op: a capture or publish running beside it would
     // upload into the plane being wiped, or record local state the local
     // wipe then deletes.
-    let _guard = RunGuard::acquire(state, RunKind::Lifecycle)?;
+    let _guard = RunGuard::acquire_over_upload(state, RunKind::Lifecycle)?;
     let store = state
         .store
         .as_ref()

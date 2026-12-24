@@ -1157,6 +1157,18 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   completion result. Only one job may hold the shared run slot. A competing
   job start refuses `busy` with the active `detail.jobId` when applicable;
   a synchronous run can cause the same guard refusal without a job id.
+- **An upload makes way.** `restore.run`, `restore.start`, both exports,
+  bringing project files, deleting restore points, `engram.revoke`,
+  `engram.unenroll`, `engram.purge` and a backup wipe don't have to wait for the
+  end of an upload. The upload finishes the objects in flight and stops, which
+  can delay the reply by up to a minute; after that the request refuses `busy`.
+  Any other run refuses `busy` at once: a backup that is still reading the
+  modules, a `backup.project_run`, and another of these requests. The stopped
+  upload continues on the scheduler's next look without sending a confirmed
+  object again. Its run is no failure: `backup.run` and `backup.publish` reply
+  `published:false` with `uploadSteppedAside:true`, and the history has a
+  `staged` row with the code `upload_stepped_aside`. After `engram.revoke` the
+  stopped backup can't continue under the old key, so a new one is made instead.
 - **`restore.status {jobId}`** and **`export.status {jobId}`** return `phase`,
   `startedAt`, `bytesDone`, and `objectsDone`. Known totals are `bytesTotal`
   and `objectsTotal`; `etaSeconds` is optional. Totals refer to unique planned

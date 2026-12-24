@@ -1934,7 +1934,9 @@ impl EngramState {
     ) {
         match result {
             Err((code, _))
-                if code == backup_app::credit::PAUSED || code == backup_app::credit::REFUSAL => {}
+                if code == backup_app::credit::PAUSED
+                    || code == backup_app::credit::REFUSAL
+                    || code == backup_app::STEPPED_ASIDE_CODE => {}
             Err((code, _)) if code == crate::publication::recovery::STAGED_GENERATION_RETIRED => {
                 let was_failing = self.health_cache.read().is_ok_and(|snap| {
                     snap.last_publish_failure

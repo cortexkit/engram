@@ -174,6 +174,12 @@ pub(crate) fn completed(
         Ok(reply) if reply["published"] == true => {
             (trigger, BackupRunOutcome::Published, None, None)
         }
+        Ok(reply) if reply["uploadSteppedAside"] == true => (
+            trigger,
+            BackupRunOutcome::Staged,
+            Some(super::STEPPED_ASIDE_CODE.into()),
+            Some(super::STEPPED_ASIDE_SENTENCE.into()),
+        ),
         Ok(_) => {
             let (code, reason) = if params["captureOnly"] == true {
                 (

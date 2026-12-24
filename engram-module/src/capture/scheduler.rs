@@ -708,6 +708,13 @@ pub(crate) fn staged_backlog_count(state: &EngramState) -> Option<u64> {
     }
 }
 
+/// The epoch new backups are sealed under. `None` while this computer doesn't
+/// hold that key: a new backup would then be no better than a waiting one.
+fn current_key_epoch(ks: &keystore::Keystore) -> Option<u32> {
+    ks.verified_key_epoch
+        .filter(|_| ks.require_current_bmks().is_ok())
+}
+
 /// Whether so many backups wait to upload that no new one is made.
 ///
 /// Waiting backups that are all sealed under a key the account has retired since
@@ -722,11 +729,7 @@ pub(crate) fn backlog_holds_captures(
     if waiting < BACKPRESSURE_CAPTURE_LIMIT {
         return Ok(false);
     }
-    // Without the current key a new backup couldn't be sealed either.
-    let Some(epoch) = ks
-        .filter(|ks| ks.require_current_bmks().is_ok())
-        .and_then(|ks| ks.verified_key_epoch)
-    else {
+    let Some(epoch) = ks.and_then(current_key_epoch) else {
         return Ok(true);
     };
     Ok(store
@@ -874,22 +877,27 @@ pub(crate) async fn scheduler_loop_with_params(
                 // An unreadable capture time reads as "never captured", which
                 // makes a capture due. That errs toward attempting a backup,
                 // and the capture's own store writes then fail loudly.
-                let last_full_unix = match state
-                    .store
-                    .as_ref()
-                    .map(|store| store.latest_full_capture_unix())
-                {
-                    Some(Ok(unix)) => unix,
-                    Some(Err(error)) => {
-                        tracing::warn!(
-                            error = %error,
-                            "could not read when the last full backup was made; a backup is \
-                            treated as due"
-                        );
-                        0
-                    }
-                    None => 0,
-                };
+                let last_full_unix =
+                    match state
+                        .store
+                        .as_ref()
+                        .map(|store| match current_key_epoch(&ks) {
+                            // A backup that waits under a retired key is made again
+                            // now, not a day after it was made for nothing.
+                            Some(epoch) => store.latest_usable_full_capture_unix(epoch),
+                            None => store.latest_full_capture_unix(),
+                        }) {
+                        Some(Ok(unix)) => unix,
+                        Some(Err(error)) => {
+                            tracing::warn!(
+                                error = %error,
+                                "could not read when the last full backup was made; a backup is \
+                                treated as due"
+                            );
+                            0
+                        }
+                        None => 0,
+                    };
                 let now_unix = now_ms / 1000;
                 // A config that does not parse leaves metered uploads off,
                 // the conservative default; the parse error is logged so the
