@@ -36,8 +36,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal
+      # The same fixed version as the tests use (.github/actions/setup-ci).
+      - name: Install Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
 
       - name: Test the release scripts
         run: python3 -m unittest scripts/test_release.py scripts/test_check_windows_imports.py -v
@@ -48,7 +49,7 @@ jobs:
         run: |
           revision=$(git rev-parse HEAD)
           [[ "$revision" == "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ]]
-          version=$(RUSTUP_TOOLCHAIN=stable bash scripts/release/crate-version.sh)
+          version=$(RUSTUP_TOOLCHAIN=1.100.1 bash scripts/release/crate-version.sh)
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the ck-engram crate version $version"
             exit 1
@@ -126,7 +127,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
       RUST_TARGET: ${{ matrix.host }}
       RELEASE_DIR: target/${{ matrix.host }}/release
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.host }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.host }}
     defaults:
       run:
         shell: bash

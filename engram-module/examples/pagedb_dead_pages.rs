@@ -835,7 +835,7 @@ fn print_report(diagnostic: &Diagnostic, now_ms: u64, retention_days: &[u64], re
 }
 
 fn rate(value: f64, days: f64) -> Option<f64> {
-    (days > 0.0).then(|| value / days)
+    (days > 0.0).then_some(value / days)
 }
 
 fn number(value: Option<f64>) -> String {

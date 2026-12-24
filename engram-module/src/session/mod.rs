@@ -39,6 +39,60 @@ pub(crate) fn content_nonce(domain: &[u8], identity: &[u8], plaintext: &[u8]) ->
     hash.finalize().as_bytes()[..24].try_into().unwrap()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriterDeferral {
+    LeaseNotActive(engram_store::LeaseState),
+    PublicationBlocked(engram_store::LeasePubOk),
+}
+
+impl WriterDeferral {
+    pub(crate) fn for_row(row: &engram_store::LeaseRow) -> Option<Self> {
+        if row.state != engram_store::LeaseState::Active {
+            Some(Self::LeaseNotActive(row.state))
+        } else if row.pub_ok != engram_store::LeasePubOk::Ok {
+            Some(Self::PublicationBlocked(row.pub_ok))
+        } else {
+            None
+        }
+    }
+    pub(crate) fn json(self) -> serde_json::Value {
+        match self {
+            Self::LeaseNotActive(state) => {
+                serde_json::json!({"deferred": "lease_not_active", "leaseState": state.as_str()})
+            }
+            Self::PublicationBlocked(value) => {
+                serde_json::json!({"deferred": "publication_blocked", "pubOk": value.as_str()})
+            }
+        }
+    }
+}
+
+pub(crate) enum WriterOutcome {
+    Uploaded(usize),
+    Deferred(WriterDeferral),
+}
+
+impl WriterOutcome {
+    pub(crate) fn json(self) -> serde_json::Value {
+        match self {
+            Self::Uploaded(count) => serde_json::json!({"uploaded": count}),
+            Self::Deferred(reason) => reason.json(),
+        }
+    }
+    pub(crate) fn require_upload(self) -> Result<(), (String, String)> {
+        match self {
+            Self::Uploaded(_) => Ok(()),
+            Self::Deferred(reason) => {
+                let detail = reason.json();
+                Err((
+                    detail["deferred"].as_str().unwrap().into(),
+                    detail.to_string(),
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod nonce_tests {
     #[test]
@@ -104,60 +158,6 @@ mod nonce_tests {
                 wire,
                 envelope::seal(&[4; 32], &context, &second, b"other bytes").unwrap()
             );
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriterDeferral {
-    LeaseNotActive(engram_store::LeaseState),
-    PublicationBlocked(engram_store::LeasePubOk),
-}
-
-impl WriterDeferral {
-    pub(crate) fn for_row(row: &engram_store::LeaseRow) -> Option<Self> {
-        if row.state != engram_store::LeaseState::Active {
-            Some(Self::LeaseNotActive(row.state))
-        } else if row.pub_ok != engram_store::LeasePubOk::Ok {
-            Some(Self::PublicationBlocked(row.pub_ok))
-        } else {
-            None
-        }
-    }
-    pub(crate) fn json(self) -> serde_json::Value {
-        match self {
-            Self::LeaseNotActive(state) => {
-                serde_json::json!({"deferred": "lease_not_active", "leaseState": state.as_str()})
-            }
-            Self::PublicationBlocked(value) => {
-                serde_json::json!({"deferred": "publication_blocked", "pubOk": value.as_str()})
-            }
-        }
-    }
-}
-
-pub(crate) enum WriterOutcome {
-    Uploaded(usize),
-    Deferred(WriterDeferral),
-}
-
-impl WriterOutcome {
-    pub(crate) fn json(self) -> serde_json::Value {
-        match self {
-            Self::Uploaded(count) => serde_json::json!({"uploaded": count}),
-            Self::Deferred(reason) => reason.json(),
-        }
-    }
-    pub(crate) fn require_upload(self) -> Result<(), (String, String)> {
-        match self {
-            Self::Uploaded(_) => Ok(()),
-            Self::Deferred(reason) => {
-                let detail = reason.json();
-                Err((
-                    detail["deferred"].as_str().unwrap().into(),
-                    detail.to_string(),
-                ))
-            }
         }
     }
 }
