@@ -262,6 +262,23 @@
         }
       }
     },
+    "failed_old_backup_cleanup": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "sentence": "Backup is off on this computer.",
+          "setup": {
+            "cleanupUntilMs": 1798100000000,
+            "quotaBytes": 50000000000,
+            "reason": "old_backup_cleanup",
+            "requestKey": "example-setup",
+            "state": "failed"
+          },
+          "state": "off"
+        }
+      }
+    },
     "failed_update_required": {
       "frame": "response",
       "method": "backup.overview",

@@ -303,7 +303,7 @@ async fn finish(state: &Arc<EngramState>, mut outcome: flow::Outcome) {
             outcome
                 .pending
                 .as_ref()
-                .map(|pending| (pending.request_key.clone(), pending.quota_bytes))
+                .map(|pending| (pending.request_key.as_str().into(), pending.quota_bytes))
         });
     if let Some((key, quota)) = key_quota {
         loop {

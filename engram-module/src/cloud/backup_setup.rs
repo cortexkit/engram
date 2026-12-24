@@ -15,6 +15,10 @@ pub(crate) enum WriteVerdict {
     AccountInactive,
     TryAgain,
     RecoveryCopyMissing,
+    /// The account still removes the backup that a purge deleted.
+    OldBackupCleanup {
+        until_ms: Option<u64>,
+    },
     Internal,
     Refused,
 }
@@ -137,10 +141,22 @@ fn setup_write(
         Err(AttemptError::Transport(_)) => return WriteVerdict::Unanswered,
         Err(_) => return WriteVerdict::Refused,
     };
+    let refusal = CloudError::Rejected(reply.status, reply.error_text());
+    if let Some(cleanup) = old_backup_cleanup(&refusal) {
+        return cleanup;
+    }
     let code = super::typed_refusal_code(&reply.error_text());
     classify(reply.status, code.as_deref(), exists, || {
         is_success(&reply.body)
     })
+}
+
+fn old_backup_cleanup(refusal: &CloudError) -> Option<WriteVerdict> {
+    refusal
+        .is_purge_followup_pending()
+        .then(|| WriteVerdict::OldBackupCleanup {
+            until_ms: refusal.purge_cleanup_until_ms(),
+        })
 }
 
 fn classify(
@@ -170,6 +186,25 @@ fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_after_a_purge_keeps_the_time_it_ends() {
+        let refused =
+            |status, body: &str| old_backup_cleanup(&CloudError::Rejected(status, body.into()));
+        for (body, until_ms) in [
+            (
+                r#"{"code":"purge_followup_pending","cleanupUntilMs":1704110700000}"#,
+                Some(1_704_110_700_000),
+            ),
+            (r#"{"code":"purge_followup_pending"}"#, None),
+        ] {
+            assert_eq!(
+                refused(409, body),
+                Some(WriteVerdict::OldBackupCleanup { until_ms })
+            );
+        }
+        assert_eq!(refused(409, r#"{"code":"genesis_exists"}"#), None);
+    }
 
     #[test]
     fn backup_enable_worker_refusals_keep_their_meaning() {

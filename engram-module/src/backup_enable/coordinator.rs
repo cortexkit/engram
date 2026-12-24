@@ -1,10 +1,24 @@
-use std::{sync::Mutex, time::Duration};
+use std::{num::NonZeroU64, sync::Mutex, time::Duration};
 
 use serde::Serialize;
 use tokio::{sync::broadcast, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::account::{FirstComputer, Offer};
+use crate::backup_app::now_ms;
+
+/// How long the account service goes on saying that an account has a backup
+/// after the cloud last reported one. A purge ends the reports.
+const LAST_REPORT_COUNTS_MS: u64 = 3 * 60 * 60 * 1_000;
+
+/// The purge of the account's backup that this computer completed. It is kept
+/// in memory only: it matters for a few hours, and without it the person sees
+/// the account service's own answer.
+struct OwnPurge {
+    account: [u8; 16],
+    reported_until_ms: u64,
+    cleanup_until_ms: Option<u64>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,11 +41,13 @@ pub(crate) struct Setup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) request_key: Option<String>,
+    pub(super) request_key: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) quota_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) confirm_by_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cleanup_until_ms: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) first_computer: Option<Box<FirstComputer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,6 +66,7 @@ impl Setup {
             request_key: None,
             quota_bytes: None,
             confirm_by_ms: None,
+            cleanup_until_ms: None,
             first_computer: None,
             offer: None,
             computers: None,
@@ -61,6 +78,15 @@ impl Setup {
         Self {
             reason: Some(reason),
             ..Self::new(State::Failed)
+        }
+    }
+
+    /// The account's previous backup was deleted, but the cloud still removes
+    /// it. Backup can be turned on again after `until_ms`.
+    pub(super) fn old_backup_cleanup(until_ms: Option<u64>) -> Self {
+        Self {
+            cleanup_until_ms: until_ms.and_then(NonZeroU64::new),
+            ..Self::failure("old_backup_cleanup")
         }
     }
 
@@ -100,6 +126,7 @@ pub(crate) struct SetupCoordinator {
     pub(super) admission: tokio::sync::Mutex<()>,
     pub(super) tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     pub(super) join_wake: tokio::sync::Notify,
+    own_purge: Mutex<Option<OwnPurge>>,
 }
 
 impl Default for SetupCoordinator {
@@ -122,11 +149,36 @@ impl Default for SetupCoordinator {
             admission: Default::default(),
             tasks: Default::default(),
             join_wake: Default::default(),
+            own_purge: Default::default(),
         }
     }
 }
 
 impl SetupCoordinator {
+    /// Record that this computer deleted the account's backup.
+    pub(crate) fn purged(&self, account: [u8; 16], cleanup_until_ms: Option<u64>) {
+        *self.own_purge.lock().unwrap() = Some(OwnPurge {
+            account,
+            reported_until_ms: now_ms().saturating_add(LAST_REPORT_COUNTS_MS),
+            cleanup_until_ms,
+        });
+    }
+
+    /// What it means that the account service says the account has a backup, if
+    /// it can only mean the one this computer has just deleted.
+    pub(super) fn purged_backup(&self, account: [u8; 16]) -> Option<Setup> {
+        let purge = self.own_purge.lock().unwrap();
+        let purge = purge.as_ref()?;
+        (purge.account == account && now_ms() < purge.reported_until_ms).then(|| {
+            // Until both have passed, one of the two services still refuses.
+            Setup::old_backup_cleanup(Some(
+                purge
+                    .reported_until_ms
+                    .max(purge.cleanup_until_ms.unwrap_or(0)),
+            ))
+        })
+    }
+
     pub(super) fn track(&self, task: tokio::task::AbortHandle) {
         let mut tasks = self.tasks.lock().unwrap();
         tasks.retain(|task| !task.is_finished());

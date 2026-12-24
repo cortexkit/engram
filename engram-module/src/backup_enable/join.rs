@@ -76,7 +76,7 @@ impl Attempt {
 
     fn setup(&self, mut setup: Setup) -> Setup {
         if setup.state != State::On {
-            setup.request_key = Some(self.key.clone());
+            setup.request_key = Some(self.key.as_str().into());
         }
         setup
     }

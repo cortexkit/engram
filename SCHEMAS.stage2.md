@@ -175,8 +175,12 @@ is just `{state:"on"}` for any cloud enrollment, including existing ones.
 `requestKey` and `quotaBytes` identify the running or last attempt when known.
 `off` can carry `reason`: `declined`, `timed_out`, `nobody_can_confirm`,
 `cancelled` or `interrupted`. `failed` can carry `update_required`,
-`account_not_active`, `vault_unavailable`, `cloud_unavailable` or `internal`.
-Other values should use a general message. Before enrollment the target reads
+`account_not_active`, `old_backup_cleanup`, `vault_unavailable`,
+`cloud_unavailable` or `internal`. `old_backup_cleanup` means the account's
+backup was deleted a short time ago and the cloud still removes it. Trying again
+after `cleanupUntilMs` (Unix milliseconds) usually works; `cleanupUntilMs` is
+missing if the cloud didn't name a time. No other computer is involved, so the page must
+not ask for an approval. Other values should use a general message. Before enrollment the target reads
 eligibility in the background when a page reads or watches the overview:
 at most every five minutes while `off`, or every 15 seconds while showing a
 prerequisite or failure. Pressing Turn on backup rechecks the prerequisites.

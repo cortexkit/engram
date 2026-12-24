@@ -224,6 +224,10 @@ async fn backup_enable_samples_match_management_frames() {
             flow::account_failure(super::account::Error::Unavailable),
         ),
         ("failed_internal", Setup::failure("internal")),
+        (
+            "failed_old_backup_cleanup",
+            Setup::old_backup_cleanup(Some(1_798_100_000_000)),
+        ),
     ] {
         // Use the same state transitions that the background setup task uses.
         // An in-flight attempt prevents an unrelated eligibility refresh.

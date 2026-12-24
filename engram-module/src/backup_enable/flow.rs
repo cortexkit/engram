@@ -110,10 +110,13 @@ async fn preflight(
     let mut setup = match eligibility {
         Ok(eligibility) => match eligibility.refusal {
             Some(account::EarlyRefusal::OutOfCredit) => Setup::new(State::NeedsCredit),
-            Some(account::EarlyRefusal::BackupExists) => Setup {
-                first_computer: eligibility.first_computer.map(Box::new),
-                ..Setup::new(State::NeedsApproval)
-            },
+            Some(account::EarlyRefusal::BackupExists) => state
+                .backup_setup
+                .purged_backup(token.account_id)
+                .unwrap_or_else(|| Setup {
+                    first_computer: eligibility.first_computer.map(Box::new),
+                    ..Setup::new(State::NeedsApproval)
+                }),
             None => match key {
                 Ok(key) => {
                     result.key = Some(key);
@@ -339,7 +342,11 @@ async fn confirmed_write(
             match answer {
                 Ok(attestation) => break attestation,
                 Err(account::Error::Refused { ref code, .. }) if code == "backup_exists" => {
-                    return Err(first_computer(client, state, pending.keys.account_id).await)
+                    let account = pending.keys.account_id;
+                    return Err(match state.backup_setup.purged_backup(account) {
+                        Some(setup) => setup,
+                        None => first_computer(client, state, account).await,
+                    });
                 }
                 Err(error) => {
                     let setup = account_failure(error);
@@ -404,6 +411,7 @@ async fn confirmed_write(
         Upload::Unknown => settle(file, &pending, Some(target.clone())).await,
         Upload::NeedsCredit => Ok(Setup::new(State::NeedsCredit)),
         Upload::AccountInactive => Ok(Setup::failure("account_not_active")),
+        Upload::OldBackupCleanup { until_ms } => Ok(Setup::old_backup_cleanup(until_ms)),
         Upload::Refused => Ok(Setup::failure("cloud_unavailable")),
         Upload::Internal => Ok(Setup::failure("internal")),
     };
@@ -420,6 +428,7 @@ enum Upload {
     Unknown,
     NeedsCredit,
     AccountInactive,
+    OldBackupCleanup { until_ms: Option<u64> },
     Refused,
     Internal,
 }
@@ -512,6 +521,9 @@ async fn drive_upload<
             WriteVerdict::ExpiredOrInvalid if ambiguous_genesis => return Upload::Unknown,
             WriteVerdict::NeedsCredit if !ambiguous_genesis => return Upload::NeedsCredit,
             WriteVerdict::AccountInactive if !ambiguous_genesis => return Upload::AccountInactive,
+            WriteVerdict::OldBackupCleanup { until_ms } if !ambiguous_genesis => {
+                return Upload::OldBackupCleanup { until_ms }
+            }
             WriteVerdict::Internal if !ambiguous_genesis => return Upload::Internal,
             _ if !ambiguous_genesis => return Upload::Refused,
             _ => return Upload::Unknown,

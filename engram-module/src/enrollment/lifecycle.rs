@@ -169,7 +169,9 @@ pub(crate) fn complete_local_purge(
             )
         },
     )?;
-    let cleanup = cloud::purge_cleanup_message(result["cleanupUntilMs"].as_u64());
+    let cleanup_until_ms = result["cleanupUntilMs"].as_u64();
+    state.backup_setup.purged(account_id, cleanup_until_ms);
+    let cleanup = cloud::purge_cleanup_message(cleanup_until_ms);
     Ok(
         json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud account state deleted; local staged data remains available in local-only mode", "cloudCleanup": cleanup, "job": result }),
     )

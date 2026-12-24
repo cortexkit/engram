@@ -212,6 +212,68 @@ async fn explicit_genesis_expiry_only_settles_if_a_previous_reply_was_lost() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_account_that_still_removes_its_old_backup_says_until_when() {
+    let until_ms = Some(1_798_100_000_000);
+    let mut writes = 0;
+    let result = drive_upload(
+        tokio::time::Instant::now(),
+        |_| {
+            writes += 1;
+            std::future::ready(WriteVerdict::OldBackupCleanup { until_ms })
+        },
+        || std::future::ready(SetupLanding::Unknown),
+    )
+    .await;
+    assert_eq!(result, Upload::OldBackupCleanup { until_ms });
+    assert_eq!(writes, 1, "asking again can't help before the cleanup ends");
+}
+
+#[test]
+fn a_backup_this_computer_deleted_is_not_another_computers() {
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, account) = crate::test_support::enrolled_local_state();
+    let store = state.store.as_ref().unwrap();
+    assert!(state.backup_setup.purged_backup(account).is_none());
+
+    let cleanup_ends = now_ms() + 48 * HOUR_MS;
+    for (reply, expected) in [
+        (
+            serde_json::json!({"complete":true,"cleanupUntilMs":cleanup_ends}),
+            cleanup_ends..=cleanup_ends,
+        ),
+        // The cloud has nothing left to remove. The account service still goes
+        // by the last hourly report.
+        (
+            serde_json::json!({"complete":true}),
+            now_ms() + 3 * HOUR_MS..=now_ms() + 3 * HOUR_MS + 600_000,
+        ),
+    ] {
+        store
+            .put_pending_purge(engram_store::PendingPurge {
+                account_id: account,
+            })
+            .unwrap();
+        crate::complete_local_purge(
+            &state,
+            state.keystore.as_ref().unwrap(),
+            store,
+            account,
+            reply,
+        )
+        .unwrap();
+        let setup = state.backup_setup.purged_backup(account).unwrap();
+        assert!(setup.state == State::Failed);
+        assert_eq!(setup.reason, Some("old_backup_cleanup"));
+        let until = setup.cleanup_until_ms.unwrap().get();
+        assert!(expected.contains(&until), "{until} is not in {expected:?}");
+    }
+    assert!(state.backup_setup.purged_backup([9; 16]).is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(start_paused = true)]
 async fn eviction_of_the_recovery_copy_repeats_the_same_pair_at_most_three_times() {
     let mut writes = Vec::new();
     let result = drive_upload(
