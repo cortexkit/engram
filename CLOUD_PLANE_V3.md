@@ -482,6 +482,30 @@ See [`v3/leases.rs`](engram-worker/src/v3/leases.rs#L27-L190) and
   holder's live lease (or explicit force). `container_release` also fences
   sequence/bind generation and increments `bind_gen`, so a delayed release
   cannot release a newer binding.
+- `container_release` with `moved: true` also marks the container as given to
+  another computer (`v3_containers.moved`, empty in rows from before). Without
+  the mark, a container whose receiver never wrote to the cloud looks like any
+  quiet one of the old holder. The last holder may set the mark on a container
+  that is already released, or bound at an older term of its own, because a
+  conversation is usually quiet when it moves. It still needs a live device lease
+  and names the sequence and bind generation. If another device took the
+  container first, it gets `taken_over`. Marking again is success without a
+  write. The next bind or take clears the mark.
+
+  `container_read` returns `moved` only to a request with `with_moved: true`,
+  because older daemons refuse a reply with a member they don't know. A Worker
+  from before the mark refuses both members with `invalid_input`. The daemon then
+  uses the ordinary release and the plain read, and asks that Worker again after
+  six hours.
+
+  The daemon sets the mark after a hub handoff and an archive, also if the row is
+  repaired later (`session/device_lease/moved.rs`). A receiver whose take names
+  the row from before the mark is refused once and reads again.
+- The Worker doesn't stop a take of a marked container. The daemon does: without a
+  local history or an accepted cut it takes nothing that was moved or that
+  belongs to a computer still in use (`session_door/place.rs`). It names the
+  container that it looked at, so a change in between refuses the take. See
+  [where a conversation lives](SESSION_WRITER_CONTRACT.md#where-a-conversation-lives).
 - `container_remove` deletes a container instead of releasing it. It has the
   fence of a CAS (live device lease, holder and term, not released, not handed
   off) and also names the bind generation and the complete head. The head is

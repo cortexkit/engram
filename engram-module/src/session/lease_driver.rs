@@ -70,6 +70,14 @@ pub trait LeaseTransport {
         acquire_id: [u8; 16],
         force: bool,
     ) -> Result<AcquireReply, TransportError>;
+    /// Acquire again what this computer already held, and nothing else.
+    fn reacquire(
+        &mut self,
+        session_ref: [u8; 16],
+        acquire_id: [u8; 16],
+    ) -> Result<AcquireReply, TransportError> {
+        self.acquire(session_ref, acquire_id, false)
+    }
     fn renew(&mut self, session_ref: [u8; 16], term: u64) -> Result<RenewReply, TransportError>;
     fn takeover_refresh_window_ms(&self) -> u64 {
         LEASE_TTL_MS / 2
@@ -363,7 +371,14 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
         self.acquire_id = Some(acquire_id);
         self.persist_acquisition(force)?;
-        match self.transport.acquire(self.session_ref, acquire_id, force) {
+        // The lease ended while the history was being read for the first time.
+        // Whoever took the conversation since then keeps it.
+        let acquired = if !force && !self.store.session_has_history(self.session_ref)? {
+            self.transport.reacquire(self.session_ref, acquire_id)
+        } else {
+            self.transport.acquire(self.session_ref, acquire_id, force)
+        };
+        match acquired {
             Ok(reply) => self.complete_acquire(reply),
             Err(error) => {
                 self.state =
@@ -1155,6 +1170,14 @@ impl LeaseTransport for CloudLeaseTransport {
             TransportError::PreviousInstance => TransportError::Acquiring,
             error => error,
         })
+    }
+
+    fn reacquire(
+        &mut self,
+        _: [u8; 16],
+        acquire_id: [u8; 16],
+    ) -> Result<AcquireReply, TransportError> {
+        self.bind(acquire_id, super::device_lease::BindMode::RecoverOwn)
     }
 
     fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {

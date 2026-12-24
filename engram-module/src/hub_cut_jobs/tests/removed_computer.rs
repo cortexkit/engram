@@ -235,6 +235,7 @@ fn a_conversation_parked_by_an_older_program_recovers_by_itself_real_worker() {
     account!(account);
     // Taken from Studio and only read here, so its head is still Studio's.
     let mut laptop = account.start_laptop(None, 0x51);
+    test_support::goes_on_for(&laptop.state, account.studio.device_pseudonym);
     assert_eq!(laptop.admit().unwrap_err()["error"], "lease_acquiring");
     laptop.tick();
     assert_eq!(laptop.lease(), LeaseState::Active);

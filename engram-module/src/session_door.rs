@@ -167,7 +167,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "container_handed_off",
         methods: &[ADMIT, OFFSETS_WATCH],
-        meaning: "This device handed off the container; stop this writer and continue on the receiver.",
+        meaning: "This device handed off the container, or it has no history of the session and another computer has it (see `session.status`); stop this writer and continue on the computer that has the session.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -1084,13 +1084,14 @@ pub(crate) fn require_admit_lease(
     session_ref: [u8; 16],
     supplied: Option<crate::cloud::CloudTarget>,
 ) -> Result<()> {
-    require_writable_using(state, session_ref, LeaseAccess::Admit(supplied), None)
+    // An operator's call has no module whose data could have been restored.
+    require_writable_using(state, session_ref, LeaseAccess::Admit(supplied, None), None)
 }
 
 fn require_writable_using(
     state: &EngramState,
     session_ref: [u8; 16],
-    access: LeaseAccess,
+    access: LeaseAccess<'_>,
     door_lane: Option<&crate::session_runtime::lane::UploadGuard<'_>>,
 ) -> Result<()> {
     match writable_using(state, session_ref, access, door_lane)? {
@@ -1112,10 +1113,11 @@ pub(crate) fn bind_held_lease(
     require_writable_using(state, session_ref, LeaseAccess::Bind(target), Some(lane))
 }
 
-enum LeaseAccess {
+enum LeaseAccess<'a> {
     CheckOnly,
     Acquire(Option<crate::cloud::CloudTarget>),
-    Admit(Option<crate::cloud::CloudTarget>),
+    /// With the module that writes, if one does.
+    Admit(Option<crate::cloud::CloudTarget>, Option<&'a str>),
     /// See `bind_held_lease`.
     Bind(crate::cloud::CloudTarget),
 }
@@ -1130,7 +1132,7 @@ enum WriteAuthority {
 fn writable_using(
     state: &EngramState,
     session_ref: [u8; 16],
-    access: LeaseAccess,
+    access: LeaseAccess<'_>,
     door_lane: Option<&crate::session_runtime::lane::UploadGuard<'_>>,
 ) -> Result<Option<WriteAuthority>> {
     use crate::session_runtime::lane::DoorVerification;
@@ -1180,11 +1182,11 @@ fn writable_using(
     // A participant's door call answers at once rather than retrying an
     // acquisition; the scheduler's bind has no one waiting on it.
     let retry_acquire = door_lane.is_none() || matches!(access, LeaseAccess::Bind(_));
-    let (supplied, from_admit) = match access {
+    let (supplied, from_admit, module) = match access {
         LeaseAccess::CheckOnly => return Ok(None),
-        LeaseAccess::Acquire(supplied) => (supplied, false),
-        LeaseAccess::Admit(supplied) => (supplied, true),
-        LeaseAccess::Bind(target) => (Some(target), false),
+        LeaseAccess::Acquire(supplied) => (supplied, false, None),
+        LeaseAccess::Admit(supplied, module) => (supplied, true, module),
+        LeaseAccess::Bind(target) => (Some(target), false, None),
     };
     if store.backup_wipe_unfinished().map_err(storage)? {
         return Err(refusal("lease_acquiring"));
@@ -1243,6 +1245,21 @@ fn writable_using(
         lane.set_restart_resume(false);
         return Err(refusal("lease_acquiring"));
     }
+    // A conversation has one home. Restored data can name one that lives on
+    // another computer now, and writing to it here would split it in two.
+    let _approved = if place::here(store, session_ref)?.is_none() {
+        let container = place::require_free(state, &ks, store, &target, session_ref, module)?;
+        let lease = target
+            .session_runtime(ks.account_id)
+            .map_err(|error| storage(format!("{error:?}")))?;
+        Some(session::device_lease::Approved::new(
+            lease,
+            session_ref,
+            container,
+        ))
+    } else {
+        None
+    };
     if !recover_grant && matches!(lease, LeaseState::Active | LeaseState::Uncertain) {
         // The row says this computer holds the lease, but this process holds
         // no binding for it: the process restarted. Resuming it keeps the
@@ -1616,8 +1633,13 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             if state.session_verification_pending(session_ref) {
                 return Err(refusal("lease_acquiring"));
             }
-            if let Some(reply) = admit_locally(state, session_ref, stream, from, &bytes)? {
-                return Ok(reply);
+            match admit_locally(state, session_ref, stream, from, &bytes) {
+                Ok(Some(reply)) => return Ok(reply),
+                Ok(None) => {}
+                Err(refused) if refused["error"] == "offset_mismatch" => {
+                    return Err(place::wrong_offset(state, session_ref, stream, refused))
+                }
+                Err(refused) => return Err(refused),
             }
             // Acquiring or resuming the lease is cloud work on the lease, so
             // it takes the upload lane like every other lease driver and may
@@ -1627,7 +1649,8 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 .lock_for_door()
                 .map_err(storage)?
                 .ok_or_else(|| refusal("lease_acquiring"))?;
-            writable_using(state, session_ref, LeaseAccess::Admit(None), Some(&guard))?;
+            let access = LeaseAccess::Admit(None, place::module_of(stream));
+            writable_using(state, session_ref, access, Some(&guard))?;
             admit_locally(state, session_ref, stream, from, &bytes)?
                 .ok_or_else(|| refusal("lease_unavailable"))
         }

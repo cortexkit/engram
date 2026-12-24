@@ -419,6 +419,42 @@ pub(crate) struct DeviceLease {
     /// The account's signed history, for checking who signed a session record.
     pub(crate) signers: Arc<crate::session_runtime::signers::SignerCache>,
     pub(crate) upload_metadata: HashMap<[u8; 16], ([u8; 16], Vec<u8>)>,
+    /// See `Approved`.
+    approved: HashMap<[u8; 16], Option<Container>>,
+}
+
+/// The container of a conversation that has no history here, as it was when the
+/// door found that this computer may go on with it. While this exists, an
+/// ordinary bind or take names exactly that container. If it has changed since,
+/// the cloud refuses, and the door asks again.
+pub(crate) struct Approved {
+    lease: Arc<Mutex<DeviceLease>>,
+    session: [u8; 16],
+}
+
+impl Approved {
+    pub(crate) fn new(
+        lease: Arc<Mutex<DeviceLease>>,
+        session: [u8; 16],
+        container: Option<Container>,
+    ) -> Self {
+        lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .approved
+            .insert(session, container);
+        Self { lease, session }
+    }
+}
+
+impl Drop for Approved {
+    fn drop(&mut self) {
+        self.lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .approved
+            .remove(&self.session);
+    }
 }
 
 /// Upload receipts held in memory for every session on this device lease,
@@ -778,7 +814,14 @@ impl DeviceLease {
         mode: BindMode,
     ) -> Result<(u64, u64), CloudError> {
         self.acquire(target, account)?;
-        let (_, container) = read(target, account, session)?;
+        let approved = (mode == BindMode::Ordinary)
+            .then(|| self.approved.get(&session).cloned())
+            .flatten();
+        let only_approved = approved.is_some();
+        let container = match approved {
+            Some(container) => container,
+            None => read(target, account, session)?.1,
+        };
         let force = mode == BindMode::Forced;
         let foreign = container.as_ref().is_some_and(|c| {
             self.key
@@ -834,7 +877,7 @@ impl DeviceLease {
         let response = send(target, account, request);
         let response = match response {
             Err(CloudError::Rejected(_, ref body))
-                if mode == BindMode::Ordinary && body.contains("taken_over") =>
+                if mode == BindMode::Ordinary && !only_approved && body.contains("taken_over") =>
             {
                 // A non-forced take is admitted only once the previous device's
                 // lease expires. The previous device can also have released the

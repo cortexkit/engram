@@ -322,10 +322,8 @@ impl EngramState {
             "no_storage".into(),
             "session force take requires the module store".into(),
         ))?;
-        let mut row = store
-            .get_lease_state(session_ref)
-            .map_err(store_error)?
-            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        let unregistered = || ("not_found".into(), "session has not been registered".into());
+        let row = store.get_lease_state(session_ref).map_err(store_error)?;
         // A keystore or vault failure refuses under its own code. Falling
         // through to the local branch would record a takeover that never
         // reached the cloud and report it as merely pending.
@@ -334,6 +332,16 @@ impl EngramState {
                 .or_else(|| self.cloud_target(params))
                 .map(|target| (ks, target))
         }) {
+            // The door doesn't register a session that lives on another computer,
+            // and this is how a person can still go on with it here.
+            if row.is_none()
+                && session::device_lease::read(&target, ks.account_id, session_ref)
+                    .map_err(cloud_route_error)?
+                    .1
+                    .is_none()
+            {
+                return Err(unregistered());
+            }
             // The explicit operator confirmation is the only path that sets
             // FORCE. The driver persists the takeover state and acquire id
             // before the signed account/session request is issued.
@@ -362,6 +370,7 @@ impl EngramState {
                 json!({ "sessionRef": hex16(&session_ref), "leaseState": lease_state, "term": reply.term, "force": true }),
             );
         }
+        let mut row = row.ok_or_else(unregistered)?;
         let expected = row.clone();
         row.state = engram_store::LeaseState::TakeoverVerify;
         let mut acquire_id = [0u8; 16];

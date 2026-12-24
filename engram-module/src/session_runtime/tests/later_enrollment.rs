@@ -220,6 +220,7 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
     // append from the signed sequence head, not the number of retained frames.
     let ks = source.enrollment().unwrap();
     target.ensure_worker_token(&ks).unwrap();
+    goes_on_for(&source, receiver_keys.device_pseudonym);
     let takeover = session_door::require_writable_lease(&source, floor_only, Some(target.clone()));
     let error = takeover.unwrap_err();
     assert_eq!(error["error"], "lease_acquiring", "{error}");
@@ -910,6 +911,7 @@ fn failed_hub_handoff_retries_without_foreign_verification_even_after_cut_releas
     let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
     install_enrollment(&receiver, &keys);
     observed.ensure_worker_token(&keys).unwrap();
+    goes_on_for(&receiver, source_keys.device_pseudonym);
     assert_eq!(
         session_door::require_writable_lease(&receiver, id, Some(observed.clone())).unwrap_err()
             ["error"],

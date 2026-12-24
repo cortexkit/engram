@@ -692,6 +692,15 @@ So the answer can differ between modules. `inUse` comes with `free` and
 `unavailable` means that the question has no answer now. It is never a `none` or
 a `free`.
 
+The same rule guards writing. For a session without a history here that is
+`moved_away` or on `another_computer`, `session.admit` answers
+`container_handed_off`, also at a wrong offset, and the cloud isn't changed. If the
+container changes between the look and the take, the take is refused and the next
+call looks again. A session with a history on this computer is never refused by
+this rule, whoever the cloud names. A person can still take a session over with
+`session.force_take`. After a recovery that is also the only way to a session
+that was marked as moved.
+
 The recorded replies are in the
 [session status samples](engram-module/contract-samples/engram-session-status-v1/README.md).
 
@@ -731,7 +740,7 @@ both surfaces.
 | `lease_unavailable` | `session.admit`, `session.cover`, `session.read` | Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease). | Retry |
 | `lease_held_elsewhere` | `session.admit` | Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff. | Stop |
 | `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state, or the session's signed cloud history failed its check (`detail.state: "Parked"`); stop this writer and recover on the rightful holder. | Stop |
-| `container_handed_off` | `session.admit`, `session.offsets_watch` | This device handed off the container; stop this writer and continue on the receiver. | Stop |
+| `container_handed_off` | `session.admit`, `session.offsets_watch` | This device handed off the container, or it has no history of the session and another computer has it (see `session.status`); stop this writer and continue on the computer that has the session. | Stop |
 | `cut_pending_handoff` | `session.admit` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences admission; stop this writer. A source can clear the fence with `cut.abort` before handoff starts; on the receiver it clears on `cut.accept` or `cut.abort`. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
 | `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |

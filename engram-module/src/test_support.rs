@@ -2563,6 +2563,15 @@ pub(crate) fn activate_session_lease(state: &EngramState, session_ref: [u8; 16])
         .unwrap();
 }
 
+/// Let this computer go on with conversations of `device`, which stays listed in
+/// the account. Without it, only a person can take them over here.
+pub(crate) fn goes_on_for(state: &EngramState, device: [u8; 16]) {
+    let store = state.store.as_ref().unwrap();
+    store
+        .record_lost_computers([device], session_wall_now_ms())
+        .unwrap();
+}
+
 pub(crate) fn door_admit(
     state: &EngramState,
     session_ref: [u8; 16],

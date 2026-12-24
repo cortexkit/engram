@@ -93,6 +93,50 @@ fn lost(store: &EngramStore, container: &Container) -> Result<bool> {
     }))
 }
 
+/// Refuse to write a conversation that has no history here and lives elsewhere.
+/// Returns its container otherwise.
+pub(super) fn require_free(
+    state: &EngramState,
+    ks: &Keystore,
+    store: &EngramStore,
+    target: &CloudTarget,
+    session: [u8; 16],
+    module: Option<&str>,
+) -> Result<Option<Container>> {
+    match in_cloud(state, ks, store, target, session, module)? {
+        (Place::MovedAway | Place::AnotherComputer(_), _) => Err(refusal("container_handed_off")),
+        (_, container) => Ok(container),
+    }
+}
+
+/// What to answer when a module starts at an offset that isn't the end of the
+/// records here. Without a history here the end is 0, and a module would send
+/// everything again from there. If the conversation lives elsewhere, it has to
+/// hear that instead.
+pub(super) fn wrong_offset(
+    state: &EngramState,
+    session: [u8; 16],
+    stream: &str,
+    mismatch: Value,
+) -> Value {
+    let check = || {
+        let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+        // A computer that may write to it now has it, also before its first byte.
+        let held = writable_using(state, session, LeaseAccess::CheckOnly, None);
+        if matches!(held, Ok(Some(_))) || here(store, session)?.is_some() {
+            return Ok(());
+        }
+        let Some(ks) = checked_enrollment(state)? else {
+            return Ok(());
+        };
+        let target = state
+            .session_door_cloud_target(&ks)
+            .ok_or_else(|| refusal("lease_unavailable"))?;
+        require_free(state, &ks, store, &target, session, module_of(stream)).map(drop)
+    };
+    check().err().unwrap_or(mismatch)
+}
+
 /// Whether the account lists `device`. This computer may not have heard yet
 /// that a new one joined, so it reads the signed list again before it says no.
 fn on_roster(

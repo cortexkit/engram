@@ -519,7 +519,8 @@ seconds. The next admit call starts cloud lease recovery without treating the
 process as restarted. `container_bind` is the only creation path, and `bind_gen`
 prevents a delayed release from undoing a newer bind. `container_remove` deletes
 a container's rows for its bound writer; the daily sweep then deletes the objects
-that nothing names any more. Claim, CAS, bind, release, remove and take all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session
+that nothing names any more. A release after a move marks the container as given
+away. Claim, CAS, bind, release, remove and take all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session
 CAS checks upload receipts, raw-set and expanded-closure digests, names the claims and
 installs the new head/set atomically. There is no cross-DO outbox or later
 settlement step. Newly referenced token and index descendants need claims too;
@@ -531,6 +532,8 @@ never from the request. `session.admit {sessionRef, fromOffset, bytes}` appends
 at most 1 MiB raw per call and requires `fromOffset` to equal the stream's
 durable end (`offset_mismatch`); it is local work and never waits for an
 upload. `session.offsets` reads `{durableOffset, cloudOffset}` locally;
+`session.status` says whether a session lives here, elsewhere or nowhere, and a
+session that lives elsewhere can't be written here (`session_door/place.rs`);
 `session.cover` drives a bounded writer pass and reports its confirmed progress;
 `session.read` reads flat byte ranges, from the cloud copy when local history
 was folded away; `session.digest` answers the stream's SHA-256 from the local
