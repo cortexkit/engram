@@ -367,6 +367,10 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
             json!({"requestKey":"fresh-pause"}),
         )
         .await;
+        assert!(
+            proxy.take_requests().is_empty(),
+            "a paused sample and the pause actions must not touch the cloud"
+        );
         handle_frame(request(watch::WATCH, 20, json!({})), &watch_tx, &state)
             .await
             .unwrap();
@@ -375,9 +379,18 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
             "paused"
         );
     });
+    // Opening the page signs in once in the background, to see whether this
+    // computer is still in the backup. It may do nothing else while paused.
+    let requests = proxy.take_requests();
     assert!(
-        proxy.take_requests().is_empty(),
-        "paused sample, pause actions and cached watch must not touch the cloud"
+        requests
+            .iter()
+            .all(|request| request.path.ends_with("/auth")),
+        "an open page must only sign in: {:?}",
+        requests
+            .iter()
+            .map(|request| &request.path)
+            .collect::<Vec<_>>()
     );
 
     let (reading_tx, reading_rx) = thread_channel::sync_channel(0);
