@@ -31,7 +31,7 @@ fn gigabytes(bytes: u64, round: fn(f64) -> f64) -> f64 {
 
 /// Round the need up and the free space down, so the sentence never shows two
 /// equal numbers.
-fn sentence(needed: u64, free: u64) -> String {
+pub(crate) fn sentence(needed: u64, free: u64) -> String {
     format!(
         "Not enough free disk space for the next backup: it needs about {:.1} GB, and {:.1} GB is \
          free.",

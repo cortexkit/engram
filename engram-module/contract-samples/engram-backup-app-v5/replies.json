@@ -457,6 +457,27 @@
         "message": "The cursor is not valid for this backup history query."
       }
     },
+    "history-not-enough-disk-space": {
+      "frame": "response",
+      "method": "backup.history",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "bytesUploaded": 0,
+              "code": "not_enough_disk_space",
+              "endedAt": 1800000001000,
+              "objectsUploaded": 0,
+              "outcome": "skipped",
+              "reason": "There wasn't enough free disk space for this backup.",
+              "startedAt": 1800000000000,
+              "trigger": "skipped"
+            }
+          ],
+          "nextCursor": "<opaque-cursor>"
+        }
+      }
+    },
     "job-watch-end": {
       "frame": "stream_end",
       "method": "job.watch",
@@ -543,6 +564,42 @@
         }
       }
     },
+    "overview-module-left-out": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Left out of the backup: notes's data couldn't be read; its last copy is kept.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-module-never-backed-up": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Left out of the backup: notes's data couldn't be read and has never been backed up yet.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
     "overview-never-funded": {
       "frame": "response",
       "method": "backup.overview",
@@ -591,6 +648,24 @@
         }
       }
     },
+    "overview-not-enough-disk-space": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "not_enough_disk_space",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Not enough free disk space for the next backup: it needs about 3.4 GB, and 1.2 GB is free.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
     "overview-out-of-credit": {
       "frame": "response",
       "method": "backup.overview",
@@ -611,6 +686,78 @@
           },
           "sentence": "Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2030-02-20 unless credit is added.",
           "state": "out_of_credit",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-project-git-refused": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Repo shop wasn't backed up: Git refuses the folder because another user owns it.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-project-git-unavailable": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Repo shop wasn't backed up: Git isn't installed, so its .engram file couldn't be checked.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-project-untracked-list": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Repo shop wasn't backed up: its .engram file isn't added to Git.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-projects-not-listed": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Projects weren't backed up: Agents and Projects didn't answer, and their last copies are kept.",
+          "state": "failing",
           "usedBytes": 25019
         }
       }

@@ -1095,6 +1095,7 @@ fn backup_app_contract_samples_match_production_replies() {
         head,
     ));
     runtime.block_on(quota_replies(&mut route, &mut samples));
+    runtime.block_on(left_out_replies(&mut route, &mut samples, account));
     runtime.block_on(credit_replies(&mut route, &mut samples, account));
     recovery_move_reply(&worker, &runtime, &mut samples, &params);
     credit_enable_replies(worker_runtime, &runtime, &mut samples, &params);
@@ -1268,6 +1269,119 @@ fn credit_enable_replies(
         drop(route);
         fs::remove_dir_all(path).unwrap();
     }
+}
+
+/// What the app shows while the newest backup lacks something, or can't be made
+/// for want of disk space. The causes are stored as a capture stores them.
+async fn left_out_replies(route: &mut Route, samples: &mut Samples<'_>, account: [u8; 16]) {
+    use engram_store::GenerationCaptureSkipCause as Cause;
+    let state = Arc::clone(&route.state);
+    let store = state.store.as_ref().unwrap();
+    let write = |sql: &str, value: Option<Vec<u8>>| {
+        let database = state.keystore.as_ref().unwrap().data_dir().join("store.db");
+        let changed = rusqlite::Connection::open(database)
+            .unwrap()
+            .execute(sql, [value])
+            .unwrap();
+        assert_eq!(changed, 1);
+        state.refresh_health_cache();
+    };
+    const SKIPS: &str = "UPDATE generations SET capture_skips_json = ?1 WHERE device_seq = \
+                         (SELECT MAX(device_seq) FROM generations WHERE full_backup = 1)";
+    let project = Path::new("/example/shop");
+    let folder = crate::repos::entry_id(project, "");
+    let no_copy = crate::NEVER_BACKED_UP;
+    let kept = crate::capture::set_aside::PROJECTS_KEPT;
+    for (name, entry_id, cause, reason) in [
+        (
+            "overview-module-left-out",
+            "notes/store",
+            Cause::PortableSourceUnreadable,
+            "last good copy carried unchanged from generation 1",
+        ),
+        (
+            "overview-module-never-backed-up",
+            "notes/store",
+            Cause::PortableSourceUnreadable,
+            no_copy,
+        ),
+        (
+            "overview-project-untracked-list",
+            &folder,
+            Cause::RepoUntrackedInclude,
+            ".engram must be tracked in git",
+        ),
+        (
+            "overview-project-git-unavailable",
+            &folder,
+            Cause::GitUnavailable,
+            "git rev-parse: not found",
+        ),
+        (
+            "overview-project-git-refused",
+            &folder,
+            Cause::RepoGitRefused,
+            "fatal: detected dubious ownership in repository",
+        ),
+        (
+            "overview-projects-not-listed",
+            "repo",
+            Cause::EntorhinalUnavailable,
+            kept,
+        ),
+    ] {
+        let skips = [engram_store::GenerationCaptureSkip {
+            entry_id: entry_id.into(),
+            cause,
+            reason: reason.into(),
+            repo_limit: None,
+        }];
+        write(SKIPS, Some(serde_json::to_vec(&skips).unwrap()));
+        let reply = route
+            .call(samples, name, "backup.overview", json!({}), None)
+            .await;
+        assert_eq!(reply["result"]["state"], "failing", "{reply}");
+        assert_eq!(reply["result"]["code"], "backup_health_degraded");
+    }
+    write(SKIPS, Some(b"[]".to_vec()));
+
+    let code = engram_store::NOT_ENOUGH_DISK_SPACE_CODE;
+    let record = |code: Option<&str>, detail: Option<&str>| {
+        store
+            .record_capture_attempt_with_cost(
+                code,
+                detail,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        state.refresh_health_cache();
+    };
+    let sentence = crate::capture::space::sentence(3_400_000_000, 1_200_000_000);
+    record(Some(code), Some(&sentence));
+    let reply = route
+        .call(
+            samples,
+            "overview-not-enough-disk-space",
+            "backup.overview",
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(reply["result"]["code"], code, "{reply}");
+    assert_eq!(reply["result"]["sentence"], sentence);
+    super::history::record_skip(store, account, code, crate::capture::space::SKIP_REASON);
+    route
+        .call(
+            samples,
+            "history-not-enough-disk-space",
+            "backup.history",
+            json!({"limit":1}),
+            None,
+        )
+        .await;
+    record(None, None);
 }
 
 async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {
