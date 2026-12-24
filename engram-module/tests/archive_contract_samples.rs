@@ -841,6 +841,11 @@ async fn source_samples(
             "status-write-account-changed",
             Some(("interrupted", Some("account"))),
         ),
+        (
+            0x18,
+            "status-write-history-untrusted",
+            Some(("cut_history_untrusted", None)),
+        ),
     ] {
         seed_empty_cut(&db, n, true);
         let (state, code, detail) = match failure {

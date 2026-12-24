@@ -4,6 +4,7 @@ pub(crate) mod fold;
 pub(crate) mod lane;
 pub(crate) mod lease;
 pub(crate) mod scheduler;
+pub(crate) mod signers;
 pub(crate) mod takeover;
 pub(crate) mod token;
 pub(crate) mod writer;

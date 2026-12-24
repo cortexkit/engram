@@ -992,7 +992,8 @@ impl LeaseDriver<CloudLeaseTransport> {
             LeaseState::Active
             | LeaseState::Uncertain
             | LeaseState::AcquireAmbiguous
-            | LeaseState::TakeoverVerify => {}
+            | LeaseState::TakeoverVerify
+            | LeaseState::Parked => {}
             _ => {
                 return Err(DriverError::AdmissionRefused(
                     "state does not allow binding recovery",
@@ -1005,6 +1006,17 @@ impl LeaseDriver<CloudLeaseTransport> {
             .map_err(DriverError::Transport)?;
         if read.holder != self.transport.holder() && read.holder != [0; 16] {
             self.store.invalidate_session_history(self.session_ref)?;
+            if self.state.lease == LeaseState::Parked {
+                // Another computer goes on with the session. From here on it is
+                // an ordinary lease loss, so the door can take the session
+                // again once it is free.
+                self.store.put_lease_loss_cause(
+                    self.session_ref,
+                    Some(engram_store::LeaseLossCause::ForeignHolder),
+                )?;
+                self.state.lease = LeaseState::LocalOnly;
+                self.persist()?;
+            }
             return Err(DriverError::ForeignHolder);
         }
 

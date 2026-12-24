@@ -112,7 +112,7 @@ fn receipt_ancestry_stops_only_at_authenticated_predecessor() {
         );
         match expected {
             None => assert_eq!(result.unwrap(), Some(head), "{case}"),
-            Some(error) => assert_eq!(result.unwrap_err(), error, "{case}"),
+            Some(error) => assert_eq!(result.unwrap_err().into_message(), error, "{case}"),
         }
     }
 }

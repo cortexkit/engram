@@ -8,6 +8,7 @@ use super::writer::{TailUpload, TailUploader, WalSource, WriterLoop, TAIL_BYTE_B
 use crate::{
     cloud::{object_read_metrics::ObjectReadCaller, CloudTarget},
     keystore::Keystore,
+    session_runtime::signers::{SignerError, Signers},
 };
 use engram_core::commit::{
     CommitRef, DecodedSessionCommit, ObjRef, SessionCommit, SessionIndex,
@@ -208,16 +209,18 @@ fn read_commit_classified(
         DecodedSessionCommit::V2(commit) => commit.commit_hash(),
     }
     .map_err(|error| FoldReadError::Mismatch(error.to_owned()))?;
-    if hash != reference.commit_hash
-        || !ks.roster_devices.iter().any(|(key, _)| {
-            ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| commit.verify(&key))
-        })
-    {
-        return Err(FoldReadError::Mismatch(object_error(
-            "session_commit_signature_invalid",
-            &reference.object_id,
-        )));
+    const REFUSAL: &str = "session_commit_signature_invalid";
+    let refused = |code: &str| FoldReadError::Mismatch(object_error(code, &reference.object_id));
+    if hash != reference.commit_hash {
+        return Err(refused(REFUSAL));
     }
+    // A verified token or header named this exact commit.
+    Signers::new(target, ks)
+        .check_named(|key| commit.verify(key), REFUSAL)
+        .map_err(|error| match error {
+            SignerError::Unread(message) => FoldReadError::Unavailable(message),
+            SignerError::Refused(code) => refused(code),
+        })?;
     Ok(commit)
 }
 

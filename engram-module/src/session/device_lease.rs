@@ -377,6 +377,8 @@ pub(crate) struct DeviceLease {
     renewed_at: Option<GrantTime>,
     bindings: HashMap<[u8; 16], Binding>,
     pub(crate) receipts: Receipts,
+    /// The account's signed history, for checking who signed a session record.
+    pub(crate) signers: Arc<crate::session_runtime::signers::SignerCache>,
     pub(crate) upload_metadata: HashMap<[u8; 16], ([u8; 16], Vec<u8>)>,
 }
 

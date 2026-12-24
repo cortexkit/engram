@@ -103,7 +103,7 @@ impl Cloud {
         )
         .map_err(|error| match error {
             TokenReadError::Gone(_) => Error::Gone,
-            TokenReadError::Untrusted(_) => Error::Mismatch,
+            TokenReadError::Untrusted(_) => Error::Untrusted,
             TokenReadError::Unavailable(message) => Error::Unavailable(message),
         })?
         .ok_or(Error::Gone)?;
@@ -140,6 +140,7 @@ fn fold_error(error: FoldReadError) -> Error {
 pub(super) fn door_error(error: Error) -> Value {
     match error {
         Error::Gone => serde_json::json!({"error":"cut_range_not_local"}),
+        Error::Untrusted => serde_json::json!({"error":"cut_history_untrusted"}),
         Error::Mismatch => serde_json::json!({"error":"cut_digest_mismatch"}),
         Error::Unavailable(message) => serde_json::json!({"error":"unavailable","message":message}),
         Error::Store(error) => super::door_store(error),

@@ -952,6 +952,7 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
 pub(super) mod lifecycle;
 mod real_nats;
 mod releases;
+mod removed_computer;
 
 pub(super) struct FoldedSource {
     pub worker: engram_worker_harness::WorkerHarness,

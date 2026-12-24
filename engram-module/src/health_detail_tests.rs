@@ -746,6 +746,49 @@ fn session_upload_detail_names_untracked_progress_errors() {
 }
 
 #[test]
+fn a_parked_session_says_that_its_new_messages_are_not_saved() {
+    use engram_store::{LeasePubOk, LeaseRow, LeaseState};
+
+    let (path, state) = crate::test_support::ceremony_test_state();
+    let _dir = crate::session::TestDirectory(path);
+    let park = |session| {
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_lease_state(&LeaseRow {
+                session_ref: session,
+                state: LeaseState::Parked,
+                classification_term: Some(1),
+                classification_token_hash: None,
+                classification_cloud_durable: None,
+                last_token_hash: None,
+                acquire_id: None,
+                ack_through_seq: 0,
+                pub_ok: LeasePubOk::Ok,
+                renewal_deadline_unix_ms: None,
+            })
+            .unwrap();
+        state.log_session_renewal_skip(session, "verification failed");
+        state.session_lane_for(session).note_parked([1; 32]);
+        state.refresh_health_cache();
+        let (status, detail, _, summary) = state.health_report_with_summary();
+        assert_eq!(status, HealthStatus::Degraded, "{detail}");
+        (detail, assert_plain_health_summary(&summary).to_owned())
+    };
+    let (detail, summary) = park([1; 16]);
+    assert_eq!(detail, "1 session with a failed history check; new messages there aren't saved for moves and backup.");
+    assert_eq!(
+        summary,
+        "New messages in 1 conversation aren't saved for moves and backup."
+    );
+    assert_eq!(
+        park([2; 16]).1,
+        "New messages in 2 conversations aren't saved for moves and backup."
+    );
+}
+
+#[test]
 fn session_health_compacts_overflowing_phases_without_hiding_any() {
     use SessionBackupPhase::*;
 
@@ -758,9 +801,10 @@ fn session_health_compacts_overflowing_phases_without_hiding_any() {
         (RenewalOverdue, 5),
         (RenewalError, 6),
         (UploadError, 7),
+        (Parked, 8),
     ]);
     let detail = summary(&backup);
-    assert_eq!(detail, "Sessions: 1 lease wait; 2 verifying history; 3 uploading; 4 recovering; 5 renewal overdue; 6 renewal error; 7 upload error.");
+    assert_eq!(detail, "Sessions: 1 lease wait; 2 verifying history; 3 uploading; 4 recovering; 5 renewal overdue; 6 renewal error; 7 upload error; 8 failed check.");
     assert!(detail.chars().count() <= 160);
 }
 

@@ -29,6 +29,9 @@ struct Verification {
     /// holder's release then wakes the scheduler instead of leaving the work
     /// for the next periodic tick.
     wake_on_release: bool,
+    /// The account state under which this process last parked the session,
+    /// because its history failed the check. See `EngramState::parked_check_due`.
+    parked_under: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -134,6 +137,14 @@ impl SessionLane {
 
     pub(crate) fn set_restart_resume(&self, resuming: bool) {
         self.verification().restart_resume = resuming;
+    }
+
+    pub(crate) fn parked_under(&self) -> Option<[u8; 32]> {
+        self.verification().parked_under
+    }
+
+    pub(crate) fn note_parked(&self, control_head: [u8; 32]) {
+        self.verification().parked_under = Some(control_head);
     }
 
     /// Wait for ordinary lane holders, but not for a verification queued by

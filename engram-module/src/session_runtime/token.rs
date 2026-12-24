@@ -1,3 +1,4 @@
+use crate::session_runtime::signers::{SignerError, Signers};
 use crate::*;
 
 /// Read the authenticated fence epoch from the session's current cloud token.
@@ -51,7 +52,8 @@ pub(crate) enum TokenReadError {
     /// The cloud names a head whose object is no longer present.
     Gone(String),
     /// The cloud names a head that is missing, malformed, or fails
-    /// authentication against this account and roster.
+    /// authentication against this account and the computers in it at the
+    /// time.
     Untrusted(String),
 }
 
@@ -192,25 +194,18 @@ pub(crate) fn read_verified_session_head(
                 .into(),
         ));
     }
-    if !ks.roster_devices.iter().any(|(key, holder)| {
-        *holder == token.body.holder
-            && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
-    }) {
-        return Err(Untrusted(
-            "current token holder signature is invalid".into(),
-        ));
-    }
+    Signers::new(target, ks).check(
+        token.body.holder,
+        token.body.control_head,
+        |key| token.verify(key),
+        "current token holder signature is invalid",
+    )?;
     let receipt = store.and_then(|store| store.session_history_receipt(session_ref).ok().flatten());
     let head_seq = status["tokenSeq"].as_u64();
     if !receipt
         .as_ref()
         .is_some_and(|receipt| receipt_matches_token(receipt, &status, &blob, &token))
     {
-        // Reading the ancestry fetches archive objects as well as checking
-        // signatures, and its errors do not say which failed. Takeover
-        // verification already retries this same check on failure, so it is
-        // retryable here too; the token bytes are still checked against the
-        // signed head below.
         let ancestry_caller = match caller {
             ObjectReadCaller::WriterHead
             | ObjectReadCaller::WriterCompactionHead
@@ -228,8 +223,7 @@ pub(crate) fn read_verified_session_head(
             anchor,
             cache,
             ancestry_caller,
-        )
-        .map_err(Unavailable)?
+        )?
         .ok_or_else(|| Untrusted("signed token header missing".into()))?;
         verify_v3_token_bytes(&blob, &token, &head).map_err(Untrusted)?;
     }
@@ -264,6 +258,7 @@ fn receipt_matches_token(
 }
 
 pub(crate) fn verified_planned_token_hash(
+    target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     blob: &engram_core::cloud::token::TokenBlob,
     head: &engram_core::cloud::token::AncestryHeader,
@@ -285,12 +280,14 @@ pub(crate) fn verified_planned_token_hash(
         )
         .map_err(|e| format!("planned token open: {e:?}"))?;
     verify_v3_token_bytes(blob, &token, head)?;
-    if !ks.roster_devices.iter().any(|(key, holder)| {
-        *holder == token.body.holder
-            && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
-    }) {
-        return Err("planned token holder signature is invalid".into());
-    }
+    Signers::new(target, ks)
+        .check(
+            token.body.holder,
+            token.body.control_head,
+            |key| token.verify(key),
+            "planned token holder signature is invalid",
+        )
+        .map_err(SignerError::into_message)?;
     token
         .body
         .plaintext_hash()

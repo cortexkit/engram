@@ -502,6 +502,7 @@ impl Failure {
                 use engram_store::hub_cuts::HubSourceReadError;
                 match source {
                     HubSourceReadError::Gone => Self::Source("cut_range_not_local"),
+                    HubSourceReadError::Untrusted => Self::Source("cut_history_untrusted"),
                     HubSourceReadError::Mismatch => Self::Source("cut_digest_mismatch"),
                     HubSourceReadError::Unavailable(message) => Self::Retry(message.clone()),
                     HubSourceReadError::Store(_) => Self::Verify(detail),

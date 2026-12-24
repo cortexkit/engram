@@ -1,3 +1,4 @@
+use crate::session_runtime::signers::Signers;
 use crate::*;
 
 pub(crate) fn session_archive_ids(status: &serde_json::Value) -> Result<Vec<[u8; 16]>, String> {
@@ -160,18 +161,21 @@ pub(crate) struct VerifiedSessionExtension {
 /// new. The receipt names the signer, and an exact match is still required of
 /// the head, this computer's own lease and its local index.
 pub(crate) fn history_head(
+    target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     blob: &engram_core::cloud::token::TokenBlob,
     token: &engram_core::cloud::token::SignedToken,
     status: &serde_json::Value,
 ) -> Result<engram_store::SessionHistoryReceipt, &'static str> {
     let signer = token.body.holder;
-    if !ks.roster_devices.iter().any(|(key, device)| {
-        *device == signer
-            && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
-    }) {
-        return Err("head signed by a device outside the account");
-    }
+    Signers::new(target, ks)
+        .check(
+            signer,
+            token.body.control_head,
+            |key| token.verify(key),
+            "bad head signature",
+        )
+        .map_err(|_| "head signed by a device outside the account")?;
     if !status["handoffTo"].is_null()
         || !status["cutId"].is_null()
         || status["parked"] == true

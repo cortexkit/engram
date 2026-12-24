@@ -38,6 +38,7 @@ pub(crate) enum SessionBackupPhase {
     RenewalOverdue,
     RenewalError,
     UploadError,
+    Parked,
 }
 
 impl SessionBackupPhase {
@@ -53,11 +54,19 @@ impl SessionBackupPhase {
             Self::RenewalOverdue => ("past the lease renewal deadline", "renewal overdue"),
             Self::RenewalError => ("with a lease renewal error", "renewal error"),
             Self::UploadError => ("with an upload error", "upload error"),
+            Self::Parked => (
+                "with a failed history check; new messages there aren't saved for moves and backup",
+                "failed check",
+            ),
         }
     }
 }
 
 impl SessionBackupStatus {
+    fn is_parked(&self, id: &[u8; 16]) -> bool {
+        matches!(self.blocked.get(id), Some(SessionBackupBlocker::Parked))
+    }
+
     fn phases(
         &self,
         progress: &crate::state::SessionProgressHealth,
@@ -86,6 +95,9 @@ impl SessionBackupStatus {
                 WaitingForPreviousLease
             } else if progress.verifying.contains_key(id) {
                 VerifyingHistory
+            } else if self.is_parked(id) {
+                // Its last attempt also left an error that says less.
+                Parked
             } else if progress.upload_errors.contains(id) {
                 UploadError
             } else if progress.renewal_errors.contains(id) || retry_expired(id) {
@@ -96,6 +108,7 @@ impl SessionBackupStatus {
                 match blocker {
                     SessionBackupBlocker::WriterDeferred => FinishingRecovery,
                     SessionBackupBlocker::RenewalOverdue => RenewalOverdue,
+                    SessionBackupBlocker::Parked => Parked,
                 }
             } else {
                 Uploading
@@ -621,6 +634,17 @@ pub(crate) fn render_health_summary(reasons: Vec<String>) -> String {
     health_summary_sentence(&candidate)
 }
 
+/// The conversations whose history failed its check. Nothing is lost: the
+/// program that writes a conversation keeps its own copy.
+fn parked_sessions_sentence(count: usize) -> String {
+    let conversations = if count == 1 {
+        "1 conversation".into()
+    } else {
+        format!("{count} conversations")
+    };
+    format!("New messages in {conversations} aren't saved for moves and backup.")
+}
+
 /// Session errors outrank routine recovery, but serious backup conditions
 /// outrank recovery waits. Raw progress adds errors hidden by phase precedence.
 fn session_summary_reasons(snap: &HealthSnapshot) -> (Vec<String>, Vec<String>) {
@@ -628,6 +652,9 @@ fn session_summary_reasons(snap: &HealthSnapshot) -> (Vec<String>, Vec<String>) 
     let mut recovery = Vec::new();
     if snap.session_backup.lease_read_failed {
         problems.push("Session lease status could not be read.".into());
+    }
+    if let Some(count) = snap.session_phases.get(&SessionBackupPhase::Parked) {
+        problems.push(parked_sessions_sentence(*count));
     }
     for (phase, reason) in [
         (
@@ -1327,18 +1354,14 @@ impl EngramState {
             // A lease wait or verification takes display precedence over an error
             // for the same session. Check the raw progress as well so a hidden
             // error cannot be mistaken for normal recovery.
-            let upload_failed = progress
-                .upload_errors
-                .iter()
-                .any(|id| !is_held_elsewhere(id));
-            let renewal_failed = progress
-                .renewal_errors
-                .iter()
-                .any(|id| !is_held_elsewhere(id))
+            let counts =
+                |id: &[u8; 16]| !is_held_elsewhere(id) && !snap.session_backup.is_parked(id);
+            let upload_failed = progress.upload_errors.iter().any(counts);
+            let renewal_failed = progress.renewal_errors.iter().any(counts)
                 || progress
                     .recovery_retries
                     .keys()
-                    .any(|id| !is_held_elsewhere(id) && retry_expired(id));
+                    .any(|id| counts(id) && retry_expired(id));
             let renewal_overdue = snap.session_backup.blocked.iter().any(actionable_overdue);
             session_non_recovery_problem = upload_failed || renewal_failed || renewal_overdue;
             if upload_failed {

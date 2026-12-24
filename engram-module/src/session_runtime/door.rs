@@ -337,23 +337,13 @@ impl EngramState {
         .map_err(|error| ("session_read_failed".into(), error))?
         {
             None => (Vec::new(), Default::default()),
-            Some((_, token)) => {
-                if !ks.roster_devices.iter().any(|(key, _)| {
-                    ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
-                }) {
-                    return Err((
-                        "session_read_failed".into(),
-                        "session token signature is invalid".into(),
-                    ));
-                }
-                session::state::read_records(
-                    &target,
-                    &ks,
-                    &token.body,
-                    ObjectReadCaller::SessionRead,
-                )
-                .map_err(|error| ("session_read_failed".into(), error))?
-            }
+            Some((_, token)) => session::state::read_records(
+                &target,
+                &ks,
+                &token.body,
+                ObjectReadCaller::SessionRead,
+            )
+            .map_err(|error| ("session_read_failed".into(), error))?,
         };
         let filter = params.get("stream").and_then(serde_json::Value::as_str);
         Ok(

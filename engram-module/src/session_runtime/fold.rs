@@ -1,3 +1,4 @@
+use crate::session_runtime::signers::{Signer, Signers};
 use crate::*;
 
 pub(crate) struct ConfirmedSessionWal<'a> {
@@ -1006,6 +1007,7 @@ pub(crate) fn verified_session_headers_cached(
         cache,
         caller,
     )
+    .map_err(TokenReadError::into_message)
 }
 
 pub(crate) fn verified_session_head_header(
@@ -1016,7 +1018,7 @@ pub(crate) fn verified_session_head_header(
     anchor: Option<(u64, [u8; 32])>,
     cache: Option<&session::read_cache::ReadCache>,
     caller: ObjectReadCaller,
-) -> Result<Option<engram_core::cloud::token::AncestryHeader>, String> {
+) -> Result<Option<engram_core::cloud::token::AncestryHeader>, TokenReadError> {
     walk_session_headers(
         target,
         ks,
@@ -1036,37 +1038,49 @@ enum AncestryStop {
     Before((u64, [u8; 32])),
 }
 
+/// A decoded header and the signer whose signature was accepted.
+type SignedHeader = (engram_core::cloud::token::AncestryHeader, Signer);
+
 fn decode_session_header(
     bytes: &[u8],
-    ks: &keystore::Keystore,
+    signers: Signers<'_>,
+    account: [u8; 16],
     session_ref: [u8; 16],
-) -> Result<engram_core::cloud::token::AncestryHeader, String> {
+) -> Result<SignedHeader, TokenReadError> {
+    const REFUSAL: &str = "invalid ancestry signature or session binding";
     let header = engram_core::cloud::token::AncestryHeader::decode(bytes)
-        .map_err(|e| format!("ancestry header: {e:?}"))?;
-    if header.body.account_id != ks.account_id
-        || header.body.session_ref != session_ref
-        || !ks.roster_devices.iter().any(|(key, holder)| {
-            *holder == header.body.holder
-                && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| header.verify(&key))
-        })
-    {
-        return Err("invalid ancestry signature or session binding".into());
+        .map_err(|e| TokenReadError::Untrusted(format!("ancestry header: {e:?}")))?;
+    if header.body.account_id != account || header.body.session_ref != session_ref {
+        return Err(TokenReadError::Untrusted(REFUSAL.into()));
     }
-    Ok(header)
+    let signer = signers.check(
+        header.body.holder,
+        header.body.control_head,
+        |key| header.verify(key),
+        REFUSAL,
+    )?;
+    Ok((header, signer))
 }
 
 pub(crate) fn verified_live_header_interval(
+    target: &cloud::CloudTarget,
     status: &serde_json::Value,
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
 ) -> Result<Vec<Vec<u8>>, String> {
     let interval = session_header_interval(status)?;
+    let signers = Signers::new(target, ks);
     for bytes in &interval {
-        decode_session_header(bytes, ks, session_ref)?;
+        decode_session_header(bytes, signers, ks.account_id, session_ref)
+            .map_err(TokenReadError::into_message)?;
     }
     Ok(interval)
 }
 
+/// Read a session's signed headers from its head back to `stop`, or to its
+/// first one. A header that contradicts its signature or its neighbours is
+/// `Untrusted`, a part that the cloud doesn't list any more is `Gone`, and
+/// everything that couldn't be read is `Unavailable`.
 fn walk_session_headers(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
@@ -1075,23 +1089,29 @@ fn walk_session_headers(
     stop: Option<AncestryStop>,
     cache: Option<&session::read_cache::ReadCache>,
     caller: ObjectReadCaller,
-) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, String> {
+) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, TokenReadError> {
     use engram_core::cloud::token::{decode_header_archive, AncestryHeader};
+    use TokenReadError::{Gone, Unavailable, Untrusted};
     let token_seq = status["tokenSeq"]
         .as_u64()
-        .ok_or("session token sequence missing")?;
+        .ok_or_else(|| Unavailable("session token sequence missing".into()))?;
     if token_seq == 0 {
         return Ok(Vec::new());
     }
+    let signers = Signers::new(target, ks);
+    let by_hash = |bytes: &[u8]| {
+        let signed = decode_session_header(bytes, signers, ks.account_id, session_ref)?;
+        let hash = signed
+            .0
+            .hash()
+            .map_err(|e| Untrusted(format!("header hash: {e:?}")))?;
+        Ok::<_, TokenReadError>((hash, signed))
+    };
     let mut headers = std::collections::BTreeMap::new();
     // A concurrent fold can replace the live interval. Read it from the same
     // snapshot as the head and archive index we are about to authenticate.
-    for bytes in session_header_interval(status)? {
-        let header = decode_session_header(&bytes, ks, session_ref)?;
-        headers.insert(
-            header.hash().map_err(|e| format!("header hash: {e:?}"))?,
-            header,
-        );
+    for bytes in session_header_interval(status).map_err(Unavailable)? {
+        headers.extend([by_hash(&bytes)?]);
     }
     // The live interval normally proves an immediate publication. Resolve
     // indexes only when the walk reaches an archived predecessor, avoiding
@@ -1100,21 +1120,28 @@ fn walk_session_headers(
     let mut hash = status["currentHeaderHash"]
         .as_str()
         .and_then(hex_to_32)
-        .ok_or("head header hash missing")?;
+        .ok_or_else(|| Unavailable("head header hash missing".into()))?;
     let mut seq = token_seq;
     let mut chain: Vec<AncestryHeader> = Vec::new();
+    // Set by a header whose signer isn't on the account's list any more: the
+    // position in the account's history of the state it names. The header before
+    // it may not name a later one. See `signers`.
+    let mut not_after = None;
+    let mut reached = false;
     while seq > 0 {
-        if matches!(stop, Some(AncestryStop::Before(anchor)) if anchor == (seq, hash)) {
+        let at_anchor = matches!(stop, Some(AncestryStop::Before(anchor)) if anchor == (seq, hash));
+        if (reached || at_anchor) && not_after.is_none() {
             return Ok(chain);
         }
         if !headers.contains_key(&hash) && !archives_loaded {
             let mut archives = reconstruct_archive_index_cached(
                 target,
                 ks,
-                &session_archive_ids(status)?,
+                &session_archive_ids(status).map_err(Unavailable)?,
                 cache,
                 caller,
-            )?;
+            )
+            .map_err(Unavailable)?;
             if let Some(reference) = chain
                 .first()
                 .and_then(|head| head.body.folded_commit.as_ref())
@@ -1123,13 +1150,10 @@ fn walk_session_headers(
                     ObjectReadCaller::WriterAncestry => ObjectReadCaller::WriterCommitIndex,
                     _ => caller,
                 };
-                archives.extend(session::state::archive_refs_cached(
-                    target,
-                    ks,
-                    reference,
-                    cache,
-                    index_caller,
-                )?);
+                archives.extend(
+                    session::state::archive_refs_cached(target, ks, reference, cache, index_caller)
+                        .map_err(Unavailable)?,
+                );
             }
             archives.sort_by_key(|r| r.object_id);
             archives.dedup_by_key(|r| r.object_id);
@@ -1142,41 +1166,47 @@ fn walk_session_headers(
                     session::state::SESSION_ARCHIVE_OBJECT_TYPE,
                     cache,
                     caller,
-                )?;
+                )
+                .map_err(Unavailable)?;
                 encoded.extend(
-                    decode_header_archive(&raw).map_err(|e| format!("archive headers: {e:?}"))?,
+                    decode_header_archive(&raw)
+                        .map_err(|e| Untrusted(format!("archive headers: {e:?}")))?,
                 );
             }
             for bytes in encoded {
-                let header = decode_session_header(&bytes, ks, session_ref)?;
-                headers.insert(
-                    header.hash().map_err(|e| format!("header hash: {e:?}"))?,
-                    header,
-                );
+                headers.extend([by_hash(&bytes)?]);
             }
             archives_loaded = true;
         }
-        let header = headers
+        let (header, signer) = headers
             .remove(&hash)
-            .ok_or("signed header chain is incomplete")?;
+            .ok_or_else(|| Gone("signed header chain is incomplete".into()))?;
         if header.body.token_seq != seq {
-            return Err("signed header sequence is discontinuous".into());
+            return Err(Untrusted("signed header sequence is discontinuous".into()));
+        }
+        if let Some(position) = not_after.take() {
+            signers.require_order(header.body.control_head, position)?;
+        }
+        if reached || at_anchor {
+            return Ok(chain);
         }
         if chain.is_empty()
             && Some(header.token_blob_b3) != status["currentBlobB3"].as_str().and_then(hex_to_32)
         {
-            return Err("signed header disagrees with current token".into());
+            return Err(Untrusted(
+                "signed header disagrees with current token".into(),
+            ));
         }
-        let reached = matches!(stop, Some(AncestryStop::Through(end)) if end == hash);
+        if let Signer::At(position) = signer {
+            not_after = Some(position);
+        }
+        reached = matches!(stop, Some(AncestryStop::Through(end)) if end == hash);
         hash = header.body.predecessor_header_hash;
         chain.push(header);
-        if reached {
-            return Ok(chain);
-        }
         seq -= 1;
     }
-    if hash != [0; 32] {
-        return Err("signed header genesis mismatch".into());
+    if !reached && hash != [0; 32] {
+        return Err(Untrusted("signed header genesis mismatch".into()));
     }
     Ok(chain)
 }
@@ -1635,7 +1665,7 @@ pub(crate) fn reconcile_pending_fold_with_fence(
                 &publication.cas_payload,
             )
             .map_err(|error| format!("saved CAS: {error:?}"))?;
-        let token_hash = verified_planned_token_hash(ks, &request.new_blob, &planned)?;
+        let token_hash = verified_planned_token_hash(target, ks, &request.new_blob, &planned)?;
         let observed = store
             .session_protected_union(session_ref)
             .map_err(|error| error.to_string())?;

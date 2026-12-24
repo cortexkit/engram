@@ -482,6 +482,7 @@ impl From<HubSourceReadError> for UploadStop {
         let step = "source read";
         match error {
             HubSourceReadError::Gone => Self::failed("cut_range_not_local", step, error),
+            HubSourceReadError::Untrusted => Self::failed("cut_history_untrusted", step, error),
             HubSourceReadError::Mismatch => Self::failed("cut_digest_mismatch", step, error),
             // These messages may contain cloud response bodies; log only the error class.
             HubSourceReadError::Unavailable(_) => Self::Retry {

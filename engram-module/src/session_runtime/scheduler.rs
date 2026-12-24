@@ -745,6 +745,19 @@ impl EngramState {
         Arc::clone(lanes.entry(session_ref).or_default())
     }
 
+    /// Whether a parked session should be checked again. A check can fail for a
+    /// reason that is gone later: an older program didn't accept the records of
+    /// a removed computer. So the writer loop repeats it once after every start
+    /// and once whenever the account's history has grown.
+    pub(crate) fn parked_check_due(
+        &self,
+        ks: &keystore::Keystore,
+        row: &engram_store::LeaseRow,
+    ) -> bool {
+        row.state == engram_store::LeaseState::Parked
+            && self.session_lane_for(row.session_ref).parked_under() != Some(ks.control_head)
+    }
+
     pub(crate) fn session_verification_pending(&self, session_ref: [u8; 16]) -> bool {
         let lane = self
             .session_lane
@@ -1302,7 +1315,7 @@ impl EngramState {
                 RecoveryAttempt::Verify,
             );
         }
-        if !needs_lease_recovery(store, &row) {
+        if !needs_lease_recovery(store, &row) && !self.parked_check_due(ks, &row) {
             return RecoveryAttempt::Ready;
         }
         let transport = CloudLeaseTransport {
@@ -1792,6 +1805,7 @@ impl EngramState {
             self.session_lane_for(row.session_ref)
                 .has_queued_verification()
                 || needs_lease_recovery(store, row)
+                || self.parked_check_due(&ks, row)
                 || (matches!(
                     row.state,
                     engram_store::LeaseState::Handoff | engram_store::LeaseState::Ambiguous
@@ -1861,7 +1875,7 @@ impl EngramState {
                 self.session_lane_for(row.session_ref)
                     .has_queued_verification()
                     || (!history_errors.contains_key(&row.session_ref)
-                        && needs_lease_recovery(store, row)
+                        && (needs_lease_recovery(store, row) || self.parked_check_due(&ks, row))
                         && (!matches!(
                             row.state,
                             engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain

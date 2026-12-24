@@ -4,6 +4,8 @@ use crate::*;
 pub(crate) enum SessionBackupBlocker {
     WriterDeferred,
     RenewalOverdue,
+    /// The history failed its check, and it isn't due for another one.
+    Parked,
 }
 
 #[derive(Default, Clone)]
@@ -818,7 +820,11 @@ impl EngramState {
                 && row
                     .renewal_deadline_unix_ms
                     .is_some_and(|deadline| session_wall_now_ms() >= deadline);
-            if renewal_overdue {
+            let parked = row.state == LeaseState::Parked
+                && self.session_lane_for(session).parked_under().is_some();
+            if parked {
+                status.blocked.insert(session, SessionBackupBlocker::Parked);
+            } else if renewal_overdue {
                 status
                     .blocked
                     .insert(session, SessionBackupBlocker::RenewalOverdue);
@@ -1498,7 +1504,7 @@ impl EngramState {
             };
             // A receipt can prove the head without reading this interval.
             // Authenticate the bytes separately before publishing them.
-            let header_interval = verified_live_header_interval(&status, ks, session_ref)
+            let header_interval = verified_live_header_interval(target, &status, ks, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let archive = if header_interval.is_empty() {
                 None

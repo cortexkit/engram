@@ -367,6 +367,15 @@ An otherwise eligible non-fold head gets an on-demand final fold, confirmed on
 a later scheduler tick. Other negative cloud checks restart the quiet window
 instead of polling for release on every tick.
 
+A session whose signed cloud history fails its check is parked: a record was
+signed by a computer that wasn't in the account at that point, or the records
+contradict each other. A record stays good after its computer was removed from
+the account later. The daemon checks a parked session again by itself, once
+after each start and once whenever the account's history has grown. While that
+check is due, an admit answers `lease_acquiring`; after it has failed,
+`lease_not_writable` with `detail.state: "Parked"`. A read that fails, or an
+account history that this computer couldn't read yet, parks nothing.
+
 The next admit, or another operation that needs the writer, acquires normally
 without force. If the session already has a cloud head, acquisition can answer
 `lease_acquiring` while the scheduler verifies and imports that head; retry
@@ -487,7 +496,8 @@ while takeover can still complete, or `cut_takeover_closed` after a terminal
 failure. The source reads held records from its WAL and verifies any pruned
 records it reads from its confirmed cloud history against the local index.
 History unavailable in both places refuses `cut_range_not_local`; temporary
-cloud failures refuse `unavailable`, and a record that disagrees with the
+cloud failures refuse `unavailable`, cloud history that failed its signature
+check refuses `cut_history_untrusted`, and a record that disagrees with the
 index refuses `cut_digest_mismatch`. If the local source or receiver aborted or
 released the cut, the read refuses `cut_takeover_closed`. This also applies to
 archive restore receivers.
@@ -642,7 +652,7 @@ both surfaces.
 | `lease_acquiring` | `session.admit`, `session.cover` | A valid lease grant is not yet available, or takeover verification is pending. For admission, an expired or missing persisted deadline or a clock step can also invalidate the grant; retry to start recovery. | Retry |
 | `lease_unavailable` | `session.admit`, `session.cover`, `session.read` | Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease). | Retry |
 | `lease_held_elsewhere` | `session.admit` | Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff. | Stop |
-| `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder. | Stop |
+| `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state, or the session's signed cloud history failed its check (`detail.state: "Parked"`); stop this writer and recover on the rightful holder. | Stop |
 | `container_handed_off` | `session.admit`, `session.offsets_watch` | This device handed off the container; stop this writer and continue on the receiver. | Stop |
 | `cut_pending_handoff` | `session.admit` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences admission; stop this writer. A source can clear the fence with `cut.abort` before handoff starts; on the receiver it clears on `cut.accept` or `cut.abort`. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
@@ -651,6 +661,7 @@ both surfaces.
 | `cut_import_pending` | `session.read` | The receiver has not imported this stream yet, including after a retryable failure such as `receiver_disk_full`. | Retry |
 | `cut_takeover_closed` | `session.read` | The cut is closed on this computer: the takeover failed for good, or the cut was aborted or released; do not retry this cut. | Stop |
 | `cut_range_not_local` | `session.read` | The frozen history is missing from this computer's WAL and eligible cloud history; use the receiver once it has imported the cut. | Stop |
+| `cut_history_untrusted` | `session.read` | The signed cloud history that holds part of the frozen range failed its check; do not retry the read. | Stop |
 | `cut_digest_mismatch` | `session.read` | A source record does not match the verified index for the frozen range; do not retry the read. | Stop |
 | `cut_item_missing` | `session.read` | The verified manifest has no item for this session and caller's stream; use a cut that includes it. | Stop |
 
@@ -863,6 +874,7 @@ history leaves the job `writing` and is retried by the writer.
 | `verify_failed` | The write or read-back failed; `detail` names `write`, `fsync`, `publish` or `read_back`. Abort the cut. |
 | `interrupted` | A restart lost the password ticket, or the account-key job no longer has the admitting account (`detail: "account"`). Abort the cut. |
 | `cut_range_not_local` | The frozen range is unavailable from both the WAL and eligible cloud history. Abort the cut. |
+| `cut_history_untrusted` | The signed cloud history that holds part of the frozen range failed its check. Abort the cut. |
 | `cut_digest_mismatch` | A source record disagrees with the verified index for the frozen range. Abort the cut. |
 
 Release a `written` archive directly with `cut.release {cutId}`. It blocks
@@ -1006,6 +1018,7 @@ can include its original code as `detail.vaultCode`.
 | Job | Code | Class | Meaning | Caller action |
 | --- | --- | --- | --- | --- |
 | Source upload | `cut_range_not_local` | Stop | The frozen range is unavailable from both the WAL and eligible cloud history. | Call `cut.abort`; do not reseal. |
+| Source upload | `cut_history_untrusted` | Stop | The signed cloud history that holds part of the frozen range failed its check. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_digest_mismatch` | Stop | A source record disagrees with the verified index for the frozen range. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_store_full` | Retry | The cut fits in the hub store by itself but the store does not have enough free space now. If files of the cut's own earlier attempt are still on the hub, the upload waits about a minute for them before it fails. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_move_too_large` | Stop | The cut exceeds the live hub store's whole capacity, even if it is empty. | Call `cut.abort`; do not reseal. |

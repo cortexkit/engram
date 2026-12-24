@@ -799,12 +799,8 @@ impl EngramState {
                 status,
                 token: Some((blob, token)),
             }) => {
-                let roster_ok = ks.roster_devices.iter().any(|(pubkey, _)| {
-                    ed25519_dalek::VerifyingKey::from_bytes(pubkey)
-                        .map(|key| token.verify(&key))
-                        .unwrap_or(false)
-                });
-                if roster_ok && token.body.session_ref == session_ref {
+                // The read above has checked who signed the token.
+                if token.body.session_ref == session_ref {
                     let ancestry_status = target
                         .session_status(ks.account_id, session_ref)
                         .map_err(cloud_route_error)?;
@@ -833,7 +829,7 @@ impl EngramState {
                     let identity = (token.body.token_seq, blob.object_id, blob.object_b3());
                     let mut fence =
                         TakeoverImportFence::new(store, target, ks, session_ref, Some(identity));
-                    let head = history_head(ks, &blob, &token, &ancestry_status);
+                    let head = history_head(target, ks, &blob, &token, &ancestry_status);
                     let exact = if allow_exact {
                         head.clone().and_then(|head| {
                             exact_history_extension(store, target, ks, &token, &cache, head)
@@ -908,7 +904,8 @@ impl EngramState {
                 }
             }
             // A head that is missing, malformed or fails authentication is
-            // a verification FAILURE (fail closed). A failed cloud read is
+            // a verification FAILURE (fail closed). A failed cloud read, or an
+            // account history that doesn't reach the state the head names, is
             // not evidence about the head: the lease stays in
             // TakeoverVerify and the next attempt verifies again.
             Err(TokenReadError::Unavailable(reason)) => {
@@ -932,9 +929,12 @@ impl EngramState {
             driver
                 .takeover_failed()
                 .map_err(|error| ("takeover_park_failed".into(), format!("{error:?}")))?;
+            self.session_lane_for(session_ref)
+                .note_parked(ks.control_head);
             return Err((
                 "takeover_verification_failed".into(),
-                "the cloud head did not verify against the roster; the lease is parked".into(),
+                "the cloud head did not verify against the account's history; the lease is parked"
+                    .into(),
             ));
         }
         // Publication axis: quota headroom from the account state. The DO

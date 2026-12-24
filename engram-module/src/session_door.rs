@@ -158,7 +158,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "lease_not_writable",
         methods: &[ADMIT],
-        meaning: "The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder.",
+        meaning: "The local lease is in a non-writable terminal or handoff state, or the session's signed cloud history failed its check (`detail.state: \"Parked\"`); stop this writer and recover on the rightful holder.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -207,6 +207,12 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
         code: "cut_range_not_local",
         methods: &[READ],
         meaning: "The frozen history is missing from this computer's WAL and eligible cloud history; use the receiver once it has imported the cut.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_history_untrusted",
+        methods: &[READ],
+        meaning: "The signed cloud history that holds part of the frozen range failed its check; do not retry the read.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -1123,6 +1129,13 @@ fn writable_using(
         .as_ref()
         .ok_or_else(|| refusal("lease_unavailable"))?;
     let row = store.get_lease_state(session_ref).map_err(storage)?;
+    if row
+        .as_ref()
+        .is_some_and(|row| state.parked_check_due(&ks, row))
+    {
+        // The writer loop checks the history again by itself.
+        return Err(refusal("lease_acquiring"));
+    }
     let mut lease = row.as_ref().map_or(LeaseState::Inactive, |row| row.state);
     let recover_grant = if lease != LeaseState::TakeoverVerify && lease_admits(lease)? {
         match check_door_grant(
@@ -2203,6 +2216,26 @@ mod tests {
         assert!(!store.prune_session_discard_batch(id, S).unwrap());
         assert!(store.session_wal_page(id, 1, 10).unwrap().is_empty());
         assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_parked_session_waits_for_its_next_check_and_then_says_so() {
+        let (_dir, state) = fixture();
+        let id = [86; 16];
+        active(&state, id);
+        lease(&state, id, LeaseState::Parked);
+        let admit = || execute(&state, S, ADMIT, &params(id, 0, b"x")).unwrap_err();
+        assert_eq!(documented_code(ADMIT, admit()), "lease_acquiring");
+        // Checked again under this state of the account, and it failed.
+        let head = state.enrollment().unwrap().control_head;
+        state.session_lane_for(id).note_parked(head);
+        assert_eq!(
+            admit(),
+            json!({"error":"lease_not_writable","state":"Parked"})
+        );
+        // The account has changed since then.
+        state.session_lane_for(id).note_parked([0xEE; 32]);
+        assert_eq!(documented_code(ADMIT, admit()), "lease_acquiring");
     }
 
     #[test]

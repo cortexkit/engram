@@ -120,6 +120,7 @@ fn cut_job_outcomes_match_their_table_and_caller_actions() {
     }
     for code in [
         "cut_range_not_local",
+        "cut_history_untrusted",
         "cut_digest_mismatch",
         "hub_message_too_large",
         crate::hub_cut_jobs::MOVE_TOO_LARGE,

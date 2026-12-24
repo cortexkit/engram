@@ -2619,12 +2619,12 @@ fn receipt_ancestry_refuses_tampered_live_interval_for_fold_real_worker() {
     let receipt = store.session_history_receipt(id).unwrap().unwrap();
     let mut status = target.session_status(ks.account_id, id).unwrap();
     assert_eq!(status["currentHeaderHash"], hex32(&receipt.header_hash));
-    let headers = verified_live_header_interval(&status, &ks, id).unwrap();
+    let headers = verified_live_header_interval(&target, &status, &ks, id).unwrap();
     let mut header = AncestryHeader::decode(&headers[0]).unwrap();
     header.sig[0] ^= 1;
     status["headerInterval"][0] = json!(hex_bytes(&header.canonical_bytes().unwrap()));
     assert_eq!(
-        verified_live_header_interval(&status, &ks, id).unwrap_err(),
+        verified_live_header_interval(&target, &status, &ks, id).unwrap_err(),
         "invalid ancestry signature or session binding"
     );
 }

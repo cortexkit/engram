@@ -1648,6 +1648,8 @@ impl EngramStore {
 pub enum HubSourceReadError {
     #[error("source range is no longer available locally or in the cloud")]
     Gone,
+    #[error("the session's signed cloud history failed its check")]
+    Untrusted,
     #[error("source record disagrees with the frozen index")]
     Mismatch,
     #[error("cloud source read unavailable: {0}")]
