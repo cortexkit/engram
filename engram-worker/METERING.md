@@ -407,6 +407,17 @@ not hashes. No object ids, names or paths are sent. Newest means the greatest
 stored publish timestamp across all non-staged generations, including revoked
 devices; device heads include only current roster members with published heads.
 Timestamps use the generation's stored `published_at` (publication begin time).
+
+With `ENGRAM_REPORT_CLEANUP_HALT=1`, the snapshot of an account whose daily
+cleanup is halted has one more member, `cleanup_halted`: `reason`, one of the
+fixed words in
+[CLOUD_PLANE_V3.md](../CLOUD_PLANE_V3.md#when-the-sweep-halts) (`a-z` and `_`,
+at most 64 characters), and `since_ms`. The member is absent, not null, when
+nothing is halted. A halt stored without a time gets the time of the first
+snapshot that carries it. The switch is off in the committed `wrangler.toml`
+because the account service refuses a whole snapshot with a member it doesn't
+know; turn it on only after the account service takes this one.
+
 `number` and `head_generation` are the cloud's per-device publication rank,
 which counts publications since the account moved to this cloud plane. They
 are not the generation number a machine shows in its own backup status: that
@@ -434,7 +445,8 @@ failed call waits for the next hour. Attempts are not delivery acknowledgements.
 An account whose backups are being wiped, or that waits for older upload
 receipts after a wipe, reports zero objects, a null `newest_generation` and no
 devices: it still has its computers and keys, and the account service must not
-take it for an account without backup. Purging and absent accounts do not
+take it for an account without backup. It has no `cleanup_halted` either,
+because the wipe clears a halt. Purging and absent accounts do not
 report snapshots.
 
 The raw Rust/wasm RPC bridge is isolated in `account_state::send`: it calls the

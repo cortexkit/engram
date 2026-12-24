@@ -297,6 +297,9 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
     for path in [
         "/internal/account-erase".to_owned(),
         format!("/a/{}/account-erase", runtime::hex(&ACCOUNT)),
+        "/internal/cleanup-control".to_owned(),
+        format!("/a/{}/cleanup-control", runtime::hex(&ACCOUNT)),
+        format!("/a/{}/internal/cleanup-control", runtime::hex(&ACCOUNT)),
     ] {
         let public = runtime::local_http_client()
             .build()

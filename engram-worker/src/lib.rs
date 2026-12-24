@@ -36,6 +36,7 @@ mod account_state;
 mod auth;
 mod backup_started;
 mod bootstrap_wrappers;
+mod cleanup_control_rpc;
 mod credit;
 mod do_rows;
 mod objects;

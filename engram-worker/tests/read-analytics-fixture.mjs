@@ -1,5 +1,5 @@
 import worker from "./entrypoint.mjs";
-export { EngramAccountDo, AccountErase } from "./entrypoint.mjs";
+export { EngramAccountDo, AccountErase, CleanupControl } from "./entrypoint.mjs";
 
 const points = [];
 

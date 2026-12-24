@@ -15,6 +15,17 @@ pub(crate) struct AccountState {
     objects: ObjectCounts,
     newest_generation: Option<Generation>,
     devices: Vec<Device>,
+    /// Absent, not null, unless the daily cleanup is halted: the receiver
+    /// refuses a record with a member it doesn't know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_halted: Option<CleanupHalted>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CleanupHalted {
+    /// One of a fixed set of words, never free text or an id.
+    pub reason: String,
+    pub since_ms: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -88,6 +99,7 @@ pub(crate) fn build<S: AccountRows>(
         objects,
         newest_generation,
         devices,
+        cleanup_halted: None,
     })
 }
 
@@ -106,6 +118,8 @@ pub(crate) fn wiping(registers: &Registers, account: String, at_ms: u64) -> Acco
         objects: ObjectCounts::default(),
         newest_generation: None,
         devices: Vec::new(),
+        // The wipe ends with the halt cleared, so there is nothing to act on.
+        cleanup_halted: None,
     }
 }
 
@@ -208,7 +222,7 @@ mod tests {
     /// members, so any drift in names or nesting here breaks ingestion.
     #[test]
     fn account_state_exact_json_text() {
-        let record = AccountState {
+        let mut record = AccountState {
             schema: SCHEMA,
             account: "01JTESTACCT00000000000000N".into(),
             at_ms: 1793280000000,
@@ -228,10 +242,22 @@ mod tests {
                 head_generation: 58,
                 last_publish_ms: 1793272860000,
             }],
+            cleanup_halted: None,
         };
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
             r#"{"schema":"engram-account-state/v1","account":"01JTESTACCT00000000000000N","at_ms":1793280000000,"used_bytes":72800000000,"quota_bytes":128849018880,"objects":{"live":1234,"delete_pending":5,"claimed":0},"newest_generation":{"number":58,"at_ms":1793272860000},"devices":[{"device_ref":"0123456789abcdef0123456789abcdef","head_generation":58,"last_publish_ms":1793272860000}]}"#
+        );
+        record.cleanup_halted = Some(CleanupHalted {
+            reason: "set_corrupt".into(),
+            since_ms: 1793272860000,
+        });
+        let halted = serde_json::to_string(&record).unwrap();
+        assert!(
+            halted.ends_with(
+                r#"}],"cleanup_halted":{"reason":"set_corrupt","since_ms":1793272860000}}"#
+            ),
+            "{halted}"
         );
     }
 }

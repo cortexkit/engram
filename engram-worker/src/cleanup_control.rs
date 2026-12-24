@@ -1,0 +1,88 @@
+//! The account object's side of the `CleanupControl` service.
+use super::{account_erase, rows_sql, EngramAccountDo};
+use crate::{
+    cleanup_control_rpc::Call,
+    v3::sweep::{self, Halt},
+};
+use rows_sql::AccountRows;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use worker::{Error, Request, Response, Result};
+
+fn failed(error: rows_sql::RowsError) -> Error {
+    Error::RustError(error.to_string())
+}
+
+/// Why this account has no daily cleanup to look at or resume, if so.
+fn refusal<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    purging: bool,
+) -> rows_sql::R<Option<&'static str>> {
+    if account_erase::record(rows)?.is_some() {
+        return Ok(Some("account_deleted"));
+    }
+    if purging {
+        return Ok(Some("account_purging"));
+    }
+    Ok(match rows.account_removal()? {
+        None => Some("unknown_account"),
+        Some(removal) if removal.purging => Some("account_purging"),
+        Some(removal) if removal.backup_wiping => Some("backup_wipe_running"),
+        Some(_) if !rows.registers()?.v3_ready => Some("backup_wipe_required"),
+        Some(_) => None,
+    })
+}
+
+impl EngramAccountDo {
+    pub(super) async fn accept_cleanup_control(&self, req: &mut Request) -> Result<Response> {
+        let call: Call = req.json().await?;
+        let (followup, frozen) = self.purge_runtime_state().await?;
+        let purging = followup.is_some() || frozen;
+        let now = self.maintenance_now();
+        #[cfg(target_arch = "wasm32")]
+        let backend = Arc::new(self.worker_sql.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let backend = Arc::new(rows_sql::MockSqlBackend::new());
+        let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+        let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+            .with_request_time(now);
+        // Check the account and answer without an await in between, so an
+        // erase or purge that arrives meanwhile can't be overtaken.
+        let mut resumed = None;
+        let reply = rows
+            .atomic(|| {
+                if let Some(code) = refusal(&rows, purging)? {
+                    return Ok(json!({"ok": false, "code": code}));
+                }
+                if let Call::Resume {
+                    expected_reason,
+                    expected_since_ms,
+                } = call
+                {
+                    let expected = Halt {
+                        reason: expected_reason,
+                        since_ms: expected_since_ms,
+                    };
+                    if !sweep::resume(&rows, &expected, now)? {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "halt_mismatch",
+                            "cleanup_halted": sweep::stored_halt(&rows)?,
+                        }));
+                    }
+                    resumed = Some(expected);
+                }
+                let mut reply = sweep::control_figures(&rows)?;
+                reply["ok"] = Value::Bool(true);
+                Ok(reply)
+            })
+            .map_err(failed)?;
+        if let Some(halt) = resumed {
+            worker::console_log!("sweep_resumed {} {:?}", halt.reason, halt.since_ms);
+            if let Some(incarnation) = rows.active_request_incarnation().map_err(failed)? {
+                self.rearm_request_alarm(&rows, incarnation).await?;
+            }
+        }
+        Response::from_json(&reply)
+    }
+}

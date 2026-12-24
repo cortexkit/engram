@@ -64,6 +64,10 @@ async function main() {
   if (fs.existsSync(path.join(persistence, "account-state-enabled"))) {
     worker.bindings.ENGRAM_ACCOUNT_STATE = "1";
   }
+  delete worker.bindings.ENGRAM_REPORT_CLEANUP_HALT;
+  if (fs.existsSync(path.join(persistence, "cleanup-halt-reported"))) {
+    worker.bindings.ENGRAM_REPORT_CLEANUP_HALT = "1";
+  }
   // Let a scenario enroll before enforcing attestation, then restart the same
   // account under the production binding to exercise ordinary device traffic.
   if (fs.existsSync(path.join(persistence, "attestation-enforced"))) {
@@ -82,6 +86,7 @@ async function main() {
     stub.serviceBindings = {
       ...stub.serviceBindings,
       ERASE_ENGRAM: { name: worker.name, entrypoint: "AccountErase" },
+      CLEANUP_CONTROL: { name: worker.name, entrypoint: "CleanupControl" },
     };
     stub.r2Buckets = worker.r2Buckets;
     if (fs.existsSync(path.join(persistence, "account-erase-enabled"))) {

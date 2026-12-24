@@ -111,7 +111,6 @@ struct Audit {
 #[derive(Deserialize)]
 struct Task {
     cursor: Option<String>,
-    #[cfg(feature = "test-hooks")]
     deadline: u64,
 }
 
@@ -302,6 +301,132 @@ fn halt<B: SqlBackend>(rows: &SqlRows<B>, reason: &str, now: u64) -> R<()> {
         Ok(())
     })
 }
+/// The word a stored halt reason goes by outside the account object. Reports
+/// carry only these fixed words, so a new reason needs a word here; until then
+/// it is reported as `other`. The `candidate_in_…` words mean that an object
+/// about to be deleted is still referenced from the named place.
+fn halt_word(stored: Option<&str>) -> &'static str {
+    match stored.and_then(|s| s.strip_prefix("sweep_halted ")) {
+        Some("set_corrupt") => "set_corrupt",
+        Some("closure_digest_mismatch") => "closure_digest_mismatch",
+        Some("intent_mismatch") => "intent_mismatch",
+        Some("invalid_input") => "invalid_input",
+        Some("C1") => "candidate_in_generation",
+        Some("C2") => "candidate_in_entry_floor",
+        Some("C5") => "candidate_in_session",
+        Some("C6") => "candidate_in_session_index",
+        Some("C7") => "candidate_in_reconstruction",
+        Some("E1") => "candidate_in_recent_claim",
+        _ => "other",
+    }
+}
+
+/// A halt as it is stored. `since_ms` is missing if the halt was set without
+/// a time and no report has looked at it yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Halt {
+    pub(crate) reason: String,
+    pub(crate) since_ms: Option<u64>,
+}
+
+pub(crate) fn stored_halt<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Halt>> {
+    #[derive(Deserialize)]
+    struct Flag {
+        halted: u64,
+    }
+    if query::<_, Flag>(rows, "SELECT halted FROM v2_registers WHERE id=1", &[])?
+        .first()
+        .is_none_or(|row| row.halted == 0)
+    {
+        return Ok(None);
+    }
+    let p = progress(rows)?;
+    Ok(Some(Halt {
+        reason: halt_word(p.as_ref().and_then(|p| p.health_reason.as_deref())).into(),
+        since_ms: p.and_then(|p| p.halted_at),
+    }))
+}
+
+/// The halt for the hourly report, which needs a time: a halt stored without
+/// one gets the time of the first report that sees it, and keeps it.
+pub(crate) fn dated_halt<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<(String, u64)>> {
+    rows.atomic(|| {
+        let Some(halt) = stored_halt(rows)? else {
+            return Ok(None);
+        };
+        if let Some(since) = halt.since_ms {
+            return Ok(Some((halt.reason, since)));
+        }
+        let mut p = match progress(rows)? {
+            Some(p) => p,
+            None => new_progress(rows, now, AuditFence::default())?,
+        };
+        p.halted_at = Some(now);
+        save(rows, &p, next_start(now))?;
+        Ok(Some((halt.reason, now)))
+    })
+}
+
+/// What a person needs to judge a halt. The numbers are the stored ones, read
+/// without any checked derivation: on a halted account they may not add up,
+/// and that is what the person is looking for. Reads the register and task
+/// rows and counts generations and sessions, never object rows or listings.
+pub(crate) fn control_figures<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Figures {
+        used_bytes: i64,
+        claimed_bytes: i64,
+        quota_bytes: u64,
+        open_claim_count: i64,
+        generations: u64,
+        containers: u64,
+    }
+    let f = query::<_, Figures>(
+        rows,
+        "SELECT used_bytes,claimed_bytes,quota_bytes,open_claim_count,
+            (SELECT COUNT(*) FROM v3_generations) AS generations,
+            (SELECT COUNT(*) FROM v3_containers) AS containers
+         FROM v2_registers WHERE id=1",
+        &[],
+    )?
+    .pop()
+    .ok_or_else(|| error("v3_registers_missing"))?;
+    let task = task(rows)?;
+    Ok(serde_json::json!({
+        "cleanup_halted": stored_halt(rows)?,
+        "used_bytes": f.used_bytes,
+        "charged_bytes": f.claimed_bytes,
+        "quota_bytes": engram_core::cloud::rows::effective_quota(f.quota_bytes),
+        "generations": f.generations,
+        "containers": f.containers,
+        "open_claims": f.open_claim_count,
+        "last_completed_ms": progress(rows)?.and_then(|p| p.last_completed_at),
+        "next_due_ms": task.map(|t| t.deadline),
+    }))
+}
+
+/// Lift the halt if it is still the expected one; false if it isn't. The
+/// stopped run is marked finished instead of left to continue: the next daily
+/// alarm then begins a new run, whose mark replaces the stopped run's mark and
+/// its unfinished scan before anything reads them. Candidates and deletion
+/// batches from completed scans stay, and the new run checks them again.
+pub(crate) fn resume<B: SqlBackend>(rows: &SqlRows<B>, expected: &Halt, now: u64) -> R<bool> {
+    rows.atomic(|| {
+        if stored_halt(rows)?.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        exec(rows, "UPDATE v2_registers SET halted=0 WHERE id=1", &[])?;
+        if let Some(mut p) = progress(rows)? {
+            p.finished = true;
+            p.health_reason = None;
+            p.halted_at = None;
+            save(rows, &p, next_start(now))?;
+        }
+        arm(rows, now)?;
+        Ok(true)
+    })
+}
+
 fn prefix<B: SqlBackend>(rows: &SqlRows<B>) -> R<String> {
     let first = rows
         .chain_page(0, None)?
@@ -1499,6 +1624,95 @@ mod tests {
         let second = slot + DAY + 15_000;
         assert!(begin(&rows, second).unwrap());
         assert_eq!(progress(&rows).unwrap().unwrap().epoch, second);
+    }
+
+    #[test]
+    fn every_reason_that_halts_the_sweep_has_its_own_word() {
+        use decide::{Contributor, ContributorKind::*};
+        let id = [1; 16];
+        let halting = [C1, C2, C3, C4, C5, C6, C7, E1, E2]
+            .into_iter()
+            .filter(|kind| {
+                let contributors = [Contributor {
+                    kind: *kind,
+                    ids: vec![id],
+                }];
+                matches!(
+                    decide::deletion_claim_check(&contributors, id),
+                    ClaimCheck::Halt(_)
+                )
+            })
+            .map(|kind| format!("{kind:?}"));
+        let mut words = std::collections::BTreeSet::new();
+        let mut reasons = 0;
+        for reason in [
+            Refusal::SetCorrupt.code(),
+            Refusal::ClosureDigestMismatch.code(),
+            Refusal::InvalidInput.code(),
+            "intent_mismatch",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain(halting)
+        {
+            let word = halt_word(Some(&format!("sweep_halted {reason}")));
+            assert_ne!(word, "other", "{reason}");
+            assert!(word.len() <= 64);
+            assert!(word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+            words.insert(word);
+            reasons += 1;
+        }
+        assert_eq!((reasons, words.len()), (10, 10));
+        for unknown in [
+            None,
+            Some("quota_audit_mismatch"),
+            Some("sweep_halted C9"),
+            Some("sweep_halted free text about an object"),
+        ] {
+            assert_eq!(halt_word(unknown), "other", "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn a_halt_without_a_time_keeps_the_time_of_the_first_report() {
+        let rows = ready_rows();
+        assert_eq!(dated_halt(&rows, 5).unwrap(), None);
+        exec(&rows, "UPDATE v2_registers SET halted=1 WHERE id=1", &[]).unwrap();
+        let undated = Halt {
+            reason: "other".into(),
+            since_ms: None,
+        };
+        assert_eq!(stored_halt(&rows).unwrap(), Some(undated));
+        for now in [7, 8] {
+            assert_eq!(
+                dated_halt(&rows, now).unwrap(),
+                Some(("other".to_string(), 7))
+            );
+        }
+        assert_eq!(stored_halt(&rows).unwrap().unwrap().since_ms, Some(7));
+    }
+
+    #[test]
+    fn a_resumed_sweep_waits_for_the_next_day_and_begins_again() {
+        let rows = ready_rows();
+        let slot = 30 * DAY + START_HOUR;
+        assert!(begin(&rows, slot).unwrap());
+        let mut p = progress(&rows).unwrap().unwrap();
+        p.phase = SweepPhase::Delete;
+        p.health_reason = Some("sweep_halted C1".into());
+        p.halted_at = Some(slot + 5);
+        save(&rows, &p, slot).unwrap();
+        exec(&rows, "UPDATE v2_registers SET halted=1 WHERE id=1", &[]).unwrap();
+
+        let halt = stored_halt(&rows).unwrap().unwrap();
+        assert!(!begin(&rows, slot + DAY).unwrap(), "still halted");
+        assert!(resume(&rows, &halt, slot + 10).unwrap());
+        assert!(!resume(&rows, &halt, slot + 10).unwrap(), "already lifted");
+        assert!(!begin(&rows, slot + 10).unwrap(), "not again today");
+        assert!(begin(&rows, slot + DAY).unwrap());
+        let p = progress(&rows).unwrap().unwrap();
+        assert_eq!((p.epoch, p.phase), (slot + DAY, SweepPhase::Scan));
+        assert_eq!(p.halted_at, None);
     }
 
     #[test]

@@ -114,11 +114,19 @@ function json(body, status = 200) {
 }
 
 // The harness routes only this fixture path to the stub's default fetch. The
-// actual erase still uses the named service binding, not Engram's fetch handler.
+// actual erase and cleanup calls still use the named service bindings, not
+// Engram's fetch handler.
 async function eraseFixture(request, env, operation) {
   if (operation === "erase") {
     try {
       return json(await env.ERASE_ENGRAM.erase(await request.json()));
+    } catch (error) {
+      return json({ type: error.name, code: error.message }, 409);
+    }
+  }
+  if (operation === "cleanup-show" || operation === "cleanup-resume") {
+    try {
+      return json(await env.CLEANUP_CONTROL[operation.slice("cleanup-".length)](await request.json()));
     } catch (error) {
       return json({ type: error.name, code: error.message }, 409);
     }
@@ -280,7 +288,10 @@ export class UsageIngestWithoutBackupStarted extends WorkerEntrypoint {
       Object.keys(value).sort().join(",") === [...expected].sort().join(",");
     const number = (value) => Number.isSafeInteger(value) && value >= 0;
     const generation = (value) => keys(value, ["number", "at_ms"]) && number(value.number) && number(value.at_ms);
-    if (!keys(record, ["schema", "account", "at_ms", "used_bytes", "quota_bytes", "objects", "newest_generation", "devices"]) ||
+    const { cleanup_halted: halted, ...rest } = record ?? {};
+    if (!keys(rest, ["schema", "account", "at_ms", "used_bytes", "quota_bytes", "objects", "newest_generation", "devices"]) ||
+        (halted !== undefined && (!keys(halted, ["reason", "since_ms"]) ||
+          !/^[a-z_]{1,64}$/.test(halted.reason) || !number(halted.since_ms))) ||
         record.schema !== "engram-account-state/v1" || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(record.account) ||
         ![record.at_ms, record.used_bytes, record.quota_bytes].every(number) ||
         !keys(record.objects, ["live", "delete_pending", "claimed"]) || !Object.values(record.objects).every(number) ||

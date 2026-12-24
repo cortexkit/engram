@@ -7,6 +7,8 @@ use worker::*;
 
 #[path = "account_erase.rs"]
 mod account_erase;
+#[path = "cleanup_control.rs"]
+mod cleanup_control;
 
 #[path = "purge_lifecycle.rs"]
 mod purge_lifecycle;
@@ -583,7 +585,9 @@ impl DurableObject for EngramAccountDo {
         .await;
         // A request suspended in a route may have been refused by its write
         // transaction after the order arrived. Return the same permanent code.
+        // The two internal services have their own answers for such an account.
         if route != crate::account_erase_rpc::PATH
+            && route != crate::cleanup_control_rpc::PATH
             && !erase_alarm_test
             && self.is_account_deleted()?
         {
@@ -721,6 +725,9 @@ impl EngramAccountDo {
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         if req.method() == Method::Post && req.path() == crate::account_erase_rpc::PATH {
             return self.accept_account_erase(&mut req).await;
+        }
+        if req.method() == Method::Post && req.path() == crate::cleanup_control_rpc::PATH {
+            return self.accept_cleanup_control(&mut req).await;
         }
         #[cfg(feature = "test-hooks")]
         if self.is_erase_alarm_test(&req)? {
@@ -1986,6 +1993,14 @@ impl EngramAccountDo {
             .is_ok_and(|value| value.to_string() == "1")
     }
 
+    /// The receiver refuses a whole record that has a member it doesn't know,
+    /// so a halted cleanup is reported only once the receiver knows it.
+    fn cleanup_halt_reported(&self) -> bool {
+        self.env
+            .var("ENGRAM_REPORT_CLEANUP_HALT")
+            .is_ok_and(|value| value.to_string() == "1")
+    }
+
     async fn maybe_send_account_state<B: rows_sql::SqlBackend + 'static>(
         &self,
         rows: &mut rows_sql::SqlRows<B>,
@@ -2027,7 +2042,15 @@ impl EngramAccountDo {
                 let counters = crate::v3::store::SqlStore::existing(rows)
                     .registers()
                     .map_err(|e| rows_sql::RowsError::Storage(e.code().into()))?;
-                crate::account_state::build(rows, &counters, account.clone(), now)?
+                let mut record =
+                    crate::account_state::build(rows, &counters, account.clone(), now)?;
+                if self.cleanup_halt_reported() {
+                    record.cleanup_halted =
+                        crate::v3::sweep::dated_halt(rows, now)?.map(|(reason, since_ms)| {
+                            crate::account_state::CleanupHalted { reason, since_ms }
+                        });
+                }
+                record
             };
             if rows_sql::wall_clock_ms().saturating_sub(started)
                 > crate::account_state::READ_BUDGET_MS

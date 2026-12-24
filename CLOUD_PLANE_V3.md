@@ -396,6 +396,58 @@ reports `quota_audit_mismatch` as a health reason without halting deletion for
 that mismatch alone. Corruption and unsafe claim-check hits do halt it. See
 `scan_step` in [`sweep.rs`](engram-worker/src/v3/sweep.rs#L752-L994).
 
+### When the sweep halts
+
+A halt sets `halted` in the account's registers and stores the reason and time
+in the sweep's task row. Backups continue, but nothing is deleted any more, so
+the account's storage only grows. The halt stays until a person lifts it;
+neither a new deploy nor the next day does. The reasons, with the code that
+`/state` shows and the word used in reports and by `CleanupControl`:
+
+| Stored code | Word | What was found |
+| --- | --- | --- |
+| `set_corrupt` | `set_corrupt` | A stored set or record is missing, unreadable or contradicts itself |
+| `closure_digest_mismatch` | `closure_digest_mismatch` | A session's objects don't match its stored digest |
+| `intent_mismatch` | `intent_mismatch` | The intent in R2 for a deletion batch has other contents than the batch |
+| `invalid_input` | `invalid_input` | A stored record was refused while the mark was built |
+| `C1` | `candidate_in_generation` | An object about to be deleted belongs to a kept backup |
+| `C2` | `candidate_in_entry_floor` | … to a backup section that a floor protects |
+| `C5` | `candidate_in_session` | … to a session |
+| `C6` | `candidate_in_session_index` | … to a session's index |
+| `C7` | `candidate_in_reconstruction` | … to a reconstruction (never in this build) |
+| `E1` | `candidate_in_recent_claim` | … to an upload named since the last completed scan |
+
+Any other code has the word `other`. The hourly account snapshot carries the
+halt once `ENGRAM_REPORT_CLEANUP_HALT` is on; see
+[METERING.md](engram-worker/METERING.md#account-storage-snapshots).
+
+`CleanupControl` is a named service entrypoint with two methods and no public
+route. Whoever can bind a service in the Worker's Cloudflare account can call
+it; there is no further switch or secret.
+
+- `show({account_id})` only reads. It answers with the halt (or null), used and
+  charged bytes, the quota, the number of generations, containers and open
+  claims, the last completed scan and the next due sweep. The figures are the
+  stored ones, unchecked, because on a halted account they may not add up. It
+  reads the register and task rows and counts generations and containers, never
+  objects.
+- `resume({account_id, expected_reason, expected_since_ms})` lifts the halt only
+  if both values are the stored ones. Otherwise it changes nothing and answers
+  `halt_mismatch` with the stored halt.
+
+Both refuse an account that is unknown, erased, being purged or wiped, or not
+ready for this cloud plane (`{ok: false, code}`).
+
+A resume deletes nothing and repairs nothing. It clears the halt and marks the
+stopped sweep finished, so the next daily sweep begins with a new mark, which
+replaces the stopped sweep's mark and unfinished scan. Candidates from completed
+scans and stored deletion batches stay. If the fault is still there, the new
+sweep halts again before it deletes the affected objects.
+
+From a developer's computer that is signed in to Wrangler,
+`node scripts/cleanup-control.mjs <account id>` shows the account, and
+`--execute` also lifts the halt it has just shown.
+
 ## Device-leased sessions
 
 Session state is in the account DO, not a session DO. One device lease fences
