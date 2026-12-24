@@ -10,6 +10,12 @@ use std::collections::BTreeSet;
 /// reads the new control head and signs in again with it.
 const RETRY_MS: i64 = 60_000;
 
+/// How long a purge waits for the usage ledger to take the account's last
+/// facts. Some are never taken: a fact the ledger rejected isn't sent again,
+/// and the ledger may no longer know the account. The person asked for
+/// deletion, so after this the purge goes on and those facts are lost.
+const LEDGER_WAIT_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Followup {
     pub account: String,
@@ -172,7 +178,8 @@ impl EngramAccountDo {
             })
             .await?;
         self.invalidate_purge_runtime_state();
-        crate::do_rows::storage(&self.state).set_alarm(1i64).await
+        // The caller goes on at once and sets the next step's alarm.
+        self.arm_purge_retry().await
     }
     pub(super) async fn purge_runtime_state(&self) -> Result<(Option<Followup>, bool)> {
         loop {
@@ -287,8 +294,15 @@ impl EngramAccountDo {
             .query_typed::<serde_json::Value>("SELECT hour FROM v2_usage_open LIMIT 1", &[])
             .map_err(Error::RustError)?;
         if meta.pending_facts != 0 || meta.flagged_facts != 0 || !open.is_empty() {
-            self.rearm_publish_alarm(rows).await?;
-            return Ok(false);
+            if rows.request_time() < frozen_at.saturating_add(LEDGER_WAIT_MS) {
+                self.rearm_publish_alarm(rows).await?;
+                return Ok(false);
+            }
+            console_error!(
+                "purge drops usage the ledger never took: account={account} pending={} rejected={}",
+                meta.pending_facts,
+                meta.flagged_facts
+            );
         }
         self.begin_purge_wipe(rows, account).await
     }

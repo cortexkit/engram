@@ -452,8 +452,10 @@ observed. Full hours and fractions that terminate are exact.
 - A metered GET's post can be lost (a failure, or the edge evicted before the
   post lands); that request is undercounted. Unpinned object GETs and object
   PUTs use best-effort Analytics Engine points instead.
-- A purge deletes the account object's storage, usage buffer included, so
-  facts not yet delivered when a purge completes are lost with it.
+- A purge deletes the account object's storage, usage buffer included. It waits
+  up to 30 days for the ledger to take every fact, trying again hourly, or daily
+  while the ledger refuses the account. Facts that the ledger hasn't answered or
+  has rejected by then are lost with the account.
 - A crash between a route's commit and the end-of-request flush loses that
   request's counts (never doubles them). `uploaded_bytes` and storage effects
   are recorded inside the route's own transaction and are not exposed to this.

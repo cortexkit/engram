@@ -324,7 +324,13 @@ impl EngramAccountDo {
                 return Ok(());
             }
         }
-        if followup.as_ref().is_some_and(|f| !f.ready) {
+        // A purge that waits for the ledger wakes for the ledger's next try. Every
+        // other unfinished step continues at once.
+        let awaits_ledger = frozen
+            && followup
+                .as_ref()
+                .is_some_and(|f| f.wipe.is_none() && !f.erase_objects);
+        if followup.as_ref().is_some_and(|f| !f.ready) && !awaits_ledger {
             crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
             return Ok(());
         }

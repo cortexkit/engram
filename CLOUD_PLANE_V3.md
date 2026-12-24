@@ -646,9 +646,9 @@ uses the normal no-source publication path and uploads its whole closure.
 ### Full account purge is different
 
 Backup wipe preserves the account. Full purge instead freezes/seals usage,
-waits for ledger acknowledgement, and removes account state, including every
-current v3 table and wrappers. The computer that signed the purge asks for each
-page of objects with `DELETE /purge`. If it stops for a minute, the Worker's
+waits up to 30 days for ledger acknowledgement, and removes account state,
+including every current v3 table and wrappers. The computer that signed the
+purge asks for each page of objects with `DELETE /purge`. If it stops for a minute, the Worker's
 alarm deletes the remaining pages by itself, and the account stays open for
 signing in until the last object is gone. Every step sets its next alarm before
 it touches storage, so an outage only delays it. The purge has its own resumable late-upload follow-up;

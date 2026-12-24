@@ -940,6 +940,50 @@ fn signed_purge_finishes_without_its_computer() {
     expect(&a.genesis(), 200);
 }
 
+fn purge_outlasts_a_ledger_that_never_acknowledges(marker: u8, mut rules: Value) {
+    const DAY: u64 = 24 * 60 * 60 * 1_000;
+    let h = harness();
+    let mut a = Account::new(&h, marker);
+    rules["account"] = engram_core::ulid::encode(a.id).into();
+    a.usage_op(json!({"op":"stub","path":"/__stub/rules","body":rules}));
+    a.sign_purge();
+    let signed = now();
+    assert_eq!(expect(&a.delete(), 200)["complete"], false);
+
+    // Waiting costs a wake an hour, not a loop without a pause.
+    let next = a.usage_op(json!({"op":"scheduled_alarm"}))["scheduled"].clone();
+    assert!(
+        next.as_u64().is_some_and(|next| next > now() + 4 * 60_000),
+        "the purge wakes again at {next}, now is {}",
+        now()
+    );
+
+    assert_eq!(a.followup_at(signed + 29 * DAY)["pending"], true);
+    assert_eq!(
+        expect(&a.delete(), 200)["complete"],
+        false,
+        "usage was dropped before the ledger had its thirty days"
+    );
+    for _ in 0..32 {
+        a.followup_at(signed + 31 * DAY);
+    }
+    assert_eq!(a.followup_at(signed + 31 * DAY)["pending"], false);
+    expect(&a.genesis(), 200);
+}
+
+#[test]
+fn purge_finishes_when_the_ledger_rejected_a_fact() {
+    purge_outlasts_a_ledger_that_never_acknowledges(0xf7, json!({"worker_requests":"rejected"}));
+}
+
+#[test]
+fn purge_finishes_when_the_ledger_does_not_know_the_account() {
+    purge_outlasts_a_ledger_that_never_acknowledges(
+        0xf8,
+        json!({"batchStatus":409,"batchCode":"account_not_active"}),
+    );
+}
+
 #[test]
 fn purge_followup_keeps_an_alarm_when_storage_fails() {
     let h = harness();
