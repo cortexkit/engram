@@ -1,3 +1,4 @@
+pub(crate) mod damaged;
 mod origin;
 mod recovery;
 mod restore;

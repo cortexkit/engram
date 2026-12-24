@@ -763,15 +763,50 @@ pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
 /// install those with the database. Nothing else writes a freshly restored file,
 /// so treating it as unchangeable does not weaken the check. It also checks the
 /// file alone: a `-wal` already beside it is ignored rather than read.
-pub(crate) fn restored_integrity_check(db: &Path) -> Result<(), DbCaptureError> {
-    let conn = closed::open_file_alone(db)?;
-    let result: String = conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .map_err(|e| DbCaptureError::IntegrityFailed(format!("check query: {e}")))?;
-    if result != "ok" {
-        return Err(DbCaptureError::IntegrityFailed(result));
-    }
-    Ok(())
+///
+/// `None` means that SQLite calls the database sound.
+pub(crate) fn restored_database_finding(db: &Path) -> Option<crate::restore::DatabaseFinding> {
+    let (checked, detail) = match closed::open_file_alone(db) {
+        Err(error) => (false, format!("{error:?}")),
+        Ok(conn) => match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
+            Ok(result) if result == "ok" => return None,
+            Ok(result) => (true, result),
+            Err(error) => (shows_damage(&error), error.to_string()),
+        },
+    };
+    // One line is enough to recognise the problem. The rest can be long.
+    let first = detail
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with("***"))
+        .unwrap_or("integrity_check gave no answer");
+    Some(crate::restore::DatabaseFinding {
+        checked,
+        detail: first.chars().take(200).collect(),
+    })
+}
+
+/// Whether a failed check says that the file is damaged. Every other failure is
+/// the check's own: this build lacks something the database uses, or the disk
+/// could not be read.
+fn shows_damage(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    // A schema that names something this build lacks is also reported as
+    // corrupt, with the missing thing in the message.
+    let message = error.to_string();
+    let lacks_something = [
+        "no such function",
+        "no such module",
+        "no such collation",
+        "no such tokenizer",
+        "unknown tokenizer",
+    ]
+    .iter()
+    .any(|missing| message.contains(missing));
+    !lacks_something
+        && matches!(
+            error.sqlite_error_code(),
+            Some(DatabaseCorrupt | NotADatabase)
+        )
 }
 
 fn remove_plaintext_snapshot_dir(snapshot_dir: &Path) -> Result<(), DbCaptureError> {

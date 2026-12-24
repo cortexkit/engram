@@ -3059,7 +3059,7 @@ fn pagedb_prepared_assembled_bytes_changed_refuses_install() {
     // database, so structural validation alone would accept this mutation.
     bytes[63] ^= 1;
     fs::write(&prepared, &bytes).unwrap();
-    restored_integrity_check(&prepared).unwrap();
+    assert_eq!(restored_database_finding(&prepared), None);
     let plan = run.plan_entry("db").unwrap();
     let result = run.install_entry("db", &plan, &mut journal, &|_| Ok(()));
     assert!(
@@ -3560,6 +3560,7 @@ include!("dedup.rs");
 include!("slab_target.rs");
 
 mod closed;
+mod damaged;
 mod escalation;
 mod leaf_packing;
 mod map_shape;

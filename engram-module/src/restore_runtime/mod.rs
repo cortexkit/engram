@@ -1,3 +1,4 @@
+pub(crate) mod damaged;
 pub(crate) mod database_names;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
@@ -275,6 +276,8 @@ impl EngramState {
     /// "targetRoot": "..." (optional for repo-only selections, whose
     /// exact checkout paths must still be bound roots in Agents and Projects),
     /// "privateTarget": bool (optional; requires an existing empty, private targetRoot),
+    /// "allowDamaged": bool (optional, only with privateTarget: take a database
+    /// that was already damaged when it was backed up, or can't be checked),
     /// "paths": ["..."] (optional entry IDs or entry ID/child paths),
     /// "entry": "..." (legacy optional filter) }.
     ///
@@ -338,6 +341,7 @@ impl EngramState {
             self.enrollment_checked()?
         };
         let private = private_target_requested(params)?;
+        let allow_damaged = damaged::allowed(params, private)?;
         #[cfg(not(any(unix, windows)))]
         if private {
             return Err((
@@ -663,6 +667,7 @@ impl EngramState {
                 origin,
                 warnings: origin_warnings,
                 dry_run: params["dryRun"].as_bool().unwrap_or(false),
+                allow_damaged,
             })?;
             return Ok(echo_restore_paths(result, requested_paths.as_deref()));
         }
@@ -814,6 +819,7 @@ impl EngramState {
                 keep_backup,
                 consented_plan: Vec::new(),
                 preparations: Default::default(),
+                damaged: Default::default(),
                 scratch_dirs,
                 targets: if target_root.is_none() || scoped.is_some() {
                     targets
@@ -847,6 +853,7 @@ impl EngramState {
         // The overwrite gate uses the verified preparation, including the
         // assembled file digest that is not available in a PageDb preview.
         let mut plan = Vec::new();
+        let mut damaged = std::collections::BTreeMap::new();
         for entry in &entries {
             let preparation = journal
                 .detail
@@ -862,7 +869,12 @@ impl EngramState {
                 run.plan_prepared_entry(&entry.entry_id, preparation)
                     .map_err(restore_plan_error)?,
             );
+            let found = damaged::found(&entry.entry_id, preparation, &labels, true);
+            if !found.is_empty() {
+                damaged.insert(entry.entry_id.clone(), found);
+            }
         }
+        journal.detail.damaged = damaged;
         journal.detail.consented_plan.clone_from(&plan);
         // Bind the complete plan once before any Installing intent. Prepared
         // rows already have durable recovery paths, but no destructive consent.
@@ -1073,9 +1085,11 @@ impl EngramState {
         if !cleanup_pending.is_empty() {
             result["cleanupPending"] = json!(cleanup_pending);
         }
+        let damaged: Vec<_> = journal.detail.damaged.into_values().flatten().collect();
+        damaged::add_to(&mut result, &damaged);
         Ok(echo_restore_paths(result, requested_paths.as_deref()))
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

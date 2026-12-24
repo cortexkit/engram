@@ -1333,6 +1333,24 @@
         }
       }
     },
+    "restore-private-damaged-database": {
+      "frame": "error",
+      "method": "restore.run",
+      "reply": {
+        "code": "restored_database_damaged",
+        "detail": {
+          "damaged": [
+            {
+              "detail": "row 1 missing from index by_a",
+              "entryId": "cingulate/approvals",
+              "path": "cingulate/approvals",
+              "sentence": "The database of Approvals was already damaged when it was backed up. It was not restored."
+            }
+          ]
+        },
+        "message": "The database of Approvals was already damaged when it was backed up. It was not restored."
+      }
+    },
     "restore-start": {
       "frame": "response",
       "method": "restore.start",
@@ -1397,6 +1415,70 @@
             "report": [],
             "restored": [
               "configs/tree"
+            ],
+            "retainedUnconsentedData": [],
+            "warnings": []
+          },
+          "startedAt": 1800000000000
+        }
+      }
+    },
+    "restore-status-damaged-database": {
+      "frame": "response",
+      "method": "restore.status",
+      "reply": {
+        "result": {
+          "bytesDone": 24834,
+          "bytesTotal": 24834,
+          "damaged": [
+            {
+              "detail": "row 1 missing from index by_a",
+              "entryId": "cingulate/approvals",
+              "path": "approvals.db",
+              "sentence": "The database of Approvals was already damaged when it was backed up. It was restored as it is."
+            }
+          ],
+          "objectsDone": 6,
+          "objectsTotal": 6,
+          "phase": "done",
+          "result": {
+            "damaged": [
+              {
+                "detail": "row 1 missing from index by_a",
+                "entryId": "cingulate/approvals",
+                "path": "approvals.db",
+                "sentence": "The database of Approvals was already damaged when it was backed up. It was restored as it is."
+              }
+            ],
+            "detail": "restored; §9 journal in the module store",
+            "generation": 1,
+            "origin": {
+              "author": "00000000000000000000000000000001",
+              "thisMachine": true
+            },
+            "plan": [
+              {
+                "action": "add",
+                "bytes": 20480,
+                "entry": "cingulate/approvals",
+                "path": "approvals.db"
+              },
+              {
+                "action": "add",
+                "bytes": 96000,
+                "entry": "healthy/files",
+                "path": "data.bin"
+              }
+            ],
+            "preRestoreBackup": "/example/restore-backups/00000000000000000000000000000001",
+            "preRestoreBackups": {
+              "cingulate/approvals": "/example/restore-backups/00000000000000000000000000000001",
+              "healthy/files": "/example/restore-backups/00000000000000000000000000000001"
+            },
+            "report": [],
+            "restored": [
+              "cingulate/approvals/approvals.db",
+              "healthy/files"
             ],
             "retainedUnconsentedData": [],
             "warnings": []

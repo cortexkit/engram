@@ -102,6 +102,10 @@ struct Status {
     detail: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recovered: bool,
+    /// Restored databases to name to the person. Also here, not only in
+    /// `result`, because a restore that finished after a crash has no result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    damaged: Vec<crate::restore_runtime::damaged::DamagedDatabase>,
 }
 
 impl Status {
@@ -118,6 +122,7 @@ impl Status {
             refusal: None,
             detail: None,
             recovered: false,
+            damaged: Vec::new(),
         }
     }
 

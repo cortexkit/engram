@@ -1,7 +1,7 @@
 use super::{
-    check_object_bytes, fetch_verified_object, read_ahead::ReadAhead, restore_bytes, set_item_mode,
-    set_private_dir, set_private_file, verify_page_db, ChunkSource, PreparedNode, RestoreError,
-    SlabCache,
+    check_database, check_object_bytes, fetch_verified_object, read_ahead::ReadAhead,
+    restore_bytes, set_item_mode, set_private_dir, set_private_file, ChunkSource, DatabaseFinding,
+    PreparedNode, RestoreError, SlabCache,
 };
 use crate::{
     capture_db::{
@@ -126,7 +126,7 @@ pub(super) fn restore_page_db_with_mode(
     tip_ref: &ObjRef,
     dest: &Path,
     mode: Option<u16>,
-) -> Result<PreparedNode, RestoreError> {
+) -> Result<(PreparedNode, Option<DatabaseFinding>), RestoreError> {
     let map = fetch_page_map(source, tip_ref)?;
     let page_bytes = map.header.page_bytes as usize;
     let file_bytes = u64::from(map.header.page_count) * page_bytes as u64;
@@ -196,12 +196,13 @@ pub(super) fn restore_page_db_with_mode(
             set_item_mode(dest, mode)?;
         }
         crate::durability::flush_writer(raw)?;
-        verify_page_db(dest)?;
-        Ok(PreparedNode {
+        let finding = check_database(dest)?;
+        let node = PreparedNode {
             digest: *hasher.finalize().as_bytes(),
             bytes: file_bytes,
             symlink: false,
-        })
+        };
+        Ok((node, finding))
     })();
     if result.is_err() {
         drop(file);

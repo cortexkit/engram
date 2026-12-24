@@ -478,6 +478,31 @@ also appears in `cleanupPending` (an array of entry IDs). This field is absent
 when every entry's retirement succeeded. Startup recovery retries the cleanup;
 the restored entry does not need to be installed again.
 
+### `damaged`: a database that was damaged when it was backed up
+
+Every restored database is checked with SQLite's `integrity_check`, after every
+object, digest and length proved right. If only that check objects, the database
+is byte for byte what was backed up. It is restored as it is, the other entries
+go on, and the reply names it:
+
+`damaged: [{"entryId", "path", "sentence", "detail", "checked"?}]`
+
+`sentence` is for the person, for example "The database of Approvals was already
+damaged when it was backed up. It was restored as it is." `detail` is SQLite's
+first words, cut at 200 characters; it names tables and indexes, never the
+contents of rows. `checked: false` means that the check itself couldn't run, for
+example because of a missing extension or collation, so nothing is known about
+the database; otherwise the member is absent. `damaged` is absent when there is
+nothing to name. A finished `restore.start` job has `damaged` in its `result`
+and beside it. A job that finished after a restart has no `result` but still has
+`damaged`. A wrong digest, length or signature fails the restore as before.
+
+With `privateTarget:true` such a database is refused instead, with
+`restored_database_damaged` and the same list in `detail.damaged`, and nothing
+is written: the caller imports what it gets and could take a damaged database
+for a good one. `allowDamaged:true` takes it, and the reply then has `damaged`.
+`allowDamaged` without `privateTarget` is `invalid_request`.
+
 On Windows, `target_unsupported_reparse_point` refuses a plan containing a
 reparse point that is not a link, such as a cloud-file placeholder. The error
 names the node in `detail.path`.
@@ -1289,6 +1314,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `busy`, `restore_recovery_pending` | Start could not take the run slot or cannot run until restore recovery is resolved. `detail.jobId` is present when a job for this account holds the slot. |
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
+| `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |
 | `restore_installing` | Restore cancellation is too late to interrupt installation. |
 | `interrupted_by_restart` | Terminal job refusal when restart interrupted work before install. Other background refusals keep the existing restore/export classifications (for example `target_in_use`, `restore_failed`, or `export_incomplete`). |
 | `internal_error`, `response_too_large` | Request or delivery failed internally, or the encoded body exceeds the common reply cap. |

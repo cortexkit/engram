@@ -24,6 +24,7 @@ pub(crate) fn validate_job_params(params: &Value, device: [u8; 16]) -> Result<()
             "privateTarget requires restore.run".into(),
         ));
     }
+    super::damaged::allowed(params, false)?;
     let remote = requested_generation_device(params)?.is_some_and(|id| id != device);
     match params.get("generation") {
         None | Some(Value::Null) if remote => Err((

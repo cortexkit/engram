@@ -1101,6 +1101,7 @@ fn backup_app_contract_samples_match_production_replies() {
         account,
     ));
     paused_upload_replies(&runtime, &mut samples);
+    damaged_database_replies(&runtime, &mut samples);
     runtime.block_on(quota_replies(&mut route, &mut samples));
     runtime.block_on(left_out_replies(&mut route, &mut samples, account));
     runtime.block_on(credit_replies(&mut route, &mut samples, account));
@@ -1546,6 +1547,71 @@ fn paused_upload_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sample
     ));
     drop((route, state, store));
     fs::remove_dir_all(path).unwrap();
+}
+
+/// A module's database that was damaged when it was backed up.
+fn damaged_database_replies(runtime: &tokio::runtime::Runtime, samples: &mut Samples<'_>) {
+    use std::os::unix::fs::DirBuilderExt;
+    let damaged = crate::restore_runtime::tests::damaged::backed_up("b");
+    let home = damaged.home.clone();
+    let private = home.join("private");
+    fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+    let mut request = damaged.request(&home.join("restored"));
+    let mut refused = damaged.request(&private);
+    refused["privateTarget"] = json!(true);
+    let data = home.join("engram");
+    let mut own = Samples {
+        root: &data,
+        ids: [(
+            crate::hex16(&damaged.state.enrollment().unwrap().device_pseudonym),
+            format!("{:032x}", 1),
+        )]
+        .into(),
+        replies: BTreeMap::new(),
+    };
+    let mut route = Route::new(damaged.state);
+    runtime.block_on(async {
+        request["requestKey"] = json!("damaged");
+        let started = route
+            .call(&mut own, "start", "restore.start", request, None)
+            .await;
+        let id = &started["result"]["jobId"];
+        finished_job(&mut route, id, "done").await;
+        let done = route
+            .call(
+                &mut own,
+                "restore-status-damaged-database",
+                "restore.status",
+                json!({"jobId":id}),
+                None,
+            )
+            .await;
+        assert_eq!(
+            done["result"]["damaged"],
+            done["result"]["result"]["damaged"]
+        );
+        route
+            .call(
+                &mut own,
+                "restore-private-damaged-database",
+                "restore.run",
+                refused,
+                Some("restored_database_damaged"),
+            )
+            .await;
+    });
+    own.replies.remove("start");
+    // The size of the encrypted lists changes a little from run to run.
+    let status = &mut own
+        .replies
+        .get_mut("restore-status-damaged-database")
+        .unwrap()["reply"]["result"];
+    assert_eq!(status["bytesDone"], status["bytesTotal"]);
+    status["bytesDone"] = json!(24_834);
+    status["bytesTotal"] = json!(24_834);
+    samples.replies.append(&mut own.replies);
+    drop(route);
+    fs::remove_dir_all(home).unwrap();
 }
 
 fn activity_totals(state: &EngramState) {

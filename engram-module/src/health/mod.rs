@@ -1,6 +1,6 @@
 pub(crate) mod journal_summary;
 pub(crate) mod left_out;
-mod module_names;
+pub(crate) mod module_names;
 pub(crate) mod repos;
 pub(crate) mod status;
 

@@ -1124,6 +1124,7 @@ fn restore_journal_plan_bytes_are_linear_in_entry_count() {
             scratch_dirs: Default::default(),
             targets: Default::default(),
             preparations: Default::default(),
+            damaged: Default::default(),
         };
         let ids: Vec<_> = (0..count)
             .map(|index| format!("resume/t{index:05}"))
@@ -1211,6 +1212,7 @@ fn restore_journal_preparation_evidence_survives_reopen_and_progress() {
             },
         )]),
         original_absent: false,
+        ..Default::default()
     };
     let mut journal = StoreJournal {
         job: None,
@@ -1298,6 +1300,7 @@ fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
                     },
                 )]),
                 original_absent: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1464,6 +1467,7 @@ fn seed_unresolved_live(
             scratch_dirs: Default::default(),
             targets: [(entry_id.into(), live.to_path_buf())].into(),
             preparations: Default::default(),
+            damaged: Default::default(),
         },
         phase,
     );
@@ -2362,6 +2366,7 @@ async fn startup_recovers_workspace_targets_without_current_workspace_config() {
         scratch_dirs: std::collections::BTreeMap::from([(id.into(), scratch.clone())]),
         targets: std::collections::BTreeMap::from([(id.into(), live.clone())]),
         preparations: Default::default(),
+        damaged: Default::default(),
     };
     seed_shared_startup_restore(&store, restore_id, id, detail, "installed");
     drop(store);

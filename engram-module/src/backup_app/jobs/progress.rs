@@ -180,6 +180,8 @@ impl Job {
             match result {
                 Ok(result) => {
                     progress.status.phase = Phase::Done;
+                    progress.status.damaged =
+                        serde_json::from_value(result["damaged"].clone()).unwrap_or_default();
                     progress.status.result = Some(result);
                 }
                 Err(refusal) => {

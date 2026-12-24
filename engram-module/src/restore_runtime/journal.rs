@@ -14,6 +14,11 @@ pub(crate) struct RestoreJournalDetail {
     /// destinations locally so boot recovery does not depend on current config.
     #[serde(default)]
     pub(crate) targets: std::collections::BTreeMap<String, PathBuf>,
+    /// By journal entry, the databases to name to the person. Recorded before
+    /// the first install, so that a restore which finishes after a crash can
+    /// still say it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) damaged: std::collections::BTreeMap<String, Vec<super::damaged::DamagedDatabase>>,
     /// Old journals lack this evidence and cannot prove live or temp prepared.
     /// New installs always require it, including for an empty tree.
     #[serde(default, skip_serializing)]

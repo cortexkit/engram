@@ -28,6 +28,17 @@ fails with `cloud_read_error` or `local_read_error`, with `detail.object` and
 `detail.retryable: true`. Neither code claims the backup is damaged; a missing
 or unauthenticated object still is (see [Restore replies and refusals](SCHEMAS.stage2.md#restore-replies-and-refusals)).
 
+**Look at `damaged` before you import.** A database can be damaged before it is
+backed up. Its backup is then a faithful copy, and `restore.run` gives it back
+with every other entry and names it in
+[`damaged`](SCHEMAS.stage2.md#damaged-a-database-that-was-damaged-when-it-was-backed-up).
+Success alone therefore doesn't mean that a database is sound. An owner that
+imports restored data must read `damaged` first, and either refuse a database
+named there or salvage what it can read from it. `checked: false` means that
+SQLite couldn't check the database here; the owner, which has the extensions and
+collations it uses, checks it itself. A restore with `privateTarget` refuses
+with `restored_database_damaged` unless the call says `allowDamaged: true`.
+
 ## Origin diagnostics
 
 Every successful `restore.run` reply, including `dryRun` plans, includes

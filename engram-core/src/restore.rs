@@ -72,6 +72,23 @@ pub struct PreparedEntry {
     /// Set durably only after install observes an absent preimage, before it
     /// publishes the absence marker. Legacy journals have no such proof.
     pub original_absent: bool,
+    /// By item path, the databases that SQLite did not call sound although
+    /// their bytes are the ones that were backed up. They install like any
+    /// other item. The caller names them to the person, and records them
+    /// itself, because it knows them by the names of the request.
+    #[serde(skip)]
+    pub database_findings: BTreeMap<String, DatabaseFinding>,
+}
+
+/// What `PRAGMA integrity_check` left open about a restored database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseFinding {
+    /// `true`: SQLite found damage. `false`: the check itself could not run,
+    /// for example because the database needs an extension that isn't there.
+    pub checked: bool,
+    /// SQLite's first words about it, cut short. They name tables and indexes,
+    /// never the contents of rows.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -638,7 +655,12 @@ pub fn restore_page_db(
     tip_ref: &ObjRef,
     dest: &Path,
 ) -> Result<(), RestoreError> {
-    restore_page_db_with_mode(source, tip_ref, dest, None).map(|_| ())
+    let (_, finding) = restore_page_db_with_mode(source, tip_ref, dest, None)?;
+    let sound = refuse_finding(dest, finding);
+    if sound.is_err() {
+        let _ = crate::restore_fs::remove_file(dest);
+    }
+    sound
 }
 
 /// The row for page `idx` of a materialized map and the slab holding it. The
@@ -692,16 +714,13 @@ pub fn spread_sample(len: usize, count: usize) -> Vec<usize> {
         .collect()
 }
 
-fn verify_page_db(path: &Path) -> Result<(), RestoreError> {
+/// Ask SQLite about a database whose bytes were just proven to be the backed-up
+/// ones. Its answer can no longer mean that the backup or the restore is at
+/// fault, so it is a finding to report, not an error.
+fn check_database(path: &Path) -> Result<Option<DatabaseFinding>, RestoreError> {
     #[cfg(feature = "capture-db")]
     {
-        crate::capture_db::restored_integrity_check(path).map_err(|error| {
-            RestoreError::ValidationFailed(format!(
-                "{}: restored database failed integrity_check: {error:?}",
-                path.display()
-            ))
-        })?;
-        Ok(())
+        Ok(crate::capture_db::restored_database_finding(path))
     }
     #[cfg(not(feature = "capture-db"))]
     {
@@ -710,6 +729,21 @@ fn verify_page_db(path: &Path) -> Result<(), RestoreError> {
             path.display()
         )))
     }
+}
+
+/// The same for a caller that takes only sound databases.
+fn require_sound_database(path: &Path) -> Result<(), RestoreError> {
+    refuse_finding(path, check_database(path)?)
+}
+
+fn refuse_finding(path: &Path, finding: Option<DatabaseFinding>) -> Result<(), RestoreError> {
+    finding.map_or(Ok(()), |finding| {
+        Err(RestoreError::ValidationFailed(format!(
+            "{}: restored database failed integrity_check: {}",
+            path.display(),
+            finding.detail
+        )))
+    })
 }
 
 /// Materialize selected manifest items into an engram-owned directory without
@@ -828,7 +862,7 @@ pub fn materialize_selected(
             file_item::copy_verified(source, &mut slabs, &mut ahead, item, &mut file)?;
             crate::durability::flush_writer(&file)?;
             if item.kind == crate::commit::ItemKind::Db {
-                verify_page_db(&dest)?;
+                require_sound_database(&dest)?;
             }
             incomplete.complete = true;
             copied.push(item.path.clone());
@@ -1770,9 +1804,14 @@ impl RestoreRun<'_> {
                 #[cfg(feature = "capture-db")]
                 if let Some(tip) = page_map_tip(item) {
                     ahead.page_db_boundary(&mut slabs);
-                    let expected =
+                    let (expected, finding) =
                         restore_page_db_with_mode(self.source, tip, &dest, Some(item.mode))?;
                     preparation.nodes.insert(item.path.clone(), expected);
+                    if let Some(finding) = finding {
+                        preparation
+                            .database_findings
+                            .insert(item.path.clone(), finding);
+                    }
                     continue;
                 }
                 // Hash and write one piece at a time. Only a bounded fetch
@@ -1816,7 +1855,11 @@ impl RestoreRun<'_> {
                 set_item_mode(&dest, item.mode)?;
                 crate::durability::flush_writer(&fh)?;
                 if item.kind == crate::commit::ItemKind::Db {
-                    verify_page_db(&dest)?;
+                    if let Some(finding) = check_database(&dest)? {
+                        preparation
+                            .database_findings
+                            .insert(item.path.clone(), finding);
+                    }
                 }
                 incomplete.complete = true;
                 preparation.nodes.insert(

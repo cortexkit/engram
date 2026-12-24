@@ -53,10 +53,11 @@ fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
             // A job and its restore journal use the same id. Treat the
             // journal as authoritative if the crash came between its first
             // Installing write and the job status update.
-            let (entries, _) = scope
+            let (entries, detail) = scope
                 .store
                 .restore_rows_shared(row.job_id)
                 .map_err(storage)?;
+            status.damaged = installed_damaged(&entries, detail.as_deref());
             if let Some(refusal) = state.job_recovery_refusal(row.job_id) {
                 interruption = refusal.into();
             } else if !entries.is_empty() && entries.iter().all(|entry| entry.state == "committed")
@@ -102,4 +103,23 @@ fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
             .map_err(storage)?;
     }
     Ok(())
+}
+
+/// The damaged databases among the entries that the interrupted restore put in
+/// place. Journals of older builds name none.
+fn installed_damaged(
+    entries: &[engram_store::RestoreRow],
+    detail: Option<&[u8]>,
+) -> Vec<crate::restore_runtime::damaged::DamagedDatabase> {
+    let Some(mut detail) = detail.and_then(|detail| {
+        serde_json::from_slice::<crate::restore_runtime::RestoreJournalDetail>(detail).ok()
+    }) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.state == "committed")
+        .filter_map(|entry| detail.damaged.remove(&entry.entry_id))
+        .flatten()
+        .collect()
 }

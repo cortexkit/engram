@@ -30,6 +30,7 @@ fn journal_failure_before_install_leaves_live_untouched() {
                     },
                 )]),
                 original_absent: false,
+                ..Default::default()
             })
         }
         fn record_preparation(
@@ -228,6 +229,7 @@ fn crash_after_absence_marker_create_exposes_no_torn_marker_and_can_retry() {
                     },
                 )]),
                 original_absent: true,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -1030,6 +1030,7 @@ pub(crate) fn startup_restore_proofs(
                 },
             )]),
             original_absent: false,
+            ..Default::default()
         },
     )
 }
@@ -1085,6 +1086,7 @@ pub(crate) fn startup_restore_fixture(
                 scratch_dirs: Default::default(),
                 targets: Default::default(),
                 preparations: Default::default(),
+                damaged: Default::default(),
             })
             .unwrap(),
         )

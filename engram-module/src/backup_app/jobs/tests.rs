@@ -418,6 +418,69 @@ async fn boot_reconciles_job_states_and_replays_an_unanswered_start() {
     }
 }
 
+/// The daemon can stop between the check of a restored database and the reply.
+#[test]
+fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
+    use crate::restore_runtime::tests::damaged::{backed_up, Damaged};
+    let _kdf_slot = crate::test_support::kdf();
+    let f = backed_up("b");
+    let request = |target: &str| f.request(&f.home.join(target));
+    let (interrupted, uninterrupted) = (request("interrupted"), request("uninterrupted"));
+    let Damaged { home, state, .. } = f;
+    let restore = |state: &EngramState, id, params: &Value| {
+        let scope = Scope::read(state).unwrap();
+        let now = now_ms();
+        scope
+            .store
+            .with_backup_app_write(scope.account, |tx| {
+                tx.insert_job(
+                    &BackupJob {
+                        job_id: id,
+                        kind: BackupJobKind::Restore,
+                        started_at_ms: now,
+                        status: Status::planning(now).encode(),
+                    },
+                    now,
+                )
+            })
+            .unwrap();
+        let job = Arc::new(Job::new(id, scope));
+        let result = state.restore_run_inner(params, Some(&job)).unwrap();
+        assert_eq!(result["damaged"][0]["entryId"], "cingulate/approvals");
+        (job, result)
+    };
+    let stored = |state: &EngramState, id| {
+        let scope = Scope::read(state).unwrap();
+        let rows = scope.store.backup_jobs(scope.account, now_ms()).unwrap();
+        let row = rows.iter().find(|row| row.job_id == id).unwrap();
+        serde_json::from_slice::<Status>(&row.status)
+            .unwrap()
+            .json()
+    };
+
+    // The job never learns how this restore ended.
+    let (job, result) = restore(&state, [95; 16], &interrupted);
+    assert!(stored(&state, [95; 16]).get("damaged").is_none());
+    drop((job, state));
+    let (_, state) = crate::test_support::ceremony_test_state_at(home.join("engram"));
+    state.recover_pending_restore_runs().unwrap();
+    recover_jobs(&state).unwrap();
+    let recovered = stored(&state, [95; 16]);
+    assert_eq!(recovered["phase"], "done", "{recovered}");
+    assert_eq!(recovered["recovered"], true);
+    assert!(recovered.get("result").is_none());
+    assert_eq!(recovered["damaged"], result["damaged"]);
+
+    let (job, result) = restore(&state, [96; 16], &uninterrupted);
+    job.finish(Ok(result.clone()), &uninterrupted, BackupJobKind::Restore);
+    let finished = stored(&state, [96; 16]);
+    assert_eq!(finished["phase"], "done");
+    assert_eq!(finished["damaged"], result["damaged"]);
+    assert_eq!(finished["result"], result);
+    drop((job, state));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn cancelled_export_removes_the_new_directory() {
     use crate::export::{CloudObjectReader, ExportError};

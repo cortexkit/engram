@@ -89,6 +89,7 @@ pub(super) struct Request<'a> {
     pub origin: super::RestoreOrigin,
     pub warnings: Vec<Value>,
     pub dry_run: bool,
+    pub allow_damaged: bool,
 }
 
 impl PrivateTarget {
@@ -120,6 +121,7 @@ impl PrivateTarget {
             origin,
             mut warnings,
             dry_run,
+            allow_damaged,
         } = request;
         let work = restore_root.join(format!("{SCRATCH_PREFIX}{}", hex16(&restore_id)));
         // Scope selectors against an absent path in Engram's scratch area, not
@@ -183,6 +185,7 @@ impl PrivateTarget {
 
         let mut output = Directory::default();
         let mut plan = Vec::new();
+        let mut damaged = Vec::new();
         for entry in &entries {
             let id = &entry.entry_id;
             let dest = targets[id].strip_prefix(&absent).map_err(failed)?;
@@ -192,6 +195,7 @@ impl PrivateTarget {
                 .0
                 .remove(id)
                 .ok_or_else(|| failed("missing verified preparation"))?;
+            damaged.extend(super::damaged::found(id, &prep, &labels, allow_damaged));
             let file_root = engram_core::repo_backup::file_basename(id).is_some();
             if !file_root {
                 output.directory(dest)?;
@@ -213,6 +217,10 @@ impl PrivateTarget {
             }
         }
 
+        if !allow_damaged && !damaged.is_empty() {
+            return Err(super::damaged::refusal(&damaged));
+        }
+
         #[cfg(test)]
         super::BEFORE_PRIVATE_TARGET_PUBLISH.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -220,7 +228,7 @@ impl PrivateTarget {
             }
         });
         self.publish(&mut output)?;
-        Ok(json!({
+        let mut result = json!({
             "generation": generation_label,
             "origin": origin.json(),
             "warnings": warnings,
@@ -231,7 +239,9 @@ impl PrivateTarget {
             "preRestoreBackups": {},
             "retainedUnconsentedData": [],
             "detail": "restored to the verified private target",
-        }))
+        });
+        super::damaged::add_to(&mut result, &damaged);
+        Ok(result)
     }
 
     #[cfg(unix)]
@@ -624,6 +634,7 @@ mod tests {
                 },
                 warnings: vec![],
                 dry_run: false,
+                allow_damaged: false,
             })
             .unwrap_err();
         assert_eq!(refusal.0, "restore_failed", "{refusal:?}");
