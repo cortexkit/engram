@@ -54,9 +54,22 @@ async fn say(computer: &mut Computer, text: &str) -> Value {
 
 #[test]
 fn every_computer_starts_again_after_the_account_was_deleted_on_the_real_local_worker() {
-    if support::run_as_ckdev_test() {
-        return;
+    if !support::run_as_ckdev_test() {
+        start_again_in(NEW_ACCOUNT);
     }
+}
+
+#[test]
+fn every_computer_gets_into_a_new_backup_of_the_same_account_on_the_real_local_worker() {
+    if !support::run_as_ckdev_test() {
+        start_again_in(ACCOUNT);
+    }
+}
+
+/// Laptop finds out only after Desk has started again if the account is the same
+/// one, and before that if it is another one.
+fn start_again_in(new_account: [u8; 16]) {
+    let same = new_account == ACCOUNT;
     let _kdf = support::kdf();
     let _worker = cloud_v2::serial();
     let Some(wrangler) = cloud_v2::required_runtime() else {
@@ -69,14 +82,14 @@ fn every_computer_starts_again_after_the_account_was_deleted_on_the_real_local_w
         .unwrap()
         .account_jwt()
         .to_owned();
-    let new_id = engram_core::ulid::encode(NEW_ACCOUNT);
+    let new_id = engram_core::ulid::encode(new_account);
     let credit =
         json!({"mode":"prepaid","state":"ok","since_ms":null,"delete_after_ms":null,"version":1});
     let rules = new_cloud
-        .client_for_account(NEW_ACCOUNT)
+        .client_for_account(new_account)
         .unwrap()
         .post_v2(
-            NEW_ACCOUNT,
+            new_account,
             "test-usage",
             &json!({"op":"stub","path":"/__stub/rules","body":{"account":new_id,"credit":credit}}),
             V2Credential::AccountJwt,
@@ -98,12 +111,13 @@ fn every_computer_starts_again_after_the_account_was_deleted_on_the_real_local_w
             .await;
         say(&mut b, "before").await;
 
-        // The person deletes the account and signs up again.
+        // The person deletes the account and signs up again, or deletes only the
+        // backups in it.
         *upstream.lock().unwrap() = new_cloud.base_url();
         let service = AccountService::start(new_id, "read".into(), vec!["enable".into()]).await;
         for computer in [&mut a, &mut b] {
             let before = computer.keystore();
-            computer.sign_in(NEW_ACCOUNT);
+            computer.sign_in(new_account);
             {
                 let mut vault = computer.daemon.vault.state();
                 let tokens = vault.backup_tokens.as_mut().unwrap();
@@ -111,6 +125,9 @@ fn every_computer_starts_again_after_the_account_was_deleted_on_the_real_local_w
                 tokens.enable = "enable".into();
             }
             computer.daemon.use_dev_account(&service.url);
+            if same && computer.name == "Laptop" {
+                continue;
+            }
             computer.restart().await;
             let view = computer
                 .overview_until(|view| {
@@ -147,9 +164,14 @@ fn every_computer_starts_again_after_the_account_was_deleted_on_the_real_local_w
         // Laptop uses it.
         service.has_a_backup();
         b.restart().await;
+        let (code, state) = if same {
+            ("publish_device_not_enrolled", "removed")
+        } else {
+            ("account_gone", "needs_approval")
+        };
         b.overview_until(|view| {
-            view["code"] == "account_gone"
-                && view["setup"]["state"] == "needs_approval"
+            view["code"] == code
+                && view["setup"]["state"] == state
                 && view["setup"]["computers"][0]["state"] == "ready"
         })
         .await;
@@ -158,7 +180,7 @@ fn every_computer_starts_again_after_the_account_was_deleted_on_the_real_local_w
         for (computer, old) in [(&mut a, old[0]), (&mut b, old[1])] {
             let keystore = computer.keystore();
             let account: [u8; 16] = cloud_v2::bytes(&keystore, "account_id");
-            assert_eq!(account, NEW_ACCOUNT);
+            assert_eq!(account, new_account);
             assert_ne!(computer.pseudonym(), old);
             {
                 let vault = computer.daemon.vault.state();

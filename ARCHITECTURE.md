@@ -829,7 +829,10 @@ route and no implemented server reconstruction from R2 mirrors. See
   device was removed is enough to offer this to the person, but not to replace
   the old enrollment. That needs proof: the approver's chain continues the
   device's own and no longer lists its key, or the vault itself has answered for
-  a minute that it has no keys. The new state is written as
+  a minute that it has no keys. A chain of the same account with another keyset
+  passes, too, but only in the answer to such a join: the backups were deleted and
+  started again, so no chain can continue the old one. The old backup keys then go
+  into `earlier-keys` (below). The new state is written as
   `keystore.replacing.json` while its keys wait in the vault's ceremony item.
   That file is the note: from then on the device counts as not enrolled, the
   store forgets the old account's rows, the keys go into the vault, the old

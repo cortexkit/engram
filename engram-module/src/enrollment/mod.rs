@@ -1162,7 +1162,7 @@ impl EngramState {
                 "the transferred control chain does not contain this device".into(),
             ))?;
         if let Some(old) = &replaced {
-            old.check(&transferred_chain, &transferred_roster)?;
+            old.check_answer(&transferred_chain, &transferred_roster)?;
         }
         engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
             (
@@ -1320,7 +1320,7 @@ impl EngramState {
         lifecycle::retire_superseded_recovery_for_join(store, &cloud_chain, &cloud_roster)?;
         if let Some(old) = &replaced {
             // The cloud's history may have grown since the answer was sealed.
-            old.check(&cloud_chain, &cloud_roster)?;
+            old.check_answer(&cloud_chain, &cloud_roster)?;
             if let Some(key) = old.leftover(&cloud_roster) {
                 ks.note_old_entry(key);
             }

@@ -157,6 +157,28 @@ impl Household {
         append(&mut self.cloud.state.lock().unwrap().chain, signer, body);
     }
 
+    /// The person deletes the account's backup, and A starts a new one in the
+    /// same account.
+    pub fn a_starts_again(&self) {
+        let key = RecoverySealKey {
+            id: [1; 16],
+            key: Zeroizing::new([1; 32]),
+        };
+        let mut ks = vault_genesis(ACCOUNT, Some(10_000_000), key).unwrap();
+        ks.cloud_account = true;
+        {
+            let mut served = self.cloud.state.lock().unwrap();
+            served.chain = vec![control::record_from_bytes(&ks.genesis_wire).unwrap()];
+            served
+                .wrappers
+                .insert(hex32(&ks.wrapper_locator), ks.wrapper_wire.clone());
+        }
+        self.a.file().mark_cloud_purged().unwrap();
+        self.a.state.set_old_setup_aside().unwrap();
+        self.a.file().install(&ks).unwrap();
+        self.a.state.check_membership();
+    }
+
     /// Another computer that runs with a copy of B's disk.
     pub fn copy_of_b(&self) -> Home {
         let copy = Home::new(Some(&self.cloud));

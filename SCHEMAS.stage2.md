@@ -255,7 +255,9 @@ device key. An attempt that ends without success returns to `removed` or
 `keys_lost`, with the same reasons beside it, and one more:
 `computers_disagree`. The account's signed history from the other computer
 doesn't continue the one this computer knows, or still lists its old key, so
-nothing here was changed. A person can try it with another computer of the
+this computer kept its old setup. A backup that was deleted and started again in the same
+account is no such case: a computer of the old one shows `removed` and joins the
+new one, and archive files from before still open on it. A person can try it with another computer of the
 account and can't do more about it on their own: turning backup off here
 (`engram.unenroll`) makes the same check and refuses, too. If the disagreement
 persists, a person can report it with `ck doctor --issue`. The old enrollment stays until the answer is

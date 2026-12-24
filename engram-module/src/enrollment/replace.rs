@@ -5,7 +5,9 @@
 //! recovery key, and the new enrollment takes the place of the old one. The
 //! old one has to stay unless the account's signed history proves the removal,
 //! or the vault itself says that the keys are gone: the cloud's word alone
-//! only offers the way back.
+//! only offers the way back. If the account's backup was deleted and started
+//! again, no history can prove that. Then it takes a person's yes on a computer
+//! that is in the new one, and the old backup keys are kept.
 
 use super::*;
 use crate::keystore::ceremony::{Ceremonies, CeremonyGuard};
@@ -110,16 +112,41 @@ impl Replaced {
             check_persisted_root(&hashes, self.state.control_seq, self.state.control_head).is_ok()
                 && roster.account_id == self.state.account_id
                 && roster.keyset_id == self.state.keyset_id;
-        let still_listed = self
-            .key
-            .is_some_and(|key| roster.devices.contains_key(&key) || self.entry(roster).is_some());
-        if continues && !still_listed {
+        if continues && !self.still_listed(roster) {
             return Ok(());
         }
         Err((
             key_refresh::HISTORY_MISMATCH.into(),
             "The two computers know different histories of this backup account.".into(),
         ))
+    }
+
+    /// The same for the history in the answer to a join, which a person allowed
+    /// on another computer. It may also be the one of a backup that started again
+    /// in this account after the old one was deleted. Such a history can't
+    /// continue the one known here, and it has another keyset. The backup keys
+    /// here are kept in that case (see `keystore::earlier_keys`), so nothing is
+    /// lost even if it is wrong.
+    ///
+    /// The cloud alone can show any history, and a key refresh asks nobody, so
+    /// they have to pass `check`.
+    pub(super) fn check_answer(
+        &self,
+        chain: &[ControlRecord],
+        roster: &RosterState,
+    ) -> Result<(), Refusal> {
+        let started_again = !self.shared
+            && roster.account_id == self.state.account_id
+            && roster.keyset_id != self.state.keyset_id;
+        if started_again && !self.still_listed(roster) {
+            return Ok(());
+        }
+        self.check(chain, roster)
+    }
+
+    fn still_listed(&self, roster: &RosterState) -> bool {
+        self.key
+            .is_some_and(|key| roster.devices.contains_key(&key) || self.entry(roster).is_some())
     }
 
     /// The device key under which the account still lists the old enrollment.

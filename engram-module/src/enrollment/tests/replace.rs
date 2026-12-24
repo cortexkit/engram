@@ -254,6 +254,91 @@ fn a_history_that_lists_the_old_key_again_leaves_a_removed_computer_as_it_was() 
     before.assert_unchanged(&home.b, "the old key is back on the list");
 }
 
+/// The account's backup was deleted, and another computer started a new one in the
+/// same account. To this computer that looks like a removal.
+#[test]
+fn a_computer_gets_into_a_backup_that_started_again_in_its_account() {
+    let _slot = kdf();
+    for lost in [false, true] {
+        for step in std::iter::once(None).chain(STEPS.map(Some)) {
+            let what = format!("started again, lost: {lost}, {step:?}");
+            let mut home = Household::new();
+            remember_something(&home.b);
+            let old = home.b.load();
+            home.a_starts_again();
+            if lost {
+                home.b.file().lose_keys_for_test();
+            } else {
+                home.b.state.check_membership();
+                assert_eq!(home.b.state.fell_out(), Some(FellOut::Removed));
+            }
+            let before = Before::of(&home.b);
+            let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+            before.assert_unchanged(&home.b, &what);
+
+            if let Some(step) = step {
+                crash_at(step);
+                home.b.state.enroll_join_complete(&blobs).unwrap_err();
+                crash_and_restart(&mut home, step, &before, &what);
+            }
+            if matches!(step, None | Some(CrashPoint::ReplacementKeys)) {
+                home.b.state.enroll_join_complete(&blobs).unwrap();
+            }
+
+            assert_new_place(&home, &old, &before, &what);
+            assert_ne!(home.b.load().keyset_id, old.keyset_id, "{what}");
+            assert_eq!(home.b.load().old_entry(), None, "{what}");
+            // Nobody else has the keys of the old backup any more.
+            let earlier = home.b.file().earlier_keys().unwrap();
+            assert_eq!(earlier.len(), usize::from(!lost), "{what}");
+            if let Some(earlier) = earlier.first() {
+                assert_eq!(earlier.account_id, ACCOUNT, "{what}");
+                assert_eq!(earlier.bmk(0), Some(&old.bmks[0].1), "{what}");
+            }
+        }
+    }
+}
+
+/// Such a history counts only as the answer that a person allowed.
+#[test]
+fn a_history_with_another_keyset_counts_only_in_an_allowed_answer() {
+    let _slot = kdf();
+    let home = Household::new();
+    remember_something(&home.b);
+    let old = home.b.load();
+    let request = home.b.state.request_backup_keys().unwrap();
+    let blob = request.params()["refreshBlob"].as_str().unwrap().to_owned();
+    home.a_starts_again();
+    let before = Before::of(&home.b);
+    home.a.state.answer_key_request(&blob).unwrap_err();
+
+    // It lists the key that this computer still has, so it wasn't removed.
+    let old_key = RecordBody::RosterAdd {
+        new_pubkey: home.b.signer().verifying_key().to_bytes(),
+        device_pseudonym: [0x44; 16],
+        ts: 3,
+    };
+    home.append(&home.a.signer(), old_key);
+    home.a.state.check_membership();
+    home.a.state.answer_key_request(&blob).unwrap_err();
+    let claim = refusal_of_a_removed_computer();
+    let observe = |device| home.b.state.membership.observe(device, Some(&claim));
+    observe(old.device_pseudonym);
+    let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+    let refused = home.b.state.enroll_join_complete(&blobs).unwrap_err();
+    assert_eq!(refused.0, HISTORY_MISMATCH);
+    before.assert_unchanged(&home.b, "the old key is on the new list");
+
+    // The recovery key opens the new backup, but only the cloud says that it is
+    // this account's.
+    let home = b_lost_its_keys();
+    home.a_starts_again();
+    let before = Before::of(&home.b);
+    let refused = home.b.state.recover(&recovery(&home)).unwrap_err();
+    assert_eq!(refused.0, HISTORY_MISMATCH);
+    before.assert_unchanged(&home.b, "the cloud alone");
+}
+
 #[test]
 fn a_vault_that_did_not_keep_the_new_keys_replaces_nothing() {
     let _slot = kdf();
