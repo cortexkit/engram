@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{
     enrollment::recovery_seal::{CopySeal, SealPlan},
-    operator_confirm::{quoted_to_fit, summary},
+    operator_confirm::{quoted_to_fit, summary, width, SUMMARY_LIMIT},
     *,
 };
 
@@ -76,7 +76,24 @@ pub(crate) enum RevokePlan {
 }
 
 impl RevokePlan {
+    /// The effect without its consequences for other computers, to compare
+    /// what was confirmed with what a later call would do.
     fn description(&self) -> String {
+        self.question(0)
+    }
+
+    /// What the person is asked. `others` counts the computers besides this
+    /// one and the removed one: without the new keys they can't back up.
+    fn question(&self, others: usize) -> String {
+        let after = match others {
+            0 => String::new(),
+            1 => ". Your other computer stops backing up until it has the new keys.".into(),
+            _ => format!(
+                ". Your {others} other computers stop backing up until they have the new keys."
+            ),
+        };
+        // With that sentence, only a shorter wording leaves room for the name.
+        let either = |alone, with_others| if others == 0 { alone } else { with_others };
         match self {
             Self::Remove {
                 target,
@@ -91,31 +108,62 @@ impl RevokePlan {
                 } else {
                     "revoke"
                 };
-                if *decline_rotation {
-                    format!("{effect} device {target}; account keys will not change")
+                let (effect, keys) = if *decline_rotation {
+                    (effect, "; account keys will not change")
                 } else if matches!(change, Some(KeyChange::NewKey(_))) {
-                    format!("{effect} device {target} and rotate account keys; your vault's recovery key changed since the removal started, and backup recovery will use the new key")
+                    (either(effect, "revoke"), either(
+                        " and rotate account keys; your vault's recovery key changed since the removal started, and backup recovery will use the new key",
+                        " and rotate account keys; your vault's recovery key changed since the removal started",
+                    ))
                 } else if matches!(change, Some(KeyChange::Moved(_))) {
-                    format!("{effect} device {target} and rotate account keys; backup recovery moved to your vault's recovery key since the removal started, and will use that key")
+                    (either(effect, "revoke"), either(
+                        " and rotate account keys; backup recovery moved to your vault's recovery key since the removal started, and will use that key",
+                        " and rotate account keys; recovery moved to your vault's recovery key since the removal started",
+                    ))
                 } else if *moves_recovery == Some(true) {
-                    format!("This revokes device {target}, rotates account keys and moves backup recovery to your vault's recovery key; the old backup code stops working")
-                } else if matches!(seal, Some(SealPlan::Vault(_))) {
-                    let old_code = if moves_recovery.is_none() {
-                        "; any old backup code stops working"
-                    } else {
-                        ""
-                    };
-                    format!("{effect} device {target} and rotate account keys; backup recovery uses your vault's recovery key{old_code}")
+                    (
+                        either("This revokes", effect),
+                        either(
+                            ", rotates account keys and moves backup recovery to your vault's recovery key; the old backup code stops working",
+                            ", rotate account keys and use your vault's recovery key; the old backup code stops working",
+                        ),
+                    )
+                } else if !matches!(seal, Some(SealPlan::Vault(_))) {
+                    (effect, either(
+                        ", rotate account keys and display the replacement recovery code for this unmoved account",
+                        ", rotate account keys and display the replacement recovery code",
+                    ))
+                } else if moves_recovery.is_none() {
+                    (effect, either(
+                        " and rotate account keys; backup recovery uses your vault's recovery key; any old backup code stops working",
+                        ", rotate account keys and use your vault's recovery key; any old backup code stops working",
+                    ))
                 } else {
-                    format!("{effect} device {target}, rotate account keys and display the replacement recovery code for this unmoved account")
-                }
+                    (
+                        effect,
+                        " and rotate account keys; backup recovery uses your vault's recovery key",
+                    )
+                };
+                let after = if *decline_rotation { "" } else { &*after };
+                let words = |computer: &str| format!("{effect} computer {computer}{keys}{after}");
+                let room = SUMMARY_LIMIT.saturating_sub(width(&words("")));
+                let computer = hex_to_16(target).map_or_else(
+                    || target.clone(),
+                    |device| enrollment::device_name::in_words(&device, room),
+                );
+                words(&computer)
             }
             Self::FinishRotation(_, SealPlan::Code) => {
-                "resume pending account key rotation and display the replacement recovery code for this unmoved account"
-                    .into()
+                let code = either(
+                    "display the replacement recovery code for this unmoved account",
+                    "display the replacement recovery code",
+                );
+                format!("resume pending account key rotation and {code}{after}")
             }
             Self::FinishRotation(_, SealPlan::Vault(_)) => {
-                "resume pending account key rotation using your vault's recovery key".into()
+                format!(
+                    "resume pending account key rotation using your vault's recovery key{after}"
+                )
             }
             Self::ShowRecoveryCode(_) => {
                 "display the legacy backup recovery code for the pending key confirmation".into()
@@ -315,7 +363,11 @@ impl RevokePlan {
     }
 }
 
-fn prepare_revoke_prompt(state: &EngramState, params: &Value) -> Result<RevokePlan, Refusal> {
+/// The checked removal together with the question about it.
+fn prepare_revoke_prompt(
+    state: &EngramState,
+    params: &Value,
+) -> Result<(RevokePlan, String), Refusal> {
     let mut plan = prepare_revoke(state, params)?;
     validate_cloud_arguments(params)?;
     // Loading keys can migrate the keystore, and syncing the roster signs
@@ -331,7 +383,19 @@ fn prepare_revoke_prompt(state: &EngramState, params: &Value) -> Result<RevokePl
     let copy = CopySeal::cached(&enrollment.state);
     plan.note_key_change(state, copy);
     drop(plan.resolve_seal(state, || Ok(copy))?);
-    Ok(plan)
+    let removed = match &plan {
+        RevokePlan::Remove { target, .. } => hex_to_16(target),
+        _ => None,
+    };
+    let own = enrollment.state.device_pseudonym;
+    let others = enrollment
+        .state
+        .roster_devices
+        .iter()
+        .filter(|(_, device)| *device != own && Some(*device) != removed)
+        .count();
+    let question = summary(plan.question(others))?;
+    Ok((plan, question))
 }
 
 pub(crate) fn prepare_call(
@@ -356,9 +420,9 @@ pub(crate) fn prepare_call(
         });
     }
     if method == REVOKE_OP {
-        let revoke = prepare_revoke_prompt(state, params)?;
+        let (revoke, question) = prepare_revoke_prompt(state, params)?;
         return Ok(PreparedApproval {
-            summary: Some(summary(revoke.description())?),
+            summary: Some(question),
             quota_raise_only: false,
             release: None,
             revoke: Some(revoke),
@@ -538,7 +602,7 @@ pub(crate) fn prepare(
         return summary(prepare_unenroll(state, params)?.description()).map(Some);
     }
     if method == REVOKE_OP {
-        return summary(prepare_revoke_prompt(state, params)?.description()).map(Some);
+        return prepare_revoke_prompt(state, params).map(|(_, question)| Some(question));
     }
     let effect = describe(state, method, params)?;
     if effect.is_none() {
@@ -801,7 +865,9 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             restore::Restore {
                 selectors,
                 generation,
-                computer: computer.filter(|id| Some(*id) != own),
+                computer: computer
+                    .filter(|id| Some(*id) != own)
+                    .map(|id| restore::computer(&id)),
                 target,
                 overwrite: params["overwrite"] == true,
                 keep_copies: params["keepBackup"] != false,
@@ -1124,6 +1190,179 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    /// Learn a computer's name the way the daemon does, from the cloud's list.
+    fn learn_name(state: &EngramState, device: [u8; 16], name: &str) {
+        let ks = state.enrollment().unwrap();
+        let record = engram_core::device_name::seal_with_machine(
+            ks.bmk_ref_for_epoch(0).unwrap(),
+            &ks.keyset_id,
+            &ks.account_id,
+            device,
+            0,
+            name,
+            None,
+        )
+        .unwrap();
+        enrollment::device_name::roster_names(&ks, &json!({"names": [record]}));
+    }
+
+    #[test]
+    fn revoke_prompt_names_the_computer_and_says_who_else_stops_backing_up() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let own = state.enrollment().unwrap().device_pseudonym;
+        let [laptop, studio, mini, unknown] = [[0xA1; 16], [0xA2; 16], [0xA3; 16], [0xA4; 16]];
+        learn_name(&state, laptop, "Laptop");
+        learn_name(&state, studio, "MacBook Pro");
+        learn_name(&state, mini, "MacBook Pro");
+        let ask = |target: [u8; 16], decline: bool, roster: &[[u8; 16]]| {
+            let file = path.join("keystore.json");
+            let mut stored: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            stored["roster_devices"] = json!(roster
+                .iter()
+                .enumerate()
+                .map(|(n, device)| ([n as u8; 32], *device))
+                .collect::<Vec<_>>());
+            std::fs::write(&file, stored.to_string()).unwrap();
+            let request = json!({
+                "confirm":true, "devicePseudonym": hex16(&target), "declineRotation": decline,
+            });
+            let question = prepare(&state, REVOKE_OP, &request).unwrap().unwrap();
+            assert_eq!(
+                prepare_call(&state, REVOKE_OP, &request).unwrap().summary,
+                Some(question.clone())
+            );
+            question
+        };
+
+        let two = ask(laptop, false, &[own, laptop]);
+        assert!(
+            two.starts_with("revoke computer \"Laptop\" and rotate")
+                || two.starts_with("revoke computer \"Laptop\", rotate"),
+            "{two}"
+        );
+        assert!(!two.contains("stop"), "{two}");
+        let three = ask(laptop, false, &[own, laptop, studio]);
+        assert!(
+            three.ends_with(". Your other computer stops backing up until it has the new keys."),
+            "{three}"
+        );
+        let four = ask(laptop, false, &[own, laptop, studio, mini]);
+        assert!(
+            four.ends_with(
+                ". Your 2 other computers stop backing up until they have the new keys."
+            ),
+            "{four}"
+        );
+        assert_eq!(
+            ask(laptop, true, &[own, laptop, studio, mini]),
+            "revoke computer \"Laptop\"; account keys will not change"
+        );
+        // Two computers with one name, and one whose name was never read.
+        assert_eq!(
+            ask(studio, true, &[own, studio, mini]),
+            "revoke computer \"MacBook Pro\" (a2a2a2a2); account keys will not change"
+        );
+        assert_eq!(
+            ask(unknown, true, &[own, unknown]),
+            "revoke computer a4a4a4a4; account keys will not change"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn every_revoke_prompt_fits_and_keeps_both_ends_of_a_long_name() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let target = [0xB1; 16];
+        learn_name(
+            &state,
+            target,
+            &format!("Mira {} Studio", "\u{4e2d}".repeat(52)),
+        );
+        let vault = SealPlan::Vault([1; 16]);
+        let mut shapes = Vec::new();
+        for journal in [None, Some([4; 32])] {
+            for (seal, moves_recovery, change) in [
+                (Some(SealPlan::Code), Some(false), None),
+                (Some(vault), Some(false), None),
+                (Some(vault), Some(true), None),
+                (Some(vault), None, None),
+                (Some(vault), Some(false), Some(KeyChange::NewKey([2; 16]))),
+                (
+                    Some(SealPlan::Code),
+                    Some(false),
+                    Some(KeyChange::Moved(None)),
+                ),
+            ] {
+                // A resumed removal never moves the recovery copy by itself.
+                if journal.is_some() && moves_recovery != Some(false) {
+                    continue;
+                }
+                shapes.push(RevokePlan::Remove {
+                    target: hex16(&target),
+                    decline_rotation: false,
+                    journal,
+                    seal,
+                    moves_recovery,
+                    change,
+                });
+            }
+        }
+        for others in [0, 1, 2, 12] {
+            for plan in &shapes {
+                let question = summary(plan.question(others)).expect("must fit");
+                let name = question.split('"').nth(1).unwrap();
+                assert!(name.starts_with("Mira"), "{question}");
+                assert!(name.ends_with("Studio"), "{question}");
+                assert_eq!(
+                    others > 0,
+                    question.contains("backing up until"),
+                    "{question}"
+                );
+            }
+            for seal in [SealPlan::Code, vault] {
+                summary(RevokePlan::FinishRotation([3; 32], seal).question(others)).unwrap();
+            }
+        }
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn restore_prompt_names_another_computer() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let target = path.join("restored");
+        let ask = |device: [u8; 16]| {
+            let params = json!({
+                "device": hex16(&device), "generation": 3, "targetRoot": target,
+                "entry": "claustrum/store", "confirm": true,
+            });
+            describe(&state, RESTORE_RUN_OP, &params).unwrap().unwrap()
+        };
+        learn_name(&state, [0xC1; 16], "Kitchen");
+        let question = ask([0xC1; 16]);
+        assert!(
+            question.contains("from backup 3 of computer \"Kitchen\" into"),
+            "{question}"
+        );
+        let question = ask([0xC2; 16]);
+        assert!(
+            question.contains("from backup 3 of computer c2c2c2c2 into"),
+            "{question}"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn revoke_prompt_says_keys_will_not_change_when_rotation_is_declined() {
         let target = hex16(&[6; 16]);
@@ -1134,7 +1373,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(prompt.contains(&target), "{prompt}");
+        assert!(prompt.contains(&target[..8]), "{prompt}");
         assert!(prompt.contains("keys will not change"), "{prompt}");
         assert!(!prompt.contains("replacement recovery code"), "{prompt}");
     }

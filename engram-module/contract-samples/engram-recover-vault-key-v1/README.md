@@ -38,6 +38,9 @@ previews). The displayed summaries are:
 - `restore "claustrum/store", "claustrum/trust" from backup <generation> of computer <first 8 characters of source-device> into "<targetRoot>"; no existing file is replaced`
 
 A long path loses its middle, so that the question stays within 200 characters.
+The computer appears by its name in quotation marks instead of the 8 characters
+when Engram has already read that name. The questions are text for a person: the
+wording may change, so don't compare it.
 
 To regenerate the live restore samples after installing the local Worker,
 set `ENGRAM_VAULT_RESTORE_SAMPLE_OUTPUT` to an absolute path to a new file and

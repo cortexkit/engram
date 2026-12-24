@@ -1,11 +1,13 @@
 use super::cloud_target::ensure_worker_token_resyncing;
 use crate::cloud::{CloudError, CloudTarget};
 use crate::keystore::{Keystore, KeystoreFile};
+use crate::operator_confirm::{quoted_to_fit, width, SUMMARY_LIMIT};
 use crate::EngramState;
 use engram_core::device_name::{self, ComputerMetadata, DeviceNameRecord, MAX_NAME_SCALARS};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use subc_protocol::machine_id::MachineId;
 
 const MARKER: &str = "device-name.json";
@@ -70,6 +72,35 @@ fn marker_matches(kf: &KeystoreFile, ks: &Keystore, epoch: u32, name: &str) -> b
         })
 }
 
+/// The names that this process has read so far. The question before a removal
+/// or a restore must not wait for the cloud, so it takes a name from here. An
+/// ID belongs to one computer of one account, so entries can't get mixed up.
+static KNOWN_NAMES: Mutex<BTreeMap<[u8; 16], String>> = Mutex::new(BTreeMap::new());
+
+/// How a question names `device`, in at most `limit` characters: by its name
+/// if that is known, otherwise by the start of its ID. If another computer has
+/// the same name, both appear, because the name alone could mean either.
+pub(crate) fn in_words(device: &[u8; 16], limit: usize) -> String {
+    let short = crate::hex16(device)[..8].to_owned();
+    let names = KNOWN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(name) = names.get(device) else {
+        return short;
+    };
+    let shared = names
+        .iter()
+        .any(|(other, theirs)| other != device && theirs == name);
+    let id = if shared {
+        format!(" ({short})")
+    } else {
+        String::new()
+    };
+    let taken = SUMMARY_LIMIT.saturating_sub(limit) + width(&id);
+    let [name] = quoted_to_fit(taken, [name]);
+    name + &id
+}
+
 fn open_metadata(ks: &Keystore, record: &DeviceNameRecord) -> Option<ComputerMetadata> {
     let key = ks.bmk_ref_for_epoch(record.epoch)?;
     let mut metadata = device_name::open_metadata(key, &ks.keyset_id, &ks.account_id, record)?;
@@ -90,7 +121,7 @@ pub(crate) fn roster_metadata(
     ks: &Keystore,
     reply: &Value,
 ) -> BTreeMap<[u8; 16], ComputerMetadata> {
-    reply["names"]
+    let computers: BTreeMap<_, _> = reply["names"]
         .as_array()
         .into_iter()
         .flatten()
@@ -98,7 +129,16 @@ pub(crate) fn roster_metadata(
             let record = DeviceNameRecord::deserialize(row).ok()?;
             Some((record.device, open_metadata(ks, &record)?))
         })
-        .collect()
+        .collect();
+    KNOWN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(
+            computers
+                .iter()
+                .map(|(device, computer)| (*device, computer.name.clone())),
+        );
+    computers
 }
 
 pub(crate) fn publish(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore) {

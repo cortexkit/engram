@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    enrollment::chain::hex_decode,
+    enrollment::{chain::hex_decode, device_name},
     operator_confirm::{quoted, quoted_to_fit, width, SUMMARY_LIMIT},
 };
 
@@ -14,12 +14,18 @@ pub(super) struct Restore<'a> {
     pub(super) selectors: Option<Vec<String>>,
     /// The backup's number, or `None` for the newest one.
     pub(super) generation: Option<u64>,
-    /// The computer whose backup it is, or `None` for this one.
-    pub(super) computer: Option<[u8; 16]>,
+    /// The computer whose backup it is, from `computer`, or `None` for this one.
+    pub(super) computer: Option<String>,
     /// The chosen folder, or `None` to write into the original project folder.
     pub(super) target: Option<&'a str>,
     pub(super) overwrite: bool,
     pub(super) keep_copies: bool,
+}
+
+/// Another computer in words. A long name may not take the room that the
+/// question needs to state everything else.
+pub(super) fn computer(device: &[u8; 16]) -> String {
+    format!("computer {}", device_name::in_words(device, 20))
 }
 
 /// One selector in words. The encoded ID of a project folder means nothing to
@@ -186,10 +192,7 @@ impl Restore<'_> {
         let backup = self
             .generation
             .map_or_else(|| "the newest backup".into(), |n| format!("backup {n}"));
-        let computer = self.computer.map_or_else(
-            || "this computer".into(),
-            |id| format!("computer {}", &crate::hex16(&id)[..8]),
-        );
+        let computer = self.computer.as_deref().unwrap_or("this computer");
         let files = match (self.overwrite, self.keep_copies) {
             (false, _) => "no existing file is replaced",
             (true, true) => "existing files are replaced or deleted, copies stay 7 days",
@@ -210,16 +213,24 @@ mod tests {
     }
 
     fn ask(selectors: &[String], target: Option<&str>) -> String {
-        let question = Restore {
-            selectors: Some(selectors.to_vec()),
-            generation: Some(42),
-            computer: None,
-            target,
-            overwrite: target.is_none(),
-            keep_copies: true,
+        let question = |computer, generation| {
+            let question = Restore {
+                selectors: Some(selectors.to_vec()),
+                generation,
+                computer,
+                target,
+                overwrite: target.is_none(),
+                keep_copies: true,
+            }
+            .question();
+            summary(question).expect("every restore must be askable")
+        };
+        // The longest way to name a computer and its backup must fit, too.
+        for computer in ["computer \"Mac...rk 2\"", "computer \"M...2\" (06fb2c1a)"] {
+            question(Some(computer.into()), None);
+            question(Some(computer.into()), Some(12_345));
         }
-        .question();
-        summary(question).expect("every restore must be askable")
+        question(None, Some(42))
     }
 
     const APP: &str = "/Users/mira/Work/garden-shop";
@@ -270,7 +281,7 @@ mod tests {
         let everything = Restore {
             selectors: None,
             generation: None,
-            computer: Some([0xAB; 16]),
+            computer: Some(computer(&[0xAB; 16])),
             target: Some("/tmp/x"),
             overwrite: true,
             keep_copies: false,

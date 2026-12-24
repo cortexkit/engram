@@ -298,6 +298,11 @@ includes `revoked:true`, `rotationDeclined:true` and `complete:true`; the
 removed device may still hold the old keys. A retry of a recorded revoke uses
 the choice saved in its journal, even if the request supplies a different one.
 
+The question names the computer if this process has read its name from the
+cloud, and otherwise shows the first 8 characters of its ID. If the keys change
+and the account has further computers, it also says how many of them stop
+backing up until they have the new keys.
+
 A rotation is refused as `recovery_key_outdated` while this computer's vault
 holds a recovery key the account has moved on from: it differs from the key on
 the current recovery copy and this computer's key never matched that copy. The
