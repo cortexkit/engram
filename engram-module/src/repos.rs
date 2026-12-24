@@ -293,9 +293,13 @@ fn require_real_git(
     let Some(program) = developer_tools_check(root) else {
         return Ok(());
     };
-    let mut command = Command::new(program);
-    command.env_clear().arg("-p");
-    let installed = run_bounded(command, "xcode-select", root, deadline, timeout)?;
+    let installed = run_bounded(
+        Command::new(program).env_clear().arg("-p"),
+        "xcode-select",
+        root,
+        deadline,
+        timeout,
+    )?;
     let folder = String::from_utf8_lossy(&installed.stdout);
     if installed.status.success() && Path::new(folder.trim()).is_dir() {
         return Ok(());
@@ -312,10 +316,12 @@ fn git_check(
     deadline: Instant,
     timeout: Duration,
 ) -> Result<std::process::Output, (Cause, String)> {
-    let mut command = Command::new(git_program(root));
-    command.env_clear().arg("-C").arg(root).args(args);
     run_bounded(
-        command,
+        Command::new(git_program(root))
+            .env_clear()
+            .arg("-C")
+            .arg(root)
+            .args(args),
         &format!("git {}", args[0]),
         root,
         deadline,
@@ -324,7 +330,7 @@ fn git_check(
 }
 
 fn run_bounded(
-    mut command: Command,
+    command: &mut Command,
     step: &str,
     root: &Path,
     deadline: Instant,
