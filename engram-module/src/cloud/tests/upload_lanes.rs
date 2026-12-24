@@ -96,6 +96,9 @@ struct Held {
     no_extensions: bool,
     /// Store what the next request asks for, but lose the answer.
     lose_answer: bool,
+    /// The newest record of the account's signed history, once another computer
+    /// has added one. Requests that name an older record are refused.
+    newest_record: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -298,6 +301,12 @@ impl Edge {
             self.seen.publish_bodies.lock().unwrap().push(body);
         }
         let mut held = self.seen.held.lock().unwrap();
+        if held
+            .newest_record
+            .is_some_and(|newest| newest != envelope.control_head.0)
+        {
+            return Some(Err(r#"{"code":"head_conflict"}"#));
+        }
         Some(Ok(match envelope.request {
             Request::Reserve {
                 pub_id, expires_at, ..
@@ -426,6 +435,17 @@ impl Publication {
         lanes: usize,
         timeout: Duration,
     ) -> Result<serde_json::Value, CloudError> {
+        self.publish_with_history(url, lanes, timeout, None)
+    }
+
+    /// `newest_record` reads the account's signed history again.
+    fn publish_with_history(
+        &self,
+        url: &str,
+        lanes: usize,
+        timeout: Duration,
+        newest_record: Option<&dyn Fn() -> Result<Option<[u8; 32]>, CloudError>>,
+    ) -> Result<serde_json::Value, CloudError> {
         let index: Vec<(u64, [u8; 32])> =
             serde_json::from_slice(&std::fs::read(self.directory.join("claims.json")).unwrap())
                 .unwrap();
@@ -484,7 +504,7 @@ impl Publication {
                 test_stop_after_first_upload: false,
                 progress: None,
                 activity: None,
-                refresh_control_head: None,
+                refresh_control_head: newest_record,
             },
         );
         TEST_UPLOAD_POLICY.set(None);
@@ -549,6 +569,28 @@ fn an_upload_of_six_days_sends_every_object_once() {
     );
     let stored = publication.store.publication_reservation(PUB_ID).unwrap();
     assert_eq!(stored.map(|row| row.expires_at), held.until);
+}
+
+#[test]
+fn an_upload_is_extended_after_another_computer_changed_the_account() {
+    let clock = Clock::start();
+    let time = Arc::clone(&clock.0);
+    let (edge, url) = Edge::with_clock(&clock, move |edge, _| {
+        time.fetch_add(9 * HOUR_MS, SeqCst);
+        edge.seen.held.lock().unwrap().newest_record = Some([0xC2; 32]);
+        PutReply::Stored
+    });
+    let (_directory, publication) = Publication::staged("changed-account", &[2_000; 8]);
+    let reads = AtomicUsize::new(0);
+    let newest_record = || {
+        reads.fetch_add(1, SeqCst);
+        Ok(Some([0xC2; 32]))
+    };
+    publication
+        .publish_with_history(&url, 1, ONE_MINUTE, Some(&newest_record))
+        .unwrap();
+    edge.assert_stored_once(9);
+    assert_eq!(reads.load(SeqCst), 1);
 }
 
 /// An upload of nine objects that stopped after three. Returns the switch that

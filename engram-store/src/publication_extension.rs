@@ -141,4 +141,55 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn only_a_backup_newer_than_the_published_one_waits() {
+        let dir = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&dir)).unwrap();
+        // The newest backup hasn't asked the cloud for a place yet.
+        for (n, reserved) in [(1, true), (2, true), (3, true), (4, false)] {
+            let pub_id = [n; 16];
+            let seq = store
+                .record_generation_full(
+                    store.reserve_generation().unwrap(),
+                    pub_id,
+                    [n; 32],
+                    [n; 16],
+                    0,
+                    ChunkPolicy::ContentDefined,
+                    1,
+                    7,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            store
+                .put_publication_reservation(&PublicationReservationRow {
+                    pub_id,
+                    bytes: 7,
+                    expires_at: 100,
+                })
+                .unwrap();
+            store.put_publication_sources(pub_id, &[b'0' + n]).unwrap();
+            if reserved {
+                store.mark_publication_reserved(pub_id).unwrap();
+            }
+            if n == 2 {
+                store
+                    .with_conn_fenced(|conn| {
+                        conn.execute(
+                            "UPDATE generations SET published=1 WHERE device_seq=?1",
+                            params![sql_u64(seq)?],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        let waiting = store.waiting_publication_reservations().unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].reservation.pub_id, [3; 16]);
+        assert_eq!(waiting[0].sources_json, b"3");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
