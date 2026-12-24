@@ -110,8 +110,8 @@ ENGRAM_ACCOUNT_STATE = "1"
 # "1" adds `cleanup_halted` to the hourly snapshot of an account whose daily
 # cleanup is halted or stuck, and sends one for an account whose registers don't
 # add up. The account service refuses a whole snapshot that has a
-# member it doesn't know, so set this only once it serves that member.
-ENGRAM_REPORT_CLEANUP_HALT = "0"
+# member it doesn't know, so it must read that member before this is set.
+ENGRAM_REPORT_CLEANUP_HALT = "1"
 # Session plane 3: signed checkpoints and trim floors, so a module can drop
 # session history it no longer needs. Set only once every enrolled device
 # runs a build that reads plane-3 formats and no unfinished move depends on
