@@ -70,7 +70,7 @@ Sign in to CortexKit on the computer you want to back up. Open its Backup and Re
 
 If the page asks for a recovery key, create one in the Credential Vault first. That key protects the recovery copy; Backup and Restore does not issue separate recovery words. Keep your recovery words somewhere safe: you will need them if you lose every enrolled computer.
 
-The storage limit is a ceiling, not a bill. The page shows the current storage price when available; requests cost extra and depend on use. If backup is already on for your account, add the new computer by approval or use your recovery key if you no longer have the first computer.
+The storage limit is a ceiling, not a bill. The page shows the current storage price when available; requests cost extra and depend on use. If backup is already on for your account, add the new computer by approval. If you no longer have the first computer, see [Recover after losing every computer](#recover-after-losing-every-computer).
 
 ### Add a second computer
 
@@ -78,7 +78,7 @@ The storage limit is a ceiling, not a bill. The page shows the current storage p
 2. Open Backup and Restore for the new computer and select **Use these backups**. If the other computer goes away in the middle, you don't have to do anything: it continues when that computer is back, also after a restart of either one.
 3. Open the approval card on the other computer, on your phone, or in your paired CortexKit app. Check the name of the new computer, then select **Let it use my backups** and verify it's you. If nobody answers the card within a day, nothing is shared. You can cancel until the new computer has the keys.
 
-After approval, the new computer starts its first backup automatically. It can read everything in your account's backups, including backups from your other computers. The original computer keeps backing up, and both computers count toward the same storage limit. There is no second code to compare or recovery key to enter. If you no longer have any computer that backs up, use [your recovery key](#recover-after-losing-every-computer) instead.
+After approval, the new computer starts its first backup automatically. It can read everything in your account's backups, including backups from your other computers. The original computer keeps backing up, and both computers count toward the same storage limit. There is no second code to compare or recovery key to enter. If you no longer have any computer that backs up, see [Recover after losing every computer](#recover-after-losing-every-computer).
 
 ### Move existing backups to your vault's recovery key
 
@@ -88,9 +88,9 @@ Removing a computer normally rotates the backup keys. On an unmoved account that
 
 ### Recover after losing every computer
 
-On a new computer, use `ck auth recover` with your CortexKit account and the vault's recovery key (the recovery words or the password-protected key file). It passes a derived key to `engram.recover`, which recovers access and gives the new computer its own operational key in one confirmed call. A separate confirmed restore puts the selected vault entries into a private folder. You can then restore the rest of your backups normally. Recovery does not remove other computers; revoke any you no longer control.
+**This version can't do this yet.** Your backups stay in the cloud, and your vault's recovery key opens them, but the command that gets them back on a new computer is not finished. Keep your recovery key (the 24 recovery words or the password-protected key file). You will need it then, and nobody else can open your backups for you.
 
-If your backups have not moved yet, `engram.recover` still accepts the old backup recovery code instead of a derived key. If another of your computers rotates keys during recovery, recovery stops. Add this computer from that computer instead.
+While one computer with your backups still runs, you don't need recovery: use its backups on the new computer, as described above.
 
 ### Check backup status
 
