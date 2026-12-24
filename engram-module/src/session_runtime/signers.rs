@@ -265,7 +265,7 @@ mod tests {
     use super::*;
     use crate::cloud::object_test_server::Server;
     use ed25519_dalek::{Signer as _, SigningKey};
-    use engram_core::control::{record_hash, sign_record, RecordBody};
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
 
     const OLD: [u8; 16] = [1; 16];
     const NEW: [u8; 16] = [2; 16];
@@ -406,6 +406,17 @@ mod tests {
             fixture(3).check([9; 32]),
             Err(SignerError::Unread(_))
         ));
+    }
+
+    /// A shortened history could hide that a computer was removed.
+    #[test]
+    fn a_history_that_does_not_reach_the_saved_state_is_refused() {
+        let (chain, ks, _) = account();
+        let wires: Vec<_> = chain.iter().map(record_to_bytes).collect();
+        let server = Server::new();
+        let signers = Signers::new(&server.target, &ks);
+        assert!(signers.verify(&wires).is_ok());
+        assert!(signers.verify(&wires[..2]).is_err());
     }
 
     #[test]

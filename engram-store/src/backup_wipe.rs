@@ -296,6 +296,42 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// The computer that took a conversation over has the newer history.
+    #[test]
+    fn a_wipe_gives_no_right_to_write_what_another_computer_took_over() {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        let (lapsed, taken) = ([1; 16], [2; 16]);
+        store
+            .with_conn_fenced(|conn| {
+                for (session, cause) in [(lapsed, "expired"), (taken, "foreign_holder")] {
+                    conn.execute(
+                        "INSERT INTO lease_state(session_ref,state,classification_term,loss_cause,updated_at)
+                         VALUES(?1,'local_only',1,?2,0)",
+                        params![session, cause],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let sessions: Vec<_> = store
+            .session_cloud_records()
+            .unwrap()
+            .into_iter()
+            .map(|record| WipedSession {
+                record,
+                held_here: true,
+            })
+            .collect();
+        assert_eq!(sessions.len(), 2);
+        assert!(store
+            .adopt_backup_wipe([9; 16], b"act", "{}", false, &sessions)
+            .unwrap());
+        assert_eq!(store.locally_held_containers().unwrap(), [lapsed]);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn credit_wipe_marker_is_idempotent_and_previous_store_still_opens() {
         let directory = crate::tests::store_dir();
