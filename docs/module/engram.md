@@ -158,7 +158,9 @@ Your backup keys are stored in the Credential Vault. The rest of the setup, such
 
 ### The recovery copy
 
-The cloud keeps an encrypted recovery copy of your backup keys. The Credential Vault derives the key that locks it; Backup and Restore never sees the recovery words or stores the derived key. If you replace your vault's recovery key, the computer that last matched the cloud copy renews it when it detects the change. On other computers, import the new recovery key when health says the keys differ. Until you do, such a computer refuses to change the backup keys, because that would lock the recovery copy to the old recovery key again. It can still remove a computer if you choose to keep the current backup keys.
+The cloud keeps an encrypted recovery copy of your backup keys. The Credential Vault derives the key that locks it; Backup and Restore never sees the recovery words or stores the derived key. Setup gives every computer a recovery key of its own, and only one of them opens your backups: the key of the computer where you turned backup on. Keep that one. To use the same key everywhere, import it on your other computers with `ck auth recovery-key import`.
+
+If you replace your vault's recovery key, the computer that last matched the cloud copy renews it when it detects the change. On other computers, import the new recovery key when health says the keys differ. Until you do, such a computer refuses to change the backup keys, because that would lock the recovery copy to the old recovery key again. It can still remove a computer if you choose to keep the current backup keys.
 
 If you replace the recovery key while removing a computer is unfinished, start the same removal again. The confirmation tells you that the recovery key changed. The removal then finishes, and the recovery copy is locked to the new key. The same applies if backup recovery moved from the old recovery code to your vault's recovery key in the meantime.
 
@@ -308,6 +310,7 @@ The health summary is one line. It may show these sentences:
 - **"The backup journal is nearing its size limit."** The newest backup's record of its contents is getting large.
 - **"Capture safety checks have not run yet."** Backup and Restore hasn't yet checked whether repeated failures should pause backups. This clears when the next backup is due.
 - **"This computer needs the new backup keys. …"** The backup keys changed because one of your computers was removed. This computer gets the new ones from any of your other computers by itself, as long as the two are paired in Connected Devices, and then its backups go on. The rest of the sentence says if you can help: turn on the computer it names, update CortexKit there, or pair this computer with one that already backs up. If it says that two computers disagree about your backups, report it with `ck doctor --issue`.
+- **"Your backups open with the recovery key of another computer, not with this one's, so keep that key or import it here."** This is normal on a second computer and stops nothing. See [The recovery copy](#the-recovery-copy).
 - **"The backup keys are unavailable from the vault."** The Credential Vault didn't answer. Backup and Restore keeps trying.
 - **"The vault's backup keys do not match the keystore."** The keys in the vault and the setup file disagree.
 - **"The vault has no backup keys. Recover this computer or add it again from another computer that already backs up."** This computer is set up for backup, but its backup keys are gone from the Credential Vault. See [Recover after losing every computer](#recover-after-losing-every-computer) if no other computer backs up.

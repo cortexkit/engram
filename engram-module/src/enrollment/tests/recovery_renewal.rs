@@ -335,7 +335,7 @@ fn recovery_renewal_cas_loser_refreshes_and_two_vault_keys_do_not_ping_pong() {
         Some([1; 16])
     );
     assert_eq!(first.health(), Some(RecoveryHealth::DifferentKey));
-    assert_eq!(first.health().unwrap().detail(), "This computer has a different recovery key from the one protecting your backups. Import the new recovery key here.");
+    assert_eq!(first.health().unwrap().detail(), "Your backups open with the recovery key of another computer, not with this one's, so keep that key or import it here.");
     assert!(first.load().recovery_renewal().journal.is_none());
     assert_eq!(
         server.state.lock().unwrap().sent.len(),

@@ -442,6 +442,16 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
             assert!(Instant::now() < deadline, "the automatic first backup did not publish: {body}");
             sleep(Duration::from_millis(100)).await;
         }
+        if !expect_credit_refusal {
+            // Saved once the cloud has the name. The other computers show it.
+            let sent = daemon
+                .base
+                .join("data/cortexkit/engram/device-name.json");
+            while !sent.exists() {
+                assert!(Instant::now() < deadline, "the computer's name was not sent");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
         let vault = vault.state();
         assert_eq!(vault.items.contains_key("keys"), !expect_credit_refusal);
         assert!(!vault.items.contains_key("backup-setup"));

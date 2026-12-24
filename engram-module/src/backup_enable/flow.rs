@@ -311,7 +311,7 @@ async fn confirmed_write(
                     || {
                         state.backup_setup.transition(Setup {
                             confirm_by_ms: Some(
-                                now_ms().saturating_add(vault::CONFIRM_FOR.as_secs() * 1000),
+                                now_ms().saturating_add(vault::QUESTION_OPEN_FOR.as_secs() * 1000),
                             ),
                             ..Setup::new(State::WaitingForPerson)
                         })

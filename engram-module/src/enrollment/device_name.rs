@@ -185,7 +185,9 @@ fn publish_name(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore, name: &s
     }
 }
 
-pub(crate) fn at_start(state: &EngramState) -> Option<tokio::task::JoinHandle<()>> {
+/// Tell the cloud this computer's name in the background, unless it has it
+/// already. For every start, and for the moment this computer turns backup on.
+pub(crate) fn publish_in_background(state: &EngramState) -> Option<tokio::task::JoinHandle<()>> {
     let kf = state.keystore.clone()?;
     let target = state.cloud_target_for_read(&Value::Null).ok().flatten()?;
     Some(tokio::task::spawn_blocking(move || {

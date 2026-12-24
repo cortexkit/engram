@@ -37,7 +37,7 @@ pub(crate) enum RecoveryHealth {
 impl RecoveryHealth {
     pub(crate) fn detail(self) -> &'static str {
         match self {
-            Self::DifferentKey => "This computer has a different recovery key from the one protecting your backups. Import the new recovery key here.",
+            Self::DifferentKey => "Your backups open with the recovery key of another computer, not with this one's, so keep that key or import it here.",
             Self::Due => "Backup recovery uses an old recovery key",
         }
     }

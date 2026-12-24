@@ -166,7 +166,7 @@ is just `{state:"on"}` for any cloud enrollment, including existing ones.
 | `needs_credit` | The account needs credit. |
 | `needs_account` | Sign in to CortexKit on the target computer. |
 | `needs_recovery_key` | Create the target computer's Credential Vault recovery key. |
-| `waiting_for_person` | The vault is asking for confirmation. `confirmByMs` is its 290-second deadline in Unix milliseconds. |
+| `waiting_for_person` | The vault is asking for confirmation. `confirmByMs` is when its question closes, in Unix milliseconds: two minutes after it was asked, or later if another question was open on this computer. |
 | `setting_up` | Checking the prerequisites, uploading, or resolving the outcome of an upload. |
 | `on` | Backup is enabled; a newly enabled computer starts its first backup immediately. |
 | `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name` and `sinceMs` (Unix milliseconds); omit unknown values. |

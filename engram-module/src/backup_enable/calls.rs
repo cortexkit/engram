@@ -331,6 +331,8 @@ async fn finish(state: &Arc<EngramState>, mut outcome: flow::Outcome) {
     let on = outcome.setup.state == State::On;
     state.backup_setup.finished(outcome.setup);
     if on {
+        // The person's other computers list this one by its name.
+        crate::enrollment::device_name::publish_in_background(state);
         first_backup(state).await;
     }
 }

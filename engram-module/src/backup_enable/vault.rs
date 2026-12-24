@@ -10,7 +10,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-pub(super) const CONFIRM_FOR: Duration = Duration::from_secs(290);
+/// How long to wait for the vault's answer. Its question can first have to wait
+/// for another one that is open on this computer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(290);
+/// How long the question stays open once the person sees it.
+pub(super) const QUESTION_OPEN_FOR: Duration = Duration::from_secs(120);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRATION_GRACE: Duration = Duration::from_secs(60);
 
@@ -87,7 +91,7 @@ async fn read_token(
 ) -> Result<AccountToken, Error> {
     let timeout = match audience {
         Audience::Read => READ_TIMEOUT,
-        Audience::Enable => CONFIRM_FOR,
+        Audience::Enable => ANSWER_WITHIN,
     };
     let call = consumer.call(
         RouteTarget::ManagementSurface {

@@ -843,7 +843,11 @@ fn competing_device_rotation_supersedes_the_losers_journal() {
     assert_eq!(synced.bmks, original.bmks);
     assert_eq!(f.revoke().unwrap_err().0, "keys_out_of_date");
     f.state.refresh_health_cache();
-    assert!(f.state.health_report().1.contains("needs the new backup keys"));
+    assert!(f
+        .state
+        .health_report()
+        .1
+        .contains("needs the new backup keys"));
     assert_eq!(f.state.status(&f.params)["lifecycleBlockers"], json!([]));
     assert_eq!(f.cloud.state.lock().unwrap().chain, chain);
 

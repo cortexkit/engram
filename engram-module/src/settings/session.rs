@@ -98,7 +98,7 @@ impl Session {
             } else {
                 state.settings.refuse(managed_settings_path_error());
             }
-            return crate::enrollment::device_name::at_start(&state);
+            return crate::enrollment::device_name::publish_in_background(&state);
         }
         match config_declaration(managed_path) {
             Ok(declaration) => {
@@ -180,7 +180,7 @@ impl Session {
             Ok(_) => self.refresh_with_retry(&mut delivery, state, writer).await,
             Err(error) => state.settings.refuse(error.to_string()),
         }
-        if let Some(refresh) = crate::enrollment::device_name::at_start(state) {
+        if let Some(refresh) = crate::enrollment::device_name::publish_in_background(state) {
             let _ = refresh.await;
         }
         // Even when declaration was refused, it was the one declaration for this
