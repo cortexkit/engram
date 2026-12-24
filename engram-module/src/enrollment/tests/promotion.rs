@@ -4,7 +4,8 @@ use crate::keystore::vault::VaultError;
 use crate::test_support::{ceremony_test_state, ceremony_test_state_at, enrolled_local_state};
 use crate::{decode_blob, decode_fixed_blob, hex16, hex_bytes};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use engram_core::enrollment::EnrollmentRequest;
+use engram_core::enrollment::{open_approve_blob, seal_approve_blob, EnrollmentRequest};
+use engram_core::jwt::b64url_encode;
 use engram_core::{control, roots};
 use serde_json::json;
 
@@ -67,12 +68,6 @@ fn retry_promotion(stop: InterruptedBefore) {
         .unwrap()
     };
     let transfer_roots = roots_at(1);
-    approver
-        .store
-        .as_ref()
-        .unwrap()
-        .put_root_set(&transfer_roots)
-        .unwrap();
     let challenge = approver
         .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
         .unwrap();
@@ -81,11 +76,39 @@ fn retry_promotion(stop: InterruptedBefore) {
             "challengeId": challenge["challengeId"], "confirm": true, "workerUrl": cloud.url,
         }))
         .unwrap();
+    let kf = requester.keystore.as_ref().unwrap();
+    // An approver with an older version sends the roots of its conversations.
+    // Seal the same answer with some, so that installing them stays covered.
+    let approve = {
+        let blob = |value, field| decode_blob(value, field).unwrap();
+        let (request, sent) = (
+            blob(&request, "requestBlob"),
+            blob(&challenge, "challengeBlob"),
+        );
+        let mut transfer = open_approve_blob(
+            &request,
+            *lock()
+                .open(kf)
+                .unwrap()
+                .requester(digest)
+                .unwrap()
+                .ephemeral_secret,
+            &sent,
+            &blob(&approve, "approveBlob"),
+        )
+        .unwrap();
+        transfer.last_data_root.clone_from(&transfer_roots);
+        let responder = *lock()
+            .open(approver.keystore.as_ref().unwrap())
+            .unwrap()
+            .responder(decode_fixed_blob(&challenge, "challengeId").unwrap())
+            .unwrap();
+        b64url_encode(&seal_approve_blob(&request, &sent, responder, &transfer).unwrap())
+    };
     let params = json!({
-        "challengeBlob": challenge["challengeBlob"], "approveBlob": approve["approveBlob"],
+        "challengeBlob": challenge["challengeBlob"], "approveBlob": approve,
         "workerUrl": cloud.url,
     });
-    let kf = requester.keystore.as_ref().unwrap();
     let vault = kf.test_vault();
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
     let (trigger, error) = match stop {

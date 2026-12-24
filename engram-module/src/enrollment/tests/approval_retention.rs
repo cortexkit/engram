@@ -348,6 +348,42 @@ fn same_epoch_returns_the_dropped_blob_after_a_non_rotation_and_challenge_expiry
 }
 
 #[test]
+fn a_computer_with_more_conversations_than_the_format_has_room_for_can_share_its_backup() {
+    let _slot = kdf();
+    let f = Fixture::new();
+    let store = f.approver.state().store.as_ref().unwrap();
+    for n in 0..257u32 {
+        let mut session_ref = [1; 16];
+        session_ref[..4].copy_from_slice(&n.to_be_bytes());
+        f.approver
+            .state()
+            .session_register(&json!({"sessionRef": hex16(&session_ref)}))
+            .unwrap();
+        store
+            .put_session_root(&engram_store::SessionRootRow {
+                session_ref,
+                last_verified_token_hash: [3; 32],
+                token_seq: 1,
+            })
+            .unwrap();
+    }
+    let reply = f.approve(&f.request).unwrap();
+    let join_cloud = f.cloud.for_device(f.request.key);
+    let joiner = f.request.device.state();
+    joiner
+        .enroll_complete(&json!({
+            "challengeBlob": f.request.challenge["challengeBlob"],
+            "approveBlob": reply["approveBlob"],
+            "workerUrl": join_cloud.url,
+        }))
+        .unwrap();
+    assert_eq!(
+        joiner.enrollment().unwrap().bmks,
+        f.approver.state().enrollment().unwrap().bmks
+    );
+}
+
+#[test]
 fn own_rotation_reseals_with_a_fresh_nonce_and_the_joiner_completes() {
     let _slot = kdf();
     let f = Fixture::new();

@@ -55,22 +55,6 @@ pub(crate) fn now_micros() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn local_token_roots(
-    store: &engram_store::EngramStore,
-) -> Result<Vec<engram_core::enrollment::EnrollmentTokenRoot>, engram_store::EngramStoreError> {
-    let mut roots = Vec::new();
-    for lease in store.lease_states()? {
-        if let Some(root) = store.session_root(lease.session_ref)? {
-            roots.push(engram_core::enrollment::EnrollmentTokenRoot {
-                session_ref: root.session_ref,
-                token_hash: root.last_verified_token_hash,
-                token_seq: root.token_seq,
-            });
-        }
-    }
-    Ok(roots)
-}
-
 pub(crate) fn local_root_set(
     store: &engram_store::EngramStore,
 ) -> Result<engram_core::roots::RootSet, (String, String)> {

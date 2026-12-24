@@ -3,7 +3,7 @@ use super::{check_persisted_root, cloud_route_error};
 use crate::cloud::CloudTarget;
 use crate::keystore::ceremony::{Ceremonies, CeremonyKey};
 use crate::keystore::{ceremony_failure, Keystore};
-use crate::{hex16, local_root_set, local_token_roots, store_error};
+use crate::{hex16, store_error};
 use engram_core::control::{self, record_to_bytes, ControlRecord, RosterState};
 use engram_core::enrollment::{seal_approve_blob, EnrollmentTransfer};
 use engram_store::EngramStore;
@@ -97,7 +97,11 @@ pub(super) fn retained_reply(
     {
         Some(blob) => blob,
         None => {
-            let data_root = local_root_set(store)?
+            // The format has room for one root per conversation, but only for
+            // 256, and a computer in use has more. The new computer needs
+            // none: it reads the history of a conversation it takes over from
+            // the cloud and checks it there. So the fields stay empty.
+            let no_roots = engram_core::roots::RootSet::default()
                 .canonical_bytes()
                 .map_err(|e| ("roots_invalid".into(), format!("{e:?}")))?;
             let transfer = EnrollmentTransfer {
@@ -106,10 +110,9 @@ pub(super) fn retained_reply(
                 bmks: ks.bmks.clone(),
                 genesis_wire: chain.first().map(record_to_bytes).unwrap_or_default(),
                 control_records: chain.iter().map(record_to_bytes).collect(),
-                last_data_root: data_root,
+                last_data_root: no_roots,
                 last_control_root: roster.head,
-                token_roots: local_token_roots(store).map_err(store_error)?,
-                // Preserve the enrollment wire field; session retirement has no emitter.
+                token_roots: Vec::new(),
                 retired_terminal_roots: Vec::new(),
             };
             let blob = seal_approve_blob(
