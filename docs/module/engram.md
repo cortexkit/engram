@@ -8,11 +8,11 @@ Backup and Restore keeps an encrypted backup of your CortexKit data and helps yo
 
 Each module tells Backup and Restore which of its data to back up. Backup and Restore reads that data while the modules keep running. By default, a new backup is due once the last capture is 24 hours old. Set a preferred local time with [`backupHour`](#backuphour). Data a module marks as rebuildable or device-only is left out. Backup and Restore's own database is rebuildable, so it is not backed up.
 
-If a module's backup list is rejected, the new backup carries that module's earlier copy, and every other module is backed up as usual.
+If a module's backup list is rejected, or its data can't be read, the new backup carries that module's earlier copy, and every other module is backed up as usual. A module that is switched off counts as one whose data can't be read. Health names it, so you know that its newest data isn't in the backup.
 
 ### Your CortexKit settings folder
 
-Every backup includes your CortexKit settings folder. By default that is `~/.config/cortexkit` on macOS and Linux and `%APPDATA%\cortexkit` on Windows. If the folder doesn't exist, the rest of the backup still runs. Links inside the folder are skipped and reported.
+Every backup includes your CortexKit settings folder. By default that is `~/.config/cortexkit` on macOS and Linux and `%APPDATA%\cortexkit` on Windows. If the folder doesn't exist, the rest of the backup still runs. Links inside the folder are skipped and reported. So are files that your user account can't read.
 
 ### Project folders you opt in
 
@@ -285,6 +285,8 @@ The health summary is one line. It may show these sentences:
 - **"Daily backup check could not read the cloud."** or **"Backup verification was inconclusive."** The daily check couldn't finish. It runs again the next day.
 - **"…'s backup list was rejected"**, starting with a module's ID. That module's backup list is invalid, so each new backup carries its earlier copy.
 - **"Portable backup sources are missing."** Data that was backed up before is now missing, so its earlier copy is kept.
+- **"Left out of the backup: …'s data couldn't be read; its last copy is kept."** The sentence starts with the module's ID. The module is switched off, or its data is damaged or not readable by your user account. Everything else was backed up. Turn the module on, or look in the [log](#read-the-log) for the reason. If the sentence ends with "has never been backed up yet", there is no copy of this data in any backup.
+- **"Files in … could not be read: …"** These files in your settings folder were left out, because your user account can't read them. The rest of the folder was backed up.
 - **"Table exclusions were refused."** A module asked to leave some tables out, and they couldn't be left out safely. That module's earlier copy is kept, so its newer data is not backed up.
 - **"Repo … wasn't backed up: …"** A project pushed the backup over its size limit. Narrow that project's `.engram` file.
 - **"1 file over 2 GB was not backed up: …"** Files larger than 2 GiB are left out of folder and repo backups; the rest is backed up as usual.

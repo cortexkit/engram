@@ -1,0 +1,385 @@
+//! One module whose data can't be read must not end everybody's backup.
+
+use crate::test_support::*;
+use crate::*;
+use engram_core::staging::{entry_closure, StagedItem};
+use std::path::Path;
+
+fn tick(runtime: &tokio::runtime::Runtime, state: &Arc<EngramState>) {
+    runtime.block_on(fleet_scheduler_tick(state));
+}
+
+fn newest(state: &EngramState) -> engram_store::GenerationRow {
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(None)
+        .unwrap()
+        .unwrap()
+}
+
+fn journal(
+    state: &EngramState,
+    row: &engram_store::GenerationRow,
+) -> engram_core::staging::Journal {
+    run_journal(state, &json!({"generation": row.device_seq}))
+}
+
+fn object_ids(items: &[StagedItem]) -> std::collections::BTreeSet<[u8; 16]> {
+    entry_closure(items)
+        .map(|reference| reference.object_id)
+        .collect()
+}
+
+fn attempt(state: &EngramState) -> (Option<String>, u64) {
+    let attempt = state
+        .store
+        .as_ref()
+        .unwrap()
+        .capture_attempt()
+        .unwrap()
+        .unwrap();
+    (attempt.outcome_code, attempt.consecutive_failures)
+}
+
+/// A database copied with SQLite's backup API, with two pages overwritten.
+fn damage(database: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(database)
+        .unwrap();
+    file.seek(SeekFrom::Start(4096 * 3)).unwrap();
+    file.write_all(&[0xff; 4096 * 2]).unwrap();
+}
+
+fn write_whole_db_module(data_home: &Path, module: &str) {
+    let dir = data_home.join(module);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);")
+        .unwrap();
+    for id in 0..200i64 {
+        db.execute("INSERT INTO t VALUES (?1, ?2)", (id, vec![id as u8; 900]))
+            .unwrap();
+    }
+    drop(db);
+    std::fs::write(
+        dir.join("engram-catalog.json"),
+        format!(
+            r#"{{"schema_version":1,"module_id":"{module}","entries":[{{"entry_id":"{module}/store","class":"portable","mechanism":"whole-db","path":"store.db","writer_interaction":"backup-api-live"}}]}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// Back up two modules, break the second one, and let the scheduler run. The
+/// first module's new data must be in the next backup, the second one's last
+/// copy must stand in for it, and nobody may read it as a complete backup.
+fn the_others_are_still_backed_up(
+    broken: &str,
+    write: impl FnOnce(&Path) -> Box<dyn FnOnce() -> Box<dyn std::any::Any>>,
+) {
+    let _kdf_slot = kdf();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let state = Arc::new(state);
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    let break_it = write(&data_home);
+    tick(&runtime, &state);
+    let before = newest(&state);
+    let good = journal(&state, &before);
+    let entry = format!("{broken}/store");
+    assert!(
+        good.entries.contains_key(&entry),
+        "{:?}",
+        good.entries.keys()
+    );
+
+    let kept_broken = break_it();
+    std::fs::write(data_home.join("alpha/tree/new.txt"), b"written later").unwrap();
+    tick(&runtime, &state);
+
+    let after = newest(&state);
+    assert!(
+        after.device_seq > before.device_seq,
+        "{broken} stopped the backup of everything: {:?}",
+        attempt(&state)
+    );
+    assert!(after.full_backup, "it counts for the nightly schedule");
+    assert_eq!(attempt(&state), (None, 0), "it is no failure for the gate");
+    let captured = journal(&state, &after);
+    assert!(captured.entries["alpha/tree"]
+        .iter()
+        .any(|item| item.path == "new.txt"));
+    assert_eq!(
+        object_ids(&captured.entries[&entry]),
+        object_ids(&good.entries[&entry]),
+        "the last good copy stands in, piece by piece"
+    );
+    assert!(entry_closure(&captured.entries[&entry]).all(|piece| !piece.staged_locally));
+
+    let skip = after
+        .capture_skips
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|skip| skip.entry_id == entry)
+        .expect("the ledger names the entry");
+    assert_eq!(skip.cause.as_str(), "portable_source_unreadable");
+    assert!(
+        skip.reason.contains(&format!(
+            "carried unchanged from generation {}",
+            before.device_seq
+        )),
+        "{}",
+        skip.reason
+    );
+    state.refresh_health_cache();
+    let (health, detail, metrics) = state.health_report();
+    assert_eq!(health, HealthStatus::Degraded, "{detail}");
+    assert!(
+        detail.contains(&format!(
+            "Left out of the backup: {broken}'s data couldn't be read; its last copy is kept"
+        )),
+        "{detail}"
+    );
+    let status = state.status(&json!({}));
+    for sources in [
+        &metrics["unreadablePortableSources"],
+        &status["unreadablePortableSources"],
+    ] {
+        assert_eq!(sources[0]["entryId"], json!(entry));
+        assert_eq!(sources[0]["everCaptured"], json!(true));
+    }
+
+    drop(kept_broken);
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+#[test]
+fn a_switched_off_module_does_not_stop_the_others() {
+    the_others_are_still_backed_up("spending", |data_home| {
+        let database = data_home.join("spending/store.db");
+        let connection = write_fleet_sparse_page_db_module(data_home, "spending", 20, 20);
+        Box::new(move || {
+            drop(connection);
+            assert!(
+                !database.with_file_name("store.db-wal").exists(),
+                "SQLite removes the log when the module closes its database"
+            );
+            Box::new(())
+        })
+    });
+}
+
+#[test]
+fn a_damaged_database_does_not_stop_the_others() {
+    the_others_are_still_backed_up("approvals", |data_home| {
+        write_whole_db_module(data_home, "approvals");
+        let database = data_home.join("approvals/store.db");
+        Box::new(move || {
+            damage(&database);
+            Box::new(())
+        })
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_of_a_module_does_not_stop_the_others() {
+    the_others_are_still_backed_up("notes", |data_home| {
+        write_fleet_module_entries(data_home, "notes", &[("notes/store", "tree", 0x22)]);
+        let file = data_home.join("notes/tree/data.bin");
+        Box::new(move || Box::new(UnreadablePathGuard::new(&file)))
+    });
+}
+
+#[test]
+fn a_module_that_was_never_backed_up_is_named_as_such() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    drop(write_fleet_sparse_page_db_module(
+        &data_home, "spending", 20, 20,
+    ));
+    let run = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .expect("alpha is backed up");
+    assert_eq!(
+        run_journal(&state, &run).entries.keys().collect::<Vec<_>>(),
+        ["alpha/tree"]
+    );
+    let status = state.status(&json!({}));
+    let source = &status["unreadablePortableSources"][0];
+    assert_eq!(source["entryId"], json!("spending/store"));
+    assert_eq!(source["everCaptured"], json!(false));
+    let (health, detail, _) = state.health_report();
+    assert_eq!(health, HealthStatus::Degraded, "{detail}");
+    assert!(
+        detail.contains("spending's data couldn't be read and has never been backed up yet"),
+        "{detail}"
+    );
+
+    // Switched on again, it is backed up and the sentence goes away.
+    let connection = rusqlite::Connection::open(data_home.join("spending/store.db")).unwrap();
+    connection
+        .execute("INSERT INTO t VALUES (100, X'01')", [])
+        .unwrap();
+    let run = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    assert!(run_journal(&state, &run)
+        .entries
+        .contains_key("spending/store"));
+    assert_eq!(
+        state.status(&json!({}))["unreadablePortableSources"],
+        json!([])
+    );
+    drop(connection);
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+/// The person's own settings folder may hold a file of another account. The
+/// rest of the folder is still worth a backup.
+#[cfg(unix)]
+#[test]
+fn one_unreadable_settings_file_costs_only_that_file() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    let settings = config::config_home().unwrap().join("cortexkit");
+    std::fs::create_dir_all(settings.join("locked")).unwrap();
+    std::fs::write(settings.join("alpha.jsonc"), b"{}").unwrap();
+    std::fs::write(settings.join("secret.jsonc"), b"{}").unwrap();
+    std::fs::write(settings.join("locked/inner.jsonc"), b"{}").unwrap();
+    let file = UnreadablePathGuard::new(&settings.join("secret.jsonc"));
+    let folder = UnreadablePathGuard::new(&settings.join("locked"));
+
+    let run = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .expect("an unreadable settings file must not stop the backup");
+    let captured = run_journal(&state, &run);
+    assert!(captured.entries.contains_key("alpha/tree"));
+    assert_eq!(
+        captured.entries["engram/settings"]
+            .iter()
+            .map(|item| item.path.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha.jsonc"]
+    );
+    let skip = run["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skip| skip["cause"] == "file_unreadable")
+        .expect("the reply names the files");
+    assert_eq!(skip["entry"], "engram/settings");
+    let reason = skip["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("'locked'") && reason.contains("'secret.jsonc'"),
+        "{reason}"
+    );
+    let (_, detail, metrics) = state.health_report();
+    assert!(detail.contains("'secret.jsonc'"), "{detail}");
+    assert_eq!(
+        metrics["unreadableFiles"][0]["entryId"],
+        json!("engram/settings")
+    );
+
+    drop((file, folder));
+    std::fs::remove_dir_all(settings).unwrap();
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+/// The line between the two kinds of fault: what stops engram from writing its
+/// own copy still fails the run, whatever the modules' data looks like.
+#[test]
+fn a_fault_on_our_side_still_fails_the_backup() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    drop(write_fleet_sparse_page_db_module(
+        &data_home, "spending", 20, 20,
+    ));
+    let staging = data_home.join("engram/staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::write(&staging, b"").unwrap();
+    let error = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap_err();
+    assert_eq!(error.0, "capture_failed", "{error:?}");
+    assert!(error.1.contains("creating staging directory"), "{error:?}");
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+/// A run that names one module asked for exactly that one, so there is nothing
+/// to set aside.
+#[test]
+fn a_run_for_one_module_still_refuses_its_unreadable_data() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    drop(write_fleet_sparse_page_db_module(
+        &data_home, "spending", 20, 20,
+    ));
+    let error = state
+        .backup_run_management(&json!({
+            "descriptorPath": data_home.join("spending/engram-catalog.json"),
+            "sourceRoot": data_home.join("spending"),
+            "captureOnly": true,
+        }))
+        .unwrap_err();
+    assert_eq!(error.0, "capture_failed", "{error:?}");
+    assert!(error.1.contains("spending"), "{error:?}");
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+/// The overview is what the desktop app shows first.
+#[test]
+fn the_overview_says_what_an_uploaded_backup_lacks() {
+    let _kdf_slot = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, data_home, state, params)) = fleet_worker_fixture([0xe1; 16]) else {
+        return;
+    };
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    let connection = write_fleet_sparse_page_db_module(&data_home, "spending", 20, 20);
+    assert_eq!(
+        state.backup_run_management(&params).unwrap()["published"],
+        true
+    );
+    drop(connection);
+    std::fs::write(data_home.join("alpha/tree/new.txt"), b"written later").unwrap();
+    let run = state
+        .backup_run_management(&params)
+        .expect("the switched-off module must not stop the upload");
+    assert_eq!(run["published"], true);
+    *state.capture_failure_gate.write().unwrap() = CaptureFailureGateEvaluation::evaluated(false);
+    state.refresh_health_cache();
+    let overview = state.backup_overview(&json!({})).unwrap();
+    assert_eq!(overview["state"], "failing", "{overview}");
+    assert!(
+        overview["sentence"]
+            .as_str()
+            .unwrap()
+            .contains("spending's data couldn't be read; its last copy is kept"),
+        "{overview}"
+    );
+
+    // The carried copy is a real one: the newest backup restores it.
+    let mut restore = params.clone();
+    restore["generation"] = run["generation"].clone();
+    restore["paths"] = json!(["spending/store"]);
+    restore["targetRoot"] = json!(data_home.join("restored"));
+    state.restore_run(&restore).unwrap();
+    drop(worker);
+}

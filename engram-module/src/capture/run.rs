@@ -872,22 +872,12 @@ impl EngramState {
             Some(limit) if cfg!(debug_assertions) => limit,
             _ => engram_core::staging::GENERATION_CLOSURE_LIMIT,
         };
-        // Genuinely empty entries emit no piece. Before capture, charge the
-        // root and a piece for each group already known to contain items.
-        use engram_core::commit::pieced_group_key;
-        let mut pieced_groups = std::collections::BTreeSet::new();
         let mut absent_settings = Vec::new();
         for (_, plan, source_root) in &mut capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
             absent_settings.extend(roots.take_absent_settings(plan));
         }
-        for (entry_id, (_, items)) in &carried.entries {
-            if !items.is_empty() {
-                pieced_groups.insert(pieced_group_key(entry_id));
-            }
-        }
-        let carried_pieces = pieced_groups.len() as u64;
         // The generation this capture builds on: its PageDb statuses feed the
         // estimates, and its repo entries are the copies a repo omitted for
         // object pressure may carry forward. It is optional here: unreadable,
@@ -941,8 +931,14 @@ impl EngramState {
                 repo_budget.carry_objects = Some(Default::default());
             }
         }
+        // An entry whose data can't be read is left out alone, and its last good
+        // copy joins the carried entries, so the budget below counts that copy
+        // exactly. An explicit single-descriptor run refuses instead.
+        use engram_core::staging::SourceFaults as _;
+        let mut set_aside =
+            super::set_aside::SetAside::new(self, store, &ks, published_head.as_ref(), fleet_mode);
         let mut budget_needs = std::collections::BTreeMap::new();
-        for (module_id, plan, source_root) in &capture_set {
+        for (module_id, plan, source_root) in &mut capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                     .with_workspaces(&repo_discovery.roots);
@@ -952,17 +948,35 @@ impl EngramState {
                     format!("preflight for {module_id}: {error:?}"),
                 )
             };
+            let mut faults = Vec::new();
             budget_needs.extend(
                 roots
-                    .filetree_pack_reserves(plan)
+                    .closure_needs(plan, &previous_page_db, &mut faults)
                     .map_err(preflight_failed)?,
             );
-            budget_needs.extend(
-                roots
-                    .page_db_closure_needs(plan, &previous_page_db)
-                    .map_err(preflight_failed)?,
-            );
+            for fault in faults {
+                let entry_id = fault.entry_id.clone();
+                let copy = set_aside.set_aside(fault).map_err(|error| {
+                    set_aside
+                        .take_failure()
+                        .unwrap_or_else(|| preflight_failed(error))
+                })?;
+                plan.include.retain(|entry| entry.entry_id != entry_id);
+                if let Some(items) = copy {
+                    carried.entries.insert(entry_id, (module_id.clone(), items));
+                }
+            }
         }
+        // Genuinely empty entries emit no piece. Before capture, charge the
+        // root and a piece for each group already known to contain items.
+        use engram_core::commit::pieced_group_key;
+        let carried_pieces = carried
+            .entries
+            .iter()
+            .filter(|(_, (_, items))| !items.is_empty())
+            .map(|(entry_id, _)| pieced_group_key(entry_id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
         // What the gates may charge before an entry is captured: its floor.
         // A carried copy is charged exactly.
         let mut budget_projection: std::collections::BTreeMap<String, u64> = budget_needs
@@ -1117,7 +1131,7 @@ impl EngramState {
                     engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                         .with_workspaces(&repo_discovery.roots);
                 let one = staging
-                    .capture_pass_uncommitted(
+                    .capture_pass_with_faults(
                         plan,
                         roots,
                         &mut mint,
@@ -1128,8 +1142,10 @@ impl EngramState {
                         },
                         head_maps,
                         pass,
+                        &mut set_aside,
                     )
                     .map_err(|e| match e {
+                        _ if set_aside.failed() => set_aside.take_failure().expect("just checked"),
                         // Refused, not downgraded to a Base: a silent Base would
                         // re-upload the whole database on every capture.
                         engram_core::staging::StageError::HeadPageMapUnavailable {
@@ -1373,6 +1389,9 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::FiletreeOpenRefused => {
                         engram_store::GenerationCaptureSkipCause::FiletreeOpenRefused
                     }
+                    engram_core::staging::CaptureSkipCause::FileUnreadable => {
+                        engram_store::GenerationCaptureSkipCause::FileUnreadable
+                    }
                     engram_core::staging::CaptureSkipCause::PlainFileOverLimit => {
                         engram_store::GenerationCaptureSkipCause::PlainFileOverLimit
                     }
@@ -1405,6 +1424,7 @@ impl EngramState {
         capture_skips.extend(repo_discovery.skips);
         capture_skips.extend(carried.skips(&invalid_descriptors));
         capture_skips.extend(carried.absent_skips(&absent_sources));
+        capture_skips.extend(set_aside.skips());
         // The journal owns the carried items now; do not retain their source
         // copy while packing the full fleet index.
         drop(carried);

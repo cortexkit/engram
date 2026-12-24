@@ -1497,6 +1497,10 @@ impl EngramState {
             .load(std::sync::atomic::Ordering::Relaxed));
         status["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         status["refusedTableExclusions"] = refused_table_exclusions_json(latest_full_row.as_ref());
+        // Portable entries whose data was there but couldn't be read, reported
+        // like absentPortableSources.
+        status["unreadablePortableSources"] =
+            unreadable_portable_sources_json(latest_full_row.as_ref());
         status["pageDbVersionAges"] = page_db_version_ages;
         status["configError"] = json!(config_error);
         status["objectReads"] = cloud::object_read_metrics::cumulative_json();

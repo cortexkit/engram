@@ -176,7 +176,11 @@ Entry ids are `<module_id>/<name>` with a non-empty name, and `repo/` is
 reserved for engram's own repo entries. A malformed descriptor, or one naming
 an absent source, is isolated to its module: that module's entries carry their
 previous generation's copies forward, health degrades with a
-`descriptorRejection`, and every other module is captured as usual. A declared
+`descriptorRejection`, and every other module is captured as usual. An entry
+whose data is there but can't be read is isolated the same way
+(`staging_faults.rs`, `capture/set_aside.rs`): only faults of the source are set
+aside, while a fault of staging, the store or the object cap still fails the
+generation. A declared
 portable source that has never been captured and is still absent shows only in
 metrics (`absentPortableSources[].everCaptured: false`).
 
@@ -184,8 +188,8 @@ metrics (`absentPortableSources[].everCaptured: false`).
 (`~/.config/cortexkit` by default) as `engram/settings` for every user. If the
 folder is absent or its config home cannot be resolved, engram reports
 `settings_source_absent` and backs up the rest without degrading health. A
-symlink in the folder is skipped and reported; engram refuses a symlink in the
-capture root.
+symlink in the folder is skipped and reported, as is a file this account can't
+read; if the folder itself is a symlink, the whole entry is set aside.
 Engram's own `store.db` is rebuildable and is not backed up.
 
 **Classes and mechanisms** (`catalog.rs`). Only `portable` entries are

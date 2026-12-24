@@ -148,9 +148,22 @@ fn settings_links_are_reported_but_never_captured() {
 
     fs::remove_dir_all(&live).unwrap();
     symlink(&outside, &live).unwrap();
-    let (code, detail) = state.backup_run_management(&params).unwrap_err();
-    assert_eq!(code, "capture_failed");
-    assert!(detail.contains("SymlinkRoot"), "{detail}");
+    // A linked settings folder is left out by itself: nothing behind the link
+    // may enter the backup, and the copy from before the link stands in.
+    let linked = state.backup_run_management(&params).unwrap();
+    let skip = &linked["skipped"][0];
+    assert_eq!(skip["entry"], "engram/settings");
+    assert_eq!(skip["cause"], "portable_source_unreadable");
+    let reason = skip["reason"].as_str().unwrap();
+    assert!(reason.contains("is a link"), "{reason}");
+    let kept = run_journal(&state, &linked);
+    assert_eq!(
+        kept.entries["engram/settings"]
+            .iter()
+            .map(|item| (item.path.as_str(), item.digest))
+            .collect::<Vec<_>>(),
+        [("example.jsonc", *blake3::hash(b"{}\n").as_bytes())]
+    );
 
     fs::remove_file(live).unwrap();
     drop(state);

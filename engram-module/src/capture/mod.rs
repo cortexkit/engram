@@ -4,6 +4,7 @@ pub(crate) mod page_maps;
 pub(crate) mod project;
 pub(crate) mod run;
 pub(crate) mod scheduler;
+pub(crate) mod set_aside;
 
 pub(crate) use dedup::*;
 pub(crate) use manifest::*;

@@ -143,6 +143,11 @@ pub(crate) fn manifest_object_count(
     Some(manifest_object_count_from_entries(&entries))
 }
 
+/// Said of an entry that is left out and has no copy to stand in for it. Health
+/// tells the two cases apart by this text (`source_ever_captured`).
+pub(crate) const NEVER_BACKED_UP: &str = "no earlier generation holds a copy of it, so it has \
+                                          never been backed up yet";
+
 /// Entries reused from the generation the new capture builds on, without
 /// opening their source paths.
 #[derive(Default)]

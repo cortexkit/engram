@@ -61,6 +61,9 @@ pub(in super::super) struct FiletreeSource<'a> {
     anchor: platform::Directory,
     pub(in super::super) refused: Vec<PathBuf>,
     oversized: Vec<(String, u64)>,
+    /// Files left out because this account can't read them. `None` makes such
+    /// a file a fault of the whole entry.
+    unreadable: Option<Vec<PathBuf>>,
 }
 
 impl<'a> FiletreeSource<'a> {
@@ -74,7 +77,45 @@ impl<'a> FiletreeSource<'a> {
             anchor: platform::Directory::open_base(base)?,
             refused: Vec::new(),
             oversized: Vec::new(),
+            unreadable: None,
         })
+    }
+
+    /// Leave out single files that can't be read and keep the rest. For folders
+    /// a person fills, where one file of another program or another account is
+    /// no reason to lose the others. A module's data is one piece instead: half
+    /// of it is no backup.
+    pub(in super::super) fn skipping_unreadable(mut self, skip: bool) -> Self {
+        self.unreadable = skip.then(Vec::new);
+        self
+    }
+
+    pub(super) fn skips_unreadable(&self) -> bool {
+        self.unreadable.is_some()
+    }
+
+    /// `None` when reading `path` failed and only that file is left out.
+    pub(in super::super) fn readable<T>(
+        &mut self,
+        path: &Path,
+        read: Result<T, StageError>,
+    ) -> Result<Option<T>, StageError> {
+        match (&mut self.unreadable, read) {
+            (Some(unreadable), Err(error @ StageError::FiletreeSourceIo { .. }))
+                if error.is_source_fault() =>
+            {
+                unreadable.push(path.to_path_buf());
+                Ok(None)
+            }
+            (_, read) => read.map(Some),
+        }
+    }
+
+    pub(in super::super) fn take_unreadable(&mut self) -> Vec<PathBuf> {
+        self.unreadable
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     fn with_parent<T>(

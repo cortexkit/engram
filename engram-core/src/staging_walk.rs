@@ -72,17 +72,17 @@ impl CaptureRoots<'_> {
     ) -> Result<PageDbClosureNeed, StageError> {
         use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
         let base = self.resolve(entry.root)?;
-        let root = if is_settings {
-            filetree_source_root(base, &entry.rel_path)?
-        } else {
-            refuse_symlink_root(base, &entry.rel_path)?
-        };
+        let root = filetree_source_root(base, &entry.rel_path)?;
         let mut bytes = [0u64; 2];
         let basename = declared_filetree_basename(entry)?;
         let prunes = self.filetree_prunes(plan, &root);
         let expected = crate::repo_backup::root_is_file(&entry.entry_id);
-        let source = FiletreeSource::open(base)?;
-        for file in walk_files_pruning(&source, &root, false, &prunes, expected)?.regular {
+        let source =
+            FiletreeSource::open(base).map_err(|error| StageError::Io(error).at_source(base))?;
+        let source = source.skipping_unreadable(is_settings);
+        let walked = walk_files_pruning(&source, &root, false, &prunes, expected)
+            .map_err(|error| error.at_source(&root))?;
+        for file in walked.regular {
             if !filetree_item_path(&root, &file, basename.as_deref())
                 .is_some_and(|path| crate::restore::validate_restore_path(&path))
             {
@@ -94,7 +94,7 @@ impl CaptureRoots<'_> {
                 }
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(StageError::Io(error).at_source(&file)),
             };
             if (1..=PACK_MEMBER_MAX).contains(&metadata.len()) {
                 let class = Temperature::of(metadata.modified().ok(), now);
@@ -180,6 +180,9 @@ pub(super) struct WalkedFiles {
     pub(super) unrepresentable: Vec<PathBuf>,
     pub(super) pruned: Vec<PathBuf>,
     pub(super) refused: Vec<PathBuf>,
+    /// Paths below the root that this account may not look into, if `source`
+    /// leaves those out.
+    pub(super) unreadable: Vec<PathBuf>,
 }
 
 pub(super) fn non_regular_skip_reason(
@@ -300,6 +303,9 @@ fn walk_files_filtered(
         return Ok(walked);
     }
 
+    let unreadable = |error: &std::io::Error| {
+        source.skips_unreadable() && error.kind() == std::io::ErrorKind::PermissionDenied
+    };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         before_read_dir(&dir);
@@ -323,6 +329,7 @@ fn walk_files_filtered(
                 Ok(Kind::File) => walked.regular.push(path),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) if refused_open(&error) => walked.refused.push(path),
+                Err(error) if unreadable(&error) => walked.unreadable.push(path),
                 Err(error) => return Err(error),
             }
             Ok(())
@@ -339,6 +346,7 @@ fn walk_files_filtered(
                 }
                 walked.refused.push(dir);
             }
+            Err(error) if dir != root && unreadable(&error) => walked.unreadable.push(dir),
             Err(error) => return Err(error.into()),
         }
     }

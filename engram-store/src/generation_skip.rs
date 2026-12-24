@@ -42,6 +42,14 @@ pub enum GenerationCaptureSkipCause {
     /// one). The entry was not captured; the row names the refusal and says
     /// whether its last good copy was carried forward in its place.
     PageDbExclusionRefused,
+    /// A module's data was there but could not be read (switched off with its
+    /// database closed, damaged, or not readable by this account). Only this
+    /// entry was left out; the row says whether its last good copy was carried
+    /// forward in its place.
+    PortableSourceUnreadable,
+    /// Files in the settings folder or a project that could not be read. The
+    /// rest of the folder was backed up; the row names the files.
+    FileUnreadable,
     /// A cause written by a newer build. Skips are stored inside each
     /// generation row, so without this an older build (after a rollback)
     /// would fail to read the whole generation over one unknown word.
@@ -81,6 +89,8 @@ impl GenerationCaptureSkipCause {
             Self::PortableSourceAbsent => "portable_source_absent",
             Self::SettingsSourceAbsent => "settings_source_absent",
             Self::PageDbExclusionRefused => "page_db_exclusion_refused",
+            Self::PortableSourceUnreadable => "portable_source_unreadable",
+            Self::FileUnreadable => "file_unreadable",
             Self::Unrecognized => "unrecognized",
         }
     }

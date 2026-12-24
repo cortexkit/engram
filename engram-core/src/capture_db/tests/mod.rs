@@ -3547,3 +3547,28 @@ include!("slab_target.rs");
 mod escalation;
 mod leaf_packing;
 mod map_shape;
+
+/// The copy of a database is read from the module and written by engram in one
+/// SQLite call. A full disk must not look like a damaged database.
+#[test]
+fn a_failed_write_of_the_private_copy_is_told_apart_from_a_bad_source() {
+    use rusqlite::ffi;
+    let failed = |code| copy_failed(&rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+    for ours in [
+        ffi::SQLITE_FULL,
+        ffi::SQLITE_IOERR_WRITE,
+        ffi::SQLITE_IOERR_FSYNC,
+        ffi::SQLITE_IOERR_TRUNCATE,
+        ffi::SQLITE_NOMEM,
+    ] {
+        assert!(failed(ours), "{ours}");
+    }
+    for source in [
+        ffi::SQLITE_CORRUPT,
+        ffi::SQLITE_NOTADB,
+        ffi::SQLITE_IOERR_READ,
+        ffi::SQLITE_BUSY,
+    ] {
+        assert!(!failed(source), "{source}");
+    }
+}

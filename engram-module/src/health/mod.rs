@@ -1,8 +1,10 @@
 pub(crate) mod journal_summary;
+pub(crate) mod left_out;
 pub(crate) mod repos;
 pub(crate) mod status;
 
 pub(crate) use journal_summary::*;
+pub(crate) use left_out::*;
 pub(crate) use repos::*;
 pub(crate) use status::*;
 
@@ -258,6 +260,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
     pub(crate) repo_root_skips: Vec<engram_store::GenerationCaptureSkip>,
     pub(crate) plain_file_skips: Vec<(String, String)>,
+    pub(crate) left_out: LeftOut,
 }
 
 impl HealthSnapshot {
@@ -915,6 +918,7 @@ fn health_text_with_publish_reason(
     if !snap.refused_exclusions.is_empty() {
         conditions.push(HealthReason::plain("Table exclusions were refused"));
     }
+    conditions.extend(snap.left_out.reasons());
     for skip in &snap.repo_limit_skips {
         conditions.push(HealthReason::operator(
             skip.reason.clone(),
@@ -928,20 +932,7 @@ fn health_text_with_publish_reason(
         ));
     }
     if let Some((entry, reason)) = snap.plain_file_skips.first() {
-        let label = decode_repo_entry_id(entry).map_or_else(
-            || entry.clone(),
-            |(checkout, included, kind)| {
-                let name = std::path::Path::new(&checkout)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                if kind == "file" {
-                    format!("repo {name}")
-                } else {
-                    format!("repo {name}/{included}")
-                }
-            },
-        );
+        let label = entry_label(entry);
         let count = snap.plain_file_skips.len();
         let detail = if count == 1 {
             format!("1 file over 2 GB was not backed up: {label} / {reason}")
@@ -1462,6 +1453,7 @@ impl EngramState {
             && snap.refused_exclusions.is_empty()
             && snap.repo_limit_skips.is_empty()
             && snap.repo_root_skips.is_empty()
+            && !snap.left_out.degrades_health()
             && readiness_refusal.is_none()
             && config_error.is_none()
             && retired_cache_warnings.is_empty()
@@ -1659,6 +1651,7 @@ impl EngramState {
             || !snap.refused_exclusions.is_empty()
             || !snap.repo_limit_skips.is_empty()
             || !snap.repo_root_skips.is_empty()
+            || snap.left_out.degrades_health()
             || readiness_refusal.is_some()
             || !retired_cache_warnings.is_empty()
             || archive_cleanup_pending
@@ -1768,6 +1761,7 @@ impl EngramState {
             json!(snap.store_refresh_failure.as_ref().map(|f| &f.detail));
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         metrics["restoreCleanupPending"] = self.restore_cleanup_pending_json();
+        snap.left_out.add_metrics(&mut metrics);
         if let Some(members) = metrics.as_object_mut() {
             members.retain(|name, value| {
                 !(value.is_null() && LEFT_OUT_WHEN_NONE.contains(&name.as_str()))
@@ -2245,6 +2239,7 @@ impl EngramState {
             repo_limit_skips,
             repo_root_skips,
             plain_file_skips,
+            left_out,
         ) = match self
             .store
             .as_ref()
@@ -2276,6 +2271,7 @@ impl EngramState {
                         skips,
                         engram_store::GenerationCaptureSkipCause::PlainFileOverLimit,
                     ),
+                    LeftOut::of(skips),
                 )
             }
             Some(Err(error)) => {
@@ -2293,6 +2289,7 @@ impl EngramState {
                             previous.repo_limit_skips.clone(),
                             previous.repo_root_skips.clone(),
                             previous.plain_file_skips.clone(),
+                            previous.left_out.clone(),
                         )
                     })
                     .unwrap_or_default()
@@ -2368,6 +2365,7 @@ impl EngramState {
             repo_limit_skips,
             repo_root_skips,
             plain_file_skips,
+            left_out,
         };
         install_health_refresh(
             &self.health_cache,

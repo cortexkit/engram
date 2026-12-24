@@ -592,6 +592,9 @@ pub enum DbCaptureError {
     UnsupportedJournalMode(String),
     /// integrity_check did not return "ok" — the snapshot is discarded.
     IntegrityFailed(String),
+    /// Engram's private copy of a database could not be written or read back,
+    /// which says nothing about the module's database.
+    Snapshot(String),
     /// The entry's `exclude_tables` cannot be masked in this snapshot (for
     /// example, a kept table has a foreign key into an excluded one). Nothing
     /// was staged: backing the database up unmasked would copy rows the module
@@ -633,6 +636,12 @@ impl From<crate::staging::GenerationClosureOverCap> for DbCaptureError {
     }
 }
 
+fn source_mode(source_db: &Path) -> Result<u16, DbCaptureError> {
+    fs::metadata(source_db)
+        .map(|metadata| crate::staging::captured_mode(&metadata))
+        .map_err(|error| DbCaptureError::Open(format!("read the source's permissions: {error}")))
+}
+
 /// Snapshot `source_db` with the backup API into `dest` (a fresh file
 /// in a 0700 dir). The whole database is copied in one step so another
 /// connection cannot commit between steps and restart the backup. In WAL mode,
@@ -655,16 +664,21 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
         .create_new(true)
         .open(dest)?;
     let mut dst = Connection::open(dest)
-        .map_err(|e| DbCaptureError::Open(format!("open snapshot dest: {e}")))?;
+        .map_err(|e| DbCaptureError::Snapshot(format!("open snapshot dest: {e}")))?;
 
     let backup =
         Backup::new(&src, &mut dst).map_err(|e| DbCaptureError::Backup(format!("init: {e}")))?;
     let deadline = std::time::Instant::now() + max_wall;
     loop {
-        match backup
-            .step(-1)
-            .map_err(|e| DbCaptureError::Backup(format!("step: {e}")))?
-        {
+        match backup.step(-1).map_err(|e| {
+            // One call reads the source and writes the copy, so only the
+            // error code says which of the two failed.
+            if copy_failed(&e) {
+                DbCaptureError::Snapshot(format!("step: {e}"))
+            } else {
+                DbCaptureError::Backup(format!("step: {e}"))
+            }
+        })? {
             StepResult::Done => break,
             StepResult::Busy | StepResult::Locked => {
                 if std::time::Instant::now() >= deadline {
@@ -686,10 +700,30 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
     Ok(())
 }
 
+/// Whether an error of a database copy is about writing the copy: the disk is
+/// full, or a write, truncate or sync of a file failed. The source is only ever
+/// read.
+fn copy_failed(error: &rusqlite::Error) -> bool {
+    use rusqlite::ffi;
+    error.sqlite_error().is_some_and(|error| {
+        matches!(
+            error.code,
+            rusqlite::ErrorCode::DiskFull | rusqlite::ErrorCode::OutOfMemory
+        ) || matches!(
+            error.extended_code,
+            ffi::SQLITE_IOERR_WRITE
+                | ffi::SQLITE_IOERR_FSYNC
+                | ffi::SQLITE_IOERR_DIR_FSYNC
+                | ffi::SQLITE_IOERR_TRUNCATE
+                | ffi::SQLITE_IOERR_NOMEM
+        )
+    })
+}
+
 /// Run `PRAGMA integrity_check` on the finished snapshot before chunking it.
 pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| DbCaptureError::Open(format!("open snapshot for check: {e}")))?;
+        .map_err(|e| DbCaptureError::Snapshot(format!("open snapshot for check: {e}")))?;
     let result: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .map_err(|e| DbCaptureError::IntegrityFailed(format!("check query: {e}")))?;
@@ -799,6 +833,12 @@ fn open_page_source(path: &Path) -> Result<Connection, DbCaptureError> {
 /// A WAL database whose `-wal` companion is absent is refused before opening,
 /// exactly as capture refuses it: opening could create the companion and hide
 /// the condition from the capture that follows.
+///
+/// A module that closes its database cleanly removes both the `-wal` and the
+/// `-shm`, and the file alone is then complete. This and the same check in
+/// `capture_page_db_excluding_with_age` are where such a database could be read
+/// as it is. Until then its last backed-up copy stands in, which is the same
+/// data unless the module was closed before its first backup.
 pub fn page_db_geometry(path: &Path) -> Result<(u64, u32), DbCaptureError> {
     if header_declares_wal(path) && !wal_companion_present(path) {
         return Err(DbCaptureError::PageSweep(format!(
@@ -4332,7 +4372,7 @@ impl Staging<'_> {
             }));
             let staged_item = StagedItem {
                 path: entry_id.to_string(),
-                mode: crate::staging::captured_mode(&fs::metadata(source_db)?),
+                mode: source_mode(source_db)?,
                 raw_len: (page_count as u64) * (page_size as u64),
                 digest: map_tip.digest,
                 is_db: true,
@@ -4439,7 +4479,7 @@ impl Staging<'_> {
             let zeroed = zero_snapshot_free_leaves(entry_id, &snap)?;
             integrity_check(&snap)?;
             let mut item = self.stage_file(&snap, mint_object_id, dedup)?;
-            item.mode = crate::staging::captured_mode(&fs::metadata(source_db)?);
+            item.mode = source_mode(source_db)?;
             tracing::debug!(
                 entry_id,
                 n_zeroed_pages = zeroed,

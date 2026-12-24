@@ -19,6 +19,8 @@ use crate::private_fs::hex;
 #[cfg(test)]
 #[path = "staging_config_home_tests.rs"]
 mod config_home_tests;
+#[path = "staging_faults.rs"]
+mod faults;
 #[path = "staging_walk.rs"]
 mod filetree_walk;
 #[path = "staging_journal.rs"]
@@ -26,6 +28,7 @@ mod journal_codec;
 #[cfg(test)]
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
+pub use faults::{RefuseSourceFaults, SourceFault, SourceFaults};
 use filetree_walk::{
     bounded_path_report, check_workspace_root_kind, declared_filetree_basename, filetree_item_path,
     filetree_source_root, is_engram_settings, non_regular_skip_reason, read_open_file,
@@ -688,6 +691,9 @@ pub enum CaptureSkipCause {
     /// b-trees that do not add up). The entry was not captured, rather than
     /// backed up with rows the module declared must never be backed up.
     PageDbExclusionRefused,
+    /// Files in a folder a person fills that this account can't read. The rest
+    /// of the folder was captured.
+    FileUnreadable,
 }
 
 /// How long capture waits for a writer to get out of the way — an owner
@@ -880,6 +886,8 @@ impl<'a> CaptureRoots<'a> {
     /// caller set an absent entry aside (fleet capture) or refuse the run
     /// (an explicit single-descriptor capture) before creating a staging
     /// directory, rather than after another entry has already staged gigabytes.
+    /// A source that exists but can't be looked at isn't absent: reading it
+    /// reports the fault.
     pub fn absent_portable_sources(
         self,
         plan: &CapturePlan,
@@ -892,12 +900,10 @@ impl<'a> CaptureRoots<'a> {
                 continue;
             }
             let path = self.resolve(entry.root)?.join(&entry.rel_path);
-            match fs::symlink_metadata(&path) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    absent.push((entry.entry_id.clone(), path));
-                }
-                Err(e) => return Err(StageError::Io(e)),
+            if fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                absent.push((entry.entry_id.clone(), path));
             }
         }
         Ok(absent)
@@ -962,21 +968,11 @@ impl<'a> CaptureRoots<'a> {
             .iter()
             .filter(|entry| entry.mechanism == CaptureMechanism::PageDb)
         {
-            let path = refuse_symlink_root(self.resolve(entry.root)?, &entry.rel_path)?;
-            let (pages, page_bytes) =
-                crate::capture_db::page_db_geometry(&path).map_err(|error| {
-                    StageError::Io(std::io::Error::other(format!(
-                        "{}: reading page count: {error:?}",
-                        entry.entry_id
-                    )))
-                })?;
-            needs.insert(
-                entry.entry_id.clone(),
-                page_db_closure_need(pages, page_bytes, previous.get(&entry.entry_id)),
-            );
+            needs.insert(entry.entry_id.clone(), self.page_db_need(entry, previous)?);
         }
         Ok(needs)
     }
+
     /// Every filetree entry's need for a [`PageDbClosureBudget`]. The estimate
     /// and weight are `C`, the most packs full consolidation of its small
     /// files can need, summed per temperature class (`FILETREE_PACKING.md`).
@@ -998,32 +994,10 @@ impl<'a> CaptureRoots<'a> {
             .iter()
             .filter(|entry| entry.mechanism == CaptureMechanism::Filetree)
         {
-            let is_settings = is_engram_settings(plan, entry);
-            let need = self.filetree_pack_reserve(plan, entry, now, is_settings);
-            let need = match need {
-                Ok(need) => need,
-                Err(error)
-                    if (is_settings && error.settings_absence().is_some())
-                        || (matches!(entry.root, EntryRoot::Workspace(_))
-                            && matches!(
-                                error,
-                                StageError::Io(_)
-                                    | StageError::SymlinkRoot(_)
-                                    | StageError::WorkspaceRootKindChanged { .. }
-                            )) =>
-                {
-                    // This pass only reads sources, so no staging-output error
-                    // can be hidden here. Capture checks these sources again in
-                    // case they appear or become readable after sizing.
-                    PageDbClosureNeed {
-                        floor: 0,
-                        estimate: 0,
-                        weight: 0,
-                    }
-                }
-                Err(error) => return Err(error),
-            };
-            reserves.insert(entry.entry_id.clone(), need);
+            reserves.insert(
+                entry.entry_id.clone(),
+                self.filetree_need(plan, entry, now)?,
+            );
         }
         Ok(reserves)
     }
@@ -1054,7 +1028,9 @@ impl<'a> CaptureRoots<'a> {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     absent.push((entry.entry_id.clone(), path));
                 }
-                Err(error) => return Err(StageError::Io(error)),
+                // Nobody wants this path's data, so it doesn't matter that it
+                // can't be looked at.
+                Err(_) => {}
             }
         }
         Ok(absent)
@@ -1091,6 +1067,12 @@ pub enum StageError {
     },
     /// The catalog selected a typed root that the caller could not resolve.
     RootUnavailable(EntryRoot),
+    /// The owner of a quiesce-required entry would not pause its writer.
+    HoldRefused {
+        entry_id: String,
+        module_id: String,
+        reason: String,
+    },
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
     GenerationClosureOverCap(GenerationClosureOverCap),
@@ -1125,6 +1107,15 @@ impl StageError {
         }
     }
 
+    /// A module's failed source read reaches the caller of an explicit capture
+    /// as the plain I/O error.
+    fn without_path(self) -> Self {
+        match self {
+            Self::FiletreeSourceIo { error, .. } => Self::Io(error),
+            other => other,
+        }
+    }
+
     fn at_source(self, path: &Path) -> Self {
         match self {
             Self::Io(error) => Self::FiletreeSourceIo {
@@ -1142,7 +1133,9 @@ impl StageError {
             {
                 CaptureSkipCause::WorkspaceUnavailable
             }
-            Self::FiletreeSourceIo { .. } => CaptureSkipCause::WorkspaceUnreadable,
+            Self::FiletreeSourceIo { .. } if self.is_source_fault() => {
+                CaptureSkipCause::WorkspaceUnreadable
+            }
             Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
             Self::WorkspaceRootKindChanged { .. } => CaptureSkipCause::WorkspaceRootKindChanged,
             Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
@@ -1327,6 +1320,35 @@ impl Staging<'_> {
         head_maps: &mut dyn PageDbHeadMaps,
         pass: CapturePass,
     ) -> Result<Journal, StageError> {
+        let faults = &mut RefuseSourceFaults;
+        self.capture_pass_with_faults(
+            plan,
+            roots,
+            mint_object_id,
+            dedup,
+            holds,
+            head_maps,
+            pass,
+            faults,
+        )
+    }
+
+    /// [`Staging::capture_pass_uncommitted`], with `faults` deciding about an
+    /// entry whose own source can't be read. What it returns stands in for the
+    /// entry in the journal and is charged to the closure budget like a
+    /// capture of it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_pass_with_faults(
+        &self,
+        plan: &CapturePlan,
+        roots: CaptureRoots<'_>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        holds: CaptureHoldContext<'_>,
+        head_maps: &mut dyn PageDbHeadMaps,
+        pass: CapturePass,
+        faults: &mut dyn SourceFaults,
+    ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
         crate::private_fs::create_dir_all(&self.dir)?;
         let gear = Gear::derive(self.chunker_bmk_epoch0);
@@ -1346,41 +1368,42 @@ impl Staging<'_> {
             // hold: taken here, immediately before the walk, and released after
             // it on every exit. Every entry in `include` is portable (device-
             // local and rebuild entries never reach capture), and a portable
-            // entry is a completeness promise, so a refused hold fails the
-            // generation rather than producing one that silently lacks it.
-            let held = if entry.writer_interaction
-                == crate::catalog::WriterInteraction::QuiesceRequired
-            {
-                match hold.hold(
-                    &plan.module_id,
-                    &entry.entry_id,
-                    capture_id,
-                    CAPTURE_HOLD_DEADLINE,
-                ) {
-                    HoldOutcome::Held { hold_id } => Some(hold_id),
-                    HoldOutcome::Refused { reason } => {
-                        return Err(StageError::Io(std::io::Error::other(format!(
-                            "{}: quiesce-required entry needs a capture hold and {} refused it: {reason}",
-                            entry.entry_id, plan.module_id
-                        ))));
+            // entry is a completeness promise, so a refused hold is a fault of
+            // the entry's source and never a silent omission.
+            let held =
+                if entry.writer_interaction == crate::catalog::WriterInteraction::QuiesceRequired {
+                    match hold.hold(
+                        &plan.module_id,
+                        &entry.entry_id,
+                        capture_id,
+                        CAPTURE_HOLD_DEADLINE,
+                    ) {
+                        HoldOutcome::Held { hold_id } => Ok(Some(hold_id)),
+                        HoldOutcome::Refused { reason } => Err(StageError::HoldRefused {
+                            entry_id: entry.entry_id.clone(),
+                            module_id: plan.module_id.clone(),
+                            reason,
+                        }),
                     }
+                } else {
+                    Ok(None)
+                };
+            let walked = held.and_then(|held| {
+                let walked = self.capture_one_entry(
+                    entry,
+                    roots,
+                    mint_object_id,
+                    dedup,
+                    &gear,
+                    &mut journal,
+                    head_maps,
+                    plan,
+                );
+                if let Some(hold_id) = held {
+                    hold.release(&plan.module_id, &hold_id);
                 }
-            } else {
-                None
-            };
-            let walked = self.capture_one_entry(
-                entry,
-                roots,
-                mint_object_id,
-                dedup,
-                &gear,
-                &mut journal,
-                head_maps,
-                plan,
-            );
-            if let Some(hold_id) = held {
-                hold.release(&plan.module_id, &hold_id);
-            }
+                walked
+            });
             if let Some(reason) = walked
                 .as_ref()
                 .err()
@@ -1408,11 +1431,23 @@ impl Staging<'_> {
                         return Err(error);
                     }
                 }
-                // Other module source failures retain the existing I/O error variant.
-                Err(StageError::FiletreeSourceIo { error, .. }) => {
-                    return Err(StageError::Io(error))
+                Err(error) if error.is_source_fault() => {
+                    let fault = SourceFault {
+                        module_id: plan.module_id.clone(),
+                        entry_id: entry.entry_id.clone(),
+                        error,
+                    };
+                    let copy = faults.set_aside(fault).map_err(StageError::without_path)?;
+                    // What the walk noted belongs to a capture that isn't used.
+                    journal.skip_reports.remove(&entry.entry_id);
+                    head_maps
+                        .record_closure(&entry.entry_id, copy.as_deref().unwrap_or_default())
+                        .map_err(StageError::GenerationClosureOverCap)?;
+                    if let Some(items) = copy {
+                        journal.entries.insert(entry.entry_id.clone(), items);
+                    }
                 }
-                other => other?,
+                other => other.map_err(StageError::without_path)?,
             }
         }
         Ok(journal)
@@ -1489,7 +1524,8 @@ impl Staging<'_> {
                     let report_links = is_settings || matches!(entry.root, EntryRoot::Workspace(_));
                     let expected_file = crate::repo_backup::root_is_file(&entry.entry_id);
                     let mut source = FiletreeSource::open(base)
-                        .map_err(|error| StageError::Io(error).at_source(base))?;
+                        .map_err(|error| StageError::Io(error).at_source(base))?
+                        .skipping_unreadable(is_settings);
                     let mut walked =
                         walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
                             .map_err(|error| error.at_source(&root))?;
@@ -1566,6 +1602,27 @@ impl Staging<'_> {
                             ),
                         );
                     }
+                    walked.unreadable.append(&mut source.take_unreadable());
+                    if !walked.unreadable.is_empty() {
+                        if walked.unreadable.contains(&root) {
+                            return Err(StageError::Io(
+                                std::io::ErrorKind::PermissionDenied.into(),
+                            )
+                            .at_source(&root));
+                        }
+                        walked.unreadable.sort();
+                        walked.unreadable.dedup();
+                        journal.record_skip(
+                            entry.entry_id.clone(),
+                            CaptureSkipCause::FileUnreadable,
+                            bounded_path_report(
+                                "could not be read: ",
+                                &root,
+                                declared_basename.as_deref(),
+                                &walked.unreadable,
+                            ),
+                        );
+                    }
                     if is_settings || matches!(entry.root, EntryRoot::Workspace(_)) {
                         // A vanished root must not become an empty restorable
                         // entry, even when the walker tolerates disappearing files.
@@ -1600,7 +1657,8 @@ impl Staging<'_> {
                 CaptureMechanism::WholeDb => {
                     // Snapshot via the backup API + integrity gate; the
                     // plaintext snapshot is deleted before this returns.
-                    let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
+                    let db_path =
+                        filetree_source_root(roots.resolve(entry.root)?, &entry.rel_path)?;
                     let items = self
                         .capture_whole_db(&entry.entry_id, &db_path, mint_object_id, dedup)
                         .map_err(|error| StageError::DbCapture {
@@ -1617,7 +1675,8 @@ impl Staging<'_> {
                 }
                 #[cfg(feature = "capture-db")]
                 CaptureMechanism::PageDb => {
-                    let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
+                    let db_path =
+                        filetree_source_root(roots.resolve(entry.root)?, &entry.rel_path)?;
                     // Patch against the PUBLISHED head's map. Without it every
                     // capture is a Base that re-uploads the whole database.
                     let head = head_maps.head_map(&entry.entry_id).map_err(|error| {
@@ -1833,7 +1892,8 @@ impl Staging<'_> {
         // Empty or large at the stat: settled by the sealing read below.
         let mut unsettled: Vec<PackMember> = Vec::new();
         for (file, item_path) in candidates {
-            let Some((handle, metadata)) = source.open_regular(&file, &item_path)? else {
+            let opened = source.open_regular(&file, &item_path);
+            let Some(Some((handle, metadata))) = source.readable(&file, opened)? else {
                 continue;
             };
             modes.insert(item_path.clone(), captured_mode(&metadata));
@@ -1850,10 +1910,11 @@ impl Staging<'_> {
                 unsettled.push(member);
                 continue;
             }
-            let bytes = match read_open_file(handle, &member.file)? {
-                SealRead::Skipped => continue,
-                SealRead::Small(bytes) if !bytes.is_empty() => bytes,
-                SealRead::Small(_) | SealRead::Large(..) => {
+            let read = read_open_file(handle, &member.file);
+            let bytes = match source.readable(&member.file, read)? {
+                None | Some(SealRead::Skipped) => continue,
+                Some(SealRead::Small(bytes)) if !bytes.is_empty() => bytes,
+                Some(SealRead::Small(_) | SealRead::Large(..)) => {
                     unsettled.push(member);
                     continue;
                 }
@@ -1882,18 +1943,19 @@ impl Staging<'_> {
         // their stat. A large one is chunked now, so its exact chunk count is
         // known before the packs are sized against the cap.
         for mut member in unsettled {
-            match source.read_for_sealing(&member.file, &member.item_path)? {
-                SealRead::Skipped => {}
-                SealRead::Small(bytes) if bytes.is_empty() => {
+            let read = source.read_for_sealing(&member.file, &member.item_path);
+            match source.readable(&member.file, read)? {
+                None | Some(SealRead::Skipped) => {}
+                Some(SealRead::Small(bytes)) if bytes.is_empty() => {
                     items.push(empty_item(member.item_path));
                 }
-                SealRead::Small(bytes) => {
+                Some(SealRead::Small(bytes)) => {
                     member.len = bytes.len() as u64;
                     member.prefetched = Some(bytes);
                     to_pack.push(member);
                 }
-                SealRead::Large(prefix, file) => {
-                    items.push(self.stage_large_file(
+                Some(SealRead::Large(prefix, file)) => {
+                    let staged = self.stage_large_file(
                         prefix,
                         file,
                         &member.file,
@@ -1902,8 +1964,11 @@ impl Staging<'_> {
                         gear,
                         dedup,
                         &mut local_chunks,
-                    )?);
-                    status.large_files += 1;
+                    );
+                    if let Some(item) = source.readable(&member.file, staged)? {
+                        items.push(item);
+                        status.large_files += 1;
+                    }
                 }
             }
         }
@@ -2033,26 +2098,30 @@ impl Staging<'_> {
             members.sort_by(|a, b| a.item_path.cmp(&b.item_path));
             let mut stream = PackStream::default();
             for member in members {
-                let bytes = match member.prefetched {
-                    Some(bytes) => bytes,
-                    None => match source.read_for_sealing(&member.file, &member.item_path)? {
-                        SealRead::Skipped => continue,
-                        SealRead::Small(bytes) => bytes,
-                        SealRead::Large(prefix, file) => {
-                            items.push(self.stage_large_file(
-                                prefix,
-                                file,
-                                &member.file,
-                                member.item_path,
-                                mint_object_id,
-                                gear,
-                                dedup,
-                                &mut local_chunks,
-                            )?);
+                let read = match member.prefetched {
+                    Some(bytes) => Ok(SealRead::Small(bytes)),
+                    None => source.read_for_sealing(&member.file, &member.item_path),
+                };
+                let bytes = match source.readable(&member.file, read)? {
+                    None | Some(SealRead::Skipped) => continue,
+                    Some(SealRead::Small(bytes)) => bytes,
+                    Some(SealRead::Large(prefix, file)) => {
+                        let staged = self.stage_large_file(
+                            prefix,
+                            file,
+                            &member.file,
+                            member.item_path,
+                            mint_object_id,
+                            gear,
+                            dedup,
+                            &mut local_chunks,
+                        );
+                        if let Some(item) = source.readable(&member.file, staged)? {
+                            items.push(item);
                             status.large_files += 1;
-                            continue;
                         }
-                    },
+                        continue;
+                    }
                 };
                 if bytes.is_empty() {
                     items.push(empty_item(member.item_path));

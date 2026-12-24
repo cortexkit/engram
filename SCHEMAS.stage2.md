@@ -899,9 +899,23 @@ action result.
    report it, or `gc` is unknown. The additions do not change legacy `enrolled`,
    `skippedEntries`, `lastVerify`, or `capturedUnix`. `staleness`,
    `lastPublishUnix`, `publishAgeSeconds` and `publishStaleness` describe the
-   latest full backup, as do `absentPortableSources` and
-   `refusedTableExclusions`. `lastGeneration` is the newest published restore
-   point, full or partial.
+   latest full backup, as do `absentPortableSources`,
+   `unreadablePortableSources` and `refusedTableExclusions`. `lastGeneration`
+   is the newest published restore point, full or partial.
+- **What a full backup left out.** `backup.run`'s `skipped` and
+  `lastGeneration.skips` name each omission with a `cause` and a `reason`; treat
+  an unknown `cause` as a new one. `portable_source_unreadable`: a module's data
+  was there but could not be read (its database is closed because the module is
+  switched off, it is damaged, or this account may not read it). Only that entry
+  is left out, its last good copy takes its place in the new backup, and the run
+  counts as a full backup. `unreadablePortableSources` lists these entries as
+  `{entryId, reason, everCaptured}`; `everCaptured:false` means there is no copy
+  yet. Health is degraded and names the module, and the overview is `failing`
+  with the same sentence. `file_unreadable`: single files in the CortexKit
+  settings folder could not be read; the rest of the folder was backed up.
+  Health names the first ones without being degraded. A run that names one
+  module (`descriptorPath`) still fails when that module can't be read, and a
+  fault on engram's side, such as a full disk, still fails every run.
 
 ### Restore points and computers
 
