@@ -170,6 +170,7 @@ pub struct EngramAccountDo {
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
     test_wrapper_delete_failure: Cell<bool>,
+    test_purge_list_failure: Cell<bool>,
     alarm_tasks_ready: Cell<bool>,
     retired_stream_cleanup_armed: Cell<bool>,
     retired_stream_cleanup_complete: Cell<bool>,
@@ -521,6 +522,7 @@ impl DurableObject for EngramAccountDo {
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
             test_wrapper_delete_failure: Cell::new(false),
+            test_purge_list_failure: Cell::new(false),
             alarm_tasks_ready: Cell::new(false),
             retired_stream_cleanup_armed: Cell::new(false),
             retired_stream_cleanup_complete: Cell::new(false),
@@ -801,6 +803,7 @@ impl EngramAccountDo {
             if let Err(rows_sql::RowsError::Conflict(code)) =
                 purge_lifecycle::refuse_ownership(pending)
             {
+                self.wake_purge_followup().await?;
                 return self
                     .attach_purge_cleanup_deadline(crate::typed_error(409, &code)?)
                     .await;
@@ -1162,6 +1165,18 @@ impl EngramAccountDo {
             Some("wrapper_delete_fail_once") => {
                 self.test_wrapper_delete_failure.set(true);
                 Response::ok("armed")
+            }
+            Some("purge_list_failure") => {
+                self.test_purge_list_failure
+                    .set(body["on"].as_bool() == Some(true));
+                Response::from_json(&serde_json::json!({"status":"set"}))
+            }
+            Some("scheduled_alarm") => {
+                let storage = crate::do_rows::storage(&self.state);
+                if body["drop"].as_bool() == Some(true) {
+                    storage.delete_alarm().await?;
+                }
+                Response::from_json(&serde_json::json!({"scheduled":storage.get_alarm().await?}))
             }
             Some("wrapper_retirement_alarm") => self.alarm_inner().await,
             Some("maintenance_alarm") => self.alarm_inner_at(rows.request_time()).await,
@@ -2425,6 +2440,9 @@ impl PurgeBackend for EngramAccountDo {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<PurgePage> {
+        if crate::test_hooks_enabled(&self.env) && self.test_purge_list_failure.get() {
+            return Err(Error::RustError("injected R2 list failure".into()));
+        }
         let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
         let mut listing = bucket.list().prefix(prefix.to_owned()).limit(limit);
         if let Some(cursor) = cursor {

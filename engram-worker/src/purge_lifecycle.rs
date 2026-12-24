@@ -3,6 +3,9 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// How soon a purge step runs again if it fails or is interrupted.
+const RETRY_MS: i64 = 60_000;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Followup {
     pub account: String,
@@ -453,6 +456,16 @@ impl EngramAccountDo {
         Response::from_json(&reply)
     }
 
+    /// Restart a follow-up that has no alarm left. A refused upload is the only
+    /// request a purged account still gets, so it has to be able to do this.
+    pub(super) async fn wake_purge_followup(&self) -> Result<()> {
+        let storage = crate::do_rows::storage(&self.state);
+        if storage.get_alarm().await?.is_none() {
+            storage.set_alarm(1i64).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn purge_followup(&self, _observed: Followup, now: u64) -> Result<Response> {
         // A queued alarm or request can carry a snapshot from before the final
         // checkpoint was removed. Serialize every phase and use only the live
@@ -465,6 +478,13 @@ impl EngramAccountDo {
             crate::do_rows::page(true);
             return Response::ok("purge follow-up already complete");
         };
+        // Arm the retry before the first storage call. The runtime repeats a
+        // failed alarm six times within about two minutes and then drops it.
+        // Nothing else would wake a purged account, and until its follow-up
+        // ends it refuses every new backup.
+        crate::do_rows::storage(&self.state)
+            .set_alarm(RETRY_MS)
+            .await?;
         if !followup.ready {
             #[cfg(target_arch = "wasm32")]
             let backend = Arc::new(self.worker_sql.clone());

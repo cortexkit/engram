@@ -449,17 +449,30 @@ impl Account {
         }
         panic!("purge wipe did not converge");
     }
+    fn followup_response(&self, at: u64) -> HttpResponse {
+        self.client
+            .post_v2_with_header(
+                self.id,
+                "test-usage?quiet=1",
+                &json!({"op":"followup"}),
+                V2Credential::AccountJwt,
+                "x-engram-test-now-ms",
+                &at.to_string(),
+            )
+            .unwrap()
+    }
     fn followup_at(&self, at: u64) -> Value {
+        expect(&self.followup_response(at), 200)
+    }
+    fn usage_op(&self, body: Value) -> Value {
         expect(
             &self
                 .client
-                .post_v2_with_header(
+                .post_v2(
                     self.id,
                     "test-usage?quiet=1",
-                    &json!({"op":"followup"}),
+                    &body,
                     V2Credential::AccountJwt,
-                    "x-engram-test-now-ms",
-                    &at.to_string(),
                 )
                 .unwrap(),
             200,
@@ -867,6 +880,55 @@ fn g1b_purge_fences_new_ownership_until_final_sweep() {
     a.ownership_fenced();
     a.finish();
     expect(&a.genesis(), 200);
+}
+
+#[test]
+fn purge_followup_keeps_an_alarm_when_storage_fails() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xc8);
+    let late = a.publish(20);
+    let deadline = late.expiry + 180_000;
+    a.sign_purge();
+    a.wipe();
+    // The wipe leaves one alarm, for the end of the upload window.
+    let waiting = a.usage_op(json!({"op":"scheduled_alarm"}))["scheduled"]
+        .as_u64()
+        .expect("the follow-up has an alarm");
+    assert!(waiting > now() + 300_000, "{waiting}");
+
+    a.usage_op(json!({"op":"purge_list_failure","on":true}));
+    let failed = a.followup_response(deadline + 1);
+    assert_eq!(failed.status, 500, "{}", failed.text());
+    let retry = a.usage_op(json!({"op":"scheduled_alarm"}))["scheduled"]
+        .as_u64()
+        .expect("a failed follow-up has an alarm");
+    assert!(
+        retry <= now() + 61_000,
+        "a failed follow-up runs again only at {retry}"
+    );
+
+    a.usage_op(json!({"op":"purge_list_failure","on":false}));
+    a.finish_at(deadline + 1);
+    expect(&a.genesis(), 200);
+}
+
+#[test]
+fn refused_upload_restarts_a_purge_followup_without_an_alarm() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xc9);
+    a.publish(20);
+    a.sign_purge();
+    a.wipe();
+    let dropped = a.usage_op(json!({"op":"scheduled_alarm","drop":true}));
+    assert_eq!(dropped["scheduled"], Value::Null);
+
+    a.ownership_fenced();
+
+    let scheduled = a.usage_op(json!({"op":"scheduled_alarm"}))["scheduled"].clone();
+    assert!(
+        scheduled.is_u64(),
+        "a refused upload left the account without an alarm: {scheduled}"
+    );
 }
 
 #[test]
