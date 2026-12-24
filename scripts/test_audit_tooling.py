@@ -26,33 +26,65 @@ def executable(path, content):
 
 
 class ToolingTests(unittest.TestCase):
-    def test_stage_binary_uses_metadata_target_directory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "scripts").mkdir()
-            shutil.copy(ROOT / "scripts/stage-binary.sh", root / "scripts")
-            tools = root / "tools"
-            tools.mkdir()
-            target = root / "custom target"
-            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
-                       CARGO_TARGET_DIR=str(target))
-            executable(tools / "git", '#!/bin/sh\ncase "$1" in status) ;; rev-parse) echo cafef00d ;; *) exit 1 ;; esac\n')
-            executable(tools / "cargo", f'''#!{sys.executable}
+    def stage(self, root, version, env=()):
+        """Run stage-binary.sh with a build of its own that says `version`."""
+        (root / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/stage-binary.sh", root / "scripts")
+        tools = root / "tools"
+        tools.mkdir()
+        target = root / "custom target"
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                   CARGO_TARGET_DIR=str(target), **dict(env))
+        executable(tools / "git", """#!/bin/sh
+case "$*" in
+  status*) ;;
+  "rev-parse --short=8 HEAD") echo cafef00d ;;
+  "rev-parse HEAD") echo cafef00dcafef00dcafef00dcafef00dcafef00d ;;
+  *) exit 1 ;;
+esac
+""")
+        executable(tools / "cargo", f'''#!{sys.executable}
 import json,os,pathlib,sys
 p=pathlib.Path(os.environ["CARGO_TARGET_DIR"])
 if sys.argv[1] == "metadata": print(json.dumps({{"target_directory":str(p)}}))
 elif sys.argv[1] == "build":
- p=p/"release"/"ck-engram"; p.parent.mkdir(parents=True); p.write_text("#!/bin/sh\\necho ck-engram 0.1.0\\n"); p.chmod(0o755)
+ p=p/"release"/"ck-engram"; p.parent.mkdir(parents=True); p.write_text("#!/bin/sh\\necho '{version}'\\n"); p.chmod(0o755)
 else: sys.exit(1)
 ''')
-            executable(tools / "codesign", '#!/bin/sh\ncase "$1" in -dvv) echo "CodeDirectory v=20500 flags=0x10000(runtime)" >&2 ;; esac\n')
-            executable(tools / "nm", '#!/bin/sh\nexit 0\n')
-            executable(tools / "dwarfdump", '#!/bin/sh\necho "mock UUID"\n')
-            result = run(["bash", "scripts/stage-binary.sh", str(root / "staged")], root, env)
+        executable(tools / "codesign", '#!/bin/sh\ncase "$1" in -dvv) echo "CodeDirectory v=20500 flags=0x10000(runtime)" >&2 ;; esac\n')
+        executable(tools / "nm", '#!/bin/sh\nexit 0\n')
+        executable(tools / "dwarfdump", '#!/bin/sh\necho "mock UUID"\n')
+        return run(["bash", "scripts/stage-binary.sh", str(root / "staged")], root, env)
+
+    def test_stage_binary_uses_metadata_target_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.stage(root, "ck-engram 0.1.0 (cafef00dcafe)")
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertTrue((root / "staged/ck-engram-cafef00d").is_file(), result.stdout)
-            self.assertTrue((target / "release/ck-engram").is_file())
+            self.assertTrue((root / "custom target/release/ck-engram").is_file())
             self.assertFalse((root / "target/release/ck-engram").exists())
+
+    def test_stage_binary_takes_a_build_of_another_computer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "from elsewhere"
+            executable(built, "#!/bin/sh\necho 'ck-engram 0.1.0 (cafef00dcafe)'\n")
+            result = self.stage(root, "unused", {"ENGRAM_STAGE_BUILT": str(built)})
+            self.assertEqual(result.returncode, 0, result.stdout)
+            staged = root / "staged/ck-engram-cafef00d"
+            self.assertEqual(staged.read_text(), built.read_text())
+            self.assertFalse((root / "custom target").exists())
+
+    def test_stage_binary_refuses_a_build_of_other_code(self):
+        for version in ["ck-engram 0.1.0 (cafef00dcafe-dirty)", "ck-engram 0.1.0 (0123456789ab)",
+                        "ck-engram 0.1.0"]:
+            with self.subTest(version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result = self.stage(root, version)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("not a clean build of this commit", result.stdout)
+                self.assertFalse((root / "staged").exists())
 
     def test_precommit_checks_staged_blobs_not_unstaged_fixes(self):
         with tempfile.TemporaryDirectory() as tmp:
