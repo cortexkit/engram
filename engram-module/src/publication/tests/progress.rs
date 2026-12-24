@@ -132,7 +132,7 @@ fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
             )),
             "{detail}"
         );
-        assert!((43_000..=43_200).contains(
+        assert!((172_000..=172_200).contains(
             &metrics["publishing"]["reservationExpiresInSeconds"]
                 .as_u64()
                 .unwrap()
