@@ -1,7 +1,7 @@
 //! Hourly storage snapshots, sent independently of the billable usage ledger.
 
 use engram_core::cloud::rows::{effective_quota, AccountRows, Registers, RowsError, R};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const SCHEMA: &str = "engram-account-state/v1";
 
@@ -15,8 +15,8 @@ pub(crate) struct AccountState {
     objects: ObjectCounts,
     newest_generation: Option<Generation>,
     devices: Vec<Device>,
-    /// Absent, not null, unless the daily cleanup is halted: the receiver
-    /// refuses a record with a member it doesn't know.
+    /// Absent, not null, unless the daily cleanup is halted or stuck: the
+    /// receiver refuses a record with a member it doesn't know.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleanup_halted: Option<CleanupHalted>,
 }
@@ -26,6 +26,16 @@ pub(crate) struct CleanupHalted {
     /// One of a fixed set of words, never free text or an id.
     pub reason: String,
     pub since_ms: u64,
+}
+
+/// The register figures a record is made of.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Figures {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub live: u64,
+    pub delete_pending: u64,
+    pub claimed: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -66,13 +76,26 @@ pub(crate) fn build<S: AccountRows>(
     // corrupt registers must not look like an empty account to the dashboard.
     live.live_bytes()
         .map_err(|e| RowsError::Storage(e.code().into()))?;
-    let objects = ObjectCounts {
+    let figures = Figures {
+        used_bytes: registers.used_bytes,
+        quota_bytes: registers.quota_bytes,
         live: live
             .live_objects()
             .map_err(|e| RowsError::Storage(e.code().into()))?,
         delete_pending: registers.deleting_objects,
         claimed: registers.pending_claim_objects,
     };
+    from_figures(rows, figures, account, at_ms)
+}
+
+/// A record with these figures as they are. If they don't add up, the caller
+/// must say so in `cleanup_halted`.
+pub(crate) fn from_figures<S: AccountRows>(
+    rows: &S,
+    figures: Figures,
+    account: String,
+    at_ms: u64,
+) -> R<AccountState> {
     let newest_generation = rows.newest_published_generation()?.map(|head| Generation {
         number: head.number,
         at_ms: head.at_ms,
@@ -94,9 +117,13 @@ pub(crate) fn build<S: AccountRows>(
         schema: SCHEMA,
         account,
         at_ms,
-        used_bytes: registers.used_bytes,
-        quota_bytes: effective_quota(registers.quota_bytes),
-        objects,
+        used_bytes: figures.used_bytes,
+        quota_bytes: effective_quota(figures.quota_bytes),
+        objects: ObjectCounts {
+            live: figures.live,
+            delete_pending: figures.delete_pending,
+            claimed: figures.claimed,
+        },
         newest_generation,
         devices,
         cleanup_halted: None,

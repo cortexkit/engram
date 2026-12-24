@@ -1,8 +1,12 @@
 use super::{retention::SWEEP_TASK, routes::SweepPhase, store::SqlStore};
 use crate::account_do::{
-    rows_sql::{wall_clock_ms, AccountRows, RowsError, SqlBackend, SqlParam, SqlRows, R},
+    rows_sql::{
+        wall_clock_ms, AccountRows, AccountStateRegisters, RowsError, SqlBackend, SqlParam,
+        SqlRows, R,
+    },
     EngramAccountDo,
 };
+use crate::account_state::Figures;
 use engram_core::cloud::v3::{
     decide::{self, ClaimCheck},
     idset::OwnerKey,
@@ -18,6 +22,9 @@ const DAY: u64 = 24 * HOUR;
 // UTC 11:00 is outside the overnight capture window.
 const START_HOUR: u64 = 11 * HOUR;
 const STEPS: usize = 30;
+/// Report a cleanup that hasn't finished for this long. It is due every day,
+/// so by then at least two whole daily runs have failed.
+const OVERDUE_MS: u64 = 3 * DAY;
 // HEADs are serial and do not overlap connections. One page uses at most 16
 // subrequests, well below the Workers Free limit of 50 per invocation.
 const VERIFY_HEAD_PAGE: usize = 16;
@@ -92,6 +99,20 @@ struct Progress {
     orphan_set_counts: Option<OrphanSetCounts>,
     audit: Option<Audit>,
     finished: bool,
+    // The fields below only serve reports; no cleanup decision reads them. An
+    // older Worker ignores them and drops them when it saves its progress.
+    /// `last_finished` as it was when this run began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_finished_at: Option<u64>,
+    /// When the first cleanup was due. Kept until one finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_due_at: Option<u64>,
+    /// When a person last lifted a halt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumed_at: Option<u64>,
+    /// The first report that saw figures that don't add up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    figures_mismatch_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,23 +368,146 @@ pub(crate) fn stored_halt<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Halt>> {
     }))
 }
 
-/// The halt for the hourly report, which needs a time: a halt stored without
-/// one gets the time of the first report that sees it, and keeps it.
-pub(crate) fn dated_halt<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<(String, u64)>> {
+/// Progress of a cleanup that has not run yet. A new run may begin over it.
+fn idle_progress(first_due: u64) -> Progress {
+    Progress {
+        finished: true,
+        first_due_at: Some(first_due),
+        ..blank_progress(0, [0; 16], AuditFence::default())
+    }
+}
+
+/// When the last run that got through all its phases completed its scan, as
+/// `last_completed_at` has it. That field alone doesn't tell: it is already
+/// set when a run has only listed the objects and still has to delete. Only
+/// the last phase finishes a run in `Verify`; an abandoned or resumed one is
+/// finished in another phase.
+fn last_finished(p: &Progress) -> Option<u64> {
+    if p.finished && p.phase == SweepPhase::Verify {
+        p.last_completed_at
+    } else {
+        p.last_finished_at
+    }
+}
+
+/// When the first cleanup was due, for an account where none has finished.
+/// Progress stored before this time was kept has only the time of its own run.
+fn first_due(p: &Progress) -> Option<u64> {
+    p.first_due_at
+        .or_else(|| (p.epoch != 0).then(|| scheduled_slot(p.epoch)))
+}
+
+/// Since when the cleanup hasn't finished, if that is too long ago.
+///
+/// A healthy account can't get here. A new one counts from the time its first
+/// cleanup was due, not from its enrollment. One with nothing to delete still
+/// runs the cleanup every day, and an empty run finishes like any other. A
+/// backup wipe deletes the task row that all of these times are in, so the
+/// account counts as new afterwards; while it is wiped, `problem` doesn't ask,
+/// and an account being purged sends no report. After a long halt, the time
+/// counts from the moment a person lifted it, or the account would be reported
+/// before its next run could start.
+fn overdue(task: &Task, p: Option<&Progress>, now: u64) -> Option<u64> {
+    let since = match p {
+        // The first run replaces the empty cursor before it does anything
+        // else, so until then the deadline is still the original one.
+        None => task.deadline,
+        Some(p) => last_finished(p).or_else(|| first_due(p))?,
+    };
+    let counted_from = since.max(p.and_then(|p| p.resumed_at).unwrap_or(0));
+    (now.saturating_sub(counted_from) >= OVERDUE_MS).then_some(since)
+}
+
+fn figures_add_up(state: &AccountStateRegisters) -> bool {
+    state
+        .registers
+        .as_ref()
+        .is_some_and(|r| r.live_bytes().is_ok() && r.live_objects().is_ok())
+}
+
+/// Whether this account's stored figures contradict each other, so that the
+/// normal report refuses them.
+pub(crate) fn figures_mismatch<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
+    let state = rows.read_account_state()?;
+    Ok(state.v3_ready && !figures_add_up(&state))
+}
+
+/// The stored figures of such an account, each clamped to a whole number that
+/// the receiver takes: 0 up to the largest integer JavaScript holds exactly.
+pub(crate) fn clamped_figures<B: SqlBackend>(rows: &SqlRows<B>) -> R<Figures> {
+    let clamp = |value: &str| format!("MIN(MAX({value},0),9007199254740991)");
+    let sql = format!(
+        "SELECT {} AS used_bytes,{} AS quota_bytes,{} AS live,{} AS delete_pending,{} AS claimed
+         FROM v2_registers WHERE id=1",
+        clamp("used_bytes"),
+        clamp("quota_bytes"),
+        clamp("claimed_objects-pending_claim_objects-abandoned_kept_objects-deleting_objects"),
+        clamp("deleting_objects"),
+        clamp("pending_claim_objects"),
+    );
+    query(rows, &sql, &[])?
+        .pop()
+        .ok_or_else(|| error("v3_registers_missing"))
+}
+
+/// What keeps this account's cleanup from working: a halt, or else figures
+/// that don't add up, or else no finished run for too long. Only a halt is
+/// stored as such and can be lifted; the others end when their cause does.
+pub(crate) fn problem<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<Halt>> {
+    let state = rows.read_account_state()?;
+    if !state.v3_ready {
+        return Ok(None);
+    }
+    if let Some(halt) = stored_halt(rows)? {
+        return Ok(Some(halt));
+    }
+    let p = progress(rows)?;
+    if !figures_add_up(&state) {
+        return Ok(Some(Halt {
+            reason: "figures_mismatch".into(),
+            since_ms: p.and_then(|p| p.figures_mismatch_at),
+        }));
+    }
+    let since = task(rows)?.and_then(|task| overdue(&task, p.as_ref(), now));
+    Ok(since.map(|since| Halt {
+        reason: "not_completed".into(),
+        since_ms: Some(since),
+    }))
+}
+
+/// The problem for the hourly report, which needs a time. A halt stored
+/// without one and figures that don't add up get the time of the first report
+/// that sees them, and keep it until they are gone.
+pub(crate) fn dated_problem<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    now: u64,
+) -> R<Option<(String, u64)>> {
     rows.atomic(|| {
-        let Some(halt) = stored_halt(rows)? else {
+        let found = problem(rows, now)?;
+        let mut stored = progress(rows)?;
+        if let Some(p) = stored.as_mut() {
+            if p.figures_mismatch_at.is_some() && !figures_mismatch(rows)? {
+                p.figures_mismatch_at = None;
+                save(rows, p, next_start(now))?;
+            }
+        }
+        let Some(found) = found else {
             return Ok(None);
         };
-        if let Some(since) = halt.since_ms {
-            return Ok(Some((halt.reason, since)));
+        if let Some(since) = found.since_ms {
+            return Ok(Some((found.reason, since)));
         }
-        let mut p = match progress(rows)? {
+        let mut p = match stored {
             Some(p) => p,
-            None => new_progress(rows, now, AuditFence::default())?,
+            None => idle_progress(task(rows)?.map_or_else(|| next_start(now), |t| t.deadline)),
         };
-        p.halted_at = Some(now);
+        if stored_halt(rows)?.is_some() {
+            p.halted_at = Some(now);
+        } else {
+            p.figures_mismatch_at = Some(now);
+        }
         save(rows, &p, next_start(now))?;
-        Ok(Some((halt.reason, now)))
+        Ok(Some((found.reason, now)))
     })
 }
 
@@ -371,17 +515,17 @@ pub(crate) fn dated_halt<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option
 /// without any checked derivation: on a halted account they may not add up,
 /// and that is what the person is looking for. Reads the register and task
 /// rows and counts generations and sessions, never object rows or listings.
-pub(crate) fn control_figures<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
+pub(crate) fn control_figures<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<serde_json::Value> {
     #[derive(Deserialize)]
-    struct Figures {
+    struct Stored {
         used_bytes: i64,
         claimed_bytes: i64,
-        quota_bytes: u64,
+        quota_bytes: i64,
         open_claim_count: i64,
         generations: u64,
         containers: u64,
     }
-    let f = query::<_, Figures>(
+    let f = query::<_, Stored>(
         rows,
         "SELECT used_bytes,claimed_bytes,quota_bytes,open_claim_count,
             (SELECT COUNT(*) FROM v3_generations) AS generations,
@@ -391,17 +535,17 @@ pub(crate) fn control_figures<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json:
     )?
     .pop()
     .ok_or_else(|| error("v3_registers_missing"))?;
-    let task = task(rows)?;
+    let quota = u64::try_from(f.quota_bytes).map(engram_core::cloud::rows::effective_quota);
     Ok(serde_json::json!({
-        "cleanup_halted": stored_halt(rows)?,
+        "cleanup_halted": problem(rows, now)?,
         "used_bytes": f.used_bytes,
         "charged_bytes": f.claimed_bytes,
-        "quota_bytes": engram_core::cloud::rows::effective_quota(f.quota_bytes),
+        "quota_bytes": quota.map_or(serde_json::json!(f.quota_bytes), |quota| quota.into()),
         "generations": f.generations,
         "containers": f.containers,
         "open_claims": f.open_claim_count,
-        "last_completed_ms": progress(rows)?.and_then(|p| p.last_completed_at),
-        "next_due_ms": task.map(|t| t.deadline),
+        "last_completed_ms": progress(rows)?.as_ref().and_then(last_finished),
+        "next_due_ms": task(rows)?.map(|t| t.deadline),
     }))
 }
 
@@ -417,9 +561,14 @@ pub(crate) fn resume<B: SqlBackend>(rows: &SqlRows<B>, expected: &Halt, now: u64
         }
         exec(rows, "UPDATE v2_registers SET halted=0 WHERE id=1", &[])?;
         if let Some(mut p) = progress(rows)? {
+            // The stopped run must not count as a completed one, which is what
+            // being finished in the last phase means.
+            p.last_finished_at = last_finished(&p);
             p.finished = true;
+            p.phase = SweepPhase::Scan;
             p.health_reason = None;
             p.halted_at = None;
+            p.resumed_at = Some(now);
             save(rows, &p, next_start(now))?;
         }
         arm(rows, now)?;
@@ -452,9 +601,16 @@ fn mark_owner(seq: u64) -> OwnerKey {
     }
 }
 fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<Progress> {
-    Ok(Progress {
-        epoch: now,
-        incarnation: rows.registers()?.account_incarnation,
+    Ok(blank_progress(
+        now,
+        rows.registers()?.account_incarnation,
+        f,
+    ))
+}
+fn blank_progress(epoch: u64, incarnation: Id, f: AuditFence) -> Progress {
+    Progress {
+        epoch,
+        incarnation,
         phase: SweepPhase::Scan,
         cursor: String::new(),
         listed_end: false,
@@ -477,7 +633,11 @@ fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<
         orphan_set_counts: None,
         audit: None,
         finished: false,
-    })
+        last_finished_at: None,
+        first_due_at: None,
+        resumed_at: None,
+        figures_mismatch_at: None,
+    }
 }
 
 /// Halt, detailed v3 and numeric-count fields, then the late-upload drain
@@ -705,7 +865,15 @@ fn begin<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
         }
         let f = fence(rows)?;
         let mut p = new_progress(rows, now, f)?;
+        p.first_due_at = Some(scheduled_slot(now));
         if let Some(previous) = previous {
+            p.last_finished_at = last_finished(&previous);
+            p.first_due_at = match p.last_finished_at {
+                Some(_) => None,
+                None => first_due(&previous),
+            };
+            p.resumed_at = previous.resumed_at;
+            p.figures_mismatch_at = previous.figures_mismatch_at;
             p.last_completed_at = previous.last_completed_at;
             p.orphan_set_counts = previous.orphan_set_counts;
         }
@@ -756,6 +924,12 @@ pub(super) async fn page<B: SqlBackend + 'static>(
     account: &EngramAccountDo,
     now: u64,
 ) -> Result<(Response, Option<u64>)> {
+    // Keep the time the first cleanup was due before the run can fail: the
+    // task's deadline moves with every retry.
+    if allowed(rows).map_err(error_to_worker)? && progress(rows).map_err(error_to_worker)?.is_none()
+    {
+        save(rows, &idle_progress(scheduled_slot(now)), now).map_err(error_to_worker)?;
+    }
     let response = run(rows, account, now, None).await?;
     let next = if !allowed(rows).map_err(error_to_worker)? {
         next_start(now)
@@ -1676,7 +1850,7 @@ mod tests {
     #[test]
     fn a_halt_without_a_time_keeps_the_time_of_the_first_report() {
         let rows = ready_rows();
-        assert_eq!(dated_halt(&rows, 5).unwrap(), None);
+        assert_eq!(dated_problem(&rows, 5).unwrap(), None);
         exec(&rows, "UPDATE v2_registers SET halted=1 WHERE id=1", &[]).unwrap();
         let undated = Halt {
             reason: "other".into(),
@@ -1685,11 +1859,70 @@ mod tests {
         assert_eq!(stored_halt(&rows).unwrap(), Some(undated));
         for now in [7, 8] {
             assert_eq!(
-                dated_halt(&rows, now).unwrap(),
+                dated_problem(&rows, now).unwrap(),
                 Some(("other".to_string(), 7))
             );
         }
         assert_eq!(stored_halt(&rows).unwrap().unwrap().since_ms, Some(7));
+    }
+
+    #[test]
+    fn stored_figures_are_clamped_to_what_the_receiver_takes() {
+        let rows = ready_rows();
+        assert!(!figures_mismatch(&rows).unwrap());
+        exec(
+            &rows,
+            "UPDATE v2_registers SET used_bytes=-3,quota_bytes=9223372036854775807,
+             claimed_objects=1,pending_claim_objects=-1,deleting_objects=4 WHERE id=1",
+            &[],
+        )
+        .unwrap();
+        assert!(figures_mismatch(&rows).unwrap());
+        let f = clamped_figures(&rows).unwrap();
+        assert_eq!((f.used_bytes, f.quota_bytes), (0, (1 << 53) - 1));
+        assert_eq!((f.live, f.delete_pending, f.claimed), (0, 4, 0));
+        exec(&rows, "UPDATE v2_registers SET v3_ready=0 WHERE id=1", &[]).unwrap();
+        assert!(!figures_mismatch(&rows).unwrap());
+        assert_eq!(problem(&rows, u64::MAX).unwrap(), None, "being wiped");
+    }
+
+    #[test]
+    fn only_a_run_that_got_through_all_phases_counts_as_finished() {
+        let slot = 30 * DAY + START_HOUR;
+        let rows = ready_rows();
+        let row = |deadline| Task {
+            cursor: None,
+            deadline,
+        };
+        assert_eq!(overdue(&row(slot), None, slot + OVERDUE_MS - 1), None);
+        assert_eq!(overdue(&row(slot), None, slot + OVERDUE_MS), Some(slot));
+
+        // Progress of an older Worker: the scan completed, the deletion didn't.
+        let mut p = new_progress(&rows, slot + 5, AuditFence::default()).unwrap();
+        p.last_completed_at = Some(slot + 9);
+        p.phase = SweepPhase::Delete;
+        assert_eq!((last_finished(&p), first_due(&p)), (None, Some(slot)));
+        p.finished = true;
+        assert_eq!(last_finished(&p), None, "abandoned");
+        p.phase = SweepPhase::Verify;
+        assert_eq!(last_finished(&p), Some(slot + 9));
+        let later = slot + 9 + OVERDUE_MS;
+        assert_eq!(overdue(&row(0), Some(&p), later), Some(slot + 9));
+        p.resumed_at = Some(slot + DAY);
+        assert_eq!(overdue(&row(0), Some(&p), later), None);
+
+        // Halted before a new run was stored over the completed one.
+        p.halted_at = Some(slot + DAY);
+        save(&rows, &p, slot).unwrap();
+        exec(&rows, "UPDATE v2_registers SET halted=1 WHERE id=1", &[]).unwrap();
+        let halt = stored_halt(&rows).unwrap().unwrap();
+        assert!(resume(&rows, &halt, slot + DAY + 1).unwrap());
+        let p = progress(&rows).unwrap().unwrap();
+        assert_eq!(last_finished(&p), Some(slot + 9));
+        assert!(begin(&rows, slot + 2 * DAY).unwrap());
+        let p = progress(&rows).unwrap().unwrap();
+        assert_eq!(last_finished(&p), Some(slot + 9));
+        assert_eq!(p.first_due_at, None);
     }
 
     #[test]

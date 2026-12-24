@@ -4,7 +4,6 @@ use crate::{
     cleanup_control_rpc::Call,
     v3::sweep::{self, Halt},
 };
-use rows_sql::AccountRows;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use worker::{Error, Request, Response, Result};
@@ -28,7 +27,9 @@ fn refusal<B: rows_sql::SqlBackend>(
         None => Some("unknown_account"),
         Some(removal) if removal.purging => Some("account_purging"),
         Some(removal) if removal.backup_wiping => Some("backup_wipe_running"),
-        Some(_) if !rows.registers()?.v3_ready => Some("backup_wipe_required"),
+        // The registers of an account whose figures don't add up can be
+        // unreadable as a whole. It must be shown all the same.
+        Some(_) if !rows.read_account_state()?.v3_ready => Some("backup_wipe_required"),
         Some(_) => None,
     })
 }
@@ -67,12 +68,12 @@ impl EngramAccountDo {
                         return Ok(json!({
                             "ok": false,
                             "code": "halt_mismatch",
-                            "cleanup_halted": sweep::stored_halt(&rows)?,
+                            "cleanup_halted": sweep::problem(&rows, now)?,
                         }));
                     }
                     resumed = Some(expected);
                 }
-                let mut reply = sweep::control_figures(&rows)?;
+                let mut reply = sweep::control_figures(&rows, now)?;
                 reply["ok"] = Value::Bool(true);
                 Ok(reply)
             })

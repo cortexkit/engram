@@ -47,6 +47,12 @@ assert.match(lifted.text, /Halt lifted/);
 const healthy = await call([ACCOUNT, "--execute"], shown(null));
 assert.deepEqual([healthy.code, healthy.calls], [0, [show]]);
 
+for (const reason of ["figures_mismatch", "not_completed"]) {
+  const stuck = await call([ACCOUNT, "--execute"], shown({ reason, since_ms: null }));
+  assert.deepEqual([stuck.code, stuck.calls], [0, [show]]);
+  assert.match(stuck.text, new RegExp(`no, but ${reason}, since unknown`));
+}
+
 const refused = await call([ACCOUNT, "--execute"], { ok: false, code: "unknown_account" });
 assert.deepEqual([refused.code, refused.calls], [1, [show]]);
 

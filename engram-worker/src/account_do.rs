@@ -1680,6 +1680,25 @@ impl EngramAccountDo {
     }
 
     async fn alarm_inner_at(&self, now: u64) -> Result<Response> {
+        let result = self.alarm_work_at(now).await;
+        // The hourly report is an alarm's last work. Registers that can't be
+        // read fail every alarm long before that, and this is just the account
+        // that has something to report. However often the alarm is retried, at
+        // most one report an hour is sent.
+        if result.is_err() && self.cleanup_halt_reported() && !self.is_account_deleted()? {
+            #[cfg(target_arch = "wasm32")]
+            let backend = Arc::new(self.worker_sql.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let backend = Arc::new(rows_sql::MockSqlBackend::new());
+            let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+            let mut rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+                .with_request_time(now);
+            self.maybe_send_account_state(&mut rows, now).await;
+        }
+        result
+    }
+
+    async fn alarm_work_at(&self, now: u64) -> Result<Response> {
         if !self.is_account_deleted()? {
             self.ensure_claim_schema()?;
         }
@@ -1994,7 +2013,7 @@ impl EngramAccountDo {
     }
 
     /// The receiver refuses a whole record that has a member it doesn't know,
-    /// so a halted cleanup is reported only once the receiver knows it.
+    /// so a halted or stuck cleanup is reported only once the receiver knows it.
     fn cleanup_halt_reported(&self) -> bool {
         self.env
             .var("ENGRAM_REPORT_CLEANUP_HALT")
@@ -2014,8 +2033,7 @@ impl EngramAccountDo {
             if !rows.account_exists()? {
                 return Ok(None);
             }
-            let registers = rows.registers()?;
-            if registers.purging {
+            if rows.account_removal()?.is_some_and(|r| r.purging) {
                 return Ok(None);
             }
             let Some(identity) = rows.account_identity()? else {
@@ -2035,23 +2053,29 @@ impl EngramAccountDo {
             // retry inside an hour. Missed hours are never backfilled.
             rows.apply(&[rows_sql::Effect::AccountStateAttempt(hour)])?;
             let started = rows_sql::wall_clock_ms();
-            let record = if !registers.v3_ready && crate::v3::wipe::unfinished(rows)? {
-                crate::account_state::wiping(&registers, account.clone(), now)
+            use crate::v3::sweep;
+            let reports_problems = self.cleanup_halt_reported();
+            let mut record = if reports_problems && sweep::figures_mismatch(rows)? {
+                let figures = sweep::clamped_figures(rows)?;
+                crate::account_state::from_figures(rows, figures, account.clone(), now)?
             } else {
-                use engram_core::cloud::v3::store::Store;
-                let counters = crate::v3::store::SqlStore::existing(rows)
-                    .registers()
-                    .map_err(|e| rows_sql::RowsError::Storage(e.code().into()))?;
-                let mut record =
-                    crate::account_state::build(rows, &counters, account.clone(), now)?;
-                if self.cleanup_halt_reported() {
-                    record.cleanup_halted =
-                        crate::v3::sweep::dated_halt(rows, now)?.map(|(reason, since_ms)| {
-                            crate::account_state::CleanupHalted { reason, since_ms }
-                        });
+                let registers = rows.registers()?;
+                if !registers.v3_ready && crate::v3::wipe::unfinished(rows)? {
+                    crate::account_state::wiping(&registers, account.clone(), now)
+                } else {
+                    use engram_core::cloud::v3::store::Store;
+                    let counters = crate::v3::store::SqlStore::existing(rows)
+                        .registers()
+                        .map_err(|e| rows_sql::RowsError::Storage(e.code().into()))?;
+                    crate::account_state::build(rows, &counters, account.clone(), now)?
                 }
-                record
             };
+            if reports_problems {
+                record.cleanup_halted =
+                    sweep::dated_problem(rows, now)?.map(|(reason, since_ms)| {
+                        crate::account_state::CleanupHalted { reason, since_ms }
+                    });
+            }
             if rows_sql::wall_clock_ms().saturating_sub(started)
                 > crate::account_state::READ_BUDGET_MS
             {

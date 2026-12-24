@@ -420,20 +420,25 @@ neither a new deploy nor the next day does. The reasons, with the code that
 Any other code has the word `other`. The hourly account snapshot carries the
 halt once `ENGRAM_REPORT_CLEANUP_HALT` is on; see
 [METERING.md](engram-worker/METERING.md#account-storage-snapshots).
+Two more words are reported the same way although nothing is halted:
+`figures_mismatch`, the account's stored figures contradict each other, and
+`not_completed`, no sweep got through all its phases for 72 hours. There is
+nothing to lift for them; they end when a sweep completes or the figures add up.
 
 `CleanupControl` is a named service entrypoint with two methods and no public
 route. Whoever can bind a service in the Worker's Cloudflare account can call
 it; there is no further switch or secret.
 
-- `show({account_id})` only reads. It answers with the halt (or null), used and
-  charged bytes, the quota, the number of generations, containers and open
-  claims, the last completed scan and the next due sweep. The figures are the
+- `show({account_id})` only reads. It answers with the halt or one of the two
+  other words (or null), used and charged bytes, the quota, the number of
+  generations, containers and open claims, the last completed sweep and the next
+  due one. The figures are the
   stored ones, unchecked, because on a halted account they may not add up. It
   reads the register and task rows and counts generations and containers, never
   objects.
 - `resume({account_id, expected_reason, expected_since_ms})` lifts the halt only
   if both values are the stored ones. Otherwise it changes nothing and answers
-  `halt_mismatch` with the stored halt.
+  `halt_mismatch` with what `show` would answer.
 
 Both refuse an account that is unknown, erased, being purged or wiped, or not
 ready for this cloud plane (`{ok: false, code}`).

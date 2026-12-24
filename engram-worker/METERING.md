@@ -414,7 +414,12 @@ fixed words in
 [CLOUD_PLANE_V3.md](../CLOUD_PLANE_V3.md#when-the-sweep-halts) (`a-z` and `_`,
 at most 64 characters), and `since_ms`. The member is absent, not null, when
 nothing is halted. A halt stored without a time gets the time of the first
-snapshot that carries it. The switch is off in the committed `wrangler.toml`
+snapshot that carries it. The same member reports a cleanup that is stuck
+without a halt: `figures_mismatch` for registers that contradict each other
+(since the first snapshot that saw it; the snapshot then has the stored figures,
+clamped to whole numbers from 0, and with the switch off none is sent), and
+`not_completed` after 72 hours without a completed cleanup (since the last one,
+or since the first was due). A halt wins over both. The switch is off in the committed `wrangler.toml`
 because the account service refuses a whole snapshot with a member it doesn't
 know; turn it on only after the account service takes this one.
 

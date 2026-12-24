@@ -18,10 +18,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const USAGE = "usage: node scripts/cleanup-control.mjs <account id> [--execute]";
 
 const at = (ms) => (ms === null ? "unknown" : new Date(ms).toISOString());
-const halt = (halted) => (halted === null ? "no" : `${halted.reason}, since ${at(halted.since_ms)}`);
+// These two are reported like a halt, but nothing is stopped: they end by
+// themselves once their cause is gone.
+const isHalt = (found) => found !== null && !["figures_mismatch", "not_completed"].includes(found.reason);
+const problem = (found) =>
+  found === null ? "no" : `${isHalt(found) ? "" : "no, but "}${found.reason}, since ${at(found.since_ms)}`;
 
 function print(shown, out) {
-  out(`halted:            ${halt(shown.cleanup_halted)}`);
+  out(`halted:            ${problem(shown.cleanup_halted)}`);
   out(`used bytes:        ${shown.used_bytes} of ${shown.quota_bytes}`);
   out(`charged bytes:     ${shown.charged_bytes}`);
   out(`generations:       ${shown.generations}`);
@@ -47,7 +51,7 @@ export async function run(args, connect, out) {
   }
   print(shown, out);
   const halted = shown.cleanup_halted;
-  if (halted === null) {
+  if (!isHalt(halted)) {
     out("The cleanup is not halted. Nothing to lift.");
     return 0;
   }
@@ -64,7 +68,7 @@ export async function run(args, connect, out) {
   });
   if (!resumed.ok) {
     out(`refused: ${resumed.code}`);
-    if (resumed.cleanup_halted !== undefined) out(`stored now: ${halt(resumed.cleanup_halted)}`);
+    if (resumed.cleanup_halted !== undefined) out(`stored now: ${problem(resumed.cleanup_halted)}`);
     return 1;
   }
   out(`Halt lifted. The next cleanup starts from the beginning at ${at(resumed.next_due_ms)}.`);
