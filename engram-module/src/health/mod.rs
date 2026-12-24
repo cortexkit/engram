@@ -18,6 +18,12 @@ pub(crate) const STARTING_UP_HEALTH_WINDOW: std::time::Duration =
 pub(crate) const STARTING_UP_HEALTH_SUMMARY: &str =
     "Starting up: session backup resumes in a few minutes.";
 
+/// The cloud holds a newer backup under this computer's identity that this
+/// computer never made. It refuses to back up on top of that one, so that
+/// neither history is lost. It keeps refusing until a person steps in.
+pub(crate) const COPIED_COMPUTER_SENTENCE: &str = "Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk.";
+const COPIED_COMPUTER_CODE: &str = "cloud_equivocation_detected";
+
 // Declaration order is display order, not the precedence for classifying a session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SessionBackupPhase {
@@ -251,6 +257,14 @@ pub(crate) struct HealthSnapshot {
     pub(crate) repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
     pub(crate) repo_root_skips: Vec<engram_store::GenerationCaptureSkip>,
     pub(crate) plain_file_skips: Vec<(String, String)>,
+}
+
+impl HealthSnapshot {
+    /// The latest capture stopped at a backup that another computer made under
+    /// this one's identity.
+    fn copied_computer(&self) -> bool {
+        self.capture_outcome_code.as_deref() == Some(COPIED_COMPUTER_CODE)
+    }
 }
 
 #[derive(Clone)]
@@ -515,9 +529,10 @@ const SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY: &str = "A session lease renewal is
 
 /// Remove wire-forbidden punctuation and controls before bounding the summary.
 /// Internal sentence boundaries become clauses so the result is one sentence.
-/// The metered-network text keeps its two: its wording is fixed.
+/// Texts whose wording is fixed keep their two sentences.
 fn clean_health_summary_text(text: &str) -> String {
-    let metered = backup_app::METERED_SENTENCE.trim_end_matches('.');
+    let fixed = [backup_app::METERED_SENTENCE, COPIED_COMPUTER_SENTENCE]
+        .map(|sentence| sentence.trim_end_matches('.'));
     let mut filtered = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -526,12 +541,16 @@ fn clean_health_summary_text(text: &str) -> String {
             character => filtered.push(character),
         }
     }
-    filtered
+    let joined = filtered
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .replace(". ", "; ")
-        .replace(&metered.replace(". ", "; "), metered)
+        .replace(". ", "; ");
+    fixed
+        .iter()
+        .fold(joined, |text, sentence| {
+            text.replace(&sentence.replace(". ", "; "), sentence)
+        })
         .trim_end_matches('.')
         .trim_end()
         .to_owned()
@@ -686,6 +705,7 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
         "publish_cloud_token_missing" | "publish_cloud_token_expired" => {
             "Cloud backup paused: sign-in is required".into()
         }
+        "publish_cloud_equivocation_detected" => COPIED_COMPUTER_SENTENCE.into(),
         "publish_cloud_publish_terminal" => {
             "Cloud backup failing: the cloud refused the backup".into()
         }
@@ -725,6 +745,7 @@ pub(crate) fn backup_run_failure_sentence(code: &str, now_unix: u64, publishing:
         "store_failed" => "The backup store could not be read or written.",
         "head_page_map_unavailable" => "The latest backup's page map could not be read.",
         "invalid_descriptor" => "The backup catalog is invalid.",
+        COPIED_COMPUTER_CODE => COPIED_COMPUTER_SENTENCE,
         _ => "Capture failed: the latest attempt did not complete.",
     }
     .into()
@@ -791,7 +812,11 @@ fn health_text_with_publish_reason(
         });
     }
     let backlog_halted = snap.capture_halted && !metered_hold;
-    if backlog_halted || snapshot.capture_failure_halted == Some(true) {
+    if snapshot.capture_failure_halted == Some(true) && snap.copied_computer() {
+        conditions.push(HealthReason::plain(
+            COPIED_COMPUTER_SENTENCE.trim_end_matches('.'),
+        ));
+    } else if backlog_halted || snapshot.capture_failure_halted == Some(true) {
         let reason = match (backlog_halted, snapshot.capture_failure_halted) {
             (true, Some(true)) => {
                 "because uploads are backed up and captures keep failing".to_string()
@@ -808,7 +833,7 @@ fn health_text_with_publish_reason(
         .last_publish_unix
         .map(|unix| health_age_short(snapshot.now_unix.saturating_sub(unix)));
     if let Some(reason) = publish_reason {
-        conditions.push(HealthReason::plain(reason));
+        conditions.push(HealthReason::plain(reason.trim_end_matches('.')));
     }
     if let Some(sentence) = pause_sentence {
         conditions.push(HealthReason::plain(sentence.trim_end_matches('.')));
@@ -1601,6 +1626,8 @@ impl EngramState {
                     .unwrap_or("capture_halted"),
                 if metered_hold && capture_failure_halted != Some(true) {
                     backup_app::METERED_SENTENCE
+                } else if capture_failure_halted == Some(true) && snap.copied_computer() {
+                    COPIED_COMPUTER_SENTENCE
                 } else {
                     detail.as_str()
                 },

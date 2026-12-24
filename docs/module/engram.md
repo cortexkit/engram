@@ -275,6 +275,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.
 - **"Cloud backup failing: the cloud could not be reached."** Check your network connection.
 - **"Cloud backup paused: sign-in is required."** This computer couldn't get permission to upload.
+- **"Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk."** Two computers hold the same setup, for example after a migration, and the other one made the newest backup. This computer stops backing up, so that neither overwrites the other's backups. Keep only one of the two in use.
 - **"Cloud backup failing: the cloud refused the backup."** The cloud turned down the upload. Check the verbose health output for the reason.
 - **"Cloud backup failing: local backup files are missing."** Files for a waiting backup are gone from the data folder.
 - **"Cloud backup retrying: a fresh backup is needed."** or **"Cloud backup retrying: the upload reservation expired."** Backup and Restore will make a new backup or try the upload again.
@@ -290,7 +291,7 @@ The health summary is one line. It may show these sentences:
 - **"The backup catalog could not be written."** Backup and Restore couldn't write its own backup list in the data folder.
 - **"Sessions are saved locally only."** Session history is saved on this computer, but it isn't uploading because there is no cloud backup account.
 - **"Session backup is blocked."** Session history stopped uploading. Check the verbose health output.
-- **"1 session waiting for the previous lease to expire."** After a restart, a session's uploads wait for the earlier hold on that session to expire. Other session sentences say a session is verifying its history, uploading, finishing recovery, or has a renewal or upload error.
+- **"1 session waiting for the previous lease to expire."** After a restart, a session's uploads wait for the earlier hold on that session to expire. That takes about five minutes. If it lasts much longer, another computer may be running with a copy of this one's data. Other session sentences say a session is verifying its history, uploading, finishing recovery, or has a renewal or upload error.
 - **"The backup journal is nearing its size limit."** The newest backup's record of its contents is getting large.
 - **"Capture safety checks have not run yet."** Backup and Restore hasn't yet checked whether repeated failures should pause backups. This clears when the next backup is due.
 - **"This computer's backup keys are out of date; enroll it again."** Another computer changed the account keys. Add this computer again from one that is up to date.

@@ -393,6 +393,40 @@ fn degraded_capture_failure_has_a_plain_health_summary() {
 }
 
 #[test]
+fn a_copied_computer_is_named_as_the_reason_that_backups_stopped() {
+    let state = EngramState::default();
+    let mut backup = backed_up(0);
+    backup.account_id = Some([7; 16]);
+    backup.capture_failure_count = 3;
+    backup.capture_outcome_code = Some("cloud_equivocation_detected".into());
+    *state.health_cache.write().unwrap() = backup;
+    state.record_capture_failure_gate_evaluation(true);
+    let (status, detail, _, summary) = state.health_report_with_summary();
+    assert_eq!(status, HealthStatus::Degraded);
+    let whole = COPIED_COMPUTER_SENTENCE.trim_end_matches('.');
+    assert!(detail.contains(whole), "{detail}");
+    assert!(!detail.contains("Capture halted"), "{detail}");
+    let summary = summary.unwrap();
+    assert!(summary.starts_with(whole), "{summary}");
+    // What the overview shows.
+    assert_eq!(
+        state.backup_health_problem_at([7; 16], true, NOW * 1000, None),
+        Some(json!({"code": "cloud_equivocation_detected", "sentence": COPIED_COMPUTER_SENTENCE}))
+    );
+
+    // The same refusal can come from an upload, and it is kept in the history.
+    for (code, publishing) in [
+        ("cloud_equivocation_detected", false),
+        ("publish_cloud_equivocation_detected", true),
+    ] {
+        assert_eq!(
+            crate::health::backup_run_failure_sentence(code, 0, publishing),
+            COPIED_COMPUTER_SENTENCE
+        );
+    }
+}
+
+#[test]
 fn health_summary_formatting_is_bounded_and_never_cuts_a_word() {
     let shortened = health_summary_sentence(&"ordinary words ".repeat(30));
     assert!(shortened.ends_with(" words."), "{shortened}");
