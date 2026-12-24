@@ -150,7 +150,9 @@ fn a_project_run_uploads_the_waiting_full_backup_first() {
     let (state, account, record) = (Arc::downgrade(&f.state), f.account(), Arc::clone(&seen));
     proxy.set_fault(Some(Box::new(move |request| {
         if request.method == "PUT" && request.path.starts_with("/o/") {
-            let progress = state.upgrade()?.backup_activity.snapshot(Some(account))?;
+            let state = state.upgrade()?;
+            let mut progress = state.backup_activity.snapshot(Some(account))?;
+            progress["stepsAside"] = json!(RunGuard::check_available_over_upload(&state).is_ok());
             record.lock().unwrap().push(progress);
         }
         None
@@ -168,6 +170,10 @@ fn a_project_run_uploads_the_waiting_full_backup_first() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.first().unwrap()["phase"], "uploading");
     assert_eq!(seen.first().unwrap()["waitingBackup"], true);
+    assert!(
+        seen.iter().all(|upload| upload["stepsAside"] == false),
+        "a person waits for this answer, which is the finished upload"
+    );
     assert!(
         seen.last().unwrap().get("waitingBackup").is_none(),
         "the project's own upload is not the waiting backup"
