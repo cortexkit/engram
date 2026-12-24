@@ -85,6 +85,10 @@ fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_ob
         } else {
             assert!(detail.contains("Backup verification failed"), "{detail}");
         }
+        // Only damage makes the next backup upload something again.
+        let store = state.store.as_ref().unwrap();
+        let again = store.publication_replan_exclusions().unwrap();
+        assert_eq!(again, if index < 3 { vec![] } else { vec![map] });
     }
 
     // The manifest is fetched before per-entry failures can be collected.

@@ -283,7 +283,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup retrying: a fresh backup is needed."** or **"Cloud backup retrying: the upload reservation expired."** Backup and Restore will make a new backup or try the upload again.
 - **"Cloud backup paused: the backup software needs an update."** Update CortexKit.
 - **"Cloud backup failing: the latest attempt did not complete."** Check the verbose health output for the reason.
-- **"Backup verification failed."** The daily check found missing or damaged data in the cloud.
+- **"Backup verification failed."** The daily check found missing or damaged data in the cloud. The next backup uploads that data again, as long as it is still on this computer. Older backups keep the damage.
 - **"Daily backup check could not read the cloud."** or **"Backup verification was inconclusive."** The daily check couldn't finish. It runs again the next day.
 - **"…'s backup list was rejected"**, starting with a module's ID. That module's backup list is invalid, so each new backup carries its earlier copy.
 - **"Portable backup sources are missing."** Data that was backed up before is now missing, so its earlier copy is kept.

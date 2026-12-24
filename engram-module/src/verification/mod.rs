@@ -743,6 +743,29 @@ impl EngramState {
         Some(row)
     }
 
+    /// Keep the next backup from reusing what the cloud lost or damaged. The
+    /// original is still on this computer, so that backup uploads it again;
+    /// otherwise every backup from now on would share the damage. An object
+    /// that only couldn't be read is not damaged.
+    fn back_up_damaged_objects_again(&self, failures: &[serde_json::Value]) {
+        let damaged: Vec<[u8; 16]> = failures
+            .iter()
+            .filter(|failure| !is_read_error(failure))
+            .filter_map(|failure| failure["object"].as_str())
+            .filter_map(engram_core::wire_hex::decode)
+            .collect();
+        let Some(store) = self.store.as_ref().filter(|_| !damaged.is_empty()) else {
+            return;
+        };
+        if let Err(error) = store.put_publication_replan_exclusions(&damaged) {
+            tracing::warn!(
+                error = %error,
+                "could not note which data in the cloud is damaged; the next backup may use it \
+                again"
+            );
+        }
+    }
+
     pub(crate) fn run_scheduled_verify(
         &self,
         scheduler_params: &serde_json::Value,
@@ -821,6 +844,9 @@ impl EngramState {
                 } else {
                     engram_store::ScheduledVerifyOutcome::Failed
                 };
+                if outcome == engram_store::ScheduledVerifyOutcome::Failed {
+                    self.back_up_damaged_objects_again(&failures);
+                }
                 let kept = &failures[..failures.len().min(SCHEDULED_VERIFY_FAILURES_KEPT)];
                 engram_store::ScheduledVerifyRow {
                     scope: report["scope"].as_str().map(str::to_string),

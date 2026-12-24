@@ -861,11 +861,11 @@ impl EngramState {
         }
 
         let replan_exclusions = store.publication_replan_exclusions().map_err(store_error)?;
-        if !replan_exclusions.is_empty() {
-            let excluded = replan_exclusions
-                .iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>();
+        let excluded = replan_exclusions
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        if !excluded.is_empty() {
             // Member rows too: a refused pack must not be pinned again, so its
             // files are re-read and sealed into new packs by this capture.
             let removed = dedup.evict_object_ids(&excluded);
@@ -924,6 +924,17 @@ impl EngramState {
             match self.carry_base_journal(store, &ks, published_head.as_ref(), &[]) {
                 Ok(Some(base)) => {
                     previous_page_db = base.journal.page_db.clone();
+                    // Database pages are reused from the page list, not from
+                    // the map above. Without its list the database is uploaded
+                    // whole, once, and leaves the lost pages behind.
+                    if !excluded.is_empty() {
+                        published_tips.retain(|entry_id, _| {
+                            !base.journal.entries.get(entry_id).is_some_and(|items| {
+                                engram_core::staging::entry_closure(items)
+                                    .any(|object| excluded.contains(&object.object_id))
+                            })
+                        });
+                    }
                     if wants_carry_sizes {
                         repo_budget.carry_objects = Some(
                             base.journal
