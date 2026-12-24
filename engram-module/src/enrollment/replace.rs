@@ -192,10 +192,10 @@ impl EngramState {
         }
         if kf.keys_lost() {
             return Some(FellOut::KeysLost {
-                alone: state
-                    .roster_devices
-                    .iter()
-                    .all(|(_, device)| *device == state.device_pseudonym),
+                // This computer's own earlier entry can help nobody.
+                alone: state.roster_devices.iter().all(|(key, device)| {
+                    *device == state.device_pseudonym || Some(*key) == state.old_entry()
+                }),
             });
         }
         self.stopped_as_a_copy().then_some(FellOut::Copied)
@@ -343,7 +343,7 @@ impl EngramState {
 
     /// What a replacement still needs once the locks for it are released.
     pub(super) fn after_replacement(&self) {
-        // Tried again by the daily check if it doesn't work now.
+        // The daily check does the same and goes on from there.
         let _ = self.take_old_entry_off();
         // Health still names the old identity, and with it the reason why this
         // computer was out.

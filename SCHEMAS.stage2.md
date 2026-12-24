@@ -192,7 +192,7 @@ archive files of the old account still open here.
 | `on` | Backup is enabled; a newly enabled computer starts its first backup immediately, except during a pause that a computer kept while it got back in. |
 | `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name` and `sinceMs` (Unix milliseconds); omit unknown values. |
 | `removed` | This computer was in the backup and the account no longer lists it. Top level stays `failing` with `publish_device_not_enrolled`. `engram.backup_join` gets it back in. |
-| `keys_lost` | This computer is in the backup, and its Credential Vault answers that it has no backup keys. A vault that is locked, silent or just starting never leads here. Top level is `failing` with `keys_missing`. `engram.backup_join` gets it back in. `alone: true` means that the account lists no other computer, so only the recovery key helps (`engram.recover`). |
+| `keys_lost` | This computer is in the backup, and its Credential Vault answers that it has no backup keys. A vault that is locked, silent or just starting never leads here. Top level is `failing` with `keys_missing`. `engram.backup_join` gets it back in. `alone: true` means that the account lists no other computer, so only the recovery key helps (`engram.recover`). An earlier entry of this same computer doesn't count as another one. |
 | `copied` | Another computer backs up under this one's entry in the account, after a copied disk or a restored copy, so this one stopped. Top level is `failing` with `cloud_equivocation_detected` or `publish_cloud_equivocation_detected`. `engram.backup_join` gives this computer an entry of its own. |
 | `failed` | Setup could not finish. |
 
@@ -265,6 +265,12 @@ checked. Then it is replaced in steps that survive a crash. If the vault locks i
 the middle, setup shows `setting_up` with `vault_unavailable` and goes on by
 itself. Older backups stay in the cloud under the computer's old id, and its new
 backups start a new series.
+
+After lost keys the account still lists the old id beside the new one, so
+`backup.computers` shows this computer twice for a while. The old one goes by
+itself after seven days in which nobody backed up under it. If somebody does, it
+belongs to another computer, for example the one whose disk was copied to set up
+this one, and stays.
 
 **A computer that shares its entry with another one** (`copied`) gets an entry of
 its own with the same call, `engram.backup_join {requestKey}`, without `computer`.

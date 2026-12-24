@@ -14,8 +14,9 @@ use super::ceremony::{Ceremonies, CeremonyGuard, CeremonyKey};
 use super::keys_item::{KeysItem, KEYS_ITEM_NAME};
 use super::{
     crash_point, hard_link, listed_keys, mutation_guard, CrashPoint, Keystore, KeystoreError,
-    KeystoreFile,
+    KeystoreFile, PersistedState,
 };
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -25,8 +26,26 @@ use zeroize::Zeroizing;
 /// long as the computer still has to take that entry off.
 const OLD_ENTRY: &str = "replaced_device_key";
 
+/// What this computer last saw of backups under that entry.
+const OLD_ENTRY_QUIET: &str = "replaced_entry_quiet";
+
 /// Another computer goes on with the identity that this enrollment replaces.
 const SHARED: &str = "replaced_shared_identity";
+
+/// The newest backup under this computer's earlier entry, and since when it has
+/// been the newest one, as far as this computer knows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QuietEntry {
+    pub(crate) since_ms: u64,
+    /// Its number and the ID of its manifest. `None` if there is no backup.
+    pub(crate) newest: Option<(u64, [u8; 16])>,
+}
+
+impl PersistedState {
+    pub(crate) fn old_entry(&self) -> Option<[u8; 32]> {
+        serde_json::from_value(self.unknown.fields().get(OLD_ENTRY)?.clone()).ok()
+    }
+}
 
 impl Keystore {
     pub(crate) fn note_shared_identity(&mut self) {
@@ -41,6 +60,10 @@ impl Keystore {
 
     pub(crate) fn old_entry(&self) -> Option<[u8; 32]> {
         serde_json::from_value(self.unknown.get(OLD_ENTRY)?.clone()).ok()
+    }
+
+    pub(crate) fn old_entry_quiet(&self) -> Option<QuietEntry> {
+        serde_json::from_value(self.unknown.get(OLD_ENTRY_QUIET)?.clone()).ok()
     }
 
     /// Note in a new enrollment that `key` is this computer's earlier entry.
@@ -89,9 +112,32 @@ impl KeystoreFile {
         self.path.with_extension("replaced.json")
     }
 
-    /// The earlier entry is off the account's list.
+    /// The earlier entry is off the account's list, or belongs to another
+    /// computer.
     pub(crate) fn forget_old_entry(&self, key: [u8; 32]) -> Result<(), KeystoreError> {
-        self.update_state(|state| Ok(state.unknown.remove_if(OLD_ENTRY, &serde_json::json!(key))))
+        self.update_state(|state| {
+            let known = state.unknown.remove_if(OLD_ENTRY, &serde_json::json!(key));
+            if known {
+                state.unknown.remove(OLD_ENTRY_QUIET);
+            }
+            Ok(known)
+        })
+    }
+
+    /// Note what was seen of backups under the earlier entry `key`.
+    pub(crate) fn note_quiet_entry(
+        &self,
+        key: [u8; 32],
+        quiet: &QuietEntry,
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if state.old_entry() != Some(key) {
+                return Ok(false);
+            }
+            let quiet = serde_json::to_value(quiet).expect("fixed fields");
+            state.unknown.insert(OLD_ENTRY_QUIET, quiet);
+            Ok(true)
+        })
     }
 }
 

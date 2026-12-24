@@ -1,4 +1,4 @@
-use crate::keystore::ceremony::lock as ceremony_lock;
+use crate::keystore::{ceremony::lock as ceremony_lock, replacement::QuietEntry};
 use crate::*;
 use ed25519_dalek::SigningKey;
 use engram_core::control::{self, ControlRecord, RecordBody, RosterState};
@@ -437,9 +437,18 @@ impl EngramState {
 
     /// Take this computer's earlier entry off the account's list, if it got a
     /// new one after its vault lost the keys. The keys stay as they are,
-    /// because it is the same computer. The note about the earlier entry goes
-    /// only when the list no longer has it.
+    /// because it is the same computer.
+    ///
+    /// Or so it seems: a computer that was set up from a copy of another one's
+    /// disk, without its keychain, also finds an enrollment without keys, and
+    /// the other one goes on under that entry. So the entry goes only after
+    /// `QUIET_FOR_MS` in which nobody made a backup under it, and stays for good
+    /// if somebody did.
     pub(crate) fn take_old_entry_off(&self) -> Result<(), Refusal> {
+        self.take_old_entry_off_at(crate::backup_app::now_ms())
+    }
+
+    pub(super) fn take_old_entry_off_at(&self, now_ms: u64) -> Result<(), Refusal> {
         let _guard = ceremony_lock();
         let (Some(store), Some(kf)) = (&self.store, &self.keystore) else {
             return Ok(());
@@ -463,13 +472,72 @@ impl EngramState {
             .ok_or(("cloud_unreachable".into(), "No cloud connection".into()))?;
         let (chain, mut roster) = read_revoke_chain(&target, &ks)?;
         let own = SigningKey::from_bytes(&ks.device_seed).verifying_key();
-        if roster.devices.contains_key(&old) && old != own.to_bytes() {
+        let listed = roster.devices.get(&old).copied();
+        if let Some(device) = listed.filter(|_| old != own.to_bytes()) {
+            let newest = newest_backup(&target, &ks, device)?;
+            let noted = ks.old_entry_quiet();
+            if newest.is_some() && noted.as_ref().is_some_and(|noted| noted.newest != newest) {
+                tracing::info!(
+                    "another computer backs up under this computer's earlier entry, so the entry \
+                    stays on the account's list"
+                );
+                return kf
+                    .forget_old_entry(old)
+                    .map_err(crate::keystore::ceremony_failure);
+            }
+            // A note from an older version has no time. After the clock was put
+            // back, the time in the note is worth nothing.
+            match noted.and_then(|noted| now_ms.checked_sub(noted.since_ms)) {
+                None => {
+                    let quiet = QuietEntry {
+                        since_ms: now_ms,
+                        newest,
+                    };
+                    return kf
+                        .note_quiet_entry(old, &quiet)
+                        .map_err(crate::keystore::ceremony_failure);
+                }
+                Some(quiet_ms) if quiet_ms < QUIET_FOR_MS => return Ok(()),
+                Some(_) => {}
+            }
             roster = take_off_list(&target, &ks, &chain, &roster, old)?;
         }
         persist_verified_roster(kf, &roster)?;
         kf.forget_old_entry(old)
             .map_err(crate::keystore::ceremony_failure)
     }
+}
+
+/// How long nobody may have backed up under this computer's earlier entry before
+/// it goes. A computer that is on backs up every day.
+pub(super) const QUIET_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// The number and manifest of the newest backup that the cloud lists for
+/// `device`.
+fn newest_backup(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    device: [u8; 16],
+) -> Result<Option<(u64, [u8; 16])>, Refusal> {
+    let rows = target
+        .get_generations(&ks.account_id)
+        .map_err(cloud_route_error)?;
+    let mut newest: Option<(u64, [u8; 16])> = None;
+    for row in &rows {
+        let read = |name: &str| row[name].as_str().and_then(crate::hex_to_16);
+        let (Some(owner), Some(rank), Some(manifest)) =
+            (read("device"), row["rank"].as_u64(), read("manifest_id"))
+        else {
+            return Err((
+                "cloud_unreachable".into(),
+                "the cloud's list of backups is malformed".into(),
+            ));
+        };
+        if owner == device {
+            newest = newest.max(Some((rank, manifest)));
+        }
+    }
+    Ok(newest)
 }
 
 /// Sign `key` off the account's list without changing the keys, and return the

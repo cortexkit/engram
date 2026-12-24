@@ -205,6 +205,10 @@ impl UnknownFields {
         self.0.get(name) == Some(value) && self.0.remove(name).is_some()
     }
 
+    pub(super) fn remove(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+
     pub(super) fn verified_recovery_copy(&self) -> Option<VerifiedRecoveryCopy> {
         VerifiedRecoveryCopy::read(&self.0)
     }

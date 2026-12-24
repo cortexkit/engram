@@ -259,6 +259,26 @@ impl Computer {
         cloud_v2::read_keystore(&self.daemon.temp_dir)
     }
 
+    /// Wait until this computer has noted something in its state file.
+    async fn keystore_until(&self, wanted: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let keystore = self.keystore();
+            if wanted(&keystore) {
+                return keystore;
+            }
+            assert!(Instant::now() < deadline, "it stays {keystore}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The computers in the account, as far as this one knows.
+    fn listed(&self) -> Vec<Value> {
+        let keystore = self.keystore();
+        let devices = keystore["roster_devices"].as_array().unwrap();
+        devices.iter().map(|device| device[1].clone()).collect()
+    }
+
     pub fn pseudonym(&self) -> [u8; 16] {
         cloud_v2::bytes(&self.keystore(), "device_pseudonym")
     }
@@ -617,23 +637,33 @@ fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_wor
         let new = b.pseudonym();
         assert_ne!(new, old);
         assert_eq!(b.epochs(), [0]);
-        let deadline = Instant::now() + WAIT;
-        while !b.keystore()["replaced_device_key"].is_null() {
-            assert!(Instant::now() < deadline, "the old entry stays on the list");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         assert_eq!(b.restored_notes(old, 2).await, "Laptop, second");
+
+        // Another computer could still use the old entry, after a copied disk. So
+        // it stays until nobody has backed up under it for a week.
+        let mut noted = b
+            .keystore_until(|keystore| keystore["replaced_entry_quiet"].is_object())
+            .await;
+        let quiet = &mut noted["replaced_entry_quiet"];
+        assert_eq!(quiet["newest"][0], 2, "{quiet}");
+        a.write_and_back_up("Desk, meanwhile").await;
+        assert!(a.listed().contains(&json!(old)), "too early");
+        let week = 7 * 24 * 60 * 60 * 1_000;
+        quiet["since_ms"] = json!(quiet["since_ms"].as_u64().unwrap() - week);
+        let path = b
+            .daemon
+            .temp_dir
+            .join("data/cortexkit/engram/keystore.json");
+        std::fs::write(path, serde_json::to_vec_pretty(&noted).unwrap()).unwrap();
+        b.restart().await;
+        b.keystore_until(|keystore| keystore["replaced_device_key"].is_null())
+            .await;
 
         // Desk sees one computer less and has nothing to finish.
         let backup = a.write_and_back_up("Desk, after that").await;
         assert_eq!(backup["published"], true, "{backup}");
         assert_eq!(a.epochs(), [0], "the keys stay");
-        let listed: Vec<_> = a.keystore()["roster_devices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|device| device[1].clone())
-            .collect();
+        let listed = a.listed();
         assert!(listed.contains(&json!(new)), "{listed:?}");
         assert!(!listed.contains(&json!(old)), "{listed:?}");
         let shown = a.overview_until(|view| view["state"] == "up_to_date").await;

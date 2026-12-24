@@ -830,9 +830,9 @@ route and no implemented server reconstruction from R2 mirrors. See
   the old enrollment. That needs proof: the approver's chain continues the
   device's own and no longer lists its key, or the vault itself has answered for
   a minute that it has no keys. A chain of the same account with another keyset
-  passes, too, but only in the answer to such a join: the backups were deleted and
-  started again, so no chain can continue the old one. The old backup keys then go
-  into `earlier-keys` (below). The new state is written as
+  passes, too, but only in the answer to such a join: the backups were deleted
+  and started again, so no chain can continue the old one. The old backup keys
+  then go into `earlier-keys` (below). The new state is written as
   `keystore.replacing.json` while its keys wait in the vault's ceremony item.
   That file is the note: from then on the device counts as not enrolled, the
   store forgets the old account's rows, the keys go into the vault, the old
@@ -843,10 +843,16 @@ route and no implemented server reconstruction from R2 mirrors. See
   the new identity, except for those that another device has taken over. While
   another device, or the old identity, holds one, it asks again after 30 seconds
   and then less and less often, up to every five minutes. After lost keys the
-  new device signs the removal of its old roster entry itself. The reason in
-  that record says that the backup keys stay as they are, so no other computer
-  rotates them. The new state file remembers the old entry until it is off the
-  roster.
+  new device signs the removal of its old roster entry itself, but only after
+  seven days in which nobody published a backup under it: a device set up from a
+  copy of another one's disk, without its keychain, also has a state file
+  without keys, and the other one goes on under that entry. The note about the
+  old entry says which backup was its newest at the replacement, and the daily
+  check compares. If there is a newer one, the entry belongs to somebody else
+  and stays for good; without an answer it asks again the next day. The reason
+  in that record says that the backup keys stay as they are, so no other
+  computer rotates them. The new state file remembers the old entry until it is
+  off the roster.
 - **Two computers with one entry.** After a copied disk, or a store put back
   from a copy, two devices hold one device key, and publication stops the one
   whose head the other has passed (`cloud_equivocation_detected`). No other

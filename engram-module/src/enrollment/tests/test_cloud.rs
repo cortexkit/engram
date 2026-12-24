@@ -44,6 +44,8 @@ pub(crate) struct CloudState {
     /// Answer everything with this status and body, as for an account that
     /// doesn't exist.
     pub answer_all: Option<(u16, &'static str)>,
+    /// The rows of the list of backups. `None` refuses it.
+    pub generations: Option<Vec<Value>>,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
@@ -90,6 +92,7 @@ impl TestCloud {
             setup_drop_genesis_reply: false,
             judge_by_key: false,
             answer_all: None,
+            generations: Some(Vec::new()),
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -389,6 +392,10 @@ fn serve(
             "quota_bytes": 10_000_000,
             "recovery_renew_readers_pending": state.readers_pending.iter().map(crate::hex16).collect::<Vec<_>>(),
         }),
+        ("GET", "generations") => match &state.generations {
+            Some(rows) => json!({"rows": rows, "next": null}),
+            None => return reject(stream, 409, "backup_wipe_required"),
+        },
         // Record publication attempts but stop before the upload protocol:
         // the fixture tests admission, not a successful v3 commit.
         ("POST", "publish") => return reject(stream, 400, "not_served_by_fixture"),
