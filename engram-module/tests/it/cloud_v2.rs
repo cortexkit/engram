@@ -5850,12 +5850,15 @@ async fn session_door_participant_child() {
             break;
         }
     }
+    // The test reads the file as soon as it exists, so it must be whole then.
+    let pending = path.with_extension(format!("{id}.pending"));
     std::fs::write(
-        path.with_extension(format!("{id}.identity")),
+        &pending,
         serde_json::to_vec(&json!({"kind":"module","module_id":id,"launch_nonce":nonce.value()}))
             .unwrap(),
     )
     .unwrap();
+    std::fs::rename(pending, path.with_extension(format!("{id}.identity"))).unwrap();
     while let Some(frame) = read_frame(&mut connection).await.unwrap() {
         let value: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
         if frame.header.ty == FrameType::Request && value["op"] == "health.check" {

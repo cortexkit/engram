@@ -503,11 +503,12 @@ fn release_replays_after_process_is_killed_with_a_held_abort() {
                             |r| r.get(0),
                         )
                         .unwrap();
-                    std::fs::write(
-                        std::path::Path::new(&path).with_extension("abort_committed"),
-                        name,
-                    )
-                    .unwrap();
+                    // The parent kills this process as soon as it sees the
+                    // file, so the file must be whole when it appears.
+                    let path = std::path::Path::new(&path);
+                    let partial = path.with_extension("abort_partial");
+                    std::fs::write(&partial, name).unwrap();
+                    std::fs::rename(partial, path.with_extension("abort_committed")).unwrap();
                     std::future::pending::<()>().await;
                 };
                 tokio::join!(job, abort).0.unwrap();
