@@ -39,9 +39,15 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The fingerprint of a computer's pairing key. Connected Devices addresses the
+/// computer by it, never by the machine id.
+fn fingerprint(id: &str) -> String {
+    format!("f0{}", &id[2..])
+}
+
 fn stamp(name: &str, class: &str, id: &str) -> ScopeRecord {
     let attributes: ScopeAttributes = serde_json::from_value(json!({"federated": {
-        "peer_class":class, "peer_box_id":id, "peer_fingerprint":id, "pairing_id":format!("{id}:pair"),
+        "peer_class":class, "peer_box_id":id, "peer_fingerprint":fingerprint(id), "pairing_id":format!("{id}:pair"),
         "peer_name": name, "origin_principal": {"kind":"reserved", "module_id":"engram"},
     }})).unwrap();
     ScopeRecord::new(name, 1, ScopeKind::Federated).with_attributes(attributes)
@@ -91,7 +97,7 @@ async fn call(
 }
 
 fn computer(id: &str, name: &str, verified: bool, same: bool) -> Value {
-    json!({"machine_id":id,"fingerprint":id,"name":name,"verified_by_person":verified,"same_account":same,"connected":true})
+    json!({"machine_id":id,"fingerprint":fingerprint(id),"name":name,"verified_by_person":verified,"same_account":same,"connected":true})
 }
 
 async fn callosum(
@@ -278,7 +284,7 @@ fn backup_join_publishes_a_second_computers_first_backup_on_the_real_local_worke
         assert!(peer_route(&a.connection_file_path, "phone").await.is_err(), "phone bound a peer-computer route");
 
         let lost = Arc::new(AtomicBool::new(false));
-        let _federated = provider::serve(&b.connection_file_path, &format!("fed:{A}:engram"), None, &[],
+        let _federated = provider::serve(&b.connection_file_path, &format!("fed:{}:engram", fingerprint(A)), None, &[],
             &[(REQUEST, Mutate), (STATUS, Query)], Vec::new(), {
                 let path = a.connection_file_path.clone();
                 let lost = lost.clone();

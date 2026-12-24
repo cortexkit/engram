@@ -27,7 +27,7 @@ pub(crate) struct ComputerList {
 #[derive(Deserialize)]
 pub(crate) struct ListedComputer {
     pub(crate) machine_id: String,
-    pub(super) fingerprint: String,
+    pub(crate) fingerprint: String,
     pub(super) name: Option<String>,
     verified_by_person: Option<bool>,
     same_account: Option<bool>,

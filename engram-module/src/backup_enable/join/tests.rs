@@ -425,13 +425,13 @@ async fn backup_join_computer_discovery_obeys_connected_devices_and_only_shows_l
         } else {
             wire.as_object_mut().unwrap().remove("connected");
         }
-        let computer = classify_computer(serde_json::from_value(wire).unwrap(), |id| {
+        let computer = classify_computer(serde_json::from_value(wire).unwrap(), |address| {
             assert_ne!(
                 connected,
                 Some(false),
                 "an offline computer must not be queried"
             );
-            assert_eq!(id, COMPUTER);
+            assert_eq!(address, row["fingerprint"]);
             std::future::ready(verdict)
         })
         .await;

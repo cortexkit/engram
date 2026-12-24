@@ -300,8 +300,13 @@ pub(crate) async fn handle_control_request(
                 // The caller decides how often it tries.
                 static LIMIT: LogLimit = LogLimit::new();
                 if LIMIT.allow() {
+                    let peer = scope
+                        .as_ref()
+                        .and_then(|scope| scope.attributes.federated.as_ref());
+                    let origin = peer.map(|peer| (peer.peer_class, peer.origin_principal.as_ref()));
+                    let claimed = peer.is_some_and(|peer| peer.remote_claim.is_some());
                     tracing::warn!(
-                        detail = %reason,
+                        detail = %format!("{reason}; origin {origin:?}, with a claim: {claimed}"),
                         "refused a connection that may not manage backups"
                     );
                 }

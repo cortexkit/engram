@@ -38,6 +38,9 @@ pub(super) enum State {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Setup {
     pub(super) state: State,
+    /// Off, but it isn't known yet whether the account has a backup already.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) checking: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +65,7 @@ impl Setup {
     pub(super) fn new(state: State) -> Self {
         Self {
             state,
+            checking: false,
             reason: None,
             request_key: None,
             quota_bytes: None,
@@ -95,6 +99,11 @@ impl Setup {
             reason: Some(reason),
             ..Self::new(State::Off)
         }
+    }
+
+    pub(crate) fn without_check(mut self) -> Self {
+        self.checking = false;
+        self
     }
 
     pub(super) fn request(mut self, key: &str, quota: u64) -> Self {
@@ -331,6 +340,20 @@ impl SetupCoordinator {
                 &mut current,
                 Setup::new(State::SettingUp).request(key, quota),
             );
+        } else {
+            self.check_first(&mut current);
+        }
+    }
+
+    /// Until the first answer about the account, "off" alone would invite the
+    /// person to turn on a backup that the account may have already.
+    fn check_first(&self, current: &mut Current) {
+        if current.read_at.is_none() && current.setup == Setup::new(State::Off) {
+            let checking = Setup {
+                checking: true,
+                ..Setup::new(State::Off)
+            };
+            self.broadcast(current, checking);
         }
     }
 
@@ -399,6 +422,7 @@ impl SetupCoordinator {
         {
             return false;
         }
+        self.check_first(&mut current);
         current.read_at = Some(Instant::now());
         current.reading = true;
         true
@@ -460,10 +484,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn off_says_that_it_is_unchecked_until_the_first_answer() {
+        let coordinator = SetupCoordinator::default();
+        coordinator.recover(None);
+        assert!(coordinator.snapshot().checking);
+        // Startup found no unfinished setup, and nothing has asked yet.
+        coordinator.finished(coordinator.off_snapshot());
+        assert!(coordinator.snapshot().checking);
+        assert!(coordinator.start_read());
+        assert!(coordinator.snapshot().checking);
+        let mut updates = coordinator.subscribe();
+        coordinator.finish_read(Setup::new(State::Off));
+        assert!(!updates.try_recv().unwrap().checking);
+        // A later look must not take the offer away again.
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert!(coordinator.start_read());
+        assert!(!coordinator.snapshot().checking);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_needs_recovery_key_overview_rechecks_when_the_vault_gets_a_key() {
         let coordinator = SetupCoordinator::default();
-        let mut updates = coordinator.subscribe();
         assert!(coordinator.start_read());
+        let mut updates = coordinator.subscribe();
         coordinator.finish_read(Setup::new(State::NeedsRecoveryKey));
         assert!(updates.try_recv().unwrap().state == State::NeedsRecoveryKey);
         tokio::time::advance(Duration::from_secs(14)).await;

@@ -470,6 +470,20 @@
         }
       }
     },
+    "overview_checking": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "sentence": "Backup is off on this computer.",
+          "setup": {
+            "checking": true,
+            "state": "off"
+          },
+          "state": "off"
+        }
+      }
+    },
     "overview_off": {
       "frame": "response",
       "method": "backup.overview",

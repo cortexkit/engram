@@ -162,7 +162,7 @@ is just `{state:"on"}` for any cloud enrollment, including existing ones.
 
 | `setup.state` | Meaning |
 | --- | --- |
-| `off` | Backup is off. |
+| `off` | Backup is off. While `setup` also has `checking: true`, Engram is still asking the account service whether the account has a backup already, so do not offer to turn one on. `checking` is left out once that is known, or when the service could not be asked. |
 | `needs_credit` | The account needs credit. |
 | `needs_account` | Sign in to CortexKit on the target computer. |
 | `needs_recovery_key` | Create the target computer's Credential Vault recovery key. |

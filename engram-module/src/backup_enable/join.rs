@@ -221,7 +221,7 @@ fn start_locked(
         calls::Mode::Off => (),
     }
     if !(current.state == State::NeedsApproval || current.state == State::Off && named.is_some()) {
-        let code = if named.is_none() && current.state == State::Off {
+        let code = if named.is_none() && current.state == State::Off && !current.checking {
             "computer_away"
         } else {
             "not_ready"
@@ -344,14 +344,34 @@ pub(super) fn observe_computers(state: &Arc<EngramState>) {
     }
 }
 
+/// Call Backup and Restore on the computer with this machine id. The pairing
+/// is looked up each time, because pairing the computer again changes its
+/// address and not its id.
 async fn remote(
     modules: &LiveModules<'_>,
     computer: &str,
     method: &str,
     params: Value,
 ) -> Result<Value, Refusal> {
+    let list = modules.computers().await.map_err(Refusal::from)?;
+    let row = list
+        .computers
+        .iter()
+        .find(|row| row.machine_id == computer)
+        .ok_or_else(|| Refusal::new("not_paired", "This computer is no longer paired"))?;
+    call_peer(modules, &row.fingerprint, method, params).await
+}
+
+/// Connected Devices names a module of another computer by the fingerprint of
+/// that computer's pairing key.
+async fn call_peer(
+    modules: &LiveModules<'_>,
+    fingerprint: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, Refusal> {
     let mut wire = modules
-        .call(&format!("fed:{computer}:engram"), method, params)
+        .call(&format!("fed:{fingerprint}:engram"), method, params)
         .await
         .map_err(Refusal::from)?;
     wire.get_mut("result").map(Value::take).ok_or_else(|| {
@@ -368,8 +388,8 @@ async fn discover(modules: &LiveModules<'_>) -> Option<Vec<Computer>> {
     let eligible = discovery_candidates(list.computers)?;
     Some(
         stream::iter(eligible.map(|row| {
-            classify_computer(row, |id| async move {
-                remote(modules, &id, STATUS, json!({})).await
+            classify_computer(row, |fingerprint| async move {
+                call_peer(modules, &fingerprint, STATUS, json!({})).await
             })
         }))
         .buffered(8)
@@ -397,7 +417,7 @@ async fn classify_computer<F: std::future::Future<Output = Answer>>(
     let state = if row.connected == Some(false) {
         ComputerState::Away
     } else {
-        match probe(row.machine_id.clone()).await {
+        match probe(row.fingerprint.clone()).await {
             Ok(reply) if reply["inBackup"] == true => ComputerState::Ready,
             Ok(reply) if reply["inBackup"] == false => return None,
             Err(error) if error.code == "fed_peer_away" => ComputerState::Away,

@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use engram_core::jwt::b64url_encode;
+use engram_store::LogLimit;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -820,7 +821,17 @@ pub(super) fn vault_failure(error: vault::Error) -> Setup {
         Error::Registering | Error::Unavailable | Error::ConnectUnavailable => {
             Setup::failure("vault_unavailable")
         }
-        Error::UpdateRequired => Setup::failure("update_required"),
+        Error::UpdateRequired => {
+            // The setup page asks again every 15 seconds.
+            static LIMIT: LogLimit = LogLimit::new();
+            if LIMIT.allow() {
+                tracing::warn!(
+                    "the Credential Vault gives this program no sign-in for the backup; CortexKit \
+                    needs an update, or this program isn't the installed release"
+                );
+            }
+            Setup::failure("update_required")
+        }
         Error::Refused { code, reason, .. } => match (code.as_str(), reason.as_deref()) {
             ("approval_declined", Some("person" | "backoff") | None) => Setup::stopped("declined"),
             ("approval_declined", _) => Setup::stopped("cancelled"),

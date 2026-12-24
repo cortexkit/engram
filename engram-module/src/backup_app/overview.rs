@@ -132,6 +132,11 @@ impl EngramState {
             .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
         if matches!(self.reporting_enrollment(false), Ok(None)) {
             // "behind" would be wrong here: no backup is due while it is off.
+            let mut setup = self.backup_setup.off_snapshot();
+            if recovery_problem.is_some() {
+                // Nothing asks about the account until the restore is repaired.
+                setup = setup.without_check();
+            }
             let mut reply = match recovery_problem {
                 Some(problem) => OverviewInputs {
                     health_problem: Some(problem),
@@ -140,7 +145,7 @@ impl EngramState {
                 .render(),
                 None => json!({"state": "off", "sentence": "Backup is off on this computer."}),
             };
-            reply["setup"] = json!(self.backup_setup.off_snapshot());
+            reply["setup"] = json!(setup);
             return Ok((None, reply));
         }
         let ks = match (self.enrollment_checked(), &recovery_problem) {

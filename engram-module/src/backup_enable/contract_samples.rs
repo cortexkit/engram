@@ -118,6 +118,9 @@ async fn backup_enable_samples_match_management_frames() {
     );
 
     let mut off = Route::new(EngramState::default(), desktop_management_bind_frame()).await;
+    assert!(off.state.backup_setup.start_read());
+    replies.insert("overview_checking", off.send(OVERVIEW, json!({})).await);
+    off.state.backup_setup.finish_read(Setup::new(State::Off));
     replies.insert("overview_off", off.send(OVERVIEW, json!({})).await);
     replies.insert("watch_off", off.send(WATCH, json!({})).await);
     assert!(off.state.backup_setup.begin("watch-setup", QUOTA).is_ok());

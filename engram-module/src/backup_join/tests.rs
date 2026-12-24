@@ -25,7 +25,11 @@ fn stamp(peer: &str) -> Value {
             ["origin_principal"]
             .clone();
         origin["module_id"] = json!("engram");
+        // A call that names its caller has a scope of its own, by Connected
+        // Devices' contract also when the caller makes no claim.
+        stamp["scope"]["ref"] = json!("fed-claim:00000000-0000-4000-8000-000000000002");
         stamp["scope"]["attributes"]["federated"]["origin_principal"] = origin;
+        stamp["scope"]["attributes"]["federated"]["stamp_required"] = json!(true);
     }
     stamp
 }
@@ -46,6 +50,8 @@ fn backup_join_stamp_requires_the_computer_its_engram_and_no_claim() {
             "origin_principal",
             json!({"kind":"reserved", "module_id":"other"}),
         ),
+        // A program that the person starts on the other computer.
+        ("origin_principal", json!({"kind":"direct"})),
         ("peer_box_id", Value::Null),
         ("peer_class", json!("app")),
         ("remote_claim", json!({"kind":"agent", "agent_id":"one"})),
