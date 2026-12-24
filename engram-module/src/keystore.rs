@@ -32,6 +32,7 @@ pub(crate) mod erasure;
 mod keys_item;
 #[cfg(test)]
 pub(crate) mod memory_vault;
+mod replacement;
 mod retry;
 mod roster_additions;
 mod state_file;
@@ -372,6 +373,8 @@ pub enum KeystoreError {
     Malformed,
     AlreadyEnrolled,
     ErasurePending,
+    /// A new enrollment is taking the place of this one (see `replacement`).
+    ReplacementPending,
     /// A mutation needs an enrolled keystore and none exists.
     NotEnrolled,
     /// A control root that would move the persisted one backwards, or replace
@@ -469,6 +472,12 @@ pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
 pub(crate) fn ceremony_failure(error: KeystoreError) -> (String, String) {
     if matches!(error, KeystoreError::ErasurePending) {
         return erasure::erasure_failure(error);
+    }
+    if matches!(error, KeystoreError::ReplacementPending) {
+        return (
+            "busy".into(),
+            "This computer is just getting its place in the backup back.".into(),
+        );
     }
     vault_failure(&error).unwrap_or_else(|| ("keystore_failed".into(), format!("{error:?}")))
 }
@@ -578,6 +587,11 @@ pub(crate) enum CrashPoint {
     EraseCeremony,
     EraseKeys,
     RemoveFile,
+    ReplacementKeys,
+    ReplacementNote,
+    ReplacementVault,
+    ReplacementAside,
+    ReplacementInstalled,
 }
 
 #[cfg(test)]
@@ -863,6 +877,7 @@ impl KeystoreFile {
     pub(crate) fn install(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         self.require_no_erasure()?;
+        self.require_no_replacement()?;
         if self.exists() {
             return Err(KeystoreError::AlreadyEnrolled);
         }
@@ -1054,7 +1069,7 @@ impl KeystoreFile {
     /// Read the state file, refusing loosened file modes (a keystore another
     /// user can read is treated as absent-with-alarm, never silently used).
     fn read_file(&self) -> Result<Option<FileContents>, KeystoreError> {
-        if self.erasure_pending()? {
+        if self.erasure_pending()? || self.replacement_pending()? {
             return Ok(None);
         }
         if !self.unrepaired_private_data.is_empty() {
@@ -1143,6 +1158,28 @@ impl KeystoreFile {
             ));
         }
         matches(&state).then(|| self.assemble(state)).transpose()
+    }
+
+    /// Whether the vault lost this computer's keys, by its own steady answer.
+    pub(crate) fn keys_lost(&self) -> bool {
+        self.custody.retry.lost()
+    }
+
+    /// Empty the vault, and let it say so for long enough.
+    #[cfg(test)]
+    pub(crate) fn lose_keys_for_test(&self) {
+        self.test_vault().state().items.clear();
+        self.forget_cached_keys();
+        let _ = self.load();
+        self.custody.retry.backdate_missing();
+        assert!(matches!(self.load(), Err(KeystoreError::KeysMissing)));
+        assert!(self.keys_lost());
+    }
+
+    /// Let the vault's last empty answer be older than it is.
+    #[cfg(test)]
+    pub(crate) fn backdate_missing_for_test(&self) {
+        self.custody.retry.backdate_missing();
     }
 
     pub(crate) fn key_failure(&self) -> Option<KeyFailure> {

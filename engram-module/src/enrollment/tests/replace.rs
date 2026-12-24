@@ -1,0 +1,531 @@
+//! A computer that fell out of the backup gets a new place in it, and only then.
+
+use super::household::{pseudonym, Home, Household, ACCOUNT};
+use crate::cloud::CloudError;
+use crate::enrollment::key_refresh::HISTORY_MISMATCH;
+use crate::enrollment::replace::{self, FellOut, Replaced};
+use crate::enrollment::revoke::{take_off_list, KEYS_STAY, ORDINARY_CONTROL_LIMIT};
+use crate::keystore::{crash_at, vault::VaultError, CrashPoint, KeystoreError};
+use crate::test_support::{door_admit, kdf};
+use crate::*;
+use engram_core::control::{self, RecordBody};
+use engram_core::jwt::b64url_encode;
+
+const CONVERSATION: [u8; 16] = [0x77; 16];
+
+const STEPS: [CrashPoint; 5] = [
+    CrashPoint::ReplacementKeys,
+    CrashPoint::ReplacementNote,
+    CrashPoint::ReplacementVault,
+    CrashPoint::ReplacementAside,
+    CrashPoint::ReplacementInstalled,
+];
+
+fn refusal_of_a_removed_computer() -> CloudError {
+    CloudError::Rejected(403, r#"{"code":"device_not_enrolled"}"#.into())
+}
+
+fn locked() -> VaultError {
+    VaultError::Unavailable("injected: vault_locked".into())
+}
+
+/// The request of a computer that wants in, as it goes to another one.
+fn ask(home: &Home) -> Result<String, (String, String)> {
+    let request = json!({"accountId": hex16(&ACCOUNT)});
+    let reply = home.state.enroll_join_request(&request)?;
+    Ok(reply["requestBlob"].as_str().unwrap().to_owned())
+}
+
+/// The answer of a computer whose person said yes.
+fn let_in(approver: &Home, request: &str) -> serde_json::Value {
+    let challenge = approver
+        .state
+        .enroll_challenge(&json!({"requestBlob": request}))
+        .unwrap();
+    let approved = approver
+        .state
+        .enroll_approve(&json!({"challengeId": challenge["challengeId"], "confirm": true}))
+        .unwrap();
+    json!({"challengeBlob": challenge["challengeBlob"], "approveBlob": approved["approveBlob"]})
+}
+
+fn recovery(home: &Household) -> serde_json::Value {
+    json!({
+        "accountId": hex16(&ACCOUNT),
+        "accountJwt": "fixture-account-jwt",
+        "workerUrl": home.cloud.url,
+        "derivedKey": b64url_encode(&[1; 32]),
+    })
+}
+
+/// A takes B off the list, and B hears about it.
+fn b_was_removed() -> Household {
+    let home = Household::new();
+    remember_something(&home.b);
+    home.a_removes(&home.b.signer());
+    home.b.state.check_membership();
+    assert_eq!(home.b.state.fell_out(), Some(FellOut::Removed));
+    home
+}
+
+fn b_lost_its_keys() -> Household {
+    let home = Household::new();
+    remember_something(&home.b);
+    home.b.file().lose_keys_for_test();
+    assert_eq!(
+        home.b.state.fell_out(),
+        Some(FellOut::KeysLost { alone: false })
+    );
+    home
+}
+
+/// A record that belongs to the enrollment.
+fn remember_something(home: &Home) {
+    let store = home.state.store.as_ref().unwrap();
+    store.save_backup_join_consent_cursor(3).unwrap();
+}
+
+fn remembers(home: &Home) -> bool {
+    let store = home.state.store.as_ref().unwrap();
+    store.backup_join_consent_cursor().unwrap() == 3
+}
+
+/// Everything that a refused attempt must leave as it was.
+struct Before {
+    state_file: Vec<u8>,
+    keys: Option<(u64, Vec<u8>)>,
+}
+
+impl Before {
+    fn of(home: &Home) -> Self {
+        Self {
+            state_file: home.state_file(),
+            keys: home.file().test_vault().item("keys"),
+        }
+    }
+
+    fn assert_unchanged(&self, home: &Home, what: &str) {
+        assert_eq!(home.state_file(), self.state_file, "{what}");
+        assert_eq!(home.file().test_vault().item("keys"), self.keys, "{what}");
+        assert!(!home.file().replacement_pending().unwrap(), "{what}");
+        assert!(remembers(home), "{what}");
+    }
+}
+
+fn assert_new_place(home: &Household, old: &keystore::Keystore, old_file: &[u8], what: &str) {
+    let b = &home.b;
+    b.file().forget_cached_keys();
+    let now = b.load();
+    assert_ne!(now.device_seed, old.device_seed, "{what}");
+    assert_ne!(now.device_pseudonym, old.device_pseudonym, "{what}");
+    assert_eq!(now.bmks, home.a.load().bmks, "{what}");
+    assert!(!b.file().replacement_pending().unwrap(), "{what}");
+    assert!(!remembers(b), "the old identity's records are gone: {what}");
+    let aside = b.directory.path().join("keystore.replaced.json");
+    assert_eq!(std::fs::read(aside).unwrap(), old_file, "{what}");
+    assert_eq!(b.state.fell_out(), None, "{what}");
+    b.state.reconcile_ceremony_vault().unwrap();
+    assert!(
+        b.file().test_vault().item("engram.ceremony").is_none(),
+        "{what}"
+    );
+    for secret in [&now.device_seed, &old.device_seed, &now.bmks[0].1] {
+        assert!(!b.holds(secret), "a key is in a file: {what}");
+    }
+    let roster = control::verify_chain(&home.chain()).unwrap();
+    assert_eq!(
+        roster.devices.get(&b.signer().verifying_key().to_bytes()),
+        Some(&now.device_pseudonym),
+        "{what}"
+    );
+}
+
+#[test]
+fn a_removed_computer_gets_a_new_place_and_no_other_key_changes() {
+    let _slot = kdf();
+    let home = b_was_removed();
+    home.b.state.refresh_health_cache();
+    let health = || home.b.state.health_report().1;
+    assert!(health().contains("This computer was removed from your backups."));
+    let (old, old_file) = (home.b.load(), home.b.state_file());
+    let staged = home.b.directory.path().join("staging").join("one");
+    std::fs::create_dir_all(&staged).unwrap();
+    let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+    assert_eq!(home.b.state_file(), old_file, "asking changes nothing");
+    let epochs = home.a.load().bmks.len();
+
+    let reply = home.b.state.enroll_join_complete(&blobs).unwrap();
+
+    assert_eq!(reply["enrolled"], true, "{reply}");
+    assert!(!health().contains("removed"), "{}", health());
+    assert_new_place(&home, &old, &old_file, "removed");
+    assert!(!staged.exists(), "a staged backup of the old identity");
+    assert_eq!(home.b.load().old_entry(), None, "it was off the list");
+    assert_eq!(home.a.load().bmks.len(), epochs);
+    home.b.state.check_membership();
+    assert_eq!(home.b.state.fell_out(), None);
+}
+
+#[test]
+fn a_listed_computer_with_its_keys_cannot_be_made_to_start_over() {
+    let _slot = kdf();
+    let home = Household::new();
+    remember_something(&home.b);
+    assert_eq!(home.b.state.fell_out(), None);
+    assert_eq!(ask(&home.b).unwrap_err().0, "already_enrolled");
+
+    // The cloud claims a removal that no other computer signed.
+    let before = Before::of(&home.b);
+    let device = home.b.load().device_pseudonym;
+    let claim = refusal_of_a_removed_computer();
+    home.b.state.membership.observe(device, Some(&claim));
+    let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+    let refused = home.b.state.enroll_join_complete(&blobs).unwrap_err();
+    assert_eq!(refused.0, HISTORY_MISMATCH);
+    before.assert_unchanged(&home.b, "still on the list");
+}
+
+#[test]
+fn a_history_that_does_not_continue_its_own_leaves_a_removed_computer_as_it_was() {
+    let _slot = kdf();
+    let home = b_was_removed();
+    let request = ask(&home.b).unwrap();
+    let blobs = let_in(&home.a, &request);
+
+    let mut forged = blobs.clone();
+    let mut answer: Vec<char> = blobs["approveBlob"].as_str().unwrap().chars().collect();
+    let middle = answer.len() / 2;
+    answer[middle] = if answer[middle] == 'A' { 'B' } else { 'A' };
+    forged["approveBlob"] = json!(answer.into_iter().collect::<String>());
+    let before = Before::of(&home.b);
+    home.b.state.enroll_join_complete(&forged).unwrap_err();
+    before.assert_unchanged(&home.b, "a forged answer");
+
+    // This computer knows an entry that the other one's history lacks.
+    let path = home.b.directory.path().join("keystore.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&home.b.state_file()).unwrap();
+    state["control_head"] = json!(vec![9; 32]);
+    std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    let before = Before::of(&home.b);
+    let refused = home.b.state.enroll_join_complete(&blobs).unwrap_err();
+    assert_eq!(refused.0, HISTORY_MISMATCH);
+    before.assert_unchanged(&home.b, "another history");
+}
+
+#[test]
+fn the_old_key_must_be_off_the_list_under_any_name() {
+    let _slot = kdf();
+    let home = b_was_removed();
+    let old = home.b.load();
+    let chain = home.chain();
+    let mut roster = control::verify_chain(&chain).unwrap();
+    let replaced = Replaced::if_removed(&old);
+    replaced.check(&chain, &roster).unwrap();
+    let key = home.b.signer().verifying_key().to_bytes();
+    roster.devices.insert(key, [0x44; 16]);
+    assert_eq!(
+        replaced.check(&chain, &roster).unwrap_err().0,
+        HISTORY_MISMATCH
+    );
+}
+
+#[test]
+fn a_locked_silent_or_starting_vault_has_lost_nothing() {
+    let _slot = kdf();
+    let home = Household::new();
+    remember_something(&home.b);
+    let before = Before::of(&home.b);
+    let chain = home.chain();
+    let (b, vault) = (&home.b, home.b.file().test_vault());
+    let nothing_happens = |what: &str, code: &str| {
+        b.file().forget_cached_keys();
+        assert_eq!(b.state.fell_out(), None, "{what}");
+        assert_eq!(ask(b).unwrap_err().0, code, "{what}");
+        assert_eq!(b.state.fell_out(), None, "{what}");
+        assert_eq!(home.chain(), chain, "{what}");
+    };
+
+    vault.state().refuse_all = Some(locked());
+    nothing_happens("locked", "keys_unavailable");
+    b.state.recover(&recovery(&home)).unwrap_err();
+    vault.state().refuse_all = None;
+    b.file().simulate_vault_outage();
+    nothing_happens("silent", "keys_unavailable");
+    b.file().end_vault_outage();
+    before.assert_unchanged(b, "after an outage");
+
+    // A vault that is just starting may list nothing for a moment.
+    let items = std::mem::take(&mut vault.state().items);
+    nothing_happens("the first empty answer", "keys_missing");
+    assert_eq!(b.state.recover(&recovery(&home)).unwrap_err().0, "busy");
+    assert_eq!(home.chain(), chain);
+    vault.state().items = items;
+    before.assert_unchanged(b, "after the start");
+    assert_eq!(b.load().device_pseudonym, pseudonym(&b.signer()));
+}
+
+#[test]
+fn a_computer_that_lost_its_keys_takes_its_old_entry_off_and_no_key_changes() {
+    let _slot = kdf();
+    let home = Household::new();
+    let (old, old_file) = (home.b.load(), home.b.state_file());
+    let old_key = home.b.signer().verifying_key().to_bytes();
+    home.b.file().lose_keys_for_test();
+    let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+
+    // The cloud can't take the removal now, so it stays noted.
+    home.cloud.state.lock().unwrap().refuse_append = true;
+    home.b.state.enroll_join_complete(&blobs).unwrap();
+    assert_new_place(&home, &old, &old_file, "lost");
+    assert_eq!(home.b.load().old_entry(), Some(old_key));
+    home.b.state.take_old_entry_off().unwrap_err();
+    assert_eq!(home.b.load().old_entry(), Some(old_key));
+
+    home.cloud.state.lock().unwrap().refuse_append = false;
+    home.b.state.take_old_entry_off().unwrap();
+    assert_eq!(home.b.load().old_entry(), None);
+    let chain = home.chain();
+    assert!(
+        matches!(chain.last().unwrap().body, RecordBody::RosterRevoke { revoked_pubkey, reason_class, .. }
+            if revoked_pubkey == old_key && reason_class == KEYS_STAY)
+    );
+    let roster = control::verify_chain(&chain).unwrap();
+    assert_eq!(roster.key_epoch, 0, "the keys stay");
+    assert_eq!(roster.devices.len(), 3);
+
+    // Nobody else has anything to finish.
+    assert!(enrollment::rotation::degraded_rotation_blocker(&chain, &[]).is_none());
+    home.a.state.check_membership();
+    assert!(!home.a.state.lacks_backup_keys());
+    let count = home.chain().len();
+    home.b.state.take_old_entry_off().unwrap();
+    assert_eq!(home.chain().len(), count, "once is enough");
+}
+
+#[test]
+fn taking_the_old_entry_off_leaves_the_reserved_places_of_the_history_alone() {
+    let _slot = kdf();
+    let home = Household::new();
+    let ks = home.b.load();
+    let target = home
+        .b
+        .state
+        .cloud_worker_target(&json!({}), &ks, Some(home.b.file()))
+        .unwrap();
+    let chain = home.chain();
+    let roster = control::verify_chain(&chain).unwrap();
+    let full = vec![chain[0].clone(); ORDINARY_CONTROL_LIMIT];
+    let key = home.c.verifying_key().to_bytes();
+    let refused = take_off_list(&target, &ks, &full, &roster, key).err();
+    assert_eq!(refused.unwrap().0, "control_chain_full");
+    assert_eq!(home.chain(), chain);
+}
+
+/// Stop B at `step` and look at what is there. Then start it again, first with
+/// a locked vault.
+fn crash_and_restart(home: &mut Household, step: CrashPoint, before: &Before, what: &str) {
+    let b = &home.b;
+    b.file().forget_cached_keys();
+    let noted = b.file().replacement_pending().unwrap();
+    match step {
+        CrashPoint::ReplacementKeys => before.assert_unchanged(b, what),
+        CrashPoint::ReplacementInstalled => assert!(!noted, "{what}"),
+        _ => {
+            assert!(noted, "{what}");
+            assert!(
+                b.file().load().unwrap().is_none(),
+                "neither the old enrollment nor the new one: {what}"
+            );
+        }
+    }
+    let locked_file = b.file().test_vault();
+    home.restart_b();
+    assert!(
+        !noted || !remembers(&home.b),
+        "records without an enrollment: {what}"
+    );
+    if noted {
+        locked_file.state().refuse_all = Some(locked());
+        home.b.state.resume_replacement().unwrap_err();
+        assert!(home.b.file().load().unwrap().is_none(), "{what}");
+        // Conversations don't wait for the vault.
+        door_admit(&home.b.state, CONVERSATION, 0, b"hello").unwrap();
+        locked_file.state().refuse_all = None;
+    }
+    assert_eq!(home.b.state.resume_replacement().unwrap(), noted, "{what}");
+    assert!(!home.b.state.resume_replacement().unwrap(), "{what}");
+    let written = home
+        .b
+        .state
+        .store
+        .as_ref()
+        .unwrap()
+        .session_stream_offsets(CONVERSATION)
+        .unwrap();
+    assert_eq!(
+        written.values().copied().collect::<Vec<_>>(),
+        if noted { vec![5] } else { vec![] },
+        "what was written meanwhile stays: {what}"
+    );
+}
+
+#[test]
+fn a_crash_after_any_step_of_a_join_ends_in_the_old_setup_or_in_the_new_one() {
+    let _slot = kdf();
+    for lost in [false, true] {
+        for step in STEPS {
+            let what = format!("lost: {lost}, {step:?}");
+            let mut home = Household::new();
+            remember_something(&home.b);
+            let old = home.b.load();
+            let old_key = home.b.signer().verifying_key().to_bytes();
+            if lost {
+                home.b.file().lose_keys_for_test();
+            } else {
+                home.a_removes(&home.b.signer());
+                home.b.state.check_membership();
+            }
+            let before = Before::of(&home.b);
+            let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+
+            crash_at(step);
+            home.b.state.enroll_join_complete(&blobs).unwrap_err();
+            crash_and_restart(&mut home, step, &before, &what);
+            if step == CrashPoint::ReplacementKeys {
+                home.b.state.enroll_join_complete(&blobs).unwrap();
+            }
+
+            assert_new_place(&home, &old, &before.state_file, &what);
+            home.b.state.take_old_entry_off().unwrap();
+            assert_eq!(home.b.load().old_entry(), None, "{what}");
+            let roster = control::verify_chain(&home.chain()).unwrap();
+            assert!(!roster.devices.contains_key(&old_key), "{what}");
+        }
+    }
+}
+
+#[test]
+fn the_recovery_key_replaces_lost_keys_and_survives_a_crash_after_any_step() {
+    let _slot = kdf();
+    let healthy = Household::new();
+    remember_something(&healthy.b);
+    let before = Before::of(&healthy.b);
+    assert_eq!(
+        healthy.b.state.recover(&recovery(&healthy)).unwrap_err().0,
+        "already_enrolled"
+    );
+    before.assert_unchanged(&healthy.b, "a computer that has its keys");
+
+    for step in std::iter::once(None).chain(STEPS.map(Some)) {
+        let what = format!("recovery, {step:?}");
+        let mut home = b_lost_its_keys();
+        let before = Before::of(&home.b);
+        let old_device: serde_json::Value = serde_json::from_slice(&before.state_file).unwrap();
+        if let Some(step) = step {
+            crash_at(step);
+            home.b.state.recover(&recovery(&home)).unwrap_err();
+            crash_and_restart(&mut home, step, &before, &what);
+        }
+        let reply = home.b.state.recover(&recovery(&home)).unwrap();
+        assert_eq!(reply["complete"], true, "{what}: {reply}");
+
+        home.b.file().forget_cached_keys();
+        let now = home.b.load();
+        assert_ne!(
+            json!(now.device_pseudonym),
+            old_device["device_pseudonym"],
+            "{what}"
+        );
+        assert_eq!(now.bmks, home.a.load().bmks, "{what}");
+        assert_eq!(now.old_entry(), None, "{what}");
+        assert!(!remembers(&home.b), "{what}");
+        assert!(!home.b.holds(&now.device_seed), "{what}");
+        let roster = control::verify_chain(&home.chain()).unwrap();
+        assert!(
+            !roster
+                .devices
+                .values()
+                .any(|device| json!(device) == old_device["device_pseudonym"]),
+            "{what}"
+        );
+        for other in [&home.a.signer(), &home.c] {
+            let key = other.verifying_key().to_bytes();
+            assert!(roster.devices.contains_key(&key), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_vault_that_was_emptied_again_gives_the_old_setup_back() {
+    let _slot = kdf();
+    let home = b_lost_its_keys();
+    let before = Before::of(&home.b);
+    let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+    crash_at(CrashPoint::ReplacementAside);
+    home.b.state.enroll_join_complete(&blobs).unwrap_err();
+    let file = home.b.file();
+    let items = std::mem::take(&mut file.test_vault().state().items);
+
+    // One empty answer may come from a vault that is just starting.
+    home.b.state.resume_replacement().unwrap_err();
+    file.test_vault().state().refuse_all = Some(locked());
+    file.backdate_missing_for_test();
+    home.b.state.resume_replacement().unwrap_err();
+    file.test_vault().state().refuse_all = None;
+    home.b.state.resume_replacement().unwrap_err();
+    assert!(file.replacement_pending().unwrap());
+    drop(items);
+
+    file.backdate_missing_for_test();
+    home.b.state.resume_replacement().unwrap();
+    assert!(!file.replacement_pending().unwrap());
+    assert_eq!(home.b.state_file(), before.state_file);
+    assert!(matches!(file.load(), Err(KeystoreError::KeysMissing)));
+    assert_eq!(
+        home.b.state.fell_out(),
+        Some(FellOut::KeysLost { alone: false })
+    );
+    ask(&home.b).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_replacement_goes_on_without_a_restart() {
+    let (cloud, b, old) = tokio::task::spawn_blocking(|| {
+        let _slot = kdf();
+        let home = b_was_removed();
+        let old = home.b.load().device_pseudonym;
+        let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+        (home, blobs, old)
+    })
+    .await
+    .map(|(home, blobs, old)| {
+        let Household { cloud, a, b, .. } = home;
+        ((cloud, a, blobs), b, old)
+    })
+    .unwrap();
+    let (_cloud, _a, blobs) = cloud;
+    let Home { directory, state } = b;
+    let state = std::sync::Arc::new(state);
+    let resume = tokio::spawn(replace::resume(std::sync::Arc::clone(&state)));
+    let interrupted = std::sync::Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        crash_at(CrashPoint::ReplacementNote);
+        interrupted.enroll_join_complete(&blobs).unwrap_err();
+    })
+    .await
+    .unwrap();
+    let new = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(ks) = state.keystore.as_ref().unwrap().load().unwrap() {
+                break ks.device_pseudonym;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("nobody finished the replacement");
+    assert_ne!(new, old);
+    resume.abort();
+    let _ = resume.await;
+    drop(directory);
+}

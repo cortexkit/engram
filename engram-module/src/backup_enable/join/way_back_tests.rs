@@ -1,0 +1,386 @@
+//! The setup page of a computer that fell out of the backup.
+
+use super::*;
+use crate::{
+    backup_enable::contract_samples::Route,
+    cloud::CloudError,
+    keystore::vault::VaultError,
+    test_support::{ceremony_test_state_at, desktop_management_bind_frame},
+};
+use std::collections::BTreeMap;
+
+const OVERVIEW: &str = "backup.overview";
+const DESK: &str = "11111111111111111111111111111111";
+
+/// A computer that is set up for cloud backup, together with another one.
+async fn enrolled() -> (tempfile::TempDir, Route) {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, mut state) = ceremony_test_state_at(directory.path().into());
+    state.keystore.as_mut().unwrap().machine =
+        Some("22222222222222222222222222222222".parse().unwrap());
+    crate::test_support::enroll_local_only(&state);
+    crate::test_support::mark_cloud_enrollment(&state);
+    list_other_computer(&state, true);
+    // Nobody listens there. The address only makes this a cloud backup.
+    state.settings.test_cloud_url("http://127.0.0.1:9");
+    state.refresh_health_cache();
+    let app = Route::new(state, desktop_management_bind_frame()).await;
+    // Nothing here asks the real Connected Devices.
+    app.state
+        .backup_setup
+        .transition(Setup::new(State::NeedsApproval));
+    assert!(app.state.backup_setup.start_computers_read());
+    app.state.backup_setup.transition(Setup::new(State::On));
+    (directory, app)
+}
+
+fn list_other_computer(state: &EngramState, listed: bool) {
+    let file = state.keystore.as_ref().unwrap();
+    let ks = file.load().unwrap().unwrap();
+    let own = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+        .verifying_key()
+        .to_bytes();
+    let mut devices = vec![(own, ks.device_pseudonym)];
+    if listed {
+        devices.push(([7; 32], [8; 16]));
+    }
+    file.advance_synced_root([0xCC; 32], ks.control_seq + 1, 0, devices)
+        .unwrap();
+}
+
+/// How the cloud answers the sign-in of this computer.
+fn cloud_says(state: &EngramState, removed: bool) {
+    let device = state.reporting_enrollment(false).unwrap().unwrap().state;
+    let refusal = CloudError::Rejected(403, r#"{"code":"device_not_enrolled"}"#.into());
+    state
+        .membership
+        .observe(device.device_pseudonym, removed.then_some(&refusal));
+}
+
+fn other_computers_answer(state: &EngramState) {
+    let computer = |id: &str, name: &str, state, last_seen_ms| Computer {
+        id: id.into(),
+        name: name.into(),
+        state,
+        last_seen_ms,
+    };
+    let study = "44444444444444444444444444444444";
+    state.backup_setup.finish_computers_read(Some(vec![
+        computer(DESK, "Home Desk", ComputerState::Ready, None),
+        computer(
+            "33333333333333333333333333333333",
+            "Work Desk",
+            ComputerState::Away,
+            Some(1_790_000_000_000),
+        ),
+        computer(study, "Study", ComputerState::Unavailable, None),
+    ]));
+}
+
+/// Leave this computer as a crash does while a new enrollment takes the place
+/// of the old one.
+fn note_a_replacement(data: &std::path::Path) {
+    std::fs::copy(
+        data.join("keystore.json"),
+        data.join("keystore.replacing.json"),
+    )
+    .unwrap();
+}
+
+async fn start_join(app: &mut Route, key: &str) -> Value {
+    // Other unit fixtures may briefly hold the process-wide ceremony lock.
+    let frame = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let frame = app.send(JOIN, json!({"requestKey":key})).await;
+            if frame["reply"]["message"] != "Recovery or enrollment is running on this computer" {
+                return frame;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("test ceremony lock did not become available");
+    app.state.backup_setup.stop();
+    frame
+}
+
+fn setup_of(frame: &Value) -> &Value {
+    &frame["reply"]["result"]["setup"]
+}
+
+/// Recorded replies, each with the moment when it comes.
+#[derive(Default)]
+struct Samples(BTreeMap<&'static str, Value>);
+
+impl Samples {
+    fn add(&mut self, name: &'static str, when: &str, mut frame: Value) {
+        frame["when"] = json!(when);
+        assert!(self.0.insert(name, frame).is_none(), "{name}");
+    }
+}
+
+/// Every state that the setup page draws for the way back.
+#[tokio::test]
+async fn backup_join_way_back_samples_match_management_frames() {
+    let mut samples = Samples::default();
+    let (_directory, mut app) = enrolled().await;
+    cloud_says(&app.state, true);
+    samples.add(
+        "overview_removed",
+        "The cloud refused this computer as removed. Which computers can help isn't known yet.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    app.state.backup_setup.finish_computers_read(Some(vec![]));
+    samples.add(
+        "overview_removed_no_computer",
+        "Removed, and none of the account's other computers is paired with this one.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    other_computers_answer(&app.state);
+    samples.add(
+        "overview_removed_computers",
+        "Removed, and the paired computers have answered. The button can be offered.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    samples.add(
+        "join_removed",
+        "The button was pressed on a removed computer.",
+        start_join(&mut app, "request").await,
+    );
+    let (_, _, mut attempt) = journal(&app.state).unwrap().unwrap();
+    assert_eq!(attempt.fell_out, Some(State::Removed));
+    app.state
+        .backup_setup
+        .transition(attempt.progress(Some(COMPUTER_AWAY)));
+    samples.add(
+        "overview_removed_computer_away",
+        "The button was pressed, and the other computer went off before it got the request.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    attempt.confirm_by_ms = Some(1_790_086_400_000);
+    app.state.backup_setup.transition(attempt.progress(None));
+    samples.add(
+        "overview_removed_waiting",
+        "The card is open on the other computer and on the phone.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    attempt.authorized = true;
+    app.state
+        .backup_setup
+        .transition(attempt.progress(Some(VAULT_UNAVAILABLE)));
+    samples.add(
+        "overview_removed_vault_unavailable",
+        "The person said yes, and this computer's vault is locked. It goes on by itself.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    for (reason, name, when) in [
+        (
+            "declined",
+            "overview_removed_declined",
+            "The person said no.",
+        ),
+        (
+            "timed_out",
+            "overview_removed_timed_out",
+            "Nobody answered the card in time.",
+        ),
+        (
+            "cancelled",
+            "overview_removed_cancelled",
+            "The attempt was cancelled on this computer.",
+        ),
+        (
+            "not_paired",
+            "overview_removed_not_paired",
+            "The other computer is no longer paired with this one.",
+        ),
+        (
+            "interrupted",
+            "overview_removed_interrupted",
+            "The other computer no longer knows the request.",
+        ),
+        (
+            "update_required",
+            "overview_removed_update_required",
+            "The other computer runs a version that can't let computers in.",
+        ),
+        (
+            "cloud_unavailable",
+            "overview_removed_cloud_unavailable",
+            "The other computer couldn't reach the cloud.",
+        ),
+        (
+            "vault_unavailable",
+            "overview_removed_vault_refused",
+            "This computer's vault couldn't name the account.",
+        ),
+        (
+            COMPUTERS_DISAGREE,
+            "overview_removed_computers_disagree",
+            "The other computer's signed history doesn't continue the one this computer knows, or still lists its old key. Nothing here was changed.",
+        ),
+        (
+            "internal",
+            "overview_removed_internal",
+            "Something else failed. The log says what.",
+        ),
+    ] {
+        let ended = attempt.setup(attempt.ended(needs_approval(reason), &app.state));
+        app.state.backup_setup.finished(ended);
+        samples.add(name, when, app.send(OVERVIEW, json!({})).await);
+    }
+
+    let (_directory, mut app) = enrolled().await;
+    app.state.keystore.as_ref().unwrap().lose_keys_for_test();
+    let _ = app.send(OVERVIEW, json!({})).await;
+    other_computers_answer(&app.state);
+    samples.add(
+        "overview_keys_lost",
+        "The vault has answered for a minute that it has no backup keys, and another computer can help.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    samples.add(
+        "join_keys_lost",
+        "The button was pressed on a computer that lost its keys.",
+        start_join(&mut app, "request").await,
+    );
+    samples.add(
+        "cancel_keys_lost",
+        "That attempt was cancelled. Every other end looks the same, with its own reason.",
+        app.send(calls::CANCEL, json!({"requestKey":"request"}))
+            .await,
+    );
+
+    let (_directory, mut app) = enrolled().await;
+    list_other_computer(&app.state, false);
+    app.state.keystore.as_ref().unwrap().lose_keys_for_test();
+    samples.add(
+        "overview_keys_lost_alone",
+        "The keys are lost, and the account lists no other computer. Only the recovery key helps.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+
+    let (directory, mut app) = enrolled().await;
+    note_a_replacement(directory.path());
+    samples.add(
+        "overview_replacing",
+        "The new keys are checked and wait for the vault, after a restart or after a recovery. There is nothing to press.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    crate::backup_join::record_samples("way-back.json", samples.0);
+}
+
+#[tokio::test]
+async fn backup_enable_way_back_samples_match_management_frames() {
+    let mut samples = Samples::default();
+    let args = json!({"requestKey":"example-setup","quotaBytes":50_000_000_000_u64});
+    let (_directory, mut app) = enrolled().await;
+    cloud_says(&app.state, true);
+    samples.add(
+        "enable_removed",
+        "An app asks a removed computer to turn backup on. The way back in is the join.",
+        app.send(calls::ENABLE, args.clone()).await,
+    );
+    let (_directory, mut app) = enrolled().await;
+    app.state.keystore.as_ref().unwrap().lose_keys_for_test();
+    samples.add(
+        "enable_keys_lost",
+        "The same on a computer that lost its keys.",
+        app.send(calls::ENABLE, args.clone()).await,
+    );
+    let (directory, mut app) = enrolled().await;
+    note_a_replacement(directory.path());
+    samples.add(
+        "enable_replacing",
+        "The computer is just getting its place in the backup back.",
+        app.send(calls::ENABLE, args).await,
+    );
+    crate::backup_enable::contract_samples::record("way-back.json", &samples.0);
+}
+
+#[tokio::test]
+async fn backup_join_offers_a_way_back_only_while_the_computer_is_out() {
+    let (_directory, mut app) = enrolled().await;
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview), &json!({"state":"on"}));
+    let refused = start_join(&mut app, "too-early").await;
+    assert_eq!(setup_of(&refused), &json!({"state":"on"}));
+    assert!(journal(&app.state).unwrap().is_none(), "nothing started");
+
+    // The page shows what the cloud says, and takes it back with the cloud.
+    cloud_says(&app.state, true);
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview)["state"], "removed");
+    assert_eq!(
+        overview["reply"]["result"]["sentence"],
+        "This computer was removed from your backups."
+    );
+    cloud_says(&app.state, false);
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview), &json!({"state":"on"}));
+}
+
+#[tokio::test]
+async fn backup_join_offers_nothing_for_a_locked_or_a_starting_vault() {
+    let (_directory, mut app) = enrolled().await;
+    let file = app.state.keystore.clone().unwrap();
+    let vault = file.test_vault();
+    vault.state().refuse_all = Some(VaultError::Unavailable("vault_locked".into()));
+    file.forget_cached_keys();
+    let locked = app.send(OVERVIEW, json!({})).await;
+    vault.state().refuse_all = None;
+    vault.state().items.clear();
+    file.backdate_missing_for_test();
+    // The first time that the vault lists nothing.
+    let _ = file.retry_keys();
+    file.forget_cached_keys();
+    let _ = file.load();
+    let starting = app.send(OVERVIEW, json!({})).await;
+    for (what, overview) in [("locked", locked), ("starting", starting)] {
+        let reply = &overview["reply"]["result"];
+        assert_eq!(reply["state"], "failing", "{what}: {reply}");
+        assert!(reply.get("setup").is_none(), "{what}: {reply}");
+        assert_eq!(
+            reply["sentence"], "The backup keys are unavailable from the vault.",
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn backup_join_that_ends_without_success_goes_back_to_where_it_came_from() {
+    let (_directory, mut app) = enrolled().await;
+    cloud_says(&app.state, true);
+    let _ = app.send(OVERVIEW, json!({})).await;
+    other_computers_answer(&app.state);
+    let started = start_join(&mut app, "request").await;
+    assert_eq!(setup_of(&started)["state"], "setting_up", "{started}");
+    let cancelled = app
+        .send(calls::CANCEL, json!({"requestKey":"request"}))
+        .await;
+    let expected = json!({"state":"removed", "reason":"cancelled", "requestKey":"request"});
+    assert_eq!(setup_of(&cancelled), &expected);
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview), &expected);
+}
+
+/// While the new keys wait for the vault, the computer has no enrollment. It
+/// must not look like one that never had backup.
+#[tokio::test]
+async fn backup_join_and_enable_wait_for_a_replacement_that_has_begun() {
+    let (directory, mut app) = enrolled().await;
+    note_a_replacement(directory.path());
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(
+        setup_of(&overview),
+        &json!({"state":"setting_up", "reason":"vault_unavailable"})
+    );
+    let args = json!({"requestKey":"example-setup","quotaBytes":50_000_000_000_u64});
+    for (method, params) in [
+        (calls::ENABLE, args),
+        (JOIN, json!({"requestKey":"request","computer":DESK})),
+    ] {
+        let refused = app.send(method, params).await;
+        assert_eq!(refused["reply"]["code"], "busy", "{method}: {refused}");
+    }
+}

@@ -17,6 +17,7 @@ mod recover;
 mod recovery_move;
 mod recovery_renewal;
 mod removed;
+mod replace;
 mod revoke_journal;
 mod revoke_recovery_key;
 mod rotation;

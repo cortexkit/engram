@@ -106,7 +106,8 @@ async fn stream(
                 crate::enrollment::membership::look(state);
                 (None, None)
             },
-            _ = setup_reads.tick(), if previous.as_ref().is_some_and(|(account, _)| account.is_none()) => {
+            _ = setup_reads.tick(), if previous.as_ref().is_some_and(|(account, _)| account.is_none())
+                || state.backup_setup.offers_way_back() => {
                 jobs::blocking(state, crate::backup_enable::observe).await?;
                 continue;
             },

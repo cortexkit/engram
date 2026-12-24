@@ -34,6 +34,8 @@ pub(crate) fn lock() -> CeremonyGuard {
 pub(crate) enum CeremonyKey {
     Requester([u8; 32]),
     Responder([u8; 32]),
+    /// The keys of an enrollment that is replacing this computer's own.
+    Replacement,
 }
 
 pub(crate) struct RequesterSecrets {
@@ -44,6 +46,8 @@ pub(crate) struct RequesterSecrets {
 enum Secret {
     Requester(RequesterSecrets),
     Responder(Zeroizing<[u8; 32]>),
+    /// An encoded keys item.
+    Replacement(Zeroizing<Vec<u8>>),
 }
 
 type Entries = BTreeMap<CeremonyKey, Secret>;
@@ -92,6 +96,20 @@ impl Ceremonies<'_> {
             Some(Secret::Responder(secret)) => Ok(secret),
             _ => Err(missing()),
         }
+    }
+
+    pub(super) fn replacement(&self) -> Option<&[u8]> {
+        match self.entries.get(&CeremonyKey::Replacement) {
+            Some(Secret::Replacement(keys)) => Some(keys),
+            _ => None,
+        }
+    }
+
+    pub(super) fn insert_replacement(
+        &mut self,
+        keys: Zeroizing<Vec<u8>>,
+    ) -> Result<(), KeystoreError> {
+        self.insert(CeremonyKey::Replacement, Secret::Replacement(keys))
     }
 
     pub(crate) fn insert_requester(
@@ -164,13 +182,20 @@ fn malformed() -> KeystoreError {
 
 // Format v1: header, then tag || 32-byte ceremony id || 32 or 64 secret bytes.
 // Tag 1 is the requester's seed and DH secret; 2 is the responder's DH secret.
+// Tag 3 has no id: a little-endian u32 length and an encoded keys item follow.
 fn encode(entries: &Entries) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(FORMAT.len() + 97 * entries.len()));
+    let size = |secret: &Secret| match secret {
+        Secret::Replacement(keys) => 5 + keys.len(),
+        _ => 97,
+    };
+    let capacity = FORMAT.len() + entries.values().map(size).sum::<usize>();
+    let mut out = Zeroizing::new(Vec::with_capacity(capacity));
     out.extend_from_slice(FORMAT);
     for (key, secret) in entries {
         let (tag, id) = match key {
-            CeremonyKey::Requester(id) => (1, id),
-            CeremonyKey::Responder(id) => (2, id),
+            CeremonyKey::Requester(id) => (1, id.as_slice()),
+            CeremonyKey::Responder(id) => (2, id.as_slice()),
+            CeremonyKey::Replacement => (3, [].as_slice()),
         };
         out.push(tag);
         out.extend_from_slice(id);
@@ -180,6 +205,10 @@ fn encode(entries: &Entries) -> Zeroizing<Vec<u8>> {
                 out.extend_from_slice(request.ephemeral_secret.as_slice());
             }
             Secret::Responder(dh) => out.extend_from_slice(dh.as_slice()),
+            Secret::Replacement(keys) => {
+                out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                out.extend_from_slice(keys);
+            }
         }
     }
     out
@@ -189,6 +218,18 @@ fn decode(bytes: &[u8]) -> Result<Entries, KeystoreError> {
     let mut rest = bytes.strip_prefix(FORMAT).ok_or_else(malformed)?;
     let mut entries = Entries::new();
     while let Some((&tag, tail)) = rest.split_first() {
+        if tag == 3 {
+            let (length, tail) = tail.split_first_chunk::<4>().ok_or_else(malformed)?;
+            let (keys, next) = tail
+                .split_at_checked(u32::from_le_bytes(*length) as usize)
+                .ok_or_else(malformed)?;
+            let keys = Secret::Replacement(Zeroizing::new(keys.to_vec()));
+            if entries.insert(CeremonyKey::Replacement, keys).is_some() {
+                return Err(malformed());
+            }
+            rest = next;
+            continue;
+        }
         let (id, tail) = tail.split_first_chunk::<32>().ok_or_else(malformed)?;
         let (secret, tail) = tail.split_first_chunk::<32>().ok_or_else(malformed)?;
         let (key, value, next) = match tag {

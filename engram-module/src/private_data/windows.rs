@@ -65,7 +65,13 @@ pub(super) fn repair(data: &Path, scratch_roots: &[std::path::PathBuf]) -> Repai
             }
         }
     }
-    repair_entry(&data.join("keystore.json"), Kind::File, &mut repair);
+    for name in [
+        "keystore.json",
+        "keystore.replacing.json",
+        "keystore.replaced.json",
+    ] {
+        repair_entry(&data.join(name), Kind::File, &mut repair);
+    }
     repair_entry(&data.join("records"), Kind::Tree, &mut repair);
     repair_entry(&data.join("session-read-cache"), Kind::Tree, &mut repair);
     for root in scratch_roots {

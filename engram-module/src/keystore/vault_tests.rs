@@ -396,7 +396,8 @@ fn vault_failures_degrade_health_without_losing_readable_enrollment() {
         ),
         (
             "keys_missing",
-            "The vault has no backup keys. Recover this computer or add it again from another computer that already backs up.",
+            // A vault that says so for the first time may just be starting.
+            "The backup keys are unavailable from the vault.",
         ),
     ] {
         let kf = KeystoreFile::new(&tempdir());

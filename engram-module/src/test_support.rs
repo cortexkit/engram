@@ -2399,6 +2399,7 @@ pub(crate) fn ceremony_test_state_at(
             backup_join_incoming: Default::default(),
             membership: Default::default(),
             key_refresh: Default::default(),
+            replacement: Default::default(),
             capture_failure_gate: Default::default(),
             in_flight_ops: Default::default(),
             session_lane: Default::default(),

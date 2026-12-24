@@ -12,7 +12,7 @@ mod vault;
 mod contract_samples;
 
 pub(crate) use calls::{
-    handle, observe, overview_setup, setup_scope, start_recovery, CANCEL, ENABLE,
+    handle, observe, off_setup, overview_setup, setup_scope, start_recovery, CANCEL, ENABLE,
 };
 pub(crate) use coordinator::Setup;
 pub(crate) use coordinator::SetupCoordinator;

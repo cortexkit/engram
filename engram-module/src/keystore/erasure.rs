@@ -105,6 +105,7 @@ impl CeremonyGuard {
         }
         let _mutation = mutation_guard();
         unlink(&file.path)?;
+        unlink(&file.replaced_path())?;
         file.sync_parent()?;
         crash_point(CrashPoint::RemoveFile)?;
         unlink(&file.erasure_path())?;

@@ -16,7 +16,13 @@ pub(super) struct VaultRetry {
 struct Observation {
     failure: Option<KeyFailure>,
     retry: Option<(Duration, Instant)>,
+    /// The first and the last time in a row that the vault said it has no keys.
+    missing: Option<(Instant, Instant)>,
 }
+
+/// How long the vault has to keep saying that it has no keys before they count
+/// as lost. A vault that is just starting could say so by mistake.
+const LOST_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) enum KeyFailure {
@@ -53,12 +59,18 @@ impl KeyFailure {
         format!("{code}: {detail}")
     }
 
-    pub(crate) fn sentence(&self) -> &'static str {
-        match self {
-            Self::Unavailable(_) => "The backup keys are unavailable from the vault.",
-            Self::Conflict(_) => "The vault's backup keys do not match the keystore.",
-            Self::Missing => {
-                "The vault has no backup keys. Recover this computer or add it again from another computer that already backs up."
+    /// What to tell a person. `lost` says whether the keys count as lost, and
+    /// then whether the account lists no other computer.
+    pub(crate) fn sentence(&self, lost: Option<bool>) -> &'static str {
+        match (self, lost) {
+            (Self::Conflict(_), _) => "The vault's backup keys do not match the keystore.",
+            (Self::Missing, Some(false)) => "This computer lost its backup keys.",
+            (Self::Missing, Some(true)) => {
+                "This computer lost its backup keys. You need your recovery key."
+            }
+            // A vault that says so for the first time may just be starting.
+            (Self::Unavailable(_) | Self::Missing, _) => {
+                "The backup keys are unavailable from the vault."
             }
         }
     }
@@ -73,6 +85,21 @@ impl VaultRetry {
 
     pub(super) fn failure(&self) -> Option<KeyFailure> {
         self.observation().failure.clone()
+    }
+
+    /// Whether the vault, and nothing else, has said for a while that it has no
+    /// keys. One other answer in between, or none, starts over.
+    pub(super) fn lost(&self) -> bool {
+        self.observation()
+            .missing
+            .is_some_and(|(first, last)| last.duration_since(first) >= LOST_AFTER)
+    }
+
+    #[cfg(test)]
+    pub(super) fn backdate_missing(&self) {
+        if let Some((first, _)) = self.observation().missing.as_mut() {
+            *first -= LOST_AFTER;
+        }
     }
 
     pub(super) fn cooling_down(&self) -> Option<KeystoreError> {
@@ -92,6 +119,10 @@ impl VaultRetry {
     pub(super) fn record(&self, error: Option<&KeystoreError>) {
         let mut observation = self.observation();
         observation.failure = error.and_then(KeyFailure::from_error);
+        observation.missing = matches!(observation.failure, Some(KeyFailure::Missing)).then(|| {
+            let now = Instant::now();
+            (observation.missing.map_or(now, |(first, _)| first), now)
+        });
         observation.retry = if matches!(observation.failure, Some(KeyFailure::Unavailable(_))) {
             let delay = observation
                 .retry
@@ -131,6 +162,27 @@ impl VaultRetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_count_as_lost_only_if_the_vault_keeps_saying_so() {
+        let retry = VaultRetry::default();
+        let missing = Some(&KeystoreError::KeysMissing);
+        let locked = KeystoreError::KeysUnavailable("locked".into());
+        retry.record(missing);
+        assert!(!retry.lost(), "one answer may come from a starting vault");
+        retry.record(missing);
+        assert!(!retry.lost());
+        retry.backdate_missing();
+        retry.record(missing);
+        assert!(retry.lost());
+        for other in [None, Some(&locked)] {
+            retry.record(other);
+            assert!(!retry.lost());
+            retry.record(missing);
+            assert!(!retry.lost(), "it starts over");
+            retry.backdate_missing();
+        }
+    }
 
     #[test]
     fn unavailable_attempts_back_off_until_a_terminal_result_or_success() {

@@ -763,7 +763,9 @@ route and no implemented server reconstruction from R2 mirrors. See
   signed records, not the derived key, to reconcile a lost reply. Restore is
   blocked while the rekey is pending. If another computer rotates keys during
   recovery, recovery stops with `recovery_epoch_advanced`; add this computer
-  through normal enrollment instead. The vault caller then uses `restore.run`
+  through normal enrollment instead. On a computer that is enrolled in the same
+  account it goes on only if the vault lost the keys, and then replaces the
+  enrollment as below. The vault caller then uses `restore.run`
   with `privateTarget: true` and selected vault entries. Engram pins the empty,
   daemon-owned 0700 target directory by descriptor and verifies the files before
   reporting success.
@@ -814,6 +816,20 @@ route and no implemented server reconstruction from R2 mirrors. See
   continues its own, and every BMK against its commitment. Then it adds the
   missing BMKs to the vault and changes nothing else. Neither side stores
   anything about the request; the one-time key stays in memory.
+- **A computer that fell out.** A device that the account no longer lists, or
+  whose vault lost the keys, gets a new device key and joins like a new computer
+  (`enrollment/replace.rs`, `keystore/replacement.rs`). The cloud's word that a
+  device was removed only offers this. The old enrollment is replaced only if the
+  approver's chain continues the device's own and no longer lists its key, or if
+  the vault itself has answered for a minute that it has no keys. The new state is
+  written as `keystore.replacing.json` while its keys wait in the vault's ceremony
+  item. That file is the note: from then on the device counts as not enrolled,
+  the store forgets the old account's rows, the keys go into the vault, the old
+  state moves to `keystore.replaced.json`, and the note becomes `keystore.json`.
+  Every start goes on from the note. After lost keys the new device signs the
+  removal of its old roster entry itself. The reason in that record says that the
+  backup keys stay as they are, so no other computer rotates them. The new state
+  file remembers the old entry until it is off the roster.
 - **Unenroll.** After its purge check, the daemon writes an erasure marker,
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys

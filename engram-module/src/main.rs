@@ -444,6 +444,7 @@ where
         backup_join_incoming: Default::default(),
         membership: Default::default(),
         key_refresh: Default::default(),
+        replacement: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
@@ -464,6 +465,14 @@ where
         consecutive_stale_dedup_self_heals: Default::default(),
         readiness_refusal: Default::default(),
     });
+    // Before anything reads the records of an enrollment that is being replaced.
+    if let Err((code, detail)) = state.clear_replaced_records() {
+        tracing::error!(
+            code = %code,
+            detail = %detail,
+            "could not clear the records of this computer's earlier place in the backup"
+        );
+    }
     backup_wipe::settle_adopted_wipe(&state);
     if let Some(store) = &state.store {
         store
@@ -515,6 +524,7 @@ where
     let mut background_tasks = vec![
         backup_enable::start_recovery(&state),
         tokio::spawn(Arc::clone(&state).retry_vault()),
+        tokio::spawn(enrollment::replace::resume(Arc::clone(&state))),
         tokio::spawn(hub_cut_jobs::run(Arc::clone(&state), data_dir)),
         tokio::spawn(archive::import::expiry_loop(Arc::clone(&state))),
         tokio::spawn(cloud::object_read_metrics::log_hourly()),

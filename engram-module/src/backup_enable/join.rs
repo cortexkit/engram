@@ -12,6 +12,7 @@ use crate::{
         ports::{ListedComputer, LiveModules, Modules},
         REQUEST, STATUS,
     },
+    enrollment::key_refresh::HISTORY_MISMATCH,
     EngramState,
 };
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -26,7 +27,10 @@ const FAST_MS: u64 = 120_000;
 
 // What a join that is setting up can wait for.
 const COMPUTER_AWAY: &str = "computer_away";
-const VAULT_UNAVAILABLE: &str = "vault_unavailable";
+pub(super) const VAULT_UNAVAILABLE: &str = "vault_unavailable";
+
+/// The signed history that came with the new keys contradicts this computer's.
+const COMPUTERS_DISAGREE: &str = "computers_disagree";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +71,12 @@ struct Attempt {
     authorized: bool,
     #[serde(default)]
     collecting_keys: bool,
+    /// Set if this computer was in the backup before: how it got out, and the
+    /// ID it had. If the attempt fails, the page goes back to that.
+    #[serde(default)]
+    fell_out: Option<State>,
+    #[serde(default)]
+    old_id: Option<String>,
 }
 
 impl Attempt {
@@ -98,6 +108,15 @@ impl Attempt {
             setup.reason = waiting_on;
         }
         self.setup(setup)
+    }
+
+    /// Where the page goes back to if the attempt ends for `reason`.
+    fn ended(&self, mut setup: Setup, state: &EngramState) -> Setup {
+        if let Some(home) = self.fell_out.filter(|_| setup.state != State::On) {
+            setup.state = home;
+            setup.alone = calls::way_back(state).is_some_and(|now| now.alone);
+        }
+        setup
     }
 
     fn expired(&self) -> bool {
@@ -199,6 +218,10 @@ fn start_locked(
     if let Some(answer) = binding.replay(&scope)? {
         return answer;
     }
+    if !state.backup_setup.joining() {
+        // Learn here, too, how this computer got out of the backup.
+        let _ = calls::overview_setup(state);
+    }
     let current = state.backup_setup.snapshot();
     if binding.pending(&scope)?.is_some()
         && state.backup_setup.joining()
@@ -213,8 +236,11 @@ fn start_locked(
             current,
         ));
     }
-    match calls::enrollment(state)? {
-        calls::Mode::Cloud => return Ok(calls::reply(Setup::new(State::On))),
+    let mode = calls::enrollment(state)?;
+    let way_back = calls::way_back(state);
+    match mode {
+        calls::Mode::Cloud if way_back.is_none() => return Ok(calls::reply(Setup::new(State::On))),
+        calls::Mode::Cloud => (),
         calls::Mode::Local => {
             return Err(Refusal::new(
                 "local_only_enrollment",
@@ -223,7 +249,10 @@ fn start_locked(
         }
         calls::Mode::Off => (),
     }
-    if !(current.state == State::NeedsApproval || current.state == State::Off && named.is_some()) {
+    if !(current.state == State::NeedsApproval
+        || current.state.is_way_back()
+        || current.state == State::Off && named.is_some())
+    {
         let code = if named.is_none() && current.state == State::Off && !current.checking {
             "computer_away"
         } else {
@@ -253,7 +282,7 @@ fn start_locked(
     let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
         Refusal::new("busy", "Recovery or enrollment is running on this computer")
     })?;
-    if calls::enrollment(state)? != calls::Mode::Off {
+    if calls::enrollment(state)? != mode {
         return Err(Refusal::new(
             "busy",
             "Enrollment changed while backup join was starting",
@@ -291,6 +320,8 @@ fn start_locked(
         confirm_by_ms: None,
         authorized: false,
         collecting_keys: false,
+        fell_out: way_back.map(|setup| setup.state),
+        old_id: calls::enrolled_id(state),
     };
     binding.record_pending(
         &scope,
@@ -329,7 +360,7 @@ pub(super) fn resume(state: &Arc<EngramState>) -> bool {
         Ok(Some((_, _, attempt))) if begin(state, &attempt, true).is_ok() => true,
         Ok(None) => false,
         _ => {
-            state.backup_setup.finished(needs_approval("internal"));
+            state.backup_setup.finished(stopped(state, "internal"));
             true
         }
     }
@@ -446,6 +477,17 @@ fn needs_approval(reason: &'static str) -> Setup {
     }
 }
 
+/// The end of an attempt whose own record can't be read.
+fn stopped(state: &EngramState, reason: &'static str) -> Setup {
+    calls::way_back(state).map_or_else(
+        || needs_approval(reason),
+        |setup| Setup {
+            reason: Some(reason),
+            ..setup
+        },
+    )
+}
+
 fn terminal(reply: &Value) -> Option<Setup> {
     match reply["state"].as_str()? {
         "not_found" => Some(needs_approval("interrupted")),
@@ -523,7 +565,7 @@ async fn run(state: Arc<EngramState>, token: CancellationToken) {
         let (scope, mut pending, mut attempt) = match journal(&state) {
             Ok(Some(value)) => value,
             Ok(None) => {
-                state.backup_setup.finished(needs_approval("internal"));
+                state.backup_setup.finished(stopped(&state, "internal"));
                 return;
             }
             Err(_) => {
@@ -567,6 +609,16 @@ async fn step(
     attempt: &mut Attempt,
 ) -> Result<Option<Setup>, Refusal> {
     let state = poll.state;
+    if attempt.authorized {
+        // The new keys may still have to replace the old ones.
+        let resumed = jobs::blocking(state, |state| state.resume_replacement()).await?;
+        if let Err((code, _)) = resumed {
+            state
+                .backup_setup
+                .transition(attempt.progress(waiting_on_vault(&code)));
+            return Ok(None);
+        }
+    }
     if attempt.authorized
         && scope
             .store
@@ -575,13 +627,17 @@ async fn step(
             .is_none()
     {
         let read = jobs::blocking(state, |state| {
-            state
-                .enrollment_checked()
-                .map(|keys| keys.map(|keys| keys.account_id))
+            state.enrollment_checked().map(|keys| {
+                keys.map(|keys| (keys.account_id, crate::hex16(&keys.device_pseudonym)))
+            })
         })
         .await?;
-        let account = match read {
-            Ok(account) => account,
+        let installed = match read {
+            Ok(installed) => installed,
+            // The vault was emptied again before it had the new keys.
+            Err((code, _)) if code == "keys_missing" && calls::way_back(state).is_some() => {
+                return Ok(Some(needs_approval("interrupted")))
+            }
             Err((code, _)) => {
                 state
                     .backup_setup
@@ -589,7 +645,10 @@ async fn step(
                 return Ok(None);
             }
         };
-        return Ok(Some(if account.is_some() && account == attempt.account {
+        let joined = installed.is_some_and(|(account, id)| {
+            Some(account) == attempt.account && Some(id) != attempt.old_id
+        });
+        return Ok(Some(if joined {
             Setup::new(State::On)
         } else {
             needs_approval("internal")
@@ -655,6 +714,13 @@ async fn step(
                 .await?;
             match token {
                 Ok(token) => {
+                    if attempt.fell_out.is_some()
+                        && calls::enrolled_account(state) != Some(token.account_id)
+                    {
+                        // Signed in to another account than the one whose
+                        // backups this computer had.
+                        return Ok(Some(needs_approval("internal")));
+                    }
                     attempt.account = Some(token.account_id);
                     advance(scope, pending, attempt)?;
                 }
@@ -678,16 +744,20 @@ async fn step(
             .account
             .expect("account was obtained before making the request");
         let request = jobs::blocking(state, move |state| {
+            if calls::enrollment(state).ok() == Some(calls::Mode::Cloud)
+                && state.fell_out().is_none()
+            {
+                // After a restart, only the cloud knows about the removal.
+                state.check_membership();
+            }
             state.enroll_join_request(&json!({"accountId": crate::hex16(&account)}))
         })
         .await?;
         let wire = match request {
             Ok(wire) => wire,
             Err((code, _))
-                if matches!(
-                    code.as_str(),
-                    "already_enrolled" | "invalid_request" | "enrollment_pending"
-                ) =>
+                if matches!(code.as_str(), "invalid_request" | "enrollment_pending")
+                    || code == "already_enrolled" && attempt.fell_out.is_none() =>
             {
                 return Ok(Some(needs_approval("internal")));
             }
@@ -818,6 +888,9 @@ async fn install_keys(
             }
             Ok(Some(Setup::new(State::On)))
         }
+        // The history in the answer doesn't continue the one that this computer
+        // knows, or still has it on the list. Nothing here has changed.
+        Err((code, _)) if code == HISTORY_MISMATCH => Ok(Some(needs_approval(COMPUTERS_DISAGREE))),
         Err((code, _))
             if matches!(
                 code.as_str(),
@@ -890,6 +963,7 @@ async fn finish(
             jobs::blocking(state, move |state| state.cancel_join_ceremony(account)).await??;
         }
         setup.first_computer = state.backup_setup.snapshot().first_computer;
+        setup = attempt.ended(setup, state);
     }
     let setup = attempt.setup(setup);
     let answer: Answer = Ok(calls::reply(setup.clone()));
@@ -959,3 +1033,5 @@ pub(super) async fn cancel(state: &Arc<EngramState>, key: Option<&str>) -> Answe
 mod samples;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod way_back_tests;

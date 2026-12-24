@@ -445,6 +445,148 @@ fn a_computer_that_stayed_gets_the_changed_keys_by_itself_on_the_real_local_work
     });
 }
 
+/// The person of `a` removes `b`, and `b` finds out with its next backup.
+async fn remove(a: &mut Computer, b: &mut Computer) {
+    let removed = a
+        .call(
+            "engram.revoke",
+            json!({"devicePseudonym": hex(&b.pseudonym()), "confirm": true}),
+        )
+        .await;
+    assert_eq!(removed["rotation"], "landed", "{removed}");
+    b.refused("backup.run", json!({})).await;
+}
+
+#[test]
+fn a_removed_computer_gets_back_with_the_button_on_the_real_local_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    with_family(|[mut a, mut b, _c], _| async move {
+        join(&mut b, &mut a, "laptop").await;
+        let second = b.write_and_back_up("Laptop, second").await;
+        let old = b.pseudonym();
+        let old_state = b.keystore();
+        remove(&mut a, &mut b).await;
+        let shown = b
+            .overview_until(|view| view["setup"]["computers"][0]["state"] == "ready")
+            .await;
+        assert_eq!(shown["state"], "failing");
+        assert_eq!(
+            shown["sentence"],
+            "This computer was removed from your backups."
+        );
+        assert_eq!(shown["setup"]["state"], "removed");
+        assert_eq!(shown["setup"]["computers"][0]["name"], "Desk");
+        let restore = json!({
+            "device": hex(&old), "generation": second["generation"], "confirm": true,
+            "targetRoot": b.daemon.temp_dir.join("refused"),
+        });
+        assert_eq!(
+            b.refused("restore.run", restore).await["code"],
+            "not_in_backup"
+        );
+
+        // A no leaves everything as it was.
+        a.cards.lock().unwrap().asker = Some((b.id.into(), b.name.into()));
+        let press = json!({"requestKey":"declined", "computer":A});
+        assert_eq!(
+            b.app("engram.backup_join", press).await.0,
+            FrameType::Response
+        );
+        b.overview_until(|view| view["setup"]["state"] == "waiting_for_person")
+            .await;
+        a.cards.lock().unwrap().answer("deny");
+        let declined = b
+            .overview_until(|view| view["setup"]["reason"] == "declined")
+            .await;
+        assert_eq!(declined["setup"]["state"], "removed");
+        assert_eq!(b.keystore(), old_state);
+        assert_eq!(b.epochs(), [0]);
+
+        join(&mut b, &mut a, "back").await;
+        let new = b.pseudonym();
+        assert_ne!(new, old);
+        assert_eq!(b.epochs(), [0, 1], "the keys that changed with the removal");
+        let next = b.write_and_back_up("Laptop, back again").await;
+        assert_eq!(next["published"], true, "{next}");
+        let next = next["generation"].as_u64().unwrap();
+        assert_eq!(next, 2, "a new series, whose first backup came by itself");
+        assert_eq!(b.restored_notes(new, next).await, "Laptop, back again");
+        let before = second["generation"].as_u64().unwrap();
+        assert_eq!(b.restored_notes(old, before).await, "Laptop, second");
+        assert_eq!(a.restored_notes(new, next).await, "Laptop, back again");
+
+        // The setup page of a restarted computer has nothing left to offer.
+        b.restart().await;
+        let shown = b.overview_until(|view| view["state"] == "up_to_date").await;
+        assert_eq!(shown["setup"], json!({"state":"on"}));
+        assert_eq!(b.pseudonym(), new);
+    });
+}
+
+#[test]
+fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    with_family(|[mut a, mut b, _c], _| async move {
+        join(&mut b, &mut a, "laptop").await;
+        b.write_and_back_up("Laptop, second").await;
+        let old = b.pseudonym();
+
+        // A vault that is locked says nothing about the keys.
+        let locked = support::stub_vault::Scripted::Response(
+            serde_json::to_vec(
+                &json!({"result":{"error":{"class":"transient","code":"vault_locked"}}}),
+            )
+            .unwrap(),
+        );
+        b.daemon.vault.state().script = Some(locked);
+        b.restart().await;
+        let shown = b
+            .overview_until(|view| view["code"] == "keys_unavailable")
+            .await;
+        assert!(shown.get("setup").is_none(), "{shown}");
+        b.daemon.vault.state().items.clear();
+        b.daemon.vault.state().script = None;
+
+        // An empty vault has to say so for a minute.
+        let shown = b
+            .overview_until(|view| view["setup"]["state"] == "keys_lost")
+            .await;
+        assert_eq!(shown["sentence"], "This computer lost its backup keys.");
+        assert!(shown["setup"].get("alone").is_none(), "{shown}");
+        assert_eq!(b.pseudonym(), old, "nothing has changed yet");
+
+        join(&mut b, &mut a, "back").await;
+        let new = b.pseudonym();
+        assert_ne!(new, old);
+        assert_eq!(b.epochs(), [0]);
+        let deadline = Instant::now() + WAIT;
+        while !b.keystore()["replaced_device_key"].is_null() {
+            assert!(Instant::now() < deadline, "the old entry stays on the list");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(b.restored_notes(old, 2).await, "Laptop, second");
+
+        // Desk sees one computer less and has nothing to finish.
+        let backup = a.write_and_back_up("Desk, after that").await;
+        assert_eq!(backup["published"], true, "{backup}");
+        assert_eq!(a.epochs(), [0], "the keys stay");
+        let listed: Vec<_> = a.keystore()["roster_devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|device| device[1].clone())
+            .collect();
+        assert!(listed.contains(&json!(new)), "{listed:?}");
+        assert!(!listed.contains(&json!(old)), "{listed:?}");
+        let shown = a.overview_until(|view| view["state"] == "up_to_date").await;
+        assert_eq!(shown["setup"], json!({"state":"on"}));
+    });
+}
+
 pub(super) fn decode_hex(value: &Value) -> [u8; 32] {
     engram_core::wire_hex::decode(value.as_str().unwrap()).unwrap()
 }

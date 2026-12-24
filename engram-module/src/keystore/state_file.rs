@@ -200,6 +200,11 @@ impl RecoveryRenewalState {
 }
 
 impl UnknownFields {
+    /// Remove a field if it still has this value. Returns whether it had.
+    pub(super) fn remove_if(&mut self, name: &str, value: &serde_json::Value) -> bool {
+        self.0.get(name) == Some(value) && self.0.remove(name).is_some()
+    }
+
     pub(super) fn verified_recovery_copy(&self) -> Option<VerifiedRecoveryCopy> {
         VerifiedRecoveryCopy::read(&self.0)
     }

@@ -201,6 +201,8 @@ pub(crate) struct StoreRefreshFailure {
 pub(crate) struct HealthSnapshot {
     pub(crate) account_id: Option<[u8; 16]>,
     pub(crate) device: Option<[u8; 16]>,
+    /// The account lists no other computer than this one.
+    pub(crate) only_computer: bool,
     pub(crate) backup_pause: Option<engram_store::BackupPause>,
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
@@ -1583,9 +1585,15 @@ impl EngramState {
             detail = format!("{REMOVED_COMPUTER_SENTENCE} {detail}");
             summary_reasons.insert(0, REMOVED_COMPUTER_SENTENCE.into());
         }
+        let keys_lost = self
+            .keystore
+            .as_ref()
+            .is_some_and(keystore::KeystoreFile::keys_lost)
+            .then_some(snap.only_computer);
         if let Some(failure) = &key_failure {
-            detail = format!("{} {detail}", failure.sentence());
-            summary_reasons.insert(0, failure.sentence().into());
+            let sentence = failure.sentence(keys_lost);
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
         }
         if let Some(reason) = &config_error {
             detail = format!("Settings are invalid: {reason}. {detail}");
@@ -1668,7 +1676,7 @@ impl EngramState {
         } else if keystore_unreadable {
             Some(("keystore_unreadable", detail.as_str()))
         } else if let Some(failure) = &key_failure {
-            Some((failure.code(), failure.sentence()))
+            Some((failure.code(), failure.sentence(keys_lost)))
         } else if removed {
             Some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE))
         } else if snap.keys_out_of_date {
@@ -2388,6 +2396,13 @@ impl EngramState {
             device: enrollment
                 .as_ref()
                 .map(|enrolled| enrolled.state.device_pseudonym),
+            only_computer: enrollment.as_ref().is_some_and(|enrolled| {
+                enrolled
+                    .state
+                    .roster_devices
+                    .iter()
+                    .all(|(_, device)| *device == enrolled.state.device_pseudonym)
+            }),
             backup_pause: enrollment.as_ref().and_then(|enrolled| {
                 self.store
                     .as_ref()?

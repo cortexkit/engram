@@ -211,22 +211,7 @@ impl EngramState {
             .restore_recovery_refusal()
             .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
         if matches!(self.reporting_enrollment(false), Ok(None)) {
-            // "behind" would be wrong here: no backup is due while it is off.
-            let mut setup = self.backup_setup.off_snapshot();
-            if recovery_problem.is_some() {
-                // Nothing asks about the account until the restore is repaired.
-                setup = setup.without_check();
-            }
-            let mut reply = match recovery_problem {
-                Some(problem) => OverviewInputs {
-                    health_problem: Some(problem),
-                    ..OverviewInputs::default()
-                }
-                .render(),
-                None => json!({"state": "off", "sentence": "Backup is off on this computer."}),
-            };
-            reply["setup"] = json!(setup);
-            return Ok((None, reply));
+            return Ok((None, self.overview_without_enrollment(recovery_problem)));
         }
         let ks = match (self.enrollment_checked(), &recovery_problem) {
             (Ok(Some(ks)), _) => ks,
@@ -237,22 +222,27 @@ impl EngramState {
                 };
                 return Ok((None, reply.render()));
             }
-            (Ok(None), None) => return Err(super::not_enrolled()),
+            // A new enrollment started to take the place of the old one just now.
+            (Ok(None), None) => return Ok((None, self.overview_without_enrollment(None))),
             (Err((code, _)), None) => {
+                use crate::enrollment::replace::FellOut;
+                let lost = match self.fell_out() {
+                    Some(FellOut::KeysLost { alone }) => Some(alone),
+                    _ => None,
+                };
                 let sentence = self
                     .keystore
                     .as_ref()
                     .and_then(crate::keystore::KeystoreFile::key_failure)
                     .filter(|failure| failure.code() == code)
                     .map_or("The backup keystore could not be read.", |failure| {
-                        failure.sentence()
+                        failure.sentence(lost)
                     });
-                return Ok((
-                    None,
-                    json!({
-                        "state": "failing", "code": code, "sentence": sentence
-                    }),
-                ));
+                let mut reply = json!({"state": "failing", "code": code, "sentence": sentence});
+                if lost.is_some() {
+                    reply["setup"] = json!(crate::backup_enable::overview_setup(self));
+                }
+                return Ok((None, reply));
             }
         };
         let now_ms = now_ms();
@@ -308,6 +298,25 @@ impl EngramState {
             }
         }
         Ok((Some(ks.account_id), reply))
+    }
+
+    fn overview_without_enrollment(&self, recovery_problem: Option<Value>) -> Value {
+        // "behind" would be wrong here: no backup is due while it is off.
+        let mut setup = crate::backup_enable::off_setup(self);
+        if recovery_problem.is_some() {
+            // Nothing asks about the account until the restore is repaired.
+            setup = setup.without_check();
+        }
+        let mut reply = match recovery_problem {
+            Some(problem) => OverviewInputs {
+                health_problem: Some(problem),
+                ..OverviewInputs::default()
+            }
+            .render(),
+            None => json!({"state": "off", "sentence": "Backup is off on this computer."}),
+        };
+        reply["setup"] = json!(setup);
+        reply
     }
 
     pub(super) fn refresh_overview_watch_usage(&self) {

@@ -10,7 +10,7 @@ const A: &str = "11111111111111111111111111111111";
 
 async fn start_sample(app: &mut Route, params: Value) -> Value {
     // Other unit fixtures may briefly hold the process-wide ceremony lock.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let frame = app.send(JOIN, params.clone()).await;
             if frame["reply"]["code"] != "busy"

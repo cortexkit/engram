@@ -9,6 +9,7 @@ pub(crate) mod membership;
 pub(crate) mod recovery_move;
 pub(crate) mod recovery_renewal;
 pub(crate) mod recovery_seal;
+pub(crate) mod replace;
 
 pub(crate) const CALLER_ENROLLMENT_ALLOWED: bool = cfg!(any(test, debug_assertions));
 pub(crate) mod rotation;
@@ -469,7 +470,16 @@ impl EngramState {
         } else {
             ceremony::open(self, &guard, store, kf, params)?
         };
-        if self.enrollment_checked()?.is_some() {
+        // A computer that fell out asks like a new one. Nothing here changes
+        // until the answer proves that its place is gone.
+        let asked_before = store
+            .pending_enrollment()
+            .map_err(store_error)?
+            .is_some_and(|row| {
+                Some(row.account_id) == params["accountId"].as_str().and_then(hex_to_16)
+            });
+        let may_ask = app_join && (asked_before || self.fell_out().is_some());
+        if !may_ask && self.enrollment_checked()?.is_some() {
             return Err((
                 "already_enrolled".into(),
                 "this device already holds an enrollment".into(),
@@ -978,9 +988,9 @@ impl EngramState {
         } else {
             ceremony::open(self, &guard, store, kf, params)?
         };
-        let installed = self.enrollment_checked()?;
+        let (installed, lost) = self.installed_or_lost(app_join)?;
         let Some(pending) = store.pending_enrollment().map_err(store_error)? else {
-            return Err(if installed.is_some() {
+            return Err(if installed.is_some() || lost.is_some() {
                 already_enrolled()
             } else {
                 (
@@ -992,18 +1002,24 @@ impl EngramState {
         if installed
             .as_ref()
             .is_some_and(|ks| ks.account_id != pending.account_id)
+            || lost
+                .as_ref()
+                .is_some_and(|old| old.account_id() != pending.account_id)
         {
             return Err(already_enrolled());
         }
         let secrets = ceremonies
             .requester(pending.request_digest)
             .map_err(ceremony_failure)?;
-        if installed
-            .as_ref()
-            .is_some_and(|ks| ks.device_seed != *secrets.device_seed)
-        {
-            return Err(already_enrolled());
-        }
+        let (installed, replaced) = match installed {
+            Some(ks) if ks.device_seed != *secrets.device_seed => {
+                if !app_join {
+                    return Err(already_enrolled());
+                }
+                (None, Some(replace::Replaced::if_removed(&ks)))
+            }
+            installed => (installed, lost),
+        };
         let request = engram_core::enrollment::EnrollmentRequest::decode(&pending.request_blob)
             .map_err(|e| ("enrollment_invalid".into(), format!("pending request: {e}")))?;
         if engram_core::enrollment::EnrollmentRequest::digest(&pending.request_blob)
@@ -1098,6 +1114,9 @@ impl EngramState {
                 "enrollment_rejected".into(),
                 "the transferred control chain does not contain this device".into(),
             ))?;
+        if let Some(old) = &replaced {
+            old.check(&transferred_chain, &transferred_roster)?;
+        }
         engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
             (
                 "roots_invalid".into(),
@@ -1252,20 +1271,37 @@ impl EngramState {
         // A superseded reset cannot finish even if key installation is
         // interrupted. Clear it before the new device can become operational.
         lifecycle::retire_superseded_recovery_for_join(store, &cloud_chain, &cloud_roster)?;
-        ceremony::promote_request(
-            kf,
-            store,
-            &mut ceremonies,
-            &ks,
-            &transfer.last_data_root,
-            pending.request_digest,
-        )?;
+        if let Some(old) = &replaced {
+            // The cloud's history may have grown since the answer was sealed.
+            old.check(&cloud_chain, &cloud_roster)?;
+            if let Some(key) = old.entry(&cloud_roster) {
+                ks.note_old_entry(key);
+            }
+            self.replace_enrollment(&guard, &mut ceremonies, &ks)?;
+            // Not among the steps that survive a crash: like after a recovery,
+            // the set fills again by itself.
+            store
+                .resume_enrollment_roots(&transfer.last_data_root)
+                .map_err(store_error)?;
+        } else {
+            ceremony::promote_request(
+                kf,
+                store,
+                &mut ceremonies,
+                &ks,
+                &transfer.last_data_root,
+                pending.request_digest,
+            )?;
+        }
         kf.remember_roster_additions(&cloud_chain, &cloud_roster);
         // The promoted enrollment no longer needs the ceremony lock. A name
         // upload is optional and must not hold up another ceremony.
         drop(ceremonies);
         drop(guard);
         device_name::publish(&target, kf, &ks);
+        if replaced.is_some() {
+            self.after_replacement();
+        }
         Ok(completed(device_pseudonym))
     }
 }

@@ -101,6 +101,7 @@ pub(super) fn open_shared<'a>(
     params: &Value,
 ) -> Result<Ceremonies<'a>, Refusal> {
     kf.require_no_erasure().map_err(ceremony_failure)?;
+    kf.require_no_replacement().map_err(ceremony_failure)?;
     if state.backup_setup.busy() {
         kf.require_no_backup_setup()?;
     }
@@ -231,6 +232,8 @@ pub(super) fn remove_orphans(
                 pending.as_ref().is_some_and(|row| row.request_digest == id)
             }
             CeremonyKey::Responder(id) => store.has_approval_ceremony(id).map_err(store_error)?,
+            // No ceremony opens while a replacement needs its keys.
+            CeremonyKey::Replacement => false,
         };
         if !referred {
             orphaned.push(key);
@@ -254,7 +257,9 @@ impl EngramState {
     pub(crate) fn reconcile_ceremony_vault(&self) -> Result<(), Refusal> {
         if let (Some(store), Some(kf)) = (&self.store, &self.keystore) {
             let guard = ceremony::lock();
-            if !kf.erasure_pending().map_err(ceremony_failure)? {
+            if !kf.erasure_pending().map_err(ceremony_failure)?
+                && !kf.replacement_pending().map_err(ceremony_failure)?
+            {
                 open(self, &guard, store, kf, &json!({}))?;
                 if let Ok(Some(enrollment)) = kf.reporting_enrollment(false) {
                     if super::recovery_seal::uses_vault_key(&enrollment.state.wrapper_wire) {

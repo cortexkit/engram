@@ -326,18 +326,7 @@ async fn backup_enable_samples_match_management_frames() {
             .await,
     );
 
-    let output = serde_json::to_string_pretty(
-        &json!({"contract":"engram-backup-enable-v1","replies":replies}),
-    )
-    .unwrap()
-        + "\n";
-    let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("contract-samples/engram-backup-enable-v1/replies.json");
-    if std::env::var_os("UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES").is_some() {
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, output.as_bytes()).unwrap();
-    }
-    assert_eq!(std::fs::read_to_string(dest).unwrap(), output);
+    record("replies.json", &replies);
 
     app.state.backup_setup.stop();
     drop(local);
@@ -345,4 +334,21 @@ async fn backup_enable_samples_match_management_frames() {
     drop(app);
     let _ = std::fs::remove_dir_all(local_path);
     let _ = std::fs::remove_dir_all(path);
+}
+
+/// Compare the replies with the recorded ones, or record them.
+pub(super) fn record(file: &str, replies: &BTreeMap<&str, Value>) {
+    let output = serde_json::to_string_pretty(
+        &json!({"contract":"engram-backup-enable-v1","replies":replies}),
+    )
+    .unwrap()
+        + "\n";
+    let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("contract-samples/engram-backup-enable-v1")
+        .join(file);
+    if std::env::var_os("UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES").is_some() {
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, output.as_bytes()).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(dest).unwrap(), output);
 }

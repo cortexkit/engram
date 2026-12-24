@@ -1,0 +1,319 @@
+//! A computer that fell out of the backup gets a new place in it.
+//!
+//! It fell out if the account no longer lists it, or if its vault lost the
+//! backup keys. It then joins like a new computer, or recovers with the
+//! recovery key, and the new enrollment takes the place of the old one. The
+//! old one has to stay unless the account's signed history proves the removal,
+//! or the vault itself says that the keys are gone: the cloud's word alone
+//! only offers the way back.
+
+use super::*;
+use crate::keystore::ceremony::{Ceremonies, CeremonyGuard};
+use crate::keystore::{KeystoreError, KeystoreFile, PersistedState};
+use engram_core::control::{record_hash, ControlRecord, RosterState};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type Refusal = (String, String);
+
+/// Why this computer needs a new place in the backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FellOut {
+    Removed,
+    KeysLost {
+        /// The account lists no other computer that could let this one in.
+        alone: bool,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct Replacement {
+    /// Whether the records of the enrollment that is being replaced are gone. A
+    /// restart clears them again, which does no harm.
+    records_cleared: AtomicBool,
+    /// A replacement stopped halfway, for example because the vault was locked.
+    unfinished: tokio::sync::Notify,
+}
+
+/// The enrollment that a new one may replace.
+pub(super) struct Replaced {
+    state: PersistedState,
+    /// The device key, unless it is lost. The history has to show that this key
+    /// was taken off the list: a computer that is on it and has its keys can't
+    /// be made to start over.
+    key: Option<[u8; 32]>,
+}
+
+impl Replaced {
+    /// An enrollment that may be replaced only if the account's history shows
+    /// that it was taken off the list.
+    pub(super) fn if_removed(ks: &keystore::Keystore) -> Self {
+        Self {
+            state: ks.persisted(),
+            key: Some(
+                ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+                    .verifying_key()
+                    .to_bytes(),
+            ),
+        }
+    }
+
+    pub(super) fn account_id(&self) -> [u8; 16] {
+        self.state.account_id
+    }
+
+    /// Check that `chain`, a verified history of the account, continues the one
+    /// this computer knows. If this computer was removed, the history has to
+    /// show that, too.
+    pub(super) fn check(
+        &self,
+        chain: &[ControlRecord],
+        roster: &RosterState,
+    ) -> Result<(), Refusal> {
+        let hashes: Vec<_> = chain.iter().map(record_hash).collect();
+        let continues =
+            check_persisted_root(&hashes, self.state.control_seq, self.state.control_head).is_ok()
+                && roster.account_id == self.state.account_id
+                && roster.keyset_id == self.state.keyset_id;
+        let still_listed = self
+            .key
+            .is_some_and(|key| roster.devices.contains_key(&key) || self.entry(roster).is_some());
+        if continues && !still_listed {
+            return Ok(());
+        }
+        Err((
+            key_refresh::HISTORY_MISMATCH.into(),
+            "The two computers know different histories of this backup account.".into(),
+        ))
+    }
+
+    /// The device key under which the account still lists the old enrollment.
+    pub(super) fn entry(&self, roster: &RosterState) -> Option<[u8; 32]> {
+        roster
+            .devices
+            .iter()
+            .find(|(_, device)| **device == self.state.device_pseudonym)
+            .map(|(key, _)| *key)
+    }
+}
+
+/// Delete the staged backups and the cached session history, which only the
+/// enrollment that made them can use.
+pub(super) fn remove_local_copies(kf: &KeystoreFile) -> Result<(), Refusal> {
+    fn failed(what: &str, error: impl std::fmt::Display) -> Refusal {
+        (
+            "local_cleanup_failed".into(),
+            format!("removing {what}: {error}"),
+        )
+    }
+    let staging_root = kf.data_dir().join("staging");
+    if staging_root.exists() {
+        std::fs::remove_dir_all(&staging_root)
+            .map_err(|error| failed("staged backup data", error))?;
+    }
+    session::read_cache::remove_all(&session_door::read_cache_dir(&kf.data_dir()))
+        .map_err(|error| failed("the session read cache", error))
+}
+
+impl EngramState {
+    /// Whether to offer the way back.
+    pub(crate) fn fell_out(&self) -> Option<FellOut> {
+        let kf = self.keystore.as_ref()?;
+        let state = kf.reporting_enrollment(false).ok()??.state;
+        if state.cloud_purged || !(state.cloud_account || state.cloud_quota_bytes.is_some()) {
+            return None;
+        }
+        if self.membership.is_removed(state.device_pseudonym) {
+            return Some(FellOut::Removed);
+        }
+        kf.keys_lost().then(|| FellOut::KeysLost {
+            alone: state
+                .roster_devices
+                .iter()
+                .all(|(_, device)| *device == state.device_pseudonym),
+        })
+    }
+
+    /// The enrollment here, or the state of one whose keys are gone. That is
+    /// what the vault answers to this call, not an earlier observation.
+    pub(super) fn installed_or_lost(
+        &self,
+        may_replace: bool,
+    ) -> Result<(Option<keystore::Keystore>, Option<Replaced>), Refusal> {
+        let Some(kf) = self.keystore.as_ref() else {
+            return Ok((None, None));
+        };
+        match kf.load() {
+            Ok(installed) => Ok((installed, None)),
+            Err(KeystoreError::KeysMissing) if may_replace && kf.keys_lost() => {
+                let recorded = kf.reporting_enrollment(false).map_err(ceremony_failure)?;
+                let lost = recorded.map(|report| Replaced {
+                    state: report.state,
+                    key: None,
+                });
+                Ok((None, lost))
+            }
+            Err(error) => Err(crate::state::enrollment_load_failure(error)),
+        }
+    }
+
+    /// Put `ks` in the place of the enrollment here. After an error, either the
+    /// old enrollment is untouched, or the replacement is noted and
+    /// `resume` finishes it.
+    pub(super) fn replace_enrollment(
+        &self,
+        guard: &CeremonyGuard,
+        ceremonies: &mut Ceremonies<'_>,
+        ks: &keystore::Keystore,
+    ) -> Result<(), Refusal> {
+        let replaced = self.replace_enrollment_inner(guard, ceremonies, ks);
+        if replaced.is_err() {
+            self.replacement.unfinished.notify_one();
+        }
+        replaced
+    }
+
+    fn replace_enrollment_inner(
+        &self,
+        guard: &CeremonyGuard,
+        ceremonies: &mut Ceremonies<'_>,
+        ks: &keystore::Keystore,
+    ) -> Result<(), Refusal> {
+        let (store, kf) = self.store_and_keystore()?;
+        let _run = RunGuard::acquire_over_upload(self, RunKind::Backup)?;
+        let setup_scope = crate::backup_enable::setup_scope(kf);
+        ceremonies.hold_replacement(ks).map_err(ceremony_failure)?;
+        let mut begun = Ok(());
+        self.with_session_clear(store, || {
+            begun = guard.begin_replacement(kf, ks, || {
+                store
+                    .clear_for_replacement(setup_scope)
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                self.replacement
+                    .records_cleared
+                    .store(true, Ordering::Release);
+                Ok(())
+            });
+            Ok(())
+        })?;
+        begun.map_err(ceremony_failure)?;
+        remove_local_copies(kf)?;
+        let installed = guard
+            .finish_replacement(kf, ceremonies)
+            .map_err(ceremony_failure)?;
+        self.replacement
+            .records_cleared
+            .store(false, Ordering::Release);
+        if !installed {
+            return Err(crate::state::enrollment_load_failure(
+                KeystoreError::KeysMissing,
+            ));
+        }
+        tracing::info!("this computer has a new place in the backup");
+        Ok(())
+    }
+
+    /// What a replacement still needs once the locks for it are released.
+    pub(super) fn after_replacement(&self) {
+        // Tried again by the daily check if it doesn't work now.
+        let _ = self.take_old_entry_off();
+        // Health still names the old identity, and with it the reason why this
+        // computer was out.
+        self.refresh_health_cache();
+        SESSION_WRITER_WAKE.notify_one();
+    }
+
+    /// Finish a replacement that a crash or a locked vault interrupted.
+    /// `Ok(false)` if there is none.
+    pub(crate) fn resume_replacement(&self) -> Result<bool, Refusal> {
+        let guard = ceremony_lock();
+        let Ok((_, kf)) = self.store_and_keystore() else {
+            return Ok(false);
+        };
+        if !kf.replacement_pending().map_err(ceremony_failure)? {
+            return Ok(false);
+        }
+        let _run = RunGuard::acquire(self, RunKind::Backup)?;
+        self.clear_replaced_records()?;
+        remove_local_copies(kf)?;
+        let mut ceremonies = guard.open(kf).map_err(|error| {
+            kf.vault_did_not_answer();
+            ceremony_failure(error)
+        })?;
+        let installed = guard
+            .finish_replacement(kf, &mut ceremonies)
+            .map_err(ceremony_failure)?;
+        self.replacement
+            .records_cleared
+            .store(false, Ordering::Release);
+        drop(ceremonies);
+        drop(guard);
+        if installed {
+            tracing::info!("this computer has a new place in the backup, after an interruption");
+        } else {
+            tracing::warn!(
+                "the vault was emptied while this computer got a new place in the backup; it has \
+                to start over"
+            );
+        }
+        self.after_replacement();
+        Ok(true)
+    }
+
+    /// Without the old enrollment, nothing may see its records either: a
+    /// conversation would count as held for an account that isn't set up.
+    pub(crate) fn clear_replaced_records(&self) -> Result<(), Refusal> {
+        let (store, kf) = self.store_and_keystore()?;
+        if !kf.replacement_pending().map_err(ceremony_failure)?
+            || self.replacement.records_cleared.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let setup_scope = crate::backup_enable::setup_scope(kf);
+        self.with_session_clear(store, || store.clear_for_replacement(setup_scope))?;
+        self.replacement
+            .records_cleared
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn store_and_keystore(&self) -> Result<(&engram_store::EngramStore, &KeystoreFile), Refusal> {
+        self.store
+            .as_ref()
+            .zip(self.keystore.as_ref())
+            .ok_or_else(|| ("no_storage".into(), "no managed storage".into()))
+    }
+}
+
+/// Finish every replacement that was interrupted, as soon as the vault allows
+/// it.
+pub(crate) async fn resume(state: std::sync::Arc<EngramState>) {
+    loop {
+        let task = std::sync::Arc::clone(&state);
+        let resumed = tokio::task::spawn_blocking(move || task.resume_replacement()).await;
+        match resumed {
+            Ok(Ok(_)) => {
+                state.replacement.unfinished.notified().await;
+                continue;
+            }
+            Ok(Err((code, detail))) => {
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        code = %code,
+                        detail = %detail,
+                        "could not finish giving this computer its new place in the backup; \
+                        trying again"
+                    );
+                }
+            }
+            Err(join) => {
+                tracing::error!(
+                    error = %join,
+                    "giving this computer its new place in the backup stopped unexpectedly"
+                );
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}

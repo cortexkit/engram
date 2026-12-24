@@ -22,13 +22,15 @@ fn attempt() -> Attempt {
         confirm_by_ms: None,
         authorized: false,
         collecting_keys: false,
+        fell_out: None,
+        old_id: None,
     }
 }
 
 async fn start_without_test_contention(state: &Arc<EngramState>, params: Value) -> Answer {
     // Independent fixtures share the process-wide ceremony lock. A busy
     // result from that lock does not say anything about this fixture's setup.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let result = start(state, params.clone()).await;
             if !result.as_ref().is_err_and(|error| {

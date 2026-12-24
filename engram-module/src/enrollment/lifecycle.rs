@@ -503,26 +503,10 @@ impl EngramState {
         plan.recheck(approved)?;
         let marker = plan.marker();
         self.with_session_clear(store, || store.clear_for_unenroll())?;
-        let staging_root = kf.data_dir().join("staging");
-        if staging_root.exists() {
-            std::fs::remove_dir_all(&staging_root).map_err(|error| {
-                (
-                    "local_cleanup_failed".into(),
-                    format!("removing staged backup data: {error}"),
-                )
-            })?;
-        }
         // Deleted after the store transaction commits: a crash in between
         // leaves at most orphaned ciphertext that no row refers to, never a
         // store that still names an account whose cache is gone.
-        session::read_cache::remove_all(&session_door::read_cache_dir(&kf.data_dir())).map_err(
-            |error| {
-                (
-                    "local_cleanup_failed".into(),
-                    format!("removing the session read cache: {error}"),
-                )
-            },
-        )?;
+        super::replace::remove_local_copies(kf)?;
         // The marker's directory barrier also persists the staging and cache
         // removals, so a retry has only the remaining erasure steps to finish.
         ceremony_guard
@@ -670,6 +654,7 @@ impl EngramState {
         let enrollment = kf
             .reporting_enrollment(false)
             .map_err(crate::keystore::ceremony_failure)?;
+        kf.require_no_replacement().map_err(ceremony_failure)?;
         let existing = enrollment.as_ref().map(|report| &report.state);
         if self.backup_setup.busy() {
             kf.require_no_backup_setup()?;
@@ -677,6 +662,22 @@ impl EngramState {
         if existing.is_some_and(|state| state.account_id != account_id || !state.cloud_account) {
             return Err(already_enrolled());
         }
+        // An enrollment whose keys the vault has lost is worth nothing any
+        // more. The recovered one takes its place. A vault that is locked or
+        // doesn't answer has lost nothing.
+        let replaced = match existing.map(|_| kf.load()) {
+            Some(Err(keystore::KeystoreError::KeysMissing)) => {
+                if !kf.keys_lost() {
+                    return Err((
+                        "busy".into(),
+                        "The Credential Vault may still be starting. Try again in a minute.".into(),
+                    ));
+                }
+                self.installed_or_lost(true)?.1
+            }
+            _ => None,
+        };
+        let existing = existing.filter(|_| replaced.is_none());
 
         let pending_confirmation = store.pending_recovery_confirm().map_err(store_error)?;
         if pending_confirmation.as_ref().is_some_and(|pending| {
@@ -725,6 +726,9 @@ impl EngramState {
                 "the recovery history belongs to another account".into(),
             ));
         }
+        if let Some(old) = &replaced {
+            old.check(&chain, &roster)?;
+        }
         let can_retire = existing.is_none() && pending_rekey.is_none();
         let displaced = pending_reset
             .as_ref()
@@ -768,7 +772,10 @@ impl EngramState {
         )
         .map_err(recovery_open_refusal)?;
         drop(input);
-        let existing_keystore = kf.load().map_err(crate::keystore::ceremony_failure)?;
+        let existing_keystore = match kf.load() {
+            Err(keystore::KeystoreError::KeysMissing) if replaced.is_some() => None,
+            loaded => loaded.map_err(crate::keystore::ceremony_failure)?,
+        };
         if let Some(operational_pubkey) = completed_key {
             let ks = existing_keystore
                 .filter(|ks| {
@@ -945,7 +952,7 @@ impl EngramState {
         if let Some(id) = recovery_key_of(&wrapper_wire) {
             unknown.record_recovery_renewal(keystore::RecoveryRenewalState::matched(id));
         }
-        let bootstrap = keystore::Keystore {
+        let mut bootstrap = keystore::Keystore {
             unknown: unknown.into_inner(),
             account_id,
             keyset_id: recovered.roster_after.keyset_id,
@@ -986,6 +993,13 @@ impl EngramState {
             }
             record_opened_copy(kf, &existing, &bootstrap.wrapper_wire)?;
             existing
+        } else if let Some(old) = &replaced {
+            if let Some(key) = old.entry(&recovered.roster_after) {
+                bootstrap.note_old_entry(key);
+            }
+            let mut ceremonies = ceremony_guard.open(kf).map_err(ceremony_failure)?;
+            self.replace_enrollment(&ceremony_guard, &mut ceremonies, &bootstrap)?;
+            bootstrap
         } else {
             kf.store_recovered(&bootstrap)
                 .map_err(crate::keystore::ceremony_failure)?;
@@ -1013,11 +1027,16 @@ impl EngramState {
             &recovered.bmks,
         );
         let current = kf.load().ok().flatten();
+        // Also after a crash: then the enrollment was replaced before this call.
+        let current_old_entry = current.as_ref().is_some_and(|ks| ks.old_entry().is_some());
         drop(ceremony_guard);
         if let Some(current) = current {
             if target.ensure_worker_token(&current).is_ok() {
                 super::device_name::publish(&target, kf, &current);
             }
+        }
+        if replaced.is_some() || current_old_entry {
+            self.after_replacement();
         }
         Ok(reply)
     }

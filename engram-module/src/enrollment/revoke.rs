@@ -5,12 +5,13 @@ use engram_core::control::{self, ControlRecord, RecordBody, RosterState};
 use engram_core::enrollment::EnrollmentRequest;
 use engram_store::{EngramStore, RevokeJournal};
 
-const ORDINARY_CONTROL_LIMIT: usize = 4_088;
+pub(super) const ORDINARY_CONTROL_LIMIT: usize = 4_088;
 
-/// The reason in the signed removal of a computer that was added to the list
-/// but never received the account's keys. Such a removal needs no key change.
-/// A caller of `engram.revoke` can't choose this reason.
-pub(super) const NEVER_RECEIVED_KEYS: u8 = u8::MAX;
+/// The reason in a signed removal that needs no key change, because it takes
+/// the keys from nobody: the entry's computer never received them, or it has
+/// another entry on the list by now. A caller of `engram.revoke` can't choose
+/// this reason.
+pub(super) const KEYS_STAY: u8 = u8::MAX;
 
 type Refusal = (String, String);
 
@@ -98,7 +99,7 @@ pub(super) fn prepare_revoke(
     let reason_class = params["reasonClass"]
         .as_u64()
         .unwrap_or(1)
-        .min(u64::from(NEVER_RECEIVED_KEYS - 1)) as u8;
+        .min(u64::from(KEYS_STAY - 1)) as u8;
     let wire = revoke_wire(roster, &signer, revoked_pubkey, reason_class);
     let decline_rotation = params["declineRotation"].as_bool() == Some(true);
     let derivation_seed = if decline_rotation {
@@ -415,27 +416,7 @@ impl EngramState {
             });
             // Another computer may have let it join after all.
             if added_here {
-                if chain.len() >= ORDINARY_CONTROL_LIMIT {
-                    return Err((
-                        "control_chain_full".into(),
-                        "the control chain has no ordinary append slots left".into(),
-                    ));
-                }
-                let error = target
-                    .control_append(
-                        ks.account_id,
-                        &signer,
-                        roster.head,
-                        revoke_wire(&roster, &signer, added, NEVER_RECEIVED_KEYS),
-                    )
-                    .err();
-                (_, roster) = read_revoke_chain(&target, &ks)?;
-                if roster.devices.contains_key(&added) {
-                    return Err(error.map(cloud_route_error).unwrap_or((
-                        "revoke_not_committed".into(),
-                        "the history does not contain the removal".into(),
-                    )));
-                }
+                roster = take_off_list(&target, &ks, &chain, &roster, added)?;
             }
         } else if store
             .enrollment_intent(challenge_id)
@@ -453,4 +434,75 @@ impl EngramState {
         persist_verified_roster(kf, &roster)?;
         retire_approval(store, &mut ceremonies, challenge_id)
     }
+
+    /// Take this computer's earlier entry off the account's list, if it got a
+    /// new one after its vault lost the keys. The keys stay as they are,
+    /// because it is the same computer. The note about the earlier entry goes
+    /// only when the list no longer has it.
+    pub(crate) fn take_old_entry_off(&self) -> Result<(), Refusal> {
+        let _guard = ceremony_lock();
+        let (Some(store), Some(kf)) = (&self.store, &self.keystore) else {
+            return Ok(());
+        };
+        let Some((ks, old)) = self
+            .enrollment_checked()?
+            .and_then(|ks| ks.old_entry().map(|old| (ks, old)))
+        else {
+            return Ok(());
+        };
+        if store.revoke_journal().map_err(store_error)?.is_some() {
+            // A record of ours would take the place of the one being sent.
+            return Err((
+                "busy".into(),
+                "The removal of another computer is running".into(),
+            ));
+        }
+        let params = json!({});
+        let target = self
+            .cloud_worker_target(&params, &ks, Some(kf))
+            .ok_or(("cloud_unreachable".into(), "No cloud connection".into()))?;
+        let (chain, mut roster) = read_revoke_chain(&target, &ks)?;
+        let own = SigningKey::from_bytes(&ks.device_seed).verifying_key();
+        if roster.devices.contains_key(&old) && old != own.to_bytes() {
+            roster = take_off_list(&target, &ks, &chain, &roster, old)?;
+        }
+        persist_verified_roster(kf, &roster)?;
+        kf.forget_old_entry(old)
+            .map_err(crate::keystore::ceremony_failure)
+    }
+}
+
+/// Sign `key` off the account's list without changing the keys, and return the
+/// list without it.
+pub(super) fn take_off_list(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    chain: &[ControlRecord],
+    roster: &RosterState,
+    key: [u8; 32],
+) -> Result<RosterState, Refusal> {
+    // The last places of the history are reserved for changing the keys.
+    if chain.len() >= ORDINARY_CONTROL_LIMIT {
+        return Err((
+            "control_chain_full".into(),
+            "the control chain has no ordinary append slots left".into(),
+        ));
+    }
+    let signer = SigningKey::from_bytes(&ks.device_seed);
+    let error = target
+        .control_append(
+            ks.account_id,
+            &signer,
+            roster.head,
+            revoke_wire(roster, &signer, key, KEYS_STAY),
+        )
+        .err();
+    let (_, roster) = read_revoke_chain(target, ks)?;
+    if roster.devices.contains_key(&key) {
+        return Err(error.map(cloud_route_error).unwrap_or((
+            "revoke_not_committed".into(),
+            "the history does not contain the removal".into(),
+        )));
+    }
+    Ok(roster)
 }

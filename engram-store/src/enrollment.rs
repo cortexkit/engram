@@ -116,6 +116,106 @@ fn empty_root_set_bytes() -> Vec<u8> {
 }
 
 impl EngramStore {
+    /// Remove every row whose meaning is bound to the enrolled account.
+    ///
+    /// A fresh genesis must not inherit sequence numbers, ciphertext caches,
+    /// ceremony witnesses, session state, or GC progress from the purged account.
+    /// The fenced transaction keeps the old account state intact unless every
+    /// table is cleared and the generation allocator is reset together.
+    /// Forget every row that belongs to the account this device was enrolled
+    /// to, keeping only what belongs to the DEVICE or to the store itself.
+    ///
+    /// The table list is derived from `sqlite_master` rather than written out
+    /// here. A hand-written list is checked against nothing: migration 36
+    /// dropped six tables and left their names in this function, so unenroll
+    /// failed outright with `no such table: gc_plan_wal` -- and the opposite
+    /// error is worse, because a table added later would simply never be
+    /// cleared and account state would survive an unenrolment silently.
+    /// Deriving the list inverts that failure direction: a new table is
+    /// forgotten by default, which is what unenroll means. Store-owned tables
+    /// and the named local-session exceptions survive; the prefix is not
+    /// widened to cover module data.
+    pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
+        self.clear_enrollment(false, None)
+    }
+
+    /// The same clearing for a computer that takes a new place in the account
+    /// it belonged to, before its new enrollment is installed. Two things stay,
+    /// because they are about the replacement itself: the requests to set up
+    /// backup, which belong to `setup_scope` and not to the account, and the
+    /// signed records of a recovery that still has a step to go.
+    pub fn clear_for_replacement(
+        &self,
+        setup_scope: Option<[u8; 16]>,
+    ) -> Result<(), EngramStoreError> {
+        self.clear_enrollment(true, setup_scope)
+    }
+
+    fn clear_enrollment(
+        &self,
+        replacing: bool,
+        setup_scope: Option<[u8; 16]>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let generation: i64 = conn.query_row(
+                "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            let next_generation = generation.checked_add(1)
+                .ok_or_else(|| store_conflict("enrollment_generation_exhausted"))?;
+            let mut tables = Vec::new();
+            {
+                let mut statement = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' \
+                     AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    tables.push(row.get::<_, String>(0)?);
+                }
+            }
+            hub_cuts::preserve_local_session_state(conn)?;
+            hub_cuts::clear_cloud_cut_coordination(conn)?;
+            for table in tables {
+                if table.starts_with(STORE_OWNED_TABLE_PREFIX)
+                    || hub_cuts::is_kept_local_session_table(&table)
+                    || hub_cuts::is_route_cleared_cut_table(&table)
+                    || project_files::LOCAL_TABLES.contains(&table.as_str())
+                {
+                    continue;
+                }
+                match table.as_str() {
+                    "request_keys" if replacing => conn.execute(
+                        "DELETE FROM request_keys WHERE account_id IS NOT ?1",
+                        params![setup_scope],
+                    )?,
+                    "pending_recovery_confirm" if replacing => conn.execute(
+                        "DELETE FROM pending_recovery_confirm
+                         WHERE reset_record IS NULL AND rekey_record IS NULL",
+                        [],
+                    )?,
+                    _ => conn.execute(&format!("DELETE FROM \"{table}\""), [])?,
+                };
+            }
+            // The generation allocator is a floor rather than a row set: a
+            // fresh enrolment starts a new account at sequence 1, and leaving
+            // the previous account's high-water mark behind would make the
+            // first generation's signed identity depend on a history the new
+            // account does not have.
+            conn.execute(
+                &format!(
+                    "INSERT INTO {UNENROLL_FLOORED_TABLE}(id,reserved_through,enrollment_generation) VALUES(1,0,?1)
+                     ON CONFLICT(id) DO UPDATE SET reserved_through=0,enrollment_generation=excluded.enrollment_generation"
+                ),
+                params![next_generation],
+            )?;
+            conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Remove the matching superseded reset only if no rekey is pending.
     pub fn retire_pending_recovery_reset(
         &self,
@@ -677,5 +777,79 @@ impl EngramStore {
                     != 0)
             })
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    const ACCOUNT: [u8; 16] = [1; 16];
+    const SETUP: [u8; 16] = [2; 16];
+
+    fn requests(store: &EngramStore) -> [bool; 2] {
+        [ACCOUNT, SETUP].map(|scope| {
+            store
+                .backup_request_pending(scope, "engram.backup_join", "key", 10)
+                .unwrap()
+                .is_some()
+        })
+    }
+
+    fn filled(reset: Option<Vec<u8>>) -> (std::path::PathBuf, EngramStore) {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        for scope in [ACCOUNT, SETUP] {
+            store
+                .with_backup_app_write(scope, |write| {
+                    let pending = BackupRequestPending {
+                        params_hash: [3; 32],
+                        journal: b"{}".to_vec(),
+                    };
+                    write.record_request_pending("engram.backup_join", "key", &pending, 10)
+                })
+                .unwrap();
+        }
+        store
+            .put_pending_recovery_confirm(&PendingRecoveryConfirm {
+                account_id: ACCOUNT,
+                code_hash: [0; 32],
+                key_epoch: 0,
+                derivation_seed: None,
+                reset_record: reset,
+                rekey_record: None,
+            })
+            .unwrap();
+        store.save_backup_join_consent_cursor(3).unwrap();
+        assert_eq!(requests(&store), [true, true]);
+        (directory, store)
+    }
+
+    #[test]
+    fn a_replacement_keeps_only_what_is_about_the_replacement_itself() {
+        let (directory, store) = filled(Some(vec![7]));
+        store.clear_for_replacement(Some(SETUP)).unwrap();
+        assert_eq!(requests(&store), [false, true], "the attempt goes on");
+        assert!(store.pending_recovery_confirm().unwrap().is_some());
+        assert_eq!(store.backup_join_consent_cursor().unwrap(), 0);
+        // A crash repeats the step.
+        store.clear_for_replacement(Some(SETUP)).unwrap();
+        assert_eq!(requests(&store), [false, true]);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let (directory, store) = filled(None);
+        store.clear_for_replacement(None).unwrap();
+        assert_eq!(requests(&store), [false, false]);
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let (directory, store) = filled(Some(vec![7]));
+        store.clear_for_unenroll().unwrap();
+        assert_eq!(requests(&store), [false, false]);
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

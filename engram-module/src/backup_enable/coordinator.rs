@@ -1,6 +1,6 @@
 use std::{num::NonZeroU64, sync::Mutex, time::Duration};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{sync::broadcast, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +20,7 @@ struct OwnPurge {
     cleanup_until_ms: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum State {
     Off,
@@ -31,7 +31,23 @@ pub(super) enum State {
     SettingUp,
     On,
     NeedsApproval,
+    /// The account no longer lists this computer.
+    Removed,
+    /// The vault lost this computer's backup keys.
+    KeysLost,
     Failed,
+}
+
+impl State {
+    /// This computer was in the backup and can get back in.
+    pub(super) fn is_way_back(self) -> bool {
+        matches!(self, Self::Removed | Self::KeysLost)
+    }
+
+    /// Another computer can let this one in.
+    fn needs_other_computer(self) -> bool {
+        self == Self::NeedsApproval || self.is_way_back()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -41,6 +57,10 @@ pub(crate) struct Setup {
     /// Off, but it isn't known yet whether the account has a backup already.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) checking: bool,
+    /// The keys are lost, and the account lists no other computer. Only the
+    /// recovery key helps.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) alone: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +86,7 @@ impl Setup {
         Self {
             state,
             checking: false,
+            alone: false,
             reason: None,
             request_key: None,
             quota_bytes: None,
@@ -233,7 +254,7 @@ impl SetupCoordinator {
 
     pub(super) fn start_computers_read(&self) -> bool {
         let mut current = self.current.lock().unwrap();
-        if current.setup.state != State::NeedsApproval
+        if !current.setup.state.needs_other_computer()
             || current.join_reading
             || current
                 .join_read_at
@@ -249,7 +270,8 @@ impl SetupCoordinator {
     pub(super) fn finish_computers_read(&self, computers: Option<Vec<super::join::Computer>>) {
         let mut current = self.current.lock().unwrap();
         current.join_reading = false;
-        if let (State::NeedsApproval, Some(computers)) = (current.setup.state, computers) {
+        let computers = computers.filter(|_| current.setup.state.needs_other_computer());
+        if let Some(computers) = computers {
             let mut setup = current.setup.clone();
             setup.computers = Some(computers.into_boxed_slice());
             self.broadcast(&mut current, setup);
@@ -275,12 +297,37 @@ impl SetupCoordinator {
 
     pub(crate) fn off_snapshot(&self) -> Setup {
         let setup = self.snapshot();
-        // A later unenroll must not leave the setup page saying backup is on.
-        if setup.state == State::On {
+        // A later unenroll must not leave the setup page saying backup is on, or
+        // offering a way back into it.
+        if setup.state == State::On || setup.state.is_way_back() {
             Setup::new(State::Off)
         } else {
             setup
         }
+    }
+
+    /// Show whether an enrolled computer needs a way back into the backup. The
+    /// computers that can help and the end of the last attempt stay.
+    pub(super) fn show_way_back(&self, way_back: Option<Setup>) {
+        let mut current = self.current.lock().unwrap();
+        if current.active.is_some() || current.recovering || current.blocked {
+            return;
+        }
+        match way_back {
+            Some(setup)
+                if setup.state != current.setup.state || setup.alone != current.setup.alone =>
+            {
+                self.broadcast(&mut current, setup);
+            }
+            None if current.setup.state.is_way_back() => {
+                self.broadcast(&mut current, Setup::new(State::On));
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn offers_way_back(&self) -> bool {
+        self.current.lock().unwrap().setup.state.is_way_back()
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Setup> {

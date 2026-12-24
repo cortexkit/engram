@@ -157,8 +157,9 @@ or `caller_forbidden`.
 
 `backup.overview` and `backup.overview_watch` are also available to paired apps
 when backup is off; their top-level `state` is then `off`. Their `setup` is the
-same object. It is omitted for a local-only enrollment and
-is just `{state:"on"}` for any cloud enrollment, including existing ones.
+same object. It is omitted for a local-only enrollment and is just
+`{state:"on"}` for a cloud enrollment, including existing ones, unless the
+computer is `removed` or has its `keys_lost`.
 
 | `setup.state` | Meaning |
 | --- | --- |
@@ -170,6 +171,8 @@ is just `{state:"on"}` for any cloud enrollment, including existing ones.
 | `setting_up` | Checking the prerequisites, uploading, or resolving the outcome of an upload. |
 | `on` | Backup is enabled; a newly enabled computer starts its first backup immediately. |
 | `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name` and `sinceMs` (Unix milliseconds); omit unknown values. |
+| `removed` | This computer was in the backup and the account no longer lists it. Top level stays `failing` with `publish_device_not_enrolled`. `engram.backup_join` gets it back in. |
+| `keys_lost` | This computer is in the backup, and its Credential Vault answers that it has no backup keys. A vault that is locked, silent or just starting never leads here. Top level is `failing` with `keys_missing`. `engram.backup_join` gets it back in. `alone: true` means that the account lists no other computer, so only the recovery key helps (`engram.recover`). |
 | `failed` | Setup could not finish. |
 
 `requestKey` and `quotaBytes` identify the running or last attempt when known.
@@ -197,8 +200,8 @@ one billion bytes stored for 730 hours; usage charges are additional.
 
 Capability: `engram-backup-join/v1`. `engram.backup_join {requestKey, computer?}`
 uses the same app admission, request-key replay and `{setup}` reply as
-`engram.backup_enable`. It starts in `needs_approval`, or in `off` when the app
-names a paired computer by its machine id. Without an id, Engram picks the first
+`engram.backup_enable`. It starts in `needs_approval`, `removed` or `keys_lost`,
+or in `off` when the app names a paired computer by its machine id. Without an id, Engram picks the first
 `ready` computer. If none is ready, it refuses `computer_away` without starting.
 `engram.backup_enable_cancel {requestKey?}` also cancels a join. It tries to
 withdraw the request for at most 10 seconds. If the other computer confirms
@@ -207,7 +210,7 @@ that it started the enrollment ceremony, it refuses cancellation with
 `needs_approval` with `cancelled`, and allows another attempt immediately.
 An unconfirmed withdrawal is retried in the background without blocking setup.
 
-While `needs_approval`, `setup.computers` lists verified same-account computers:
+While `needs_approval`, `removed` or `keys_lost`, `setup.computers` lists verified same-account computers:
 `[{id, name, state, lastSeenMs?}]`. A missing list means the computers are not
 known yet; an empty list means no eligible computer was found. `ready` means
 the computer answered that it is enrolled; `away` means it is not connected;
@@ -223,6 +226,20 @@ It goes on by itself when that is over. On success setup
 becomes `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
 `timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
 `cloud_unavailable`, `vault_unavailable` or `internal`.
+
+**A computer that fell out of the backup** joins in the same way, with a new
+device key. An attempt that ends without success returns to `removed` or
+`keys_lost`, with the same reasons beside it, and one more:
+`computers_disagree`. The account's signed history from the other computer
+doesn't continue the one this computer knows, or still lists its old key, so
+nothing here was changed. A person can try it with another computer of the
+account and can't do more about it on their own: turning backup off here
+(`engram.unenroll`) makes the same check and refuses, too. If the disagreement
+persists, a person can report it with `ck doctor --issue`. The old enrollment stays until the answer is
+checked. Then it is replaced in steps that survive a crash. If the vault locks in
+the middle, setup shows `setting_up` with `vault_unavailable` and goes on by
+itself. Older backups stay in the cloud under the computer's old id, and its new
+backups start a new series.
 
 The paired-computer share `backup-join` exposes only these operations. They
 require a Connected Devices federated `computer` stamp with origin
@@ -352,7 +369,10 @@ Recovery uses the built-in cloud address. After the computer's check it
 opens the verified chain's current copy, appends the reset and rekey, and
 returns `complete:true` only after installing this computer's operational
 key. If the reply is lost, retry with the same input. It never stores the
-derived key. See the [vault recovery samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
+derived key. On a computer that is enrolled already it refuses
+`already_enrolled`, unless the enrollment belongs to the same account and the
+vault has lost its keys: then it replaces that enrollment. While the vault may
+still be starting it answers `busy`. See the [vault recovery samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
 
 | Refusal code | Operation | Meaning |
 | --- | --- | --- |

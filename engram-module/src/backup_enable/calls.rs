@@ -79,6 +79,12 @@ pub(super) enum Mode {
 }
 
 pub(super) fn enrollment(state: &EngramState) -> Result<Mode, Refusal> {
+    if let Some(kf) = &state.keystore {
+        // Without its old enrollment and not yet with the new one, the computer
+        // looks like one that never had backup. Nothing may set it up anew.
+        kf.require_no_replacement()
+            .map_err(crate::keystore::ceremony_failure)?;
+    }
     Ok(
         match state
             .reporting_enrollment(false)
@@ -116,6 +122,41 @@ pub(super) fn ledger(state: &EngramState) -> Result<Scope, Refusal> {
     Ok(Scope { store, account })
 }
 
+fn enrolled_state(state: &EngramState) -> Option<crate::keystore::ReportedEnrollment> {
+    state.reporting_enrollment(false).ok().flatten()
+}
+
+pub(super) fn enrolled_account(state: &EngramState) -> Option<[u8; 16]> {
+    enrolled_state(state).map(|enrolled| enrolled.state.account_id)
+}
+
+pub(super) fn enrolled_id(state: &EngramState) -> Option<String> {
+    enrolled_state(state).map(|enrolled| crate::hex16(&enrolled.state.device_pseudonym))
+}
+
+/// How this computer got out of the backup, as the setup page shows it.
+pub(super) fn way_back(state: &EngramState) -> Option<Setup> {
+    use crate::enrollment::replace::FellOut;
+    Some(match state.fell_out()? {
+        FellOut::Removed => Setup::new(State::Removed),
+        FellOut::KeysLost { alone } => Setup {
+            alone,
+            ..Setup::new(State::KeysLost)
+        },
+    })
+}
+
+/// The setup of a computer that is enrolled for cloud backup.
+pub(super) fn enrolled_setup(state: &EngramState) -> Setup {
+    state.backup_setup.show_way_back(way_back(state));
+    let setup = state.backup_setup.snapshot();
+    if setup.state.is_way_back() {
+        setup
+    } else {
+        Setup::new(State::On)
+    }
+}
+
 fn binding(request_key: &str, quota: u64) -> Result<RequestKey, Refusal> {
     RequestKey::parse(
         ENABLE,
@@ -149,7 +190,7 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
         }
         return jobs::blocking(state, move |state| {
             if enrollment(state)? == Mode::Cloud {
-                return Ok(reply(Setup::new(State::On)));
+                return Ok(reply(enrolled_setup(state)));
             }
             state
                 .backup_setup
@@ -177,7 +218,7 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
 
 fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
     match enrollment(state)? {
-        Mode::Cloud => return Ok(reply(Setup::new(State::On))),
+        Mode::Cloud => return Ok(reply(enrolled_setup(state))),
         Mode::Local => {
             return Err(Refusal::new(
                 "local_only_enrollment",
@@ -254,14 +295,32 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
     Ok(reply(initial))
 }
 
+/// The setup of a computer without an enrollment. One that is just getting back
+/// in has none, either, until its new keys are in the vault.
+pub(crate) fn off_setup(state: &EngramState) -> Setup {
+    let getting_back = !state.backup_setup.joining()
+        && state
+            .keystore
+            .as_ref()
+            .is_some_and(|kf| kf.replacement_pending().unwrap_or(false));
+    if getting_back {
+        Setup {
+            reason: Some(super::join::VAULT_UNAVAILABLE),
+            ..Setup::new(State::SettingUp)
+        }
+    } else {
+        state.backup_setup.off_snapshot()
+    }
+}
+
 pub(crate) fn overview_setup(state: &EngramState) -> Option<Setup> {
     if state.backup_setup.joining() {
         return Some(state.backup_setup.snapshot());
     }
     match enrollment(state) {
-        Ok(Mode::Cloud) => Some(Setup::new(State::On)),
+        Ok(Mode::Cloud) => Some(enrolled_setup(state)),
         Ok(Mode::Local) => None,
-        _ => Some(state.backup_setup.off_snapshot()),
+        _ => Some(off_setup(state)),
     }
 }
 
@@ -273,6 +332,8 @@ pub(crate) fn observe(state: &Arc<EngramState>) {
         let task = tokio::spawn(flow::early_read(Arc::clone(state)));
         state.backup_setup.track(task.abort_handle());
     }
+    // This also finds out whether the computer needs a way back.
+    let _ = overview_setup(state);
     super::join::observe_computers(state);
 }
 

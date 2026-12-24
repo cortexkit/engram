@@ -157,6 +157,15 @@ impl Household {
         append(&mut self.cloud.state.lock().unwrap().chain, signer, body);
     }
 
+    /// Start B again, as Engram does: records without an enrollment go first.
+    pub fn restart_b(&mut self) {
+        self.b.state = EngramState::default();
+        let (_, state) = ceremony_test_state_at(self.b.directory.path().to_owned());
+        state.settings.test_cloud_url(&self.cloud.url);
+        state.clear_replaced_records().unwrap();
+        self.b.state = state;
+    }
+
     /// The person removes a computer on A, which changes the backup keys.
     pub fn a_removes(&self, key: &SigningKey) {
         let params = json!({"confirm": true, "devicePseudonym": hex16(&pseudonym(key))});

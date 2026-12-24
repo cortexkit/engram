@@ -81,6 +81,14 @@ pub(crate) async fn run(state: Arc<EngramState>) {
         let state = Arc::clone(&state);
         let result = tokio::task::spawn_blocking(move || {
             let result = check_enrollment(&state);
+            if let Err((code, detail)) = state.take_old_entry_off() {
+                tracing::warn!(
+                    code = %code,
+                    detail = %detail,
+                    "this computer's earlier entry is still on the account's list; trying again \
+                    tomorrow"
+                );
+            }
             state.refresh_health_cache();
             result
         })
