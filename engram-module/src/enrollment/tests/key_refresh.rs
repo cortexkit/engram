@@ -242,6 +242,24 @@ fn an_answer_that_contradicts_what_this_computer_knows_changes_nothing() {
     );
     unchanged(&home.b, &b, &state_file, "an answer to an earlier request");
 
+    // The store has a last word of its own, whatever its caller checked.
+    let held = b.bmks[0];
+    let refused = home.b.state.keystore.as_ref().unwrap().add_received_keys(
+        b.account_id,
+        b.keyset_id,
+        &[a.bmks[1], (held.0, [0x33; 32])],
+    );
+    assert!(
+        matches!(refused, Err(keystore::KeystoreError::Conflict(_))),
+        "{refused:?}"
+    );
+    unchanged(
+        &home.b,
+        &b,
+        &state_file,
+        "another key for a time that B has one for",
+    );
+
     try_answer("good", &a_key, &good());
     assert_eq!(home.b.load().bmks, a.bmks);
 }
