@@ -30,6 +30,7 @@ pub(crate) struct ListedComputer {
     pub(crate) fingerprint: String,
     pub(super) name: Option<String>,
     verified_by_person: Option<bool>,
+    introduced_by: Option<Introducer>,
     same_account: Option<bool>,
     #[serde(default)]
     removed: bool,
@@ -37,14 +38,47 @@ pub(crate) struct ListedComputer {
     pub(crate) last_seen_ms: Option<u64>,
 }
 
+/// The computer whose introduction made this pairing. It stays named after it
+/// was unpaired itself, so it need not be in the list.
+#[derive(Deserialize)]
+struct Introducer {
+    name: Option<String>,
+}
+
+/// A name that is safe to show on one line, or `None` if nothing is left of it.
+fn clean_name(name: Option<&str>) -> Option<String> {
+    let name: String = name?
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+                    '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(64)
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.into())
+}
+
 impl ListedComputer {
+    /// Whether the person paired this computer: here by comparing the codes, or
+    /// on another of their computers, which then introduced it. `None` if
+    /// Connected Devices doesn't say.
+    fn paired(&self) -> Option<bool> {
+        if self.introduced_by.is_some() {
+            Some(true)
+        } else {
+            self.verified_by_person
+        }
+    }
+
     pub(crate) fn eligible(&self) -> bool {
         self.require_pairing().is_ok()
     }
 
     pub(crate) fn require_pairing(&self) -> Result<(), Refusal> {
-        if self.verified_by_person != Some(true) || self.removed || self.same_account == Some(false)
-        {
+        if self.paired() != Some(true) || self.removed || self.same_account == Some(false) {
             return Err(not_paired());
         }
         if self.same_account.is_none() {
@@ -55,33 +89,25 @@ impl ListedComputer {
 
     pub(crate) fn pairing_unknown(&self) -> bool {
         !self.removed
-            && self.verified_by_person != Some(false)
+            && self.paired() != Some(false)
             && self.same_account != Some(false)
-            && (self.verified_by_person.is_none() || self.same_account.is_none())
+            && (self.paired().is_none() || self.same_account.is_none())
     }
 
     pub(crate) fn display_name(&self) -> String {
-        self.name.as_deref().map_or_else(
-            || "Computer".into(),
-            |name| {
-                let name: String = name
-                    .chars()
-                    .filter(|c| {
-                        !c.is_control()
-                            && !matches!(c,
-                    '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
-                    '\u{2060}'..='\u{2069}' | '\u{feff}')
-                    })
-                    .take(64)
-                    .collect();
-                let name = name.trim();
-                if name.is_empty() {
-                    "Computer".into()
-                } else {
-                    name.into()
-                }
-            },
-        )
+        clean_name(self.name.as_deref()).unwrap_or_else(|| "Computer".into())
+    }
+
+    /// The name of the computer that introduced this one, as the approval card
+    /// shows it. `None` for a computer that a person compared codes with here.
+    pub(super) fn paired_through(&self) -> Option<String> {
+        if self.verified_by_person == Some(true) {
+            return None;
+        }
+        self.introduced_by.as_ref().map(|introducer| {
+            clean_name(introducer.name.as_deref())
+                .unwrap_or_else(|| "Another of your computers".into())
+        })
     }
 }
 

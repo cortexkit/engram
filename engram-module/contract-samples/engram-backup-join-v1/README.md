@@ -16,6 +16,9 @@
   `overview_on` in `app.json`.
 - `copied.json` records the same for a computer that shares its entry with
   another one, after a copied disk or a restored copy. It has `when`, too.
+- `introduced-card.json` records the approval card that is filed for a computer
+  that another of the person's computers introduced. It has the fact
+  `Paired through`.
 
 Each sample records the management method, reply frame type and decoded JSON
 body. The app samples exercise the management handlers; the peer samples run

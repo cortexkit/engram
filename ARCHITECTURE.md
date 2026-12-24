@@ -669,7 +669,9 @@ route and no implemented server reconstruction from R2 mirrors. See
   ordinary backup run. Retry keys in SQLite contain no credentials.
 - **Another computer.** `engram.backup_join` shares the setup coordinator and
   computer-scoped request-key ledger. Only Connected Devices may carry the
-  two join operations from a claimless, verified, same-account peer Engram.
+  two join operations from a claimless, paired, same-account peer Engram. A
+  person compared codes with that computer, or another of their computers
+  introduced it; the card then names the introducer.
   The receiving Engram persists an immutable request and files a person-present
   Approvals card before making any enrollment challenge. It saves the first
   decision matching the request and its computer before acknowledging the feed.

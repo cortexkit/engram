@@ -6,6 +6,11 @@
   `reserved:engram` cases. `callosum-provider-route-binds.json` and
   `callosum-fleet-share-relay.json` record daemon route stamps and share relay
   scenarios by Connected Devices.
+- `callosum-computers-read-v1.4-engram.json` has the `reserved:engram` cases of
+  version 1.4, recorded before that version was tagged (`cases.json`, SHA-256
+  starting `e024362dfc45` and ending `dc04`). They add computers that were
+  paired through an introduction: `introduced_by` names the introducer, and
+  `verified_by_person` is `false`.
 - `consent-requester-engram-v1/` is the subset of the Approvals corpus of the same
   tag (0.68.0, commit `3c32f8c`) used by the join tests (upstream
   `SHA256SUMS` SHA-256 `88bfdaa7df0707eaa4b0442cdddfec2c56727e906b1857fe332e9ff987c266bb`).

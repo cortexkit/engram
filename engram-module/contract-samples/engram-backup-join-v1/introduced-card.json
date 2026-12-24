@@ -1,0 +1,120 @@
+{
+  "introduced": {
+    "method": "consent.request",
+    "params": {
+      "binding": {
+        "computer": "33333333333333333333333333333333",
+        "request": "r"
+      },
+      "dedup_key": "r",
+      "default": "deny",
+      "expires_in_ms": 86400000,
+      "facts": [
+        {
+          "label": "Computer",
+          "value": "Laptop"
+        },
+        {
+          "label": "Paired through",
+          "value": "Desk"
+        },
+        {
+          "label": "What it can read",
+          "value": "Everything in all your backups, from all your computers"
+        },
+        {
+          "label": "This computer",
+          "value": "Studio keeps backing up as before"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Laptop can't use your backups. You can ask again.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+          "effect": "grant",
+          "id": "allow",
+          "label": "Let it use my backups"
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't allow"
+        }
+      ],
+      "prompt": "Let Laptop use your backups?",
+      "require_presence": true,
+      "scope": {
+        "operation": "backup.join"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Laptop"
+      },
+      "title": "Use your backups on another computer",
+      "urgency": "normal"
+    }
+  },
+  "introducer_without_name": {
+    "method": "consent.request",
+    "params": {
+      "binding": {
+        "computer": "33333333333333333333333333333333",
+        "request": "r"
+      },
+      "dedup_key": "r",
+      "default": "deny",
+      "expires_in_ms": 86400000,
+      "facts": [
+        {
+          "label": "Computer",
+          "value": "Laptop"
+        },
+        {
+          "label": "Paired through",
+          "value": "Another of your computers"
+        },
+        {
+          "label": "What it can read",
+          "value": "Everything in all your backups, from all your computers"
+        },
+        {
+          "label": "This computer",
+          "value": "Studio keeps backing up as before"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Laptop can't use your backups. You can ask again.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+          "effect": "grant",
+          "id": "allow",
+          "label": "Let it use my backups"
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't allow"
+        }
+      ],
+      "prompt": "Let Laptop use your backups?",
+      "require_presence": true,
+      "scope": {
+        "operation": "backup.join"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Laptop"
+      },
+      "title": "Use your backups on another computer",
+      "urgency": "normal"
+    }
+  }
+}

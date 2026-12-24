@@ -353,6 +353,57 @@ fn backup_join_incomplete_pairing_is_not_an_empty_inventory() {
 }
 
 #[test]
+fn backup_join_can_ask_a_computer_that_another_one_introduced() {
+    let upstream: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/backup-join-upstream/callosum-computers-read-v1.4-engram.json"
+    ))
+    .unwrap();
+    let recorded = |name: &str| {
+        let mut cases = upstream["cases"].as_array().unwrap().iter();
+        cases.find(|case| case["name"] == name).unwrap()["reply"]["computers"].clone()
+    };
+    // The ids of the computers to ask, or `None` if that isn't known yet.
+    let asks = |rows: &Value| {
+        discovery_candidates(serde_json::from_value(rows.clone()).unwrap())
+            .map(|rows| rows.map(|row| row.machine_id).collect::<Vec<_>>())
+    };
+    let introduced = "33333333333333333333333333333333";
+    for (case, wanted) in [
+        ("engram_introduced", vec![COMPUTER, introduced]),
+        ("engram_introducer_gone", vec![introduced]),
+        ("engram_introducer_without_name", vec![COMPUTER, introduced]),
+        (
+            "engram_paired_by_code_afterwards",
+            vec![COMPUTER, introduced],
+        ),
+        ("engram_org_grant", vec![]),
+    ] {
+        assert_eq!(asks(&recorded(case)).unwrap(), wanted, "{case}");
+    }
+
+    let introducer_gone = recorded("engram_introducer_gone");
+    for (field, value, wanted) in [
+        ("introduced_by", None, Some(vec![])),
+        ("same_account", Some(json!(false)), Some(vec![])),
+        ("removed", Some(json!(true)), Some(vec![])),
+        ("same_account", None, None),
+        (
+            "verified_by_person",
+            None,
+            Some(vec![introduced.to_owned()]),
+        ),
+    ] {
+        let mut rows = introducer_gone.clone();
+        let row = rows[0].as_object_mut().unwrap();
+        match &value {
+            Some(value) => row.insert(field.into(), value.clone()),
+            None => row.remove(field),
+        };
+        assert_eq!(asks(&rows), wanted, "{field}: {value:?}");
+    }
+}
+
+#[test]
 fn backup_join_discovery_distinguishes_not_read_empty_and_unknown_pairing() {
     let coordinator = super::super::coordinator::SetupCoordinator::default();
     coordinator.transition(Setup::new(State::NeedsApproval));

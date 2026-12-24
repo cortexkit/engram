@@ -76,9 +76,9 @@ The storage limit is a ceiling, not a bill. The page shows the current storage p
 
 ### Add a second computer
 
-1. Sign in to the same CortexKit account on both computers. In Connected Devices, pair the new computer with one that already backs up, and compare the pairing code when asked.
+1. Sign in to the same CortexKit account on both computers. In Connected Devices, pair the new computer with any one of your computers, and compare the pairing code when asked. That computer introduces the new one to your others, so you don't have to pair it with each of them.
 2. Open Backup and Restore for the new computer and select **Use these backups**. If the other computer goes away in the middle, you don't have to do anything: it continues when that computer is back, also after a restart of either one.
-3. Open the approval card on the other computer, on your phone, or in your paired CortexKit app. Check the name of the new computer, then select **Let it use my backups** and verify it's you. If nobody answers the card within a day, nothing is shared. You can cancel until the new computer has the keys.
+3. Open the approval card on the other computer, on your phone, or in your paired CortexKit app. Check the name of the new computer. If you paired it with another of your computers, the card also shows that one's name under **Paired through**. Then select **Let it use my backups** and verify it's you. If nobody answers the card within a day, nothing is shared. You can cancel until the new computer has the keys.
 
 After approval, the new computer starts its first backup automatically. It can read everything in your account's backups, including backups from your other computers. The original computer keeps backing up, and both computers count toward the same storage limit. There is no second code to compare or recovery key to enter. If you no longer have any computer that backs up, see [Recover after losing every computer](#recover-after-losing-every-computer).
 

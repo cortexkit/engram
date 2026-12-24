@@ -1397,6 +1397,7 @@ const MIGRATIONS: &[Migration] = &[
     hub_cuts::lost::MIGRATION,
     container_removal::MIGRATION,
     project_files::MACHINE_MIGRATION,
+    backup_join::PAIRED_THROUGH_MIGRATION,
 ];
 
 mod backup_wipe;

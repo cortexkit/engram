@@ -156,6 +156,7 @@ impl Incoming<'_> {
         self.prune()?;
         let id = request_id(params)?;
         let here = computers.here.display_name();
+        let paired_through = peer.paired_through();
         let peer = peer.display_name();
         let offer = self.offer(id)?;
         let owns_offer = |offer: &Offer| {
@@ -237,6 +238,7 @@ impl Incoming<'_> {
             request_blob: blob.into(),
             approver_name: here,
             requester_name: peer,
+            paired_through,
             created_at_ms: now,
             expires_at_ms: now.saturating_add(DAY_MS),
             card_id: None,

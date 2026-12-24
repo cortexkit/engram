@@ -35,6 +35,13 @@ pub(super) const MIGRATION: Migration = Migration {
     ",
 };
 
+/// The column can be empty, and an older program names the columns that it
+/// writes and reads. So it goes on working with the changed table.
+pub(super) const PAIRED_THROUGH_MIGRATION: Migration = Migration {
+    version: 87,
+    statements: "ALTER TABLE backup_join_offers ADD COLUMN paired_through TEXT;",
+};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BackupJoinPhase {
     Pending,
@@ -85,6 +92,10 @@ pub struct BackupJoinOffer {
     pub request_blob: String,
     pub approver_name: String,
     pub requester_name: String,
+    /// The name of the computer that introduced the requester, if a person
+    /// didn't compare codes with it here. Kept with the other two names, so
+    /// that a card that is filed again has the same content after a rename.
+    pub paired_through: Option<String>,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
     pub card_id: Option<String>,
@@ -100,7 +111,7 @@ pub struct BackupJoinOffer {
 }
 
 const COLUMNS: &str = "request,computer,fingerprint,request_blob,approver_name,requester_name,created_at_ms,expires_at_ms,\
-    card_id,answer_id,phase,challenge_id,attempts,code,finished_at_ms";
+    card_id,answer_id,phase,challenge_id,attempts,code,finished_at_ms,paired_through";
 const OFFER_LIMIT: u64 = 1024;
 
 fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupJoinOffer> {
@@ -120,6 +131,7 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupJoinOffer> {
         attempts: get_unsigned(row, 12)?,
         code: row.get(13)?,
         finished_at_ms: get_optional_unsigned(row, 14)?,
+        paired_through: row.get(15)?,
     })
 }
 
@@ -202,10 +214,11 @@ impl EngramStore {
                 return Ok(false);
             }
             conn.execute(
-                "INSERT INTO backup_join_offers(request,computer,fingerprint,request_blob,approver_name,requester_name,created_at_ms,expires_at_ms,phase)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending')",
+                "INSERT INTO backup_join_offers(request,computer,fingerprint,request_blob,approver_name,requester_name,created_at_ms,expires_at_ms,paired_through,phase)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending')",
                 params![offer.request, offer.computer, offer.fingerprint, offer.request_blob,
-                    offer.approver_name, offer.requester_name, sql_u64(offer.created_at_ms)?, sql_u64(offer.expires_at_ms)?],
+                    offer.approver_name, offer.requester_name, sql_u64(offer.created_at_ms)?, sql_u64(offer.expires_at_ms)?,
+                    offer.paired_through],
             )?;
             Ok(true)
         })
@@ -278,18 +291,17 @@ impl EngramStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MIGRATIONS;
 
-    #[test]
-    fn backup_join_rows_are_kept_by_backup_wipe_but_removed_by_unenroll() {
-        let directory = crate::tests::store_dir();
-        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
-        let offer = BackupJoinOffer {
-            request: "request".into(),
-            computer: "computer".into(),
+    fn offer(request: &str, computer: &str, paired_through: Option<&str>) -> BackupJoinOffer {
+        BackupJoinOffer {
+            request: request.into(),
+            computer: computer.into(),
             fingerprint: "fingerprint".into(),
             request_blob: "public request".into(),
             approver_name: "Approver".into(),
             requester_name: "Requester".into(),
+            paired_through: paired_through.map(Into::into),
             created_at_ms: 10,
             expires_at_ms: 100,
             card_id: None,
@@ -299,7 +311,114 @@ mod tests {
             attempts: 0,
             code: None,
             finished_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_previous_program_goes_on_with_backup_join_requests_after_a_rollback() {
+        let previous = &MIGRATIONS
+            [..MIGRATIONS.partition_point(|m| m.version < PAIRED_THROUGH_MIGRATION.version)];
+        // The statements of the program before the column, word for word.
+        let insert = |store: &EngramStore, request: &str, computer: &str| {
+            store
+                .with_conn_fenced(|conn| {
+                    conn.execute(
+                        "INSERT INTO backup_join_offers(request,computer,fingerprint,request_blob,approver_name,requester_name,created_at_ms,expires_at_ms,phase)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending')",
+                        params![request, computer, "fingerprint", "public request", "Approver", "Requester", 10, 100],
+                    )
+                })
+                .unwrap();
         };
+        let read = |store: &EngramStore| -> Vec<(String, String, Option<String>)> {
+            store
+                .with_conn_fenced(|conn| {
+                    conn.prepare(
+                        "SELECT request,computer,fingerprint,request_blob,approver_name,requester_name,created_at_ms,expires_at_ms,\
+                        card_id,answer_id,phase,challenge_id,attempts,code,finished_at_ms FROM backup_join_offers ORDER BY request",
+                    )?
+                    .query_map([], |row| {
+                        assert_eq!(row.get::<_, String>(5)?, "Requester");
+                        assert_eq!(row.get::<_, Option<i64>>(14)?, None);
+                        Ok((row.get(0)?, row.get(10)?, row.get(8)?))
+                    })?
+                    .collect()
+                })
+                .unwrap()
+        };
+        let pending = |request: &str, card: Option<&str>| {
+            (
+                request.to_owned(),
+                "pending".to_owned(),
+                card.map(str::to_owned),
+            )
+        };
+        let directory = crate::tests::store_dir();
+        let descriptor = crate::tests::descriptor_at(&directory);
+        let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+        insert(&old, "a", "computer a");
+        drop(old);
+
+        let store = EngramStore::open(&descriptor).unwrap();
+        assert!(store
+            .insert_backup_join_offer(&offer("b", "computer b", Some("Desk")))
+            .unwrap());
+        drop(store);
+
+        let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+        insert(&old, "c", "computer c");
+        old.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE backup_join_offers SET expires_at_ms=?2,card_id=?3,answer_id=?4,phase=?5,
+                   challenge_id=?6,attempts=?7,code=?8,finished_at_ms=?9 WHERE request=?1",
+                params![
+                    "b",
+                    200,
+                    "el_1",
+                    None::<String>,
+                    "pending",
+                    None::<String>,
+                    0,
+                    None::<String>,
+                    None::<i64>
+                ],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            read(&old),
+            [
+                pending("a", None),
+                pending("b", Some("el_1")),
+                pending("c", None)
+            ]
+        );
+        drop(old);
+
+        let store = EngramStore::open(&descriptor).unwrap();
+        let through: Vec<_> = store
+            .unsettled_backup_join_offers()
+            .unwrap()
+            .into_iter()
+            .map(|offer| (offer.request, offer.paired_through))
+            .collect();
+        assert_eq!(
+            through,
+            [
+                ("a".into(), None),
+                ("b".into(), Some("Desk".into())),
+                ("c".into(), None)
+            ]
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn backup_join_rows_are_kept_by_backup_wipe_but_removed_by_unenroll() {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        let offer = offer("request", "computer", None);
         assert!(store.insert_backup_join_offer(&offer).unwrap());
         store.save_backup_join_consent_cursor(3).unwrap();
         store.wipe_backup_plane().unwrap();

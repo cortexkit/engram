@@ -211,9 +211,11 @@ that it started the enrollment ceremony, it refuses cancellation with
 `needs_approval` with `cancelled`, and allows another attempt immediately.
 An unconfirmed withdrawal is retried in the background without blocking setup.
 
-While `needs_approval`, `removed` or `keys_lost`, `setup.computers` lists verified same-account computers:
-`[{id, name, state, lastSeenMs?}]`. A missing list means the computers are not
-known yet; an empty list means no eligible computer was found. `ready` means
+While `needs_approval`, `removed` or `keys_lost`, `setup.computers` lists paired same-account computers:
+`[{id, name, state, lastSeenMs?}]`. A computer counts as paired if a person
+verified it (`verified_by_person`) or if another of the person's computers
+introduced it (`introduced_by`), as Connected Devices reports it. A missing list
+means the computers are not known yet; an empty list means no eligible computer was found. `ready` means
 the computer answered that it is enrolled; `away` means it is not connected;
 `unavailable` means it is paired but could not answer about backup. Only
 `away` includes a known `lastSeenMs`. The list refreshes in the background;
@@ -279,8 +281,17 @@ them changes nothing for the other.
 
 The paired-computer share `backup-join` exposes only these operations. They
 require a Connected Devices federated `computer` stamp with origin
-`reserved:engram`, no carried claim, and a fresh verified, same-account roster
-entry. No app, phone or local module uses these operations.
+`reserved:engram`, no carried claim, and a fresh roster entry of a paired computer
+on the same account, by the rule above. No app, phone or local module uses these
+operations.
+
+The approval card for an introduced computer has one more fact right after
+`Computer`: `Paired through`, with the introducer's name, or
+`Another of your computers` if it has none. The name is stored with the request,
+so a card that is filed again stays the same. The approver checks the pairing
+again after the yes. Losing the introducer meanwhile changes nothing.
+`introduced-card.json` in `engram-module/contract-samples/engram-backup-join-v1`
+records how Engram files such a card.
 
 | Operation | Reply (`result`) |
 | --- | --- |

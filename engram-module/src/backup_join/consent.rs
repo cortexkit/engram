@@ -11,17 +11,23 @@ fn card(offer: &BackupJoinOffer, remaining: u64) -> Value {
     // when the first filing reply is lost.
     let here = &offer.approver_name;
     let peer = &offer.requester_name;
+    let mut facts = vec![json!({"label": "Computer", "value": peer})];
+    if let Some(introducer) = &offer.paired_through {
+        // The person never compared codes with this computer here, so say
+        // where the pairing comes from.
+        facts.push(json!({"label": "Paired through", "value": introducer}));
+    }
+    facts.extend([
+        json!({"label": "What it can read", "value": "Everything in all your backups, from all your computers"}),
+        json!({"label": "This computer", "value": format!("{here} keeps backing up as before")}),
+    ]);
     json!({
         "kind": "consent",
         "title": "Use your backups on another computer",
         "prompt": format!("Let {peer} use your backups?"),
         "target": {"kind": "computer", "label": peer},
         "scope": {"operation": "backup.join"},
-        "facts": [
-            {"label": "Computer", "value": peer},
-            {"label": "What it can read", "value": "Everything in all your backups, from all your computers"},
-            {"label": "This computer", "value": format!("{here} keeps backing up as before")}
-        ],
+        "facts": facts,
         "options": [
             {"id": "allow", "effect": "grant", "label": "Let it use my backups",
                 "detail": format!("{peer} starts backing up too, and your storage limit then counts for both")},

@@ -4,6 +4,8 @@ use engram_core::{enrollment::EnrollmentRequest, jwt::b64url_encode};
 use std::{cell::Cell, sync::Mutex};
 use zeroize::Zeroizing;
 
+mod introduced;
+
 const PEER: &str = "22222222222222222222222222222222";
 const FINGERPRINT: &str = "75877bb41d393b5fb8455ce60ecd8dda";
 const ACCOUNT: [u8; 16] = [9; 16];
@@ -1200,6 +1202,7 @@ fn backup_join_waiting_deadline_comes_from_the_offer() {
         request_blob: "blob".into(),
         approver_name: "Approver".into(),
         requester_name: "Requester".into(),
+        paired_through: None,
         created_at_ms: 42,
         expires_at_ms: 100,
         card_id: Some("el_1".into()),

@@ -43,6 +43,18 @@ impl Drop for Computer {
     }
 }
 
+/// What Connected Devices on one computer says about another. The person
+/// compared codes for Laptop on Desk and for Mini on Laptop. Laptop then
+/// introduced Desk and Mini to each other.
+fn paired_row(here: &str, id: &str, name: &str) -> Value {
+    let introduced = here != B && id != B;
+    let mut row = computer(id, name, !introduced, true);
+    if introduced {
+        row["introduced_by"] = json!({"fingerprint": fingerprint(B), "name": "Laptop"});
+    }
+    row
+}
+
 /// The scope under which `from` calls another computer.
 fn scope(from: &str) -> String {
     format!("from-{}", &from[..4])
@@ -80,8 +92,8 @@ impl Computer {
                     move |_| {
                         let rows: Vec<_> = others
                             .iter()
-                            .map(|(id, name, peer, _)| {
-                                let mut row = computer(id, name, true, true);
+                            .map(|(other, name, peer, _)| {
+                                let mut row = paired_row(id, other, name);
                                 row["connected"] = json!(*peer.lock().unwrap() != Peer::Off);
                                 row
                             })
@@ -381,7 +393,13 @@ fn a_computer_that_stayed_gets_the_changed_keys_by_itself_on_the_real_local_work
     }
     with_family(|[mut a, mut b, mut c], _| async move {
         join(&mut b, &mut a, "laptop").await;
+        let ordinary = a.cards.lock().unwrap().facts.take();
+        assert_eq!(ordinary[1]["label"], "What it can read");
         join(&mut c, &mut a, "mini").await;
+        assert_eq!(
+            a.cards.lock().unwrap().facts[1],
+            json!({"label": "Paired through", "value": "Laptop"})
+        );
         let filed = a.cards.lock().unwrap().filed;
         let laptop = b.pseudonym();
         let second = b.write_and_back_up("Laptop, second").await;

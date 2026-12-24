@@ -136,6 +136,8 @@ struct Cards {
     filed: u64,
     /// The id and the name of the computer that a card has to name.
     asker: Option<(String, String)>,
+    /// What the last card said about the computer.
+    facts: Value,
 }
 
 impl Cards {
@@ -170,6 +172,7 @@ impl Cards {
                     "a replay must not file a second card"
                 );
                 self.filed += 1;
+                self.facts = params["facts"].clone();
                 let id = format!("el_{}", self.filed);
                 self.pending = Some(
                     json!({"elicitation_id":id, "state":"pending", "binding":params["binding"],
