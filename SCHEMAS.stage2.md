@@ -921,7 +921,9 @@ action result.
   latest network sample is metered and `meteredUploadOptin` is off. Once three
   backups wait, or the latest published full backup is old enough to degrade
   health, the state is `failing` as for any other cause, with its usual code
-  and the same sentence.
+  and the same sentence. While a backup wipe is finishing, the account has no
+  backup: the state is `behind` with `code: "publish_backup_wipe_draining"` and
+  a sentence that says when backups resume, without `lastBackupAt`.
   `paused: {until?}`
   can also accompany other states. `lastBackupAt` is this computer's latest
   published full backup, if any. A full backup covers every module and every

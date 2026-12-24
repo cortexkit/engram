@@ -225,6 +225,23 @@ pub(crate) fn completed(
                 Some(crate::capture::space::SKIP_REASON.into()),
             )
         }
+        // So do the refusals while a backup wipe is finishing.
+        Err((code, _))
+            if generation.is_none()
+                && code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+                && trigger == BackupRunTrigger::Capture(GenerationTrigger::Scheduled) =>
+        {
+            (
+                BackupRunTrigger::Skipped,
+                BackupRunOutcome::Skipped,
+                Some(code.clone()),
+                Some(crate::health::backup_run_failure_sentence(
+                    code,
+                    now_ms() / 1000,
+                    false,
+                )),
+            )
+        }
         // These are sentences this module wrote itself, without a path.
         Err((code, sentence))
             if code == super::credit::PAUSED

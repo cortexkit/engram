@@ -62,12 +62,20 @@ pub(crate) struct UsageCache {
 struct CacheState {
     reading: Option<CachedReading>,
     watch_refresh: Option<([u8; 16], u64)>,
+    /// The account's cloud is being emptied and takes backups again at this time.
+    wipe_ready_at_ms: Option<([u8; 16], u64)>,
 }
 
 impl UsageCache {
     pub(super) fn latest(&self, account: [u8; 16]) -> Option<UsageReading> {
         let cached = self.state.lock().ok()?.reading?;
         (cached.account == account).then_some(cached.reading)
+    }
+
+    /// When the cloud takes backups again, while a backup wipe is finishing.
+    pub(crate) fn wipe_ready_at_ms(&self, account: [u8; 16], now: u64) -> Option<u64> {
+        let (id, ready_at) = self.state.lock().ok()?.wipe_ready_at_ms?;
+        (id == account && ready_at > now).then_some(ready_at)
     }
 
     pub(super) fn begin_watch_refresh(&self, account: [u8; 16], now: u64) -> bool {
@@ -105,6 +113,14 @@ impl UsageObserver {
             store,
             ..self.clone()
         })
+    }
+
+    pub(crate) fn observe_wipe(&self, account: [u8; 16], state: &Value) {
+        if let Ok(mut entry) = self.cache.state.lock() {
+            entry.wipe_ready_at_ms = state["backup_wipe_draining"]["ready_at_ms"]
+                .as_u64()
+                .map(|ready_at| (account, ready_at));
+        }
     }
 
     pub(crate) fn observe(&self, account: [u8; 16], reading: UsageReading) {

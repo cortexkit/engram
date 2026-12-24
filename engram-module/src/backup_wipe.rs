@@ -313,9 +313,40 @@ fn settle(kf: &keystore::KeystoreFile, journal: &engram_store::BackupWipeJournal
     }
 }
 
+/// Whether the cloud says that this computer's newest backup is gone as a whole,
+/// which is what a wipe leaves until this computer has dealt with it. Missing
+/// objects are then no damage.
+pub(crate) fn removed_own_head(
+    state: &EngramState,
+    params: &serde_json::Value,
+    ks: &keystore::Keystore,
+) -> bool {
+    state
+        .cloud_worker_target(params, ks, state.keystore.as_ref())
+        .and_then(|target| target.get_state(&ks.account_id).ok())
+        .is_some_and(|cloud| {
+            cloud["backup_wipe_draining"]["ready_at_ms"].is_u64()
+                || cloud
+                    .get("calling_device_head")
+                    .is_some_and(serde_json::Value::is_null)
+        })
+}
+
+/// Refuse a backup while a wipe is finishing. The page and the history show the
+/// time that the cloud reported with it.
+fn draining(ready_at_ms: u64) -> (String, String) {
+    (
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE.into(),
+        crate::health::wipe_draining_sentence(Some(ready_at_ms), crate::backup_app::now_ms()),
+    )
+}
+
 /// Clear this device's local backup state when another device of the account
 /// wiped the cloud's backup plane, the way this op clears it on the wiping
-/// device. Returns whether it cleared the backups.
+/// device. Returns whether it cleared the backups. While the wipe is finishing,
+/// or if one that was started here still has to be resumed, it refuses with the
+/// wipe's own code: this device's missing head is then no sign of a copied
+/// computer.
 ///
 /// The evidence is durable and all of it must hold:
 /// - this device holds a published generation, so its local state claims a
@@ -351,11 +382,17 @@ pub(crate) fn adopt_wipe_by_another_device(
     let cloud = target
         .get_state(&ks.account_id)
         .map_err(cloud_route_error)?;
-    if cloud["backup_wipe_draining"]["ready_at_ms"].is_u64()
-        || !cloud["v3"].is_object()
-        || !cloud["calling_device_head"].is_null()
-    {
+    if let Some(ready_at_ms) = cloud["backup_wipe_draining"]["ready_at_ms"].as_u64() {
+        return Err(draining(ready_at_ms));
+    }
+    if !cloud["v3"].is_object() || !cloud["calling_device_head"].is_null() {
         return Ok(false);
+    }
+    if store.backup_wipe_unfinished().map_err(store_error)? {
+        return Err((
+            engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE.into(),
+            crate::health::WIPE_PENDING_SENTENCE.into(),
+        ));
     }
     if let Some(at) = crate::backup_app::credit::completed_deletion(&cloud) {
         if adopt_credit_wipe(state, store, ks, at)? {

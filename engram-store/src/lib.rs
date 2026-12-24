@@ -2210,8 +2210,9 @@ pub const TRANSIENT_PUBLISH_UPLOAD_CODE: &str = "publish_upload_transient";
 pub const TRANSIENT_DEDUP_READ_CODE: &str = "dedup_cloud_read_unavailable";
 
 /// The cloud finished a repeat backup wipe's pages but keeps v3 backup routes
-/// closed until upload receipts issued before the wipe expire. Captures keep
-/// staging locally; the attempt is not a capture failure.
+/// closed until upload receipts issued before the wipe expire. A device whose
+/// head the wipe removed makes no backup until then; one without a head stages
+/// it. The attempt is not a capture failure.
 pub const BACKUP_WIPE_DRAINING_PUBLISH_CODE: &str = "publish_backup_wipe_draining";
 
 /// Publication waits for a backup wipe: this device holds an unfinished wipe

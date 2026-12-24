@@ -1254,6 +1254,25 @@ fn unknown_publish_failures_do_not_expose_internal_codes() {
 }
 
 #[test]
+fn the_time_until_something_happens_is_never_too_short() {
+    const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+    for (left_ms, shown) in [
+        (0, "1 minute"),
+        (MINUTE, "1 minute"),
+        (MINUTE + 1, "2 minutes"),
+        (59 * MINUTE + 1, "1 hour"),
+        (3 * HOUR, "3 hours"),
+        (3 * HOUR + 1, "4 hours"),
+        (23 * HOUR + 1, "1 day"),
+        (24 * HOUR + 1, "2 days"),
+        (47 * HOUR, "2 days"),
+    ] {
+        assert_eq!(crate::health::time_left_short(left_ms), shown, "{left_ms}");
+    }
+}
+
+#[test]
 fn draining_backup_wipe_names_when_backups_resume() {
     let mut backup = backed_up(3600);
     backup.last_publish_failure = Some(PublishFailure {

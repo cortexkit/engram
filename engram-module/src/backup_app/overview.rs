@@ -36,6 +36,8 @@ pub(super) struct OverviewInputs {
     pub(super) credit: Option<super::credit::Reading>,
     /// A staged backup waits because the network is metered.
     pub(super) metered_hold: bool,
+    /// The account's backups are being deleted until then, so there is none.
+    pub(super) wipe_ready_at_ms: Option<u64>,
     pub(super) last_backup_at: Option<u64>,
     pub(super) next_backup_at: Option<u64>,
 }
@@ -68,9 +70,10 @@ impl OverviewInputs {
             super::credit::PAUSED
         } else if self.pause.is_some() {
             "paused"
-        } else if self
-            .last_backup_at
-            .is_none_or(|last| self.now_ms.saturating_sub(last) >= BEHIND_MS)
+        } else if self.wipe_ready_at_ms.is_some()
+            || self
+                .last_backup_at
+                .is_none_or(|last| self.now_ms.saturating_sub(last) >= BEHIND_MS)
         {
             "behind"
         } else {
@@ -94,6 +97,12 @@ impl OverviewInputs {
         } else if let Some(pause) = self.pause {
             reply["code"] = json!("paused");
             reply["sentence"] = json!(paused_sentence(pause, self.now_ms, self.held_upload));
+        } else if self.wipe_ready_at_ms.is_some() {
+            reply["code"] = json!(engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE);
+            reply["sentence"] = json!(crate::health::wipe_draining_sentence(
+                self.wipe_ready_at_ms,
+                self.now_ms
+            ));
         } else if self.metered_hold {
             reply["code"] = json!("network_metered");
             reply["sentence"] = json!(super::METERED_SENTENCE);
@@ -104,11 +113,14 @@ impl OverviewInputs {
         if let Some(pause) = self.pause {
             reply["paused"] = super::pause::paused_member(pause.until_at_ms);
         }
-        if let Some(last) = self.last_backup_at {
+        if let Some(last) = self
+            .last_backup_at
+            .filter(|_| self.wipe_ready_at_ms.is_none())
+        {
             reply["lastBackupAt"] = json!(last);
         }
         if self.pause.is_none() && self.health_problem.is_none() && !out_of_credit {
-            if let Some(next) = self.next_backup_at {
+            if let Some(next) = self.next_backup_at.max(self.wipe_ready_at_ms) {
                 reply["nextBackupAt"] = json!(next);
             }
         }
@@ -192,6 +204,7 @@ impl EngramState {
             metered_hold: cloud_configured
                 && stats.staged_unpublished > 0
                 && self.metered_network_holds_uploads(),
+            wipe_ready_at_ms: self.backup_usage_cache.wipe_ready_at_ms(account, now_ms),
             last_backup_at,
             next_backup_at,
         })

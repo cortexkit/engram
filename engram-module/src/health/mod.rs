@@ -510,6 +510,21 @@ pub(crate) fn health_age_short(age_secs: u64) -> String {
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
+/// How long until something happens, in one whole unit. Rounded up, because a
+/// person who comes back after the named time must not find it still pending.
+pub(crate) fn time_left_short(left_ms: u64) -> String {
+    let minutes = left_ms.div_ceil(60_000).max(1);
+    let hours = minutes.div_ceil(60);
+    let (count, unit) = if minutes < 60 {
+        (minutes, "minute")
+    } else if hours < 24 {
+        (hours, "hour")
+    } else {
+        (hours.div_ceil(24), "day")
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 /// Probe-time observations enrich the cached backup snapshot without any I/O.
 pub(crate) struct HealthDetailSnapshot<'a> {
     pub(crate) backup: &'a HealthSnapshot,
@@ -720,6 +735,19 @@ struct OverviewHealth {
     pause: Option<engram_store::BackupPause>,
 }
 
+pub(crate) const WIPE_PENDING_SENTENCE: &str =
+    "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it";
+
+pub(crate) fn wipe_draining_sentence(ready_at_ms: Option<u64>, now_ms: u64) -> String {
+    match ready_at_ms {
+        Some(at) => format!(
+            "Cloud backup paused: a backup wipe is finishing; backups resume in {}",
+            time_left_short(at.saturating_sub(now_ms))
+        ),
+        None => "Cloud backup paused: a backup wipe is finishing".into(),
+    }
+}
+
 fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
     use engram_core::cloud::v3::refusal::Refusal;
 
@@ -735,17 +763,10 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
                 _ => reason.into(),
             }
         }
-        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => match failure.ready_at_ms {
-            Some(at) => format!(
-                "Cloud backup paused: a backup wipe is finishing; backups resume in {}",
-                health_age_short((at / 1000).saturating_sub(now_unix))
-            ),
-            None => "Cloud backup paused: a backup wipe is finishing".into(),
-        },
-        engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
-            "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it"
-                .into()
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => {
+            wipe_draining_sentence(failure.ready_at_ms, now_unix.saturating_mul(1000))
         }
+        engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => WIPE_PENDING_SENTENCE.into(),
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
             "Cloud backup retrying after an upload failed".into()
         }
@@ -804,6 +825,10 @@ pub(crate) fn backup_run_failure_sentence(code: &str, now_unix: u64, publishing:
         "head_page_map_unavailable" => "The latest backup's page map could not be read.",
         "invalid_descriptor" => "The backup catalog is invalid.",
         COPIED_COMPUTER_CODE => COPIED_COMPUTER_SENTENCE,
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => {
+            return wipe_draining_sentence(None, now_unix.saturating_mul(1000))
+        }
+        engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => WIPE_PENDING_SENTENCE,
         _ => "Capture failed: the latest attempt did not complete.",
     }
     .into()
@@ -907,7 +932,7 @@ fn health_text_with_publish_reason(
     } else if snap.enrolled {
         match staleness {
             PublishStaleness::Behind | PublishStaleness::StaleLoud
-                if snap.last_publish_failure.is_some() || metered_hold =>
+                if publish_reason.is_some() || metered_hold =>
             {
                 conditions.push(HealthReason::informational(format!(
                     "{} behind",
@@ -1179,8 +1204,9 @@ pub(crate) fn capture_outcome_class(code: &str) -> &'static str {
         engram_store::NOTHING_TO_CAPTURE_CODE => "routine",
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => "transient",
         engram_store::TRANSIENT_DEDUP_READ_CODE => "transient",
-        // The account is finishing a backup wipe; the capture staged locally
-        // and publishes once the cloud reopens backups.
+        // The account is finishing a backup wipe. A capture that got as far as
+        // staging publishes once the cloud reopens backups; one that found its
+        // head gone never started.
         engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => "transient",
         // A backup wipe is recorded but not finished; the capture staged
         // locally and publishes once the wipe completes.
@@ -1446,8 +1472,17 @@ impl EngramState {
             .map(|unix| now_unix.saturating_sub(unix));
         // Never published is informational during a fresh enrollment. A stale
         // publication is degraded even while an upload is working to catch up.
+        let wipe_ready_at_ms = snap
+            .account_id
+            .and_then(|account| self.backup_usage_cache.wipe_ready_at_ms(account, now_ms));
+        // A wipe started here waits for the person, also if no backup was staged
+        // that could say so.
+        let wipe_pending = wipe_ready_at_ms.is_none()
+            && snap.capture_outcome_code.as_deref()
+                == Some(engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE);
         let publish_loud = snap.backup_pause.is_none()
             && credit_notice.is_none()
+            && wipe_ready_at_ms.is_none()
             && matches!(
                 publish_state,
                 engram_core::scheduler::PublishStaleness::Behind
@@ -1559,10 +1594,13 @@ impl EngramState {
         } else {
             HealthStatus::Degraded
         };
-        let publish_reason = snap
-            .last_publish_failure
-            .as_ref()
-            .map(|failure| publish_failure_sentence(failure, now_unix));
+        let publish_reason = match &snap.last_publish_failure {
+            _ if wipe_ready_at_ms.is_some() => {
+                Some(wipe_draining_sentence(wipe_ready_at_ms, now_ms))
+            }
+            Some(failure) => Some(publish_failure_sentence(failure, now_unix)),
+            None => wipe_pending.then(|| WIPE_PENDING_SENTENCE.into()),
+        };
         let health_text = health_text_with_publish_reason(
             &HealthDetailSnapshot {
                 backup: &snap,
@@ -1710,6 +1748,11 @@ impl EngramState {
             Some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE))
         } else if snap.keys_out_of_date {
             Some(("keys_out_of_date", missing_keys.as_str()))
+        } else if wipe_pending {
+            Some((
+                engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE,
+                WIPE_PENDING_SENTENCE,
+            ))
         } else if let Some(failure) = degrading_publish_failure {
             Some((
                 failure.code.as_str(),

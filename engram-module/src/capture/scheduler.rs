@@ -672,6 +672,8 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         Ok(Err((code, _))) if code == "busy" || code == backup_app::pause::PAUSED => {}
         // Asked every few minutes until there is room, so no cloud request.
         Ok(Err((code, _))) if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE => {}
+        // The refusal came with the account's state.
+        Ok(Err((code, _))) if code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => {}
         // `backup_run` has logged the failure itself.
         Ok(Err(_)) => {
             // CloudTarget owns a blocking reqwest runtime. Construct and

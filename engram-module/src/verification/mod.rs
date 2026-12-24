@@ -812,6 +812,19 @@ impl EngramState {
         params["source"] = json!(VerifyReadSource::Cloud.as_str());
         let result = self.verify_generation(&params, ObjectReadCaller::ScheduledVerify);
         drop(guard);
+        let found_damage = match &result {
+            Err((code, _)) => matches!(code.as_str(), "objects_unavailable" | "object_corrupt"),
+            Ok(report) => report["failures"]
+                .as_array()
+                .is_some_and(|failures| failures.iter().any(|failure| !is_read_error(failure))),
+        };
+        if found_damage
+            && self
+                .enrollment()
+                .is_some_and(|ks| crate::backup_wipe::removed_own_head(self, &params, &ks))
+        {
+            return skipped("the account's backups were deleted".to_string());
+        }
         match result {
             // No cloud to read from, or it could not be reached: the check
             // did not happen, which says nothing about the backup.

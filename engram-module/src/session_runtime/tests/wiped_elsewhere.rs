@@ -14,7 +14,7 @@ struct Computers {
     worker: WorkerHarness,
     home: PathBuf,
     /// This computer.
-    state: EngramState,
+    state: Arc<EngramState>,
     target: cloud::CloudTarget,
     params: Value,
     other_home: PathBuf,
@@ -46,7 +46,7 @@ impl Computers {
         let computers = Self {
             worker,
             home,
-            state,
+            state: Arc::new(state),
             target,
             params,
             other_home,
@@ -212,6 +212,18 @@ impl Computers {
     }
 
     fn finish_wipe_on(&self, computer: &EngramState, deadline: u64) {
+        self.reopen_cloud(deadline);
+        self.complete_wipe_on(computer);
+    }
+
+    /// Start the wipe again once the cloud is open.
+    fn complete_wipe_on(&self, computer: &EngramState) {
+        let reply = dispatch_management_op(computer, BACKUP_WIPE_OP, &self.params).unwrap();
+        assert_eq!(reply["complete"], true, "{reply}");
+    }
+
+    /// Let the time pass that the cloud waits for earlier uploads.
+    fn reopen_cloud(&self, deadline: u64) {
         let account = self.state.enrollment().unwrap().account_id;
         let client = self.worker.client_for_account(account).unwrap();
         assert!((0..16).any(|_| {
@@ -228,8 +240,31 @@ impl Computers {
             assert_eq!(reply.status, 200, "{}", reply.text());
             reply.json().unwrap()["drained"] == true
         }));
-        let reply = dispatch_management_op(computer, BACKUP_WIPE_OP, &self.params).unwrap();
-        assert_eq!(reply["complete"], true, "{reply}");
+    }
+
+    /// Several nights on which a backup is due.
+    fn nights(&self) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for _ in 0..=CAPTURE_FAILURE_CEILING {
+            let params = self.params.clone();
+            runtime.block_on(capture_scheduler_tick(
+                Arc::clone(&self.state),
+                &due_capture_inputs(),
+                move |_| params,
+            ));
+        }
+    }
+
+    /// Check that nobody is told of a copied computer, and that waiting for the
+    /// wipe counts neither as a failure nor as a backup.
+    fn waits_for_the_wipe(&self, code: &str) -> Value {
+        let attempt = self.store().capture_attempt().unwrap().unwrap();
+        assert_eq!(attempt.outcome_code.as_deref(), Some(code), "{attempt:?}");
+        assert_eq!(attempt.consecutive_failures, 0);
+        let (_, detail, metrics) = self.state.health_report();
+        assert!(!detail.contains("Another computer"), "{detail}");
+        assert_eq!(metrics["captureHalted"], false, "{metrics}");
+        self.state.backup_overview(&self.params).unwrap()
     }
 
     fn wipe(&self) {
@@ -249,6 +284,11 @@ impl Computers {
         std::fs::remove_dir_all(self.home).unwrap();
         std::fs::remove_dir_all(self.other_home).unwrap();
     }
+}
+
+/// The time that a sentence names, for a cloud that opens again at `deadline`.
+fn time_left(deadline: u64) -> String {
+    crate::health::time_left_short(deadline.saturating_sub(backup_app::now_ms()))
 }
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -580,5 +620,98 @@ fn a_wipe_run_here_that_cleared_its_records_is_not_checked_real_worker() {
     assert_eq!(this.offsets(OLD), (7, 0), "not uploaded again yet");
     this.tick_until(OLD, 2);
     this.restart_unnoticed((7, 7));
+    this.close();
+}
+
+/// The wipe removed this computer's head, and the cloud stays closed for up to
+/// two days. That is neither a failure nor a sign of a copied computer.
+#[test]
+fn nightly_backups_wait_while_a_wipe_is_finishing_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb8) else {
+        return;
+    };
+    this.back_up();
+    let deadline = this
+        .start_wipe()
+        .expect("the uploads just now keep the cloud closed");
+    this.nights();
+    let shown = this.waits_for_the_wipe(engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE);
+    assert_eq!(shown["state"], "behind", "{shown}");
+    assert_eq!(
+        shown["code"],
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+    );
+    assert_eq!(
+        shown["sentence"],
+        format!(
+            "Cloud backup paused: a backup wipe is finishing; backups resume in {}",
+            time_left(deadline)
+        )
+    );
+    assert!(shown.get("lastBackupAt").is_none(), "{shown}");
+    assert!(
+        shown["nextBackupAt"].as_u64().unwrap() >= deadline,
+        "{shown}"
+    );
+    let history = this.state.backup_history(&json!({})).unwrap();
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "one row for all nights: {history}");
+    assert_eq!(items[0]["outcome"], "skipped");
+    assert_eq!(
+        items[0]["reason"],
+        "Cloud backup paused: a backup wipe is finishing"
+    );
+
+    // The daily check finds nothing left of the backup, and that is no damage.
+    let check = this
+        .state
+        .scheduled_verify_tick(&this.params, backup_app::now_ms() / 1000, true)
+        .unwrap();
+    assert_eq!(
+        check.outcome,
+        engram_store::ScheduledVerifyOutcome::Skipped,
+        "{check:?}"
+    );
+    let noted = this.store().publication_replan_exclusions().unwrap();
+    assert!(noted.is_empty(), "{noted:?}");
+
+    this.finish_wipe(deadline);
+    this.back_up();
+    let shown = this.state.backup_overview(&this.params).unwrap();
+    assert_eq!(shown["state"], "up_to_date", "{shown}");
+    this.close();
+}
+
+/// The computer that started the wipe has to finish it, and its page says so.
+#[test]
+fn backups_wait_until_a_wipe_started_here_is_finished_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xb9) else {
+        return;
+    };
+    this.back_up();
+    let deadline = this
+        .start_wipe_on(&this.state)
+        .expect("the uploads just now keep the cloud closed");
+    // Before any backup was due.
+    let shown = this.state.backup_overview(&this.params).unwrap();
+    assert_eq!(
+        shown["code"],
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+    );
+    this.reopen_cloud(deadline);
+    this.nights();
+    let shown = this.waits_for_the_wipe(engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE);
+    assert_eq!(shown["state"], "failing", "{shown}");
+    assert_eq!(
+        shown["sentence"],
+        "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it"
+    );
+
+    this.complete_wipe_on(&this.state);
+    this.back_up();
     this.close();
 }

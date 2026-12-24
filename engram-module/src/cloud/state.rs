@@ -127,6 +127,7 @@ impl CloudTarget {
         let usage = UsageReading::from_state(&state, now_ms());
         if let Some(observer) = usage_observer {
             observer.credit().observe(*account_id, &state);
+            observer.observe_wipe(*account_id, &state);
             if let Some(reading) = usage {
                 observer.observe(*account_id, reading);
             }
