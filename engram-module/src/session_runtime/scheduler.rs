@@ -38,6 +38,9 @@ pub(crate) struct SessionWriterScheduler {
     /// the session's upload lane. Only these may keep an already-due hub
     /// retry asking for a prompt wake; rebuilt on every tick.
     hub_bind_blocked: std::collections::HashSet<[u8; 16]>,
+    /// Conversations with records from here that another device holds: when to
+    /// ask for them again, and the delay that led to that time.
+    foreign_binds: std::collections::HashMap<[u8; 16], (u64, u64)>,
     binding_repair_after: Option<[u8; 16]>,
     binding_repair_rescan_at: Option<std::time::Instant>,
     binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
@@ -231,6 +234,21 @@ impl SessionWriterScheduler {
         }
     }
 
+    /// Another device holds this conversation. Its history is checked once now,
+    /// and the end of that check wakes the scheduler. Without a deadline of its
+    /// own the next request would follow at once, for as long as the other
+    /// device holds the conversation.
+    fn pause_foreign_bind(&mut self, session: [u8; 16]) {
+        let delay = self
+            .foreign_binds
+            .get(&session)
+            .map_or(30_000, |(_, delay)| (delay * 2).min(300_000));
+        self.foreign_binds.insert(
+            session,
+            (session_recovery_now_ms().saturating_add(delay), delay),
+        );
+    }
+
     fn record_deferral(&mut self, row: &engram_store::LeaseRow) -> Option<session::WriterDeferral> {
         let reason = session::WriterDeferral::for_row(row);
         if self.deferrals.insert(row.session_ref, reason) != Some(reason) {
@@ -252,6 +270,7 @@ impl SessionWriterScheduler {
             .chain(
                 self.retry_after
                     .values()
+                    .chain(self.foreign_binds.values().map(|(deadline, _)| deadline))
                     .filter(|deadline| **deadline > now),
             )
             .min()
@@ -1159,6 +1178,9 @@ impl EngramState {
         scheduler
             .hub_retry_delay_ms
             .retain(|session, _| held.binary_search(session).is_ok());
+        scheduler
+            .foreign_binds
+            .retain(|session, _| held.binary_search(session).is_ok());
         for session in held {
             let lane = self.session_lane_for(session);
             let Ok(lane) = lane.try_lock() else {
@@ -1194,10 +1216,12 @@ impl EngramState {
                     .map(|row| row.is_some_and(|row| row.state == engram_store::LeaseState::Active))
             };
             if !active().map_err(store_error)? {
-                if scheduler
-                    .retry_after
-                    .get(&session)
-                    .is_some_and(|retry| now < *retry)
+                let foreign = scheduler.foreign_binds.get(&session);
+                if foreign.is_some_and(|(deadline, _)| session_recovery_now_ms() < *deadline)
+                    || scheduler
+                        .retry_after
+                        .get(&session)
+                        .is_some_and(|retry| now < *retry)
                 {
                     continue;
                 }
@@ -1224,6 +1248,9 @@ impl EngramState {
                         // deadline here would hold that job back.
                         scheduler.retry_after.remove(&session);
                         scheduler.hub_retry_delay_ms.remove(&session);
+                        if lane.queued_verification() == Some(DoorVerification::ForeignHolder) {
+                            scheduler.pause_foreign_bind(session);
+                        }
                         handed_to_verification = true;
                         continue;
                     }
@@ -1268,6 +1295,7 @@ impl EngramState {
                 .map_err(store_error)?;
             scheduler.retry_after.remove(&session);
             scheduler.hub_retry_delay_ms.remove(&session);
+            scheduler.foreign_binds.remove(&session);
         }
         Ok(handed_to_verification)
     }

@@ -144,6 +144,9 @@ impl EngramStore {
     /// because they are about the replacement itself: the requests to set up
     /// backup, which belong to `setup_scope` and not to the account, and the
     /// signed records of a recovery that still has a step to go.
+    ///
+    /// The conversations go on under the new enrollment. This computer asks for
+    /// them by itself, except for those that another computer has taken over.
     pub fn clear_for_replacement(
         &self,
         setup_scope: Option<[u8; 16]>,
@@ -174,6 +177,12 @@ impl EngramStore {
                 while let Some(row) = rows.next()? {
                     tables.push(row.get::<_, String>(0)?);
                 }
+            }
+            if replacing {
+                conn.execute(
+                    "DELETE FROM lease_state WHERE loss_cause IS 'foreign_holder'",
+                    [],
+                )?;
             }
             hub_cuts::preserve_local_session_state(conn)?;
             hub_cuts::clear_cloud_cut_coordination(conn)?;
@@ -823,6 +832,53 @@ mod replacement_tests {
         store.save_backup_join_consent_cursor(3).unwrap();
         assert_eq!(requests(&store), [true, true]);
         (directory, store)
+    }
+
+    /// A conversation with one record. Returns its name in the list of those
+    /// that this computer asks for by itself.
+    fn conversation(store: &EngramStore, id: u8, uploaded: bool, foreign: bool) -> [u8; 16] {
+        let session = [id; 16];
+        store.append_session_wal(session, b"record").unwrap();
+        store
+            .put_lease_state(&crate::LeaseRow {
+                session_ref: session,
+                state: crate::LeaseState::LocalOnly,
+                classification_term: Some(1),
+                classification_token_hash: None,
+                classification_cloud_durable: None,
+                last_token_hash: None,
+                acquire_id: None,
+                pub_ok: crate::LeasePubOk::Ok,
+                renewal_deadline_unix_ms: None,
+                ack_through_seq: 0,
+            })
+            .unwrap();
+        if uploaded {
+            store.put_writer_uploaded_through(session, 1).unwrap();
+        }
+        if foreign {
+            let cause = crate::LeaseLossCause::ForeignHolder;
+            store.put_lease_loss_cause(session, Some(cause)).unwrap();
+        }
+        session
+    }
+
+    #[test]
+    fn a_replacement_leaves_conversations_to_the_computer_that_has_them() {
+        let (directory, store) = filled(None);
+        let own = [
+            conversation(&store, 1, true, false),
+            conversation(&store, 2, false, false),
+        ];
+        let taken = conversation(&store, 3, false, true);
+        store.clear_for_replacement(None).unwrap();
+        // A crash repeats the step.
+        store.clear_for_replacement(None).unwrap();
+        assert_eq!(store.locally_held_containers().unwrap(), own);
+        assert!(store.lease_states().unwrap().is_empty());
+        assert_eq!(store.session_wal_watermark(taken).unwrap(), 1, "it stays");
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

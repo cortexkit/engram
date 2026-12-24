@@ -1534,6 +1534,70 @@ fn hub_and_unknown_cut_reads_do_not_contact_the_worker() {
     std::fs::remove_dir_all(source_path).unwrap();
 }
 
+/// A computer that comes back into the backup has conversations that the cloud
+/// still counts as another device's. Asking for them must not become a loop,
+/// although the check of the other device's history wakes the scheduler.
+#[test]
+fn a_conversation_that_another_device_holds_is_asked_for_after_a_pause() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0x9d; 16];
+    let Some((worker, source_path, source, target, _params)) = held_fixture(3, id) else {
+        return;
+    };
+    session_fix_acquire(&source, &target, id);
+    let (path, receiver) = ceremony_test_state();
+    let store = receiver.store.as_ref().unwrap();
+    import_floor(&path, store, id, A, b"held", 3);
+    let receiver_keys = fold_scale_worker::second_device(&worker, &source);
+    install_enrollment(&receiver, &receiver_keys);
+    // Adding the second device moved the account's history on.
+    let source_keys = source.enrollment().unwrap();
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let mut scheduler = SessionWriterScheduler::default();
+    scheduler.before_verification = Some({
+        let checks = Arc::clone(&checks);
+        Arc::new(move || {
+            checks.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let now = session_wall_now_ms();
+    let mut tick_at = |ms: u64| {
+        cloud::SESSION_TEST_NOW_MS.set(Some(now + ms));
+        receiver.session_writer_scheduler_tick(&target, &mut scheduler);
+        checks.load(Ordering::SeqCst)
+    };
+    assert_eq!([0, 10, 20].map(&mut tick_at), [1, 1, 1]);
+    assert_eq!([31_000, 31_010].map(&mut tick_at), [2, 2]);
+    assert_eq!([62_000, 92_000].map(&mut tick_at), [2, 3], "a longer pause");
+    assert_eq!(store.locally_held_containers().unwrap(), [id]);
+
+    // The other device lets go.
+    cloud::SESSION_TEST_NOW_MS.set(None);
+    target.ensure_worker_token(&source_keys).unwrap();
+    release(&source, &target, id);
+    let mut scheduler = SessionWriterScheduler::default();
+    receiver.session_writer_scheduler_tick(&target, &mut scheduler);
+    receiver.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    assert!(store.locally_held_containers().unwrap().is_empty());
+    receiver.session_background.uploads.wait_until_idle();
+    drop(receiver);
+    drop(source);
+    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(source_path).unwrap();
+}
+
 /// Binding containers held under local authority runs any history
 /// verification as a job on the verification queue, never on the writer tick:
 /// a walk on the tick would hold every other session's recovery and uploads.

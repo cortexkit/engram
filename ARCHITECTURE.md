@@ -823,17 +823,24 @@ route and no implemented server reconstruction from R2 mirrors. See
 - **A computer that fell out.** A device that the account no longer lists, or
   whose vault lost the keys, gets a new device key and joins like a new computer
   (`enrollment/replace.rs`, `keystore/replacement.rs`). The cloud's word that a
-  device was removed only offers this. The old enrollment is replaced only if the
-  approver's chain continues the device's own and no longer lists its key, or if
-  the vault itself has answered for a minute that it has no keys. The new state is
-  written as `keystore.replacing.json` while its keys wait in the vault's ceremony
-  item. That file is the note: from then on the device counts as not enrolled,
-  the store forgets the old account's rows, the keys go into the vault, the old
+  device was removed is enough to offer this to the person, but not to replace
+  the old enrollment. That needs proof: the approver's chain continues the
+  device's own and no longer lists its key, or the vault itself has answered for
+  a minute that it has no keys. The new state is written as
+  `keystore.replacing.json` while its keys wait in the vault's ceremony item.
+  That file is the note: from then on the device counts as not enrolled, the
+  store forgets the old account's rows, the keys go into the vault, the old
   state moves to `keystore.replaced.json`, and the note becomes `keystore.json`.
-  Every start goes on from the note. After lost keys the new device signs the
-  removal of its old roster entry itself. The reason in that record says that the
-  backup keys stay as they are, so no other computer rotates them. The new state
-  file remembers the old entry until it is off the roster.
+  Every start goes on from the note. The cloud counts the session containers it
+  had open as the old identity's until that device lease ends, at most five
+  minutes after its last renewal. The device asks for its conversations under
+  the new identity, except for those that another device has taken over. While
+  another device, or the old identity, holds one, it asks again after 30 seconds
+  and then less and less often, up to every five minutes. After lost keys the
+  new device signs the removal of its old roster entry itself. The reason in
+  that record says that the backup keys stay as they are, so no other computer
+  rotates them. The new state file remembers the old entry until it is off the
+  roster.
 - **Unenroll.** After its purge check, the daemon writes an erasure marker,
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys
