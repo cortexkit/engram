@@ -243,8 +243,10 @@ pub(crate) fn restore_target_root(
 fn restore_row(
     store: &engram_store::EngramStore,
     rank: Option<u64>,
+    ks: &keystore::Keystore,
 ) -> Result<Option<engram_store::GenerationRow>, engram_store::EngramStoreError> {
-    if rank.is_none() {
+    // After a purge, no uploaded backup can be restored.
+    if rank.is_none() && !ks.cloud_purged {
         if let Some(uploaded) = store.newest_published_generation()? {
             return Ok(Some(uploaded));
         }
@@ -291,7 +293,7 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire_over_upload(self, RunKind::Restore)?;
-        self.restore_run_inner(params, None)
+        self.explain_read(self.restore_run_inner(params, None))
     }
 
     pub(crate) fn preflight_restore_job(
@@ -310,7 +312,7 @@ impl EngramState {
         let device = requested_generation_device(params)?.unwrap_or(ks.device_pseudonym);
         let own = device == ks.device_pseudonym;
         let local = if own {
-            restore_row(store, rank).map_err(store_error)?
+            restore_row(store, rank, ks).map_err(store_error)?
         } else {
             None
         };
@@ -396,7 +398,8 @@ impl EngramState {
         // cells carry full CommitRefs: a restore can start from the cell
         // alone.
         let local = if for_this_device {
-            restore_row(store, seq).map_err(|e| ("store_failed".to_string(), format!("{e}")))?
+            restore_row(store, seq, &ks)
+                .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
         } else {
             None
         };

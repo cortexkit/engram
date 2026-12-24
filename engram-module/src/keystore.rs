@@ -137,8 +137,9 @@ pub struct Keystore {
     /// manifest signatures verify against ANY member (a recovered
     /// machine restores generations signed by the lost device).
     pub roster_devices: Vec<([u8; 32], [u8; 16])>,
-    /// Cloud deletion is terminal, but local staged data remains usable in
-    /// local-only mode until the user explicitly enrolls again.
+    /// The account's backups were deleted for good. The data of uploaded
+    /// backups went with them, because staging doesn't keep it. Nothing is
+    /// backed up until the person enrolls again.
     pub cloud_purged: bool,
     /// True only after the caller explicitly re-entered the genesis recovery
     /// code. Older keystores lack this field and therefore remain honestly
@@ -248,6 +249,13 @@ impl Keystore {
     /// device reuses its own staged objects.
     pub fn is_cloud_enrollment(&self) -> bool {
         self.cloud_quota_bytes.is_some() || self.cloud_account
+    }
+
+    /// Whether a new backup builds on this computer's own staged objects,
+    /// because no cloud holds any: there is no cloud account, or its backups
+    /// were deleted.
+    pub(crate) fn builds_on_staging(&self) -> bool {
+        !self.is_cloud_enrollment() || self.cloud_purged
     }
 
     /// The newest locally held (epoch, BMK) pair for sealing new objects.

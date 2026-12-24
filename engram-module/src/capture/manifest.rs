@@ -730,7 +730,7 @@ impl EngramState {
         };
         let base = match published {
             Some(row) => Some(row.clone()),
-            None if !ks.is_cloud_enrollment() => store
+            None if ks.builds_on_staging() => store
                 .generation(None)
                 .map_err(|error| unreadable("the newest local generation", format!("{error:?}")))?,
             None => None,
@@ -738,7 +738,7 @@ impl EngramState {
         let Some(base) = base else {
             return Ok(None);
         };
-        let (journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
+        let (mut journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
             (
                 "carry_forward_unavailable".to_string(),
                 format!(
@@ -750,6 +750,9 @@ impl EngramState {
                 ),
             )
         })?;
+        if let Some(kf) = self.keystore.as_ref().filter(|_| ks.cloud_purged) {
+            super::after_purge::keep_staged_entries(&mut journal, &kf.data_dir().join("staging"));
+        }
         Ok(Some(CarryBase {
             generation: base.device_seq,
             key_epoch: base.key_epoch,

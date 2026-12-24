@@ -285,10 +285,7 @@ impl Jobs {
                     "The job stopped on an internal failure.".into(),
                 ))
             });
-            let result = result.map_err(|refusal| match state.enrollment() {
-                Some(ks) => state.explain_read_refusal(ks.device_pseudonym, refusal),
-                None => refusal,
-            });
+            let result = state.explain_read(result);
             job.finish(result.map_err(Refusal::from), &params, kind);
             let mut active = state.backup_jobs.active.lock().unwrap();
             drop(guard);

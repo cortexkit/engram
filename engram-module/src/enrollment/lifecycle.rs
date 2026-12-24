@@ -173,7 +173,7 @@ pub(crate) fn complete_local_purge(
     state.backup_setup.purged(account_id, cleanup_until_ms);
     let cleanup = cloud::purge_cleanup_message(cleanup_until_ms);
     Ok(
-        json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud account state deleted; local staged data remains available in local-only mode", "cloudCleanup": cleanup, "job": result }),
+        json!({ "purged": true, "complete": true, "status": "purged", "detail": "the backup account and its backups were deleted from the cloud; the data of uploaded backups is gone from this computer, too, and nothing is backed up here until backup is turned on again", "cloudCleanup": cleanup, "job": result }),
     )
 }
 

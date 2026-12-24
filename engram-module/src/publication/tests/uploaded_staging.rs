@@ -430,3 +430,106 @@ fn a_restore_of_the_newest_backup_takes_one_that_can_be_restored() {
     let error = f.restore(&waiting, "waiting").unwrap_err();
     assert!(error.starts_with("cloud_read_error"), "{error}");
 }
+
+/// The data of an uploaded backup is only in the cloud. Once the person has
+/// deleted the backups there, nothing here may still promise or reuse it.
+#[test]
+fn after_a_purge_a_backup_here_holds_all_its_data() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe9) else { return };
+    f.state.settings.test_cloud_url(&f.proxy.url());
+    f.stage();
+    let uploaded = f.publish();
+    let purge = json!({"confirmPhrase": "delete my cloud backups permanently"});
+    let purged = f.state.purge(&f.with(purge)).unwrap();
+    let detail = purged["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("the data of uploaded backups is gone from this computer, too"),
+        "{detail}"
+    );
+
+    let gone = f.restore(&uploaded, "uploaded").unwrap_err();
+    assert!(gone.starts_with("cloud_purged: The backups"), "{gone}");
+    assert!(gone.contains("gone from this computer, too"), "{gone}");
+
+    // Nothing asks for a copy on this computer's own disk.
+    let staged = || f.state.store.as_ref().unwrap().unpublished_count().unwrap();
+    let refused = f.state.backup_run_management(&f.params).unwrap_err();
+    assert_eq!(refused.0, "publish_cloud_purged");
+    assert_eq!(staged(), 0);
+    f.state.refresh_health_cache();
+    let (_, _, metrics) = f.state.health_report();
+    assert_eq!(metrics["backupProblem"]["code"], "cloud_purged");
+    assert_eq!(
+        metrics["backupProblem"]["sentence"],
+        "The backups of this account were deleted, so nothing is backed up on this computer."
+    );
+
+    // An operator can still ask for one, and it is complete.
+    let capture = || {
+        let run = f
+            .state
+            .backup_run_management(&f.with(json!({"captureOnly": true})))
+            .unwrap();
+        f.row(&run["generation"])
+    };
+    let first = capture();
+    f.restore(&first, "first").unwrap();
+    // The next one reuses what is really in staging.
+    let second = capture();
+    let data = |row| {
+        files(&staging_dir_of(&f.state, row))
+            .into_iter()
+            .filter(|(_, bytes)| is_data(bytes))
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+    };
+    assert!(
+        data(&second) < data(&first),
+        "{} of {} bytes were written again",
+        data(&second),
+        data(&first)
+    );
+    f.restore(&second, "second").unwrap();
+    let newest = f.path.join("newest");
+    let reply = f
+        .state
+        .restore_run(&f.with(json!({"targetRoot": newest})))
+        .unwrap();
+    assert_eq!(reply["generation"], second.device_seq);
+}
+
+/// An unreadable catalog keeps the module's earlier copy. After a purge there is
+/// one only if a backup made since then holds it.
+#[test]
+fn after_a_purge_no_entry_is_carried_without_its_data() {
+    let _guards = serial();
+    let Some((worker, data_home, state, params)) = fleet_worker_fixture([0xea; 16]) else {
+        return;
+    };
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    write_fleet_module(&data_home, "beta", "beta/tree", 0x22);
+    let run = state.backup_run_management(&params).unwrap();
+    assert_eq!(run["published"], true);
+    let mut purge = params.clone();
+    purge["confirmPhrase"] = json!("delete my cloud backups permanently");
+    state.purge(&purge).unwrap();
+
+    let mut params = params.clone();
+    params["captureOnly"] = json!(true);
+    let catalog = data_home.join("alpha/engram-catalog.json");
+    let good = std::fs::read(&catalog).unwrap();
+    let entries = |broken: bool| {
+        let catalog_text: &[u8] = if broken { b"{" } else { &good };
+        std::fs::write(&catalog, catalog_text).unwrap();
+        let run = state.backup_run_management(&params).unwrap();
+        run_journal(&state, &run)
+            .entries
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(entries(true), ["beta/tree"]);
+    assert_eq!(entries(false), ["alpha/tree", "beta/tree"]);
+    assert_eq!(entries(true), ["alpha/tree", "beta/tree"]);
+    drop(worker);
+}

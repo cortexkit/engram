@@ -1,3 +1,4 @@
+mod after_purge;
 pub(crate) mod dedup;
 pub(crate) mod manifest;
 pub(crate) mod page_maps;

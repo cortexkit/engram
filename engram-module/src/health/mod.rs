@@ -209,6 +209,8 @@ pub(crate) struct HealthSnapshot {
     pub(crate) session_backup: SessionBackupStatus,
     pub(crate) session_phases: std::collections::BTreeMap<SessionBackupPhase, usize>,
     pub(crate) local_sessions_only: bool,
+    /// The account's backups were deleted from this computer.
+    pub(crate) cloud_purged: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
@@ -754,6 +756,7 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             crate::https::CERTIFICATE_UNVERIFIED_MESSAGE.into()
         }
         "publish_device_not_enrolled" => REMOVED_COMPUTER_SENTENCE.into(),
+        backup_app::PURGED_PUBLISH_CODE => backup_app::PURGED_SENTENCE.into(),
         "publish_cloud_equivocation_detected" => COPIED_COMPUTER_SENTENCE.into(),
         "publish_cloud_publish_terminal" => {
             "Cloud backup failing: the cloud refused the backup".into()
@@ -1196,7 +1199,7 @@ pub(crate) fn capture_outcome_class(code: &str) -> &'static str {
         "invalid_request" => "caller",
         // Configuration, not failure: the module cannot capture until an
         // operator acts, and it will not start on its own.
-        "not_enrolled" | "no_storage" => "unconfigured",
+        "not_enrolled" | "no_storage" | backup_app::PURGED_PUBLISH_CODE => "unconfigured",
         // Real failures (capture_failed, dedup_map_unreadable,
         // store_unreadable, keystore_unreadable, stale_dedup_plan_degraded and
         // any code not named above): repeated scheduler attempts are bounded
@@ -1510,6 +1513,7 @@ impl EngramState {
             && !keystore_unreadable
             && !snap.keys_out_of_date
             && !removed
+            && !snap.cloud_purged
             && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
@@ -1599,6 +1603,14 @@ impl EngramState {
         {
             detail = format!("{REMOVED_COMPUTER_SENTENCE} {detail}");
             summary_reasons.insert(0, REMOVED_COMPUTER_SENTENCE.into());
+        }
+        if snap.cloud_purged
+            && !summary_reasons
+                .iter()
+                .any(|reason| reason.starts_with(backup_app::PURGED_SENTENCE.trim_end_matches('.')))
+        {
+            detail = format!("{} {detail}", backup_app::PURGED_SENTENCE);
+            summary_reasons.insert(0, backup_app::PURGED_SENTENCE.into());
         }
         let keys_lost = self
             .keystore
@@ -1692,6 +1704,8 @@ impl EngramState {
             Some(("keystore_unreadable", detail.as_str()))
         } else if let Some(failure) = &key_failure {
             Some((failure.code(), failure.sentence(keys_lost)))
+        } else if snap.cloud_purged {
+            Some((backup_app::PURGED_CODE, backup_app::PURGED_SENTENCE))
         } else if removed {
             Some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE))
         } else if snap.keys_out_of_date {
@@ -2432,6 +2446,9 @@ impl EngramState {
             session_backup: self.session_backup_status(),
             session_phases: Default::default(),
             local_sessions_only,
+            cloud_purged: enrollment
+                .as_ref()
+                .is_some_and(|enrolled| enrolled.state.cloud_purged),
             enrolled: enrollment.is_some(),
             keystore_error,
             missing_recovery_key: enrollment.as_ref().is_some_and(|enrollment| {

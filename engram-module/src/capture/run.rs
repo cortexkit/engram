@@ -378,6 +378,14 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
+        if ks.cloud_purged && params["captureOnly"].as_bool() != Some(true) {
+            // Refused before anything is read: a full copy of all data on this
+            // computer's own disk would be left behind each time.
+            return Err((
+                backup_app::PURGED_PUBLISH_CODE.into(),
+                backup_app::PURGED_SENTENCE.into(),
+            ));
+        }
         ks.require_current_bmks()?;
         let project_discovery = project
             .map(|project| self.discover_project(project.id))
@@ -399,7 +407,12 @@ impl EngramState {
         ))?;
         ks.require_current_bmks()?;
         // All reuse providers and the immutable CAS base share this selection.
-        let published_head = store.newest_published_generation().map_err(store_error)?;
+        // The rows of uploaded backups outlive a purge, but their data doesn't.
+        let published_head = if ks.cloud_purged {
+            None
+        } else {
+            store.newest_published_generation().map_err(store_error)?
+        };
         // Capture set: explicit {descriptorPath, sourceRoot} params
         // (single-module mode, tests and targeted runs), or — absent
         // both — discover catalogs by walking the CortexKit daemon's module
@@ -832,7 +845,7 @@ impl EngramState {
                     ));
                 }
             }
-        } else if !ks.is_cloud_enrollment() {
+        } else if ks.builds_on_staging() {
             // A LOCAL-ONLY enrollment (no cloud account at all) is the opposite
             // case: its reusable set is local staging, which is exactly what
             // the stored map names, and no reuse can be refused. Dropping it
@@ -848,6 +861,9 @@ impl EngramState {
             // objects here until every publish was refused
             // `reuse_not_in_source` (`Keystore::is_cloud_enrollment`).
             dedup = load_dedup_map(store, &ks).unwrap_or_default();
+            if ks.cloud_purged {
+                super::after_purge::keep_staged_rows(&mut dedup, &kf.data_dir().join("staging"));
+            }
             // Filetree pack members are never persisted, so they come from the
             // head this capture builds on. A local-only device has no published
             // head; its head is its newest local generation, the one the new

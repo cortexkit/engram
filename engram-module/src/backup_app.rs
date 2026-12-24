@@ -60,6 +60,18 @@ pub(crate) fn not_in_backup() -> Refusal {
     (NOT_IN_BACKUP_CODE.into(), REMOVED_COMPUTER_SENTENCE.into())
 }
 
+/// The person deleted the account's backups on this computer.
+pub(crate) const PURGED_CODE: &str = "cloud_purged";
+pub(crate) const PURGED_PUBLISH_CODE: &str = "publish_cloud_purged";
+pub(crate) const PURGED_SENTENCE: &str =
+    "The backups of this account were deleted, so nothing is backed up on this computer.";
+const PURGED_READ_SENTENCE: &str = "The backups of this account were deleted. The data of a \
+    backup that had been uploaded is gone from this computer, too, so it can't be restored.";
+
+pub(crate) fn backups_deleted() -> Refusal {
+    (PURGED_CODE.into(), PURGED_READ_SENTENCE.into())
+}
+
 pub(crate) const NO_CLOUD_CODE: &str = "publish_cloud_not_configured";
 /// An upload that stopped to make way for a person's request or for a pause.
 pub(crate) const STEPPED_ASIDE_CODE: &str = "upload_stepped_aside";

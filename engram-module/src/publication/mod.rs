@@ -230,7 +230,7 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire_over_upload(self, RunKind::Restore)?;
-        self.export_generation_inner(params, None)
+        self.explain_read(self.export_generation_inner(params, None))
     }
 
     pub(crate) fn validate_export_job(
@@ -612,9 +612,8 @@ impl EngramState {
             self.backup_activity.uploading();
             if ks.cloud_purged {
                 return Err((
-                    "cloud_purged".into(),
-                    "cloud backups were purged; captureOnly remains available for local staging"
-                        .into(),
+                    backup_app::PURGED_CODE.into(),
+                    backup_app::PURGED_SENTENCE.into(),
                 ));
             }
             // A prior attempt may have committed just before losing its reply.
@@ -762,8 +761,8 @@ impl EngramState {
         self.backup_activity.uploading();
         if ks.cloud_purged {
             return Err((
-                "cloud_purged".into(),
-                "cloud backups were purged; captureOnly remains available for local staging".into(),
+                backup_app::PURGED_CODE.into(),
+                backup_app::PURGED_SENTENCE.into(),
             ));
         }
         let newest = store.newest_publication_head().map_err(store_error)?;

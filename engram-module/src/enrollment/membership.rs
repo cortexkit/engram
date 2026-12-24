@@ -109,8 +109,20 @@ impl EngramState {
         }
     }
 
-    /// The refusal for a read that failed because the cloud no longer lists
-    /// this computer, and `refusal` for every other one.
+    /// `explain_read_refusal` for the result of an operation as a whole.
+    pub(crate) fn explain_read<T>(
+        &self,
+        result: Result<T, (String, String)>,
+    ) -> Result<T, (String, String)> {
+        result.map_err(|refusal| match self.enrollment() {
+            Some(ks) => self.explain_read_refusal(ks.device_pseudonym, refusal),
+            None => refusal,
+        })
+    }
+
+    /// The refusal for a read that failed because the account's backups were
+    /// deleted or the cloud no longer lists this computer, and `refusal` for
+    /// every other one.
     pub(crate) fn explain_read_refusal(
         &self,
         device: Id,
@@ -120,7 +132,11 @@ impl EngramState {
             refusal.0.as_str(),
             "cloud_read_error" | "cloud_unreachable" | "cloud_credential_failed"
         );
-        if from_cloud && self.membership.is_removed(device) {
+        // After a purge, a backup can also have lost its folder in staging.
+        let unavailable = from_cloud || refusal.0 == "objects_unavailable";
+        if unavailable && self.enrollment().is_some_and(|ks| ks.cloud_purged) {
+            backup_app::backups_deleted()
+        } else if from_cloud && self.membership.is_removed(device) {
             backup_app::not_in_backup()
         } else {
             refusal

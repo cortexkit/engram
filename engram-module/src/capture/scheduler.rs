@@ -907,6 +907,11 @@ pub(crate) async fn scheduler_loop_with_params(
                 // This sweep is independent of taking backups. In particular,
                 // pausing must not change the restore journal retention policy.
                 state.sweep_restore_retention(unix_now_secs()).log();
+                if ks.cloud_purged {
+                    // The person deleted the account's backups. There is no
+                    // cloud to upload to, to drain to or to check.
+                    return None;
+                }
                 // A pause must not cost what is uploaded already, either.
                 state.extend_waiting_reservations(&scheduler_params);
                 let now_ms = backup_app::now_ms();

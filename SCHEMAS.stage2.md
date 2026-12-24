@@ -594,6 +594,12 @@ damaged. `detail.object` names the object (32 hex) and `detail.retryable` is
 `true`: run the same call again once the source is reachable. A
 `restore.run` refused this way has changed no live target.
 
+After a purge, the data of uploaded backups is gone from this computer, too.
+Restores, exports and lists then refuse with `cloud_purged` and a sentence that
+says so. `backup.run` refuses with `publish_cloud_purged` before it reads
+anything, and nothing is scheduled any more. Only `captureOnly` still makes a
+backup here; it reuses what is in staging and nothing else.
+
 An object that no source holds, or whose bytes fail authentication, is still
 reported as damage: `object_corrupt` for index pieces and `restore_failed`
 from `restore.run` for data objects. `restore_failed` mentions the target parent only when writing the
