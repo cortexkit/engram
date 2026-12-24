@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 /// These rows describe files in the local folders, which neither unenroll nor
 /// a backup wipe removes. Dropping the baseline would reinterpret a local
 /// edit or deletion on the next bring as if the folder had never been merged.
-pub(super) const LOCAL_TABLES: [&str; 3] = [
+pub(super) const LOCAL_TABLES: [&str; 4] = [
     "project_file_baselines",
+    "project_file_machines",
     "project_file_sources",
     "project_file_log",
 ];
@@ -50,12 +51,30 @@ pub(super) const MIGRATION: Migration = Migration {
     ",
 };
 
+/// A computer that gets back into the backup has a new id and is still the same
+/// machine. The table is separate because the program before it adds baselines
+/// without naming their columns, which a further column would break after a
+/// downgrade.
+pub(super) const MACHINE_MIGRATION: Migration = Migration {
+    version: 86,
+    statements: "
+        CREATE TABLE project_file_machines (
+            target_root TEXT NOT NULL,
+            computer BLOB NOT NULL CHECK(length(computer) = 16),
+            machine TEXT NOT NULL,
+            PRIMARY KEY(target_root, computer)
+        ) WITHOUT ROWID;
+    ",
+};
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FileBaseline {
     /// The content the last bring left at this path, and the computer it came
     /// from.
     pub digest: Option<[u8; 32]>,
     pub computer: Option<[u8; 16]>,
+    /// The machine id of that computer, if it had published one.
+    pub machine: Option<String>,
     pub copies: BTreeMap<String, [u8; 32]>,
 }
 
@@ -79,15 +98,21 @@ impl EngramStore {
     ) -> Result<BTreeMap<String, FileBaseline>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let mut query = conn.prepare(
-                "SELECT relative_path,digest,copies,computer FROM project_file_baselines WHERE target_root=?",
+                "SELECT relative_path,digest,copies,computer,machine FROM project_file_baselines
+                 LEFT JOIN project_file_machines USING(target_root,computer)
+                 WHERE target_root=?",
             )?;
             let rows = query.query_map([root], |row| {
                 let copies: String = row.get(2)?;
                 let copies = serde_json::from_str(&copies).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error))
                 })?;
-                let baseline =
-                    FileBaseline { digest: row.get(1)?, computer: row.get(3)?, copies };
+                let baseline = FileBaseline {
+                    digest: row.get(1)?,
+                    computer: row.get(3)?,
+                    machine: row.get(4)?,
+                    copies,
+                };
                 Ok((row.get(0)?, baseline))
             })?;
             rows.collect()
@@ -121,7 +146,9 @@ impl EngramStore {
                 return Ok(());
             }
             conn.execute(
-                "INSERT INTO project_file_baselines VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                "INSERT INTO project_file_baselines(target_root,relative_path,digest,copies,
+                    computer,source_path,generation,brought_at_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(target_root,relative_path) DO UPDATE SET
                     digest=excluded.digest,copies=excluded.copies,computer=excluded.computer,
                     source_path=excluded.source_path,generation=excluded.generation,
@@ -137,6 +164,14 @@ impl EngramStore {
                     at
                 ],
             )?;
+            if let Some(machine) = &source.machine {
+                conn.execute(
+                    "INSERT INTO project_file_machines(target_root,computer,machine)
+                     VALUES(?1,?2,?3)
+                     ON CONFLICT(target_root,computer) DO UPDATE SET machine=excluded.machine",
+                    params![source.target_root, source.computer, machine],
+                )?;
+            }
             Ok(())
         })
     }
@@ -218,7 +253,9 @@ pub(super) fn record_source(
     let at = sql_u64(source.brought_at_ms)?;
     let outcome = source.outcome.to_string();
     conn.execute(
-        "INSERT INTO project_file_sources VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO project_file_sources(target_root,project_id,computer,machine,name,
+            source_path,generation,brought_at_ms,outcome)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(target_root) DO UPDATE SET project_id=excluded.project_id,
             computer=excluded.computer,machine=excluded.machine,name=excluded.name,
             source_path=excluded.source_path,generation=excluded.generation,
@@ -284,6 +321,7 @@ mod tests {
         let baseline = FileBaseline {
             digest: Some([9; 32]),
             computer: Some(source.computer),
+            machine: source.machine.clone(),
             copies: [("x.from-Desktop".into(), [7; 32])].into(),
         };
         store.record_project_file(&source, "x", &baseline).unwrap();
@@ -327,6 +365,77 @@ mod tests {
                 .unwrap()
                 .rows[0]["seq"],
             1002
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The program before `project_file_machines` brings files into the same
+    /// store after a downgrade.
+    #[test]
+    fn the_previous_program_brings_files_as_before() {
+        let previous = &crate::MIGRATIONS
+            [..crate::MIGRATIONS.partition_point(|m| m.version < MACHINE_MIGRATION.version)];
+        let dir = crate::tests::store_dir();
+        let descriptor = crate::tests::descriptor_at(&dir);
+        let store = EngramStore::open(&descriptor).unwrap();
+        let source = ProjectFileSource {
+            target_root: "/project".into(),
+            project_id: "project".into(),
+            computer: [3; 16],
+            machine: Some("0123456789abcdef0123456789abcdef".into()),
+            name: None,
+            path: "/other".into(),
+            generation: 1,
+            brought_at_ms: 1,
+            outcome: json!({}),
+        };
+        let baseline = |digest| FileBaseline {
+            digest: Some([digest; 32]),
+            computer: Some(source.computer),
+            machine: source.machine.clone(),
+            copies: Default::default(),
+        };
+        for path in ["edited", "same"] {
+            store
+                .record_project_file(&source, path, &baseline(1))
+                .unwrap();
+        }
+        drop(store);
+
+        let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+        for path in ["edited", "new"] {
+            old.with_conn_fenced(|conn| {
+                // As that program has it.
+                conn.execute(
+                    "INSERT INTO project_file_baselines VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(target_root,relative_path) DO UPDATE SET
+                    digest=excluded.digest,copies=excluded.copies,computer=excluded.computer,
+                    source_path=excluded.source_path,generation=excluded.generation,
+                    brought_at_ms=excluded.brought_at_ms",
+                    params![
+                        "/project",
+                        path,
+                        [2u8; 32],
+                        "{}",
+                        source.computer,
+                        "/other",
+                        2,
+                        2
+                    ],
+                )
+            })
+            .unwrap();
+        }
+        drop(old);
+
+        // The machine belongs to the computer, so files of both programs have it.
+        let store = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            store.project_file_baselines("/project").unwrap(),
+            [("edited", 2), ("new", 2), ("same", 1)]
+                .map(|(path, digest)| (path.to_string(), baseline(digest)))
+                .into()
         );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();

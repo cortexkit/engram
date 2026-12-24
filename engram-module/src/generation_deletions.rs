@@ -39,6 +39,13 @@ impl ReadChain {
         Self::from_wires(ks, &wires)
     }
 
+    /// The computers that are on the account's signed list now.
+    pub(crate) fn listed_computers(&self) -> Result<std::collections::BTreeSet<Id>, ReadError> {
+        engram_core::control::verify_chain(&self.0)
+            .map(|roster| roster.devices.into_values().collect())
+            .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))
+    }
+
     pub(crate) fn manifest_verifier(&self) -> Result<crate::ManifestVerifier, ReadError> {
         crate::manifest_verifier(&self.0)
     }

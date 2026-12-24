@@ -384,10 +384,27 @@ fn after_rename() -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether the file came from this source under an id it had before. A removed
+/// or emptied computer gets back into the backup with a new one. A copied
+/// computer shares its machine id with the original, so the old id must be off
+/// the account's list: two listed computers are never one.
+fn from_an_earlier_id(
+    baseline: &FileBaseline,
+    record: &ProjectFileSource,
+    listed: &BTreeSet<[u8; 16]>,
+) -> bool {
+    baseline.machine.is_some()
+        && baseline.machine == record.machine
+        && baseline.computer.is_some_and(|id| !listed.contains(&id))
+}
+
+/// `listed` holds the computers on the account's signed list.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     root: &Root,
     store: &EngramStore,
     record: &ProjectFileSource,
+    listed: &BTreeSet<[u8; 16]>,
     entries: Vec<Entry>,
     source: &impl MergeSource,
     bring: bool,
@@ -402,6 +419,11 @@ pub(super) fn run(
     let mut baselines = store
         .project_file_baselines(&record.target_root)
         .map_err(crate::store_error)?;
+    for baseline in baselines.values_mut() {
+        if from_an_earlier_id(baseline, record, listed) {
+            baseline.computer = Some(record.computer);
+        }
+    }
     let label = source_label(record);
     let mut reader = FileItemReader::default();
     for (path, item) in &files {
@@ -595,6 +617,9 @@ mod tests {
         store: EngramStore,
         /// The computer the files come from, and its name.
         from: std::cell::Cell<(u8, &'static str)>,
+        /// The machine id it published, and the ids on the account's list.
+        machine: std::cell::Cell<Option<&'static str>>,
+        listed: std::cell::RefCell<BTreeSet<[u8; 16]>>,
     }
 
     impl Fixture {
@@ -607,6 +632,8 @@ mod tests {
                 target,
                 store: state.store.unwrap(),
                 from: std::cell::Cell::new((3, "Other PC")),
+                machine: Default::default(),
+                listed: Default::default(),
             }
         }
 
@@ -657,7 +684,7 @@ mod tests {
                 target_root: self.target.to_string_lossy().into(),
                 project_id: "project".into(),
                 computer: [self.from.get().0; 16],
-                machine: None,
+                machine: self.machine.get().map(Into::into),
                 name: Some(self.from.get().1.into()),
                 path: "/other".into(),
                 generation: 1,
@@ -670,6 +697,7 @@ mod tests {
                 &root,
                 &self.store,
                 &record,
+                &self.listed.borrow(),
                 vec![entry],
                 &chunks,
                 bring,
@@ -948,6 +976,49 @@ mod tests {
         assert_eq!(first["updated"], json!(["plan"]));
         assert_eq!(first["removedOnSource"], json!(["only-first"]));
         assert_eq!(f.get("plan"), "v3");
+    }
+
+    /// Computer 3 left the account's list and is back as computer 5.
+    #[test]
+    fn project_files_of_a_computer_with_a_new_id_go_on_as_before() {
+        let brought = |machines: [Option<&'static str>; 2], listed: &[u8]| {
+            let f = Fixture::new();
+            f.machine.set(machines[0]);
+            f.bring(&[("plan", "v1"), ("gone", "x"), ("edited", "old")]);
+            f.put("edited", "my edit");
+            f.from.set((5, "Other PC"));
+            f.machine.set(machines[1]);
+            *f.listed.borrow_mut() = listed.iter().map(|id| [*id; 16]).collect();
+            let first = f.bring(&[("plan", "v2"), ("edited", "new")]);
+            let second = f.bring(&[("plan", "v3"), ("edited", "new")]);
+            (first, second, f.get("plan"), f.get("edited"))
+        };
+        let same = [Some("one"), Some("one")];
+        let (first, second, plan, edited) = brought(same, &[5, 7]);
+        for report in [&first, &second] {
+            assert_eq!(report["updated"], json!(["plan"]), "{report}");
+            assert_eq!(report["removedOnSource"], json!(["gone"]), "{report}");
+            assert_eq!(
+                report["conflicts"],
+                json!([{"path":"edited","copy":"edited.from-Other PC"}]),
+                "{report}"
+            );
+        }
+        assert_eq!((plan.as_str(), edited.as_str()), ("v3", "my edit"));
+
+        // A copied computer beside its original, another machine, and files
+        // that were brought before the machine was noted.
+        for (machines, listed) in [
+            (same, &[3, 5][..]),
+            ([Some("one"), Some("two")], &[5]),
+            ([None, Some("one")], &[5]),
+            ([None, None], &[5]),
+        ] {
+            let (_, second, plan, edited) = brought(machines, listed);
+            assert_eq!(second["updated"], json!([]), "{machines:?}: {second}");
+            assert_eq!(second["removedOnSource"], json!([]), "{machines:?}");
+            assert_eq!((plan.as_str(), edited.as_str()), ("v1", "my edit"));
+        }
     }
 
     #[test]

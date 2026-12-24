@@ -179,6 +179,7 @@ fn transfer(
         mut record,
         entries,
         source,
+        listed,
     } = source::load(
         state,
         cloud,
@@ -202,6 +203,7 @@ fn transfer(
         &root,
         store,
         &record,
+        &listed,
         entries,
         &source,
         scope.is_some(),

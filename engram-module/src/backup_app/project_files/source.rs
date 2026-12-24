@@ -14,6 +14,8 @@ pub(super) struct Incoming {
     pub(super) record: ProjectFileSource,
     pub(super) entries: Vec<Entry>,
     pub(super) source: StagingSource,
+    /// The computers on the account's signed list.
+    pub(super) listed: std::collections::BTreeSet<[u8; 16]>,
 }
 
 fn not_backed_up() -> Error {
@@ -223,6 +225,7 @@ pub(super) fn load(
             },
             entries: loaded.entries,
             source,
+            listed: chain.listed_computers()?,
         });
     }
     Err(not_backed_up())
