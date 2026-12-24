@@ -126,3 +126,103 @@ fn only_the_damaged_objects_of_a_failed_check_are_uploaded_again() {
     drop(state);
     std::fs::remove_dir_all(data_home).unwrap();
 }
+
+/// What the check noted must outlive every upload that comes before the module
+/// with the damage is read again. `between` makes such uploads.
+fn damage_is_left_behind_after(
+    marker: u8,
+    before_check: impl FnOnce(&EngramState, &serde_json::Value),
+    between: impl FnOnce(&Arc<EngramState>, &serde_json::Value, &std::path::Path),
+) {
+    let _kdf_slot = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, data_home, state, params)) = fleet_worker_fixture([marker; 16]) else {
+        return;
+    };
+    let state = Arc::new(state);
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    std::fs::write(data_home.join("alpha/tree/large"), vec![0x5a; 3_000_000]).unwrap();
+    let root = repos::tests::unlinked_dir(&data_home).join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note"), b"project").unwrap();
+    register_test_roots(&state, vec![root]);
+    let back_up = || {
+        let run = state.backup_run_management(&params).unwrap();
+        assert_eq!(run["published"], true);
+        run_journal(&state, &run)
+    };
+    let lost = objects(&back_up(), "alpha/tree");
+    before_check(&state, &params);
+
+    let ks = state.enrollment().unwrap();
+    let target = state
+        .cloud_worker_target(&params, &ks, state.keystore.as_ref())
+        .unwrap();
+    *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(LossyCloud {
+        target,
+        lost: lost.clone(),
+    }));
+    let now = backup_app::now_ms() / 1000;
+    let check = state.scheduled_verify_tick(&params, now, true).unwrap();
+    assert_eq!(
+        check.outcome,
+        engram_store::ScheduledVerifyOutcome::Failed,
+        "{check:?}"
+    );
+
+    between(&state, &params, &data_home);
+    assert!(
+        objects(&back_up(), "alpha/tree").is_disjoint(&lost),
+        "the next backup was built on lost objects"
+    );
+    drop(worker);
+}
+
+#[test]
+fn a_project_backup_keeps_what_the_check_found() {
+    damage_is_left_behind_after(
+        0xd2,
+        |_, _| {},
+        |state, _, _| {
+            let request = json!({"projectId": "project", "requestKey": "one"});
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(crate::capture::project::handle(state, request))
+                .unwrap();
+        },
+    );
+}
+
+#[test]
+fn uploading_a_waiting_backup_keeps_what_the_check_found() {
+    damage_is_left_behind_after(
+        0xd3,
+        |state, params| {
+            let mut params = params.clone();
+            params["captureOnly"] = json!(true);
+            state.backup_run_management(&params).unwrap();
+        },
+        |state, params, _| {
+            assert_eq!(state.backup_publish(params).unwrap()["published"], true);
+        },
+    );
+}
+
+/// The backup carries the module's earlier copy, lost objects included.
+#[test]
+fn a_backup_that_cannot_read_the_catalog_keeps_what_the_check_found() {
+    damage_is_left_behind_after(
+        0xd4,
+        |_, _| {},
+        |state, params, data_home| {
+            let catalog = data_home.join("alpha/engram-catalog.json");
+            let good = std::fs::read(&catalog).unwrap();
+            std::fs::write(&catalog, "{").unwrap();
+            let run = state.backup_run_management(params).unwrap();
+            assert_eq!(run["published"], true);
+            std::fs::write(&catalog, good).unwrap();
+        },
+    );
+}

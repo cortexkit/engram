@@ -873,10 +873,12 @@ impl EngramState {
             // Member rows too: a refused pack must not be pinned again, so its
             // files are re-read and sealed into new packs by this capture.
             let removed = dedup.evict_object_ids(&excluded);
-            tracing::info!(
-                n_objects = removed,
-                "the cloud no longer has some data; it is backed up again"
-            );
+            if removed > 0 {
+                tracing::info!(
+                    n_objects = removed,
+                    "the cloud no longer has some data; it is backed up again"
+                );
+            }
         }
 
         // The generation closure bound (`GENERATION_CLOSURE_LIMIT`) is checked
@@ -933,10 +935,18 @@ impl EngramState {
                     // whole, once, and leaves the lost pages behind.
                     if !excluded.is_empty() {
                         published_tips.retain(|entry_id, _| {
-                            !base.journal.entries.get(entry_id).is_some_and(|items| {
+                            let lost = base.journal.entries.get(entry_id).is_some_and(|items| {
                                 engram_core::staging::entry_closure(items)
                                     .any(|object| excluded.contains(&object.object_id))
-                            })
+                            });
+                            if lost {
+                                tracing::info!(
+                                    entry_id = %entry_id,
+                                    "the cloud no longer has some data of a database; the whole \
+                                    database is backed up again"
+                                );
+                            }
+                            !lost
                         });
                     }
                     if wants_carry_sizes {

@@ -3262,7 +3262,6 @@ impl EngramStore {
                 params![sql_u64(next_journal_seq)?, previous_journal_object_id],
             )?;
             clear_publication_rows(conn, device_seq)?;
-            conn.execute("DELETE FROM publication_replan_exclusions", [])?;
             // Publication completes the cloud half of an already-staged
             // capture. Clear its failure circuit in this same transaction so
             // a recovered backlog cannot remain published yet capture-gated.
@@ -5305,6 +5304,11 @@ impl EngramStore {
         })
     }
 
+    /// Note objects that no later backup may reuse, because the cloud lost,
+    /// damaged or refused them. A publication keeps the notes: another backup
+    /// can still name such an object and be the one the next capture builds on.
+    /// An id is never used twice, so a note that is no longer needed costs only
+    /// its row. Clearing the enrollment or the account's backups removes them.
     pub fn put_publication_replan_exclusions(
         &self,
         object_ids: &[[u8; 16]],
@@ -12401,7 +12405,7 @@ mod tests {
         assert!(s.publication_attempt(seq).unwrap().is_none());
         assert!(s.publication_reservation([2; 16]).unwrap().is_none());
         assert!(s.publication_claim_batches([2; 16]).unwrap().is_empty());
-        assert!(s.publication_replan_exclusions().unwrap().is_empty());
+        assert_eq!(s.publication_replan_exclusions().unwrap(), [[3; 16]]);
         assert!(s.complete_publication(seq, 0, 0, 0, [0; 16]).is_err());
         assert_eq!(s.journal_cursor().unwrap(), (9, [9; 16]));
         assert!(s.delete_generation(seq, "test").is_err());
