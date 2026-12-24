@@ -378,7 +378,7 @@ fn a_pending_removal_finishes_after_the_recovery_key_changed() {
     let question = with_vault(2, || prepare_call(&a.state, REVOKE_OP, &params)).unwrap();
     let text = question.summary.unwrap();
     assert!(
-        text.contains("recovery key changed since the removal started"),
+        text.contains("recovery key has changed meanwhile"),
         "{text}"
     );
     assert!(a.cloud.state.lock().unwrap().requests.is_empty());

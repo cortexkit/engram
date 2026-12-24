@@ -306,8 +306,9 @@ the choice saved in its journal, even if the request supplies a different one.
 
 The question names the computer if this process has read its name from the
 cloud, and otherwise shows the first 8 characters of its ID. It also says that
-the removed computer's backups stay and use space. It doesn't mention further
-computers of the account: they get the changed keys by themselves.
+the removed computer's backups stay until the person deletes them. It doesn't
+mention further computers of the account: they get the changed keys by
+themselves.
 
 A rotation is refused as `recovery_key_outdated` while this computer's vault
 holds a recovery key the account has moved on from: it differs from the key on

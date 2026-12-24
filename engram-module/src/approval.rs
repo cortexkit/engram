@@ -98,7 +98,7 @@ impl RevokePlan {
                 let keys = if *decline_rotation {
                     " from your backups; the backup keys will not change"
                 } else if matches!(change, Some(KeyChange::NewKey(_))) {
-                    " and change the backup keys; your recovery key changed since the removal started, and the new one will open your backups"
+                    " and change the backup keys; your recovery key has changed meanwhile, and the new one will open your backups"
                 } else if matches!(change, Some(KeyChange::Moved(_))) {
                     " and change the backup keys; backup recovery moved to your vault's recovery key since the removal started"
                 } else if *moves_recovery == Some(true) {
@@ -111,7 +111,7 @@ impl RevokePlan {
                     " from your backups and change the backup keys; your recovery key still works"
                 };
                 let words = |computer: &str| {
-                    format!("{effect} {computer}{keys}. Its backups stay and use space.")
+                    format!("{effect} {computer}{keys}. Its backups stay until you delete them.")
                 };
                 let room = SUMMARY_LIMIT.saturating_sub(width(&words("")));
                 let computer = hex_to_16(target).map_or_else(
@@ -1222,7 +1222,7 @@ mod tests {
             "{shown}"
         );
         assert!(
-            shown.ends_with(". Its backups stay and use space."),
+            shown.ends_with(". Its backups stay until you delete them."),
             "{shown}"
         );
         // The others get the changed keys by themselves.
@@ -1230,18 +1230,18 @@ mod tests {
         assert_eq!(
             ask(laptop, true, &[own, laptop, studio, mini]),
             "remove computer \"Laptop\" from your backups; the backup keys will not change. \
-             Its backups stay and use space."
+             Its backups stay until you delete them."
         );
         // Two computers with one name, and one whose name was never read.
         assert_eq!(
             ask(studio, true, &[own, studio, mini]),
             "remove computer \"MacBook Pro\" (a2a2a2a2) from your backups; the backup keys will \
-             not change. Its backups stay and use space."
+             not change. Its backups stay until you delete them."
         );
         assert_eq!(
             ask(unknown, true, &[own, unknown]),
             "remove computer a4a4a4a4 from your backups; the backup keys will not change. Its \
-             backups stay and use space."
+             backups stay until you delete them."
         );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
@@ -1294,7 +1294,7 @@ mod tests {
             assert!(name.starts_with("Mira"), "{question}");
             assert!(name.ends_with("Studio"), "{question}");
             assert!(
-                question.ends_with(". Its backups stay and use space."),
+                question.ends_with(". Its backups stay until you delete them."),
                 "{question}"
             );
             let loses_the_code = matches!(
