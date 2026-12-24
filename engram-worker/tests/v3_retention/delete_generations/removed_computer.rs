@@ -107,6 +107,27 @@ fn a_removed_computers_newest_backup_goes_with_its_head_and_last_copies() {
 }
 
 #[test]
+fn deleting_an_older_backup_leaves_what_the_newest_one_holds() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    seed(&t, now);
+    let [newest, _] = holds(&t);
+    expect(&send(&t, &wire(&t, &[(1, id16(1))])), 200);
+    assert_eq!(
+        holds(&t),
+        [
+            newest,
+            json!([
+                {"entry":hex(&ENTRY).to_uppercase(),"rank":1,"released":1},
+                {"entry":hex(&id16(21)).to_uppercase(),"rank":2,"released":0},
+            ]),
+        ]
+    );
+    assert_eq!(t.state(DEVICE, 2), Some(0));
+}
+
+#[test]
 fn a_computer_on_the_roster_when_the_act_lands_is_protected() {
     let (_h, t) = setup();
     let now = t.now();
