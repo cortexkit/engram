@@ -50,7 +50,7 @@ pub(super) fn let_in(approver: &Home, request: &str) -> serde_json::Value {
     json!({"challengeBlob": challenge["challengeBlob"], "approveBlob": approved["approveBlob"]})
 }
 
-fn recovery(home: &Household) -> serde_json::Value {
+pub(super) fn recovery(home: &Household) -> serde_json::Value {
     json!({
         "accountId": hex16(&ACCOUNT),
         "accountJwt": "fixture-account-jwt",

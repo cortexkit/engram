@@ -771,8 +771,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   blocked while the rekey is pending. If another computer rotates keys during
   recovery, recovery stops with `recovery_epoch_advanced`; add this computer
   through normal enrollment instead. On a computer that is enrolled in the same
-  account it goes on only if the vault lost the keys, and then replaces the
-  enrollment as below. The vault caller then uses `restore.run`
+  account it goes on in two cases. If the vault lost the keys, it replaces the
+  enrollment as below. If the enrollment lacks a committed backup key, because the only
+  computers with the new keys are lost, it makes the same checks as a key refresh
+  ("Changed keys" below), takes the missing keys from the recovery copy, and
+  appends nothing. The vault caller then uses `restore.run`
   with `privateTarget: true` and selected vault entries. Engram pins the empty,
   daemon-owned 0700 target directory by descriptor and verifies the files before
   reporting success.

@@ -26,6 +26,7 @@ pub(crate) struct PreparedApproval {
     pub(crate) release: Option<entry_floors::ReleasePlan>,
     pub(crate) revoke: Option<RevokePlan>,
     pub(crate) unenroll: Option<enrollment::unenroll::UnenrollPlan>,
+    pub(crate) recovery: Option<enrollment::RecoveryEffect>,
 }
 
 /// The computer's check for `engram.recovery_move`. Approving ends the old
@@ -369,6 +370,7 @@ pub(crate) fn prepare_call(
             release: Some(plan),
             revoke: None,
             unenroll: None,
+            recovery: None,
         });
     }
     if method == REVOKE_OP {
@@ -379,6 +381,7 @@ pub(crate) fn prepare_call(
             release: None,
             revoke: Some(revoke),
             unenroll: None,
+            recovery: None,
         });
     }
     if method == UNENROLL_OP {
@@ -389,6 +392,18 @@ pub(crate) fn prepare_call(
             release: None,
             revoke: None,
             unenroll: Some(plan),
+            recovery: None,
+        });
+    }
+    if method == RECOVER_OP {
+        let (effect, question) = prepare_recovery(state, params)?;
+        return Ok(PreparedApproval {
+            summary: Some(question),
+            quota_raise_only: false,
+            release: None,
+            revoke: None,
+            unenroll: None,
+            recovery: Some(effect),
         });
     }
     let summary = prepare(state, method, params)?;
@@ -400,6 +415,7 @@ pub(crate) fn prepare_call(
         release: None,
         revoke: None,
         unenroll: None,
+        recovery: None,
     })
 }
 
@@ -555,6 +571,9 @@ pub(crate) fn prepare(
     }
     if method == REVOKE_OP {
         return prepare_revoke_prompt(state, params).map(|(_, question)| Some(question));
+    }
+    if method == RECOVER_OP {
+        return prepare_recovery(state, params).map(|(_, question)| Some(question));
     }
     let effect = describe(state, method, params)?;
     if effect.is_none() {
@@ -722,17 +741,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 )
             }
         }
-        RECOVER_OP => {
-            let account = enrollment::validate_recovery_request(params)?;
-            let credential = if params.get("derivedKey").is_some() {
-                "your vault's recovery key"
-            } else {
-                "the old backup recovery code"
-            };
-            format!(
-                "recover backup account {account} using {credential} and enroll this computer with a fresh device key"
-            )
-        }
+        RECOVER_OP => recovery_question(state, params)?.1,
         RECOVERY_CONFIRM_OP => {
             let code = text(params, "recoveryCode")?;
             engram_core::wrapper::normalize_code(code)
@@ -989,6 +998,40 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
         })?;
     }
     Ok(())
+}
+
+/// The question before a recovery, and what a yes to it allows.
+fn prepare_recovery(
+    state: &EngramState,
+    params: &Value,
+) -> Result<(enrollment::RecoveryEffect, String), Refusal> {
+    let (effect, question) = {
+        let _lifecycle = enrollment_guard(state, RECOVER_OP)?;
+        recovery_question(state, params)?
+    };
+    let question = summary(question)?;
+    preflight(state, RECOVER_OP, params)?;
+    Ok((effect, question))
+}
+
+fn recovery_question(
+    state: &EngramState,
+    params: &Value,
+) -> Result<(enrollment::RecoveryEffect, String), Refusal> {
+    use enrollment::RecoveryEffect::{MissingKeys, NewDeviceKey};
+    let account = enrollment::validate_recovery_request(params)?;
+    let credential = if params.get("derivedKey").is_some() {
+        "your vault's recovery key"
+    } else {
+        "the old backup recovery code"
+    };
+    let effect = state.recovery_effect(account);
+    let result = match effect {
+        MissingKeys => "add the backup keys that this computer lacks",
+        NewDeviceKey => "enroll this computer with a fresh device key",
+    };
+    let question = format!("recover backup account {account} using {credential} and {result}");
+    Ok((effect, question))
 }
 
 #[cfg(test)]

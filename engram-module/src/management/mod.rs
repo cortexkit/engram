@@ -1133,6 +1133,9 @@ pub(crate) async fn run_management_op(
     let mut params = params;
     match tokio::task::spawn_blocking(move || {
         secrets.lend(&mut params, |params| {
+            if let Some(effect) = approval.recovery {
+                return state.recover_prepared(params, Some(effect));
+            }
             match (approval.release, approval.revoke, approval.unenroll) {
                 (Some(plan), _, _) => plan.apply(&state),
                 (_, Some(plan), _) => state.revoke_prepared(params, Some(&plan)),
@@ -1207,7 +1210,7 @@ pub(crate) fn dispatch_management_op(
         RETENTION_SET_OP => state.retention_set(params),
         RETAINED_ENTRIES_OP => entry_floors::list(state, params),
         ENROLL_OP => state.enroll(params),
-        RECOVER_OP => state.recover(params),
+        RECOVER_OP => state.recover_prepared(params, None),
         ENROLL_REQUEST_OP => state.enroll_request(params),
         ENROLL_CHALLENGE_OP => state.enroll_challenge(params),
         ENROLL_APPROVE_OP => state.enroll_approve(params),

@@ -620,12 +620,25 @@ impl EngramState {
         })
     }
 
-    /// `engram.recover` — total-loss recovery. The bootstrap device
-    /// identity is derived from the wrapper's recovery seed and public chain
-    /// position, so response-loss retries and fresh machines reproduce it.
+    #[cfg(test)]
     pub(crate) fn recover(
         &self,
         params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.recover_prepared(params, None)
+    }
+
+    /// `engram.recover` — total-loss recovery. The bootstrap device
+    /// identity is derived from the wrapper's recovery seed and public chain
+    /// position, so response-loss retries and fresh machines reproduce it.
+    ///
+    /// A computer of this account that only lacks changed backup keys gets those
+    /// and nothing else. `approved` is what the question to the person named, and
+    /// nothing else happens under that yes.
+    pub(crate) fn recover_prepared(
+        &self,
+        params: &serde_json::Value,
+        approved: Option<RecoveryEffect>,
     ) -> Result<serde_json::Value, (String, String)> {
         let (account_hex, input) = recovery_request(params)?;
         let account_id = hex_to_16(account_hex).expect("validated account id");
@@ -667,6 +680,7 @@ impl EngramState {
         // An enrollment whose keys the vault has lost is worth nothing any
         // more. The recovered one takes its place. A vault that is locked or
         // doesn't answer has lost nothing.
+        let mut outdated = None;
         let replaced = match existing.map(|_| kf.load()) {
             Some(Err(keystore::KeystoreError::KeysMissing)) => {
                 if !kf.keys_lost() {
@@ -676,6 +690,10 @@ impl EngramState {
                     ));
                 }
                 self.installed_or_lost(true)?.1
+            }
+            Some(Ok(ks)) => {
+                outdated = ks.filter(|ks| ks.require_current_bmks().is_err());
+                None
             }
             _ => None,
         };
@@ -708,6 +726,28 @@ impl EngramState {
         let pending_rekey = pending_confirmation
             .as_ref()
             .and_then(|row| row.rekey_record.clone());
+        // A recovery that has begun has to be finished first.
+        let outdated = outdated.filter(|_| pending_reset.is_none() && pending_rekey.is_none());
+        let effect = match &outdated {
+            Some(_) => RecoveryEffect::MissingKeys,
+            None => RecoveryEffect::NewDeviceKey,
+        };
+        if approved.is_some_and(|approved| approved != effect) {
+            return Err((
+                "recovery_changed".into(),
+                "What this recovery does to this computer changed while you were confirming. \
+                 Nothing was changed. Try again."
+                    .into(),
+            ));
+        }
+        if let Some(ks) = &outdated {
+            let reply = self.recover_missing_keys(&target, kf, ks, &input)?;
+            drop(ceremony_guard);
+            self.refresh_health_cache();
+            self.backup_activity.notify();
+            SESSION_WRITER_WAKE.notify_one();
+            return Ok(reply);
+        }
         if pending_reset.is_none() && existing.is_some_and(|state| !state.genesis_wire.is_empty()) {
             return Err(already_enrolled());
         }
@@ -764,10 +804,7 @@ impl EngramState {
         let mut recovered = recover_account(
             &chain,
             &wrapper_wire,
-            match &input {
-                RecoveryCredential::Code(code) => RecoveryInput::Code(code),
-                RecoveryCredential::Key(key) => RecoveryInput::DerivedKey(key),
-            },
+            input.as_input(),
             account_id,
             reset_to_open,
             now_micros(),
@@ -1044,6 +1081,106 @@ impl EngramState {
     }
 }
 
+/// What a recovery does to this computer. The person agrees to exactly one of
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryEffect {
+    /// It gets a new entry in the account, in the place of what is here.
+    NewDeviceKey,
+    /// It keeps its entry and gets the backup keys that it lacks.
+    MissingKeys,
+}
+
+impl EngramState {
+    /// What a recovery of `account` would do now, for the question about it.
+    pub(crate) fn recovery_effect(&self, account: &str) -> RecoveryEffect {
+        let same = |state: &keystore::PersistedState| {
+            state.cloud_account && hex_to_16(account) == Some(state.account_id)
+        };
+        let known = self
+            .keystore
+            .as_ref()
+            .and_then(|kf| kf.load_read_only(same).ok().flatten());
+        let pending = self
+            .store
+            .as_ref()
+            .and_then(|store| store.pending_recovery_confirm().ok().flatten());
+        if known.is_some_and(|ks| ks.require_current_bmks().is_err())
+            && !pending.as_ref().is_some_and(super::has_recovery_witness)
+        {
+            RecoveryEffect::MissingKeys
+        } else {
+            RecoveryEffect::NewDeviceKey
+        }
+    }
+
+    /// Add the backup keys that this computer lacks, from the recovery copy. The
+    /// computer keeps its entry and its device key. This is a key refresh (see
+    /// `key_refresh`) for the case that no other computer has the changed keys
+    /// any more, so the same has to be true: the history continues the one known
+    /// here and lists this computer, and every key is the one it names.
+    fn recover_missing_keys(
+        &self,
+        target: &cloud::CloudTarget,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+        input: &RecoveryCredential<'_>,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let wires = target
+            .get_chain_with_account_jwt(&ks.account_id, 0)
+            .map_err(cloud_route_error)?;
+        let chain = decode_verified_chain(&wires)?;
+        let roster = control::verify_chain(&chain)
+            .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+        let hashes: Vec<_> = chain.iter().map(control::record_hash).collect();
+        let continues = check_persisted_root(&hashes, ks.control_seq, ks.control_head).is_ok()
+            && (roster.account_id, roster.keyset_id) == (ks.account_id, ks.keyset_id);
+        if !continues {
+            return Err((
+                super::key_refresh::HISTORY_MISMATCH.into(),
+                "The cloud shows another history of this backup account than this computer knows. \
+                 Nothing was changed."
+                    .into(),
+            ));
+        }
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+            .verifying_key()
+            .to_bytes();
+        if roster.devices.get(&own_key) != Some(&ks.device_pseudonym) {
+            return Err(backup_app::not_in_backup());
+        }
+        let wrapper_wire = target
+            .get_wrapper(&roster.wrapper_locator)
+            .map_err(cloud_route_error)?
+            .ok_or((
+                "wrapper_missing".into(),
+                "the chain-named wrapper is not stored cloud-side".into(),
+            ))?;
+        // Opening the copy also checks its keys against the history and that
+        // none is missing. The reset that comes with it is for a computer
+        // without a place in the account, and is never sent.
+        let recovered = recover_account(
+            &chain,
+            &wrapper_wire,
+            input.as_input(),
+            ks.account_id,
+            None,
+            now_micros(),
+        )
+        .map_err(recovery_open_refusal)?;
+        let mut epochs: Vec<_> = recovered.bmks.iter().map(|(epoch, _)| *epoch).collect();
+        epochs.retain(|epoch| ks.bmk_ref_for_epoch(*epoch).is_none());
+        kf.add_received_keys(ks.account_id, ks.keyset_id, &recovered.bmks)
+            .map_err(ceremony_failure)?;
+        tracing::info!("got the changed backup keys with the recovery key");
+        let mut reply = completed_recovery_reply(&chain, &roster, &ks.device_pseudonym);
+        reply["detail"] = json!("The missing backup keys were added. Nothing else was changed.");
+        add_recovered_fields(&mut reply, &hex16(&ks.account_id), ks.device_pseudonym, &[]);
+        reply["recoveredEpochs"] = json!(epochs);
+        Ok(reply)
+    }
+}
+
 pub(crate) fn validate_recovery_request(
     params: &serde_json::Value,
 ) -> Result<&str, (String, String)> {
@@ -1053,6 +1190,15 @@ pub(crate) fn validate_recovery_request(
 enum RecoveryCredential<'a> {
     Code(&'a str),
     Key(Zeroizing<[u8; 32]>),
+}
+
+impl RecoveryCredential<'_> {
+    fn as_input(&self) -> RecoveryInput<'_> {
+        match self {
+            Self::Code(code) => RecoveryInput::Code(code),
+            Self::Key(key) => RecoveryInput::DerivedKey(key),
+        }
+    }
 }
 
 fn recovery_request(

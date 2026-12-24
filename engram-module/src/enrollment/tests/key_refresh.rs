@@ -1,6 +1,7 @@
 //! Backup keys that changed because of another computer reach this one.
 
 use super::household::{addition, append, removal, Home, Household, ACCOUNT};
+use super::replace::recovery;
 use crate::enrollment::key_refresh::{KeyRequest, HISTORY_MISMATCH, NOT_LISTED};
 use crate::test_support::kdf;
 use crate::*;
@@ -283,4 +284,169 @@ fn new_keys_open_a_halted_schedule_again() {
     let answer = home.a.state.answer_key_request(&blob(&request)).unwrap();
     home.b.state.add_answered_keys(&request, &answer).unwrap();
     assert_ne!(halted, token());
+}
+
+/// Nobody else has the new keys any more, but the person has the recovery key.
+#[test]
+fn the_recovery_key_adds_the_missing_keys_and_changes_nothing_else() {
+    let _slot = kdf();
+    let home = keys_changed();
+    let (before, state_file, chain) = (home.b.load(), home.b.state_file(), home.chain());
+    let prompt = crate::approval::prepare(&home.b.state, RECOVER_OP, &recovery(&home))
+        .unwrap()
+        .unwrap();
+    assert!(
+        prompt.ends_with("and add the backup keys that this computer lacks"),
+        "{prompt}"
+    );
+    let sent = home.cloud.state.lock().unwrap().sent.len();
+
+    let reply = home.b.state.recover(&recovery(&home)).unwrap();
+
+    assert_eq!(reply["complete"], true, "{reply}");
+    assert_eq!(reply["recoveredEpochs"], json!([1]), "{reply}");
+    assert_eq!(
+        reply["devicePseudonym"],
+        hex16(&before.device_pseudonym),
+        "{reply}"
+    );
+    home.b.file().forget_cached_keys();
+    let after = home.b.load();
+    assert_eq!(after.bmks, home.a.load().bmks);
+    assert_eq!(after.device_seed, before.device_seed);
+    assert_eq!(home.b.state_file(), state_file);
+    assert_eq!(home.chain(), chain);
+    assert_eq!(
+        home.cloud.state.lock().unwrap().sent.len(),
+        sent,
+        "no record goes out"
+    );
+    let store = home.b.state.store.as_ref().unwrap();
+    assert!(store.pending_recovery_confirm().unwrap().is_none());
+    assert!(!home.b.holds(&after.bmks[1].1), "a key is in a file");
+    assert!(!reply.to_string().contains(&hex32(&after.bmks[1].1)));
+    assert!(!home.b.state.lacks_backup_keys());
+
+    // With all its keys, it is a computer like any other again.
+    let refused = home.b.state.recover(&recovery(&home)).unwrap_err();
+    assert_eq!(refused.0, "already_enrolled");
+    let prompt = crate::approval::prepare(&home.b.state, RECOVER_OP, &recovery(&home));
+    assert!(prompt.unwrap().unwrap().contains("fresh device key"));
+}
+
+#[test]
+fn the_recovery_key_adds_nothing_unless_everything_fits() {
+    let _slot = kdf();
+    let refused = |home: &Household, params: &serde_json::Value, code: &str| {
+        let (state_file, keys) = (home.b.state_file(), home.b.file().test_vault().item("keys"));
+        let chain = home.chain();
+        assert_eq!(home.b.state.recover(params).unwrap_err().0, code);
+        assert_eq!(home.b.state_file(), state_file, "{code}");
+        assert_eq!(home.b.file().test_vault().item("keys"), keys, "{code}");
+        assert_eq!(home.chain(), chain, "{code}");
+    };
+    let home = keys_changed();
+    let mut wrong_key = recovery(&home);
+    wrong_key["derivedKey"] = json!(b64url_encode(&[2; 32]));
+    refused(&home, &wrong_key, "recovery_key_wrong");
+    let mut other_account = recovery(&home);
+    other_account["accountId"] = json!(hex16(&[9; 16]));
+    refused(&home, &other_account, "already_enrolled");
+
+    // The copy that the history names is older than its newest key.
+    let copies = home.cloud.state.lock().unwrap().wrappers.clone();
+    let old_copy = home.b.load().wrapper_wire.clone();
+    let newest = control::verify_chain(&home.chain())
+        .unwrap()
+        .wrapper_locator;
+    let serve = |copies| home.cloud.state.lock().unwrap().wrappers = copies;
+    let mut swapped = copies.clone();
+    let old_one = copies
+        .values()
+        .find(|copy| **copy != copies[&hex32(&newest)]);
+    let old_one = old_one.cloned().unwrap_or(old_copy);
+    swapped.insert(hex32(&newest), old_one);
+    serve(swapped);
+    refused(&home, &recovery(&home), "recovery_rejected");
+    assert!(home.b.state.lacks_backup_keys());
+    serve(copies);
+
+    // This computer knows an entry that the cloud's history lacks.
+    let path = home.b.directory.path().join("keystore.json");
+    let good = home.b.state_file();
+    let mut state: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    state["control_head"] = json!(vec![9; 32]);
+    std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    refused(&home, &recovery(&home), HISTORY_MISMATCH);
+    std::fs::write(&path, &good).unwrap();
+
+    // It was removed since it last looked.
+    home.append(&home.a.signer(), removal(&home.b.signer()));
+    refused(&home, &recovery(&home), "not_in_backup");
+
+    // The backup started again, so the cloud shows another keyset.
+    let home = keys_changed();
+    home.a_starts_again();
+    refused(&home, &recovery(&home), HISTORY_MISMATCH);
+}
+
+/// The yes covers only what the question named. Nothing else happens under it, also
+/// if the computer has changed since the question was asked.
+#[test]
+fn a_recovery_does_only_what_the_person_was_asked_about() {
+    let _slot = kdf();
+    let ask = |home: &Household| {
+        crate::approval::prepare_call(&home.b.state, RECOVER_OP, &recovery(home)).unwrap()
+    };
+    let refused = |home: &Household, approval: &crate::approval::PreparedApproval, code: &str| {
+        let (state_file, keys) = (home.b.state_file(), home.b.file().test_vault().item("keys"));
+        let chain = home.chain();
+        let answer = home
+            .b
+            .state
+            .recover_prepared(&recovery(home), approval.recovery);
+        assert_eq!(answer.unwrap_err().0, code);
+        assert_eq!(home.b.state_file(), state_file, "{code}");
+        assert_eq!(home.b.file().test_vault().item("keys"), keys, "{code}");
+        assert_eq!(home.chain(), chain, "{code}");
+        let store = home.b.state.store.as_ref().unwrap();
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+    };
+    let names_keys = |approval: &crate::approval::PreparedApproval| {
+        let question = approval.summary.as_ref().unwrap();
+        assert_ne!(question.contains("lacks"), question.contains("device key"));
+        question.contains("lacks")
+    };
+
+    // The question named missing keys. Then the vault loses all of them, which
+    // would call for a new device key.
+    let home = keys_changed();
+    let missing = ask(&home);
+    assert!(names_keys(&missing));
+    let items = home.b.file().test_vault().state().items.clone();
+    home.b.file().lose_keys_for_test();
+    refused(&home, &missing, "recovery_changed");
+
+    // The other way round.
+    let new_key = ask(&home);
+    assert!(!names_keys(&new_key));
+    home.b.file().test_vault().state().items = items;
+    home.b.load();
+    refused(&home, &new_key, "recovery_changed");
+
+    // Another computer brings the keys while the question is open.
+    let missing = ask(&home);
+    assert!(names_keys(&missing));
+    let request = home.b.state.request_backup_keys().unwrap();
+    let answer = home.a.state.answer_key_request(&blob(&request)).unwrap();
+    home.b.state.add_answered_keys(&request, &answer).unwrap();
+    refused(&home, &missing, "recovery_changed");
+
+    // Another computer takes this one off the list while the question is open.
+    let home = keys_changed();
+    let missing = ask(&home);
+    home.append(&home.a.signer(), removal(&home.b.signer()));
+    refused(&home, &missing, "not_in_backup");
+    home.b.state.check_membership();
+    refused(&home, &missing, "not_in_backup");
 }
