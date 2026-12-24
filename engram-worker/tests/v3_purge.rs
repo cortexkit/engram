@@ -940,6 +940,49 @@ fn signed_purge_finishes_without_its_computer() {
     expect(&a.genesis(), 200);
 }
 
+#[test]
+fn signed_purge_keeps_its_alarm() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xe6);
+    let late = a.publish(20);
+    let key = a.key(&runtime::hex(&late.object.0.object_id));
+    let soon = |a: &Account, when: &str| {
+        let scheduled = a.usage_op(json!({"op":"scheduled_alarm"}))["scheduled"].clone();
+        assert!(
+            scheduled.as_u64().is_some_and(|at| at <= now() + 61_000),
+            "{when}, the purge goes on at {scheduled}, now is {}",
+            now()
+        );
+    };
+    a.sign_purge();
+
+    // A maintenance page that was running at that moment ends by scheduling the
+    // next maintenance, which is hours away.
+    a.usage_op(json!({"op":"atomicity_probe","mode":"alarm_cost"}));
+    soon(&a, "after a maintenance page");
+
+    // The runtime clears an alarm when it fires, and storage may fail then.
+    a.usage_op(json!({"op":"scheduled_alarm","drop":true}));
+    a.usage_op(json!({"op":"purge_list_failure","on":true}));
+    let fire = || {
+        a.client
+            .post_v2(
+                a.id,
+                "test-usage?quiet=1",
+                &json!({"op":"maintenance_alarm"}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap()
+    };
+    assert_eq!(fire().status, 500);
+    soon(&a, "after a storage failure");
+    assert!(a.exists(&key));
+
+    a.usage_op(json!({"op":"purge_list_failure","on":false}));
+    expect(&fire(), 200);
+    assert!(!a.exists(&key));
+}
+
 fn purge_outlasts_a_ledger_that_never_acknowledges(marker: u8, mut rules: Value) {
     const DAY: u64 = 24 * 60 * 60 * 1_000;
     let h = harness();
