@@ -294,6 +294,9 @@ pub(crate) fn ensure_cloud_plane_version(
                     cloud::cloud_plane_version_mismatch_message(found),
                 ));
             }
+            Err(cloud::CloudError::CertificateUnverified) => {
+                return Err(crate::https::certificate_refusal());
+            }
             Err(error) => {
                 let unanswered = matches!(
                     error,

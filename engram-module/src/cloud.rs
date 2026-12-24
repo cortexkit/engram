@@ -26,7 +26,7 @@ mod device_name;
 mod http;
 mod lifecycle;
 mod sync;
-use self::http::client_builder;
+use self::http::{classify_send_error, client_builder};
 pub(crate) use sync::SetupLanding;
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
@@ -1580,6 +1580,7 @@ pub enum CloudError {
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
+    CertificateUnverified,
     /// A successful state response was malformed, not an unavailable server.
     /// Capture may defer a network read, but must not trust invalid head data.
     InvalidStateReply(#[allow(dead_code)] String),
@@ -2243,29 +2244,6 @@ fn refuse_edge_loss(reply: HttpReply) -> Result<HttpReply, AttemptError> {
         )));
     }
     Ok(reply)
-}
-
-/// Classify a request that got no reply. Most of these are connection losses
-/// whose outcome is unknown and worth another attempt. A request that could
-/// not be built (a malformed URL or header) or a server certificate that
-/// failed verification fails the same way on every attempt, so it is
-/// answered at once instead of being sent eight times with backoff.
-fn classify_send_error(error: reqwest::Error) -> AttemptError {
-    let mut chain = error.to_string();
-    let mut source = std::error::Error::source(&error);
-    while let Some(cause) = source {
-        chain.push_str(": ");
-        chain.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    let deterministic = error.is_builder()
-        || chain.contains("invalid peer certificate")
-        || chain.contains("certificate verify failed");
-    if deterministic {
-        AttemptError::Answered(CloudError::Http(chain))
-    } else {
-        AttemptError::Transport(chain)
-    }
 }
 
 /// The `code` of a typed Worker refusal (`{"code": ...}`), if the body is one.

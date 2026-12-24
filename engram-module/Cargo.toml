@@ -36,6 +36,7 @@ cortexkit-lease = "=0.1.11"
 cortexkit-log = "=0.3.8"
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
+cortexkit-tls = "=0.1.0"
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }

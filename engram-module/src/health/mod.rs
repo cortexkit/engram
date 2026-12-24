@@ -738,6 +738,9 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
         "publish_cloud_unreachable" | "publish_cloud_head_read_failed" => {
             "Cloud backup failing: the cloud could not be reached".into()
         }
+        crate::https::CERTIFICATE_UNVERIFIED_CODE => {
+            crate::https::CERTIFICATE_UNVERIFIED_MESSAGE.into()
+        }
         "publish_device_not_enrolled" => REMOVED_COMPUTER_SENTENCE.into(),
         "publish_cloud_equivocation_detected" => COPIED_COMPUTER_SENTENCE.into(),
         "publish_cloud_publish_terminal" => {

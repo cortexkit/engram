@@ -425,6 +425,7 @@ pub(crate) fn publish_phase_error(error: (String, String)) -> (String, String) {
         || code == "stale_dedup_plan"
         || code == "stale_publication_base"
         || code == crate::backup_app::credit::REFUSAL
+        || code == crate::https::CERTIFICATE_UNVERIFIED_CODE
         || code.ends_with("_version_mismatch")
         || code.starts_with("publish_")
     {

@@ -119,7 +119,10 @@ pub(crate) fn generation_manifest_id(row: &serde_json::Value) -> Result<Id, Read
 }
 
 pub(crate) fn cloud_read_error(error: crate::cloud::CloudError) -> ReadError {
-    ("cloud_unreachable".into(), format!("{error:?}"))
+    match error {
+        crate::cloud::CloudError::CertificateUnverified => crate::https::certificate_refusal(),
+        other => ("cloud_unreachable".into(), format!("{other:?}")),
+    }
 }
 
 fn chain_unavailable() -> ReadError {

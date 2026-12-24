@@ -578,7 +578,7 @@ pub(crate) fn fetch_manifest_verifier(
         .map(|target| {
             let wires = target
                 .get_chain(account_id, 0)
-                .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
+                .map_err(crate::generation_deletions::cloud_read_error)?;
             manifest_verifier(&decode_verified_chain(&wires)?)
         })
         .transpose()
@@ -597,7 +597,12 @@ pub(crate) fn manifest_verifier_for_local_read(
     context: &str,
 ) -> Result<Option<ManifestVerifier>, (String, String)> {
     match fetch_manifest_verifier(target, account_id) {
-        Err((code, detail)) if code == "cloud_unreachable" => {
+        Err((code, detail))
+            if matches!(
+                code.as_str(),
+                "cloud_unreachable" | crate::https::CERTIFICATE_UNVERIFIED_CODE
+            ) =>
+        {
             tracing::warn!(
                 operation = context,
                 detail = %detail,

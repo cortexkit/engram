@@ -179,8 +179,8 @@ struct EnableReply<'a> {
 
 impl Client {
     pub(super) fn new(base: String) -> Result<Self, Error> {
-        engram_module::install_tls_provider();
         let http = reqwest::Client::builder()
+            .use_preconfigured_tls(crate::https::client_config())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
