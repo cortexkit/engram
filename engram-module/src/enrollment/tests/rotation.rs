@@ -189,6 +189,20 @@ fn publish_refusal_recovery_is_bounded_and_terminal_by_default() {
     }
 }
 
+/// The cloud refuses nearly every request while it deletes the account's
+/// backups. A person reads why, and not the cloud's own answer.
+#[test]
+fn a_request_during_a_wipe_is_refused_in_plain_words() {
+    let refused = cloud::CloudError::Rejected(409, r#"{"error":"backup_wipe_in_progress"}"#.into());
+    assert_eq!(
+        cloud_route_error(refused),
+        (
+            "backup_wipe_in_progress".into(),
+            "The backups of this account are being deleted. Try again in a few minutes.".into()
+        )
+    );
+}
+
 /// Making reuse_not_in_source recoverable must not turn a wedged generation
 /// into an unbounded re-capture loop: every re-plan returns stale_dedup_plan,
 /// and backup.run's consecutive-self-heal ceiling still stops the sequence.
