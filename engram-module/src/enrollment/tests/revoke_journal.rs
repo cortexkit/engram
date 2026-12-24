@@ -1067,6 +1067,23 @@ fn declined_revoke_sends_no_reserve_rotation_and_is_not_unfinished_after_boot() 
 }
 
 #[test]
+fn a_caller_cannot_use_the_reason_that_needs_no_key_change() {
+    let _slot = kdf();
+    let mut f = Fixture::new(3);
+    f.params["reasonClass"] = json!(255);
+    f.params["declineRotation"] = json!(true);
+    f.revoke().unwrap();
+    let cloud = f.cloud.state.lock().unwrap();
+    let removal = cloud.chain.last().unwrap();
+    assert!(matches!(removal.body, RecordBody::RosterRevoke { .. }));
+    // The removed computer may hold the keys, so another computer has to say
+    // that they still need to change.
+    assert!(degraded_rotation_blocker(&cloud.chain, &[]).is_some());
+    drop(cloud);
+    f.finish();
+}
+
+#[test]
 fn exact_committed_rotation_repairs_missing_bmk_after_boot_without_sqlite_secrets() {
     let _kdf = kdf();
     let mut f = Fixture::new(3);

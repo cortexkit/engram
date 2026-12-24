@@ -822,6 +822,23 @@ fn undoing_an_unanswered_add_removes_only_that_computer_and_keeps_the_keys() {
         },
     );
     f.restart();
+    // The removal of another computer that is still being sent goes first.
+    let store = f.approver.state().store.as_ref().unwrap();
+    let removal = engram_store::RevokeJournal {
+        id: [1; 32],
+        account_id: f.approver.state().enrollment().unwrap().account_id,
+        target: [2; 16],
+        attempts: vec![vec![3]],
+        derivation_seed: None,
+        decline_rotation: true,
+        capacity_blocked: false,
+        seal_format: None,
+        recovery_key_id: None,
+    };
+    store.put_revoke_journal(&removal).unwrap();
+    assert_eq!(f.undo(&f.request).unwrap_err().0, "busy");
+    assert!(f.listed(&f.request));
+    store.abandon_revoke(removal.id).unwrap();
     f.undo(&f.request).unwrap();
     assert!(!f.listed(&f.request));
     assert!(!f.row_exists(&f.request));
