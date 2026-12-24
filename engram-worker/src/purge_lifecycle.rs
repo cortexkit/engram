@@ -3,7 +3,11 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// How soon a purge step runs again if it fails or is interrupted.
+/// How soon a purge step runs again if it fails or is interrupted. The Worker
+/// also waits this long after the computer's last request before it deletes the
+/// objects of a signed purge by itself. A computer that is still there asks far
+/// more often, and it needs the account to stay open right after signing: it
+/// reads the new control head and signs in again with it.
 const RETRY_MS: i64 = 60_000;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -405,6 +409,7 @@ impl EngramAccountDo {
         if complete {
             rows.invalidate_schema_state();
             self.alarm_tasks_ready.set(false);
+            self.purge_signed.set(false);
             // Cleanup dropped a schema trigger. Prepare again on this instance
             // only after the wipe has finished, never between deletion pages.
             self.publish_schema_ready
@@ -456,6 +461,64 @@ impl EngramAccountDo {
         Response::from_json(&reply)
     }
 
+    pub(crate) async fn arm_purge_retry(&self) -> Result<()> {
+        crate::do_rows::storage(&self.state)
+            .set_alarm(RETRY_MS)
+            .await
+    }
+
+    /// Delete the next objects of a signed purge from the alarm. The computer
+    /// that signed it normally asks for each page, but it may have gone to
+    /// sleep or been switched off for good. The committed `purging` flag is the
+    /// whole obligation, so there is no progress to store: every page deletes
+    /// what it lists.
+    pub(super) async fn continue_signed_purge<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<Response> {
+        let _continuation = self.purge_finish_writer.lock().await;
+        let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+        // The computer may have ended this phase while the alarm waited. The
+        // next phase has armed its own alarm then.
+        if !matches!(self.purge_runtime_state().await?, (None, false))
+            || !rows
+                .account_removal()
+                .map_err(failed)?
+                .is_some_and(|removal| removal.purging)
+        {
+            return Response::ok("purge objects already deleted");
+        }
+        rows.prepare_publish_schema().map_err(failed)?;
+        self.arm_purge_retry().await?;
+        let account = rows
+            .account_identity()
+            .map_err(failed)?
+            .ok_or_else(|| Error::RustError("purge account identity missing".into()))?;
+        let progress = execute_purge_slice(self, &format!("{account}/"), None).await?;
+        if progress.complete {
+            self.finish_purge_locked(rows, &account, progress.r2_lists)
+                .await?;
+            return Response::ok("purge objects deleted");
+        }
+        rows.counting()
+            .counters()
+            .add_usage(rows_sql::metering::MeterDelta {
+                r2_class_a_ops: progress.r2_lists,
+                ..Default::default()
+            });
+        rows_sql::usage_rows::flush_request(
+            rows,
+            rows_sql::metering::MeterDelta {
+                do_requests: 1,
+                ..Default::default()
+            },
+            rows.request_time(),
+        )
+        .map_err(failed)?;
+        crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
+        Response::ok("purge object page complete")
+    }
+
     /// Restart a follow-up that has no alarm left. A refused upload is the only
     /// request a purged account still gets, so it has to be able to do this.
     pub(super) async fn wake_purge_followup(&self) -> Result<()> {
@@ -482,9 +545,7 @@ impl EngramAccountDo {
         // failed alarm six times within about two minutes and then drops it.
         // Nothing else would wake a purged account, and until its follow-up
         // ends it refuses every new backup.
-        crate::do_rows::storage(&self.state)
-            .set_alarm(RETRY_MS)
-            .await?;
+        self.arm_purge_retry().await?;
         if !followup.ready {
             #[cfg(target_arch = "wasm32")]
             let backend = Arc::new(self.worker_sql.clone());

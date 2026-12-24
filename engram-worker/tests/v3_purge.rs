@@ -883,6 +883,64 @@ fn g1b_purge_fences_new_ownership_until_final_sweep() {
 }
 
 #[test]
+fn signed_purge_finishes_without_its_computer() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xe5);
+    let late = a.publish(20);
+    let key = a.key(&runtime::hex(&late.object.0.object_id));
+    // One object more than a page holds, so the first request isn't the last.
+    let more = (0..1_000)
+        .map(|n| a.key(&format!("page/{n:04}")))
+        .collect::<Vec<_>>();
+    a.fixture(json!({"action":"objects","keys":more}));
+    let scheduled = |a: &Account| {
+        a.usage_op(json!({"op":"scheduled_alarm"}))["scheduled"]
+            .as_u64()
+            .expect("a signed purge has an alarm")
+    };
+
+    // The computer gets time to read the new head and to ask for its pages.
+    a.sign_purge();
+    let first = scheduled(&a);
+    assert!(first > now() + 30_000 && first <= now() + 61_000, "{first}");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(expect(&a.delete(), 200)["complete"], false);
+    let after_page = scheduled(&a);
+    assert!(after_page > first, "a page must postpone the Worker's turn");
+
+    // It never asks again. Each of these calls is one alarm.
+    let alarm = |a: &Account, at: u64| {
+        expect(
+            &a.client
+                .post_v2_with_header(
+                    a.id,
+                    "test-usage?quiet=1",
+                    &json!({"op":"maintenance_alarm"}),
+                    V2Credential::AccountJwt,
+                    "x-engram-test-now-ms",
+                    &at.to_string(),
+                )
+                .unwrap(),
+            200,
+        );
+    };
+    for _ in 0..32 {
+        alarm(&a, now());
+    }
+    assert!(
+        !a.exists(&key),
+        "the backup stays in storage after its computer is gone"
+    );
+    assert!(!a.exists(&more[999]));
+    a.ownership_fenced();
+    let deadline = late.expiry + 180_000;
+    for _ in 0..32 {
+        alarm(&a, deadline + 1);
+    }
+    expect(&a.genesis(), 200);
+}
+
+#[test]
 fn purge_followup_keeps_an_alarm_when_storage_fails() {
     let h = harness();
     let mut a = Account::new(&h, 0xc8);

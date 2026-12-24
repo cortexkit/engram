@@ -179,6 +179,17 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 return Some(Err(error));
             }
         }
+        let purge_signed_before = account_do.purge_signed.get();
+        if purge_request {
+            // Arm before the commit, so that a restart right after it can't
+            // leave a purge that nobody continues. A refused act costs one
+            // extra wake at most.
+            account_do.purge_signed.set(true);
+            if let Err(error) = account_do.arm_purge_retry().await {
+                account_do.purge_signed.set(purge_signed_before);
+                return Some(Err(error));
+            }
+        }
         // Verify, derive, apply and append inside one transaction, so the
         // head the record was checked against is the head it moves.
         let cache = std::rc::Rc::clone(&account_do.verified_fold);
@@ -228,6 +239,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 Ok(Ok(plan.head))
             })
             .await;
+        if purge_request && !matches!(applied, Ok(Ok(_))) {
+            account_do.purge_signed.set(purge_signed_before);
+        }
         return Some(match applied {
             Ok(Ok(new_head)) => Response::from_json(&serde_json::json!({
                 "applied": true,

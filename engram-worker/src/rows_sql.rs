@@ -1031,6 +1031,13 @@ pub struct WrapperRefundMismatch {
     pub wrapper_bytes: u64,
 }
 
+/// Which kind of removal an account is in the middle of.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AccountRemoval {
+    pub backup_wiping: bool,
+    pub purging: bool,
+}
+
 /// One register snapshot shared by the numeric counts and detailed v3 state.
 /// Sharing avoids a second register read just for the numeric counts.
 pub struct AccountStateRegisters {
@@ -1327,19 +1334,28 @@ impl<B: SqlBackend> SqlRows<B> {
     /// Read the wipe flag with the account-existence check already needed at
     /// request entry. Missing columns occur only before the one-time upgrade.
     pub fn account_wipe_state(&self) -> R<Option<bool>> {
+        Ok(self.account_removal()?.map(|removal| removal.backup_wiping))
+    }
+
+    /// Both removal flags in one row read. `None` means there is no account.
+    pub fn account_removal(&self) -> R<Option<AccountRemoval>> {
         #[derive(Deserialize)]
         struct State {
             backup_wiping: i64,
+            purging: i64,
         }
-        match self
-            .counting
-            .query_typed::<State>("SELECT backup_wiping FROM v2_registers WHERE id=1", &[])
-        {
-            Ok(rows) => Ok(rows.first().map(|r| r.backup_wiping != 0)),
+        match self.counting.query_typed::<State>(
+            "SELECT backup_wiping,purging FROM v2_registers WHERE id=1",
+            &[],
+        ) {
+            Ok(rows) => Ok(rows.first().map(|r| AccountRemoval {
+                backup_wiping: r.backup_wiping != 0,
+                purging: r.purging != 0,
+            })),
             Err(error) if error.contains("no such table: v2_registers") => Ok(None),
-            Err(error) if error.contains("no such column: backup_wiping") => {
-                self.account_exists().map(|exists| exists.then_some(false))
-            }
+            Err(error) if error.contains("no such column: backup_wiping") => self
+                .account_exists()
+                .map(|exists| exists.then(AccountRemoval::default)),
             Err(error) => Err(RowsError::Storage(error)),
         }
     }

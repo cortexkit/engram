@@ -56,7 +56,7 @@ a separate device co-signature:
 | Operation | Effect | Needs a device signature? |
 |---|---|---|
 | `GenesisCreate` | first control record, roster, quota, the starting retention policy (7 backups, 7 days) | No. It already carries a device-signed genesis record, verified against the chain, and is refused once genesis exists. |
-| `PurgeRequest` | sets `purging`; the device-token sweep then deletes every object | Yes. It destroys the account. |
+| `PurgeRequest` | sets `purging`; the device-token sweep then deletes every object, and the Worker finishes alone if the device stops asking | Yes. It destroys the account. |
 | `RetentionPolicySet` | sets `keep_generations` / `keep_days` | Yes, in both directions (see below). |
 | `ReleaseEntryFloor` | releases the "never retire the last object-complete copy" floor for one entry | Yes. It removes the last-copy safeguard. |
 | `ReclaimUnknown` | moves a `ProtectedUnknown` object to `DeletePending` | Yes. It queues an object for deletion. |

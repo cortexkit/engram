@@ -185,6 +185,11 @@ pub struct EngramAccountDo {
     /// never changes, so none is read twice while this instance lives.
     pub(super) wrapper_epochs: RefCell<std::collections::BTreeMap<[u8; 32], Option<u32>>>,
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
+    /// Set from just before a signed purge commits. A maintenance page that was
+    /// already running then ends by scheduling the next maintenance, which must
+    /// not replace the purge's alarm. No page outlives this object in memory,
+    /// so the flag doesn't have to either.
+    pub(super) purge_signed: Cell<bool>,
     usage_writer: futures_util::lock::Mutex<()>,
     /// Window start and count of verified `POST /sync` requests this minute
     /// (`sync_routes::take_budget`).
@@ -331,6 +336,9 @@ impl EngramAccountDo {
                 .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
                 .await?;
             return Ok(());
+        }
+        if self.purge_signed.get() {
+            return self.arm_purge_retry().await;
         }
         let followup_deadline = followup.map(|f| f.deadline);
         if !self.alarm_tasks_ready.get() {
@@ -534,6 +542,7 @@ impl DurableObject for EngramAccountDo {
             wrapper_wake: Cell::new(None),
             wrapper_epochs: RefCell::default(),
             purge_finish_writer: futures_util::lock::Mutex::new(()),
+            purge_signed: Cell::new(false),
             usage_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
@@ -1736,9 +1745,17 @@ impl EngramAccountDo {
             .with_product_meters(self.product_meters, false)
             .with_request_time(now)
             .with_schema_state(Arc::clone(&self.publish_schema_ready));
-        let account_state = rows
-            .account_wipe_state()
+        let removal = rows
+            .account_removal()
             .map_err(|e| Error::RustError(e.to_string()))?;
+        if removal.is_some_and(|removal| removal.purging)
+            && matches!(self.purge_runtime_state().await?, (None, false))
+        {
+            crate::do_rows::route("purge-objects");
+            crate::do_rows::page(false);
+            return self.continue_signed_purge(&rows).await;
+        }
+        let account_state = removal.map(|removal| removal.backup_wiping);
         if account_state.is_none()
             && crate::do_rows::storage(&self.state)
                 .get::<u64>("purge_usage_frozen_at")

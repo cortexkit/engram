@@ -63,7 +63,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     ) {
                         return Some(Err(worker::Error::RustError(error.to_string())));
                     }
-                    if let Err(error) = account_do.rearm_publish_alarm(rows).await {
+                    if let Err(error) = account_do.arm_purge_retry().await {
                         return Some(Err(error));
                     }
                 }

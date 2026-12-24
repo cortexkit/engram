@@ -647,7 +647,11 @@ uses the normal no-source publication path and uploads its whole closure.
 
 Backup wipe preserves the account. Full purge instead freezes/seals usage,
 waits for ledger acknowledgement, and removes account state, including every
-current v3 table and wrappers. It has its own resumable late-upload follow-up;
+current v3 table and wrappers. The computer that signed the purge asks for each
+page of objects with `DELETE /purge`. If it stops for a minute, the Worker's
+alarm deletes the remaining pages by itself, and the account stays open for
+signing in until the last object is gone. Every step sets its next alarm before
+it touches storage, so an outage only delays it. The purge has its own resumable late-upload follow-up;
 key ownership is checked against the new incarnation's v3 claims/generations
 and wrapper rows, not deleted object-row bookkeeping. See
 [`purge_rows.rs`](engram-worker/src/purge_rows.rs),
