@@ -77,6 +77,9 @@ struct Fake {
     displacements: AtomicUsize,
     challenge_error: Mutex<Option<&'static str>>,
     approval_retry: AtomicUsize,
+    /// The approvals that were asked to be undone.
+    undone: Mutex<Vec<String>>,
+    undo_fails: AtomicUsize,
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -94,6 +97,8 @@ impl Fake {
             displacements: Default::default(),
             challenge_error: Default::default(),
             approval_retry: Default::default(),
+            undone: Default::default(),
+            undo_fails: Default::default(),
         }
     }
 }
@@ -289,11 +294,21 @@ impl Ceremony for Fake {
             approval: Zeroizing::new("sealed".into()),
         })
     }
+
+    async fn undo(&self, blob: &str, id: &str) -> Result<(), Refusal> {
+        assert_eq!(blob, request(ACCOUNT));
+        self.undone.lock().unwrap().push(id.into());
+        if self.undo_fails.load(SeqCst) != 0 {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
 }
 
 struct Fixture {
     store: EngramStore,
     double: Fake,
+    undo_pause: Mutex<Pause>,
     _directory: tempfile::TempDir,
 }
 
@@ -306,6 +321,7 @@ impl Fixture {
         Self {
             store,
             double: Fake::new(),
+            undo_pause: Default::default(),
             _directory: directory,
         }
     }
@@ -316,7 +332,29 @@ impl Fixture {
             modules: &self.double,
             ceremony: &self.double,
             now,
+            undo_pause: &self.undo_pause,
         }
+    }
+
+    /// A join that the person approved, up to the sealed answer.
+    async fn seal(&self, id: &str) {
+        self.file(id).await.unwrap();
+        self.double
+            .cards
+            .lock()
+            .unwrap()
+            .answer("allow", Some("verified"), None);
+        self.tick().await;
+        assert_eq!(self.status(id).await, json!({"state":"approved"}));
+        self.tick().await;
+    }
+
+    async fn tick(&self) {
+        self.incoming().tick().await.unwrap();
+    }
+
+    fn undone(&self) -> usize {
+        self.double.undone.lock().unwrap().len()
     }
 
     async fn send(&self, method: &str, params: Value) -> Answer {
@@ -1040,4 +1078,92 @@ fn backup_join_waiting_deadline_comes_from_the_offer() {
         state_reply(&offer),
         json!({"state": "waiting_for_person", "expiresAtMs": 100})
     );
+}
+
+#[tokio::test]
+async fn backup_join_that_ends_unanswered_takes_the_computer_off_the_list_again() {
+    let f = Fixture::new();
+    f.double.approval_retry.store(1, SeqCst);
+    f.seal("r").await;
+    assert_eq!(f.double.challenges.load(SeqCst), 1);
+    CLOCK.set(NOW + DAY_MS);
+    f.double.undo_fails.store(1, SeqCst);
+    f.tick().await;
+    let failed = json!({"state":"failed", "code":"unavailable"});
+    assert_eq!(f.status("r").await, failed);
+    assert_eq!(f.undone(), 0);
+
+    // It pauses between tries, and a restart tries at once.
+    f.tick().await;
+    f.tick().await;
+    assert_eq!(f.undone(), 1);
+    CLOCK.set(now() + MINUTE_MS);
+    f.tick().await;
+    assert_eq!(f.undone(), 2);
+    *f.undo_pause.lock().unwrap() = Pause::default();
+    f.double.undo_fails.store(0, SeqCst);
+    f.tick().await;
+    assert_eq!(
+        *f.double.undone.lock().unwrap(),
+        ["challenge-1", "challenge-1", "challenge-1"]
+    );
+    f.tick().await;
+    assert_eq!(f.undone(), 3);
+    assert_eq!(f.status("r").await, failed);
+}
+
+#[tokio::test]
+async fn backup_join_gives_up_on_an_entry_after_a_week_without_holding_up_other_joins() {
+    let f = Fixture::new();
+    f.double.approval_retry.store(1, SeqCst);
+    f.double.undo_fails.store(1, SeqCst);
+    f.seal("stuck").await;
+    CLOCK.set(NOW + DAY_MS);
+    f.tick().await;
+    f.tick().await;
+    f.double.approval_retry.store(0, SeqCst);
+    f.seal("next").await;
+    assert_eq!(f.status("next").await["approveBlob"], "sealed");
+    CLOCK.set(NOW + DAY_MS + RETENTION_MS);
+    f.tick().await;
+    let tries = f.undone();
+    CLOCK.set(now() + DAY_MS);
+    f.tick().await;
+    assert_eq!(f.undone(), tries);
+    assert_eq!(f.status("stuck").await["state"], "failed");
+}
+
+#[tokio::test]
+async fn backup_join_never_takes_back_a_computer_that_was_handed_the_answer() {
+    let f = Fixture::new();
+    f.seal("r").await;
+    assert_eq!(f.status("r").await["approveBlob"], "sealed");
+    CLOCK.set(NOW + RETENTION_MS - 1);
+    f.file("later").await.unwrap();
+    f.tick().await;
+    assert_eq!(f.status("r").await["approveBlob"], "sealed");
+    CLOCK.set(NOW + 2 * RETENTION_MS);
+    f.tick().await;
+    assert_eq!(f.undone(), 0);
+}
+
+#[tokio::test]
+async fn backup_join_takes_back_a_computer_that_never_read_the_answer() {
+    // It asks again, so it has given up the first try, or it never comes back.
+    for asks_again in [true, false] {
+        let f = Fixture::new();
+        f.seal("r").await;
+        if asks_again {
+            f.file("again").await.unwrap();
+        } else {
+            CLOCK.set(NOW + RETENTION_MS);
+            f.tick().await;
+        }
+        f.tick().await;
+        assert_eq!(f.undone(), 1);
+        assert_eq!(
+            f.status("r").await,
+            json!({"state":"failed", "code":"unavailable"})
+        );
+    }
 }

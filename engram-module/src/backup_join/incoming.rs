@@ -18,11 +18,51 @@ use std::{sync::Arc, time::Duration};
 const HOUR_MS: u64 = 60 * 60 * 1_000;
 const POLL: Duration = Duration::from_secs(5);
 const MAX_CHALLENGES: u64 = 6;
+const MINUTE_MS: u64 = 60 * 1_000;
+
+// While an offer is `Approving`, its code says how far it has come:
+// - none: this computer still has to add the other one to the account's list
+//   and to seal the answer with the keys;
+// - `SEALED`: the answer is ready, and the other computer hasn't read it yet;
+// - anything else: the join ended for this reason, and the other computer may
+//   still have to come off the list.
+// It becomes `Approved` when the answer is handed out. From then on the other
+// computer may hold the keys, so only a person may remove it.
+const SEALED: &str = "sealed";
+
+fn ended(offer: &Offer) -> bool {
+    offer.phase == Phase::Approving && offer.code.as_deref().is_some_and(|code| code != SEALED)
+}
+
+fn sealed(offer: &Offer) -> bool {
+    offer.phase == Phase::Approving && offer.code.as_deref() == Some(SEALED)
+}
 
 #[derive(Default)]
 pub(crate) struct IncomingCoordinator {
     lock: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
+    undo_pause: std::sync::Mutex<Pause>,
+}
+
+/// When to try again to take computers off the list. It starts over with the
+/// process: a restart is a good moment to try.
+#[derive(Default)]
+struct Pause {
+    until_ms: u64,
+    delay_ms: u64,
+}
+
+impl Pause {
+    fn over(&self, now: u64) -> bool {
+        // A clock that was set back must not stretch the pause.
+        now >= self.until_ms || self.until_ms - now > self.delay_ms
+    }
+
+    fn extend(&mut self, now: u64) {
+        self.delay_ms = (self.delay_ms * 2).clamp(MINUTE_MS, 6 * HOUR_MS);
+        self.until_ms = now.saturating_add(self.delay_ms);
+    }
 }
 
 pub(super) fn save(store: &EngramStore, offer: &Offer) -> Result<(), Refusal> {
@@ -41,6 +81,9 @@ fn waiting(offer: &Offer) -> Value {
 fn state_reply(offer: &Offer) -> Value {
     match offer.phase {
         Phase::Pending => waiting(offer),
+        Phase::Approving if ended(offer) => {
+            json!({"state": "failed", "code": offer.code})
+        }
         Phase::Authorized | Phase::Approving | Phase::Approved => json!({"state": "approved"}),
         Phase::Declined => json!({"state": "declined"}),
         Phase::TimedOut => json!({"state": "timed_out"}),
@@ -72,6 +115,7 @@ struct Incoming<'a> {
     modules: &'a dyn Modules,
     ceremony: &'a dyn Ceremony,
     now: fn() -> u64,
+    undo_pause: &'a std::sync::Mutex<Pause>,
 }
 
 impl Incoming<'_> {
@@ -164,6 +208,18 @@ impl Incoming<'_> {
         {
             self.withdraw(&mut older).await?;
         }
+        // A computer works on one join at a time, and it erases the keys of
+        // the last one before it starts another. So nobody can read an answer
+        // that is still waiting for it.
+        for mut older in self
+            .store
+            .unsettled_backup_join_offers()
+            .map_err(store_error)?
+        {
+            if older.computer == computer.id && older.phase == Phase::Approving && !ended(&older) {
+                self.fail(&mut older, "unavailable".into())?;
+            }
+        }
         let mut offer = Offer {
             request: id.into(),
             computer: computer.id,
@@ -230,14 +286,36 @@ impl Incoming<'_> {
             }
             save(self.store, &offer)?;
         }
-        if offer.phase != Phase::Approved {
+        if offer.phase != Phase::Approved && !sealed(&offer) {
             return Ok(state_reply(&offer));
         }
         let id = offer.challenge_id.as_deref().ok_or_else(unavailable)?;
         match self.ceremony.approve(id).await {
-            Ok(answer) => Ok(
-                json!({"state": "approved", "challengeBlob": &*answer.challenge, "approveBlob": &*answer.approval}),
-            ),
+            Ok(answer) => {
+                if sealed(&offer) {
+                    // Saved before the reply leaves: if the reply gets lost,
+                    // the other computer may still have received it.
+                    offer.code = None;
+                    finished(&mut offer, Phase::Approved, (self.now)());
+                    save(self.store, &offer)?;
+                }
+                Ok(
+                    json!({"state": "approved", "challengeBlob": &*answer.challenge, "approveBlob": &*answer.approval}),
+                )
+            }
+            Err(error) if sealed(&offer) => {
+                match error {
+                    ApprovalError::Retry => return Err(unavailable()),
+                    // Go on adding the computer from the start.
+                    ApprovalError::FreshChallenge => {
+                        offer.challenge_id = None;
+                        offer.code = None;
+                        save(self.store, &offer)?;
+                    }
+                    ApprovalError::Failed(code) => self.fail(&mut offer, code)?,
+                }
+                Ok(state_reply(&offer))
+            }
             Err(ApprovalError::FreshChallenge) => Ok(json!({"state": "not_found"})),
             Err(ApprovalError::Failed(code)) => Ok(json!({"state": "failed", "code": code})),
             Err(ApprovalError::Retry) => Err(unavailable()),
@@ -267,6 +345,7 @@ impl Incoming<'_> {
         } else {
             (false, offers)
         };
+        let undo = self.undo_pause.lock().unwrap().over((self.now)());
         for mut offer in offers {
             let _ = consent::withdraw_duplicate(self.modules, self.store, &mut offer).await;
             match offer.phase {
@@ -296,6 +375,16 @@ impl Incoming<'_> {
                     finished(&mut offer, Phase::TimedOut, (self.now)());
                     save(self.store, &offer)?;
                 }
+                Phase::Approving if ended(&offer) => {
+                    if undo {
+                        self.undo(&mut offer).await?;
+                    }
+                }
+                Phase::Approving if sealed(&offer) => {
+                    if self.finished_for(&offer, RETENTION_MS) {
+                        self.fail(&mut offer, "unavailable".into())?;
+                    }
+                }
                 Phase::Approving => self.authorize(&mut offer).await?,
                 _ => {}
             }
@@ -304,9 +393,36 @@ impl Incoming<'_> {
     }
 
     fn yes_expired(&self, offer: &Offer) -> bool {
+        self.finished_for(offer, DAY_MS)
+    }
+
+    fn finished_for(&self, offer: &Offer, age_ms: u64) -> bool {
         offer
             .finished_at_ms
-            .is_some_and(|yes_at| (self.now)() >= yes_at.saturating_add(DAY_MS))
+            .is_some_and(|at| (self.now)() >= at.saturating_add(age_ms))
+    }
+
+    /// Take the other computer of an ended join off the account's list. If
+    /// that isn't possible now, a later tick tries again, for a week.
+    async fn undo(&self, offer: &mut Offer) -> Result<(), Refusal> {
+        if let Some(id) = offer.challenge_id.as_deref() {
+            let undone = self.ceremony.undo(&offer.request_blob, id).await;
+            let mut pause = self.undo_pause.lock().unwrap();
+            if undone.is_ok() {
+                *pause = Pause::default();
+            } else {
+                pause.extend((self.now)());
+                if !self.finished_for(offer, RETENTION_MS) {
+                    return Ok(());
+                }
+                tracing::warn!(
+                    "a computer that never finished joining the backup is still on the account's \
+                    list; it can be removed there by hand"
+                );
+            }
+        }
+        finished(offer, Phase::Failed, (self.now)());
+        save(self.store, offer)
     }
 
     async fn authorize(&self, offer: &mut Offer) -> Result<(), Refusal> {
@@ -354,7 +470,7 @@ impl Incoming<'_> {
             .approve(offer.challenge_id.as_deref().ok_or_else(unavailable)?)
             .await
         {
-            Ok(_) => finished(offer, Phase::Approved, (self.now)()),
+            Ok(_) => offer.code = Some(SEALED.into()),
             Err(ApprovalError::FreshChallenge) => offer.challenge_id = None,
             Err(ApprovalError::Failed(code)) => return self.fail(offer, code),
             Err(ApprovalError::Retry) => return Ok(()),
@@ -363,7 +479,13 @@ impl Incoming<'_> {
     }
 
     fn fail(&self, offer: &mut Offer, code: String) -> Result<(), Refusal> {
-        finished(offer, Phase::Failed, (self.now)());
+        // Without a challenge nothing was signed, so nothing has to be undone.
+        let phase = if offer.challenge_id.is_some() {
+            Phase::Approving
+        } else {
+            Phase::Failed
+        };
+        finished(offer, phase, (self.now)());
         offer.code = Some(code);
         save(self.store, offer)
     }
@@ -392,6 +514,7 @@ pub(crate) async fn handle(
         modules: &LiveModules::new(state),
         ceremony: state,
         now: now_ms,
+        undo_pause: &state.backup_join_incoming.undo_pause,
     }
     .dispatch(computer, method, params)
     .await;
@@ -415,6 +538,7 @@ pub(crate) async fn run(state: Arc<EngramState>) {
         modules: &modules,
         ceremony: &state,
         now: now_ms,
+        undo_pause: &state.backup_join_incoming.undo_pause,
     };
     let mut timer = tokio::time::interval(POLL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

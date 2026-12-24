@@ -396,7 +396,8 @@ pub(crate) fn degraded_rotation_blocker(
         .rev()
         .take_while(|record| !matches!(record.body, RecordBody::KeyRotate { .. }))
         .find(|record| {
-            matches!(record.body, RecordBody::RosterRevoke { .. })
+            matches!(record.body, RecordBody::RosterRevoke { reason_class, .. }
+                if reason_class != super::revoke::NEVER_RECEIVED_KEYS)
                 && !locally_journaled.contains(blake3::hash(&record_to_bytes(record)).as_bytes())
         })?;
     Some(json!({

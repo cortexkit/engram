@@ -77,6 +77,7 @@ impl Drop for Device {
 
 struct Request {
     device: Device,
+    wire: EnrollmentRequest,
     challenge: Value,
     key: [u8; 32],
 }
@@ -90,9 +91,8 @@ impl Request {
             .enroll_request(&json!({"accountId": hex16(&account)}))
             .unwrap();
         let wire = b64url_decode(request["requestBlob"].as_str().unwrap()).unwrap();
-        let key = EnrollmentRequest::decode(&wire)
-            .unwrap()
-            .initiator_signing_public;
+        let wire = EnrollmentRequest::decode(&wire).unwrap();
+        let key = wire.initiator_signing_public;
         let challenge = approver.enroll_challenge(&request).unwrap();
         let compare = device
             .state()
@@ -101,6 +101,7 @@ impl Request {
         assert_eq!(compare["sas"], challenge["sas"]);
         Self {
             device,
+            wire,
             challenge,
             key,
         }
@@ -169,6 +170,19 @@ impl Fixture {
         self.approver.state().enroll_approve(&json!({
             "challengeId": request.challenge["challengeId"], "confirm": true, "workerUrl": self.cloud.url,
         }))
+    }
+
+    fn undo(&self, request: &Request) -> Result<(), (String, String)> {
+        let state = self.approver.state();
+        state.settings.test_cloud_url(&self.cloud.url);
+        state.undo_unanswered_add(&request.wire, request.id())
+    }
+
+    fn listed(&self, request: &Request) -> bool {
+        control::verify_chain(&self.cloud.state.lock().unwrap().chain)
+            .unwrap()
+            .devices
+            .contains_key(&request.key)
     }
 
     fn responder_exists(&self, request: &Request) -> bool {
@@ -791,4 +805,94 @@ fn unenroll_retires_an_approval_before_its_deadline() {
         .unwrap();
     assert!(!f.row_exists(&f.request));
     assert!(!f.responder_exists(&f.request));
+}
+
+#[test]
+fn undoing_an_unanswered_add_removes_only_that_computer_and_keeps_the_keys() {
+    let _slot = kdf();
+    let mut f = Fixture::new();
+    f.approve(&f.request).unwrap();
+    let keys = f.approver.state().enrollment().unwrap().bmks.clone();
+    f.append(
+        &f.other,
+        RecordBody::GcPlan {
+            plan_digest: [3; 32],
+            sweep_epoch: 1,
+            ts: 2,
+        },
+    );
+    f.restart();
+    f.undo(&f.request).unwrap();
+    assert!(!f.listed(&f.request));
+    assert!(!f.row_exists(&f.request));
+    assert!(!f.responder_exists(&f.request));
+    let state = f.approver.state();
+    assert_eq!(state.enrollment().unwrap().bmks, keys);
+    {
+        let cloud = f.cloud.state.lock().unwrap();
+        let roster = control::verify_chain(&cloud.chain).unwrap();
+        assert_eq!((roster.devices.len(), roster.key_epoch), (2, 0));
+        // No computer may ask for a key change because of it.
+        assert!(crate::degraded_rotation_blocker(&cloud.chain, &[]).is_none());
+    }
+    let sent = f.cloud.state.lock().unwrap().sent.len();
+    f.undo(&f.request).unwrap();
+    assert_eq!(f.cloud.state.lock().unwrap().sent.len(), sent);
+}
+
+#[test]
+fn undoing_an_add_survives_lost_replies_and_a_list_that_moved_on() {
+    let _slot = kdf();
+    let mut f = Fixture::new();
+    // The reply to the addition was lost, so this computer never saw it land.
+    f.cloud.state.lock().unwrap().drop_append_and_readback = true;
+    assert!(f.approve(&f.request).is_err());
+    assert!(f.undo(&f.request).is_err());
+    let moved_on = {
+        let mut cloud = f.cloud.state.lock().unwrap();
+        cloud.unreadable = false;
+        control::sign_record(
+            control::record_hash(cloud.chain.last().unwrap()),
+            cloud.chain.len() as u64,
+            &f.other,
+            RecordBody::GcPlan {
+                plan_digest: [4; 32],
+                sweep_epoch: 1,
+                ts: 2,
+            },
+        )
+    };
+    f.cloud.state.lock().unwrap().before_append = Some(moved_on);
+    assert!(f.undo(&f.request).is_err());
+    assert!(f.listed(&f.request));
+
+    // Now the reply to the removal is lost as well.
+    f.cloud.state.lock().unwrap().drop_append_and_readback = true;
+    assert!(f.undo(&f.request).is_err());
+    assert!(!f.listed(&f.request));
+    f.cloud.state.lock().unwrap().unreadable = false;
+    f.restart();
+    let sent = f.cloud.state.lock().unwrap().sent.len();
+    f.undo(&f.request).unwrap();
+    assert_eq!(f.cloud.state.lock().unwrap().sent.len(), sent);
+}
+
+#[test]
+fn undoing_an_add_waits_while_it_may_still_land_and_leaves_another_computers_entry_alone() {
+    let _slot = kdf();
+    let f = Fixture::new();
+    f.cloud.state.lock().unwrap().refuse_append = true;
+    assert!(f.approve(&f.request).is_err());
+    assert_eq!(f.undo(&f.request).unwrap_err().0, "enrollment_unsettled");
+    f.cloud.state.lock().unwrap().refuse_append = false;
+    f.append(
+        &f.other,
+        RecordBody::RosterAdd {
+            new_pubkey: f.request.key,
+            device_pseudonym: engram_core::cloud::sync::device_pseudonym(&f.request.key),
+            ts: 2,
+        },
+    );
+    f.undo(&f.request).unwrap();
+    assert!(f.listed(&f.request));
 }

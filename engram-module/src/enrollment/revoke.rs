@@ -2,9 +2,15 @@ use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::*;
 use ed25519_dalek::SigningKey;
 use engram_core::control::{self, ControlRecord, RecordBody, RosterState};
+use engram_core::enrollment::EnrollmentRequest;
 use engram_store::{EngramStore, RevokeJournal};
 
 const ORDINARY_CONTROL_LIMIT: usize = 4_088;
+
+/// The reason in the signed removal of a computer that was added to the list
+/// but never received the account's keys. Such a removal needs no key change.
+/// A caller of `engram.revoke` can't choose this reason.
+pub(super) const NEVER_RECEIVED_KEYS: u8 = u8::MAX;
 
 type Refusal = (String, String);
 
@@ -92,7 +98,7 @@ pub(super) fn prepare_revoke(
     let reason_class = params["reasonClass"]
         .as_u64()
         .unwrap_or(1)
-        .min(u8::MAX as u64) as u8;
+        .min(u64::from(NEVER_RECEIVED_KEYS - 1)) as u8;
     let wire = revoke_wire(roster, &signer, revoked_pubkey, reason_class);
     let decline_rotation = params["declineRotation"].as_bool() == Some(true);
     let derivation_seed = if decline_rotation {
@@ -353,5 +359,98 @@ pub(super) fn resume_revoke(
             .err();
         (chain, roster) = read_revoke_chain(target, ks).map_err(reconcile_revoke_error)?;
         sent = Some((parent, error));
+    }
+}
+
+impl EngramState {
+    /// Take the computer that made `request` off the account's list again, if
+    /// this one added it under the approval `challenge_id`. Only for a join
+    /// that has ended and whose sealed answer never left this computer: the
+    /// keys stay as they are.
+    ///
+    /// `Ok` means that no such entry is left. After an error the caller tries
+    /// again later. Nothing has to be recorded for that, because the signed
+    /// history says whether the removal is still needed.
+    pub(crate) fn undo_unanswered_add(
+        &self,
+        request: &EnrollmentRequest,
+        challenge_id: [u8; 32],
+    ) -> Result<(), Refusal> {
+        use super::ceremony::{intent_placement, retire_approval, IntentPlacement};
+
+        let guard = ceremony_lock();
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = self
+            .enrollment_checked()?
+            .filter(|ks| ks.account_id == request.account_id)
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        if store.revoke_journal().map_err(store_error)?.is_some() {
+            // A record of ours would take the place of the one being sent.
+            return Err((
+                "busy".into(),
+                "The removal of another computer is running".into(),
+            ));
+        }
+        let mut ceremonies = guard.open(kf).map_err(crate::keystore::ceremony_failure)?;
+        let params = json!({});
+        let target = self
+            .cloud_worker_target(&params, &ks, Some(kf))
+            .or_else(|| self.cloud_target(&params))
+            .ok_or(("cloud_required".into(), "No cloud address".into()))?;
+        let (chain, mut roster) = read_revoke_chain(&target, &ks)?;
+        let signer = SigningKey::from_bytes(&ks.device_seed);
+        let added = request.initiator_signing_public;
+        if roster.devices.contains_key(&added) {
+            let added_here = chain.iter().any(|record| {
+                record.signer_pubkey == signer.verifying_key().to_bytes()
+                    && matches!(record.body, RecordBody::RosterAdd { new_pubkey, .. }
+                        if new_pubkey == added)
+            });
+            // Another computer may have let it join after all.
+            if added_here {
+                if chain.len() >= ORDINARY_CONTROL_LIMIT {
+                    return Err((
+                        "control_chain_full".into(),
+                        "the control chain has no ordinary append slots left".into(),
+                    ));
+                }
+                let error = target
+                    .control_append(
+                        ks.account_id,
+                        &signer,
+                        roster.head,
+                        revoke_wire(&roster, &signer, added, NEVER_RECEIVED_KEYS),
+                    )
+                    .err();
+                (_, roster) = read_revoke_chain(&target, &ks)?;
+                if roster.devices.contains_key(&added) {
+                    return Err(error.map(cloud_route_error).unwrap_or((
+                        "revoke_not_committed".into(),
+                        "the history does not contain the removal".into(),
+                    )));
+                }
+            }
+        } else if store
+            .enrollment_intent(challenge_id)
+            .map_err(store_error)?
+            .is_some_and(|intent| {
+                intent_placement(&chain, intent.expected_seq + 1, &intent.record_wire)
+                    == IntentPlacement::Ambiguous
+            })
+        {
+            return Err((
+                "enrollment_unsettled".into(),
+                "The signed addition may still reach the account".into(),
+            ));
+        }
+        persist_verified_roster(kf, &roster)?;
+        retire_approval(store, &mut ceremonies, challenge_id)
     }
 }

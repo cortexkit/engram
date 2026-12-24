@@ -5,11 +5,14 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
+fn decode_request(blob: &str) -> Result<EnrollmentRequest, Refusal> {
+    b64url_decode(blob)
+        .and_then(|bytes| EnrollmentRequest::decode(&bytes).ok())
+        .ok_or_else(|| refusal("invalid_request", "Invalid enrollment request blob."))
+}
+
 pub(super) fn check_request(blob: &str, account: [u8; 16]) -> Result<(), Refusal> {
-    let malformed = || refusal("invalid_request", "Invalid enrollment request blob.");
-    let decoded = b64url_decode(blob).ok_or_else(malformed)?;
-    let request = EnrollmentRequest::decode(&decoded).map_err(|_| malformed())?;
-    if request.account_id != account {
+    if decode_request(blob)?.account_id != account {
         return Err(refusal(
             "account_mismatch",
             "The request belongs to another backup account.",
@@ -74,6 +77,8 @@ pub(super) trait Ceremony: Sync {
     async fn account(&self) -> Result<Option<[u8; 16]>, Refusal>;
     async fn challenge(&self, request_blob: &str) -> Result<String, Refusal>;
     async fn approve(&self, challenge_id: &str) -> Result<SealedAnswer, ApprovalError>;
+    /// Take the computer that `approve` added off the account's list again.
+    async fn undo(&self, request_blob: &str, challenge_id: &str) -> Result<(), Refusal>;
 }
 
 #[async_trait::async_trait]
@@ -110,9 +115,8 @@ impl Ceremony for Arc<EngramState> {
     async fn approve(&self, challenge_id: &str) -> Result<SealedAnswer, ApprovalError> {
         let id = challenge_id.to_owned();
         blocking(self, move |state| {
-            let digest: [u8; 32] = b64url_decode(&id)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| ApprovalError::Failed("invalid_request".into()))?;
+            let digest =
+                digest_of(&id).ok_or_else(|| ApprovalError::Failed("invalid_request".into()))?;
             let store = state.store.as_ref().ok_or(ApprovalError::Retry)?;
             let mut answer =
                 match state.enroll_approve(&json!({"challengeId": id, "confirm": true})) {
@@ -149,4 +153,16 @@ impl Ceremony for Arc<EngramState> {
         .await
         .map_err(|_| ApprovalError::Retry)?
     }
+
+    async fn undo(&self, request_blob: &str, challenge_id: &str) -> Result<(), Refusal> {
+        let request = decode_request(request_blob)?;
+        let id = digest_of(challenge_id).ok_or_else(unavailable)?;
+        blocking(self, move |state| state.undo_unanswered_add(&request, id))
+            .await
+            .map_err(|_| unavailable())?
+    }
+}
+
+fn digest_of(challenge_id: &str) -> Option<[u8; 32]> {
+    b64url_decode(challenge_id)?.try_into().ok()
 }
