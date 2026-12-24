@@ -189,7 +189,7 @@ archive files of the old account still open here.
 | `needs_recovery_key` | Create the target computer's Credential Vault recovery key. |
 | `waiting_for_person` | The vault is asking for confirmation. `confirmByMs` is when its question closes, in Unix milliseconds: two minutes after it was asked, or later if another question was open on this computer. |
 | `setting_up` | Checking the prerequisites, uploading, or resolving the outcome of an upload. |
-| `on` | Backup is enabled; a newly enabled computer starts its first backup immediately. |
+| `on` | Backup is enabled; a newly enabled computer starts its first backup immediately, except during a pause that a computer kept while it got back in. |
 | `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name` and `sinceMs` (Unix milliseconds); omit unknown values. |
 | `removed` | This computer was in the backup and the account no longer lists it. Top level stays `failing` with `publish_device_not_enrolled`. `engram.backup_join` gets it back in. |
 | `keys_lost` | This computer is in the backup, and its Credential Vault answers that it has no backup keys. A vault that is locked, silent or just starting never leads here. Top level is `failing` with `keys_missing`. `engram.backup_join` gets it back in. `alone: true` means that the account lists no other computer, so only the recovery key helps (`engram.recover`). |

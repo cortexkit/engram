@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     backup_app::{
-        jobs,
+        jobs, now_ms,
         request_keys::{Answer, Refusal, RequestKey, Scope},
     },
     enrollment::account_gone::ceremony_pending,
@@ -402,9 +402,17 @@ async fn finish(state: &Arc<EngramState>, mut outcome: flow::Outcome) {
     }
 }
 
+/// Back up at once, now that this computer can. A computer that got back in keeps
+/// its pause, and then the schedule makes that backup when the pause ends.
 pub(super) async fn first_backup(state: &Arc<EngramState>) {
     loop {
-        let run = jobs::backup(state, |state| state.backup_run_management(&json!({}))).await;
+        let run = jobs::backup(state, |state| {
+            if let Some((store, account)) = state.store.as_ref().zip(enrolled_account(state)) {
+                crate::backup_app::pause::admit_scheduled(store, account, now_ms())?;
+            }
+            state.backup_run_management(&json!({}))
+        })
+        .await;
         if !matches!(run, Ok(Err((code, _))) if code == "busy") {
             break;
         }

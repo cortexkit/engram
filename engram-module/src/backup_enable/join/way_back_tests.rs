@@ -416,6 +416,30 @@ async fn backup_join_is_not_done_while_the_old_enrollment_is_still_here() {
     }
 }
 
+/// A computer that gets back in keeps its pause. Its first backup must not break
+/// it, for example on a metered connection.
+#[tokio::test]
+async fn backup_join_leaves_the_first_backup_to_the_schedule_during_a_pause() {
+    for paused in [true, false] {
+        let (_directory, app) = enrolled().await;
+        let account = calls::enrolled_account(&app.state).unwrap();
+        if paused {
+            let pause = engram_store::BackupPause {
+                started_at_ms: now_ms(),
+                until_at_ms: None,
+            };
+            let store = app.state.store.as_ref().unwrap();
+            store
+                .with_backup_app_write(account, |write| write.put_pause(pause))
+                .unwrap();
+        }
+        app.state.run_acquisitions.lock().unwrap().clear();
+        calls::first_backup(&app.state).await;
+        let runs = app.state.run_acquisitions.lock().unwrap().len();
+        assert_eq!(runs == 0, paused, "{runs} runs");
+    }
+}
+
 /// A copied computer can be removed before it has an entry of its own. The
 /// shared key can't add one then, so there is nothing to wait for.
 #[tokio::test]
