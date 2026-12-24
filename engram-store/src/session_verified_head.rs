@@ -171,6 +171,19 @@ pub(crate) fn settle_fold(
 }
 
 impl EngramStore {
+    /// What the local index says about each stream up to `covered_seq`: the
+    /// streams of a receipt for a head that ends there. `None` if the index
+    /// doesn't cover it.
+    pub fn session_history_streams(
+        &self,
+        session: [u8; 16],
+        covered_seq: u64,
+    ) -> Result<Option<Vec<SessionHistoryStream>>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| index_streams(conn, session, covered_seq))
+            .map_err(Into::into)
+    }
+
     pub fn invalidate_session_history(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(

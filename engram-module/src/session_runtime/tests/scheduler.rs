@@ -2504,6 +2504,87 @@ fn receipt_ancestry_bounds_writer_and_wake_gets_after_200_folds_real_worker() {
     );
 }
 
+/// A writer pass reads a session's signed headers back to what this computer
+/// has proven. That must not depend on how often another computer folded the
+/// session before it was fetched here.
+#[test]
+fn receipt_ancestry_is_saved_when_a_session_is_fetched_from_the_cloud_real_worker() {
+    const FOLDS: [u64; 2] = [3, 12];
+    struct Instance;
+    impl Drop for Instance {
+        fn drop(&mut self) {
+            session::device_lease::TEST_INSTANCE_ID.set(None);
+        }
+    }
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _instance = Instance;
+    let mut reads = Vec::new();
+    for folds in FOLDS {
+        session::device_lease::TEST_INSTANCE_ID.set(None);
+        let id = [0x70 + folds as u8; 16];
+        let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        state.settings.test_cloud_url(&target.base_url);
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        for offset in 0..folds {
+            door_admit(&state, id, offset, b"a").unwrap();
+            session_idle_settle(&state, &target, id);
+        }
+        let keys = super::fold::fold_scale_worker::second_device(&worker, &state);
+        release_for_idle_wake(&state, &target, id);
+
+        session::device_lease::TEST_INSTANCE_ID.set(Some([0x71; 16]));
+        let (path, other) = ceremony_test_state();
+        let _other_dir = session::TestDirectory(path);
+        other.settings.test_cloud_url(&target.base_url);
+        let accounts = other.keystore.as_ref().unwrap();
+        accounts.write_legacy_for_test(&keys);
+        let mut fetched =
+            cloud::CloudTarget::new(target.base_url.clone(), target.jwt.clone(), None);
+        fetched.ensure_worker_token(&keys).unwrap();
+        let store = other.store.as_ref().unwrap();
+        assert_eq!(
+            door_admit(&other, id, 0, b"b").unwrap_err()["error"],
+            "lease_acquiring"
+        );
+        other.session_writer_scheduler_tick(&fetched, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        let receipt = store.session_history_receipt(id).unwrap();
+
+        door_admit(&other, id, folds, b"b").unwrap();
+        session_door::read_cache(&other, &keys, id)
+            .unwrap()
+            .clear()
+            .unwrap();
+        fetched.isolate_object_read_metrics();
+        other
+            .drive_session_writer(&fetched, &keys, id, false)
+            .unwrap()
+            .require_upload()
+            .unwrap();
+        let pass = fetched.object_read_metrics().json();
+        let attempts = |caller: &str| pass[caller]["getAttempts"].as_u64().unwrap();
+        reads.push((
+            folds,
+            receipt.is_some(),
+            attempts("writer_ancestry") + attempts("writer_commit_index"),
+        ));
+    }
+    eprintln!("cold ancestry GETs of the first pass (folds, proof, reads): {reads:?}");
+    for (folds, proof, reads) in reads {
+        assert!(proof && reads <= 1, "{folds} folds: {proof} {reads}");
+    }
+}
+
 #[test]
 fn receipt_ancestry_falls_back_after_mismatch_and_invalidation_real_worker() {
     use engram_store::LeasePubOk;
@@ -2846,18 +2927,9 @@ fn idle_wake_reads_a_foreign_head_whole_only_until_it_is_proven_real_worker() {
     };
     let newest = vec![format!("session {} checked newest state", hex16(&id))];
     // Nobody has written here, so the head still has the other computer's
-    // signature. The first check had to import its record and saved no proof.
-    // The second one compares everything and saves it, and from then on the
-    // history must not be read again at every wake.
-    let (lines, reads) = wake(offset + 2);
-    assert_eq!(
-        lines,
-        [format!(
-            "session {} checked whole history: missing receipt, local history differs, or local ownership changed",
-            hex16(&id)
-        )]
-    );
-    assert!(reads > 0);
+    // signature. The first check compared the history, imported its last
+    // record and saved the proof, and from then on the history must not be
+    // read again at every wake.
     assert_eq!(wake(offset + 2), (newest.clone(), 0));
     // This computer's own next head continues that proof.
     assert_eq!(

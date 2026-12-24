@@ -839,7 +839,7 @@ impl EngramState {
                     };
                     extension = match exact {
                         Ok(extension) => {
-                            if let Ok(mut head) = head {
+                            if let Ok(mut head) = head.clone() {
                                 head.streams.clone_from(&extension.streams);
                                 exact_receipt = Some(head);
                             }
@@ -859,7 +859,9 @@ impl EngramState {
                                 &token,
                                 &cache,
                             )?;
-                            if let (Ok(mut head), Some(verified)) = (head, verified.as_ref()) {
+                            if let (Ok(mut head), Some(verified)) =
+                                (head.clone(), verified.as_ref())
+                            {
                                 head.streams.clone_from(&verified.streams);
                                 history_receipt = Some(head);
                             }
@@ -896,6 +898,18 @@ impl EngramState {
                             &cache,
                             &mut before_write,
                         )?;
+                        // Every record of the head has now been compared with
+                        // the local log or written to it, so what the local
+                        // index says about them is the proof. Without it, each
+                        // writer pass would read all signed headers again
+                        // until the next start.
+                        let streams = store
+                            .session_history_streams(session_ref, token.body.last_seq)
+                            .map_err(store_error)?;
+                        if let (Ok(mut head), Some(streams)) = (head, streams) {
+                            head.streams = streams;
+                            history_receipt = Some(head);
+                        }
                     }
                     expected_head = Some(identity);
                     true
