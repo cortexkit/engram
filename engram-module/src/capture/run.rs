@@ -546,7 +546,7 @@ impl EngramState {
         self.settings
             .get()
             .map_err(|error| ("config_invalid".into(), error))?;
-        let repo_discovery =
+        let mut repo_discovery =
             project_discovery.unwrap_or_else(|| repos::discover(self.repo_roots()));
         if !repo_discovery.plan.include.is_empty() {
             capture_set.push((
@@ -676,6 +676,19 @@ impl EngramState {
                     }
                 }
             }
+        }
+        // Agents and Projects didn't say which projects there are.
+        if let Some(outage) = repo_discovery
+            .skips
+            .iter_mut()
+            .find(|skip| skip.entry_id == "repo")
+        {
+            super::set_aside::keep_projects_without_a_list(
+                self.carry_base_journal(store, &ks, published_head.as_ref(), &["repo"]),
+                outage,
+                &repo_budget.skipped,
+                &mut carried,
+            );
         }
         for status in &mut fleet_status {
             if status["status"] == "invalid" {
@@ -1224,6 +1237,7 @@ impl EngramState {
                 journal.page_db_exclusions.extend(one.page_db_exclusions);
                 journal.page_db_deaths.extend(one.page_db_deaths);
                 journal.filetree.extend(one.filetree);
+                journal.unreadable_items.extend(one.unreadable_items);
                 // Carry every module's skipped entries into the fleet
                 // journal so the honesty report is complete across modules. Causes
                 // travel separately from prose so a later reader never has to infer
@@ -1343,6 +1357,9 @@ impl EngramState {
                 exclusion_carry.insert(entry_id.clone(), carried);
             }
         }
+        super::set_aside::keep_unreadable_files(&mut journal, |entries| {
+            self.carry_base_journal(store, &ks, published_head.as_ref(), entries)
+        });
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
         if let Some(cost) = capture_cost.as_mut() {

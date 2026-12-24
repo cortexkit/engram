@@ -79,7 +79,8 @@ impl CaptureRoots<'_> {
         let expected = crate::repo_backup::root_is_file(&entry.entry_id);
         let source =
             FiletreeSource::open(base).map_err(|error| StageError::Io(error).at_source(base))?;
-        let source = source.skipping_unreadable(is_settings);
+        let source = source
+            .skipping_unreadable(is_settings || matches!(entry.root, EntryRoot::Workspace(_)));
         let walked = walk_files_pruning(&source, &root, false, &prunes, expected)
             .map_err(|error| error.at_source(&root))?;
         for file in walked.regular {

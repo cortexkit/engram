@@ -50,6 +50,12 @@ pub enum GenerationCaptureSkipCause {
     /// Files in the settings folder or a project that could not be read. The
     /// rest of the folder was backed up; the row names the files.
     FileUnreadable,
+    /// Git can't be started on this computer, so it is unknown whether the
+    /// project's list belongs to its checkout. The project was left out.
+    GitUnavailable,
+    /// Git refused to work in the project's folder, for example because
+    /// another user owns it. The project was left out.
+    RepoGitRefused,
     /// A cause written by a newer build. Skips are stored inside each
     /// generation row, so without this an older build (after a rollback)
     /// would fail to read the whole generation over one unknown word.
@@ -91,6 +97,8 @@ impl GenerationCaptureSkipCause {
             Self::PageDbExclusionRefused => "page_db_exclusion_refused",
             Self::PortableSourceUnreadable => "portable_source_unreadable",
             Self::FileUnreadable => "file_unreadable",
+            Self::GitUnavailable => "git_unavailable",
+            Self::RepoGitRefused => "repo_git_refused",
             Self::Unrecognized => "unrecognized",
         }
     }

@@ -329,7 +329,8 @@ fn repo_discovery_timeout_bounds_capture_and_status_and_preserves_other_roots() 
     let state = Arc::new(state);
     let stuck = repos::tests::unlinked_dir(&data_home).join("stuck-checkout");
     let healthy = repos::tests::unlinked_dir(&data_home).join("healthy-checkout");
-    std::fs::create_dir_all(&stuck).unwrap();
+    // Git is only asked about a checkout with a list.
+    repos::tests::init_repo(&stuck, "docs/\n");
     repos::tests::init_repo(&healthy, "docs/\n");
     std::fs::create_dir_all(healthy.join("docs")).unwrap();
     std::fs::write(healthy.join("docs/note"), b"still captured").unwrap();

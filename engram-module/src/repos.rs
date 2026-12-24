@@ -145,7 +145,11 @@ enum PlainFolders {
 #[derive(Clone)]
 enum RootProbeSuccess {
     Listed(Vec<(String, PathBuf)>),
-    NoList { is_git: bool },
+    /// `in_checkout`: a Git checkout, whose files are only backed up through
+    /// a tracked list.
+    NoList {
+        in_checkout: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -153,6 +157,8 @@ struct RootProbeResult {
     outcome: Result<RootProbeSuccess, (Cause, String)>,
     skips: Vec<GenerationCaptureSkip>,
     unlisted: bool,
+    /// The folder can't be used, but it has no list that asks for a backup.
+    no_list: bool,
 }
 
 impl RootProbeResult {
@@ -161,6 +167,7 @@ impl RootProbeResult {
             outcome: Err((cause, reason)),
             skips: Vec::new(),
             unlisted: false,
+            no_list: false,
         }
     }
 }
@@ -266,27 +273,69 @@ fn git_program(_root: &Path) -> PathBuf {
     PathBuf::from("git")
 }
 
+/// On a Mac, Git may be a stand-in that opens an installation window when it
+/// starts. This is the program that tells, without a window.
+fn developer_tools_check(_root: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(program) = tests::fake_developer_tools_check(_root) {
+        return Some(program);
+    }
+    cfg!(target_os = "macos").then(|| PathBuf::from("/usr/bin/xcode-select"))
+}
+
+/// Refuse to start Git where only its stand-in is installed. A backup runs at
+/// night, so nobody would be there to answer the window.
+fn require_real_git(
+    root: &Path,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<(), (Cause, String)> {
+    let Some(program) = developer_tools_check(root) else {
+        return Ok(());
+    };
+    let mut command = Command::new(program);
+    command.env_clear().arg("-p");
+    let installed = run_bounded(command, "xcode-select", root, deadline, timeout)?;
+    let folder = String::from_utf8_lossy(&installed.stdout);
+    if installed.status.success() && Path::new(folder.trim()).is_dir() {
+        return Ok(());
+    }
+    Err((
+        Cause::GitUnavailable,
+        "the Apple developer tools, which include Git, are not installed".into(),
+    ))
+}
+
 fn git_check(
     root: &Path,
     args: &[&str],
     deadline: Instant,
     timeout: Duration,
 ) -> Result<std::process::Output, (Cause, String)> {
-    let mut child = Command::new(git_program(root))
-        .env_clear()
-        .arg("-C")
-        .arg(root)
-        .args(args)
+    let mut command = Command::new(git_program(root));
+    command.env_clear().arg("-C").arg(root).args(args);
+    run_bounded(
+        command,
+        &format!("git {}", args[0]),
+        root,
+        deadline,
+        timeout,
+    )
+}
+
+fn run_bounded(
+    mut command: Command,
+    step: &str,
+    root: &Path,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<std::process::Output, (Cause, String)> {
+    let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| {
-            (
-                Cause::WorkspaceUnreadable,
-                format!("git {}: {error}", args[0]),
-            )
-        })?;
-    let step = format!("git {}", args[0]);
+        .map_err(|error| (Cause::GitUnavailable, format!("{step}: {error}")))?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -296,7 +345,7 @@ fn git_check(
                 // and still waits to reap it before reporting the timeout.
                 let kill_error = child.kill().err();
                 let reap_error = child.wait().err();
-                let mut reason = probe_timeout_reason(root, &step, timeout, false);
+                let mut reason = probe_timeout_reason(root, step, timeout, false);
                 if let Some(error) = kill_error {
                     reason.push_str(&format!("; killing Git also failed: {error}"));
                 }
@@ -370,6 +419,14 @@ pub(crate) fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, (Cause,
     Ok(last)
 }
 
+/// Whether the folder or one above it holds a `.git`, as every checkout does.
+/// Only then is there anything to ask Git, so a folder outside Git is backed up
+/// on a computer without Git too.
+fn in_checkout(root: &Path) -> bool {
+    root.ancestors()
+        .any(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())
+}
+
 /// Plans the nightly repo backup: every bound folder's `.engram` list.
 pub fn discover(result: RootReply) -> Discovery {
     discover_with(result, PlainFolders::Unlisted)
@@ -384,11 +441,18 @@ pub fn discover_for_project(result: RootReply) -> Discovery {
 fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
     let mut skips = Vec::new();
     let mut unlisted = false;
+    let mut no_list = false;
     let outcome = (|| -> Result<RootProbeSuccess, (Cause, String)> {
         probe.set_step("checking the root folder");
         #[cfg(test)]
         tests::before_filesystem_probe(root);
-        match path_metadata(root)? {
+        let folder = path_metadata(root).inspect_err(|_| {
+            no_list = matches!(
+                fs::metadata(root.join(".engram")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+        })?;
+        match folder {
             Some(meta) if meta.is_dir() => {}
             None => {
                 return Err((
@@ -403,36 +467,41 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
                 ));
             }
         }
-        probe.set_step("git rev-parse");
-        let git = git_check(
-            root,
-            &["rev-parse", "--is-inside-work-tree"],
-            probe.deadline,
-            probe.timeout,
-        )?;
-        let is_git = git.status.success();
-        // A failed probe is only evidence of a plain folder if Git says it
-        // did not find a repository. For example, an ownership or access
-        // refusal must not turn a tracked-list checkout into a full backup.
-        if !is_git && !git.stderr.starts_with(b"fatal: not a git repository") {
-            return Err((
-                Cause::WorkspaceUnreadable,
-                format!(
-                    "checking Git checkout: {}",
-                    String::from_utf8_lossy(&git.stderr).trim()
-                ),
-            ));
-        }
+        let in_checkout = in_checkout(root);
         let include = root.join(".engram");
         probe.set_step("checking .engram");
         let Some(meta) = path_metadata(&include)? else {
-            return Ok(RootProbeSuccess::NoList { is_git });
+            return Ok(RootProbeSuccess::NoList { in_checkout });
         };
         if !meta.is_file() {
             return Err((
                 Cause::RepoInvalidInclude,
                 ".engram must be a regular file".into(),
             ));
+        }
+        let mut is_git = false;
+        if in_checkout {
+            probe.set_step("git rev-parse");
+            require_real_git(root, probe.deadline, probe.timeout)?;
+            let git = git_check(
+                root,
+                &["rev-parse", "--is-inside-work-tree"],
+                probe.deadline,
+                probe.timeout,
+            )?;
+            is_git = git.status.success();
+            // A failed probe is only evidence of a plain folder if Git says it
+            // did not find a repository. For example, an ownership or access
+            // refusal must not turn a tracked-list checkout into a full backup.
+            if !is_git && !git.stderr.starts_with(b"fatal: not a git repository") {
+                return Err((
+                    Cause::RepoGitRefused,
+                    format!(
+                        "checking Git checkout: {}",
+                        String::from_utf8_lossy(&git.stderr).trim()
+                    ),
+                ));
+            }
         }
         if is_git {
             probe.set_step("git ls-files");
@@ -468,7 +537,7 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
                 skip(
                     &mut skips,
                     &entry_id(root, &include.path),
-                    Cause::UnrepresentableItemPath,
+                    Cause::RepoInvalidInclude,
                     format!("line {}: repo path is not representable", include.line),
                 );
                 continue;
@@ -509,6 +578,7 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
         outcome,
         skips,
         unlisted,
+        no_list,
     }
 }
 
@@ -658,8 +728,8 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
                         .map(|(id, relative)| filetree_entry(id, relative, index)),
                 );
             }
-            Ok(RootProbeSuccess::NoList { is_git }) => {
-                if is_git || plain_folders == PlainFolders::Unlisted {
+            Ok(RootProbeSuccess::NoList { in_checkout }) => {
+                if in_checkout || plain_folders == PlainFolders::Unlisted {
                     discovery.unlisted_roots.push(root);
                 } else if root.parent().is_none() {
                     skip(
@@ -675,6 +745,11 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
                         index,
                     ));
                 }
+            }
+            // Nobody asked for a nightly backup of this folder, so there is
+            // nothing to report either.
+            Err(_) if result.no_list && plain_folders == PlainFolders::Unlisted => {
+                discovery.unlisted_roots.push(root);
             }
             Err((cause, reason)) => {
                 skip(&mut discovery.skips, &entry_id(&root, ""), cause, reason);
@@ -744,6 +819,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct TestRootConfig {
         fake_git: Option<PathBuf>,
+        developer_tools_check: Option<PathBuf>,
         timeout: Option<Duration>,
         block: Option<Arc<TestBlock>>,
     }
@@ -774,6 +850,14 @@ pub(crate) mod tests {
             .unwrap()
             .get(root)
             .and_then(|config| config.fake_git.clone())
+    }
+
+    pub(super) fn fake_developer_tools_check(root: &Path) -> Option<PathBuf> {
+        test_roots()
+            .lock()
+            .unwrap()
+            .get(root)
+            .and_then(|config| config.developer_tools_check.clone())
     }
 
     pub(super) fn test_probe_timeout(root: &Path) -> Option<Duration> {
@@ -835,6 +919,7 @@ pub(crate) mod tests {
             root.to_path_buf(),
             TestRootConfig {
                 fake_git: Some(program),
+                developer_tools_check: None,
                 timeout: Some(timeout),
                 block: None,
             },
@@ -883,6 +968,7 @@ pub(crate) mod tests {
             root.to_path_buf(),
             TestRootConfig {
                 fake_git: None,
+                developer_tools_check: None,
                 timeout: Some(timeout),
                 block: Some(Arc::clone(&block)),
             },
@@ -1288,6 +1374,107 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(ids, vec![file_entry_id(&listed, "keep")]);
         assert_eq!(found.unlisted_roots, vec![plain]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Programs that write a file when they are started.
+    #[cfg(unix)]
+    fn script(path: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    /// Without the developer tools `/usr/bin/git` on a Mac opens a window that
+    /// offers to install them, on every nightly backup.
+    #[cfg(unix)]
+    #[test]
+    fn the_stand_in_for_git_on_a_mac_is_never_started() {
+        let base = temp();
+        let root = base.join("checkout");
+        init_repo(&root, "docs/\n");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        let started = base.join("window-opened");
+        let stand_in = script(
+            &base.join("git"),
+            &format!("echo started > '{}'; exit 1", started.display()),
+        );
+        let guard = install_fake_git(&root, stand_in, Duration::from_secs(10));
+        let tools = base.join("tools");
+        for (missing, answer) in [
+            (
+                "no tools",
+                "echo 'error: Unable to get active developer directory' >&2; exit 2".to_string(),
+            ),
+            ("removed tools", format!("echo '{}'", tools.display())),
+        ] {
+            let check = script(&base.join("xcode-select"), &answer);
+            test_roots()
+                .lock()
+                .unwrap()
+                .get_mut(&root)
+                .unwrap()
+                .developer_tools_check = Some(check);
+            let found = discover(Ok(vec![root.clone()]));
+            assert_eq!(found.skips[0].cause, Cause::GitUnavailable, "{missing}");
+            assert!(!started.exists(), "{missing}: Git was started");
+        }
+        // With the tools in place Git is asked.
+        fs::create_dir(&tools).unwrap();
+        discover(Ok(vec![root.clone()]));
+        assert!(started.exists());
+        drop(guard);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Neither needs Git: a folder outside a checkout, and a checkout that
+    /// asks for no backup.
+    #[cfg(unix)]
+    #[test]
+    fn folders_that_need_no_git_are_not_held_up_by_a_missing_one() {
+        let base = temp();
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join(".engram"), "keep\n").unwrap();
+        fs::write(plain.join("keep"), b"listed").unwrap();
+        let no_list = base.join("no-list");
+        init_repo(&no_list, "");
+        fs::remove_file(no_list.join(".engram")).unwrap();
+        let listed = base.join("listed");
+        init_repo(&listed, "docs/\n");
+        fs::create_dir_all(listed.join("docs")).unwrap();
+        let guards = [&plain, &no_list, &listed]
+            .map(|root| install_fake_git(root, base.join("not-there"), Duration::from_secs(10)));
+
+        let found = discover(Ok(vec![plain.clone(), no_list.clone(), listed.clone()]));
+        assert_eq!(found.plan.include.len(), 1);
+        assert_eq!(
+            found.plan.include[0].entry_id,
+            file_entry_id(&plain, "keep")
+        );
+        assert_eq!(found.unlisted_roots, [no_list]);
+        assert_eq!(found.skips.len(), 1, "{:?}", found.skips);
+        assert_eq!(found.skips[0].cause, Cause::GitUnavailable);
+        assert_eq!(found.skips[0].entry_id, entry_id(&listed, ""));
+        drop(guards);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_without_a_list_is_no_omission() {
+        let base = temp();
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let linked = base.join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let found = discover(Ok(vec![linked.clone()]));
+        assert!(found.skips.is_empty(), "{:?}", found.skips);
+        assert_eq!(found.unlisted_roots, std::slice::from_ref(&linked));
+        fs::write(real.join(".engram"), "docs/\n").unwrap();
+        let found = discover(Ok(vec![linked]));
+        assert_eq!(found.skips[0].cause, Cause::WorkspaceSymlink);
         fs::remove_dir_all(base).unwrap();
     }
 

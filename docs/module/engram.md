@@ -288,9 +288,10 @@ The health summary is one line. It may show these sentences:
 - **"…'s backup list was rejected"**, starting with a module's ID. That module's backup list is invalid, so each new backup carries its earlier copy.
 - **"Portable backup sources are missing."** Data that was backed up before is now missing, so its earlier copy is kept.
 - **"Left out of the backup: …'s data couldn't be read; its last copy is kept."** The sentence starts with the module's ID. The module is switched off, or its data is damaged or not readable by your user account. Everything else was backed up. Turn the module on, or look in the [log](#read-the-log) for the reason. If the sentence ends with "has never been backed up yet", there is no copy of this data in any backup.
-- **"Files in … could not be read: …"** These files in your settings folder were left out, because your user account can't read them. The rest of the folder was backed up.
+- **"Files in … could not be read: …"** These files in a project or in your settings folder were left out, because your user account can't read them. The rest of the folder was backed up, with the earlier copies of these files if there are any.
 - **"Table exclusions were refused."** A module asked to leave some tables out, and they couldn't be left out safely. That module's earlier copy is kept, so its newer data is not backed up.
-- **"Repo … wasn't backed up: …"** A project pushed the backup over its size limit. Narrow that project's `.engram` file.
+- **"Repo … wasn't backed up: …"** The reason follows the colon. For a project that would put the backup over its limit, narrow its `.engram` file. If `.engram` isn't added to Git, add it, or delete it to stop backing up the project. If Git isn't installed, install it; on a Mac, run `xcode-select --install`. With more than two projects, health shows how many there are and the first one.
+- **"Projects weren't backed up: Agents and Projects didn't answer, and their last copies are kept."** Without that module's list, Engram doesn't know which projects to back up. The new backup keeps the projects as they were in the last one. Turn on or restart Agents and Projects.
 - **"1 file over 2 GB was not backed up: …"** Files larger than 2 GiB are left out of folder and repo backups; the rest is backed up as usual.
 - **"The backup catalog could not be written."** Backup and Restore couldn't write its own backup list in the data folder.
 - **"Sessions are saved locally only."** Session history is saved on this computer, but it isn't uploading because there is no cloud backup account.

@@ -1044,8 +1044,8 @@ impl EngramState {
         } else if !planned.is_empty() {
             fleet.push(json!({"module": "engram", "status": "enrolled", "entries": planned.len(), "capturable": planned.len(), "plannedEntries": planned, "discoverySkips": skips}));
         }
-        // Discovery cannot see omissions decided after capture. Keep the latest
-        // full generation's size skips visible until another one replaces it.
+        // Discovery cannot see omissions decided during or after capture. Keep
+        // the latest full generation's visible until another one replaces it.
         if let Some(captured) = latest_full_row
             .as_ref()
             .and_then(|row| row.capture_skips.as_ref())
@@ -1054,11 +1054,17 @@ impl EngramState {
                 captured
                     .iter()
                     .filter(|skip| {
+                        use engram_store::GenerationCaptureSkipCause as Cause;
+                        let left_out = repo_problem(skip).is_some()
+                            || (skip.cause == Cause::FileUnreadable
+                                && skip.entry_id.starts_with("repo/"));
                         matches!(
                             skip.cause,
-                            engram_store::GenerationCaptureSkipCause::ManifestUploadLimit
-                                | engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
-                        )
+                            Cause::ManifestUploadLimit | Cause::RepoOverBackupLimit
+                        ) || (left_out
+                            && !discovery.skips.iter().any(|now| {
+                                (&now.entry_id, now.cause) == (&skip.entry_id, skip.cause)
+                            }))
                     })
                     .map(repo_budget::skip_json),
             );

@@ -1,6 +1,9 @@
 //! What the latest full backup left out, in the words health uses for it.
 
-use super::{decode_repo_entry_id, skips_with_cause, AbsentPortableSourceMetric, HealthReason};
+use super::{
+    skips_with_cause, AbsentPortableSourceMetric, HealthReason, REPO_ROOT_UNREADABLE_HEALTH_SUMMARY,
+};
+use crate::capture::set_aside::{PROJECTS_KEPT, PROJECTS_LOST};
 use crate::*;
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause as Cause, GenerationRow};
 
@@ -15,21 +18,121 @@ pub(crate) struct LeftOut {
     pub(crate) files: Vec<(String, String)>,
 }
 
+/// The name of a project's folder and the listed path in it, which is empty for
+/// the folder as a whole.
+fn repo_name(entry_id: &str) -> Option<(String, String)> {
+    let mut parts = entry_id.strip_prefix("repo/")?.split('/');
+    let text = |part: Option<&str>| String::from_utf8(hex_decode(part?)?).ok();
+    let checkout = text(parts.next())?;
+    let included = text(parts.nth(1))?;
+    let name = Path::new(&checkout).file_name()?.to_string_lossy();
+    let included = if included == "." {
+        String::new()
+    } else {
+        included
+    };
+    Some((name.into_owned(), included))
+}
+
 /// How a person knows the folder behind an entry id.
 pub(crate) fn entry_label(entry_id: &str) -> String {
-    if let Some((checkout, included, kind)) = decode_repo_entry_id(entry_id) {
-        let name = Path::new(&checkout)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        return if kind == "file" {
+    match repo_name(entry_id) {
+        // The report about a single listed file names that file itself.
+        Some((name, included)) if included.is_empty() || entry_id.contains("/file/") => {
             format!("repo {name}")
-        } else {
-            format!("repo {name}/{included}")
-        };
+        }
+        Some((name, included)) => format!("repo {name}/{included}"),
+        None => entry_id.to_owned(),
     }
-    entry_id.to_owned()
+}
+
+/// Why something a person listed for backup isn't in it, as a sentence and as a
+/// summary without names. `None` for what needs no attention: a folder that is
+/// gone has nothing new to lose, and the cloud keeps its last copy. Folders over
+/// the size limit have a sentence of their own.
+pub(crate) fn repo_problem(skip: &GenerationCaptureSkip) -> Option<(String, &'static str)> {
+    let reason = skip.reason.as_str();
+    if skip.entry_id == "repo" {
+        let projects = match skip.cause {
+            Cause::EntorhinalUnavailable => "didn't answer",
+            Cause::EntorhinalRefused => "didn't list them",
+            Cause::EntorhinalMalformed => "sent a list that can't be read",
+            _ => return None,
+        };
+        let copies = if reason.contains(PROJECTS_KEPT) {
+            "their last copies are kept"
+        } else if reason.contains(PROJECTS_LOST) {
+            "their last copies couldn't be read either"
+        } else {
+            return None;
+        };
+        return Some((
+            format!("Projects weren't backed up: Agents and Projects {projects}, and {copies}"),
+            "Projects weren't backed up, because there was no list of them.",
+        ));
+    }
+    let words = match skip.cause {
+        Cause::RepoRootUnreadable => {
+            return Some((reason.to_owned(), REPO_ROOT_UNREADABLE_HEALTH_SUMMARY))
+        }
+        Cause::RepoUntrackedInclude => "its .engram file isn't added to Git".into(),
+        Cause::RepoInvalidInclude => match line_number(reason) {
+            Some(line) => format!("line {line} of its .engram file can't be used"),
+            None => ".engram isn't a normal file".into(),
+        },
+        Cause::GitUnavailable => {
+            "Git isn't installed, so its .engram file couldn't be checked".into()
+        }
+        Cause::RepoGitRefused if reason.contains("dubious ownership") => {
+            "Git refuses the folder because another user owns it".into()
+        }
+        Cause::RepoGitRefused => "Git couldn't read the folder".into(),
+        Cause::WorkspaceSymlink => "its path contains a link, and links are not followed".into(),
+        Cause::WorkspaceInvalidName => {
+            "it has file names that other computers can't tell apart or can't use".into()
+        }
+        Cause::WorkspaceUnreadable => "it couldn't be read".into(),
+        Cause::WorkspaceUnavailable | Cause::WorkspaceRootKindChanged => {
+            "it was moved or replaced while the backup ran".into()
+        }
+        _ => return None,
+    };
+    let (name, included) = repo_name(&skip.entry_id)?;
+    let folder = if included.is_empty() {
+        name
+    } else {
+        format!("{name}/{included}")
+    };
+    Some((
+        format!("Repo {folder} wasn't backed up: {words}"),
+        "A project folder wasn't backed up; the rest of the backup is fine.",
+    ))
+}
+
+fn line_number(reason: &str) -> Option<&str> {
+    let rest = reason.split("line ").nth(1)?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    (digits > 0).then(|| &rest[..digits])
+}
+
+/// One line per folder, or the count and the first one when that would bury
+/// everything else health has to say.
+pub(super) fn repo_reasons(skips: &[GenerationCaptureSkip]) -> Vec<HealthReason> {
+    let mut problems: Vec<_> = skips.iter().filter_map(repo_problem).collect();
+    let count = problems.len();
+    if count > 2 {
+        problems.truncate(1);
+        problems[0].0 = format!(
+            "{count} project folders weren't backed up. {}",
+            problems[0].0
+        );
+    }
+    problems
+        .into_iter()
+        .map(|(sentence, summary)| HealthReason::operator(sentence, summary))
+        .collect()
 }
 
 fn unreadable_sources(skips: &[GenerationCaptureSkip]) -> Vec<AbsentPortableSourceMetric> {
@@ -150,5 +253,69 @@ impl LeftOut {
             format!("Files in {} {reason}{more}", entry_label(entry)),
             "Some files couldn't be read and weren't backed up; the rest of the backup is fine.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_reason_reads_as_a_sentence_about_the_project() {
+        let root = Path::new(if cfg!(windows) {
+            r"C:\w\shop"
+        } else {
+            "/w/shop"
+        });
+        let sentence = |entry_id: String, cause, reason: &str| {
+            repo_problem(&GenerationCaptureSkip {
+                entry_id,
+                cause,
+                reason: reason.into(),
+                repo_limit: None,
+            })
+            .map(|(sentence, _)| sentence)
+        };
+        let whole = |cause, reason| sentence(repos::entry_id(root, ""), cause, reason);
+        for (cause, reason, words) in [
+            (
+                Cause::RepoInvalidInclude,
+                "engram_traversal_refused: line 12",
+                "line 12 of its .engram file can't be used",
+            ),
+            (
+                Cause::RepoInvalidInclude,
+                ".engram must be a regular file",
+                ".engram isn't a normal file",
+            ),
+            (
+                Cause::GitUnavailable,
+                "git rev-parse: No such file or directory (os error 2)",
+                "Git isn't installed, so its .engram file couldn't be checked",
+            ),
+            (
+                Cause::RepoGitRefused,
+                "checking Git checkout: fatal: detected dubious ownership in repository",
+                "Git refuses the folder because another user owns it",
+            ),
+        ] {
+            assert_eq!(
+                whole(cause, reason).unwrap(),
+                format!("Repo shop wasn't backed up: {words}")
+            );
+        }
+        assert_eq!(
+            sentence(
+                repos::file_entry_id(root, "docs/plan.md"),
+                Cause::WorkspaceUnreadable,
+                ""
+            )
+            .unwrap(),
+            "Repo shop/docs/plan.md wasn't backed up: it couldn't be read"
+        );
+        assert_eq!(entry_label(&repos::entry_id(root, ".")), "repo shop");
+        for quiet in [Cause::RepoRootMissing, Cause::RepoPathMissing] {
+            assert_eq!(whole(quiet, "absent"), None);
+        }
     }
 }

@@ -261,6 +261,7 @@ pub(crate) struct HealthSnapshot {
     /// entry degrades health.
     pub(crate) refused_exclusions: Vec<(String, String)>,
     pub(crate) repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
+    /// Listed project folders that are missing from it for another reason.
     pub(crate) repo_root_skips: Vec<engram_store::GenerationCaptureSkip>,
     pub(crate) plain_file_skips: Vec<(String, String)>,
     pub(crate) left_out: LeftOut,
@@ -937,12 +938,7 @@ fn health_text_with_publish_reason(
             REPO_LIMIT_HEALTH_SUMMARY,
         ));
     }
-    for skip in &snap.repo_root_skips {
-        conditions.push(HealthReason::operator(
-            skip.reason.clone(),
-            REPO_ROOT_UNREADABLE_HEALTH_SUMMARY,
-        ));
-    }
+    conditions.extend(left_out::repo_reasons(&snap.repo_root_skips));
     if let Some((entry, reason)) = snap.plain_file_skips.first() {
         let label = entry_label(entry);
         let count = snap.plain_file_skips.len();
@@ -2289,10 +2285,7 @@ impl EngramState {
                         .collect(),
                     skips
                         .iter()
-                        .filter(|skip| {
-                            skip.cause
-                                == engram_store::GenerationCaptureSkipCause::RepoRootUnreadable
-                        })
+                        .filter(|skip| repo_problem(skip).is_some())
                         .cloned()
                         .collect(),
                     skips_with_cause(

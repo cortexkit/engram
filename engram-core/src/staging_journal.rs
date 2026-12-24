@@ -437,6 +437,7 @@ pub(super) fn decode(body: &[u8]) -> std::io::Result<Journal> {
         page_db: layout.page_db,
         page_db_exclusions: layout.page_db_exclusions,
         page_db_deaths: layout.page_db_deaths,
+        unreadable_items: BTreeMap::new(),
         filetree: layout.filetree,
         capture_cost: layout.capture_cost,
         complete: layout.complete,

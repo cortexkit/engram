@@ -16,6 +16,94 @@ struct UnreadableSource {
     copy_from: Option<u64>,
 }
 
+/// Parts of the skip reason for a backup made without the list of projects.
+/// Health tells by them whether there is anything to report: a computer
+/// without projects, or without Agents and Projects, has nothing to miss.
+pub(crate) const PROJECTS_KEPT: &str = "the last copies of all projects are carried unchanged";
+pub(crate) const PROJECTS_LOST: &str = "the last copies of the projects could not be read";
+
+/// Keep the projects of the last backup when Agents and Projects gave no list.
+/// Its silence says nothing about them, and a backup without them would leave
+/// a restore of the newest backup without any project.
+pub(crate) fn keep_projects_without_a_list(
+    base: Result<Option<CarryBase>, (String, String)>,
+    outage: &mut engram_store::GenerationCaptureSkip,
+    omitted: &std::collections::BTreeMap<String, (u64, bool)>,
+    carried: &mut CarriedModules,
+) {
+    let base = match base {
+        Ok(Some(base)) => base,
+        Ok(None) => return,
+        Err((_, reason)) => {
+            tracing::warn!(
+                detail = %reason,
+                "this backup has no project files, because the previous backup could not be read"
+            );
+            outage.reason.push_str("; ");
+            outage.reason.push_str(PROJECTS_LOST);
+            return;
+        }
+    };
+    let mut any = false;
+    for (entry_id, items) in &base.journal.entries {
+        if entry_id.starts_with("repo/") {
+            any = true;
+            // One that was left out for its size stays out.
+            if !omitted.contains_key(entry_id) {
+                carried.entries.insert(
+                    entry_id.clone(),
+                    ("engram".into(), carried_items(items, base.key_epoch)),
+                );
+            }
+        }
+    }
+    if any {
+        outage.reason.push_str(&format!(
+            "; {PROJECTS_KEPT} from generation {}",
+            base.generation
+        ));
+    }
+}
+
+/// Fill in the earlier copies of single files that couldn't be read.
+pub(crate) fn keep_unreadable_files(
+    journal: &mut engram_core::staging::Journal,
+    base: impl FnOnce(&[&str]) -> Result<Option<CarryBase>, (String, String)>,
+) {
+    use engram_core::staging::CaptureSkipCause::FileUnreadable;
+    let entries: Vec<String> = journal.unreadable_items.keys().cloned().collect();
+    if entries.is_empty() {
+        return;
+    }
+    let base = match base(&entries.iter().map(String::as_str).collect::<Vec<_>>()) {
+        Ok(Some(base)) => base,
+        Ok(None) => return,
+        Err((_, reason)) => {
+            tracing::warn!(
+                detail = %reason,
+                "files that could not be read are left out without an earlier copy, because the \
+                previous backup could not be read"
+            );
+            return;
+        }
+    };
+    for entry_id in entries {
+        let Some(earlier) = base.journal.entries.get(&entry_id) else {
+            continue;
+        };
+        let kept = journal.keep_unreadable_items(&entry_id, carried_items(earlier, base.key_epoch));
+        let report = journal
+            .skip_reports
+            .get_mut(&entry_id)
+            .into_iter()
+            .flatten()
+            .find(|(cause, _)| *cause == FileUnreadable);
+        if let (1.., Some((_, reason))) = (kept, report) {
+            reason.push_str(&format!("; earlier copies kept: {kept}"));
+        }
+    }
+}
+
 pub(crate) struct SetAside<'a> {
     state: &'a EngramState,
     store: &'a engram_store::EngramStore,

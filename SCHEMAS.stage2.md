@@ -911,9 +911,16 @@ action result.
   counts as a full backup. `unreadablePortableSources` lists these entries as
   `{entryId, reason, everCaptured}`; `everCaptured:false` means there is no copy
   yet. Health is degraded and names the module, and the overview is `failing`
-  with the same sentence. `file_unreadable`: single files in the CortexKit
-  settings folder could not be read; the rest of the folder was backed up.
-  Health names the first ones without being degraded. A run that names one
+  with the same sentence. `file_unreadable`: single files in a project folder or
+  in the CortexKit settings folder could not be read; the rest of the folder was
+  backed up, together with the earlier copies of these files. Health names the
+  first ones without being degraded. `git_unavailable` and `repo_git_refused`: a
+  project was left out because Git isn't installed or refused its folder. Health
+  is degraded for every project folder that was listed but left out, and
+  `repoBackup.skips` has it until the next full backup. When Agents and Projects
+  gives no list, the last copies of all projects are carried; the cause of that
+  skip starts with `entorhinal_`. A
+  run that names one
   module (`descriptorPath`) still fails when that module can't be read, and a
   fault on engram's side, such as a full disk, still fails every run.
 

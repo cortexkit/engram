@@ -585,6 +585,9 @@ pub struct Journal {
     /// before filetree packing.
     #[serde(default)]
     pub filetree: BTreeMap<String, FiletreeStatus>,
+    /// Item paths, per entry, that couldn't be read by this capture.
+    #[serde(skip)]
+    pub unreadable_items: BTreeMap<String, Vec<String>>,
     /// Capture I/O derived without additional reads. Legacy journals predate the
     /// gauge and default to zero, but only a live capture copies this value into
     /// the attempt latch, so an old journal is never presented as a measurement.
@@ -653,6 +656,7 @@ impl From<JournalRead> for Journal {
             page_db_deaths: read.page_db_deaths,
             page_db_exclusions: read.page_db_exclusions,
             filetree: read.filetree,
+            unreadable_items: BTreeMap::new(),
             capture_cost: read.capture_cost,
             complete: read.complete,
         }
@@ -1525,7 +1529,7 @@ impl Staging<'_> {
                     let expected_file = crate::repo_backup::root_is_file(&entry.entry_id);
                     let mut source = FiletreeSource::open(base)
                         .map_err(|error| StageError::Io(error).at_source(base))?
-                        .skipping_unreadable(is_settings);
+                        .skipping_unreadable(report_links);
                     let mut walked =
                         walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
                             .map_err(|error| error.at_source(&root))?;
@@ -1603,26 +1607,13 @@ impl Staging<'_> {
                         );
                     }
                     walked.unreadable.append(&mut source.take_unreadable());
-                    if !walked.unreadable.is_empty() {
-                        if walked.unreadable.contains(&root) {
-                            return Err(StageError::Io(
-                                std::io::ErrorKind::PermissionDenied.into(),
-                            )
-                            .at_source(&root));
-                        }
-                        walked.unreadable.sort();
-                        walked.unreadable.dedup();
-                        journal.record_skip(
-                            entry.entry_id.clone(),
-                            CaptureSkipCause::FileUnreadable,
-                            bounded_path_report(
-                                "could not be read: ",
-                                &root,
-                                declared_basename.as_deref(),
-                                &walked.unreadable,
-                            ),
-                        );
-                    }
+                    journal.record_unreadable(
+                        &entry.entry_id,
+                        &root,
+                        declared_basename.as_deref(),
+                        walked.unreadable,
+                        items.is_empty(),
+                    )?;
                     if is_settings || matches!(entry.root, EntryRoot::Workspace(_)) {
                         // A vanished root must not become an empty restorable
                         // entry, even when the walker tolerates disappearing files.

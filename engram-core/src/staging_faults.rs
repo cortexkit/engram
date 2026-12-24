@@ -8,8 +8,8 @@
 //! would hit every other entry as well and has to be seen.
 
 use super::{
-    is_engram_settings, CapturePlan, CaptureRoots, EntryRoot, PageDbClosureNeed, StageError,
-    StagedItem,
+    is_engram_settings, CapturePlan, CaptureRoots, EntryRoot, Journal, PageDbClosureNeed,
+    StageError, StagedItem,
 };
 #[cfg(feature = "capture-db")]
 use super::{page_db_closure_need, CaptureMechanism, PageDbStatus};
@@ -116,6 +116,78 @@ impl crate::capture_db::DbCaptureError {
                 | Self::IntegrityFailed(_)
                 | Self::ExclusionRefused { .. }
         )
+    }
+}
+
+impl Journal {
+    /// Report the files of a folder that couldn't be read. If nothing in it
+    /// could be read, the folder itself is at fault, and an empty entry must
+    /// not replace its earlier copy.
+    pub(super) fn record_unreadable(
+        &mut self,
+        entry_id: &str,
+        root: &std::path::Path,
+        basename: Option<&str>,
+        mut unreadable: Vec<std::path::PathBuf>,
+        nothing_read: bool,
+    ) -> Result<(), StageError> {
+        if unreadable.is_empty() {
+            return Ok(());
+        }
+        if nothing_read || unreadable.iter().any(|path| path == root) {
+            let refused = StageError::Io(std::io::ErrorKind::PermissionDenied.into());
+            return Err(refused.at_source(root));
+        }
+        unreadable.sort();
+        unreadable.dedup();
+        self.record_skip(
+            entry_id.to_owned(),
+            super::CaptureSkipCause::FileUnreadable,
+            super::bounded_path_report("could not be read: ", root, basename, &unreadable),
+        );
+        self.unreadable_items.insert(
+            entry_id.to_owned(),
+            unreadable
+                .iter()
+                .filter_map(|path| super::filetree_item_path(root, path, basename))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    /// Add the earlier copies of the files that this capture couldn't read,
+    /// and return how many there are. Without them the new copy of the folder
+    /// would replace the only one that still holds these files.
+    pub fn keep_unreadable_items(&mut self, entry_id: &str, earlier: Vec<StagedItem>) -> usize {
+        let (Some(paths), Some(items)) = (
+            self.unreadable_items.get(entry_id),
+            self.entries.get(entry_id),
+        ) else {
+            return 0;
+        };
+        let was_unreadable = |item: &StagedItem| {
+            paths.iter().any(|path| {
+                item.path
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        let mut kept: Vec<_> = earlier.into_iter().filter(was_unreadable).collect();
+        let count = kept.len();
+        kept.extend(items.iter().cloned());
+        kept.sort_by(|a, b| a.path.cmp(&b.path));
+        // The folder changed since the earlier copy, so an old name can now
+        // clash with a new one. Such an entry couldn't be restored at all.
+        if crate::restore::validate_restore_item_paths(
+            entry_id,
+            kept.iter().map(|item| item.path.as_str()),
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        self.entries.insert(entry_id.to_owned(), kept);
+        count
     }
 }
 
@@ -271,6 +343,57 @@ mod tests {
         assert_eq!(roots.source_bytes(&plan), 12 + 120 + 41);
         assert_eq!(roots.largest_snapshot_bytes(&plan), 41);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn only_unreadable_files_come_from_the_earlier_copy() {
+        let item = |path: &str, mode| StagedItem {
+            path: path.into(),
+            mode,
+            raw_len: 0,
+            digest: [0; 32],
+            is_db: false,
+            chunks: Vec::new(),
+            closure_only: Vec::new(),
+        };
+        let journal = |paths: &[&str], unreadable: &[&str]| Journal {
+            entries: [(
+                "repo/x".to_string(),
+                paths.iter().map(|path| item(path, 2)).collect(),
+            )]
+            .into(),
+            unreadable_items: [(
+                "repo/x".to_string(),
+                unreadable.iter().map(|path| path.to_string()).collect(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let earlier = || {
+            ["a", "deleted", "locked", "sub/one", "sub/two", "subway"]
+                .map(|path| item(path, 1))
+                .to_vec()
+        };
+        let mut capture = journal(&["a", "new"], &["locked", "sub"]);
+        assert_eq!(capture.keep_unreadable_items("repo/x", earlier()), 3);
+        let items = capture.entries["repo/x"]
+            .iter()
+            .map(|item| (item.path.as_str(), item.mode))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            items,
+            [
+                ("a", 2),
+                ("locked", 1),
+                ("new", 2),
+                ("sub/one", 1),
+                ("sub/two", 1)
+            ]
+        );
+
+        let mut clash = journal(&["Locked"], &["locked"]);
+        assert_eq!(clash.keep_unreadable_items("repo/x", earlier()), 0);
+        assert_eq!(clash.entries["repo/x"].len(), 1, "still restorable");
     }
 
     /// With no file handles left every entry fails to open, which would turn
