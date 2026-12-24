@@ -298,16 +298,28 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             session_ref,
             expected_seq,
             expected_bind_gen,
+            moved,
             ..
         } => {
             let mut c = store
                 .container(session_ref.0)?
                 .ok_or(Refusal::ContainerNotBound)?;
-            holder(&c, writer)?;
-            expected(&c, expected_seq, expected_bind_gen)?;
-            c.released = true;
-            c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
-            store.apply(&[Effect::Container(c.clone())])?;
+            if moved {
+                last_holder(&c, writer)?;
+            } else {
+                holder(&c, writer)?;
+            }
+            // A repeated request finds its own mark, and the generation that
+            // the first one raised.
+            if !moved || !super::sessions::moved(rows, session_ref.0)? {
+                expected(&c, expected_seq, expected_bind_gen)?;
+                c.released = true;
+                c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
+                store.apply(&[Effect::Container(c.clone())])?;
+                if moved {
+                    super::sessions::mark_moved(rows, session_ref.0)?;
+                }
+            }
             Ok(SessionReply::ContainerReleased {
                 head: c.head,
                 bind_gen: c.bind_gen,
@@ -369,6 +381,19 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
 
 fn holder(c: &Container, w: Writer) -> Decision<()> {
     if c.holder_device != w.device || c.holder_term != w.term || c.released {
+        return Err(Refusal::TakenOver);
+    }
+    if c.handoff_to.is_some() {
+        return Err(Refusal::ContainerHandedOff);
+    }
+    Ok(())
+}
+
+/// Whether `w` is still the device that the container names, also after it
+/// released the container or its earlier lease ended. Nobody can have written
+/// since, because everybody else has to take the container first.
+fn last_holder(c: &Container, w: Writer) -> Decision<()> {
+    if c.holder_device != w.device {
         return Err(Refusal::TakenOver);
     }
     if c.handoff_to.is_some() {

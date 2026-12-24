@@ -51,6 +51,7 @@ fn container(device: [u8; 16], term: u64) -> Container {
         cut_id: None,
         parked: false,
         forked: false,
+        moved: None,
     }
 }
 

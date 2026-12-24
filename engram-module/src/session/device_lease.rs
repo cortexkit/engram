@@ -955,6 +955,7 @@ impl DeviceLease {
                 instance_id: Hex(instance_id()),
                 expected_seq: seq,
                 expected_bind_gen: bind_gen,
+                moved: false,
             },
         )?;
         Ok(())
@@ -992,6 +993,7 @@ pub(crate) fn read(
         account,
         SessionRequest::ContainerRead {
             session_ref: Hex(session),
+            with_moved: false,
         },
     )? {
         SessionReply::ContainerRead {
@@ -1073,6 +1075,7 @@ pub(crate) fn release_observed(
             instance_id: Hex(instance),
             expected_seq: binding.head.seq,
             expected_bind_gen: bind_gen,
+            moved: false,
         },
     )? {
         SessionReply::ContainerReleased { bind_gen, .. } => {

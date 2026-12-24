@@ -109,6 +109,20 @@
     {
       "op": "container_read",
       "session_ref": "02020202020202020202020202020202"
+    },
+    {
+      "op": "container_release",
+      "session_ref": "02020202020202020202020202020202",
+      "term": 3,
+      "instance_id": "18181818181818181818181818181818",
+      "expected_seq": 6,
+      "expected_bind_gen": 7,
+      "moved": true
+    },
+    {
+      "op": "container_read",
+      "session_ref": "02020202020202020202020202020202",
+      "with_moved": true
     }
   ],
   "replies": [
@@ -196,6 +210,44 @@
       "ok": "container_read",
       "now_do_ms": 123456789,
       "container": null
+    },
+    {
+      "ok": "container_read",
+      "now_do_ms": 123456789,
+      "container": {
+        "holder_device": "05050505050505050505050505050505",
+        "holder_term": 3,
+        "holder_instance_id": "18181818181818181818181818181818",
+        "holder_lease_expires_at": 123456999,
+        "holder_lease_unexpired": true,
+        "released": false,
+        "bind_gen": 8,
+        "head": {
+          "seq": 6,
+          "token_object_id": "16161616161616161616161616161616",
+          "token_digest": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "header_hash": "1717171717171717171717171717171717171717171717171717171717171717"
+        },
+        "set_version": 9,
+        "set": [
+          "10101010101010101010101010101010",
+          "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+        ],
+        "closure_digest": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+        "header_interval": [
+          "0101010101010101010101010101010101020202020202020202020202020202020300000000000000040000000505050505050505050505050505050506000000000000000707070707070707070707070707070707070707070707070707070707070707080808080808080808080808080808080808080808080808080808080808080809090909090909090909090909090909090909090909090909090909090909090a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b000000000000000c00000000000000000d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+        ],
+        "cumulative_archive_index": [
+          "10101010101010101010101010101010"
+        ],
+        "last_cas_was_fold": true,
+        "plane": 3,
+        "handoff_to": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f",
+        "cut_id": "20202020202020202020202020202020",
+        "parked": false,
+        "forked": false,
+        "moved": true
+      }
     }
   ]
 }

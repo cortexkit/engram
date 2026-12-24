@@ -24,6 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "v3_sessions/container_remove.rs"]
 mod container_remove;
+#[path = "v3_sessions/moved.rs"]
+mod moved;
 
 const ACCOUNT: [u8; 16] = [0xe2; 16];
 const SESSION: [u8; 16] = [0x33; 16];

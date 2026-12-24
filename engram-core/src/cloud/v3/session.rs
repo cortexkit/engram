@@ -109,6 +109,12 @@ pub enum SessionRequest {
         instance_id: Hex<16>,
         expected_seq: u64,
         expected_bind_gen: u64,
+        /// The conversation moved to another computer. The account remembers it
+        /// until somebody binds or takes the container again. Its last holder
+        /// can also say so after the container was released, or after the
+        /// lease it was bound under has ended.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        moved: bool,
     },
     /// Delete the container itself, not only this writer's hold on it. The
     /// sequence and bind generation of a container created again afterwards
@@ -133,6 +139,10 @@ pub enum SessionRequest {
     },
     ContainerRead {
         session_ref: Hex<16>,
+        /// Ask for `Container::moved`. Not part of every reply, because older
+        /// daemons refuse a reply with a member they don't know.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_moved: bool,
     },
 }
 
@@ -158,6 +168,10 @@ pub struct Container {
     pub cut_id: Option<Hex<16>>,
     pub parked: bool,
     pub forked: bool,
+    /// Whether the holder gave the conversation to another computer. None
+    /// unless the request asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +210,7 @@ mod tests {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("session_vectors.json")).unwrap();
         let requests = vectors["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 9);
         for value in requests {
             let parsed: SessionRequest = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), *value);
@@ -205,7 +219,7 @@ mod tests {
             assert!(serde_json::from_value::<SessionRequest>(bad).is_err());
         }
         let replies = vectors["replies"].as_array().unwrap();
-        assert_eq!(replies.len(), 7);
+        assert_eq!(replies.len(), 8);
         for value in replies {
             let parsed: SessionReply = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), *value);

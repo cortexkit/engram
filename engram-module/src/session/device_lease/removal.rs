@@ -186,6 +186,7 @@ impl DeviceLease {
                         instance_id: Hex(instance),
                         expected_seq: seq,
                         expected_bind_gen: bind_gen,
+                        moved: false,
                     },
                 );
                 Ok(Removal::Unsupported)

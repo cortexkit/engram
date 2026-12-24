@@ -389,10 +389,32 @@ fn closure_ids<B: SqlBackend>(store: &SqlStore<'_, B>, c: &Container) -> Decisio
     }
     Ok(ids)
 }
+/// Whether the holder noted that the conversation moved to another computer.
+pub(super) fn moved<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<bool> {
+    #[derive(Deserialize)]
+    struct Row {
+        moved: Option<i64>,
+    }
+    Ok(query::<_, Row>(
+        rows,
+        "SELECT moved FROM v3_containers WHERE session_ref=?",
+        &[blob(id)],
+    )?
+    .first()
+    .is_some_and(|row| row.moved.is_some()))
+}
+pub(super) fn mark_moved<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
+    exec(
+        rows,
+        "UPDATE v3_containers SET moved=1 WHERE session_ref=?",
+        &[blob(id)],
+    )
+}
 fn read_container<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
     id: Id,
+    with_moved: bool,
     now: u64,
 ) -> Decision<SessionReply> {
     let container = if let Some(c) = store.container(id)? {
@@ -418,6 +440,11 @@ fn read_container<B: SqlBackend>(
             cut_id: h.cut_id,
             parked: false,
             forked: false,
+            moved: if with_moved {
+                Some(moved(rows, id)?)
+            } else {
+                None
+            },
         })
     } else {
         None
@@ -924,9 +951,13 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             Ok(r) => r,
             Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
         };
-        if let SessionRequest::ContainerRead { session_ref } = request {
+        if let SessionRequest::ContainerRead {
+            session_ref,
+            with_moved,
+        } = request
+        {
             return response(
-                store.transaction(|| read_container(rows, &store, session_ref.0, now)),
+                store.transaction(|| read_container(rows, &store, session_ref.0, with_moved, now)),
             );
         }
         let SessionRequest::SessionCas {

@@ -28,6 +28,7 @@ fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_wo
         instance_id: Hex(session::device_lease::instance_id()),
         expected_seq: 0,
         expected_bind_gen: 1,
+        moved: false,
     };
     first
         .release_bound(session, acquired.term, Some(1))
