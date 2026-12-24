@@ -30,8 +30,13 @@ struct Inner {
 }
 
 impl Membership {
-    /// Take note of how the cloud answered when `device` identified itself.
+    /// Take note of how the cloud answered when `device` identified itself. An
+    /// answer about its place is as good as a look, so a page that opens soon
+    /// after doesn't ask again.
     pub(crate) fn observe(&self, device: Id, refusal: Option<&CloudError>) {
+        if refusal.is_none_or(CloudError::is_device_not_enrolled_refusal) {
+            *self.looked_at() = Some(Instant::now());
+        }
         self.0.removed.send_if_modified(|removed| {
             let next = match refusal {
                 None if *removed == Some(device) => None,
@@ -50,12 +55,15 @@ impl Membership {
         self.0.removed.subscribe()
     }
 
-    fn begin_look(&self) -> bool {
-        let mut looked_at = self
-            .0
+    fn looked_at(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.0
             .looked_at
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn begin_look(&self) -> bool {
+        let mut looked_at = self.looked_at();
         if looked_at.is_some_and(|at| at.elapsed() < LOOK_INTERVAL) {
             return false;
         }
@@ -165,6 +173,22 @@ mod tests {
         tokio::time::advance(Duration::from_secs(299)).await;
         assert!(!membership.begin_look());
         tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(membership.begin_look());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_a_sign_in_is_as_good_as_a_look() {
+        let removed = removed();
+        for answer in [None, Some(&removed)] {
+            let membership = Membership::default();
+            membership.observe([1; 16], answer);
+            assert!(!membership.begin_look());
+            tokio::time::advance(LOOK_INTERVAL).await;
+            assert!(membership.begin_look());
+        }
+        // Without an answer, nothing is known.
+        let membership = Membership::default();
+        membership.observe([1; 16], Some(&CloudError::Http("offline".into())));
         assert!(membership.begin_look());
     }
 }
