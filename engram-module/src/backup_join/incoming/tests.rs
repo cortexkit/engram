@@ -1191,9 +1191,10 @@ async fn backup_join_reads_an_answer_given_on_the_same_computer() {
             let records = &mut recorded["requester_answers"]["reply"]["result"]["records"];
             assert_eq!(records.as_array().unwrap().len(), 1);
             assert_eq!(records[0]["answered_surface"], "operator_app");
-            cards
-                .settled
-                .push(apply_card_identity(records[0].take(), &live));
+            let mut answer = apply_card_identity(records[0].take(), &live);
+            // A yes counts for a day.
+            answer["answered_at_ms"] = json!(now());
+            cards.settled.push(answer);
         }
         f.tick().await;
         assert_eq!(f.status("r").await["state"], state);
