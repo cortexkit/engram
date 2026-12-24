@@ -50,7 +50,8 @@ fn whole_db(bytes: &[u8]) -> (Vec<Entry>, Objects) {
         mode: 0o600,
         raw_len: bytes.len() as u64,
         digest,
-        // A single whole reference would name a page map.
+        // A slice, because an item with one whole object is read as a database
+        // that was backed up page by page.
         data: vec![DataRef::Slice {
             slab: object,
             offset: 0,

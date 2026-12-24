@@ -1,9 +1,10 @@
 //! Publishes against a local edge that keeps connections open and can delay,
 //! pace, refuse or drop each upload.
 
+use super::super::cut_off::{CutOffClient, StepAside};
 use super::super::upload_lanes::{
-    LaneLimit, PendingUpload, UploadLanes, UploadPolicy, LANE_RECOVERY_UPLOADS, TEST_LANES_LOWERED,
-    TEST_UPLOAD_POLICY, UPLOAD_LANES,
+    LaneLimit, Pause, PendingUpload, Sent, UploadLanes, UploadPolicy, LANE_RECOVERY_UPLOADS,
+    TEST_LANES_LOWERED, TEST_UPLOAD_POLICY, UPLOAD_LANES,
 };
 use super::*;
 use engram_core::cloud::v3::{
@@ -96,6 +97,8 @@ struct Held {
     no_extensions: bool,
     /// Store what the next request asks for, but lose the answer.
     lose_answer: bool,
+    /// How long the answer to a commit takes.
+    commit_takes: Duration,
     /// The newest record of the account's signed history, once another computer
     /// has added one. Requests that name an older record are refused.
     newest_record: Option<[u8; 32]>,
@@ -113,6 +116,7 @@ struct Seen {
     stored: Mutex<Vec<String>>,
     /// Claim and commit request bodies, in arrival order.
     publish_bodies: Mutex<Vec<Vec<u8>>>,
+    commit_arrived: AtomicBool,
     head: Mutex<Option<([u8; 16], [u8; 32])>>,
 }
 
@@ -339,6 +343,8 @@ impl Edge {
                 rank,
                 ..
             } => {
+                self.seen.commit_arrived.store(true, SeqCst);
+                std::thread::sleep(held.commit_takes);
                 *self.seen.head.lock().unwrap() = Some((manifest_id.0, head_hash.0));
                 Reply::HeadCasCommitted { manifest_id, rank }
             }
@@ -435,7 +441,7 @@ impl Publication {
         lanes: usize,
         timeout: Duration,
     ) -> Result<serde_json::Value, CloudError> {
-        self.publish_with_history(url, lanes, timeout, None)
+        self.publish_with_history(url, lanes, timeout, None, None)
     }
 
     /// `newest_record` reads the account's signed history again.
@@ -445,6 +451,7 @@ impl Publication {
         lanes: usize,
         timeout: Duration,
         newest_record: Option<&dyn Fn() -> Result<Option<[u8; 32]>, CloudError>>,
+        step_aside: Option<StepAside<'_>>,
     ) -> Result<serde_json::Value, CloudError> {
         let index: Vec<(u64, [u8; 32])> =
             serde_json::from_slice(&std::fs::read(self.directory.join("claims.json")).unwrap())
@@ -505,7 +512,7 @@ impl Publication {
                 progress: None,
                 activity: None,
                 refresh_control_head: newest_record,
-                step_aside: None,
+                step_aside,
             },
         );
         TEST_UPLOAD_POLICY.set(None);
@@ -588,7 +595,7 @@ fn an_upload_is_extended_after_another_computer_changed_the_account() {
         Ok(Some([0xC2; 32]))
     };
     publication
-        .publish_with_history(&url, 1, ONE_MINUTE, Some(&newest_record))
+        .publish_with_history(&url, 1, ONE_MINUTE, Some(&newest_record), None)
         .unwrap();
     edge.assert_stored_once(9);
     assert_eq!(reads.load(SeqCst), 1);
@@ -958,6 +965,18 @@ fn a_publish_regains_its_lanes_after_stray_lost_connections() {
 
 /// Send one small object per lane through `UploadLanes` alone.
 fn send_one_object_per_lane(target: &CloudTarget) -> (usize, Result<(), CloudError>) {
+    let (confirmed, sent) = send_one_object_per_lane_until(target, Pause::default);
+    (
+        confirmed,
+        sent.map(|sent| assert_eq!(sent, Sent::Everything)),
+    )
+}
+
+/// Send one small object per lane, and ask `pause` whether to go on.
+fn send_one_object_per_lane_until(
+    target: &CloudTarget,
+    pause: impl FnMut() -> Pause,
+) -> (usize, Result<Sent, CloudError>) {
     let (directory, publication) = Publication::staged("mint", &[100; UPLOAD_LANES]);
     let claims: Vec<_> = (0..UPLOAD_LANES)
         .map(|n| {
@@ -981,7 +1000,7 @@ fn send_one_object_per_lane(target: &CloudTarget) -> (usize, Result<(), CloudErr
     let mut confirmed = 0;
     let result = UploadLanes::new(
         target,
-        &super::super::cut_off::CutOffClient::new().unwrap(),
+        &CutOffClient::new().unwrap(),
         &directory.0.join("staging"),
         (MANIFEST_ID, Bytes::new()),
         UploadPolicy::current(),
@@ -992,9 +1011,42 @@ fn send_one_object_per_lane(target: &CloudTarget) -> (usize, Result<(), CloudErr
             confirmed += 1;
             Ok(())
         },
-        super::super::upload_lanes::Pause::default,
+        pause,
     );
-    (confirmed, result.map(|_| ()))
+    (confirmed, result)
+}
+
+/// A moment so long ago that an upload asked to stop then has used up its time.
+fn long_ago() -> Instant {
+    Instant::now().checked_sub(ONE_MINUTE).unwrap()
+}
+
+/// As far as is known, a cut-off object isn't stored. If its batch counted as
+/// finished, the backup would name an object that may not be in the cloud.
+#[test]
+fn a_batch_with_a_cut_off_upload_is_not_finished() {
+    let (edge, url) = Edge::answering(|_, _| PutReply::Silence);
+    let target = CloudTarget::new(url, "unused".into(), None);
+    *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
+    let (confirmed, sent) = send_one_object_per_lane_until(&target, || Pause {
+        now: false,
+        stop_since: (edge.seen.in_flight.load(SeqCst) > 0).then(long_ago),
+    });
+    assert_eq!((confirmed, sent.unwrap()), (0, Sent::Paused));
+}
+
+/// The answer to the commit decides whether the backup is in the cloud, so a
+/// pause waits for it.
+#[test]
+fn a_pause_does_not_cut_off_the_commit() {
+    let (edge, url) = Edge::answering(|_, _| PutReply::Stored);
+    edge.seen.held.lock().unwrap().commit_takes = Duration::from_secs(1);
+    let (_directory, publication) = Publication::staged("commit", &[100; 3]);
+    let paused = || edge.seen.commit_arrived.load(SeqCst).then(long_ago);
+    publication
+        .publish_with_history(&url, UPLOAD_LANES, ONE_MINUTE, None, Some(&paused))
+        .unwrap();
+    assert!(paused().is_some());
 }
 
 #[test]

@@ -419,7 +419,7 @@ without a halt: `figures_mismatch` for registers that contradict each other
 (since the first snapshot that saw it; the snapshot then has the stored figures,
 clamped to whole numbers from 0, and with the switch off none is sent), and
 `not_completed` after 72 hours without a completed cleanup (since the last one,
-or since the first was due). A halt wins over both. The switch is on in the committed `wrangler.toml`.
+or since the first cleanup was due). A halt wins over both. The switch is on in the committed `wrangler.toml`.
 An account service that doesn't know the member refuses the whole snapshot, so
 turn the switch off before you deploy against an older one.
 
