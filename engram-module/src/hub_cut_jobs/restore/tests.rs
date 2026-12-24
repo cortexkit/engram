@@ -9,7 +9,9 @@ use crate::{
     session_door, test_support,
 };
 use engram_core::{
-    archive_file::{write_archive, ArchiveLabel, ArchiveManifest, PasswordParams, SealProtection},
+    archive_file::{
+        write_archive, AccountKey, ArchiveLabel, ArchiveManifest, PasswordParams, SealProtection,
+    },
     hub_cut::SealedKey,
     session_index::RunningSha256,
 };
@@ -560,6 +562,56 @@ async fn an_account_restore_waits_for_the_vault_and_then_finishes() {
     assert_eq!(takeover()["state"], "taken");
     assert_archived_read(&state, A, PAYLOAD, ARCHIVE);
     assert_archived_read(&state, B, LONGER, ARCHIVE);
+}
+
+/// The account was deleted while a restore was half done, and this computer set
+/// its old setup aside. Then a new setup of the same account came, whose first
+/// key has the same number.
+#[tokio::test(start_paused = true)]
+async fn an_account_restore_goes_on_with_the_keys_of_an_earlier_setup() {
+    let _slot = test_support::kdf();
+    for new_setup in [false, true] {
+        let (dir, state, params) = half_restored_account_archive().await;
+        let accounts = state.keystore.as_ref().unwrap();
+        let mut next = accounts.load().unwrap().unwrap();
+        accounts.mark_cloud_purged().unwrap();
+        state.set_old_setup_aside().unwrap();
+        if new_setup {
+            next.keyset_id = [0x99; 16];
+            next.bmks[0].1 = [0x98; 32];
+            accounts.install(&next).unwrap();
+        }
+        accounts.simulate_vault_outage();
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drive(&state, &dir.0, u64::MAX).await;
+        }
+        let takeover = || call(&state, "cut.status", &params).unwrap()["takeover"].take();
+        assert_ne!(takeover()["state"], "failed", "it waits for the vault");
+        accounts.test_vault().state().unreachable = None;
+        accounts.retry_keys();
+        for _ in 0..600 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drive(&state, &dir.0, u64::MAX).await;
+        }
+        assert_eq!(takeover()["state"], "taken", "new setup: {new_setup}");
+        assert_archived_read(&state, A, PAYLOAD, ARCHIVE);
+        assert_archived_read(&state, B, LONGER, ARCHIVE);
+
+        // A new restore opens the file as well, but not without those keys.
+        let code = if new_setup {
+            "archive_unreadable"
+        } else {
+            "archive_protection_unavailable"
+        };
+        let again = |id| call(&state, "cut.takeover", &request([id; 16], ARCHIVE, None));
+        if let Err(refused) = again(0x44) {
+            assert_ne!(refused["error"], code, "{refused}");
+        }
+        accounts.test_vault().remove_item("earlier-keys");
+        let refused = again(0x45).unwrap_err();
+        assert_eq!(refused["error"], code, "{refused}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

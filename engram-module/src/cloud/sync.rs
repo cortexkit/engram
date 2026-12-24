@@ -18,6 +18,9 @@ impl CloudTarget {
         &self,
         keystore: &crate::keystore::Keystore,
     ) -> Result<SyncStateView, CloudError> {
+        if let Some(refusal) = self.known_refusal() {
+            return Err(refusal);
+        }
         let synced = self.sync_state_for_device(keystore.account_id, keystore.device_seed);
         self.membership
             .observe(keystore.device_pseudonym, synced.as_ref().err());
@@ -47,7 +50,11 @@ impl CloudTarget {
             .map_err(AttemptError::into_cloud_error)
         {
             Ok(_) => SetupLanding::Enrolled,
-            Err(error) if error.is_device_not_enrolled_refusal() => {
+            // Before the first record of an account, the cloud doesn't know the
+            // account at all.
+            Err(error)
+                if error.is_device_not_enrolled_refusal() || error.is_account_gone_refusal() =>
+            {
                 SetupLanding::NotEnrolled { server_ms }
             }
             Err(_) => SetupLanding::Unknown,

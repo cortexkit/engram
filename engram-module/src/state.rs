@@ -753,10 +753,17 @@ impl EngramState {
         &self,
         include_keys: bool,
     ) -> Result<Option<keystore::ReportedEnrollment>, String> {
-        self.keystore.as_ref().map_or(Ok(None), |kf| {
+        let mut enrollment = self.keystore.as_ref().map_or(Ok(None), |kf| {
             kf.reporting_enrollment(include_keys)
                 .map_err(|error| enrollment_load_failure(error).1)
-        })
+        })?;
+        if let Some(enrollment) = &mut enrollment {
+            enrollment.state.cloud_purged = self.account_is_gone(&enrollment.state);
+            if let Some(ks) = &mut enrollment.keys {
+                ks.cloud_purged = enrollment.state.cloud_purged;
+            }
+        }
+        Ok(enrollment)
     }
 
     pub(crate) async fn retry_vault(self: Arc<Self>) {
@@ -783,7 +790,11 @@ impl EngramState {
         }
     }
 
-    /// The enrollment on disk with its keys. `Ok(None)` means this device
+    /// The enrollment on disk with its keys. If its account is gone, it reads as
+    /// purged, whoever deleted the account: nothing here can use its cloud side
+    /// any more. Only the file says whether this computer did it.
+    ///
+    /// `Ok(None)` means this device
     /// holds no enrollment; `Err` means a keystore file exists and cannot be
     /// read (loosened permissions, malformed body, I/O failure), or its keys
     /// cannot be had from the vault (see `enrollment_load_failure`). These must
@@ -799,7 +810,12 @@ impl EngramState {
         // Read per call rather than cached: ceremonies, syncs and rotations
         // rewrite this file, and a cached copy would serve a superseded
         // control head or key epoch.
-        kf.load().map_err(enrollment_load_failure)
+        let mut enrollment = kf.load().map_err(enrollment_load_failure)?;
+        if let Some(ks) = &mut enrollment {
+            ks.cloud_purged |=
+                ks.cloud_account && self.membership.account_is_gone(ks.device_pseudonym);
+        }
+        Ok(enrollment)
     }
 
     /// `enrollment_checked` for callers whose only response to "no usable

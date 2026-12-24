@@ -1,4 +1,5 @@
-//! Whether the account still lists this computer, as far as the cloud says.
+//! Whether the account still exists and lists this computer, as far as the
+//! cloud says.
 //!
 //! The cloud answers every sign-in of this computer, so each of them is also
 //! news about its place in the account. The answer is only shown to the person
@@ -7,6 +8,7 @@
 
 use super::ensure_worker_token_resyncing;
 use crate::cloud::CloudError;
+use crate::state::enrollment_load_failure;
 use crate::{backup_app, EngramState};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -18,14 +20,35 @@ type Id = [u8; 16];
 /// How often an open app may make this computer ask the cloud.
 const LOOK_INTERVAL: Duration = Duration::from_secs(300);
 
+/// Why the cloud refuses an identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Out {
+    /// The account no longer lists it.
+    Removed,
+    /// The account doesn't exist any more.
+    AccountGone,
+}
+
+impl Out {
+    fn of(refusal: &CloudError) -> Option<Self> {
+        if refusal.is_device_not_enrolled_refusal() {
+            Some(Self::Removed)
+        } else if refusal.is_account_gone_refusal() {
+            Some(Self::AccountGone)
+        } else {
+            None
+        }
+    }
+}
+
 /// Kept in memory only: the check after a start finds it out again.
 #[derive(Clone, Default)]
 pub(crate) struct Membership(Arc<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    /// The identity that the cloud last refused as not listed.
-    removed: watch::Sender<Option<Id>>,
+    /// The identity that the cloud last refused, and why.
+    out: watch::Sender<Option<(Id, Out)>>,
     looked_at: Mutex<Option<Instant>>,
 }
 
@@ -34,25 +57,32 @@ impl Membership {
     /// answer about its place is as good as a look, so a page that opens soon
     /// after doesn't ask again.
     pub(crate) fn observe(&self, device: Id, refusal: Option<&CloudError>) {
-        if refusal.is_none_or(CloudError::is_device_not_enrolled_refusal) {
-            *self.looked_at() = Some(Instant::now());
+        let out = refusal.map(Out::of);
+        if out == Some(None) {
+            // The cloud didn't say anything about it.
+            return;
         }
-        self.0.removed.send_if_modified(|removed| {
-            let next = match refusal {
-                None if *removed == Some(device) => None,
-                Some(error) if error.is_device_not_enrolled_refusal() => Some(device),
-                _ => return false,
+        *self.looked_at() = Some(Instant::now());
+        self.0.out.send_if_modified(|noted| {
+            let next = match out.flatten() {
+                Some(out) => Some((device, out)),
+                None if noted.is_some_and(|(id, _)| id == device) => None,
+                None => return false,
             };
-            std::mem::replace(removed, next) != next
+            std::mem::replace(noted, next) != next
         });
     }
 
     pub(crate) fn is_removed(&self, device: Id) -> bool {
-        *self.0.removed.borrow() == Some(device)
+        *self.0.out.borrow() == Some((device, Out::Removed))
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<Id>> {
-        self.0.removed.subscribe()
+    pub(crate) fn account_is_gone(&self, device: Id) -> bool {
+        *self.0.out.borrow() == Some((device, Out::AccountGone))
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<(Id, Out)>> {
+        self.0.out.subscribe()
     }
 
     fn looked_at(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
@@ -87,26 +117,48 @@ impl EngramState {
     /// noted by the sign-in itself, and if the account's signed history has
     /// grown, the sign-in reads and verifies it.
     pub(crate) fn check_membership(&self) {
-        let Ok(Some(ks)) = self.enrollment_checked() else {
-            return;
+        let state = || {
+            self.enrollment_checked()
+                .ok()
+                .flatten()
+                .map(|ks| (ks.cloud_purged, ks.require_current_bmks().is_err()))
         };
-        if ks.cloud_purged || !ks.is_cloud_enrollment() {
-            return;
-        }
-        let Ok(Some(target)) = self.cloud_target_for_read(&Value::Null) else {
-            return;
-        };
-        let outdated = ks.require_current_bmks().is_err();
-        let _ = ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref());
-        let now_outdated = self
-            .enrollment_checked()
-            .ok()
-            .flatten()
-            .is_some_and(|ks| ks.require_current_bmks().is_err());
-        if outdated != now_outdated {
+        let before = state();
+        let _ = self.ask_about_place();
+        if before != state() {
             self.refresh_health_cache();
             self.backup_activity.notify();
         }
+    }
+
+    /// A gone account keeps the schedule from asking the cloud for anything, so
+    /// somebody has to look whether that is still true, also without an open
+    /// page.
+    pub(crate) fn look_for_a_gone_account(&self) {
+        if self.membership.begin_look() {
+            self.check_membership();
+        }
+    }
+
+    /// Sign in to the cloud as this computer's setup, also if its account is
+    /// known to be gone. `None` if it has no cloud account to ask about.
+    pub(super) fn ask_about_place(
+        &self,
+    ) -> Result<Option<Result<(), CloudError>>, (String, String)> {
+        let Some(kf) = &self.keystore else {
+            return Ok(None);
+        };
+        let Some(ks) = kf.load().map_err(enrollment_load_failure)? else {
+            return Ok(None);
+        };
+        if ks.cloud_purged || !ks.is_cloud_enrollment() {
+            return Ok(None);
+        }
+        let Some(target) = self.cloud_target_for_read(&Value::Null)? else {
+            return Ok(None);
+        };
+        let asked = ensure_worker_token_resyncing(&target.with_account_gone(false), &ks, Some(kf));
+        Ok(Some(asked.map(|_| ())))
     }
 
     /// `explain_read_refusal` for the result of an operation as a whole.
@@ -114,9 +166,9 @@ impl EngramState {
         &self,
         result: Result<T, (String, String)>,
     ) -> Result<T, (String, String)> {
-        result.map_err(|refusal| match self.enrollment() {
-            Some(ks) => self.explain_read_refusal(ks.device_pseudonym, refusal),
-            None => refusal,
+        result.map_err(|refusal| match self.reporting_enrollment(false) {
+            Ok(Some(found)) => self.explain_read_refusal(found.state.device_pseudonym, refusal),
+            _ => refusal,
         })
     }
 
@@ -139,7 +191,11 @@ impl EngramState {
                 "objects_unavailable" | "object_corrupt" | "restore_failed" | "restore_pin_failed"
             );
         let ks = unavailable.then(|| self.enrollment()).flatten();
-        if ks.as_ref().is_some_and(|ks| ks.cloud_purged) {
+        if (unavailable || refusal.0 == "gateway_refused")
+            && self
+                .setup_of_a_gone_account()
+                .is_some_and(|gone| gone.device_pseudonym == device)
+        {
             backup_app::backups_deleted()
         } else if from_cloud && self.membership.is_removed(device) {
             backup_app::not_in_backup()
@@ -159,6 +215,42 @@ mod tests {
 
     fn removed() -> CloudError {
         CloudError::Rejected(403, r#"{"code":"device_not_enrolled"}"#.into())
+    }
+
+    /// What the cloud answers for an account that isn't there any more.
+    #[test]
+    fn a_gone_account_is_the_clouds_explicit_word_and_replaces_a_removal() {
+        let gone = [
+            CloudError::Rejected(403, r#"{"code":"account_deleted"}"#.into()),
+            CloudError::Rejected(404, "account not found".into()),
+        ];
+        let something_else = [
+            CloudError::Rejected(403, r#"{"code":"account_not_active"}"#.into()),
+            CloudError::Rejected(403, "account_deleted".into()),
+            CloudError::Rejected(404, "not found".into()),
+            CloudError::Rejected(404, r#"{"code":"account not found"}"#.into()),
+            CloudError::Rejected(409, r#"{"code":"account_deleted"}"#.into()),
+            CloudError::Rejected(500, "account not found".into()),
+            CloudError::Http("offline".into()),
+        ];
+        for word in &gone {
+            let membership = Membership::default();
+            membership.observe([1; 16], Some(&removed()));
+            membership.observe([1; 16], Some(word));
+            assert!(membership.account_is_gone([1; 16]), "{word:?}");
+            assert!(!membership.is_removed([1; 16]));
+            assert!(!membership.account_is_gone([2; 16]));
+            membership.observe([1; 16], Some(&something_else[6]));
+            assert!(membership.account_is_gone([1; 16]), "still known");
+            membership.observe([1; 16], None);
+            assert!(!membership.account_is_gone([1; 16]));
+        }
+        for word in &something_else {
+            let membership = Membership::default();
+            membership.observe([1; 16], Some(word));
+            assert!(!membership.account_is_gone([1; 16]), "{word:?}");
+            assert!(membership.begin_look(), "nothing is known: {word:?}");
+        }
     }
 
     #[test]

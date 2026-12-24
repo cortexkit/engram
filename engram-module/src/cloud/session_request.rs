@@ -137,7 +137,13 @@ impl CloudTarget {
                     );
                 }
             }
-            return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            let refusal = CloudError::Rejected(reply.status, reply.error_text());
+            if refusal.is_account_gone_refusal() {
+                // The next sign-in can be a while off, and until this is known,
+                // nobody can write to a conversation here.
+                self.membership.observe(pseudonym, Some(&refusal));
+            }
+            return Err(refusal.into());
         }
         serde_json::from_slice(&reply.body)
             .map_err(|error| CloudError::Http(format!("bad session response: {error}")).into())

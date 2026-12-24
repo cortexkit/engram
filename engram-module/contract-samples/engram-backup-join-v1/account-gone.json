@@ -1,0 +1,124 @@
+{
+  "join": {
+    "frame": "response",
+    "method": "engram.backup_join",
+    "reply": {
+      "result": {
+        "setup": {
+          "firstComputer": {
+            "name": "Study computer",
+            "sinceMs": 1797930000000
+          },
+          "requestKey": "request",
+          "state": "setting_up"
+        }
+      }
+    },
+    "when": "The button was pressed."
+  },
+  "overview_computers": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "code": "account_gone",
+        "sentence": "The backup account of this computer was deleted, and its cloud backups with it. Turn on backup to start again.",
+        "setup": {
+          "computers": [
+            {
+              "id": "11111111111111111111111111111111",
+              "name": "Home Desk",
+              "state": "ready"
+            },
+            {
+              "id": "33333333333333333333333333333333",
+              "lastSeenMs": 1790000000000,
+              "name": "Work Desk",
+              "state": "away"
+            },
+            {
+              "id": "44444444444444444444444444444444",
+              "name": "Study",
+              "state": "unavailable"
+            }
+          ],
+          "firstComputer": {
+            "name": "Study computer",
+            "sinceMs": 1797930000000
+          },
+          "offer": {
+            "currency": "USD",
+            "storagePerGbMonthNanos": "15000000"
+          },
+          "state": "needs_approval"
+        },
+        "state": "failing"
+      }
+    },
+    "when": "Another computer started a backup in this account, and the paired computers have answered."
+  },
+  "overview_declined": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "sentence": "Backup is off on this computer.",
+        "setup": {
+          "firstComputer": {
+            "name": "Study computer",
+            "sinceMs": 1797930000000
+          },
+          "reason": "declined",
+          "requestKey": "request",
+          "state": "needs_approval"
+        },
+        "state": "off"
+      }
+    },
+    "when": "The person said no. The computer is one without a setup."
+  },
+  "overview_vault_unavailable": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "code": "account_gone",
+        "sentence": "The backup account of this computer was deleted, and its cloud backups with it. Turn on backup to start again.",
+        "setup": {
+          "firstComputer": {
+            "name": "Study computer",
+            "sinceMs": 1797930000000
+          },
+          "reason": "vault_unavailable",
+          "requestKey": "request",
+          "state": "setting_up"
+        },
+        "state": "failing"
+      }
+    },
+    "when": "This computer's vault is locked, so the old setup can't make room. It goes on by itself."
+  },
+  "overview_waiting": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "sentence": "Backup is off on this computer.",
+        "setup": {
+          "confirmByMs": 1790086400000,
+          "firstComputer": {
+            "name": "Study computer",
+            "sinceMs": 1797930000000
+          },
+          "requestKey": "request",
+          "state": "waiting_for_person",
+          "waitingFor": {
+            "name": "Home Desk"
+          }
+        },
+        "state": "off"
+      }
+    },
+    "when": "The old setup made room, and the card is open on the other computer and on the phone."
+  }
+}

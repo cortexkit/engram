@@ -9,7 +9,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     backup_app::now_ms,
     cloud::{CloudTarget, SetupLanding, WriteVerdict},
-    enrollment::recovery_seal::{vault_genesis, RecoverySealKey},
+    enrollment::{
+        account_gone::{ceremony_pending, ACCOUNT_EXISTS},
+        recovery_seal::{vault_genesis, RecoverySealKey},
+    },
     keystore::{backup_setup::PendingSetup, KeystoreError, KeystoreFile},
     EngramState,
 };
@@ -21,6 +24,7 @@ use super::{
 };
 
 const SHORT_RETRY: Duration = Duration::from_secs(2);
+const SHORT_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(20);
 const EXPIRY_MARGIN_MS: u64 = 120_000;
 const TOKEN_LIFETIME: Duration = Duration::from_secs(300);
@@ -195,6 +199,13 @@ async fn run_attempt(
     if !folder_takes_keys(&file).await {
         return Err(Setup::failure("internal"));
     }
+    let unfinished = Arc::clone(state);
+    if blocking(move || unfinished.finish_setting_aside())
+        .await
+        .is_err()
+    {
+        return Err(Setup::failure("vault_unavailable"));
+    }
     let client = account::Client::new(account::process_address()).map_err(account_failure)?;
     let base = state
         .cloud_address()
@@ -235,7 +246,7 @@ async fn run_attempt(
         active.offer = check.setup.offer;
         state.backup_setup.transition(active);
 
-        let saved = save(&file, pending, state.store.clone()).await;
+        let saved = save(&file, pending, Some(Beside::now(state))).await;
         pending = saved.0;
         if let Err(error) = saved.1 {
             if matches!(error, KeystoreError::AlreadyEnrolled) {
@@ -364,6 +375,7 @@ async fn confirmed_write(
             }
         };
         drop(token);
+        make_room(state, cancel).await?;
         Ok(attestation)
     }
     .await;
@@ -419,6 +431,40 @@ async fn confirmed_write(
     match setup {
         Ok(setup) => Confirmation::Finished(setup, Box::new(Arc::into_inner(pending).unwrap())),
         Err(()) => Confirmation::Blocked,
+    }
+}
+
+/// The person agreed, and the cloud has nothing of the new setup yet. If the
+/// computer still has the setup of an account that is gone, this is the moment
+/// to put that aside.
+///
+/// What the cloud needs to accept the new setup, a permit, is added to the draft
+/// after this. So a draft with a permit never lies beside an older setup, and one
+/// without a permit was never sent.
+async fn make_room(state: &Arc<EngramState>, cancel: &CancellationToken) -> Result<(), Setup> {
+    let started = tokio::time::Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Setup::stopped("cancelled"));
+        }
+        let old = Arc::clone(state);
+        let Err((code, _)) = blocking(move || old.set_old_setup_aside()).await else {
+            return Ok(());
+        };
+        match code.as_str() {
+            // The cloud took its word back while the question was open. So this
+            // computer is in a backup, or was removed from it.
+            ACCOUNT_EXISTS => {
+                return Err(super::calls::way_back(state).unwrap_or_else(|| Setup::new(State::On)))
+            }
+            // A backup that began earlier is just ending.
+            "busy" if started.elapsed() < SHORT_WAIT => pause(cancel, SHORT_RETRY).await?,
+            "keys_unavailable" | "keys_missing" => return Err(Setup::failure("vault_unavailable")),
+            "cloud_unreachable" | "gateway_refused" => {
+                return Err(Setup::failure("cloud_unavailable"))
+            }
+            _ => return Err(Setup::failure("internal")),
+        }
     }
 }
 
@@ -615,27 +661,40 @@ async fn install(file: &KeystoreFile, pending: &PendingSetup) -> Result<Setup, (
     }
 }
 
+/// What a new draft can find on this computer.
+struct Beside {
+    store: Option<engram_store::EngramStore>,
+    /// The account of an old setup that counts no longer.
+    gone: Option<[u8; 16]>,
+}
+
+impl Beside {
+    fn now(state: &EngramState) -> Self {
+        Self {
+            store: state.store.clone(),
+            gone: state.setup_of_a_gone_account().map(|old| old.account_id),
+        }
+    }
+}
+
+/// Save the draft in the vault. A new one comes with what is beside it, and
+/// gives way to a setup that counts and to other ceremonies.
 async fn save(
     file: &KeystoreFile,
     mut pending: PendingSetup,
-    first: Option<engram_store::EngramStore>,
+    new: Option<Beside>,
 ) -> (PendingSetup, Result<(), KeystoreError>) {
     let file = file.clone();
     blocking(move || {
         let written = (|| {
             let _guard = crate::keystore::ceremony::lock();
-            if file.exists() {
+            let (store, gone) = new.map_or((None, None), |beside| (beside.store, beside.gone));
+            if file.exists() && gone.is_none() {
                 return Err(KeystoreError::AlreadyEnrolled);
             }
-            if let Some(store) = first {
-                if store
-                    .pending_enrollment()
-                    .map_err(|_| KeystoreError::Conflict("pending enrollment could not be read"))?
-                    .is_some()
-                    || store
-                        .pending_recovery_confirm()
-                        .map_err(|_| KeystoreError::Conflict("pending recovery could not be read"))?
-                        .is_some()
+            if let Some(store) = store {
+                if ceremony_pending(&store, gone)
+                    .map_err(|_| KeystoreError::Conflict("pending ceremonies could not be read"))?
                 {
                     return Err(KeystoreError::Conflict(
                         "another enrollment ceremony is pending",
@@ -692,8 +751,8 @@ pub(super) async fn reconcile(state: &EngramState) -> Option<Outcome> {
         let file = file.clone();
         let account_keyset = (pending.keys.account_id, pending.keys.keyset_id);
         match blocking(move || {
-            file.load()
-                .map(|ks| ks.map(|ks| (ks.account_id, ks.keyset_id)))
+            file.reporting_enrollment(false)
+                .map(|found| found.map(|found| (found.state.account_id, found.state.keyset_id)))
         })
         .await
         {
@@ -709,8 +768,9 @@ pub(super) async fn reconcile(state: &EngramState) -> Option<Outcome> {
     };
     let setup = match final_already {
         Some(true) => Ok(Setup::new(State::On)),
+        // It was never sent. An old setup whose account is gone may still be here.
+        _ if pending.attestation_expires_at_ms.is_none() => Ok(Setup::stopped("interrupted")),
         Some(false) => Err(()),
-        None if pending.attestation_expires_at_ms.is_none() => Ok(Setup::stopped("interrupted")),
         None => {
             state
                 .backup_setup

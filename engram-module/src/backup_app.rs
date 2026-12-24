@@ -60,7 +60,8 @@ pub(crate) fn not_in_backup() -> Refusal {
     (NOT_IN_BACKUP_CODE.into(), REMOVED_COMPUTER_SENTENCE.into())
 }
 
-/// The person deleted the account's backups on this computer.
+/// What a backup, a restore or a list answers once the account's backups were
+/// deleted, here or on another computer.
 pub(crate) const PURGED_CODE: &str = "cloud_purged";
 pub(crate) const PURGED_PUBLISH_CODE: &str = "publish_cloud_purged";
 pub(crate) const PURGED_SENTENCE: &str =
@@ -71,6 +72,11 @@ const PURGED_READ_SENTENCE: &str = "The backups of this account were deleted. Th
 pub(crate) fn backups_deleted() -> Refusal {
     (PURGED_CODE.into(), PURGED_READ_SENTENCE.into())
 }
+
+/// The backup account doesn't exist any more (see `enrollment::account_gone`).
+pub(crate) const ACCOUNT_GONE_CODE: &str = "account_gone";
+/// What the page and health say about it.
+pub(crate) const ACCOUNT_GONE_SENTENCE: &str = "The backup account of this computer was deleted, and its cloud backups with it. Turn on backup to start again.";
 
 pub(crate) const NO_CLOUD_CODE: &str = "publish_cloud_not_configured";
 /// An upload that stopped to make way for a person's request or for a pause.

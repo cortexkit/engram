@@ -9,7 +9,7 @@ pub(crate) use left_out::*;
 pub(crate) use repos::*;
 pub(crate) use status::*;
 
-use crate::backup_app::REMOVED_COMPUTER_SENTENCE;
+use crate::backup_app::{ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE, REMOVED_COMPUTER_SENTENCE};
 use crate::*;
 
 const HEALTH_DETAIL_LIMIT: usize = 160;
@@ -209,8 +209,6 @@ pub(crate) struct HealthSnapshot {
     pub(crate) session_backup: SessionBackupStatus,
     pub(crate) session_phases: std::collections::BTreeMap<SessionBackupPhase, usize>,
     pub(crate) local_sessions_only: bool,
-    /// The account's backups were deleted from this computer.
-    pub(crate) cloud_purged: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
@@ -222,6 +220,8 @@ pub(crate) struct HealthSnapshot {
     /// ready or declined.
     pub(crate) recovery_move_health: Option<String>,
     pub(crate) keys_out_of_date: bool,
+    /// The backup account doesn't exist any more.
+    pub(crate) account_gone: bool,
     pub(crate) staged: u64,
     pub(crate) staged_unpublished: u64,
     pub(crate) last_published: Option<u64>,
@@ -582,8 +582,12 @@ const SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY: &str = "A session lease renewal is
 /// Internal sentence boundaries become clauses so the result is one sentence.
 /// Texts whose wording is fixed keep their two sentences.
 fn clean_health_summary_text(text: &str) -> String {
-    let fixed = [backup_app::METERED_SENTENCE, COPIED_COMPUTER_SENTENCE]
-        .map(|sentence| sentence.trim_end_matches('.'));
+    let fixed = [
+        backup_app::METERED_SENTENCE,
+        COPIED_COMPUTER_SENTENCE,
+        ACCOUNT_GONE_SENTENCE,
+    ]
+    .map(|sentence| sentence.trim_end_matches('.'));
     let mut filtered = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -804,7 +808,7 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             crate::https::CERTIFICATE_UNVERIFIED_MESSAGE.into()
         }
         "publish_device_not_enrolled" => REMOVED_COMPUTER_SENTENCE.into(),
-        backup_app::PURGED_PUBLISH_CODE => backup_app::PURGED_SENTENCE.into(),
+        backup_app::PURGED_PUBLISH_CODE => ACCOUNT_GONE_SENTENCE.into(),
         "publish_cloud_equivocation_detected" => COPIED_COMPUTER_SENTENCE.into(),
         "publish_cloud_publish_terminal" => {
             "Cloud backup failing: the cloud refused the backup".into()
@@ -1572,7 +1576,7 @@ impl EngramState {
             && !keystore_unreadable
             && !snap.keys_out_of_date
             && !removed
-            && !snap.cloud_purged
+            && !snap.account_gone
             && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
@@ -1671,14 +1675,6 @@ impl EngramState {
             detail = format!("{REMOVED_COMPUTER_SENTENCE} {detail}");
             summary_reasons.insert(0, REMOVED_COMPUTER_SENTENCE.into());
         }
-        if snap.cloud_purged
-            && !summary_reasons
-                .iter()
-                .any(|reason| reason.starts_with(backup_app::PURGED_SENTENCE.trim_end_matches('.')))
-        {
-            detail = format!("{} {detail}", backup_app::PURGED_SENTENCE);
-            summary_reasons.insert(0, backup_app::PURGED_SENTENCE.into());
-        }
         let keys_lost = self
             .keystore
             .as_ref()
@@ -1688,6 +1684,14 @@ impl EngramState {
             let sentence = failure.sentence(keys_lost);
             detail = format!("{sentence} {detail}");
             summary_reasons.insert(0, sentence.into());
+        }
+        if snap.account_gone
+            && !summary_reasons
+                .iter()
+                .any(|reason| reason.starts_with(ACCOUNT_GONE_SENTENCE.trim_end_matches('.')))
+        {
+            detail = format!("{ACCOUNT_GONE_SENTENCE} {detail}");
+            summary_reasons.insert(0, ACCOUNT_GONE_SENTENCE.into());
         }
         if let Some(reason) = &config_error {
             detail = format!("Settings are invalid: {reason}. {detail}");
@@ -1769,10 +1773,10 @@ impl EngramState {
             Some(("restore_recovery_pending", detail.as_str()))
         } else if keystore_unreadable {
             Some(("keystore_unreadable", detail.as_str()))
+        } else if snap.account_gone {
+            Some((ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE))
         } else if let Some(failure) = &key_failure {
             Some((failure.code(), failure.sentence(keys_lost)))
-        } else if snap.cloud_purged {
-            Some((backup_app::PURGED_CODE, backup_app::PURGED_SENTENCE))
         } else if removed {
             Some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE))
         } else if snap.keys_out_of_date {
@@ -2518,9 +2522,6 @@ impl EngramState {
             session_backup: self.session_backup_status(),
             session_phases: Default::default(),
             local_sessions_only,
-            cloud_purged: enrollment
-                .as_ref()
-                .is_some_and(|enrolled| enrolled.state.cloud_purged),
             enrolled: enrollment.is_some(),
             keystore_error,
             missing_recovery_key: enrollment.as_ref().is_some_and(|enrollment| {
@@ -2538,7 +2539,10 @@ impl EngramState {
             keys_out_of_date: enrollment
                 .as_ref()
                 .and_then(|enrollment| enrollment.keys.as_ref())
-                .is_some_and(|ks| ks.require_current_bmks().is_err()),
+                .is_some_and(|ks| !ks.cloud_purged && ks.require_current_bmks().is_err()),
+            account_gone: enrollment
+                .as_ref()
+                .is_some_and(|enrollment| enrollment.state.cloud_purged),
             staged: stats.staged,
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,

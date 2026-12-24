@@ -175,7 +175,7 @@ impl KeysItem {
     }
 }
 
-fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     for byte in bytes {
         out.push(DIGITS[usize::from(byte >> 4)]);
@@ -185,7 +185,7 @@ fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Lowercase hex of exactly `N` bytes. Uppercase is refused so that a value
 /// has one encoding only.
-fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], KeysItemError> {
+pub(super) fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], KeysItemError> {
     let digits = text.as_bytes();
     if digits.len() != 2 * N {
         return Err(KeysItemError::BadHex);

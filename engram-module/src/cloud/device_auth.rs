@@ -152,6 +152,19 @@ impl CloudTarget {
         self
     }
 
+    /// The account is known to be gone. Whether that is still true is asked only
+    /// by a look, so that a computer in this state leaves the cloud alone.
+    pub(crate) fn with_account_gone(mut self, gone: bool) -> Self {
+        self.account_gone = gone;
+        self
+    }
+
+    /// The answer to a request that isn't worth sending.
+    pub(super) fn known_refusal(&self) -> Option<CloudError> {
+        self.account_gone
+            .then(|| CloudError::Rejected(404, super::ACCOUNT_NOT_FOUND.into()))
+    }
+
     pub(crate) fn with_membership(
         mut self,
         membership: crate::enrollment::membership::Membership,
@@ -189,6 +202,9 @@ impl CloudTarget {
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
+        if let Some(refusal) = self.known_refusal() {
+            return Err(refusal);
+        }
         let minted = self.mint_and_cache(creds, send);
         self.membership
             .observe(creds.device_pseudonym, minted.as_ref().err());

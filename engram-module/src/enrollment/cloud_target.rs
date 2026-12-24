@@ -138,7 +138,7 @@ pub(crate) fn mint_worker_token_resyncing(
     };
     if let Err(failure) = sync_chain_settling_with_cause(target, &current, kf) {
         if let Some(error) = failure.cloud {
-            if error.is_device_not_enrolled_refusal() {
+            if error.is_device_not_enrolled_refusal() || error.is_account_gone_refusal() {
                 return Err(*error);
             }
         }
@@ -246,7 +246,8 @@ impl EngramState {
             )
             .with_usage_observer(self.usage_observer())
             .with_sync_cleanup(self.sync_cleanup())
-            .with_membership(self.membership.clone()),
+            .with_membership(self.membership.clone())
+            .with_account_gone(self.setup_of_a_gone_account().is_some()),
         ))
     }
 

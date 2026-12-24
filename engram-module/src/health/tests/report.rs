@@ -662,6 +662,29 @@ fn publish_and_capture_fresh_raise_no_publish_alarm() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// Nothing else is wrong with this computer, so only the lost account can keep
+/// it from being shown as healthy.
+#[test]
+fn a_healthy_computer_is_no_longer_healthy_once_its_account_is_gone() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = publish_staleness_fixture(Some(0), 0);
+    state.refresh_health_cache();
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+
+    let file = state.keystore.as_ref().unwrap();
+    file.mark_cloud_purged().unwrap();
+    state.refresh_health_cache();
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert!(
+        detail.starts_with(backup_app::ACCOUNT_GONE_SENTENCE),
+        "{detail}"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[test]
 fn daily_capture_and_publish_remain_healthy_at_23_hours() {
     let _kdf_slot = crate::test_support::kdf();

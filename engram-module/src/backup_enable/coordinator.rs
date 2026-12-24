@@ -364,6 +364,24 @@ impl SetupCoordinator {
         }
     }
 
+    /// The setup that this page knew counts no longer, because its account is
+    /// gone. Now it's the page of a computer without one.
+    pub(super) fn leave_enrollment(&self) {
+        let mut current = self.current.lock().unwrap();
+        if current.active.is_none()
+            && !current.recovering
+            && !current.blocked
+            && (current.setup.state == State::On || current.setup.state.is_way_back())
+        {
+            let setup = Setup {
+                checking: true,
+                ..Setup::new(State::Off)
+            };
+            current.read_at = None;
+            self.broadcast(&mut current, setup);
+        }
+    }
+
     pub(crate) fn offers_way_back(&self) -> bool {
         self.current.lock().unwrap().setup.state.is_way_back()
     }
@@ -585,6 +603,29 @@ mod tests {
         tokio::time::advance(Duration::from_secs(300)).await;
         assert!(coordinator.start_read());
         assert!(!coordinator.snapshot().checking);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_setup_whose_account_is_gone_becomes_one_that_is_off_and_unchecked() {
+        for before in [State::On, State::Removed] {
+            let coordinator = SetupCoordinator::default();
+            coordinator.finished(Setup::new(State::Off));
+            assert!(coordinator.start_read());
+            coordinator.finish_read(Setup::new(before));
+            coordinator.leave_enrollment();
+            let shown = coordinator.snapshot();
+            assert!(shown.state == State::Off && shown.checking);
+            assert!(coordinator.start_read(), "it is asked about at once");
+            coordinator.finish_read(Setup::new(State::NeedsApproval));
+            coordinator.leave_enrollment();
+            assert!(coordinator.snapshot().state == State::NeedsApproval);
+        }
+        // An attempt that is running decides itself.
+        let coordinator = SetupCoordinator::default();
+        coordinator.finished(Setup::new(State::On));
+        assert!(coordinator.begin("key", 1_000_000_000).is_ok());
+        coordinator.leave_enrollment();
+        assert!(coordinator.snapshot().state == State::SettingUp);
     }
 
     #[tokio::test(start_paused = true)]

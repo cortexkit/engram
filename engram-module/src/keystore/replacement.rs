@@ -170,6 +170,15 @@ impl CeremonyGuard {
         let version = match stored {
             Some(stored) if *stored.value == *encoded => stored.version,
             old => {
+                // Another keyset means that the account started again, and then
+                // nobody else has the keys that are overwritten here.
+                if let Some(earlier) = old
+                    .as_ref()
+                    .and_then(|old| KeysItem::decode(&old.value).ok())
+                    .filter(|earlier| earlier.keyset_id != keys.keyset_id)
+                {
+                    super::earlier_keys::keep(session.as_mut(), &earlier)?;
+                }
                 session.put(
                     KEYS_ITEM_NAME,
                     Zeroizing::new(encoded.to_vec()),

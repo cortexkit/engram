@@ -106,3 +106,44 @@ fn a_backup_that_waits_under_a_retired_key_is_made_again_at_once() {
     f.state = Arc::into_inner(state).expect("the scheduler has stopped");
     f.finish();
 }
+
+/// Without a cloud, each scheduled backup would only leave another copy of all
+/// data on this computer's own disk.
+#[test]
+fn the_schedule_makes_no_backup_once_the_account_is_gone() {
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    let (source, descriptor) = backup_test_source(&f.path);
+    let params = json!({
+        "workerUrl": f.cloud.url,
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "captureOnly": true,
+    });
+    let state = Arc::new(f.state);
+    let a_backup_is_due = || {
+        count_generations_as_full(&state);
+        rusqlite::Connection::open(f.path.join("store.db"))
+            .unwrap()
+            .execute(
+                "UPDATE generations SET created_at = created_at - 172800",
+                [],
+            )
+            .unwrap();
+    };
+    // The schedule looks every five minutes, and stops at three waiting backups.
+    let one_look = HOUR / 10;
+    schedule(&state, &params, one_look);
+    assert_eq!(waiting(&state).len(), 1, "with its account it makes one");
+    a_backup_is_due();
+    schedule(&state, &params, one_look);
+    assert_eq!(waiting(&state).len(), 2, "and another when it is due");
+
+    a_backup_is_due();
+    let file = state.keystore.as_ref().unwrap();
+    file.mark_cloud_purged().unwrap();
+    schedule(&state, &params, HOUR);
+    assert_eq!(waiting(&state).len(), 2, "without it, none");
+    f.state = Arc::into_inner(state).expect("the scheduler has stopped");
+    f.finish();
+}

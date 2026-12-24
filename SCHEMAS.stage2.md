@@ -106,6 +106,12 @@ not needed when the local enrollment already records that the account was
 purged or the call is finishing local key erasure. Engram records the account
 and keyset before deleting secrets so a later call can finish that erasure.
 
+Neither this proof nor a sign-in is needed when the cloud answers this computer
+that the account was deleted or doesn't exist. As after a purge, the
+question then says how many archive files here can't be opened afterwards: the
+call also erases the backup keys that were kept from earlier setups. As long as
+the account lives, it keeps those.
+
 | Refusal code | Meaning |
 | --- | --- |
 | `operator_declined` | The person declined, the daemon withdrew the request, or decline backoff refused it. |
@@ -160,6 +166,20 @@ when backup is off; their top-level `state` is then `off`. Their `setup` is the
 same object. It is omitted for a local-only enrollment and is just
 `{state:"on"}` for a cloud enrollment, including existing ones, unless the
 computer is `removed`, has its `keys_lost` or is `copied`.
+
+**When the backup account is gone**, because this computer purged it or the cloud
+says that it was deleted or doesn't exist, top level is `failing` with
+`account_gone` and "The backup account of this computer was deleted, and its
+cloud backups with it. Turn on backup to start again." There are no numbers about
+backups or storage beside it. `setup` is exactly that of a computer without
+backup: `off` with `checking` first, then `off`, `needs_approval` and so on for
+the account that the person is signed in to now, which may be another one.
+`engram.backup_enable` and `engram.backup_join` work as on such a computer. What
+is left of the old setup makes room only after the person's yes to turning backup
+on, or for a join before the other computer is asked, and only if the cloud
+confirms it once more; until then nothing changes. If the attempt ends after
+that, backup is simply off, and top level is `off`. Conversations go on, and
+archive files of the old account still open here.
 
 | `setup.state` | Meaning |
 | --- | --- |
@@ -609,11 +629,12 @@ While a backup wipe deletes the account's backups, restores, exports, lists and
 project files refuse with `backup_wipe_in_progress` and a sentence that says
 when new backups start.
 
-After a purge, the data of uploaded backups is gone from this computer, too.
-Restores, exports and lists then refuse with `cloud_purged` and a sentence that
-says so. `backup.run` refuses with `publish_cloud_purged` before it reads
-anything, and nothing is scheduled any more. Only `captureOnly` still makes a
-backup here; it reuses what is in staging and nothing else.
+Once the backup account is gone, after a purge here or a deletion elsewhere, the
+data of uploaded backups is gone from this computer, too. Restores, exports and
+lists then refuse with `cloud_purged` and a sentence that says so. `backup.run`
+refuses with `publish_cloud_purged` before it reads anything, and nothing is
+scheduled any more. Only `captureOnly` still makes a backup here; it reuses what
+is in staging and nothing else.
 
 An object that no source holds, or whose bytes fail authentication, is still
 reported as damage: `object_corrupt` for index pieces and `restore_failed`
@@ -1377,6 +1398,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `invalid_cursor` | `backup.list`, `backup.browse`, or `backup.history`: invalid cursor or mismatched query. |
 | `not_enrolled` | Backup is not turned on for this computer. The overview and its watch don't refuse with it; they answer `state: "off"`. |
 | `not_in_backup` | `backup.list`, `backup.browse`, and a restore or export, also as a job's refusal: another computer took this one off the account, so the cloud answers none of its reads. The message is "This computer was removed from your backups." |
+| `cloud_purged` | The same reads, when they need the cloud and the backup account of this computer is gone, here or by a deletion elsewhere. The message says that the backups were deleted. A backup whose data is still on this computer can be restored. |
 | `no_storage`, `store_error` | Required local storage is unavailable or a local read/write failed. |
 | `cloud_config_invalid`, `publish_cloud_not_configured`, `cloud_read_error` | Invalid cloud settings, absent Worker configuration, or failed usage/generation reads. Overview reports cloud configuration problems as a failing value. An unreadable keystore also yields a failing overview; usage then returns `{}`. Missing peer summaries do not by themselves refuse `backup.computers`. |
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |

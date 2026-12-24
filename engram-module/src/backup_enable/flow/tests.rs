@@ -51,6 +51,126 @@ async fn restart_before_the_upload_interrupts_without_installing() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// Install the setup of an account that the draft of `journal` has nothing to do
+/// with.
+fn old_setup(state: &EngramState) -> Vec<u8> {
+    let file = state.keystore.as_ref().unwrap();
+    file.enroll_for_test();
+    file.mark_cloud_account([0xAA; 16]).unwrap();
+    std::fs::read(file.data_dir().join("keystore.json")).unwrap()
+}
+
+/// Engram stopped after it had saved the draft, and before the old setup made
+/// room for it. The draft was never sent.
+#[tokio::test]
+async fn restart_with_an_old_setup_beside_an_unsent_draft_keeps_the_old_one() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    journal(&state, None);
+    let old = old_setup(&state);
+    let file = state.keystore.as_ref().unwrap();
+    // The keys of the old setup don't matter for this.
+    file.forget_cached_keys();
+    file.test_vault().remove_item("keys");
+    let outcome = reconcile(&state).await.unwrap();
+    assert!(outcome.setup.state == State::Off);
+    assert_eq!(outcome.setup.reason, Some("interrupted"));
+    assert!(!state.backup_setup.blocked());
+    erase(file, outcome.pending.unwrap()).await.unwrap();
+    assert!(file.pending_backup_setup().unwrap().is_none());
+    assert_eq!(std::fs::read(path.join("keystore.json")).unwrap(), old);
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// A draft that may be in the cloud holds the only keys of that account. Beside
+/// another setup it is a conflict for a person, and never erased.
+#[tokio::test]
+async fn a_draft_that_may_have_been_sent_is_kept_beside_another_setup() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    journal(&state, Some(1));
+    old_setup(&state);
+    assert!(reconcile(&state).await.is_none());
+    assert!(state.backup_setup.blocked());
+    let file = state.keystore.as_ref().unwrap();
+    assert!(file.pending_backup_setup().unwrap().is_some());
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn a_draft_lies_only_beside_a_setup_whose_account_is_gone() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let state = Arc::new(state);
+    old_setup(&state);
+    let store = state.store.as_ref().unwrap();
+    store
+        .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+            account_id: [0xAA; 16],
+            code_hash: [0; 32],
+            key_epoch: 0,
+            derivation_seed: None,
+            reset_record: None,
+            rekey_record: None,
+        })
+        .unwrap();
+    let file = state.keystore.clone().unwrap();
+    let draft = || {
+        let keys = vault_genesis(
+            [2; 16],
+            Some(1_000_000_000),
+            RecoverySealKey {
+                id: [4; 16],
+                key: zeroize::Zeroizing::new([5; 32]),
+            },
+        )
+        .unwrap();
+        let key = "key".to_owned();
+        PendingSetup::new(MACHINE.parse().unwrap(), key, 1_000_000_000, [4; 16], keys)
+    };
+    let refused = save(&file, draft(), Some(Beside::now(&state))).await.1;
+    assert!(matches!(refused, Err(KeystoreError::AlreadyEnrolled)));
+
+    let gone = crate::cloud::CloudError::Rejected(404, "account not found".into());
+    state.membership.observe([1; 16], Some(&gone));
+    // What is left of a ceremony in the old account doesn't matter, either.
+    let (draft, saved) = save(&file, draft(), Some(Beside::now(&state))).await;
+    saved.unwrap();
+    assert!(file.load().unwrap().is_some(), "nobody said yes yet");
+    // The permit is saved only once the old setup is out of the way.
+    let refused = save(&file, draft, None).await.1;
+    assert!(matches!(refused, Err(KeystoreError::AlreadyEnrolled)));
+    drop((state, file));
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// The cloud takes its word back while the question is open. The old setup counts
+/// again then, and nothing may take its place.
+#[tokio::test]
+async fn a_yes_changes_nothing_if_the_account_is_there_after_all() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let state = Arc::new(state);
+    let cancel = CancellationToken::new();
+    assert!(make_room(&state, &cancel).await.is_ok(), "nothing is here");
+    let old = old_setup(&state);
+    let refusal = |status, body: &str| crate::cloud::CloudError::Rejected(status, body.into());
+    let gone = refusal(404, "account not found");
+    let removed = refusal(403, r#"{"code":"device_not_enrolled"}"#);
+    for (word, page) in [(None, State::On), (Some(&removed), State::Removed)] {
+        state.membership.observe([1; 16], Some(&gone));
+        assert!(state.setup_of_a_gone_account().is_some());
+        state.membership.observe([1; 16], word);
+        let ended = make_room(&state, &cancel).await.err().unwrap();
+        assert!(ended.state == page);
+        assert_eq!(std::fs::read(path.join("keystore.json")).unwrap(), old);
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[tokio::test]
 async fn restored_vault_setup_on_a_different_computer_is_erased() {
     let (path, mut state) = crate::test_support::ceremony_test_state();
@@ -505,6 +625,30 @@ async fn restart_can_discard_an_unlanded_genesis_after_the_workers_grace_window(
     assert!(outcome.setup.state == State::Off);
     assert_eq!(outcome.setup.reason, Some("interrupted"));
     assert!(state.keystore.as_ref().unwrap().load().unwrap().is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// The cloud doesn't know the account at all before its first record. Without
+/// that record, the setup must end nevertheless.
+#[tokio::test]
+async fn restart_discards_a_setup_whose_account_the_cloud_never_saw() {
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let expiry = 1_797_930_300_000;
+    let pending = journal(&state, Some(expiry));
+    let cloud = setup_cloud(&pending, Vec::new());
+    {
+        let mut cloud = cloud.state.lock().unwrap();
+        cloud.setup_permit.as_mut().unwrap().now_ms = expiry + EXPIRY_MARGIN_MS;
+        cloud.answer_all = Some((404, "account not found"));
+    }
+    state.settings.test_cloud_url(&cloud.url);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), reconcile(&state))
+        .await
+        .expect("the setup never ends")
+        .unwrap();
+    assert_eq!(outcome.setup.reason, Some("interrupted"));
     drop(state);
     let _ = std::fs::remove_dir_all(path);
 }

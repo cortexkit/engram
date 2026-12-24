@@ -911,8 +911,10 @@ pub(crate) async fn scheduler_loop_with_params(
                 // above has already put it on the health line.
                 let (store, ks) = state.store.as_ref().zip(state.enrollment())?;
                 if ks.cloud_purged {
-                    // The person deleted the account's backups. There is no
-                    // cloud to upload to, to drain to or to check.
+                    // The account's backups were deleted. There is no cloud to
+                    // upload to, to drain to or to check, except for whether
+                    // that is still so.
+                    state.look_for_a_gone_account();
                     return None;
                 }
                 // A pause must not cost what is uploaded already, either.

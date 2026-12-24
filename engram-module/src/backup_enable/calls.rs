@@ -8,6 +8,7 @@ use crate::{
         jobs,
         request_keys::{Answer, Refusal, RequestKey, Scope},
     },
+    enrollment::account_gone::ceremony_pending,
     EngramState,
 };
 
@@ -90,6 +91,9 @@ pub(super) fn enrollment(state: &EngramState) -> Result<Mode, Refusal> {
             .reporting_enrollment(false)
             .map_err(|detail| Refusal::new("internal", detail))?
         {
+            // What is left of a setup whose account is gone makes room for the
+            // next one.
+            Some(ks) if state.account_is_gone(&ks.state) => Mode::Off,
             Some(ks) if ks.state.cloud_account || ks.state.cloud_quota_bytes.is_some() => {
                 Mode::Cloud
             }
@@ -268,17 +272,8 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
     let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
         Refusal::new("busy", "Recovery or enrollment is running on this computer")
     })?;
-    if scope
-        .store
-        .pending_enrollment()
-        .map_err(crate::store_error)?
-        .is_some()
-        || scope
-            .store
-            .pending_recovery_confirm()
-            .map_err(crate::store_error)?
-            .is_some()
-    {
+    let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
+    if ceremony_pending(&scope.store, gone).map_err(crate::store_error)? {
         return Err(Refusal::new(
             "busy",
             "Recovery or enrollment is pending on this computer",
@@ -324,11 +319,18 @@ pub(crate) fn overview_setup(state: &EngramState) -> Option<Setup> {
     match enrollment(state) {
         Ok(Mode::Cloud) => Some(enrolled_setup(state)),
         Ok(Mode::Local) => None,
-        _ => Some(off_setup(state)),
+        _ => {
+            if state.setup_of_a_gone_account().is_some() {
+                state.backup_setup.leave_enrollment();
+            }
+            Some(off_setup(state))
+        }
     }
 }
 
 pub(crate) fn observe(state: &Arc<EngramState>) {
+    // This also finds out whether the computer needs a way back.
+    let _ = overview_setup(state);
     if state.recovery_request_refusal().is_none()
         && matches!(enrollment(state), Ok(Mode::Off))
         && state.backup_setup.start_read()
@@ -336,8 +338,6 @@ pub(crate) fn observe(state: &Arc<EngramState>) {
         let task = tokio::spawn(flow::early_read(Arc::clone(state)));
         state.backup_setup.track(task.abort_handle());
     }
-    // This also finds out whether the computer needs a way back.
-    let _ = overview_setup(state);
     super::join::observe_computers(state);
 }
 

@@ -3,17 +3,18 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use engram_core::archive_file::{
-    AccountKey, ArchiveLabel, ArchiveReader, OpenError, OpenKey, Protection,
-};
+use engram_core::archive_file::{ArchiveLabel, ArchiveReader, OpenError, Protection};
 use engram_core::wire_hex;
 use engram_store::archives::ArchiveRecord;
 use engram_store::{EngramStore, EngramStoreError};
 use serde_json::{json, Value};
 
-use super::{cleanup, cloud_backup_account, new_archives_use_account_keys};
+use super::{
+    cleanup, cloud_backup_account, new_archives_use_account_keys, open_with_current_keys,
+    open_with_earlier_keys,
+};
 use crate::enrollment::chain::{hex16, hex32, hex_bytes};
-use crate::keystore::Keystore;
+use crate::keystore::{earlier_keys::EarlierKeys, Keystore};
 use crate::session_door::ARCHIVE_MANAGEMENT_REFUSALS;
 use crate::EngramState;
 
@@ -81,32 +82,37 @@ fn list_label<'a>(
     record: &ArchiveRecord,
     backup_account: Option<Id>,
     keys: impl FnOnce() -> Option<&'a Keystore>,
+    earlier: impl FnOnce() -> &'a [EarlierKeys],
 ) -> std::result::Result<ArchiveLabel, OpenError> {
     let path = cleanup::Paths::new(data_dir, record.archive_id).published;
     let file = open_sized_file(&path, record.size).map_err(|_| OpenError::Damaged)?;
-    let reader = ArchiveReader::read_header(file, Some(record.archive_id))?;
-    let Protection::AccountKeys { account_id, epoch } = reader.header().protection else {
+    let copy = file.try_clone().map_err(|_| OpenError::Damaged)?;
+    let reader = ArchiveReader::read_header(copy, Some(record.archive_id))?;
+    let Protection::AccountKeys { account_id, .. } = reader.header().protection else {
         return Err(OpenError::Password);
     };
-    let backup_account = backup_account.ok_or(OpenError::ProtectionUnavailable)?;
-    if backup_account != account_id {
-        return Err(OpenError::Account);
-    }
-    let key = keys()
-        .filter(|ks| ks.is_cloud_enrollment() && ks.account_id == account_id)
-        .and_then(|ks| ks.bmk_ref_for_epoch(epoch))
-        .map(|master_key| AccountKey {
-            account_id,
-            epoch,
-            master_key,
-        });
     // Header open authenticates the manifest without reading any stream frames.
-    let opened = reader.open(OpenKey::AccountKeys(key))?;
+    let opened = match backup_account {
+        None => Err(OpenError::ProtectionUnavailable),
+        Some(account) if account != account_id => Err(OpenError::Account),
+        Some(_) => match keys() {
+            // They can't be read now, which is no reason to look elsewhere.
+            None => return Err(OpenError::Account),
+            keys => open_with_current_keys(reader, keys),
+        },
+    }
+    .or_else(|refused| {
+        open_with_earlier_keys(&file, record.archive_id, earlier())
+            .ok()
+            .flatten()
+            .ok_or(refused)
+    })?;
     Ok(opened.manifest().label.clone())
 }
 
-/// How many finished archives on this computer only the keys of `account` open.
-pub(crate) fn files_of_account(state: &EngramState, account: Id) -> Result<u64> {
+/// How many finished archives on this computer are protected by the keys of
+/// `account`, or of any account.
+pub(crate) fn files_of_account(state: &EngramState, account: Option<Id>) -> Result<u64> {
     let (store, data_dir) = storage(state)?;
     let belongs = |record: &ArchiveRecord| {
         let path = cleanup::Paths::new(&data_dir, record.archive_id).published;
@@ -115,7 +121,8 @@ pub(crate) fn files_of_account(state: &EngramState, account: Id) -> Result<u64> 
             .and_then(|file| ArchiveReader::read_header(file, Some(record.archive_id)).ok())
             .is_some_and(|reader| {
                 matches!(reader.header().protection,
-                    Protection::AccountKeys { account_id, .. } if account_id == account)
+                    Protection::AccountKeys { account_id, .. }
+                        if account.is_none_or(|account| account == account_id))
             })
     };
     let records = store.archive_records().map_err(internal)?;
@@ -131,14 +138,28 @@ pub(crate) fn list(state: &EngramState) -> Result<Value> {
         "password"
     };
     let keys = OnceCell::new();
+    let earlier = OnceCell::new();
     let archives: Vec<_> = store
         .archive_records()
         .map_err(internal)?
         .into_iter()
         .map(|record| {
-            let label = list_label(&data_dir, &record, backup_account, || {
-                keys.get_or_init(|| state.enrollment()).as_ref()
-            });
+            let label = list_label(
+                &data_dir,
+                &record,
+                backup_account,
+                || keys.get_or_init(|| state.enrollment()).as_ref(),
+                || {
+                    earlier.get_or_init(|| {
+                        // Without the vault, the file is only shown as locked.
+                        state
+                            .keystore
+                            .as_ref()
+                            .and_then(|kf| kf.earlier_keys().ok())
+                            .unwrap_or_default()
+                    })
+                },
+            );
             let mut row = json!({
                 "archiveId": hex16(&record.archive_id),
                 "createdAt": record.created_at,

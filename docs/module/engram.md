@@ -122,7 +122,7 @@ The Alfonso desktop app lists your Fonso archive files. It can also copy, import
 
 Archive files are not part of the cloud backup. To keep one safe from losing this computer, save a copy somewhere else.
 
-A file written with cloud backup on opens with the backup account's keys and asks for no password. After you purge the account, only computers that still have its keys can open such a file, and nobody can once they have left the account. Both questions tell you how many of these files are on this computer. Archives written after the purge ask for a password.
+A file written with cloud backup on opens with the backup account's keys and asks for no password. After you purge the account, only computers that still have its keys can open such a file, and nobody can once they have left the account. If you turn on backup again on a computer that still has the keys, it keeps them for these files. Before you purge the account, and before a computer leaves it, you are told how many of these files are on that computer. Archives written after the purge ask for a password.
 
 ## Features
 
@@ -191,7 +191,7 @@ These actions ask the person at the computer to confirm before they start:
 
 Checking status, running a backup, checking a backup and normal session saving need no confirmation.
 
-If another computer removed this one, sign in with the backup account again before leaving locally. Backup and Restore verifies the removal before it asks you to confirm local erasure. This does not purge the backup account. Conversations go on working here, but the older part of long ones was only in the cloud. If this computer is still enrolled, signing in alone does not permit the erasure.
+If another computer removed this one, sign in with the backup account again before leaving locally. Backup and Restore verifies the removal before it asks you to confirm local erasure. This does not purge the backup account. Conversations go on working here, but the older part of long ones was only in the cloud. If this computer is still enrolled, signing in alone does not permit the erasure. If the backup account no longer exists, no sign-in is needed, and the question says how many archive files can't be opened afterwards.
 
 An export prefers the account's current encrypted recovery copy even for an older backup. If the cloud's recovery copy can't be read and a usable local one exists, it can use that copy instead. The backup's data still comes from the cloud. Check the recovery copy listed in the export result rather than assuming it matches the date or keys of the backup you selected.
 
@@ -303,6 +303,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.
 - **"Cloud backup failing: the cloud could not be reached."** Check your network connection.
 - **"Backup and Restore can't verify the server's certificate. A company network or an antivirus program may be inspecting the connection."** This can also appear when restoring from the cloud (`cloud_certificate_unverified`). Backup and Restore accepts certificate authorities trusted by this computer, but still refuses expired certificates and certificates for the wrong server name. Ask your network administrator to check the certificate settings if this persists.
+- **"The backup account of this computer was deleted, and its cloud backups with it. Turn on backup to start again."** The CortexKit account whose backups this computer made no longer exists, or its backups were purged. Lists and restores say the same. Sign in to the account you want to use now and turn on backup, or press **Use these backups** if another of your computers has already started again. Conversations go on working here meanwhile, and Fonso archive files from before still open on this computer.
 - **"This computer was removed from your backups."** Another computer took this one off your backup account, so it no longer uploads. It can't list, restore or export backups either. To get it back in, press **Use these backups** on its backup page and allow it on one of your other computers or your phone. Nothing on this computer is deleted, and its older backups stay.
 - **"Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk."** Two computers hold the same setup, for example after a migration, and the other one made the newest backup. This computer stops backing up, so that neither overwrites the other's backups. If you keep using both, press **Use these backups** on this computer's backup page and confirm that it's you. It then gets an entry of its own and starts a new series of backups. The other computer and all backups made so far stay as they are. Until then, use only one of the two. If there is no second computer, because you put this one back from a copy, the same button helps and nothing is lost.
 - **"Cloud backup failing: the cloud refused the backup."** The cloud turned down the upload. Check the verbose health output for the reason.

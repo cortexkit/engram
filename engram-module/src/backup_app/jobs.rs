@@ -241,7 +241,7 @@ impl Jobs {
                 BackupJobKind::Export => state.preflight_export_job(&params, &ks),
             }
         };
-        if let Err(error) = preflight() {
+        if let Err(error) = state.explain_read(preflight()) {
             let refusal = Refusal::from(error).redact_params(&params);
             return request.commit(&scope, |_, _| Ok(Err(refusal)));
         }

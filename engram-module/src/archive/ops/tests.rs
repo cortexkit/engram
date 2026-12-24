@@ -5,7 +5,9 @@ use crate::test_support::{
     ceremony_test_state, desktop_management_bind_frame, kdf, management_bind_frame,
 };
 use crate::{handle_frame, Flags, Frame, FrameType, Priority};
-use engram_core::archive_file::{write_archive, ArchiveManifest, PasswordParams, SealProtection};
+use engram_core::archive_file::{
+    write_archive, AccountKey, ArchiveManifest, PasswordParams, SealProtection,
+};
 use engram_core::hub_cut::{ManifestItem, Midstate};
 use engram_core::session_index::RunningSha256;
 use engram_store::archives::{
@@ -305,6 +307,68 @@ async fn list_without_cloud_backup_advertises_password_and_cannot_open_an_accoun
             }],
         })
     );
+}
+
+/// The keys of setups that were set aside go on opening their files, without a
+/// setup and beside a new one of the same account.
+#[tokio::test]
+async fn list_opens_the_files_of_earlier_setups() {
+    let _slot = kdf();
+    let (dir, state) = fixture();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    let old = accounts.load().unwrap().unwrap();
+    let file = |id: u8, master_key: &[u8; 32]| {
+        let protection = SealProtection::AccountKeys(AccountKey {
+            account_id: [0xaa; 16],
+            epoch: 0,
+            master_key,
+        });
+        let bytes = archive_bytes([id; 16], id.into(), protection, b"");
+        seed_import(&dir, [id; 16], id.into(), "account_keys", false, &bytes);
+    };
+    let next = keystore_with([0x99; 16], [0x98; 32], &old);
+    file(1, &old.bmks[0].1);
+    file(2, &next.bmks[0].1);
+    file(3, &[0x97; 32]);
+    bind(&state, desktop_management_bind_frame()).await;
+    let reasons = || async {
+        let reply = result(&state, "archive.list", json!({})).await;
+        let rows = reply["archives"].as_array().unwrap().iter();
+        let mut rows: Vec<_> = rows
+            .map(|row| {
+                assert_eq!(row["locked"], row.get("label").is_none());
+                (
+                    row["createdAt"].as_u64(),
+                    row["reason"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows.into_iter()
+            .map(|(_, reason)| reason.unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reasons().await, ["", "damaged", "damaged"]);
+    accounts.mark_cloud_purged().unwrap();
+    state.set_old_setup_aside().unwrap();
+    let locked = "protection_unavailable";
+    assert_eq!(reasons().await, ["", locked, locked]);
+    accounts.install(&next).unwrap();
+    assert_eq!(reasons().await, ["", "", "damaged"]);
+    // The current keys are read already. The vault with the earlier ones is off.
+    accounts.test_vault().state().unreachable = Some(
+        crate::keystore::vault::VaultError::Unavailable("injected: not running".into()),
+    );
+    assert_eq!(reasons().await, ["damaged", "", "damaged"]);
+}
+
+fn keystore_with(keyset_id: Id, bmk: [u8; 32], like: &Keystore) -> Keystore {
+    let mut next = like.duplicate_for_setup();
+    next.keyset_id = keyset_id;
+    next.bmks[0].1 = bmk;
+    next
 }
 
 #[tokio::test]

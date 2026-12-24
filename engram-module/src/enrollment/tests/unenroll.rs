@@ -127,7 +127,12 @@ fn unenroll_vault_refusal_leaves_a_marker_before_any_delete() {
         serde_json::from_slice(&std::fs::read(path.join(MARKER)).unwrap()).unwrap();
     assert_eq!(
         marker,
-        json!({"account_id": keys.account_id, "keyset_id": keys.keyset_id})
+        json!({
+            "account_id": keys.account_id,
+            "keyset_id": keys.keyset_id,
+            "earlier_keys_too": true,
+            "for_new_setup": false,
+        })
     );
     assert!(path.join(STATE).exists());
     assert!(vault.item(CEREMONY).is_some());

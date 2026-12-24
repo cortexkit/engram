@@ -28,6 +28,7 @@
 pub(crate) mod backup_setup;
 pub(crate) mod ceremony;
 mod cloud_wipe;
+pub(crate) mod earlier_keys;
 pub(crate) mod erasure;
 mod keys_item;
 #[cfg(test)]
@@ -600,6 +601,10 @@ pub(crate) enum CrashPoint {
     ReplacementVault,
     ReplacementAside,
     ReplacementInstalled,
+    EarlierKeys,
+    EraseBegin,
+    EraseMarker,
+    EraseEarlierKeys,
 }
 
 #[cfg(test)]

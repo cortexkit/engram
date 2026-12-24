@@ -1,7 +1,7 @@
 //! Turn on backup through a trusted app using the local Worker and provider doubles.
 
 #[path = "../support/backup_account.rs"]
-mod backup_account;
+pub(crate) mod backup_account;
 
 use std::{
     path::{Path, PathBuf},

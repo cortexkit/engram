@@ -587,7 +587,8 @@ file instead of a hub receiver. Engram writes and verifies the file before
 releasing the cut and blocking further writes to the archived containers on
 the source. Restoring uses the receiver
 half of a move with that file as its input, on this computer or another one.
-Archive files are protected by backup account keys or a locally entered
+Archive files are protected by backup account keys, also by those of an earlier
+setup (see "Earlier keys" below), or by a locally entered
 password, and the archive folder is excluded from cloud backup. Agents and Projects
 drives the [cut lifecycle](SESSION_WRITER_CONTRACT.md#archive-cuts-and-restores);
 the desktop app uses [archive management operations](SCHEMAS.stage2.md#agent-archives)
@@ -857,6 +858,29 @@ route and no implemented server reconstruction from R2 mirrors. See
   couldn't write to them. The shared key still works, so in the step that writes
   the note the device releases the containers and the device lease it holds with
   it. Then either device can go on with those conversations at once.
+- **An account that is gone.** Once the account was deleted, the old enrollment
+  is worth nothing, and nobody takes it away. A device knows that from its own
+  purge, or from the cloud's answer to its sign-in: `403 account_deleted` or
+  `404 account not found`, and no other one. That answer is kept in memory only
+  (`enrollment/membership.rs`). As long as it stands, the enrollment reads as
+  purged everywhere, conversations are written locally, the schedule makes no
+  backups, and only a look, at most every five minutes, asks the cloud again.
+  Setup treats the device as one without an enrollment. `engram.backup_enable`
+  after the person's yes, and `engram.backup_join` before its request, ask the
+  cloud once more and set the old enrollment aside
+  (`enrollment/account_gone.rs`): its backup keys go into the vault item
+  `earlier-keys`, the store forgets the account's rows except the running setup
+  request, and the erasure of unenroll follows. Its marker says that nobody has
+  to call unenroll to finish it. The attestation of a new account is saved after
+  that, so a draft with one never lies beside an older enrollment, and one
+  without was never sent.
+- **Earlier keys.** The vault item `earlier-keys` (`keystore/earlier_keys.rs`)
+  holds the backup keys of enrollments that were set aside, or replaced by one
+  with another keyset, each with its account and keyset id. They open archive
+  files and nothing else. A file names the account and the epoch, not the
+  keyset, so the reader tries the current keys first and then every earlier set
+  of that account. The device keys aren't kept. Only an unenroll after a purge,
+  or of an account that is gone, erases the item.
 - **Unenroll.** After its purge check, the daemon writes an erasure marker,
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys

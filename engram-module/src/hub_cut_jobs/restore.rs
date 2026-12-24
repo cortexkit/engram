@@ -5,7 +5,7 @@ use std::{
 };
 
 use engram_core::archive_file::{
-    AccountKey, ArchiveReader, OpenError, OpenKey, OpenedArchive, Protection, StreamObject,
+    ArchiveReader, OpenError, OpenKey, OpenedArchive, Protection, StreamObject,
 };
 use engram_store::archives::ArchiveRestoreLink;
 use zeroize::Zeroizing;
@@ -18,10 +18,10 @@ use super::{
 use crate::{
     archive::{
         cleanup::Paths,
-        cloud_backup_account,
+        cloud_backup_account, open_with_current_keys, open_with_earlier_keys,
         tickets::{self, Purpose, Refusal, TicketKey},
     },
-    keystore::Keystore,
+    keystore::{earlier_keys::EarlierKeys, Keystore, KeystoreError, KeystoreFile},
     session_door::invalid_field,
 };
 use engram_core::wire_hex;
@@ -126,7 +126,8 @@ fn admit(
         io::ErrorKind::NotFound => Refused::from(Refusal::NotFound).0,
         _ => unavailable(),
     })?;
-    let reader = ArchiveReader::read_header(file, Some(archive_id)).map_err(opened_error)?;
+    let copy = file.try_clone().map_err(|_| unavailable())?;
+    let reader = ArchiveReader::read_header(copy, Some(archive_id)).map_err(opened_error)?;
 
     let admit_opened = |mut opened: OpenedArchive<File>| {
         let largest_stream = opened
@@ -152,17 +153,33 @@ fn admit(
     };
     let (job, link) = match reader.header().protection {
         Protection::AccountKeys { account_id, .. } => {
-            let local_account = cloud_backup_account(state)
-                .map_err(|_| unavailable())?
-                .ok_or_else(|| Refused::from(Refusal::ProtectionUnavailable).0)?;
-            if ticket.is_some() {
+            let local_account = cloud_backup_account(state).map_err(|_| unavailable())?;
+            if local_account.is_some() && ticket.is_some() {
                 return Err(invalid_field("archive.ticket"));
             }
-            if local_account != account_id {
-                return Err(opened_error(OpenError::Account));
-            }
-            let enrollment = state.enrollment_checked().map_err(|_| unavailable())?;
-            admit_opened(open_account(reader, enrollment.as_ref()).map_err(opened_error)?)?
+            let opened = match local_account {
+                None => Err(OpenError::ProtectionUnavailable),
+                Some(account) if account != account_id => Err(OpenError::Account),
+                Some(_) => {
+                    let enrollment = state.enrollment_checked().map_err(|_| unavailable())?;
+                    open_with_current_keys(reader, enrollment.as_ref())
+                }
+            };
+            let opened = match opened {
+                Ok(opened) => opened,
+                Err(refused) => {
+                    let keystore = state.keystore.as_ref().ok_or_else(unavailable)?;
+                    let earlier = keystore.earlier_keys().map_err(|_| unavailable())?;
+                    let opened = open_with_earlier_keys(&file, archive_id, &earlier)
+                        .map_err(|_| unavailable())?
+                        .ok_or_else(|| opened_error(refused))?;
+                    if ticket.is_some() {
+                        return Err(invalid_field("archive.ticket"));
+                    }
+                    opened
+                }
+            };
+            admit_opened(opened)?
         }
         Protection::Password(_) => {
             let fingerprint = fingerprint.ok_or_else(|| Refused::from(Refusal::Unknown).0)?;
@@ -211,34 +228,59 @@ fn reply(state: &EngramState, job: &HubTakeover, link: &ArchiveRestoreLink) -> D
     Ok(reply)
 }
 
-fn open_account<R: Read + Seek>(
-    reader: ArchiveReader<R>,
-    enrollment: Option<&Keystore>,
-) -> std::result::Result<OpenedArchive<R>, OpenError> {
-    let Protection::AccountKeys { account_id, epoch } = reader.header().protection else {
-        return Err(OpenError::Damaged);
-    };
-    let enrollment = enrollment
-        .filter(|keys| keys.is_cloud_enrollment())
-        .ok_or(OpenError::ProtectionUnavailable)?;
-    let key = enrollment
-        .bmk_ref_for_epoch(epoch)
-        .map(|master_key| AccountKey {
-            account_id: enrollment.account_id,
-            epoch,
-            master_key,
-        })
-        .filter(|key| key.account_id == account_id);
-    reader.open(OpenKey::AccountKeys(key))
-}
-
 /// Not a stream: the place in a restore's delays for the account's keys, which
 /// every stream needs.
 const KEYS: usize = usize::MAX;
 
+/// The backup keys that can open an archive: the ones of the setup here, and
+/// those of earlier setups if these don't.
+type AccountKeys = (Option<Keystore>, Vec<EarlierKeys>);
+
 enum Credentials {
-    Account(Option<Box<Keystore>>),
+    Account(Box<AccountKeys>),
     Password(Arc<TicketKey>),
+}
+
+fn account_keys(
+    keystore: &KeystoreFile,
+    path: &Path,
+    archive_id: Id,
+) -> std::result::Result<AccountKeys, KeystoreError> {
+    let current = keystore.load()?;
+    if current.is_none() {
+        // The setup here is just being replaced, and its keys are on the way to
+        // their new place.
+        keystore.require_no_replacement().map_err(|_| {
+            KeystoreError::KeysUnavailable("a new setup is taking the place of the old one".into())
+        })?;
+    }
+    let opens = File::open(path)
+        .ok()
+        .and_then(|file| ArchiveReader::read_header(file, Some(archive_id)).ok())
+        .is_some_and(|reader| open_with_current_keys(reader, current.as_ref()).is_ok());
+    let earlier = if opens {
+        Vec::new()
+    } else {
+        keystore.earlier_keys()?
+    };
+    Ok((current, earlier))
+}
+
+fn open_account(
+    file: &File,
+    archive_id: Id,
+    (current, earlier): &AccountKeys,
+) -> std::result::Result<OpenedArchive<File>, Stop> {
+    if !earlier.is_empty() {
+        return open_with_earlier_keys(file, archive_id, earlier)
+            .map_err(|error| Stop::defer("archive file", error))?
+            .ok_or_else(|| Stop::code("verify_failed"));
+    }
+    let copy = file
+        .try_clone()
+        .map_err(|error| Stop::defer("archive file", error))?;
+    let reader = ArchiveReader::read_header(copy, Some(archive_id)).map_err(verify_failed)?;
+    open_with_current_keys(reader, current.as_ref()).map_err(verify_failed)
 }
 
 fn verify_failed<T>(_: T) -> Stop {
@@ -339,13 +381,17 @@ pub(super) async fn import(
                 return Ok(());
             }
             let loading = keystore.clone();
-            match tokio::task::spawn_blocking(move || loading.load())
-                .await
-                .map_err(|error| Stop::defer("archive key task", error))?
+            let archive_id = link.archive_id;
+            match tokio::task::spawn_blocking(move || {
+                let path = Paths::new(&loading.data_dir(), archive_id).published;
+                account_keys(&loading, &path, archive_id)
+            })
+            .await
+            .map_err(|error| Stop::defer("archive key task", error))?
             {
                 Ok(keys) => {
                     retries.lock().unwrap().progress(job.id, KEYS);
-                    Credentials::Account(keys.map(Box::new))
+                    Credentials::Account(Box::new(keys))
                 }
                 Err(error) if crate::state::keys_can_load_later(&error) => {
                     let (_, detail) = crate::enrollment_load_failure(error);
@@ -366,14 +412,18 @@ pub(super) async fn import(
     let path = Paths::new(&keystore.data_dir(), ids.frame_id).published;
     let manifest_sha256 = job.request.manifest_sha256;
     let (file, layout, key, items) = tokio::task::spawn_blocking(move || {
-        let mut file = File::open(path).map_err(verify_failed)?;
-        let reader =
-            ArchiveReader::read_header(&mut file, Some(ids.frame_id)).map_err(verify_failed)?;
+        let file = File::open(path).map_err(verify_failed)?;
         let mut opened = match &credentials {
-            Credentials::Account(keys) => open_account(reader, keys.as_deref()),
-            Credentials::Password(key) => reader.open(OpenKey::PasswordKey(&key.wrap_key)),
-        }
-        .map_err(verify_failed)?;
+            Credentials::Account(keys) => open_account(&file, ids.frame_id, keys)?,
+            Credentials::Password(key) => {
+                let copy = file
+                    .try_clone()
+                    .map_err(|error| Stop::defer("archive file", error))?;
+                ArchiveReader::read_header(copy, Some(ids.frame_id))
+                    .and_then(|reader| reader.open(OpenKey::PasswordKey(&key.wrap_key)))
+                    .map_err(verify_failed)?
+            }
+        };
         if opened.manifest_sha256() != manifest_sha256 {
             return Err(Stop::code("verify_failed"));
         }

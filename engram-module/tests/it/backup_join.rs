@@ -2,6 +2,7 @@
 //! are scripted providers. Real local daemons attest which paired computer or
 //! app is calling Engram.
 
+mod account_gone;
 mod family;
 mod provider;
 // Uses the stand-in for Agents and Projects, which needs Unix.

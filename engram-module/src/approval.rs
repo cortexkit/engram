@@ -631,7 +631,7 @@ pub(crate) fn purge_effect(state: &EngramState) -> Result<String, Refusal> {
         .map_err(|message| ("unavailable".into(), message))?;
     let files = match enrollment {
         Some(enrollment) => {
-            crate::archive::ops::files_of_account(state, enrollment.state.account_id)?
+            crate::archive::ops::files_of_account(state, Some(enrollment.state.account_id))?
         }
         None => 0,
     };

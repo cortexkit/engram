@@ -63,7 +63,6 @@ fn retire_ended_approvals(
 
 /// What stays when a new enrollment takes the place of the old one.
 struct Replacing {
-    setup_scope: Option<[u8; 16]>,
     shared: bool,
 }
 
@@ -144,7 +143,17 @@ impl EngramStore {
     /// and the named local-session exceptions survive; the prefix is not
     /// widened to cover module data.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
-        self.clear_enrollment(None)
+        self.clear_enrollment(None, None)
+    }
+
+    /// The same clearing for a computer whose account is gone, while it is being
+    /// set up again. Its requests to set up backup stay: they belong to
+    /// `setup_scope` and not to the account, and one of them is running.
+    pub fn clear_for_new_setup(
+        &self,
+        setup_scope: Option<[u8; 16]>,
+    ) -> Result<(), EngramStoreError> {
+        self.clear_enrollment(setup_scope, None)
     }
 
     /// The same clearing for a computer that takes a new place in the account
@@ -164,13 +173,14 @@ impl EngramStore {
         setup_scope: Option<[u8; 16]>,
         shared: bool,
     ) -> Result<(), EngramStoreError> {
-        self.clear_enrollment(Some(Replacing {
-            setup_scope,
-            shared,
-        }))
+        self.clear_enrollment(setup_scope, Some(Replacing { shared }))
     }
 
-    fn clear_enrollment(&self, replacing: Option<Replacing>) -> Result<(), EngramStoreError> {
+    fn clear_enrollment(
+        &self,
+        setup_scope: Option<[u8; 16]>,
+        replacing: Option<Replacing>,
+    ) -> Result<(), EngramStoreError> {
         self.with_session_change(None, |conn| {
             let generation: i64 = conn.query_row(
                 "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
@@ -211,9 +221,10 @@ impl EngramStore {
                     continue;
                 }
                 match (table.as_str(), &replacing) {
-                    ("request_keys", Some(replacing)) => conn.execute(
+                    // Without a scope to keep, this is every row.
+                    ("request_keys", _) => conn.execute(
                         "DELETE FROM request_keys WHERE account_id IS NOT ?1",
-                        params![replacing.setup_scope],
+                        params![setup_scope],
                     )?,
                     ("pending_recovery_confirm", Some(_)) => conn.execute(
                         "DELETE FROM pending_recovery_confirm
@@ -932,6 +943,24 @@ mod replacement_tests {
             drop(store);
             std::fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[test]
+    fn a_new_setup_keeps_its_own_requests_and_nothing_else_of_the_old_one() {
+        let (directory, store) = filled(Some(vec![7]));
+        let own = conversation(&store, 1, false, false);
+        for _ in 0..2 {
+            // A crash repeats the step.
+            store.clear_for_new_setup(Some(SETUP)).unwrap();
+            assert_eq!(requests(&store), [false, true], "the attempt goes on");
+            assert!(store.pending_recovery_confirm().unwrap().is_none());
+            assert_eq!(store.backup_join_consent_cursor().unwrap(), 0);
+            assert_eq!(store.session_wal_watermark(own).unwrap(), 1, "it stays");
+        }
+        store.clear_for_unenroll().unwrap();
+        assert_eq!(requests(&store), [false, false]);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -12,7 +12,10 @@ use crate::{
         ports::{ListedComputer, LiveModules, Modules},
         REQUEST, STATUS,
     },
-    enrollment::key_refresh::HISTORY_MISMATCH,
+    enrollment::{
+        account_gone::{ceremony_pending, ACCOUNT_EXISTS},
+        key_refresh::HISTORY_MISMATCH,
+    },
     EngramState,
 };
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -134,7 +137,12 @@ impl Attempt {
 
     /// Where the page goes back to if the attempt ends for `reason`.
     fn ended(&self, mut setup: Setup, state: &EngramState) -> Setup {
-        if let Some(home) = self.fell_out.filter(|_| setup.state != State::On) {
+        // It has no setup any more if the account turned out to be gone.
+        let has_setup = !matches!(calls::enrollment(state), Ok(calls::Mode::Off));
+        if let Some(home) = self
+            .fell_out
+            .filter(|_| has_setup && setup.state != State::On)
+        {
             // That can have changed meanwhile, for example because another
             // computer removed this one.
             let now = calls::way_back(state);
@@ -310,7 +318,7 @@ fn start_locked(
             "Enrollment changed while backup join was starting",
         ));
     }
-    require_nothing_pending(&scope)?;
+    require_nothing_pending(state, &scope)?;
     let attempt = Attempt {
         key,
         named,
@@ -334,17 +342,9 @@ fn start_locked(
     Ok(calls::reply(state.backup_setup.snapshot()))
 }
 
-pub(super) fn require_nothing_pending(scope: &Scope) -> Result<(), Refusal> {
-    if scope
-        .store
-        .pending_enrollment()
-        .map_err(crate::store_error)?
-        .is_some()
-        || scope
-            .store
-            .pending_recovery_confirm()
-            .map_err(crate::store_error)?
-            .is_some()
+pub(super) fn require_nothing_pending(state: &EngramState, scope: &Scope) -> Result<(), Refusal> {
+    let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
+    if ceremony_pending(&scope.store, gone).map_err(crate::store_error)?
         || scope
             .store
             .pending_backup_join_request(scope.account)
@@ -776,6 +776,13 @@ async fn step(
                 }
             }
         }
+        if let Err((code, _)) = jobs::blocking(state, |state| state.make_room_for_a_join()).await? {
+            return Ok(if code == ACCOUNT_EXISTS {
+                Some(needs_approval("interrupted"))
+            } else {
+                keep_waiting(state, attempt, waiting_on_vault(&code))
+            });
+        }
         let account = attempt
             .account
             .expect("account was obtained before making the request");
@@ -1065,6 +1072,8 @@ pub(super) async fn cancel(state: &Arc<EngramState>, key: Option<&str>) -> Answe
     Ok(calls::reply(setup))
 }
 
+#[cfg(test)]
+mod account_gone_tests;
 #[cfg(test)]
 mod samples;
 #[cfg(test)]

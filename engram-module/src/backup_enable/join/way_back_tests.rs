@@ -10,11 +10,11 @@ use crate::{
 };
 use std::{collections::BTreeMap, future};
 
-const OVERVIEW: &str = "backup.overview";
+pub(super) const OVERVIEW: &str = "backup.overview";
 const DESK: &str = "11111111111111111111111111111111";
 
 /// A computer that is set up for cloud backup, together with another one.
-async fn enrolled() -> (tempfile::TempDir, Route) {
+pub(super) async fn enrolled() -> (tempfile::TempDir, Route) {
     let directory = tempfile::tempdir().unwrap();
     let (_, mut state) = ceremony_test_state_at(directory.path().into());
     state.keystore.as_mut().unwrap().machine =
@@ -58,7 +58,7 @@ fn cloud_says(state: &EngramState, removed: bool) {
         .observe(device.device_pseudonym, removed.then_some(&refusal));
 }
 
-fn other_computers_answer(state: &EngramState) {
+pub(super) fn other_computers_answer(state: &EngramState) {
     let computer = |id: &str, name: &str, state, last_seen_ms| Computer {
         id: id.into(),
         name: name.into(),
@@ -88,7 +88,7 @@ fn note_a_replacement(data: &std::path::Path) {
     .unwrap();
 }
 
-async fn start_join(app: &mut Route, key: &str) -> Value {
+pub(super) async fn start_join(app: &mut Route, key: &str) -> Value {
     // Other unit fixtures may briefly hold the process-wide ceremony lock.
     let frame = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -105,16 +105,16 @@ async fn start_join(app: &mut Route, key: &str) -> Value {
     frame
 }
 
-fn setup_of(frame: &Value) -> &Value {
+pub(super) fn setup_of(frame: &Value) -> &Value {
     &frame["reply"]["result"]["setup"]
 }
 
 /// Recorded replies, each with the moment when it comes.
 #[derive(Default)]
-struct Samples(BTreeMap<&'static str, Value>);
+pub(super) struct Samples(pub(super) BTreeMap<&'static str, Value>);
 
 impl Samples {
-    fn add(&mut self, name: &'static str, when: &str, mut frame: Value) {
+    pub(super) fn add(&mut self, name: &'static str, when: &str, mut frame: Value) {
         frame["when"] = json!(when);
         assert!(self.0.insert(name, frame).is_none(), "{name}");
     }

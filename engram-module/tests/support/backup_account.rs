@@ -27,6 +27,7 @@ pub(crate) struct AccountService {
 struct Calls {
     bound: BTreeMap<String, Value>,
     exchange_count: usize,
+    backup_exists: bool,
 }
 
 impl AccountService {
@@ -73,10 +74,10 @@ impl AccountService {
                     ("GET", route @ (ENABLE | CREDIT))
                         if bearer == Some(&read) && input.is_empty() =>
                     {
-                        let name = if route == ENABLE {
-                            "get_clear"
-                        } else {
-                            "machine_credit"
+                        let name = match route {
+                            CREDIT => "machine_credit",
+                            _ if calls.lock().unwrap().backup_exists => "get_backup_exists_known",
+                            _ => "get_clear",
                         };
                         (
                             200,
@@ -119,6 +120,11 @@ impl AccountService {
             }
         });
         Self { url, state, task }
+    }
+
+    /// From now on, the account has a backup that another computer started.
+    pub(crate) fn has_a_backup(&self) {
+        self.state.lock().unwrap().backup_exists = true;
     }
 
     pub(crate) fn exchanges(&self) -> usize {

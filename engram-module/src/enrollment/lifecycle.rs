@@ -282,6 +282,8 @@ impl EngramState {
             "cloud_required".into(),
             "purge requires the cloud control plane".into(),
         ))?;
+        // A person asks for this, so the cloud answers it, not our memory.
+        let target = target.with_account_gone(false);
         // The sweep and the signed request both run on self-minted device
         // credentials. Deleting this account's objects takes ~250 slices of
         // 1000 keys, far longer than an account JWT's 900s lifetime, and the

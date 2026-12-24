@@ -177,7 +177,7 @@ fn admit(state: &Arc<EngramState>, binding: &RequestKey, key: &str) -> Result<Ad
             current,
         ));
     }
-    join::require_nothing_pending(&scope)?;
+    join::require_nothing_pending(state, &scope)?;
     state
         .backup_setup
         .begin_question(key)

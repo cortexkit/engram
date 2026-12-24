@@ -5,12 +5,23 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::ceremony::{self, CeremonyGuard};
-use super::{crash_point, mutation_guard, CrashPoint, KeystoreError, KeystoreFile, KEYS_ITEM_NAME};
+use super::{
+    crash_point, earlier_keys, mutation_guard, CrashPoint, KeystoreError, KeystoreFile,
+    KEYS_ITEM_NAME,
+};
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ErasureMarker {
     pub(crate) account_id: [u8; 16],
     pub(crate) keyset_id: [u8; 16],
+    /// Whether the keys of earlier setups are erased, too.
+    #[serde(default)]
+    pub(crate) earlier_keys_too: bool,
+    /// The setup makes room for a new one, and nobody asked for its keys to be
+    /// erased. Engram finishes this by itself, not only when unenroll is called
+    /// again.
+    #[serde(default)]
+    pub(crate) for_new_setup: bool,
 }
 
 #[cfg(test)]
@@ -68,11 +79,18 @@ impl CeremonyGuard {
         Ok(Some(marker))
     }
 
+    /// Keep the backup keys of the setup here for the archive files that they
+    /// open.
+    pub(crate) fn keep_earlier_keys(&self, file: &KeystoreFile) -> Result<(), KeystoreError> {
+        file.keep_current_keys()
+    }
+
     pub(crate) fn begin_erasure(
         &self,
         file: &KeystoreFile,
         marker: &ErasureMarker,
     ) -> Result<(), KeystoreError> {
+        crash_point(CrashPoint::EraseBegin)?;
         let _mutation = mutation_guard();
         let body = serde_json::to_vec(marker).expect("erasure marker serializes");
         let temp = file.write_temp(&body)?;
@@ -80,7 +98,8 @@ impl CeremonyGuard {
             fs::hard_link(temp.path(), file.erasure_path())?;
             file.custody.forget();
             file.custody.retry.record(None);
-            file.sync_parent()
+            file.sync_parent()?;
+            crash_point(CrashPoint::EraseMarker)
         })
     }
 
@@ -88,6 +107,9 @@ impl CeremonyGuard {
         // A retry may see a marker whose first directory barrier failed.
         // Confirm it before any deletion, without opening a vault value.
         file.sync_parent()?;
+        let earlier_keys_too = self
+            .erasure_marker(file)?
+            .is_some_and(|marker| marker.earlier_keys_too);
         file.custody.forget();
         file.custody.retry.record(None);
         #[cfg(test)]
@@ -97,7 +119,11 @@ impl CeremonyGuard {
         for (name, point) in [
             (ceremony::ITEM, CrashPoint::EraseCeremony),
             (KEYS_ITEM_NAME, CrashPoint::EraseKeys),
+            (earlier_keys::ITEM, CrashPoint::EraseEarlierKeys),
         ] {
+            if name == earlier_keys::ITEM && !earlier_keys_too {
+                continue;
+            }
             if let Some(item) = items.iter().find(|item| item.name == name) {
                 vault.delete(name, Some(item.version))?;
             }

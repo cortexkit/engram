@@ -37,7 +37,8 @@ impl EngramState {
         // under its own code: reading it as "not enrolled" would skip the
         // device-lease check below, admitting bytes to a session another
         // device may hold, and would mark the session `cloud_unconfigured`.
-        let enrollment = self.enrollment_checked()?;
+        // Without its account, this computer writes as one without a setup.
+        let enrollment = self.enrollment_checked()?.filter(|ks| !ks.cloud_purged);
         let target = self.cloud_target(params);
         let wal_bytes = params.get("walBytes").and_then(serde_json::Value::as_str);
         match (&enrollment, &target) {

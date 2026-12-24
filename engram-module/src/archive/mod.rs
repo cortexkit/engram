@@ -6,7 +6,20 @@ pub(crate) mod tickets;
 #[cfg(test)]
 mod secrets_tests;
 
-use crate::{keystore::PersistedState, state::enrollment_load_failure, EngramState};
+use std::{
+    fs::File,
+    io::{self, Seek},
+};
+
+use engram_core::archive_file::{
+    AccountKey, ArchiveReader, OpenError, OpenKey, OpenedArchive, Protection,
+};
+
+use crate::{
+    keystore::{earlier_keys::EarlierKeys, Keystore, PersistedState},
+    state::enrollment_load_failure,
+    EngramState,
+};
 
 /// The operations that begin, change or remove an archive. They wait until
 /// what an interrupted one left behind is cleaned up. Listing and reading
@@ -57,12 +70,69 @@ pub(crate) fn cloud_backup_account(state: &EngramState) -> Result<Option<[u8; 16
         .map(|enrollment| enrollment.state.account_id))
 }
 
+/// Open an archive file that is protected by the backup account's keys with the
+/// ones of the setup here.
+pub(crate) fn open_with_current_keys(
+    reader: ArchiveReader<File>,
+    current: Option<&Keystore>,
+) -> Result<OpenedArchive<File>, OpenError> {
+    let Protection::AccountKeys { account_id, epoch } = reader.header().protection else {
+        return Err(OpenError::Damaged);
+    };
+    let current = current
+        .filter(|keys| keys.is_cloud_enrollment())
+        .ok_or(OpenError::ProtectionUnavailable)?;
+    let key = current
+        .bmk_ref_for_epoch(epoch)
+        .map(|master_key| AccountKey {
+            account_id: current.account_id,
+            epoch,
+            master_key,
+        })
+        .filter(|key| key.account_id == account_id);
+    reader.open(OpenKey::AccountKeys(key))
+}
+
+/// Open it with the keys of a setup that this computer had before. An account
+/// can have had several, each with keys of its own, and the file doesn't say
+/// which one it belongs to.
+pub(crate) fn open_with_earlier_keys(
+    file: &File,
+    archive_id: [u8; 16],
+    earlier: &[EarlierKeys],
+) -> io::Result<Option<OpenedArchive<File>>> {
+    for keys in earlier {
+        let mut file = file.try_clone()?;
+        file.rewind()?;
+        let Ok(reader) = ArchiveReader::read_header(file, Some(archive_id)) else {
+            return Ok(None);
+        };
+        let Protection::AccountKeys { account_id, epoch } = reader.header().protection else {
+            return Ok(None);
+        };
+        if keys.account_id != account_id {
+            continue;
+        }
+        let key = keys.bmk(epoch).map(|master_key| AccountKey {
+            account_id,
+            epoch,
+            master_key,
+        });
+        if let Ok(opened) = reader.open(OpenKey::AccountKeys(key)) {
+            return Ok(Some(opened));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn archive_seal_account(state: &EngramState) -> Result<Option<[u8; 16]>, String> {
     let Some(keystore) = &state.keystore else {
         return Ok(None);
     };
     let Some(keys) = keystore
-        .load_read_only(seals_with_account_keys)
+        .load_read_only(|enrolled| {
+            seals_with_account_keys(enrolled) && !state.account_is_gone(enrolled)
+        })
         .map_err(|error| enrollment_load_failure(error).1)?
     else {
         return Ok(None);

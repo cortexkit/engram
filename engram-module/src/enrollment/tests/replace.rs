@@ -12,7 +12,7 @@ use crate::*;
 use engram_core::control::{self, RecordBody};
 use engram_core::jwt::b64url_encode;
 
-const CONVERSATION: [u8; 16] = [0x77; 16];
+pub(super) const CONVERSATION: [u8; 16] = [0x77; 16];
 
 const STEPS: [CrashPoint; 5] = [
     CrashPoint::ReplacementKeys,
@@ -26,19 +26,19 @@ fn refusal_of_a_removed_computer() -> CloudError {
     CloudError::Rejected(403, r#"{"code":"device_not_enrolled"}"#.into())
 }
 
-fn locked() -> VaultError {
+pub(super) fn locked() -> VaultError {
     VaultError::Unavailable("injected: vault_locked".into())
 }
 
 /// The request of a computer that wants in, as it goes to another one.
-fn ask(home: &Home) -> Result<String, (String, String)> {
+pub(super) fn ask(home: &Home) -> Result<String, (String, String)> {
     let request = json!({"accountId": hex16(&ACCOUNT)});
     let reply = home.state.enroll_join_request(&request)?;
     Ok(reply["requestBlob"].as_str().unwrap().to_owned())
 }
 
 /// The answer of a computer whose person said yes.
-fn let_in(approver: &Home, request: &str) -> serde_json::Value {
+pub(super) fn let_in(approver: &Home, request: &str) -> serde_json::Value {
     let challenge = approver
         .state
         .enroll_challenge(&json!({"requestBlob": request}))

@@ -459,10 +459,11 @@ fn after_a_purge_a_backup_here_holds_all_its_data() {
     assert_eq!(staged(), 0);
     f.state.refresh_health_cache();
     let (_, _, metrics) = f.state.health_report();
-    assert_eq!(metrics["backupProblem"]["code"], "cloud_purged");
-    assert_eq!(
-        metrics["backupProblem"]["sentence"],
-        "The backups of this account were deleted, so nothing is backed up on this computer."
+    assert_eq!(metrics["backupProblem"]["code"], "account_gone");
+    let sentence = &metrics["backupProblem"]["sentence"];
+    assert!(
+        sentence.as_str().unwrap().contains("Turn on backup"),
+        "it says what to do: {sentence}"
     );
 
     // An operator can still ask for one, and it is complete.

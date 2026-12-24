@@ -327,6 +327,8 @@ async fn run(
         .keystore
         .as_ref()
         .map(crate::keystore::KeystoreFile::subscribe_enrollment_changes);
+    // Whether the backup account still exists decides about `cloudBackup`, too.
+    let mut membership = state.membership.subscribe();
     let mut previous = None;
     loop {
         // Mark before reading: a commit racing the read remains pending even
@@ -335,6 +337,7 @@ async fn run(
         if let Some(enrollment) = &mut enrollment_changes {
             enrollment.borrow_and_update();
         }
+        membership.borrow_and_update();
         let state = Arc::clone(state);
         let stream = Arc::clone(&stream);
         let current = tokio::task::spawn_blocking(move || snapshot(&state, session, &stream))
@@ -357,6 +360,7 @@ async fn run(
             _ = cancel.cancelled() => return Ok(End::Cancelled),
             _ = writer.closed() => return Ok(End::Closed),
             changed = changes.changed() => if changed.is_err() { return Ok(End::Closed); },
+            _ = membership.changed() => {},
             () = async {
                 if let Some(enrollment) = &mut enrollment_changes {
                     let _ = enrollment.changed().await;

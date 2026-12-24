@@ -226,6 +226,9 @@ impl EngramState {
         if matches!(self.reporting_enrollment(false), Ok(None)) {
             return Ok((None, self.overview_without_enrollment(recovery_problem)));
         }
+        if self.setup_of_a_gone_account().is_some() {
+            return Ok((None, self.overview_of_a_gone_account(recovery_problem)));
+        }
         let ks = match (self.enrollment_checked(), &recovery_problem) {
             (Ok(Some(ks)), _) => ks,
             (_, Some(problem)) => {
@@ -311,6 +314,22 @@ impl EngramState {
             }
         }
         Ok((Some(ks.account_id), reply))
+    }
+
+    /// The account is gone, and with it everything that the page says about the
+    /// backups. What remains is how to start again, as on a computer without a
+    /// setup.
+    fn overview_of_a_gone_account(&self, recovery_problem: Option<Value>) -> Value {
+        let problem = recovery_problem.unwrap_or_else(
+            || json!({"code": super::ACCOUNT_GONE_CODE, "sentence": super::ACCOUNT_GONE_SENTENCE}),
+        );
+        let mut reply = OverviewInputs {
+            health_problem: Some(problem),
+            ..OverviewInputs::default()
+        }
+        .render();
+        reply["setup"] = json!(crate::backup_enable::overview_setup(self));
+        reply
     }
 
     fn overview_without_enrollment(&self, recovery_problem: Option<Value>) -> Value {

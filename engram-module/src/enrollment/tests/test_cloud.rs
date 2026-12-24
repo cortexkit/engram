@@ -41,6 +41,9 @@ pub(crate) struct CloudState {
     /// as the Worker does: a sign-in at an old head is stale, and a key that the
     /// history no longer lists is refused.
     pub judge_by_key: bool,
+    /// Answer everything with this status and body, as for an account that
+    /// doesn't exist.
+    pub answer_all: Option<(u16, &'static str)>,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
@@ -86,6 +89,7 @@ impl TestCloud {
             setup_permit: None,
             setup_drop_genesis_reply: false,
             judge_by_key: false,
+            answer_all: None,
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -144,6 +148,20 @@ fn serve(
 ) {
     let (method, path, body, headers) = mock_read_request_with_headers(stream);
     state.requests.push((method.clone(), path.clone()));
+    if let Some((status, body)) = state.answer_all {
+        let now = state
+            .setup_permit
+            .as_ref()
+            .map_or(1_797_930_000_000, |permit| permit.now_ms);
+        write!(
+            stream,
+            "HTTP/1.1 {status} Refused\r\nDate: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            http_date(now),
+            body.len()
+        )
+        .unwrap();
+        return;
+    }
     let family = path.rsplit('/').next().unwrap();
     let mut joiner = joiner;
     if state.judge_by_key && matches!(family, "sync-challenge" | "sync" | "auth") {
@@ -228,9 +246,7 @@ fn serve(
                     joiner.is_some_and(|device| roster.devices.contains_key(&device))
                 });
             if !enrolled {
-                let date = chrono::DateTime::from_timestamp_millis(permit.now_ms as i64)
-                    .unwrap()
-                    .format("%a, %d %b %Y %H:%M:%S GMT");
+                let date = http_date(permit.now_ms);
                 let body = br#"{"code":"device_not_enrolled"}"#;
                 write!(stream, "HTTP/1.1 403 Forbidden\r\nDate: {date}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                 stream.write_all(body).unwrap();
@@ -496,6 +512,13 @@ pub(crate) struct SetupPermit {
     pub genesis_hash: [u8; 32],
     pub now_ms: u64,
     pub expiry_ms: u64,
+}
+
+fn http_date(ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms as i64)
+        .unwrap()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
 }
 
 fn reject(stream: &mut TcpStream, status: u16, code: &str) {

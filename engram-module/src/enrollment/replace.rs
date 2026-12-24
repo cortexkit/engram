@@ -38,7 +38,14 @@ pub(crate) struct Replacement {
     /// restart clears them again, which does no harm.
     records_cleared: AtomicBool,
     /// A replacement stopped halfway, for example because the vault was locked.
+    /// So can setting an old setup aside.
     unfinished: tokio::sync::Notify,
+}
+
+impl Replacement {
+    pub(super) fn wake(&self) {
+        self.unfinished.notify_one();
+    }
 }
 
 /// The enrollment that a new one may replace.
@@ -148,7 +155,9 @@ impl EngramState {
     pub(crate) fn fell_out(&self) -> Option<FellOut> {
         let kf = self.keystore.as_ref()?;
         let state = kf.reporting_enrollment(false).ok()??.state;
-        if state.cloud_purged || !(state.cloud_account || state.cloud_quota_bytes.is_some()) {
+        if self.account_is_gone(&state)
+            || !(state.cloud_account || state.cloud_quota_bytes.is_some())
+        {
             return None;
         }
         if self.membership.is_removed(state.device_pseudonym) {
@@ -200,7 +209,7 @@ impl EngramState {
     ) -> Result<(), Refusal> {
         let replaced = self.replace_enrollment_inner(guard, ceremonies, ks);
         if replaced.is_err() {
-            self.replacement.unfinished.notify_one();
+            self.replacement.wake();
         }
         replaced
     }
@@ -371,7 +380,9 @@ impl EngramState {
         Ok(())
     }
 
-    fn store_and_keystore(&self) -> Result<(&engram_store::EngramStore, &KeystoreFile), Refusal> {
+    pub(super) fn store_and_keystore(
+        &self,
+    ) -> Result<(&engram_store::EngramStore, &KeystoreFile), Refusal> {
         self.store
             .as_ref()
             .zip(self.keystore.as_ref())
@@ -380,11 +391,15 @@ impl EngramState {
 }
 
 /// Finish every replacement that was interrupted, as soon as the vault allows
-/// it.
+/// it, and every old setup that was being set aside.
 pub(crate) async fn resume(state: std::sync::Arc<EngramState>) {
     loop {
         let task = std::sync::Arc::clone(&state);
-        let resumed = tokio::task::spawn_blocking(move || task.resume_replacement()).await;
+        let resumed = tokio::task::spawn_blocking(move || {
+            task.finish_setting_aside()?;
+            task.resume_replacement()
+        })
+        .await;
         match resumed {
             Ok(Ok(_)) => {
                 state.replacement.unfinished.notified().await;
@@ -396,8 +411,8 @@ pub(crate) async fn resume(state: std::sync::Arc<EngramState>) {
                     tracing::warn!(
                         code = %code,
                         detail = %detail,
-                        "could not finish giving this computer its new place in the backup; \
-                        trying again"
+                        "could not finish replacing this computer's old backup setup; trying \
+                        again"
                     );
                 }
             }

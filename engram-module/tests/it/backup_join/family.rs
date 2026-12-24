@@ -203,7 +203,7 @@ impl Computer {
     }
 
     /// The person signs in to this account.
-    fn sign_in(&self, account: [u8; 16]) {
+    pub fn sign_in(&self, account: [u8; 16]) {
         let mut vault = self.daemon.vault.state();
         vault.backup_tokens.as_mut().unwrap().account = engram_core::ulid::encode(account);
     }
@@ -228,6 +228,12 @@ impl Computer {
         self.corr += 1;
         cloud_v2::rpc(&mut self.direct.0, self.direct.1, self.corr, method, params).await["result"]
             .take()
+    }
+
+    /// The reply or the refusal.
+    pub async fn try_call(&mut self, method: &str, params: Value) -> (FrameType, Value) {
+        self.corr += 1;
+        call(&mut self.direct.0, self.direct.1, self.corr, method, params).await
     }
 
     pub async fn refused(&mut self, method: &str, params: Value) -> Value {
@@ -297,7 +303,7 @@ pub(super) fn hex(bytes: &[u8]) -> String {
 }
 
 /// Start the three computers. Only the first has backup on.
-async fn start(url: &str, jwt: &str) -> [Computer; 3] {
+pub(super) async fn start(url: &str, jwt: &str) -> [Computer; 3] {
     let mut daemons = Vec::new();
     let mut all = Vec::new();
     for (id, name) in [(A, "Desk"), (B, "Laptop"), (C, "Mini")] {

@@ -11,9 +11,10 @@ pub(crate) struct UnenrollPlan {
     /// Generations staged on this computer and not yet uploaded, which
     /// unenrolling deletes with the rest of the staging folder.
     staged_unpublished: u64,
-    /// Archive files on this computer that open only with the keys of the
-    /// purged account, which unenrolling erases. Zero while the account lives:
-    /// its other computers can open them.
+    /// Archive files on this computer that are protected by an account's keys.
+    /// Unenrolling erases those of the account that is gone and of all earlier
+    /// setups. Zero while the account lives: its other computers can open them,
+    /// and the keys of earlier setups stay.
     lost_archives: u64,
 }
 
@@ -81,6 +82,8 @@ impl UnenrollPlan {
         ErasureMarker {
             account_id: self.account_id,
             keyset_id: self.keyset_id,
+            earlier_keys_too: !self.account_stays_live,
+            for_new_setup: false,
         }
     }
 }
@@ -99,7 +102,11 @@ impl EngramState {
         let still_live = || {
             ("account_still_live".into(), "This computer is still enrolled, or its removal has not been verified. If another computer removed it, retry with a fresh account sign-in.".into())
         };
-        if !enrollment.cloud_purged {
+        // No sign-in is needed for an account that isn't there any more. Without
+        // an answer, the check below decides and says why it can't.
+        let account_is_gone =
+            enrollment.cloud_purged || self.confirm_account_is_gone().unwrap_or(false);
+        if !account_is_gone {
             // A removed device can no longer mint a worker token (the short-lived
             // device sign-in used for routine cloud calls), because the account
             // no longer lists its key. The person's account sign-in can still read
@@ -152,8 +159,9 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no managed storage".into()))?
             .unpublished_count()
             .map_err(store_error)?;
-        let lost_archives = if enrollment.cloud_purged {
-            crate::archive::ops::files_of_account(self, enrollment.account_id)?
+        let lost_archives = if account_is_gone {
+            // With the keys of all setups erased, no such file opens here.
+            crate::archive::ops::files_of_account(self, None)?
         } else {
             0
         };
@@ -161,7 +169,7 @@ impl EngramState {
             account_id: enrollment.account_id,
             keyset_id: enrollment.keyset_id,
             device: Some(enrollment.device_pseudonym),
-            account_stays_live: !enrollment.cloud_purged,
+            account_stays_live: !account_is_gone,
             staged_unpublished,
             lost_archives,
         })
@@ -197,6 +205,8 @@ mod tests {
         let marker = ErasureMarker {
             account_id: [1; 16],
             keyset_id: [2; 16],
+            earlier_keys_too: true,
+            for_new_setup: false,
         };
         let mut plans = vec![UnenrollPlan::resuming(&marker)];
         for account_stays_live in [true, false] {

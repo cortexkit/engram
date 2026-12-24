@@ -224,6 +224,7 @@ pub struct CloudTarget {
     usage_observer: Option<crate::backup_app::UsageObserver>,
     sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
     membership: crate::enrollment::membership::Membership,
+    account_gone: bool,
     #[cfg(test)]
     object_read_metrics: Option<std::sync::Arc<object_read_metrics::ObjectReadMetrics>>,
 }
@@ -243,6 +244,7 @@ impl CloudTarget {
             usage_observer: None,
             sync_cleanup: None,
             membership: Default::default(),
+            account_gone: false,
             #[cfg(test)]
             object_read_metrics: None,
         }
@@ -260,6 +262,9 @@ impl CloudTarget {
     /// A transport loss stays `AttemptError::Transport`, so the request that
     /// asked for the bearer retries it inside its own bound.
     fn bearer(&self) -> Result<String, AttemptError> {
+        if let Some(refusal) = self.known_refusal() {
+            return Err(refusal.into());
+        }
         let now = now_ms() / 1_000;
         let creds = self.mint_creds.lock().expect("mint creds mutex").clone();
         let credentials_match = |state: &TokenState| {
@@ -1571,6 +1576,9 @@ impl Drop for RestorePinRelease {
     }
 }
 
+/// The Worker's answer for an account it doesn't have.
+pub(crate) const ACCOUNT_NOT_FOUND: &str = "account not found";
+
 #[derive(Debug)]
 pub enum CloudError {
     /// The unauthenticated health preflight reported an older cloud plane (or
@@ -1691,8 +1699,17 @@ impl CloudError {
             if typed_refusal_code(body).as_deref() == Some("device_not_enrolled"))
     }
 
+    /// The Worker says that the account of this request was deleted, or that it
+    /// knows no such account. Other answers with the same status, for example
+    /// from a server in between, don't say that.
+    pub fn is_account_gone_refusal(&self) -> bool {
+        self.is_sync_account_missing()
+            || matches!(self, Self::Rejected(403, body)
+                if typed_refusal_code(body).as_deref() == Some("account_deleted"))
+    }
+
     pub fn is_sync_account_missing(&self) -> bool {
-        matches!(self, Self::Rejected(404, body) if body == "account not found")
+        matches!(self, Self::Rejected(404, body) if body == ACCOUNT_NOT_FOUND)
     }
 
     /// The cloud is deleting the account's backups and refuses nearly every
