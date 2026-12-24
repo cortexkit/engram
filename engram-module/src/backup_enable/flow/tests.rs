@@ -101,6 +101,35 @@ async fn restart_after_install_removes_only_the_leftover_setup() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_takes_no_file_for_a_while_only_delays_the_setup() {
+    use std::os::unix::fs::PermissionsExt;
+    let (path, mut state) = crate::test_support::ceremony_test_state();
+    state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
+    let original = journal(&state, Some(1));
+    let file = state.keystore.clone().unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let mut installing = Box::pin(install(&file, &original));
+    let waited = tokio::time::timeout(Duration::from_millis(500), &mut installing).await;
+    mode(0o700);
+    assert!(waited.is_err(), "the setup gave up");
+    let setup = tokio::time::timeout(Duration::from_secs(20), installing)
+        .await
+        .expect("the setup never tried again")
+        .unwrap();
+    assert!(setup.state == State::On);
+    assert_eq!(
+        file.load().unwrap().unwrap().device_seed,
+        original.keys.device_seed
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[tokio::test(start_paused = true)]
 async fn lost_confirmation_route_does_not_open_another_question() {
     let mut questions = 0;

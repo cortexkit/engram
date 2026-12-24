@@ -548,6 +548,7 @@ async fn settle(
 
 async fn install(file: &KeystoreFile, pending: &PendingSetup) -> Result<Setup, ()> {
     let mut backoff = SHORT_RETRY;
+    let mut logged = false;
     loop {
         let file = file.clone();
         let mut keys = pending.keys.duplicate_for_setup();
@@ -566,6 +567,18 @@ async fn install(file: &KeystoreFile, pending: &PendingSetup) -> Result<Setup, (
         match installed {
             Ok(true) => return Ok(Setup::new(State::On)),
             Ok(false) => return Err(()),
+            // The cloud holds the account by now, so the setup has to end with
+            // the keys installed. A full disk can be cleared while it waits;
+            // only a real conflict needs a person.
+            Err(KeystoreError::Io(error)) => {
+                if !std::mem::replace(&mut logged, true) {
+                    tracing::warn!(
+                        error = %error,
+                        "could not save the new backup keys on this computer; trying again"
+                    );
+                }
+                wait_longer(&mut backoff).await;
+            }
             Err(error) => retry_vault(error, &mut backoff).await?,
         }
     }
@@ -691,9 +704,13 @@ async fn retry_vault(error: KeystoreError, backoff: &mut Duration) -> Result<(),
     if !matches!(error, KeystoreError::KeysUnavailable(_)) {
         return Err(());
     }
+    wait_longer(backoff).await;
+    Ok(())
+}
+
+async fn wait_longer(backoff: &mut Duration) {
     tokio::time::sleep(*backoff).await;
     *backoff = (*backoff * 2).min(Duration::from_secs(60));
-    Ok(())
 }
 
 pub(super) fn block(state: &EngramState) -> Setup {
