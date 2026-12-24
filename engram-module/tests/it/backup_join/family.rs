@@ -663,3 +663,45 @@ fn a_project_backup_replaces_a_waiting_backup_with_old_keys_on_the_real_local_wo
         assert!(shown["paused"].is_object(), "still paused: {shown}");
     });
 }
+
+/// A new place in the backup is still the same computer: the person's pause
+/// holds, and the files that a restore replaced are still deleted in a week.
+#[test]
+fn a_computer_that_gets_back_in_keeps_its_pause_and_expiring_copies_on_the_real_local_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    with_family(|[mut a, mut b, _c], _| async move {
+        join(&mut b, &mut a, "laptop").await;
+        let second = b.write_and_back_up("Laptop, second").await;
+        let restore = json!({
+            "device": hex(&b.pseudonym()), "generation": second["generation"], "confirm": true,
+            "targetRoot": b.daemon.temp_dir.join("documents"), "overwrite": true,
+        });
+        b.call("restore.run", restore.clone()).await;
+        for entry in std::fs::read_dir(b.daemon.temp_dir.join("documents")).unwrap() {
+            std::fs::write(entry.unwrap().path(), "my own edits").unwrap();
+        }
+        b.call("restore.run", restore).await;
+        b.call("backup.pause", json!({"requestKey":"holiday"}))
+            .await;
+        let kept = b.call("backup.status", json!({})).await["preRestoreCopies"].take();
+        assert!(kept[0]["expiresUnix"].is_u64(), "{kept}");
+
+        remove(&mut a, &mut b).await;
+        b.overview_until(|view| view["setup"]["computers"][0]["state"] == "ready")
+            .await;
+        a.cards.lock().unwrap().asker = Some((b.id.into(), b.name.into()));
+        let press = json!({"requestKey":"back", "computer":A});
+        b.app("engram.backup_join", press).await;
+        b.overview_until(|view| view["setup"]["state"] == "waiting_for_person")
+            .await;
+        a.cards.lock().unwrap().answer("allow");
+        let shown = b
+            .overview_until(|view| view["setup"]["state"] == "on" && view["state"] == "paused")
+            .await;
+        assert!(shown["paused"].is_object(), "{shown}");
+        let status = b.call("backup.status", json!({})).await;
+        assert_eq!(status["preRestoreCopies"], kept);
+    });
+}

@@ -13006,6 +13006,8 @@ mod tests {
                     if hub_cuts::is_kept_local_session_table(&table)
                         || table == UNENROLL_FLOORED_TABLE
                         || project_files::LOCAL_TABLES.contains(&table.as_str())
+                        // `finished_restores_outlive_the_enrollment`
+                        || matches!(table.as_str(), "restore_journal" | "restore_run_details")
                     {
                         continue;
                     }
@@ -13036,6 +13038,63 @@ mod tests {
             })
             .unwrap();
         assert_eq!(allocator, 0);
+    }
+
+    /// The copy of the files that a restore replaced is deleted by its rows, so
+    /// they stay until then. A pause belongs to the account.
+    #[test]
+    fn finished_restores_outlive_the_enrollment() {
+        for replacing in [false, true] {
+            let (_dir, s) = store();
+            let account = [6; 16];
+            s.inner
+                .with_conn_fenced(|conn| {
+                    for (id, states) in [
+                        (1u8, ["committed", "committed"]),
+                        (2, ["rolled_back", "committed"]),
+                        (3, ["committed", "installing"]),
+                    ] {
+                        for (entry, state) in states.iter().enumerate() {
+                            conn.execute(
+                                "INSERT INTO restore_journal VALUES(?1,?2,?3,NULL,1)",
+                                params![[id; 16], entry.to_string(), state],
+                            )?;
+                        }
+                        conn.execute(
+                            "INSERT INTO restore_run_details VALUES(?1,X'00',1)",
+                            params![[id; 16]],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            s.with_backup_app_write(account, |write| {
+                write.put_pause(BackupPause {
+                    started_at_ms: 1,
+                    until_at_ms: None,
+                })
+            })
+            .unwrap();
+            if replacing {
+                s.clear_for_replacement(None, false).unwrap();
+            } else {
+                s.clear_for_unenroll().unwrap();
+            }
+            let ids = |table: &str| -> Vec<u8> {
+                s.inner
+                    .with_conn(|conn| {
+                        conn.prepare(&format!(
+                            "SELECT DISTINCT restore_id FROM {table} ORDER BY restore_id"
+                        ))?
+                        .query_map([], |row| Ok(row.get::<_, Vec<u8>>(0)?[0]))?
+                        .collect()
+                    })
+                    .unwrap()
+            };
+            assert_eq!(ids("restore_journal"), [1, 2]);
+            assert_eq!(ids("restore_run_details"), [1, 2]);
+            assert_eq!(s.backup_pause(account, 2).unwrap().is_some(), replacing);
+        }
     }
 
     #[test]

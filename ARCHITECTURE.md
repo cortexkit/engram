@@ -859,7 +859,10 @@ route and no implemented server reconstruction from R2 mirrors. See
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys
   and enrollment refuses `keys_not_erased`. Repeating unenroll under the
-  lifecycle lock finishes erasure without loading or recreating keys.
+  lifecycle lock finishes erasure without loading or recreating keys. The rows
+  of finished restores stay, so that the copies of the files they replaced
+  still expire. A computer that takes a new place in the same account also
+  keeps its pause.
 
 ## Metering
 

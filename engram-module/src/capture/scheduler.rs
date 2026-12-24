@@ -903,12 +903,13 @@ pub(crate) async fn scheduler_loop_with_params(
                 // that has become unreadable reaches the health line instead
                 // of freezing the last snapshot that still said enrolled.
                 state.refresh_health_cache();
+                // This sweep is independent of taking backups. In particular,
+                // pausing or leaving the account must not change the restore
+                // journal retention policy.
+                state.sweep_restore_retention(unix_now_secs()).log();
                 // `enrollment()` logs an unreadable keystore; the refresh
                 // above has already put it on the health line.
                 let (store, ks) = state.store.as_ref().zip(state.enrollment())?;
-                // This sweep is independent of taking backups. In particular,
-                // pausing must not change the restore journal retention policy.
-                state.sweep_restore_retention(unix_now_secs()).log();
                 if ks.cloud_purged {
                     // The person deleted the account's backups. There is no
                     // cloud to upload to, to drain to or to check.

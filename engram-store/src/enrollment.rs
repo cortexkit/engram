@@ -131,6 +131,8 @@ impl EngramStore {
     /// Forget every row that belongs to the account this device was enrolled
     /// to, keeping only what belongs to the DEVICE or to the store itself.
     ///
+    /// Restores that are finished stay: they name files on this computer.
+    ///
     /// The table list is derived from `sqlite_master` rather than written out
     /// here. A hand-written list is checked against nothing: migration 36
     /// dropped six tables and left their names in this function, so unenroll
@@ -146,10 +148,11 @@ impl EngramStore {
     }
 
     /// The same clearing for a computer that takes a new place in the account
-    /// it belonged to, before its new enrollment is installed. Two things stay,
+    /// it belonged to, before its new enrollment is installed. Two things stay
     /// because they are about the replacement itself: the requests to set up
     /// backup, which belong to `setup_scope` and not to the account, and the
-    /// signed records of a recovery that still has a step to go.
+    /// signed records of a recovery that still has a step to go. The pause stays
+    /// because the person asked for it, and nobody has ended it.
     ///
     /// The conversations go on under the new enrollment. This computer asks for
     /// them by itself, except for those that another computer has taken over.
@@ -215,6 +218,21 @@ impl EngramStore {
                     ("pending_recovery_confirm", Some(_)) => conn.execute(
                         "DELETE FROM pending_recovery_confirm
                          WHERE reset_record IS NULL AND rekey_record IS NULL",
+                        [],
+                    )?,
+                    ("backup_pause", Some(_)) => 0,
+                    // A finished restore keeps the files it replaced for a week.
+                    // Without its rows, nothing would ever delete that copy.
+                    ("restore_journal", _) => conn.execute(
+                        "DELETE FROM restore_journal WHERE restore_id IN (
+                             SELECT restore_id FROM restore_journal
+                             WHERE state NOT IN ('committed','rolled_back'))",
+                        [],
+                    )?,
+                    // In the order of names, this comes after `restore_journal`.
+                    ("restore_run_details", _) => conn.execute(
+                        "DELETE FROM restore_run_details
+                         WHERE restore_id NOT IN (SELECT restore_id FROM restore_journal)",
                         [],
                     )?,
                     _ => conn.execute(&format!("DELETE FROM \"{table}\""), [])?,
