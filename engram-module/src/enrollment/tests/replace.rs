@@ -212,6 +212,44 @@ fn a_history_that_does_not_continue_its_own_leaves_a_removed_computer_as_it_was(
     before.assert_unchanged(&home.b, "another history");
 }
 
+/// The history in the other computer's answer shows the removal. The cloud's
+/// history is longer by now, and in it the old key is back on the list.
+#[test]
+fn a_history_that_lists_the_old_key_again_leaves_a_removed_computer_as_it_was() {
+    let _slot = kdf();
+    let home = b_was_removed();
+    let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+    let old_key_again = RecordBody::RosterAdd {
+        new_pubkey: home.b.signer().verifying_key().to_bytes(),
+        device_pseudonym: [0x44; 16],
+        ts: 3,
+    };
+    home.append(&home.a.signer(), old_key_again);
+    let before = Before::of(&home.b);
+    let refused = home.b.state.enroll_join_complete(&blobs).unwrap_err();
+    assert_eq!(refused.0, HISTORY_MISMATCH);
+    before.assert_unchanged(&home.b, "the old key is back on the list");
+}
+
+#[test]
+fn a_vault_that_did_not_keep_the_new_keys_replaces_nothing() {
+    let _slot = kdf();
+    let home = b_was_removed();
+    let (old, before) = (home.b.load(), Before::of(&home.b));
+    let blobs = let_in(&home.a, &ask(&home.b).unwrap());
+    let vault = home.b.file().test_vault();
+    vault.state().loses_puts_of = Some("keys");
+    home.b.state.enroll_join_complete(&blobs).unwrap_err();
+    home.b.state.resume_replacement().unwrap_err();
+    assert_eq!(home.b.state_file(), before.state_file);
+    assert_eq!(vault.item("keys"), before.keys);
+    assert!(home.b.file().replacement_pending().unwrap());
+
+    vault.state().loses_puts_of = None;
+    assert!(home.b.state.resume_replacement().unwrap());
+    assert_new_place(&home, &old, &before.state_file, "the vault keeps them now");
+}
+
 #[test]
 fn the_old_key_must_be_off_the_list_under_any_name() {
     let _slot = kdf();

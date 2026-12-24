@@ -33,6 +33,8 @@ pub(crate) struct MemoryState {
     /// Failures for the next matching operations, in order. Each entry names
     /// the operation (`list`, `get`, `put` or `delete`) it applies to.
     pub(crate) fail_next: VecDeque<(&'static str, VaultError)>,
+    /// A put of this item is confirmed, but the item stays as it was.
+    pub(crate) loses_puts_of: Option<&'static str>,
     /// Every operation served, in order, with the expected version it carried.
     pub(crate) calls: Vec<(&'static str, Option<u64>)>,
 }
@@ -129,6 +131,9 @@ impl VaultSession for MemorySession {
             return Err(VaultError::VersionConflict);
         }
         let version = current.map_or(1, |version| version + 1);
+        if state.loses_puts_of == Some(name) {
+            return Ok(version);
+        }
         state
             .items
             .insert(name.to_owned(), (version, value.to_vec()));

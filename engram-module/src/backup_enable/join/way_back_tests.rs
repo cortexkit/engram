@@ -364,6 +364,57 @@ async fn backup_join_that_ends_without_success_goes_back_to_where_it_came_from()
     assert_eq!(setup_of(&overview), &expected);
 }
 
+/// Take one step of an attempt that is recorded, as after a restart.
+async fn step_after_restart(state: &Arc<EngramState>, attempt: &mut Attempt) -> Option<Setup> {
+    let scope = calls::ledger(state).unwrap();
+    let mut pending = attempt
+        .binding()
+        .unwrap()
+        .record_pending(&scope, serde_json::to_vec(attempt).unwrap())
+        .unwrap();
+    let token = state
+        .backup_setup
+        .begin_join(&attempt.key, false)
+        .ok()
+        .unwrap();
+    let mut poll = Poll {
+        state,
+        token: &token,
+        admission: Some(state.backup_setup.admission.lock().await),
+    };
+    let modules = LiveModules::new(state);
+    step(&mut poll, &modules, &scope, &mut pending, attempt)
+        .await
+        .unwrap()
+}
+
+/// After the other computer said yes, Engram restarts, and no request is noted
+/// any more. The attempt succeeded only if this computer's enrollment is a new
+/// one, not the one it had before.
+#[tokio::test]
+async fn backup_join_is_not_done_while_the_old_enrollment_is_still_here() {
+    for replaced in [false, true] {
+        let (_directory, app) = enrolled().await;
+        let here = calls::enrolled_id(&app.state);
+        let before = Some("66666666666666666666666666666666".to_owned());
+        let mut attempt = Attempt {
+            account: calls::enrolled_account(&app.state),
+            authorized: true,
+            collecting_keys: true,
+            fell_out: Some(State::Removed),
+            old_id: if replaced { before } else { here },
+            ..super::tests::attempt()
+        };
+        let ended = step_after_restart(&app.state, &mut attempt).await.unwrap();
+        if replaced {
+            assert!(ended.state == State::On);
+        } else {
+            assert_eq!(ended.reason, Some("internal"));
+            assert!(attempt.ended(ended, &app.state).state == State::Removed);
+        }
+    }
+}
+
 /// While the new keys wait for the vault, the computer has no enrollment. It
 /// must not look like one that never had backup.
 #[tokio::test]

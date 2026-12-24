@@ -10,7 +10,7 @@ fn fixture() -> (tempfile::TempDir, Arc<EngramState>) {
     (dir, Arc::new(state))
 }
 
-fn attempt() -> Attempt {
+pub(super) fn attempt() -> Attempt {
     Attempt {
         key: "attempt".into(),
         named: Some(COMPUTER.into()),
@@ -309,8 +309,10 @@ async fn backup_join_cancels_an_away_computer_during_a_poll_and_can_start_on_ano
         }
     });
     started.await.unwrap();
+    // The read above never ends. The limit leaves room for other tests that hold
+    // the process-wide ceremony lock.
     let cancelled = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(60),
         calls::handle(&state, calls::CANCEL, json!({"requestKey":attempt.key})),
     )
     .await

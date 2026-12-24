@@ -6,6 +6,7 @@
 use super::*;
 use crate::support::{ModuleProcess, TestDaemon};
 use engram_core::enrollment::refresh;
+use std::sync::atomic::AtomicUsize;
 
 const C: &str = "55555555555555555555555555555555";
 pub(super) const ACCOUNT: [u8; 16] = [0x6b; 16];
@@ -29,6 +30,8 @@ pub(super) struct Computer {
     corr: u64,
     pub cards: Arc<Mutex<Cards>>,
     pub peer: Arc<Mutex<Peer>>,
+    /// How many requests to join went out from here.
+    asked: Arc<AtomicUsize>,
     files: std::path::PathBuf,
     _providers: Vec<provider::Provider>,
     projects: tokio::task::JoinHandle<()>,
@@ -114,9 +117,14 @@ impl Computer {
             )
             .await,
         );
+        let asked = Arc::new(AtomicUsize::new(0));
         for (other, _, peer, path) in others {
+            let asked = asked.clone();
             let relay = move |request: Value| {
                 let (path, peer) = (path.clone(), *peer.lock().unwrap());
+                if request["params"].get("requestBlob").is_some() {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                }
                 async move {
                     if peer == Peer::Off {
                         return provider::refuse("fed_peer_away");
@@ -175,10 +183,17 @@ impl Computer {
             corr: 100,
             cards,
             peer,
+            asked,
             files,
             _providers: providers,
             projects,
         }
+    }
+
+    /// The person signs in to this account.
+    fn sign_in(&self, account: [u8; 16]) {
+        let mut vault = self.daemon.vault.state();
+        vault.backup_tokens.as_mut().unwrap().account = engram_core::ulid::encode(account);
     }
 
     pub fn set(&self, peer: Peer) {
@@ -486,6 +501,21 @@ fn a_removed_computer_gets_back_with_the_button_on_the_real_local_worker() {
             b.refused("restore.run", restore).await["code"],
             "not_in_backup"
         );
+
+        // Somebody signed in with another account on Laptop. That account has
+        // nothing to do with these backups, so Desk isn't even asked.
+        b.sign_in([0x6c; 16]);
+        let asked = b.asked.load(Ordering::SeqCst);
+        let press = json!({"requestKey":"other-account", "computer":A});
+        let (ty, _) = b.app("engram.backup_join", press).await;
+        assert_eq!(ty, FrameType::Response);
+        let ended = b
+            .overview_until(|view| view["setup"]["reason"] == "internal")
+            .await;
+        assert_eq!(ended["setup"]["state"], "removed");
+        assert_eq!(b.asked.load(Ordering::SeqCst), asked);
+        assert_eq!(b.keystore(), old_state);
+        b.sign_in(ACCOUNT);
 
         // A no leaves everything as it was.
         a.cards.lock().unwrap().asker = Some((b.id.into(), b.name.into()));
