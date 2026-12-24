@@ -532,6 +532,14 @@ fn pruned_cloud_prefix_can_be_archived_and_restored_real_worker() {
         .enable_all()
         .build()
         .unwrap();
+    // The computer slept: its lease ran out, and since everything is uploaded,
+    // nothing asks for a new one.
+    let mut row = store(&source).get_lease_state(SESSION).unwrap().unwrap();
+    row.state = engram_store::LeaseState::LocalOnly;
+    store(&source).put_lease_state(&row).unwrap();
+    store(&source)
+        .put_lease_loss_cause(SESSION, Some(engram_store::LeaseLossCause::Expired))
+        .unwrap();
     let seal = |id| {
         let mut params = crate::cut_ops::view([0; 16], std::slice::from_ref(&item));
         params["cutId"] = json!(crate::hex16(&id));

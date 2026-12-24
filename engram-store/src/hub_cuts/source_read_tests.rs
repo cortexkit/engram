@@ -183,6 +183,43 @@ fn hub_seal_accepts_a_confirmed_fold_pruned_prefix() {
 }
 
 #[test]
+fn hub_seal_needs_no_live_lease_for_a_pruned_prefix() {
+    for (state, cause, sealed) in [
+        // A computer that slept longer than the lease lasts.
+        ("local_only", Some("expired"), true),
+        // The program was restarted and is taking its lease back.
+        ("acquire_ambiguous", None, true),
+        ("takeover_verify", None, true),
+        // Another computer goes on with the session.
+        ("local_only", Some("foreign_holder"), false),
+        ("acquire_ambiguous", Some("foreign_holder"), false),
+        ("takeover_verify", Some("foreign_holder"), false),
+        // Lost without a known cause, or the history failed its check.
+        ("local_only", None, false),
+        ("parked", None, false),
+    ] {
+        let (dir, store, item) = source("source-read-lease-state");
+        let store = store.enrollment_scope().unwrap();
+        prune_confirmed_prefix(&store);
+        raw_db(&dir)
+            .execute(
+                "UPDATE lease_state SET state=?2,loss_cause=?3 WHERE session_ref=?1",
+                params![SESSION, state, cause],
+            )
+            .unwrap();
+        let outcome = seal_source(&store, &item);
+        if sealed {
+            assert!(
+                matches!(outcome, CutOutcome::Row(_)),
+                "{state} {cause:?}: {outcome:?}"
+            );
+        } else {
+            assert_range_refused(outcome);
+        }
+    }
+}
+
+#[test]
 fn hub_seal_refuses_a_missing_payload_without_enrollment() {
     let (dir, store, item) = source("source-read-missing");
     prune_confirmed_prefix(&store);

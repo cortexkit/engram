@@ -1001,15 +1001,21 @@ fn index_source_range(
     }))
 }
 
-/// A fold watermark proves pruning is safe, but only while this computer
-/// still owns the session in the same cloud enrollment. A locally idle lease
-/// may have released its term without giving up the signed head.
+/// Below this sequence, a payload that is missing here can be read from the
+/// cloud. A fold watermark proves that, but only while no other computer has
+/// gone on with the session in the same cloud enrollment.
+///
+/// It doesn't take a lease: a released, lapsed or not yet confirmed one says
+/// nothing about records that are uploaded already. The reads that follow
+/// check the cloud head's signer and every record against the local index.
 fn owned_fold_floor(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<u64> {
     Ok(conn.query_row(
         "SELECT w.retention_floor FROM writer_fold_watermarks w
          JOIN lease_state l ON l.session_ref=w.session_ref
          WHERE w.session_ref=?1 AND l.classification_term IS NOT NULL
-           AND l.state IN ('active','inactive','uncertain') AND l.loss_cause IS NOT 'foreign_holder'
+           AND (l.state IN ('active','inactive','uncertain','acquire_ambiguous','takeover_verify')
+                OR (l.state='local_only' AND l.loss_cause='expired'))
+           AND l.loss_cause IS NOT 'foreign_holder'
            AND NOT EXISTS (SELECT 1 FROM session_accepted_hub_imports a WHERE a.session_ref=w.session_ref)",
         params![session], |row| get_unsigned(row, 0),
     ).optional()?.unwrap_or(0))

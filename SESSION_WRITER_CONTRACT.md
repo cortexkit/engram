@@ -1071,11 +1071,14 @@ largest indexed `end_offset` of the caller's stream among rows whose sequence
 is at most the `last_seq` of the token this device has confirmed, and `0` when
 no such row or floor row exists; it never infers coverage from pruned payloads
 or another stream. Hub and archive `cut.seal` check the indexed digest when
-available and verify the retained range from local WAL bytes without fetching
-any cloud object. A nonzero end on an unknown stream refuses `cut_item_unknown`;
-an indexed digest that disagrees refuses `cut_digest_mismatch`. If a known
-stream's retained range cannot be proved from the WAL and index, the seal
-refuses `cut_range_not_local` rather than guessing a digest.
+available and that every record of the retained range is indexed and either in
+the WAL or, on a computer with cloud backup, below its confirmed fold's
+retention floor. They need no lease and make no cloud call: the upload or the
+archive writer reads the pruned records from the cloud afterwards and checks
+each one against the index. A nonzero end on an unknown stream refuses
+`cut_item_unknown`; an indexed digest that disagrees refuses
+`cut_digest_mismatch`. A retained range with a record in neither place refuses
+`cut_range_not_local`.
 
 Synthetic floor rows live separately from `session_record_index`, keyed by
 `(session_ref, stream)`, with `{floor, sha_chaining, sha_tail}`. They are written
