@@ -51,6 +51,7 @@ mod shared_connection;
 use shared_connection::SharedConnection;
 mod compaction;
 mod container_removal;
+mod restored_authors;
 pub use compaction::{Compaction, PageUsage};
 pub use container_removal::PendingContainerRemoval;
 mod enrollment;
@@ -1398,6 +1399,7 @@ const MIGRATIONS: &[Migration] = &[
     container_removal::MIGRATION,
     project_files::MACHINE_MIGRATION,
     backup_join::PAIRED_THROUGH_MIGRATION,
+    restored_authors::MIGRATION,
 ];
 
 mod backup_wipe;
@@ -6531,6 +6533,10 @@ impl EngramStore {
             )?;
             conn.execute("DELETE FROM pending_purge WHERE id=1", [])?;
             conn.execute("DELETE FROM backup_wipe_journal", [])?;
+            // A backup wipe keeps these, but here the account ends.
+            for table in [restored_authors::AUTHORS, restored_authors::LOST] {
+                conn.execute(&format!("DELETE FROM {table}"), [])?;
+            }
             hub_cuts::preserve_local_session_state(conn)?;
             hub_cuts::clear_cloud_session_bookkeeping(conn)?;
             Ok(())

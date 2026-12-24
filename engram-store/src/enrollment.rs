@@ -246,6 +246,7 @@ impl EngramStore {
                          WHERE restore_id NOT IN (SELECT restore_id FROM restore_journal)",
                         [],
                     )?,
+                    (restored_authors::AUTHORS | restored_authors::LOST, Some(_)) => 0,
                     _ => conn.execute(&format!("DELETE FROM \"{table}\""), [])?,
                 };
             }

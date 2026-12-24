@@ -760,6 +760,12 @@ in [`engram-store/src/lib.rs`](engram-store/src/lib.rs#L205-L260),
 [`migration 58`](engram-store/src/lib.rs#L1375-L1388) and
 [`wipe_backup_plane_rows`](engram-store/src/lib.rs#L2807-L2948).
 
+Migration 88 adds `restored_module_authors` (whose backup each module's data was
+restored from, written before the first restored file is in place) and
+`lost_computers` (which other computers the account listed when this one
+recovered it). A backup wipe and a new place in the account keep both; unenroll
+and purge clear them.
+
 Migration 60 adds `backup_wipe_journal`, explicitly kept by the backup wipe and
 cleared on unenroll or account purge. Before sending, the management op saves
 the exact signed act. A device without a journal joins a running wipe without

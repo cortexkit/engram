@@ -1,13 +1,13 @@
 use super::{
-    fixed_bytes, get_unsigned, hub_cuts, sql_u64, wipe_backup_plane_rows, wipe_backup_rows,
-    EngramStore, EngramStoreError, Migration,
+    fixed_bytes, get_unsigned, hub_cuts, restored_authors, sql_u64, wipe_backup_plane_rows,
+    wipe_backup_rows, EngramStore, EngramStoreError, Migration,
 };
 use rusqlite::{params, OptionalExtension};
 
 /// Backup wipe leaves enrollment, restore recovery, and verification state
 /// intact. The generation allocator is reset, not removed; the transaction
 /// separately removes the pending-wipe marker once the wipe lands.
-pub(super) const KEPT_TABLES: [&str; 24] = [
+pub(super) const KEPT_TABLES: [&str; 26] = [
     "backup_join_consent_cursor",
     "backup_join_offers",
     "backup_jobs",
@@ -28,6 +28,8 @@ pub(super) const KEPT_TABLES: [&str; 24] = [
     "restore_journal",
     "restore_run_details",
     "restore_unit_runs",
+    restored_authors::AUTHORS,
+    restored_authors::LOST,
     "revoke_journal",
     "rotation_wal",
     "scheduled_verify_runs",

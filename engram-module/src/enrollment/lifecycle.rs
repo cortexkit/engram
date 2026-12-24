@@ -1019,6 +1019,17 @@ impl EngramState {
             // the account is a cloud account even though no quota is known.
             cloud_account: true,
         };
+        // Written before the enrollment is in place, because the next start can
+        // finish the rest of a recovery without coming through here again.
+        if let RecordBody::RecoveryReset { ts, .. } = recovered.reset_record.body {
+            let others = recovered.roster_after.devices.values().copied();
+            store
+                .record_lost_computers(
+                    others.filter(|device| *device != recovered.device_pseudonym),
+                    ts / 1_000,
+                )
+                .map_err(store_error)?;
+        }
         let ks = if let Some(existing) = existing_keystore {
             if existing.account_id != bootstrap.account_id
                 || existing.keyset_id != bootstrap.keyset_id

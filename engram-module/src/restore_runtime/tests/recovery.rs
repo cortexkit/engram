@@ -3456,3 +3456,62 @@ async fn startup_without_pending_restore_runs_leaves_completed_data_untouched() 
     assert_eq!(std::fs::read(live_entry.join("data.bin")).unwrap(), before);
     let _ = std::fs::remove_dir_all(path);
 }
+
+#[test]
+fn a_restore_notes_whose_backup_it_is_before_the_first_file_is_in_place() {
+    struct Hook;
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+        }
+    }
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, _) = restore_safety_fixture(true);
+    let own = state.enrollment().unwrap().device_pseudonym;
+    let authors = || {
+        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        let mut rows = db
+            .prepare("SELECT module_id,author FROM restored_module_authors")
+            .unwrap();
+        let rows = rows
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
+    };
+    let run = |extra: &str, value: bool| {
+        state.restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "captureOnly": true,
+            extra: value,
+        }))
+    };
+    run("dryRun", true).unwrap();
+    assert_eq!(run("overwrite", false).unwrap_err().0, "would_overwrite");
+    assert!(authors().is_empty(), "nothing was restored");
+
+    let (seen, before_install) = std::sync::mpsc::channel();
+    let database = path.join("store.db");
+    let _hook = Hook;
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_: &str, _: &std::path::Path| {
+            let count = rusqlite::Connection::open(&database)
+                .unwrap()
+                .query_row("SELECT count(*) FROM restored_module_authors", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            seen.send(count).unwrap();
+        }));
+    });
+    run("overwrite", true).unwrap();
+    assert_eq!(before_install.try_iter().collect::<Vec<_>>(), [1]);
+    assert_eq!(authors(), [("configs".to_owned(), own.to_vec())]);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}

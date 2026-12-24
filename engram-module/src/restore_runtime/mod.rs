@@ -660,6 +660,9 @@ impl EngramState {
         };
         #[cfg(any(unix, windows))]
         if let Some(private_target) = private_target {
+            if !params["dryRun"].as_bool().unwrap_or(false) {
+                record_restored_author(store, origin, &entries)?;
+            }
             let result = private_target.restore(private_target::Request {
                 restore_root: &kf.data_dir().join("restore"),
                 restore_id,
@@ -943,6 +946,7 @@ impl EngramState {
             ));
         }
 
+        record_restored_author(store, origin, &entries)?;
         let mut installed = Vec::new();
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();

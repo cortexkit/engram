@@ -681,6 +681,31 @@ pub(crate) fn restore_origin(
     }
 }
 
+/// Remember for each restored module whose backup its data comes from. Runs
+/// before the first file is in place: a module may open its data as soon as it
+/// is there, also if this process stops before the restore has finished. A note
+/// about a restore that then fails changes nothing, because the module asks
+/// only about conversations that it finds in its data.
+pub(crate) fn record_restored_author(
+    store: &engram_store::EngramStore,
+    origin: RestoreOrigin,
+    entries: &[engram_core::commit::Entry],
+) -> Result<(), (String, String)> {
+    // The signer of an unresolved origin isn't proven.
+    if origin.this_machine.is_none() {
+        return Ok(());
+    }
+    let modules: std::collections::BTreeSet<_> = entries
+        .iter()
+        .filter_map(|entry| entry.entry_id.split_once('/'))
+        .map(|(module, _)| module)
+        .filter(|module| *module != "repo")
+        .collect();
+    store
+        .record_restored_author(modules, origin.author)
+        .map_err(|error| ("restore_journal_failed".into(), error.to_string()))
+}
+
 pub(crate) fn restore_origin_warnings(origin: RestoreOrigin) -> Vec<serde_json::Value> {
     origin.warning().into_iter().collect()
 }
