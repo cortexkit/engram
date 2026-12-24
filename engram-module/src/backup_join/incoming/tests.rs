@@ -1167,3 +1167,35 @@ async fn backup_join_takes_back_a_computer_that_never_read_the_answer() {
         );
     }
 }
+
+/// Alfonso on this computer answers without a phone, so these records name no
+/// device. Only the yes says that the person was verified.
+#[tokio::test]
+async fn backup_join_reads_an_answer_given_on_the_same_computer() {
+    for (recorded, state) in [
+        (
+            include_str!("../../../tests/fixtures/backup-join-upstream/desktop-answers-requester-v1/backup-join-allow.json"),
+            "approved",
+        ),
+        (
+            include_str!("../../../tests/fixtures/backup-join-upstream/desktop-answers-requester-v1/backup-join-decline.json"),
+            "declined",
+        ),
+    ] {
+        let mut recorded: Value = serde_json::from_str(recorded).unwrap();
+        let f = Fixture::new();
+        f.file("r").await.unwrap();
+        {
+            let mut cards = f.double.cards.lock().unwrap();
+            let live = cards.live.take().unwrap();
+            let records = &mut recorded["requester_answers"]["reply"]["result"]["records"];
+            assert_eq!(records.as_array().unwrap().len(), 1);
+            assert_eq!(records[0]["answered_surface"], "operator_app");
+            cards
+                .settled
+                .push(apply_card_identity(records[0].take(), &live));
+        }
+        f.tick().await;
+        assert_eq!(f.status("r").await["state"], state);
+    }
+}

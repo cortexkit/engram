@@ -1,0 +1,447 @@
+{
+  "app_answer": {
+    "reply": {
+      "result": {
+        "alreadyAnswered": false,
+        "elicitation": {
+          "answeredAtMs": 11000,
+          "answeredChoiceId": "allow",
+          "answeredSurface": "operator_app",
+          "createdAtMs": 10000,
+          "dedupKey": "0123456789abcdef0123456789abcdef",
+          "default": "deny",
+          "elicitationId": "el_1",
+          "expiresAtMs": 86410000,
+          "expiresInMs": 86400000,
+          "facts": [
+            {
+              "label": "Computer",
+              "value": "Laptop"
+            },
+            {
+              "label": "What it can read",
+              "value": "Everything in all your backups, from all your computers"
+            },
+            {
+              "label": "This computer",
+              "value": "Studio keeps backing up as before"
+            }
+          ],
+          "kind": "consent",
+          "lateExecution": "execute",
+          "materialDamage": true,
+          "noAnswer": "Laptop can't use your backups. You can ask again.",
+          "onExpiry": "deny",
+          "options": [
+            {
+              "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+              "effect": "grant",
+              "id": "allow",
+              "label": "Let it use my backups"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "presence": "verified",
+          "prompt": "Let Laptop use your backups?",
+          "requesterLabel": "reserved:engram",
+          "requesterName": "Backup and Restore",
+          "requirePresence": true,
+          "scope": {
+            "operation": "backup.join"
+          },
+          "state": "answered",
+          "subject": {
+            "label": "reserved:engram"
+          },
+          "target": {
+            "kind": "computer",
+            "label": "Laptop"
+          },
+          "title": "Use your backups on another computer",
+          "urgency": "normal"
+        },
+        "ok": true
+      }
+    },
+    "request": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow",
+        "elicitationId": "el_1"
+      }
+    },
+    "route": "local_desktop"
+  },
+  "filing": {
+    "reply": {
+      "result": {
+        "elicitation_id": "el_1"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "binding": {
+          "computer": "fedcba9876543210fedcba9876543210",
+          "request": "0123456789abcdef0123456789abcdef"
+        },
+        "dedup_key": "0123456789abcdef0123456789abcdef",
+        "default": "deny",
+        "expires_in_ms": 86400000,
+        "facts": [
+          {
+            "label": "Computer",
+            "value": "Laptop"
+          },
+          {
+            "label": "What it can read",
+            "value": "Everything in all your backups, from all your computers"
+          },
+          {
+            "label": "This computer",
+            "value": "Studio keeps backing up as before"
+          }
+        ],
+        "kind": "consent",
+        "late_execution": "execute",
+        "material_damage": true,
+        "no_answer": "Laptop can't use your backups. You can ask again.",
+        "on_expiry": "deny",
+        "options": [
+          {
+            "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+            "effect": "grant",
+            "id": "allow",
+            "label": "Let it use my backups"
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "prompt": "Let Laptop use your backups?",
+        "require_presence": true,
+        "scope": {
+          "operation": "backup.join"
+        },
+        "target": {
+          "kind": "computer",
+          "label": "Laptop"
+        },
+        "title": "Use your backups on another computer",
+        "urgency": "normal"
+      }
+    },
+    "route": "requester"
+  },
+  "operator_confirm": {
+    "op": "operator.confirm",
+    "route_channel": 17,
+    "route_epoch": 1,
+    "summary": "Approve the request shown in Alfonso"
+  },
+  "requester_answers": {
+    "reply": {
+      "result": {
+        "cursor": 1,
+        "records": [
+          {
+            "answered_at_ms": 11000,
+            "answered_choice_id": "allow",
+            "answered_surface": "operator_app",
+            "answered_uptime_ms": 0,
+            "binding": {
+              "computer": "fedcba9876543210fedcba9876543210",
+              "request": "0123456789abcdef0123456789abcdef"
+            },
+            "created_at_ms": 10000,
+            "dedup_key": "0123456789abcdef0123456789abcdef",
+            "default": "deny",
+            "elicitation_id": "el_1",
+            "expires_at_ms": 86410000,
+            "expires_in_ms": 86400000,
+            "facts": [
+              {
+                "label": "Computer",
+                "value": "Laptop"
+              },
+              {
+                "label": "What it can read",
+                "value": "Everything in all your backups, from all your computers"
+              },
+              {
+                "label": "This computer",
+                "value": "Studio keeps backing up as before"
+              }
+            ],
+            "kind": "consent",
+            "late_execution": "execute",
+            "material_damage": true,
+            "no_answer": "Laptop can't use your backups. You can ask again.",
+            "on_expiry": "deny",
+            "options": [
+              {
+                "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+                "effect": "grant",
+                "id": "allow",
+                "label": "Let it use my backups"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "presence": "verified",
+            "prompt": "Let Laptop use your backups?",
+            "requester_label": "reserved:engram",
+            "require_presence": true,
+            "scope": {
+              "operation": "backup.join"
+            },
+            "state": "answered",
+            "subject": {
+              "label": "reserved:engram"
+            },
+            "target": {
+              "kind": "computer",
+              "label": "Laptop"
+            },
+            "title": "Use your backups on another computer",
+            "urgency": "normal"
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "consent.answers",
+      "params": {
+        "since": 0
+      }
+    },
+    "route": "requester",
+    "row": {
+      "answered_at_ms": 11000,
+      "answered_choice_id": "allow",
+      "answered_surface": "operator_app",
+      "answered_uptime_ms": 0,
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "created_at_ms": 10000,
+      "dedup_key": "0123456789abcdef0123456789abcdef",
+      "default": "deny",
+      "elicitation_id": "el_1",
+      "expires_at_ms": 86410000,
+      "expires_in_ms": 86400000,
+      "facts": [
+        {
+          "label": "Computer",
+          "value": "Laptop"
+        },
+        {
+          "label": "What it can read",
+          "value": "Everything in all your backups, from all your computers"
+        },
+        {
+          "label": "This computer",
+          "value": "Studio keeps backing up as before"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Laptop can't use your backups. You can ask again.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+          "effect": "grant",
+          "id": "allow",
+          "label": "Let it use my backups"
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't allow"
+        }
+      ],
+      "presence": "verified",
+      "prompt": "Let Laptop use your backups?",
+      "requester_label": "reserved:engram",
+      "require_presence": true,
+      "scope": {
+        "operation": "backup.join"
+      },
+      "state": "answered",
+      "subject": {
+        "label": "reserved:engram"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Laptop"
+      },
+      "title": "Use your backups on another computer",
+      "urgency": "normal"
+    }
+  },
+  "requester_await": {
+    "reply": {
+      "result": {
+        "answered_at_ms": 11000,
+        "answered_choice_id": "allow",
+        "answered_surface": "operator_app",
+        "answered_uptime_ms": 0,
+        "binding": {
+          "computer": "fedcba9876543210fedcba9876543210",
+          "request": "0123456789abcdef0123456789abcdef"
+        },
+        "created_at_ms": 10000,
+        "dedup_key": "0123456789abcdef0123456789abcdef",
+        "default": "deny",
+        "elicitation_id": "el_1",
+        "expires_at_ms": 86410000,
+        "expires_in_ms": 86400000,
+        "facts": [
+          {
+            "label": "Computer",
+            "value": "Laptop"
+          },
+          {
+            "label": "What it can read",
+            "value": "Everything in all your backups, from all your computers"
+          },
+          {
+            "label": "This computer",
+            "value": "Studio keeps backing up as before"
+          }
+        ],
+        "kind": "consent",
+        "late_execution": "execute",
+        "material_damage": true,
+        "no_answer": "Laptop can't use your backups. You can ask again.",
+        "on_expiry": "deny",
+        "options": [
+          {
+            "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+            "effect": "grant",
+            "id": "allow",
+            "label": "Let it use my backups"
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "presence": "verified",
+        "prompt": "Let Laptop use your backups?",
+        "requester_label": "reserved:engram",
+        "require_presence": true,
+        "scope": {
+          "operation": "backup.join"
+        },
+        "state": "answered",
+        "subject": {
+          "label": "reserved:engram"
+        },
+        "target": {
+          "kind": "computer",
+          "label": "Laptop"
+        },
+        "title": "Use your backups on another computer",
+        "urgency": "normal"
+      }
+    },
+    "request": {
+      "method": "consent.await",
+      "params": {
+        "elicitation_id": "el_1",
+        "timeout_ms": 0
+      }
+    },
+    "route": "requester"
+  },
+  "requester_get": {
+    "reply": {
+      "result": {
+        "answered_at_ms": 11000,
+        "answered_choice_id": "allow",
+        "answered_surface": "operator_app",
+        "answered_uptime_ms": 0,
+        "binding": {
+          "computer": "fedcba9876543210fedcba9876543210",
+          "request": "0123456789abcdef0123456789abcdef"
+        },
+        "created_at_ms": 10000,
+        "dedup_key": "0123456789abcdef0123456789abcdef",
+        "default": "deny",
+        "elicitation_id": "el_1",
+        "expires_at_ms": 86410000,
+        "expires_in_ms": 86400000,
+        "facts": [
+          {
+            "label": "Computer",
+            "value": "Laptop"
+          },
+          {
+            "label": "What it can read",
+            "value": "Everything in all your backups, from all your computers"
+          },
+          {
+            "label": "This computer",
+            "value": "Studio keeps backing up as before"
+          }
+        ],
+        "kind": "consent",
+        "late_execution": "execute",
+        "material_damage": true,
+        "no_answer": "Laptop can't use your backups. You can ask again.",
+        "on_expiry": "deny",
+        "options": [
+          {
+            "detail": "Laptop starts backing up too, and your storage limit then counts for both",
+            "effect": "grant",
+            "id": "allow",
+            "label": "Let it use my backups"
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "presence": "verified",
+        "prompt": "Let Laptop use your backups?",
+        "requester_label": "reserved:engram",
+        "require_presence": true,
+        "scope": {
+          "operation": "backup.join"
+        },
+        "state": "answered",
+        "subject": {
+          "label": "reserved:engram"
+        },
+        "target": {
+          "kind": "computer",
+          "label": "Laptop"
+        },
+        "title": "Use your backups on another computer",
+        "urgency": "normal"
+      }
+    },
+    "request": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_1"
+      }
+    },
+    "route": "requester"
+  }
+}
