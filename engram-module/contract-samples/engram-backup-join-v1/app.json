@@ -395,6 +395,21 @@
       }
     }
   },
+  "overview_setting_up_vault_unavailable": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "sentence": "Backup is off on this computer.",
+        "setup": {
+          "reason": "vault_unavailable",
+          "requestKey": "approved-request",
+          "state": "setting_up"
+        },
+        "state": "off"
+      }
+    }
+  },
   "overview_timed_out": {
     "frame": "response",
     "method": "backup.overview",

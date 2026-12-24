@@ -901,6 +901,36 @@ impl KeystoreFile {
         })
     }
 
+    /// Whether the data folder can take a fresh enrollment at all, which needs a
+    /// hard link (see `write_new`). Asked before a person approves anything or
+    /// the cloud changes, because later the attempt could no longer be undone.
+    ///
+    /// The probe's two names never change, so what a crash leaves behind is
+    /// removed by the next probe, and nothing else reads these files.
+    pub(crate) fn check_can_install(&self) -> Result<(), KeystoreError> {
+        let probe = TemporaryKeystoreFile(self.path.with_extension("link-probe"));
+        let link = TemporaryKeystoreFile(self.path.with_extension("link-probe-2"));
+        engram_core::private_fs::create_dir_all(self.data_dir())?;
+        for left_behind in [&probe, &link] {
+            match fs::remove_file(left_behind.path()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into())
+                }
+                _ => {}
+            }
+        }
+        engram_core::private_fs::open_options()
+            .create_new(true)
+            .open(probe.path())?;
+        hard_link(probe.path(), link.path()).map_err(|error| {
+            if hard_links_unsupported(&error) {
+                KeystoreError::HardLinkUnsupported(self.data_dir())
+            } else {
+                error.into()
+            }
+        })
+    }
+
     /// Atomically install a 0600 fresh state file without replacing an
     /// existing enrollment. The hard link is the no-clobber commit point:
     /// exactly one concurrent creator can bind the final path.
@@ -1944,6 +1974,27 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_without_hard_links_is_recognised_before_anything_is_installed() {
+        let dir = tempdir();
+        let file = KeystoreFile::new(&dir);
+        // A crash in the middle of an earlier probe.
+        for name in ["keystore.link-probe", "keystore.link-probe-2"] {
+            fs::write(dir.join(name), b"left behind").unwrap();
+        }
+        file.check_can_install().unwrap();
+        FAIL_HARD_LINK.with(|slot| slot.set(Some(std::io::ErrorKind::Unsupported)));
+        let checked = file.check_can_install();
+        FAIL_HARD_LINK.with(|slot| slot.set(None));
+        assert!(
+            matches!(&checked, Err(KeystoreError::HardLinkUnsupported(path)) if *path == dir),
+            "{checked:?}"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(file.load().unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn directory_sync_failure_is_reported_after_create_and_replace() {
         let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
@@ -2339,10 +2390,24 @@ std::thread_local! {
     static FAIL_HARD_LINK: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
+/// Folders that tests treat as lying on a disk without hard links, whichever
+/// thread asks.
+#[cfg(test)]
+pub(crate) static WITHOUT_HARD_LINKS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 fn hard_link(original: &Path, link: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(kind) = FAIL_HARD_LINK.with(std::cell::Cell::get) {
         return Err(std::io::Error::new(kind, "injected hard-link failure"));
+    }
+    #[cfg(test)]
+    if WITHOUT_HARD_LINKS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|folder| link.starts_with(folder))
+    {
+        return Err(std::io::ErrorKind::Unsupported.into());
     }
     fs::hard_link(original, link)
 }

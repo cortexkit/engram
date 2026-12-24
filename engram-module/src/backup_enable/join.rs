@@ -24,6 +24,10 @@ pub(crate) const JOIN: &str = "engram.backup_join";
 const DAY_MS: u64 = 86_400_000;
 const FAST_MS: u64 = 120_000;
 
+// What a join that is setting up can wait for.
+const COMPUTER_AWAY: &str = "computer_away";
+const VAULT_UNAVAILABLE: &str = "vault_unavailable";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Computer {
@@ -77,7 +81,9 @@ impl Attempt {
         setup
     }
 
-    fn progress(&self, away: bool) -> Setup {
+    /// How far the join has come. `waiting_on` says what it is waiting for
+    /// while it is setting up, if that is something a person can help with.
+    fn progress(&self, waiting_on: Option<&'static str>) -> Setup {
         let mut setup = Setup::new(State::SettingUp);
         if !self.authorized {
             if let Some(deadline) = self.confirm_by_ms {
@@ -88,8 +94,8 @@ impl Attempt {
                 }));
             }
         }
-        if away && setup.state == State::SettingUp {
-            setup.reason = Some("computer_away");
+        if setup.state == State::SettingUp {
+            setup.reason = waiting_on;
         }
         self.setup(setup)
     }
@@ -298,7 +304,7 @@ fn begin(state: &Arc<EngramState>, attempt: &Attempt, recovering: bool) -> Resul
         .map_err(|setup| {
             calls::with_setup("already_running", "Backup setup is already running", setup)
         })?;
-    state.backup_setup.transition(attempt.progress(false));
+    state.backup_setup.transition(attempt.progress(None));
     if attempt.collecting_keys {
         state.backup_setup.mark_uploading();
     }
@@ -546,12 +552,21 @@ async fn step(
             .map_err(crate::store_error)?
             .is_none()
     {
-        let account = jobs::blocking(state, |state| {
+        let read = jobs::blocking(state, |state| {
             state
                 .enrollment_checked()
                 .map(|keys| keys.map(|keys| keys.account_id))
         })
-        .await??;
+        .await?;
+        let account = match read {
+            Ok(account) => account,
+            Err((code, _)) => {
+                state
+                    .backup_setup
+                    .transition(attempt.progress(waiting_on_vault(&code)));
+                return Ok(None);
+            }
+        };
         return Ok(Some(if account.is_some() && account == attempt.account {
             Setup::new(State::On)
         } else {
@@ -574,24 +589,33 @@ async fn step(
         )
         .await?
     } else if first_call {
+        if let Some(file) = state
+            .keystore
+            .as_ref()
+            .filter(|_| attempt.account.is_none())
+        {
+            if !flow::folder_takes_keys(file).await {
+                return Ok(Some(needs_approval("internal")));
+            }
+        }
         let computer = match poll.call(modules.computers()).await? {
             Ok(list) => list
                 .computers
                 .into_iter()
                 .find(|row| row.machine_id == attempt.computer),
-            Err(_) => return Ok(keep_waiting(state, attempt, false)),
+            Err(_) => return Ok(keep_waiting(state, attempt, None)),
         };
         let Some(computer) = computer else {
             return Ok(Some(needs_approval("not_paired")));
         };
         if computer.pairing_unknown() {
-            return Ok(keep_waiting(state, attempt, false));
+            return Ok(keep_waiting(state, attempt, None));
         }
         if let Err((code, _)) = computer.require_pairing() {
             return Ok(if code == "not_paired" {
                 Some(needs_approval("not_paired"))
             } else {
-                keep_waiting(state, attempt, false)
+                keep_waiting(state, attempt, None)
             });
         }
         if attempt.name.is_none() {
@@ -612,11 +636,12 @@ async fn step(
                     attempt.account = Some(token.account_id);
                     advance(scope, pending, attempt)?;
                 }
-                Err(
-                    vault::Error::Registering
-                    | vault::Error::ConnectUnavailable
-                    | vault::Error::Unavailable,
-                ) if !attempt.expired() => return Ok(None),
+                Err(vault::Error::Registering) if !attempt.expired() => return Ok(None),
+                Err(vault::Error::ConnectUnavailable | vault::Error::Unavailable)
+                    if !attempt.expired() =>
+                {
+                    return Ok(keep_waiting(state, attempt, Some(VAULT_UNAVAILABLE)))
+                }
                 Err(error) => {
                     let setup = flow::vault_failure(error);
                     return Ok(Some(needs_approval(match setup.reason {
@@ -644,8 +669,7 @@ async fn step(
             {
                 return Ok(Some(needs_approval("internal")));
             }
-            Err(_) if !attempt.expired() => return Ok(None),
-            Err(_) => return Ok(Some(needs_approval("timed_out"))),
+            Err((code, _)) => return Ok(keep_waiting(state, attempt, waiting_on_vault(&code))),
         };
         let request = wire["requestDigest"].as_str().ok_or_else(internal)?;
         if attempt.request.as_deref() != Some(request) {
@@ -681,7 +705,11 @@ async fn step(
                 "not_enrolled" => Some(needs_approval("interrupted")),
                 "update_required" => Some(needs_approval("update_required")),
                 "account_mismatch" | "invalid_request" => Some(needs_approval("internal")),
-                code => keep_waiting(state, attempt, code == "fed_peer_away"),
+                code => keep_waiting(
+                    state,
+                    attempt,
+                    (code == "fed_peer_away").then_some(COMPUTER_AWAY),
+                ),
             })
         }
     };
@@ -693,14 +721,14 @@ async fn step(
         Some("waiting_for_person") if !attempt.authorized => {
             attempt.confirm_by_ms = Some(reply["expiresAtMs"].as_u64().ok_or_else(internal)?);
             advance(scope, pending, attempt)?;
-            state.backup_setup.transition(attempt.progress(false));
+            state.backup_setup.transition(attempt.progress(None));
             Ok(None)
         }
         Some("approved") => {
             if !attempt.authorized {
                 attempt.authorized = true;
                 advance(scope, pending, attempt)?;
-                state.backup_setup.transition(attempt.progress(false));
+                state.backup_setup.transition(attempt.progress(None));
             }
             if !reply["challengeBlob"].is_string() || !reply["approveBlob"].is_string() {
                 return Ok(None);
@@ -712,40 +740,14 @@ async fn step(
                 advance(scope, pending, attempt)?;
             }
             let (challenge, approve) = (reply["challengeBlob"].take(), reply["approveBlob"].take());
-            let mut blobs = Value::Object(serde_json::Map::from_iter([
+            let blobs = Value::Object(serde_json::Map::from_iter([
                 ("challengeBlob".into(), challenge),
                 ("approveBlob".into(), approve),
             ]));
             state.backup_setup.mark_uploading();
-            let result = jobs::blocking(state, move |state| {
-                let result = state.enroll_join_complete(&blobs);
-                crate::backup_join::scrub_reply(&mut blobs);
-                result
-            })
-            .await?;
-            match result {
-                Ok(mut answer) => {
-                    if let Some(Value::String(mut sas)) = answer.get_mut("sas").map(Value::take) {
-                        zeroize::Zeroize::zeroize(&mut sas);
-                    }
-                    Ok(Some(Setup::new(State::On)))
-                }
-                Err((code, _))
-                    if matches!(
-                        code.as_str(),
-                        "account_mismatch"
-                            | "challenge_rejected"
-                            | "transfer_rejected"
-                            | "transfer_invalid"
-                            | "already_enrolled"
-                    ) =>
-                {
-                    Ok(Some(needs_approval("internal")))
-                }
-                Err(_) => Ok(None),
-            }
+            install_keys(state, attempt, blobs).await
         }
-        _ => Ok(keep_waiting(state, attempt, false)),
+        _ => Ok(keep_waiting(state, attempt, None)),
     }
 }
 
@@ -753,15 +755,66 @@ fn internal() -> Refusal {
     Refusal::new("internal", "Backup join could not read its saved request")
 }
 
-/// Try again later, until the attempt's time is up. `away` only when Connected
-/// Devices says that the other computer isn't there: a slow or unclear answer
-/// must not send the person to a computer that is on.
-fn keep_waiting(state: &EngramState, attempt: &Attempt, away: bool) -> Option<Setup> {
+/// Try again later, until the attempt's time is up. `COMPUTER_AWAY` only when
+/// Connected Devices says that the other computer isn't there: a slow or
+/// unclear answer must not send the person to a computer that is on.
+fn keep_waiting(
+    state: &EngramState,
+    attempt: &Attempt,
+    waiting_on: Option<&'static str>,
+) -> Option<Setup> {
     if attempt.expired() {
         return Some(needs_approval("timed_out"));
     }
-    state.backup_setup.transition(attempt.progress(away));
+    state.backup_setup.transition(attempt.progress(waiting_on));
     None
+}
+
+/// The vault of this computer is what a failed local step waits for, for
+/// example because it is locked.
+fn waiting_on_vault(code: &str) -> Option<&'static str> {
+    (code == "keys_unavailable").then_some(VAULT_UNAVAILABLE)
+}
+
+/// Install the keys from the other computer's answer. `None` means to try
+/// again: the other computer keeps the answer for a week.
+async fn install_keys(
+    state: &Arc<EngramState>,
+    attempt: &Attempt,
+    mut blobs: Value,
+) -> Result<Option<Setup>, Refusal> {
+    let result = jobs::blocking(state, move |state| {
+        let result = state.enroll_join_complete(&blobs);
+        crate::backup_join::scrub_reply(&mut blobs);
+        result
+    })
+    .await?;
+    match result {
+        Ok(mut answer) => {
+            if let Some(Value::String(mut sas)) = answer.get_mut("sas").map(Value::take) {
+                zeroize::Zeroize::zeroize(&mut sas);
+            }
+            Ok(Some(Setup::new(State::On)))
+        }
+        Err((code, _))
+            if matches!(
+                code.as_str(),
+                "account_mismatch"
+                    | "challenge_rejected"
+                    | "transfer_rejected"
+                    | "transfer_invalid"
+                    | "already_enrolled"
+            ) =>
+        {
+            Ok(Some(needs_approval("internal")))
+        }
+        Err((code, _)) => {
+            state
+                .backup_setup
+                .transition(attempt.progress(waiting_on_vault(&code)));
+            Ok(None)
+        }
+    }
 }
 
 async fn withdrawal_started(
@@ -852,7 +905,7 @@ pub(super) async fn cancel(state: &Arc<EngramState>, key: Option<&str>) -> Answe
             Ok(true) => {
                 attempt.authorized = true;
                 advance(&scope, &mut pending, &attempt)?;
-                state.backup_setup.transition(attempt.progress(false));
+                state.backup_setup.transition(attempt.progress(None));
                 state.backup_setup.join_wake.notify_one();
                 return cancel_installing(state, key);
             }

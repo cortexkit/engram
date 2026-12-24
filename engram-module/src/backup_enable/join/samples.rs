@@ -109,13 +109,15 @@ async fn backup_join_app_samples_match_management_frames() {
     replies.insert("join_started", start_sample(&mut app, params.clone()).await);
     app.state.backup_setup.stop();
     let (scope, mut pending, mut attempt) = journal(&app.state).unwrap().unwrap();
-    app.state.backup_setup.transition(attempt.progress(true));
+    app.state
+        .backup_setup
+        .transition(attempt.progress(Some(COMPUTER_AWAY)));
     replies.insert(
         "overview_setting_up_away",
         app.send(OVERVIEW, json!({})).await,
     );
     attempt.confirm_by_ms = Some(1_790_086_400_000);
-    app.state.backup_setup.transition(attempt.progress(false));
+    app.state.backup_setup.transition(attempt.progress(None));
     replies.insert("join_replay_waiting", app.send(JOIN, params.clone()).await);
     replies.insert(
         "join_key_reused",
@@ -160,11 +162,18 @@ async fn backup_join_app_samples_match_management_frames() {
     let (scope, mut pending, mut attempt) = journal(&app.state).unwrap().unwrap();
     attempt.authorized = true;
     advance(&scope, &mut pending, &attempt).unwrap();
-    app.state.backup_setup.transition(attempt.progress(false));
+    app.state.backup_setup.transition(attempt.progress(None));
     app.state.backup_setup.mark_uploading();
     replies.insert(
         "cancel_too_late",
         app.send(calls::CANCEL, json!({"requestKey":key})).await,
+    );
+    app.state
+        .backup_setup
+        .transition(attempt.progress(Some(VAULT_UNAVAILABLE)));
+    replies.insert(
+        "overview_setting_up_vault_unavailable",
+        app.send(OVERVIEW, json!({})).await,
     );
     for (reason, sample) in [
         ("declined", "overview_declined"),

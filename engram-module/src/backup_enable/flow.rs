@@ -188,6 +188,9 @@ async fn run_attempt(
         .machine
         .clone()
         .ok_or_else(|| Setup::failure("internal"))?;
+    if !folder_takes_keys(&file).await {
+        return Err(Setup::failure("internal"));
+    }
     let client = account::Client::new(account::process_address()).map_err(account_failure)?;
     let base = state
         .cloud_address()
@@ -259,6 +262,21 @@ async fn run_attempt(
             }
         }
     }
+}
+
+/// Whether the data folder can ever hold the backup keys. Any other problem
+/// with it can pass, and installing the keys waits for that.
+pub(super) async fn folder_takes_keys(file: &KeystoreFile) -> bool {
+    let file = file.clone();
+    let checked = blocking(move || file.check_can_install()).await;
+    let unsupported = matches!(checked, Err(KeystoreError::HardLinkUnsupported(_)));
+    if unsupported {
+        tracing::error!(
+            "backup can't be set up on this computer, because the disk that holds its data \
+            folder doesn't support hard links"
+        );
+    }
+    !unsupported
 }
 
 enum Confirmation {

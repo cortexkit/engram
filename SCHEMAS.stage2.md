@@ -211,8 +211,10 @@ the computer answered that it is enrolled; `away` means it is not connected;
 `away` includes a known `lastSeenMs`. The list refreshes in the background;
 overview does not wait for it. An active join shows `setting_up`, then `waiting_for_person` with
 `waitingFor: {name}` and `confirmByMs` from the card, then `setting_up` again
-after approval while keys are installed. While trying to reach the other
-computer in `setting_up`, setup may carry `computer_away`. On success setup
+after approval while keys are installed. While it is `setting_up`, setup may
+carry the reason it is waiting: `computer_away` for the other computer, or
+`vault_unavailable` for this computer's vault, for example because it is locked.
+It goes on by itself when that is over. On success setup
 becomes `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
 `timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
 `cloud_unavailable`, `vault_unavailable` or `internal`.

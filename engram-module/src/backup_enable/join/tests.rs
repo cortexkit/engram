@@ -148,11 +148,11 @@ async fn backup_join_uses_the_first_computer_selected_before_it_restarts() {
 fn backup_join_only_reports_away_before_the_card_and_keeps_its_deadline() {
     let mut attempt = attempt();
     assert_eq!(
-        calls::reply(attempt.progress(true))["setup"]["reason"],
+        calls::reply(attempt.progress(Some(COMPUTER_AWAY)))["setup"]["reason"],
         "computer_away"
     );
     attempt.confirm_by_ms = Some(42);
-    let waiting = calls::reply(attempt.progress(true));
+    let waiting = calls::reply(attempt.progress(Some(COMPUTER_AWAY)));
     assert_eq!(
         waiting,
         json!({"setup":{"state":"waiting_for_person", "confirmByMs":42,
@@ -160,11 +160,11 @@ fn backup_join_only_reports_away_before_the_card_and_keeps_its_deadline() {
     );
     attempt.authorized = true;
     assert_eq!(
-        calls::reply(attempt.progress(true))["setup"]["reason"],
+        calls::reply(attempt.progress(Some(COMPUTER_AWAY)))["setup"]["reason"],
         "computer_away"
     );
     assert_eq!(
-        calls::reply(attempt.progress(false)),
+        calls::reply(attempt.progress(None)),
         json!({"setup":{"state":"setting_up", "requestKey":"attempt"}})
     );
     assert_eq!(
@@ -442,4 +442,124 @@ async fn backup_join_computer_discovery_obeys_connected_devices_and_only_shows_l
             (state == Some("away")).then_some(1_790_000_000_000)
         );
     }
+}
+
+#[tokio::test]
+async fn backup_join_names_a_locked_vault_while_it_waits_and_finishes_once_it_opens() {
+    use crate::{
+        enrollment::tests::test_cloud::TestCloud, keystore::vault::VaultError,
+        test_support::enrolled_local_state,
+    };
+    use engram_core::{control, enrollment::EnrollmentRequest, jwt::b64url_decode};
+
+    let slot = crate::test_support::kdf();
+    let (approver_path, approver, account) = enrolled_local_state();
+    drop(slot);
+    let (_directory, state) = fixture();
+    let requested = jobs::blocking(&state, move |state| {
+        state.enroll_request(&json!({"accountId":crate::hex16(&account)}))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let wire = b64url_decode(requested["requestBlob"].as_str().unwrap()).unwrap();
+    let genesis = approver.enrollment().unwrap().genesis_wire.clone();
+    let cloud = TestCloud::start(
+        vec![control::record_from_bytes(&genesis).unwrap()],
+        Some(
+            EnrollmentRequest::decode(&wire)
+                .unwrap()
+                .initiator_signing_public,
+        ),
+    );
+    state.settings.test_cloud_url(&cloud.url);
+    let url = cloud.url.clone();
+    let blobs = tokio::task::spawn_blocking(move || {
+        let challenge = approver.enroll_challenge(&requested).unwrap();
+        let mut reply = approver
+            .enroll_approve(&json!({
+                "challengeId":challenge["challengeId"], "confirm":true, "workerUrl":url,
+            }))
+            .unwrap();
+        json!({"challengeBlob":challenge["challengeBlob"], "approveBlob":reply["approveBlob"].take()})
+    })
+    .await
+    .unwrap();
+
+    let attempt = Attempt {
+        account: Some(account),
+        authorized: true,
+        collecting_keys: true,
+        ..attempt()
+    };
+    assert!(state.backup_setup.begin_join(&attempt.key, false).is_ok());
+    let vault = state.keystore.as_ref().unwrap().test_vault();
+    vault.state().refuse_all = Some(VaultError::Unavailable("locked".into()));
+    assert!(install_keys(&state, &attempt, blobs.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        json!(state.backup_setup.snapshot()),
+        json!({"state":"setting_up", "reason":"vault_unavailable", "requestKey":"attempt"})
+    );
+    vault.state().refuse_all = None;
+    let setup = install_keys(&state, &attempt, blobs)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(setup.state == State::On);
+    let _ = std::fs::remove_dir_all(approver_path);
+}
+
+#[tokio::test]
+async fn setup_ends_before_anybody_is_asked_when_the_folder_can_never_take_the_keys() {
+    let (directory, state) = fixture();
+    crate::keystore::WITHOUT_HARD_LINKS
+        .lock()
+        .unwrap()
+        .push(directory.path().into());
+    let mut attempt = attempt();
+    let scope = calls::ledger(&state).unwrap();
+    let mut pending = attempt
+        .binding()
+        .unwrap()
+        .record_pending(&scope, serde_json::to_vec(&attempt).unwrap())
+        .unwrap();
+    let token = state
+        .backup_setup
+        .begin_join(&attempt.key, false)
+        .ok()
+        .unwrap();
+    let mut poll = Poll {
+        state: &state,
+        token: &token,
+        admission: Some(state.backup_setup.admission.lock().await),
+    };
+    // There is no service to talk to, so any call would only wait.
+    let ended = step(
+        &mut poll,
+        &LiveModules::new(&state),
+        &scope,
+        &mut pending,
+        &mut attempt,
+    )
+    .await
+    .unwrap()
+    .expect("the join must not go on");
+    assert_eq!(ended.reason, Some("internal"));
+    assert!(attempt.request.is_none());
+    drop(poll);
+    state.backup_setup.finished(ended);
+
+    let ended = flow::attempt(
+        Arc::clone(&state),
+        "enable".into(),
+        1_000_000_000,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(ended.setup.state == State::Failed);
+    assert_eq!(ended.setup.reason, Some("internal"));
+    assert!(ended.pending.is_none());
 }
