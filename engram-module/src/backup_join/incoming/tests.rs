@@ -1040,6 +1040,30 @@ async fn backup_join_stops_retrying_a_yes_after_one_day() {
 }
 
 #[tokio::test]
+async fn backup_join_tells_the_other_computer_about_the_answer_when_it_asks() {
+    for (choice, presence, state) in [
+        ("deny", None, "declined"),
+        ("allow", Some("verified"), "approved"),
+    ] {
+        let f = Fixture::new();
+        f.file("r").await.unwrap();
+        assert_eq!(f.status("r").await["state"], "waiting_for_person");
+        f.double
+            .cards
+            .lock()
+            .unwrap()
+            .answer(choice, presence, None);
+        // This computer's own look at Approvals hasn't come round yet.
+        assert_eq!(f.status("r").await["state"], state);
+    }
+    // An Approvals that doesn't answer keeps the card open, and says no more.
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.double.cards.lock().unwrap().unavailable = true;
+    assert_eq!(f.status("r").await["state"], "waiting_for_person");
+}
+
+#[tokio::test]
 async fn backup_join_does_not_block_the_feed_on_an_unrecognized_settlement() {
     let f = Fixture::new();
     f.file("r").await.unwrap();

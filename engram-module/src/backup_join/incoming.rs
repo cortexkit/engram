@@ -278,6 +278,15 @@ impl Incoming<'_> {
         let Some(mut offer) = offer else {
             return Ok(json!({"state": "not_found"}));
         };
+        // The other computer asks while its person waits for the answer. Look
+        // now rather than let it wait for this computer's own next look too.
+        if offer.phase == Phase::Pending
+            && consent::answers(self.modules, self.store, (self.now)())
+                .await
+                .is_ok()
+        {
+            offer = self.offer(&offer.request)?.ok_or_else(unavailable)?;
+        }
         if offer.phase == Phase::Authorized {
             if self.yes_expired(&offer) {
                 finished(&mut offer, Phase::TimedOut, (self.now)());

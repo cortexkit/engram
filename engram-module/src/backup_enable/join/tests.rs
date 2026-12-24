@@ -173,6 +173,18 @@ fn backup_join_only_reports_away_before_the_card_and_keeps_its_deadline() {
     );
 }
 
+#[test]
+fn backup_join_asks_every_five_seconds_as_long_as_the_card_is_open() {
+    let mut attempt = attempt();
+    assert_eq!(attempt.poll(), Duration::from_secs(5));
+    attempt.started_ms = now_ms() - DAY_MS / 2;
+    assert_eq!(attempt.poll(), Duration::from_secs(30));
+    attempt.confirm_by_ms = Some(now_ms() + DAY_MS / 2);
+    assert_eq!(attempt.poll(), Duration::from_secs(5));
+    attempt.authorized = true;
+    assert_eq!(attempt.poll(), Duration::from_secs(30));
+}
+
 #[tokio::test]
 async fn backup_join_cancel_while_away_releases_setup_for_a_different_computer() {
     let (_directory, state) = fixture();

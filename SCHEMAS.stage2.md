@@ -215,7 +215,8 @@ the computer answered that it is enrolled; `away` means it is not connected;
 `away` includes a known `lastSeenMs`. The list refreshes in the background;
 overview does not wait for it. An active join shows `setting_up`, then `waiting_for_person` with
 `waitingFor: {name}` and `confirmByMs` from the card, then `setting_up` again
-after approval while keys are installed. While it is `setting_up`, setup may
+after approval while keys are installed. As long as the card is open, this
+computer asks for the answer every five seconds. While it is `setting_up`, setup may
 carry the reason it is waiting: `computer_away` for the other computer, or
 `vault_unavailable` for this computer's vault, for example because it is locked.
 It goes on by itself when that is over. On success setup
@@ -233,7 +234,7 @@ entry. No app, phone or local module uses these operations.
 | `engram.join_request {request, requestBlob}` | Records one request and files or resumes its card. Returns `waiting_for_person` with `expiresAtMs`, `approved` without blobs, or the terminal state. A new request withdraws the computer's older open card. More than three new cards per hour returns `too_many_requests` with `detail.retryAfterMs`. |
 | `engram.join_request {request, withdraw:true}` | Returns the resulting state. `approved` means the requester already started collecting the sealed answer; `unavailable` means the withdrawal was not confirmed. |
 | `engram.join_status {}` | Returns `{inBackup: boolean}`. |
-| `engram.join_status {request}` | Returns the original computer's request state. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. If the request ends before the answer was read, the approver takes the computer off the account list again without changing the keys. |
+| `engram.join_status {request}` | Returns the original computer's request state, after a look at the answers in Approvals. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. If the request ends before the answer was read, the approver takes the computer off the account list again without changing the keys. |
 
 ## Join completion
 

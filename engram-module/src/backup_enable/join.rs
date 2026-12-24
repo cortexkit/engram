@@ -109,7 +109,10 @@ impl Attempt {
     }
 
     fn poll(&self) -> Duration {
-        if now_ms().saturating_sub(self.started_ms) < FAST_MS {
+        // A person who has just answered the card on the other computer looks
+        // here for what happens next.
+        let card_is_open = self.confirm_by_ms.is_some() && !self.authorized;
+        if card_is_open || now_ms().saturating_sub(self.started_ms) < FAST_MS {
             Duration::from_secs(5)
         } else {
             Duration::from_secs(30)
@@ -529,7 +532,6 @@ async fn run(state: Arc<EngramState>, token: CancellationToken) {
                 continue;
             }
         };
-        let delay = attempt.poll();
         let mut poll = Poll {
             state: &state,
             token: &token,
@@ -550,7 +552,7 @@ async fn run(state: Arc<EngramState>, token: CancellationToken) {
         }
         drop(poll);
         tokio::select! {
-            () = tokio::time::sleep(delay) => (),
+            () = tokio::time::sleep(attempt.poll()) => (),
             () = state.backup_setup.join_wake.notified() => (),
             () = token.cancelled() => return,
         }
