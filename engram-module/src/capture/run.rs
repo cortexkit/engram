@@ -709,6 +709,19 @@ impl EngramState {
                 ),
         )?;
 
+        // Before the published head is read, which can cost cloud requests: the
+        // scheduler comes back every few minutes while the disk is full.
+        if scope == GenerationScope::Full {
+            super::space::check(
+                store,
+                &capture_set,
+                config_home.as_deref(),
+                &repo_discovery.roots,
+                &kf.data_dir(),
+                params,
+            )?;
+        }
+
         // This legacy generation column records the stream-chunk boundary policy:
         // Filetree and WholeDb remain CDC, while PageDb's page/slab layout is
         // explicit in its manifest refs and fragmentation status.

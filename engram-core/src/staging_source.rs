@@ -7,7 +7,7 @@ use super::super::{CaptureSkipCause, Journal, StageError};
 
 const PLAIN_FILE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
-fn exceeds_plain_file_limit(size: u64) -> bool {
+pub(super) fn exceeds_plain_file_limit(size: u64) -> bool {
     #[cfg(test)]
     let limit = TEST_PLAIN_FILE_MAX.get();
     #[cfg(not(test))]

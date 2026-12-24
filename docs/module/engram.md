@@ -211,7 +211,8 @@ A backup also keeps the last copy of anything that later stopped being backed up
 
 - Owners, access-control lists, extended attributes and alternate data streams are not backed up.
 - If backups can't upload, at most three wait on this computer. After that, new backups pause until those upload.
-- After three failed backups in a row with nothing changed, backups pause until something changes, such as an update, a setting or a module's data.
+- After three failed backups in a row, Engram tries once a day at the usual time. It tries again at once when something changes, such as an update, a setting or a module's data.
+- A full backup is only started when the disk has room for it and at least 1 GB more. Until then, Engram looks again every five minutes.
 - One backup holds at most 65,536 pieces of data. When project files push it over, the largest project entries are left out first, and the health summary names them. Module data is never left out. If module data alone is over the limit, the backup fails.
 - Archive files are not part of the cloud backup.
 
@@ -268,7 +269,8 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup 2 days behind"** or **"Cloud backup is stale (last backed up 5 days ago)."** Uploads have fallen behind. Look for another sentence on the same line that explains why.
 - **"Capture halted while 3 backups await upload."** Backups are waiting for uploads to finish. Fix the upload problem, and backups resume.
 - **"Backups are waiting because this network is metered. Connect to another network, or turn on Upload on metered networks."** Your system reports this network as metered, such as a phone hotspot, and [`/meteredUploadOptin`](#metereduploadoptin) is off. After three waiting backups, no new ones are made until they upload.
-- **"Capture halted after 3 consecutive capture failures."** Backups failed three times in a row. They try again once something changes, such as an update or a module's data.
+- **"Capture halted after 3 consecutive capture failures."** Backups failed three times in a row. Engram now tries once a day, and at once when something changes, such as an update or a module's data. Look in the [log](#read-the-log) for the reason.
+- **"Not enough free disk space for the next backup: …"** The sentence says how much space the backup needs and how much is free. Make room on the disk, and the backup starts within five minutes.
 - **"Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used)."** The new backup would exceed your account's storage limit. Raise the limit or keep fewer backups. Health shows the amount used and the limit when the cloud reports both.
 - **"Cloud backup paused: a backup wipe is finishing."** A wipe you started is still running in the cloud. Backups resume on their own.
 - **"Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it."** A wipe of your cloud backups started but stopped before it finished, and backups wait until it does. Start the same wipe again, and backups resume once it completes.

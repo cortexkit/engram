@@ -243,6 +243,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_first_backup_is_sized_by_everything_it_reads() {
+        let home = std::env::temp_dir().join(format!("engram-source-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("tree/sub")).unwrap();
+        for (path, bytes) in [
+            ("tree/a", 5),
+            ("tree/sub/b", 7),
+            ("tree/sub/c", 0),
+            ("pages.db", 100),
+            ("pages.db-wal", 20),
+            ("whole.db", 40),
+            ("whole.db-wal", 1),
+        ] {
+            std::fs::write(home.join(path), vec![1; bytes]).unwrap();
+        }
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"m/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"},
+                {"entry_id":"m/whole","class":"portable","mechanism":"whole-db","path":"whole.db","writer_interaction":"backup-api-live"},
+                {"entry_id":"m/gone","class":"portable","mechanism":"filetree","path":"gone"}
+            ]}"#,
+        )
+        .unwrap();
+        let roots = CaptureRoots::new(&home, None);
+        assert_eq!(roots.source_bytes(&plan), 12 + 120 + 41);
+        assert_eq!(roots.largest_snapshot_bytes(&plan), 41);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     /// With no file handles left every entry fails to open, which would turn
     /// into a backup made of nothing but old copies.
     #[cfg(unix)]

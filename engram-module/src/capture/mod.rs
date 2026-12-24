@@ -5,6 +5,7 @@ pub(crate) mod project;
 pub(crate) mod run;
 pub(crate) mod scheduler;
 pub(crate) mod set_aside;
+pub(crate) mod space;
 
 pub(crate) use dedup::*;
 pub(crate) use manifest::*;

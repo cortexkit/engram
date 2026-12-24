@@ -57,8 +57,10 @@ pub(crate) const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
 /// the next attempt can become expensive after a cheap preflight succeeds; a
 /// higher "cheap" allowance would trust the previous attempt's cost to bound the
 /// next one. Three still spans fifteen minutes at the five-minute sampler, while
-/// an environment change or a successful staged publication admits recovery
-/// without a timer that would replay a permanent fault forever.
+/// an environment change or a successful staged publication admits recovery at
+/// once. Whatever else repairs a backup, such as room on the disk, is invisible
+/// to that environment, so a halted backup is also tried once a day
+/// (`daily_retry_due`).
 pub(crate) const CAPTURE_FAILURE_CEILING: u64 = 3;
 
 /// The inputs of the capture environment witness, kept in order so the gate
@@ -369,9 +371,10 @@ pub(crate) fn capture_failure_gate_holds(
             failure_streak_can_close_capture_gate(
                 attempt.outcome_code.as_deref(),
                 attempt.consecutive_failures,
-            ) && attempt
-                .attempt_environment
-                .is_some_and(|previous| environment.matches_latched(previous))
+            ) && !daily_retry_due(state, attempt.attempted_at)
+                && attempt
+                    .attempt_environment
+                    .is_some_and(|previous| environment.matches_latched(previous))
         })),
         Some(Err(error)) => {
             tracing::warn!(
@@ -381,6 +384,15 @@ pub(crate) fn capture_failure_gate_holds(
             None
         }
     }
+}
+
+/// Whether the last attempt is so old that the normal schedule would make a
+/// backup again if that attempt had worked. A failing backup then gets one try
+/// a day at the usual hour, and the failure that follows closes the gate again.
+fn daily_retry_due(state: &EngramState, attempted_at: u64) -> bool {
+    let hour = state.settings.get().ok().and_then(|cfg| cfg.backup_hour);
+    let now_ms = backup_app::now_ms();
+    backup_app::schedule::next_capture_at(now_ms, attempted_at.saturating_mul(1000), hour) <= now_ms
 }
 
 /// The streak half of the capture failure gate: the gate can only hold once
@@ -575,8 +587,8 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     if gate.halted() == Some(true) {
         tracing::error!(
             n_failures = CAPTURE_FAILURE_CEILING,
-            "backups are halted after repeated failures, until an update, a setting or a module's \
-            data changes"
+            "backups are halted after repeated failures; one is tried each day, or as soon as an \
+            update, a setting or a module's data changes"
         );
         record_scheduler_skip(
             &state,
@@ -653,6 +665,8 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         Ok(Ok(_)) => {}
         // A manual run is in flight; the next tick retries.
         Ok(Err((code, _))) if code == "busy" || code == backup_app::pause::PAUSED => {}
+        // Asked every few minutes until there is room, so no cloud request.
+        Ok(Err((code, _))) if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE => {}
         // `backup_run` has logged the failure itself.
         Ok(Err(_)) => {
             // CloudTarget owns a blocking reqwest runtime. Construct and

@@ -37,7 +37,7 @@ pub use backup_app::*;
 mod backup_join;
 pub use backup_join::{BackupJoinOffer, BackupJoinPhase};
 mod generation_capture;
-pub use generation_capture::{GenerationScope, GenerationTrigger};
+pub use generation_capture::{FullBackupSize, GenerationScope, GenerationTrigger};
 mod log_limit;
 pub use log_limit::LogLimit;
 mod retention;
@@ -2233,6 +2233,11 @@ pub const STALE_DEDUP_PLAN_CODE: &str = "stale_dedup_plan";
 /// did anything wrong, so this counts like `STALE_DEDUP_PLAN_CODE`: no strike.
 pub const RESERVATION_ENDED_CODE: &str = "publish_reservation_ended";
 
+/// A full backup was not started because the disk has too little free space.
+/// Nothing was read or written, and the next attempt looks again, so it neither
+/// adds a strike nor clears the strikes real failures earned.
+pub const NOT_ENOUGH_DISK_SPACE_CODE: &str = "not_enough_disk_space";
+
 /// Logical capture I/O measured without adding reads to the capture path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureAttemptCost {
@@ -3461,12 +3466,13 @@ impl EngramStore {
             // it adds no strike; it is not a success either, so it does not
             // clear the strikes real failures already earned. The streak and
             // its accumulated cost pass through it unchanged, and only the
-            // outcome, detail and time move. A stale dedup plan or a cloud
-            // read outage also has not completed a fresh capture.
+            // outcome, detail and time move. A stale dedup plan, a cloud read
+            // outage or a full disk also has not completed a fresh capture.
             let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE)
                 || outcome_code == Some(STALE_DEDUP_PLAN_CODE)
                 || outcome_code == Some(RESERVATION_ENDED_CODE)
-                || outcome_code == Some(TRANSIENT_DEDUP_READ_CODE);
+                || outcome_code == Some(TRANSIENT_DEDUP_READ_CODE)
+                || outcome_code == Some(NOT_ENOUGH_DISK_SPACE_CODE);
             let failed = failed && !idle;
             let carry_streak = idle && previous_streak > 0;
             let streak = if failed {

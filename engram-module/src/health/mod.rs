@@ -222,6 +222,9 @@ pub(crate) struct HealthSnapshot {
     /// attempt yet). The health probe needs it to tell whether the streak above
     /// can close the gate at all, and to say when the loop is idle.
     pub(crate) capture_outcome_code: Option<String>,
+    /// Set while the latest full backup wasn't started for lack of disk space:
+    /// the sentence with the numbers, which has no path in it.
+    pub(crate) disk_space_refusal: Option<String>,
     /// When this snapshot was computed. Because the cache refreshes only
     /// when a run RETURNS, every field above is frozen for the whole
     /// duration of a long publish — a multi-hour upload leaves
@@ -766,6 +769,11 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None, false).detail
 }
 
+/// A paused backup needs no room now, so the disk is no reason to worry then.
+fn waits_for_disk_space(snap: &HealthSnapshot) -> bool {
+    snap.disk_space_refusal.is_some() && snap.backup_pause.is_none()
+}
+
 fn health_text_with_publish_reason(
     snapshot: &HealthDetailSnapshot<'_>,
     publish_reason: Option<&str>,
@@ -833,6 +841,10 @@ fn health_text_with_publish_reason(
             ),
         };
         conditions.push(HealthReason::plain(format!("Capture halted {reason}")));
+    }
+    if waits_for_disk_space(snap) {
+        let sentence = snap.disk_space_refusal.as_deref().unwrap_or_default();
+        conditions.push(HealthReason::plain(sentence.trim_end_matches('.')));
     }
     let age = snap
         .last_publish_unix
@@ -1133,6 +1145,8 @@ pub(crate) fn capture_outcome_class(code: &str) -> &'static str {
         engram_store::STALE_DEDUP_PLAN_CODE => "transient",
         // An unfinished upload lost its place in the cloud and starts over.
         engram_store::RESERVATION_ENDED_CODE => "transient",
+        // Nothing was started; the next attempt looks at the disk again.
+        engram_store::NOT_ENOUGH_DISK_SPACE_CODE => "transient",
         // A caller sent a malformed request. Nothing about the box is wrong.
         "invalid_request" => "caller",
         // Configuration, not failure: the module cannot capture until an
@@ -1454,6 +1468,7 @@ impl EngramState {
             && snap.repo_limit_skips.is_empty()
             && snap.repo_root_skips.is_empty()
             && !snap.left_out.degrades_health()
+            && !waits_for_disk_space(&snap)
             && readiness_refusal.is_none()
             && config_error.is_none()
             && retired_cache_warnings.is_empty()
@@ -1630,6 +1645,11 @@ impl EngramState {
             ))
         } else if let Some((false, sentence)) = &pause_health {
             Some(("paused", sentence.as_str()))
+        } else if waits_for_disk_space(&snap) {
+            Some((
+                engram_store::NOT_ENOUGH_DISK_SPACE_CODE,
+                snap.disk_space_refusal.as_deref().unwrap_or(&detail),
+            ))
         } else if publish_loud {
             Some((
                 "publish_stale",
@@ -2070,6 +2090,7 @@ impl EngramState {
         // would stamp computed_at, so the age gauge would call it fresh. On
         // a read failure the previous snapshot stands and its age keeps
         // growing. Record the failure separately from the last known values.
+        let mut disk_space_refusal = None;
         let (stats, capture_failure_count, capture_outcome_code) = match self.store.as_ref() {
             None => (engram_store::GenerationStats::default(), 0, None),
             Some(store) => {
@@ -2084,7 +2105,14 @@ impl EngramState {
                 };
                 let (failures, outcome_code) = match store.capture_attempt() {
                     Ok(attempt) => attempt
-                        .map(|a| (a.consecutive_failures, a.outcome_code))
+                        .map(|a| {
+                            if a.outcome_code.as_deref()
+                                == Some(engram_store::NOT_ENOUGH_DISK_SPACE_CODE)
+                            {
+                                disk_space_refusal = a.detail;
+                            }
+                            (a.consecutive_failures, a.outcome_code)
+                        })
                         .unwrap_or((0, None)),
                     Err(error) => {
                         self.record_store_refresh_failure(format!(
@@ -2352,6 +2380,7 @@ impl EngramState {
             capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
             capture_failure_count,
             capture_outcome_code,
+            disk_space_refusal,
             computed_at: Some(std::time::Instant::now()),
             store_refresh_failure: None,
             publish,

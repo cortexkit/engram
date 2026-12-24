@@ -206,13 +206,31 @@ pub(crate) fn completed(
             Some(code.clone()),
             Some("There was nothing to capture.".into()),
         ),
-        // The credit notice is a sentence this module wrote itself.
-        Err((code, sentence)) if code == super::credit::PAUSED => (
-            trigger,
-            BackupRunOutcome::Failed,
-            Some(code.clone()),
-            Some(sentence.clone()),
-        ),
+        // The scheduler looks again every few minutes, so the refusals become
+        // one skipped row. A person who asked gets the numbers.
+        Err((code, _))
+            if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE
+                && trigger == BackupRunTrigger::Capture(GenerationTrigger::Scheduled) =>
+        {
+            (
+                BackupRunTrigger::Skipped,
+                BackupRunOutcome::Skipped,
+                Some(code.clone()),
+                Some(crate::capture::space::SKIP_REASON.into()),
+            )
+        }
+        // These are sentences this module wrote itself, without a path.
+        Err((code, sentence))
+            if code == super::credit::PAUSED
+                || code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE =>
+        {
+            (
+                trigger,
+                BackupRunOutcome::Failed,
+                Some(code.clone()),
+                Some(sentence.clone()),
+            )
+        }
         // Use the health sentence rather than persist raw paths or replies from
         // the cloud, which can contain credentials supplied by the caller.
         Err((code, _)) => (

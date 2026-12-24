@@ -48,7 +48,38 @@ pub enum GenerationScope {
     Partial,
 }
 
+/// When a full backup was captured, and how much it wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullBackupSize {
+    pub captured_unix: u64,
+    pub new_bytes: u64,
+}
+
 impl EngramStore {
+    /// The newest full backups, latest first, published or not.
+    pub fn recent_full_backup_sizes(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<FullBackupSize>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                // Rows from before new bytes were counted only have the size
+                // of the whole staging directory, which is the same thing.
+                conn.prepare_cached(
+                    "SELECT created_at, COALESCE(new_bytes, staged_bytes) FROM generations
+                     WHERE full_backup=1 ORDER BY device_seq DESC LIMIT ?1",
+                )?
+                .query_map([limit], |row| {
+                    Ok(FullBackupSize {
+                        captured_unix: row.get::<_, i64>(0)?.max(0) as u64,
+                        new_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                    })
+                })?
+                .collect()
+            })
+            .map_err(Into::into)
+    }
+
     /// Record a completed full generation when its capture trigger is unknown.
     #[allow(clippy::too_many_arguments)]
     pub fn record_generation_full(

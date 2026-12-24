@@ -10,8 +10,8 @@ use super::{
 
 #[path = "staging_source.rs"]
 mod source;
+use source::{exceeds_plain_file_limit, refused_open, Kind};
 pub(super) use source::{read_open_file, FiletreeSource, SealRead};
-use source::{refused_open, Kind};
 
 type PrunedPaths = BTreeSet<Vec<OsString>>;
 
@@ -63,17 +63,17 @@ impl CaptureRoots<'_> {
             .collect()
     }
 
-    pub(super) fn filetree_pack_reserve(
+    /// Call `each` with the metadata of every file that capture would read for
+    /// a filetree entry. Nothing is opened for reading.
+    fn filetree_files(
         self,
         plan: &CapturePlan,
         entry: &crate::catalog::PlannedEntry,
-        now: std::time::SystemTime,
         is_settings: bool,
-    ) -> Result<PageDbClosureNeed, StageError> {
-        use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
+        mut each: impl FnMut(&fs::Metadata),
+    ) -> Result<(), StageError> {
         let base = self.resolve(entry.root)?;
         let root = filetree_source_root(base, &entry.rel_path)?;
-        let mut bytes = [0u64; 2];
         let basename = declared_filetree_basename(entry)?;
         let prunes = self.filetree_prunes(plan, &root);
         let expected = crate::repo_backup::root_is_file(&entry.entry_id);
@@ -96,17 +96,87 @@ impl CaptureRoots<'_> {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(StageError::Io(error).at_source(&file)),
             };
+            each(&metadata);
+        }
+        Ok(())
+    }
+
+    pub(super) fn filetree_pack_reserve(
+        self,
+        plan: &CapturePlan,
+        entry: &crate::catalog::PlannedEntry,
+        now: std::time::SystemTime,
+        is_settings: bool,
+    ) -> Result<PageDbClosureNeed, StageError> {
+        use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
+        let mut bytes = [0u64; 2];
+        self.filetree_files(plan, entry, is_settings, |metadata| {
             if (1..=PACK_MEMBER_MAX).contains(&metadata.len()) {
                 let class = Temperature::of(metadata.modified().ok(), now);
                 bytes[class.index()] += metadata.len();
             }
-        }
+        })?;
         let packs = pack_bound(bytes);
         Ok(PageDbClosureNeed {
             floor: 0,
             estimate: packs,
             weight: packs,
         })
+    }
+
+    /// The size of a database with the changes that still wait in its log.
+    fn database_bytes(self, entry: &crate::catalog::PlannedEntry) -> u64 {
+        let Ok(database) = self
+            .resolve(entry.root)
+            .and_then(|base| refuse_symlink_root(base, &entry.rel_path))
+        else {
+            return 0;
+        };
+        let mut log = database.clone().into_os_string();
+        log.push("-wal");
+        [database, log.into()]
+            .iter()
+            .filter_map(|path| fs::symlink_metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The bytes of everything `plan` includes: at most what a first backup
+    /// writes to staging. A source that can't be sized counts as nothing,
+    /// because capture can't read it either.
+    pub fn source_bytes(self, plan: &CapturePlan) -> u64 {
+        plan.include
+            .iter()
+            .map(|entry| match entry.mechanism {
+                CaptureMechanism::Filetree => {
+                    let mut bytes = 0u64;
+                    let _ = self.filetree_files(
+                        plan,
+                        entry,
+                        is_engram_settings(plan, entry),
+                        |metadata| {
+                            if !exceeds_plain_file_limit(metadata.len()) {
+                                bytes = bytes.saturating_add(metadata.len());
+                            }
+                        },
+                    );
+                    bytes
+                }
+                CaptureMechanism::WholeDb | CaptureMechanism::PageDb => self.database_bytes(entry),
+                _ => 0,
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The bytes of the largest database that capture first copies whole into
+    /// staging.
+    pub fn largest_snapshot_bytes(self, plan: &CapturePlan) -> u64 {
+        plan.include
+            .iter()
+            .filter(|entry| entry.mechanism == CaptureMechanism::WholeDb)
+            .map(|entry| self.database_bytes(entry))
+            .max()
+            .unwrap_or(0)
     }
 }
 

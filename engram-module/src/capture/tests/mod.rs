@@ -7,6 +7,7 @@ mod page_maps;
 #[cfg(unix)]
 mod plain_file_limits;
 mod repos;
+mod retry;
 mod run;
 mod scheduler;
 mod set_aside;
