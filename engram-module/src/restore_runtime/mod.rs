@@ -235,6 +235,22 @@ pub(crate) fn restore_target_root(
     }
 }
 
+/// The local record of the generation to restore. Without a number that is the
+/// newest one that can be restored: a backup that still waits to upload shares
+/// data with uploaded ones, which only the cloud keeps, and the cloud doesn't
+/// know the waiting one yet.
+fn restore_row(
+    store: &engram_store::EngramStore,
+    rank: Option<u64>,
+) -> Result<Option<engram_store::GenerationRow>, engram_store::EngramStoreError> {
+    if rank.is_none() {
+        if let Some(uploaded) = store.newest_published_generation()? {
+            return Ok(Some(uploaded));
+        }
+    }
+    store.generation(rank)
+}
+
 fn private_target_requested(params: &serde_json::Value) -> Result<bool, (String, String)> {
     match params.get("privateTarget") {
         None => Ok(false),
@@ -291,7 +307,7 @@ impl EngramState {
         let device = requested_generation_device(params)?.unwrap_or(ks.device_pseudonym);
         let own = device == ks.device_pseudonym;
         let local = if own {
-            store.generation(rank).map_err(store_error)?
+            restore_row(store, rank).map_err(store_error)?
         } else {
             None
         };
@@ -376,9 +392,7 @@ impl EngramState {
         // cells carry full CommitRefs: a restore can start from the cell
         // alone.
         let local = if for_this_device {
-            store
-                .generation(seq)
-                .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
+            restore_row(store, seq).map_err(|e| ("store_failed".to_string(), format!("{e}")))?
         } else {
             None
         };
@@ -560,7 +574,8 @@ impl EngramState {
             staging_dir,
             staging_root: kf.data_dir().join("staging").into(),
             cloud: cloud.clone(),
-            published: local.as_ref().is_none_or(|generation| generation.published),
+            cloud_holds_objects: ks.is_cloud_enrollment()
+                || local.as_ref().is_none_or(|generation| generation.published),
             restore_pin,
             keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(

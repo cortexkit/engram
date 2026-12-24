@@ -400,3 +400,33 @@ fn a_computer_without_a_cloud_copy_keeps_every_object() {
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// A backup that still waits to upload shares data with the uploaded one, and
+/// that data is only in the cloud. "The newest" is therefore the uploaded one.
+#[test]
+fn a_restore_of_the_newest_backup_takes_one_that_can_be_restored() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe8) else { return };
+    f.stage();
+    let uploaded = f.publish();
+    let file = f.source.join("tree/data.bin");
+    let before = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"newer than the uploaded backup").unwrap();
+    let (waiting, _) = f.stage();
+    assert!(waiting.device_seq > uploaded.device_seq);
+
+    let target = f.path.join("newest");
+    let reply = f
+        .state
+        .restore_run(&f.with(json!({"targetRoot": target})))
+        .unwrap();
+    assert_eq!(reply["generation"], uploaded.device_seq);
+    let mut restored = BTreeSet::new();
+    contents(&target, &mut restored);
+    assert!(restored.contains(&before));
+
+    // Without the cloud, a waiting backup is not damaged, only incomplete here.
+    f.go_offline();
+    let error = f.restore(&waiting, "waiting").unwrap_err();
+    assert!(error.starts_with("cloud_read_error"), "{error}");
+}

@@ -98,7 +98,7 @@ Run `ck health engram --verbose`. Its summary is one line, such as "Backed up 3 
 
 ### Restore
 
-Choose a backup, or use the newest, and choose what to restore. A trial run prepares the restore without changing anything and needs no confirmation. A real restore needs the person at the computer to confirm.
+Choose a backup, or use the newest uploaded one, and choose what to restore. A trial run prepares the restore without changing anything and needs no confirmation. A real restore needs the person at the computer to confirm.
 
 Restoring or exporting an uploaded backup needs an internet connection, because this computer doesn't keep a full copy of the uploaded data.
 

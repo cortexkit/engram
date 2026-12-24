@@ -77,10 +77,11 @@ pub(crate) struct StagingSource {
     pub(crate) staging_dir: std::path::PathBuf,
     pub(crate) staging_root: SiblingDirs,
     pub(crate) cloud: Option<cloud::CloudTarget>,
-    /// Whether the cloud confirmed this generation. Its staging is incomplete
-    /// by design, so with no cloud to ask, a missing object is a failed read
-    /// and says nothing about the backup.
-    pub(crate) published: bool,
+    /// Whether objects of this generation can be in the cloud alone: it was
+    /// uploaded, or it waits to be and shares data with an uploaded one. With
+    /// no cloud to ask, a missing object is then a failed read and says nothing
+    /// about the backup.
+    pub(crate) cloud_holds_objects: bool,
     pub(crate) restore_pin: Option<cloud::CloudRestorePin>,
     pub(crate) keystore: Arc<keystore::Keystore>,
     pub(crate) missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
@@ -344,7 +345,7 @@ impl StagingSource {
 
     fn find_cloud(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
         let Some(cloud) = self.cloud.as_ref() else {
-            if self.published {
+            if self.cloud_holds_objects {
                 return Err(ObjectReadError {
                     from: ObjectReadSource::Cloud,
                     object_id: *object_id,
