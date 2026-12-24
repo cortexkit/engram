@@ -1,3 +1,4 @@
+use super::super::recovery_renewal;
 use super::super::recovery_seal::{self, RecoverySealKey};
 use super::test_cloud::TestCloud;
 use crate::test_support::{ceremony_test_state, ceremony_test_state_at};
@@ -330,6 +331,141 @@ fn daemon_recover_lost_daemon_reply_can_use_the_managed_worker_after_cleanup() {
     assert_eq!(cloud.sent.len(), 2);
     assert!(cloud.requests.iter().all(|(method, _)| method == "GET"));
     drop(cloud);
+    fresh.cleanup();
+}
+
+/// Run with a vault whose recovery key is not the one that locks the copy.
+fn with_new_vault_key<T>(run: impl FnOnce() -> T) -> T {
+    let reply = json!({"result": {
+        "key_b64url": URL_SAFE_NO_PAD.encode([9; 32]),
+        "recovery_key_id": hex16(&[9; 16]),
+    }});
+    recovery_seal::with_test_reply(
+        Box::leak(reply.to_string().into_bytes().into_boxed_slice()),
+        run,
+    )
+}
+
+fn opened_by_new_key(fresh: &Fresh) -> bool {
+    let ks = fresh.state.enrollment().unwrap();
+    engram_core::wrapper::open_wrapper_v2(
+        &Zeroizing::new([9; 32]),
+        &ks.account_id,
+        &ks.keyset_id,
+        &ks.wrapper_wire,
+    )
+    .is_ok()
+}
+
+/// The cloud as the recovered computer sees it with its own key.
+fn serve_recovered(fresh: &Fresh, server: &TestCloud) -> TestCloud {
+    let ks = fresh.state.enrollment().unwrap();
+    let device = server.for_device(
+        SigningKey::from_bytes(&ks.device_seed)
+            .verifying_key()
+            .to_bytes(),
+    );
+    fresh.state.settings.test_cloud_url(&device.url);
+    device
+}
+
+fn recovery_health(fresh: &Fresh) -> Option<recovery_renewal::RecoveryHealth> {
+    fresh.state.refresh_health_cache();
+    fresh.state.health_cache.read().unwrap().recovery_health
+}
+
+#[test]
+fn a_recovered_computer_moves_the_copy_to_the_new_recovery_key_of_its_vault() {
+    let (server, _, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    fresh
+        .state
+        .recover(&key_request(&server.url, &key))
+        .unwrap();
+    let _device = serve_recovered(&fresh, &server);
+    with_new_vault_key(|| recovery_renewal::check_enrollment(&fresh.state)).unwrap();
+    assert_eq!(recovery_health(&fresh), None);
+    assert!(opened_by_new_key(&fresh));
+    fresh.cleanup();
+}
+
+#[test]
+fn a_recovered_computer_with_a_new_recovery_key_can_lock_out_the_lost_one() {
+    let (server, source, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    fresh
+        .state
+        .recover(&key_request(&server.url, &key))
+        .unwrap();
+    let device = serve_recovered(&fresh, &server);
+    let params = json!({
+        "confirm": true, "workerUrl": device.url,
+        "devicePseudonym": hex16(&source.device_pseudonym),
+    });
+    let reply = with_new_vault_key(|| {
+        let approval = crate::approval::prepare_call(&fresh.state, REVOKE_OP, &params)?;
+        fresh
+            .state
+            .revoke_prepared(&params, approval.revoke.as_ref())
+    })
+    .unwrap();
+    assert_eq!(reply["complete"], true);
+    let roster = control::verify_chain(&server.state.lock().unwrap().chain).unwrap();
+    assert_eq!((roster.devices.len(), roster.key_epoch), (1, 1));
+    assert!(opened_by_new_key(&fresh));
+    fresh.cleanup();
+}
+
+#[test]
+fn repeating_a_recovery_makes_up_for_a_version_that_did_not_note_the_match() {
+    let (server, _, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    let params = key_request(&server.url, &key);
+    let reply = fresh.state.recover(&params).unwrap();
+    // What such a version left behind, after its daily check met the new key.
+    let file = fresh.path.join("keystore.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    stored["recovery_renewal"] = json!({"different_key": true});
+    std::fs::write(&file, stored.to_string()).unwrap();
+    let fresh = fresh.restart();
+    assert_eq!(
+        recovery_health(&fresh),
+        Some(recovery_renewal::RecoveryHealth::DifferentKey)
+    );
+
+    assert_eq!(fresh.state.recover(&params).unwrap(), reply);
+    let _device = serve_recovered(&fresh, &server);
+    with_new_vault_key(|| recovery_renewal::check_enrollment(&fresh.state)).unwrap();
+    assert_eq!(recovery_health(&fresh), None);
+    assert!(opened_by_new_key(&fresh));
+    fresh.cleanup();
+}
+
+#[test]
+fn an_unfinished_recovery_can_still_be_repeated_after_the_vault_got_a_new_key() {
+    let (server, _, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    let params = key_request(&server.url, &key);
+    server.state.lock().unwrap().refuse_rekey = true;
+    assert_eq!(
+        fresh.state.recover(&params).unwrap_err().0,
+        "recovery_rekey_not_committed"
+    );
+    let device = serve_recovered(&fresh, &server);
+    let sent = server.state.lock().unwrap().sent.len();
+    assert_eq!(
+        with_new_vault_key(|| recovery_renewal::check_enrollment(&fresh.state)).unwrap(),
+        recovery_renewal::Checked::RecoveryUnfinished
+    );
+    assert_eq!(server.state.lock().unwrap().sent.len(), sent);
+    drop(device);
+
+    server.state.lock().unwrap().refuse_rekey = false;
+    assert_eq!(fresh.state.recover(&params).unwrap()["complete"], true);
+    let _device = serve_recovered(&fresh, &server);
+    with_new_vault_key(|| recovery_renewal::check_enrollment(&fresh.state)).unwrap();
+    assert!(opened_by_new_key(&fresh));
     fresh.cleanup();
 }
 

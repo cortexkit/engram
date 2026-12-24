@@ -780,6 +780,7 @@ impl EngramState {
                             == operational_pubkey
                 })
                 .ok_or_else(already_enrolled)?;
+            record_opened_copy(kf, &ks, &wrapper_wire)?;
             let mut reply = completed_recovery_reply(&chain, &roster, &ks.device_pseudonym);
             add_recovered_fields(
                 &mut reply,
@@ -792,6 +793,7 @@ impl EngramState {
         if rekey_landed {
             let (reset, reset_wire) = pending_reset.ok_or_else(already_enrolled)?;
             let ks = existing_keystore.ok_or_else(already_enrolled)?;
+            record_opened_copy(kf, &ks, &wrapper_wire)?;
             let pseudonym = ks.device_pseudonym;
             let mut reply = self.finish_recovery_rekey(
                 store,
@@ -934,6 +936,13 @@ impl EngramState {
             locator: recovered.roster_after.wrapper_locator,
             ct_hash: Some(*blake3::hash(&wrapper_wire).as_bytes()),
         });
+        // Opening the copy proves that this person holds its recovery key. A
+        // key that this computer's vault gets later is therefore the newer
+        // one, and the copy moves to it. Without this note the daily check
+        // would take it for an outdated key.
+        if let Some(id) = recovery_key_of(&wrapper_wire) {
+            unknown.record_recovery_renewal(keystore::RecoveryRenewalState::matched(id));
+        }
         let bootstrap = keystore::Keystore {
             unknown: unknown.into_inner(),
             account_id,
@@ -973,6 +982,7 @@ impl EngramState {
                     "the existing enrollment is not the witnessed recovery identity".into(),
                 ));
             }
+            record_opened_copy(kf, &existing, &bootstrap.wrapper_wire)?;
             existing
         } else {
             kf.store_recovered(&bootstrap)
@@ -1078,6 +1088,40 @@ fn decode_recovery_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>, (String, St
     let mut key = Zeroizing::new([0; 32]);
     key.copy_from_slice(&decoded[..32]);
     Ok(key)
+}
+
+/// The vault recovery key that locks `wire`, or `None` for a copy that still
+/// uses the old recovery code.
+fn recovery_key_of(wire: &[u8]) -> Option<[u8; 16]> {
+    engram_core::wrapper::parse_wrapper_frame(wire)
+        .ok()?
+        .recovery_key_id
+}
+
+/// Note that the person's recovery key opened the copy `wire`, on a computer
+/// that already holds the recovered enrollment. Versions before this note
+/// existed left it out, and repeating the recovery makes up for that.
+fn record_opened_copy(
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+) -> Result<(), (String, String)> {
+    let recovery = ks.recovery_renewal();
+    match recovery_key_of(wire) {
+        Some(id) if recovery.last_matched_id != Some(id) => kf
+            .update_recovery_renewal(
+                ks,
+                ks.wrapper_locator,
+                recovery,
+                keystore::RecoveryRenewalState {
+                    last_matched_id: Some(id),
+                    different_key: false,
+                    ..recovery
+                },
+            )
+            .map_err(crate::keystore::ceremony_failure),
+        _ => Ok(()),
+    }
 }
 
 fn recovery_open_refusal(error: RecoverError) -> (String, String) {

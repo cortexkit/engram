@@ -17,6 +17,7 @@ pub(crate) struct CloudState {
     pub sent: Vec<Vec<u8>>,
     pub refuse_append: bool,
     pub refuse_rotation: bool,
+    pub refuse_rekey: bool,
     pub unreadable: bool,
     pub before_append: Option<control::ControlRecord>,
     pub before_rotation: Option<CompetingRotation>,
@@ -63,6 +64,7 @@ impl TestCloud {
             sent: Vec::new(),
             refuse_append: false,
             refuse_rotation: false,
+            refuse_rekey: false,
             unreadable: false,
             before_append: None,
             before_rotation: None,
@@ -406,6 +408,8 @@ fn serve(
             if state.refuse_append
                 || (state.refuse_rotation
                     && matches!(record.body, control::RecordBody::KeyRotate { .. }))
+                || (state.refuse_rekey
+                    && matches!(record.body, control::RecordBody::RosterRekey { .. }))
             {
                 stream
                     .write_all(

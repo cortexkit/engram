@@ -18,6 +18,15 @@ use zeroize::Zeroizing;
 
 type Refusal = (String, String);
 const DAILY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How soon to look again while a recovery on this computer is unfinished.
+const AFTER_RECOVERY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Checked {
+    Done,
+    /// Put off until the recovery that is running here has finished.
+    RecoveryUnfinished,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RecoveryHealth {
@@ -76,12 +85,14 @@ pub(crate) async fn run(state: Arc<EngramState>) {
             result
         })
         .await;
-        if let Ok(Err((code, detail))) = result {
-            tracing::warn!(
+        match result {
+            Ok(Ok(Checked::RecoveryUnfinished)) => timer.reset_after(AFTER_RECOVERY),
+            Ok(Err((code, detail))) => tracing::warn!(
                 code = %code,
                 detail = %detail,
                 "the check of the recovery key did not finish"
-            );
+            ),
+            _ => {}
         }
     }
 }
@@ -92,26 +103,40 @@ fn daily_timer() -> tokio::time::Interval {
     timer
 }
 
-pub(crate) fn check_enrollment(state: &EngramState) -> Result<(), Refusal> {
+pub(crate) fn check_enrollment(state: &EngramState) -> Result<Checked, Refusal> {
     let (Some(kf), Some(store), Some(ks)) = (
         state.keystore.as_ref(),
         state.store.as_ref(),
         state.enrollment_checked()?,
     ) else {
-        return Ok(());
+        return Ok(Checked::Done);
     };
+    // Installing a recovered enrollment wakes this check while the recovery
+    // still has a step to go. If it locked the copy to the vault's new key now,
+    // repeating an interrupted recovery with the old key could no longer open
+    // it. The recovery is recorded before its enrollment is installed, so it
+    // has to be read after the enrollment.
+    if store
+        .pending_recovery_confirm()
+        .map_err(crate::store_error)?
+        .as_ref()
+        .is_some_and(super::has_recovery_witness)
+    {
+        return Ok(Checked::RecoveryUnfinished);
+    }
     if ks.cloud_purged || !ks.is_cloud_enrollment() {
-        return Ok(());
+        return Ok(Checked::Done);
     }
     let Some(target) = state.cloud_target_for_read(&serde_json::Value::Null)? else {
-        return Ok(());
+        return Ok(Checked::Done);
     };
     ensure_worker_token_resyncing(&target, &ks, Some(kf)).map_err(cloud_route_error)?;
     let ks = kf
         .load()
         .map_err(ceremony_failure)?
         .ok_or_else(enrollment_changed)?;
-    check_all(&target, kf, store, ks, || state.recovery_seal_key())
+    check_all(&target, kf, store, ks, || state.recovery_seal_key())?;
+    Ok(Checked::Done)
 }
 
 /// The start-up and daily check: renew a format-2 copy whose vault key
