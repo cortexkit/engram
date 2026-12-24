@@ -168,7 +168,9 @@ impl EngramStore {
             conn.execute(
                 "INSERT OR IGNORE INTO session_local_authority(session_ref)
                  SELECT ?1 WHERE NOT EXISTS(
-                     SELECT 1 FROM session_handed_off WHERE session_ref=?1)",
+                     SELECT 1 FROM session_handed_off WHERE session_ref=?1
+                 ) AND NOT EXISTS(
+                     SELECT 1 FROM session_hub_receiver_fences WHERE session_ref=?1)",
                 [session],
             )?;
             let mut lost = 0;

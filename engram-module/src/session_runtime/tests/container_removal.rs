@@ -997,6 +997,50 @@ fn a_new_message_in_a_session_discarded_elsewhere_reaches_the_cloud_real_worker(
     rig.close();
 }
 
+/// Only an empty container that this computer has bound itself says that the
+/// uploaded copy is gone. Any other answer keeps the records and grants nothing.
+#[test]
+fn records_of_an_upload_are_kept_unless_the_container_is_bound_here_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let rig = rig!(*b"container-notour");
+    session_fix_acquire(&rig.state, &rig.target, rig.id);
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+    door_admit(&rig.state, rig.id, 0, PAYLOAD).unwrap();
+    session_idle_settle(&rig.state, &rig.target, rig.id);
+    let record = || rig.store().session_cloud_record(rig.id).unwrap();
+    let uploaded = record();
+    assert!(uploaded.confirmed.is_some());
+    let answer = |changed: serde_json::Value| {
+        let mut status = json!({
+            "holder": hex16(&rig.ks().device_pseudonym),
+            "unexpired": true,
+            "tokenSeq": 0,
+            "handoffTo": null,
+        });
+        for (name, value) in changed.as_object().unwrap() {
+            status[name] = value.clone();
+        }
+        rig.state
+            .forget_missing_cloud_copy(&rig.ks(), rig.id, rig.store(), &status)
+            .unwrap_err()
+            .0
+    };
+    for other in [
+        json!({"holder": hex16(&[0x77; 16])}),
+        json!({"holder": null}),
+        json!({"unexpired": false}),
+        json!({"tokenSeq": 1}),
+        json!({"handoffTo": hex16(&[0x77; 16])}),
+    ] {
+        assert_eq!(answer(other.clone()), "lease_acquiring");
+        assert_eq!(record(), uploaded, "{other}");
+    }
+    assert_eq!(answer(json!({})), "lease_acquiring");
+    assert_eq!(record().confirmed, None);
+    rig.close();
+}
+
 /// A copy of the whole disk from before the discard brings back engram's own
 /// records about a container that no longer exists. `pruned` is a payload that
 /// was already dropped here, because the cloud had it.

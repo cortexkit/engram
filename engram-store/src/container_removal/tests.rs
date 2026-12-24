@@ -511,6 +511,43 @@ fn a_missing_cloud_copy_counts_only_bytes_that_nobody_discarded_as_lost() {
     }
 }
 
+/// A move gave the conversation to another computer, or is still bringing it
+/// here. That its cloud copy is gone doesn't make it this computer's.
+#[test]
+fn a_moved_conversation_stays_moved_without_its_cloud_copy() {
+    for table in [
+        None,
+        Some("session_handed_off"),
+        Some("session_hub_receiver_fences"),
+    ] {
+        let (_dir, s) = store();
+        lease(&s, LeaseState::Active, TERM);
+        append(&s, A, 0, b"alpha");
+        confirm(&s, &signed(&[(A, b"alpha")], vec![]));
+        if let Some(table) = table {
+            sql(
+                &s,
+                &format!(
+                    "INSERT INTO session_cuts(cut_id,data) VALUES(zeroblob(16),x'');
+                     INSERT INTO {table}(session_ref,cut_id)
+                     SELECT session_ref,zeroblob(16) FROM lease_state"
+                ),
+            );
+        }
+        let record = s.session_cloud_record(SESSION).unwrap();
+        assert!(s.forget_missing_cloud_copy(&record).unwrap().is_some());
+        let held = s
+            .inner
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM session_local_authority", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(held, i64::from(table.is_none()), "{table:?}");
+    }
+}
+
 /// The program before this table reads the same store after a downgrade.
 #[test]
 fn the_previous_program_sees_an_ordinary_conversation_without_cloud_records() {

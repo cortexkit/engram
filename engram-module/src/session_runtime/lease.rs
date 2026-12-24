@@ -751,7 +751,7 @@ impl EngramState {
     /// store is an old copy from before that. The records would keep every later
     /// upload from being confirmed, so drop them and start over with what is
     /// kept here. Called with the session's upload lane held.
-    fn forget_missing_cloud_copy(
+    pub(super) fn forget_missing_cloud_copy(
         &self,
         ks: &keystore::Keystore,
         session_ref: [u8; 16],
