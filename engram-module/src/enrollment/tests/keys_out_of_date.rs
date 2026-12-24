@@ -3,7 +3,7 @@ use crate::test_support::{ceremony_test_state, kdf};
 use crate::*;
 use engram_core::control::{self, ControlRecord, RecordBody};
 
-struct TestHome(std::path::PathBuf);
+pub(super) struct TestHome(pub(super) std::path::PathBuf);
 
 impl Drop for TestHome {
     fn drop(&mut self) {
@@ -11,7 +11,7 @@ impl Drop for TestHome {
     }
 }
 
-fn primary() -> (TestHome, EngramState, serde_json::Value) {
+pub(super) fn primary() -> (TestHome, EngramState, serde_json::Value) {
     let (path, state) = ceremony_test_state();
     let path = TestHome(path);
     let claims =
@@ -37,7 +37,7 @@ fn primary() -> (TestHome, EngramState, serde_json::Value) {
     )
 }
 
-fn signer(ks: &keystore::Keystore) -> ed25519_dalek::SigningKey {
+pub(super) fn signer(ks: &keystore::Keystore) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
 }
 
@@ -70,7 +70,10 @@ fn rotation(ks: &keystore::Keystore) -> Vec<ControlRecord> {
     vec![genesis, add, rotate]
 }
 
-fn stage(state: &EngramState, capture: &serde_json::Value) -> engram_store::GenerationRow {
+pub(super) fn stage(
+    state: &EngramState,
+    capture: &serde_json::Value,
+) -> engram_store::GenerationRow {
     state.backup_run_management(capture).unwrap();
     state
         .store

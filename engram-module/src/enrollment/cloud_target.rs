@@ -245,7 +245,8 @@ impl EngramState {
                 params["enableAttestation"].as_str().map(str::to_string),
             )
             .with_usage_observer(self.usage_observer())
-            .with_sync_cleanup(self.sync_cleanup()),
+            .with_sync_cleanup(self.sync_cleanup())
+            .with_membership(self.membership.clone()),
         ))
     }
 
@@ -254,14 +255,17 @@ impl EngramState {
         params: &serde_json::Value,
         ks: &keystore::Keystore,
     ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
-        let target = self.cloud_target_for_read(params)?;
-        if target.as_ref().is_some_and(|target| {
-            ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()).is_err()
-        }) {
+        let Some(target) = self.cloud_target_for_read(params)? else {
+            return Ok(None);
+        };
+        match ensure_worker_token_resyncing(&target, ks, self.keystore.as_ref()) {
+            Ok(_) => Ok(Some(target)),
+            Err(error) if error.is_device_not_enrolled_refusal() && target.jwt.is_empty() => {
+                Err(backup_app::not_in_backup())
+            }
             // Keep the unminted fallback for reads using an account JWT.
-            return self.cloud_target_for_read(params);
+            Err(_) => self.cloud_target_for_read(params),
         }
-        Ok(target)
     }
 }
 

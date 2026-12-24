@@ -731,6 +731,7 @@ pub(crate) async fn handle_management_request_from(
     }
     if method == BACKUP_OVERVIEW_OP {
         let _ = jobs::blocking(state, crate::backup_enable::observe).await;
+        crate::enrollment::membership::look(state);
     }
     if request.method == backup_app::watch::WATCH {
         return backup_app::watch::start(frame, writer, state).await;

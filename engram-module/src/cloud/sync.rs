@@ -18,7 +18,10 @@ impl CloudTarget {
         &self,
         keystore: &crate::keystore::Keystore,
     ) -> Result<SyncStateView, CloudError> {
-        self.sync_state_for_device(keystore.account_id, keystore.device_seed)
+        let synced = self.sync_state_for_device(keystore.account_id, keystore.device_seed);
+        self.membership
+            .observe(keystore.device_pseudonym, synced.as_ref().err());
+        synced
     }
 
     pub(super) fn sync_state_for_device(

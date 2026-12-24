@@ -9,6 +9,7 @@ pub(crate) use left_out::*;
 pub(crate) use repos::*;
 pub(crate) use status::*;
 
+use crate::backup_app::REMOVED_COMPUTER_SENTENCE;
 use crate::*;
 
 const HEALTH_DETAIL_LIMIT: usize = 160;
@@ -26,7 +27,6 @@ pub(crate) const STARTING_UP_HEALTH_SUMMARY: &str =
 /// neither history is lost. It keeps refusing until a person steps in.
 pub(crate) const COPIED_COMPUTER_SENTENCE: &str = "Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk.";
 const COPIED_COMPUTER_CODE: &str = "cloud_equivocation_detected";
-const REMOVED_COMPUTER_SENTENCE: &str = "This computer was removed from your backups.";
 
 // Declaration order is display order, not the precedence for classifying a session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,6 +200,7 @@ pub(crate) struct StoreRefreshFailure {
 #[derive(Default, Clone)]
 pub(crate) struct HealthSnapshot {
     pub(crate) account_id: Option<[u8; 16]>,
+    pub(crate) device: Option<[u8; 16]>,
     pub(crate) backup_pause: Option<engram_store::BackupPause>,
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
@@ -1328,6 +1329,9 @@ impl EngramState {
             journal.sizes = None;
             journal.error = Some(error.clone());
         }
+        let removed = snap
+            .device
+            .is_some_and(|device| self.membership.is_removed(device));
         let mut session_non_recovery_problem = false;
         let mut raw_session_problems = Vec::new();
         if snap.local_sessions_only {
@@ -1488,6 +1492,7 @@ impl EngramState {
             && !verify_degraded
             && !keystore_unreadable
             && !snap.keys_out_of_date
+            && !removed
             && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
@@ -1568,6 +1573,14 @@ impl EngramState {
         if snap.keys_out_of_date {
             detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);
             summary_reasons.insert(0, keystore::KEYS_OUT_OF_DATE_MESSAGE.into());
+        }
+        if removed
+            && !summary_reasons
+                .iter()
+                .any(|reason| reason.starts_with(REMOVED_COMPUTER_SENTENCE.trim_end_matches('.')))
+        {
+            detail = format!("{REMOVED_COMPUTER_SENTENCE} {detail}");
+            summary_reasons.insert(0, REMOVED_COMPUTER_SENTENCE.into());
         }
         if let Some(failure) = &key_failure {
             detail = format!("{} {detail}", failure.sentence());
@@ -1655,6 +1668,8 @@ impl EngramState {
             Some(("keystore_unreadable", detail.as_str()))
         } else if let Some(failure) = &key_failure {
             Some((failure.code(), failure.sentence()))
+        } else if removed {
+            Some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE))
         } else if snap.keys_out_of_date {
             Some(("keys_out_of_date", keystore::KEYS_OUT_OF_DATE_MESSAGE))
         } else if let Some(failure) = degrading_publish_failure {
@@ -2369,6 +2384,9 @@ impl EngramState {
             account_id: enrollment
                 .as_ref()
                 .map(|enrolled| enrolled.state.account_id),
+            device: enrollment
+                .as_ref()
+                .map(|enrolled| enrolled.state.device_pseudonym),
             backup_pause: enrollment.as_ref().and_then(|enrolled| {
                 self.store
                     .as_ref()?

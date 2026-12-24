@@ -316,11 +316,21 @@ impl EngramState {
         let ks = self.enrollment_checked()?.ok_or_else(super::not_enrolled)?;
         let query = Query::new(params, &ks)?;
         let after = query.after(params)?;
+        let target = self.backup_read_target(params)?;
+        let page = GenerationPage::read(&target, &ks, after)
+            .map_err(|refusal| self.explain_read_refusal(ks.device_pseudonym, refusal))?;
+        query.reply(page, ks.device_pseudonym, self.store.as_ref())
+    }
+
+    /// The cloud for a list or a browse, which signs in with its first request.
+    pub(super) fn backup_read_target(&self, params: &Value) -> Result<cloud::CloudTarget, Refusal> {
         let target = self
             .cloud_target_for_publish(params)?
             .ok_or_else(super::no_cloud)?;
-        let page = GenerationPage::read(&target, &ks, after)?;
-        query.reply(page, ks.device_pseudonym, self.store.as_ref())
+        if let Some(kf) = &self.keystore {
+            crate::enrollment::install_stale_head_resync(&target, kf);
+        }
+        Ok(target)
     }
 }
 

@@ -71,6 +71,8 @@ async fn stream(
         .keystore
         .as_ref()
         .map(crate::keystore::KeystoreFile::subscribe_enrollment_changes);
+    let mut membership = state.membership.subscribe();
+    crate::enrollment::membership::look(state);
     // Time alone can change staleness and the scheduling projection. Usage has
     // its own cadence, and even a slow cloud refresh cannot delay local events.
     let mut clock = tokio::time::interval_at(
@@ -99,7 +101,11 @@ async fn stream(
                 tokio::time::sleep_until(next_progress).await;
                 let _ = changes.changed().await;
             } => (None, None),
-            _ = clock.tick() => (None, None),
+            _ = membership.changed() => (None, None),
+            _ = clock.tick() => {
+                crate::enrollment::membership::look(state);
+                (None, None)
+            },
             _ = setup_reads.tick(), if previous.as_ref().is_some_and(|(account, _)| account.is_none()) => {
                 jobs::blocking(state, crate::backup_enable::observe).await?;
                 continue;

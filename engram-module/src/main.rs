@@ -442,6 +442,7 @@ where
         process_started_at: tokio::time::Instant::from_std(process_started_at),
         backup_setup: Default::default(),
         backup_join_incoming: Default::default(),
+        membership: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),

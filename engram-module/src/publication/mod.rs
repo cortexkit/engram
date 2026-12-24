@@ -336,6 +336,9 @@ impl EngramState {
         // the cutover runbook exports against the old Worker before deploying
         // the new one. The preflight guards mutating calls.
         let token = ensure_worker_token_resyncing(&target, &keystore, Some(keystore_file));
+        if matches!(&token, Err(error) if error.is_device_not_enrolled_refusal()) {
+            return Err(backup_app::not_in_backup());
+        }
         if job.is_none() {
             self.preflight_export_point(&keystore, generation_seq, Some(&target), false)?;
         }

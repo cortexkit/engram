@@ -152,6 +152,14 @@ impl CloudTarget {
         self
     }
 
+    pub(crate) fn with_membership(
+        mut self,
+        membership: crate::enrollment::membership::Membership,
+    ) -> Self {
+        self.membership = membership;
+        self
+    }
+
     pub(crate) fn cleanup_synced_deletions(
         &self,
         ks: &crate::keystore::Keystore,
@@ -175,6 +183,19 @@ impl CloudTarget {
     /// Mint a worker token, sending through `send`, which runs the signed
     /// request once or within a retry bound, and cache the token.
     pub(super) fn mint_worker_token_with(
+        &self,
+        creds: &MintCreds,
+        send: impl FnOnce(
+            &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
+        ) -> Result<HttpReply, CloudError>,
+    ) -> Result<String, CloudError> {
+        let minted = self.mint_and_cache(creds, send);
+        self.membership
+            .observe(creds.device_pseudonym, minted.as_ref().err());
+        minted
+    }
+
+    fn mint_and_cache(
         &self,
         creds: &MintCreds,
         send: impl FnOnce(

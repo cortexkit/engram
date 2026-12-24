@@ -37,6 +37,10 @@ pub(crate) struct CloudState {
     pub readers_pending: Vec<[u8; 16]>,
     pub setup_permit: Option<SetupPermit>,
     pub setup_drop_genesis_reply: bool,
+    /// Serve every computer at this one address and judge each by its own key,
+    /// as the Worker does: a sign-in at an old head is stale, and a key that the
+    /// history no longer lists is refused.
+    pub judge_by_key: bool,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
@@ -81,6 +85,7 @@ impl TestCloud {
             readers_pending: Vec::new(),
             setup_permit: None,
             setup_drop_genesis_reply: false,
+            judge_by_key: false,
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -140,6 +145,30 @@ fn serve(
     let (method, path, body, headers) = mock_read_request_with_headers(stream);
     state.requests.push((method.clone(), path.clone()));
     let family = path.rsplit('/').next().unwrap();
+    let mut joiner = joiner;
+    if state.judge_by_key && matches!(family, "sync-challenge" | "sync" | "auth") {
+        let roster = control::verify_chain(&state.chain).unwrap();
+        let key = match family {
+            "sync-challenge" => crate::hex_to_32(&headers["x-engram-device-key"]).unwrap(),
+            "sync" => {
+                serde_json::from_slice::<sync::SyncRequest>(&body)
+                    .unwrap()
+                    .device_public
+            }
+            _ => {
+                let end = 4 + u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+                let signed = engram_core::signed_req::req_from_bytes(&body[4..end]).unwrap();
+                if signed.control_head != roster.head {
+                    return reject(stream, 409, "device_auth_account_mismatch");
+                }
+                signed.signer_pubkey
+            }
+        };
+        if !roster.devices.contains_key(&key) {
+            return reject(stream, 403, "device_not_enrolled");
+        }
+        joiner = Some(key);
+    }
     if let Some(permit) = &state.setup_permit {
         let token = headers.get("x-engram-enable-attestation");
         let wrapper = method == "PUT" && path.starts_with("/wrapper/");

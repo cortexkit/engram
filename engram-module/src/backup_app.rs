@@ -51,6 +51,15 @@ fn not_enrolled() -> Refusal {
     ("not_enrolled".into(), "Run engram.enroll first.".into())
 }
 
+/// The account no longer lists this computer, so the cloud answers none of its
+/// reads.
+pub(crate) const NOT_IN_BACKUP_CODE: &str = "not_in_backup";
+pub(crate) const REMOVED_COMPUTER_SENTENCE: &str = "This computer was removed from your backups.";
+
+pub(crate) fn not_in_backup() -> Refusal {
+    (NOT_IN_BACKUP_CODE.into(), REMOVED_COMPUTER_SENTENCE.into())
+}
+
 pub(crate) const NO_CLOUD_CODE: &str = "publish_cloud_not_configured";
 /// An upload that stopped to make way for a person's request.
 pub(crate) const STEPPED_ASIDE_CODE: &str = "upload_stepped_aside";

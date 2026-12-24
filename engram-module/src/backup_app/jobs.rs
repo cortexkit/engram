@@ -280,6 +280,10 @@ impl Jobs {
                     "The job stopped on an internal failure.".into(),
                 ))
             });
+            let result = result.map_err(|refusal| match state.enrollment() {
+                Some(ks) => state.explain_read_refusal(ks.device_pseudonym, refusal),
+                None => refusal,
+            });
             job.finish(result.map_err(Refusal::from), &params, kind);
             let mut active = state.backup_jobs.active.lock().unwrap();
             drop(guard);
@@ -409,6 +413,11 @@ fn prepare(
     }
     if kind == BackupJobKind::Export {
         state.validate_export_job(params, &enrollment)?;
+    }
+    if state.membership.is_removed(enrollment.device_pseudonym) {
+        // Nobody should have to confirm what the cloud then refuses. Ask it
+        // again first, because its last answer may be out of date.
+        state.cloud_worker_target_for_read(params, &enrollment)?;
     }
     let summary = approval::prepare(state, method, params)?;
     let active = state.backup_jobs.active.lock().unwrap();

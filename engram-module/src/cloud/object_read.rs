@@ -24,15 +24,24 @@ impl CloudTarget {
             .ok_or_else(|| CloudError::Http("generations page omitted rows".into()))
     }
 
-    /// Management polls spend at most one mint and one generations request.
+    /// Management polls spend at most one mint and one generations request. Only
+    /// if another computer changed the account since the last sync, the installed
+    /// resync runs in between.
     pub(crate) fn backup_generation_page(
         &self,
         ks: &crate::keystore::Keystore,
         after: Option<&str>,
     ) -> Result<serde_json::Value, CloudError> {
-        let token = self
-            .mint_worker_token_once(&Self::mint_credentials(ks))
-            .map_err(AttemptError::into_cloud_error)?;
+        let creds = Self::mint_credentials(ks);
+        let token = match self
+            .mint_worker_token_once(&creds)
+            .map_err(AttemptError::into_cloud_error)
+        {
+            Err(error) if error.is_stale_head_mint_refusal() => {
+                self.resync_after_stale_head(&creds).ok_or(error)?
+            }
+            minted => minted?,
+        };
         self.read_generations_page(&ks.account_id, &ks.device_pseudonym, after, token)
             .map_err(AttemptError::into_cloud_error)
     }

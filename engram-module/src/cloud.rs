@@ -222,6 +222,7 @@ pub struct CloudTarget {
     stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
     usage_observer: Option<crate::backup_app::UsageObserver>,
     sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
+    membership: crate::enrollment::membership::Membership,
     #[cfg(test)]
     object_read_metrics: Option<std::sync::Arc<object_read_metrics::ObjectReadMetrics>>,
 }
@@ -240,6 +241,7 @@ impl CloudTarget {
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: None,
             sync_cleanup: None,
+            membership: Default::default(),
             #[cfg(test)]
             object_read_metrics: None,
         }

@@ -1241,6 +1241,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `invalid_request` | Invalid parameters, including a bad page limit, request key, job id, restore start with `dryRun:true`, an out-of-range pause time, or a watch without a subscription frame or available correlation. |
 | `invalid_cursor` | `backup.list`, `backup.browse`, or `backup.history`: invalid cursor or mismatched query. |
 | `not_enrolled` | Backup is not turned on for this computer. The overview and its watch don't refuse with it; they answer `state: "off"`. |
+| `not_in_backup` | `backup.list`, `backup.browse`, and a restore or export, also as a job's refusal: another computer took this one off the account, so the cloud answers none of its reads. The message is "This computer was removed from your backups." |
 | `no_storage`, `store_error` | Required local storage is unavailable or a local read/write failed. |
 | `cloud_config_invalid`, `publish_cloud_not_configured`, `cloud_read_error` | Invalid cloud settings, absent Worker configuration, or failed usage/generation reads. Overview reports cloud configuration problems as a failing value. An unreadable keystore also yields a failing overview; usage then returns `{}`. Missing peer summaries do not by themselves refuse `backup.computers`. |
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |
@@ -1272,13 +1273,18 @@ pause degrades health. `failing` copies the selected health code and plain
 sentence. Named health codes include `cloud_config_invalid`,
 `publish_cloud_not_configured`, `restore_recovery_pending`,
 `keystore_unreadable`, `keys_unavailable`, `keystore_vault_conflict`,
-`keys_missing`, `keys_out_of_date`, `capture_halted`, `paused`,
+`keys_missing`, `keys_out_of_date`, `publish_device_not_enrolled` (this computer
+was removed from the account), `capture_halted`, `paused`,
 `publish_stale`, `verify_failed`, `store_failed`, and
 `backup_health_degraded`. Publish and capture failures can instead retain
 their classified codes, such as `publish_storage_ceiling_exceeded`,
 `publish_cloud_unreachable`, `publish_cloud_publish_terminal`,
 `stale_publication_base`, or `capture_failed`. The set is open: display the
 supplied `sentence` even if the app does not recognize the code.
+
+Reading or watching the overview also makes this computer ask the cloud in the
+background whether it is still in the account, at most every five minutes. The
+answer arrives as a change of a watch, or in a later read.
 
 ### Backup-app gap coverage
 

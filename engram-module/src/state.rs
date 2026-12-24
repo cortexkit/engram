@@ -453,6 +453,7 @@ pub(crate) struct EngramState {
     pub(crate) backup_request_keys: backup_app::request_keys::RequestKeys,
     pub(crate) backup_setup: crate::backup_enable::SetupCoordinator,
     pub(crate) backup_join_incoming: crate::backup_join::IncomingCoordinator,
+    pub(crate) membership: crate::enrollment::membership::Membership,
     /// Pending runs left unresolved by the latest boot recovery pass.
     pub(crate) unrecovered_restore_runs: std::sync::atomic::AtomicUsize,
     /// Bounded diagnostic samples; the count above includes every unresolved run.
@@ -603,6 +604,7 @@ impl Default for EngramState {
             process_started_at: tokio::time::Instant::now(),
             backup_setup: Default::default(),
             backup_join_incoming: Default::default(),
+            membership: Default::default(),
             capture_failure_gate: std::sync::RwLock::new(
                 CaptureFailureGateEvaluation::NotEvaluated,
             ),

@@ -150,10 +150,9 @@ impl EngramState {
             return Err(super::not_enrolled());
         };
         let browse = Browse::new(params, account, ks.device_pseudonym)?;
-        let target = self
-            .cloud_target_for_publish(params)?
-            .ok_or_else(super::no_cloud)?;
-        let key = GenerationKey::read(&target, &ks, browse.computer, browse.rank)?;
+        let target = self.backup_read_target(params)?;
+        let key = GenerationKey::read(&target, &ks, browse.computer, browse.rank)
+            .map_err(|refusal| self.explain_read_refusal(ks.device_pseudonym, refusal))?;
         if browse.cursor.as_ref().is_some_and(|cursor| {
             cursor.object != key.object_id || cursor.commit != key.commit_hash
         }) {

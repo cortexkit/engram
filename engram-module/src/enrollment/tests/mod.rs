@@ -14,6 +14,7 @@ mod real_conflicts;
 mod recover;
 mod recovery_move;
 mod recovery_renewal;
+mod removed;
 mod revoke_journal;
 mod revoke_recovery_key;
 mod rotation;

@@ -283,7 +283,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.
 - **"Cloud backup failing: the cloud could not be reached."** Check your network connection.
 - **"Backup and Restore can't verify the server's certificate. A company network or an antivirus program may be inspecting the connection."** This can also appear when restoring from the cloud (`cloud_certificate_unverified`). Backup and Restore accepts certificate authorities trusted by this computer, but still refuses expired certificates and certificates for the wrong server name. Ask your network administrator to check the certificate settings if this persists.
-- **"This computer was removed from your backups."** Another computer took this one off your backup account, so it no longer uploads.
+- **"This computer was removed from your backups."** Another computer took this one off your backup account, so it no longer uploads. It can't list, restore or export backups either.
 - **"Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk."** Two computers hold the same setup, for example after a migration, and the other one made the newest backup. This computer stops backing up, so that neither overwrites the other's backups. Keep only one of the two in use.
 - **"Cloud backup failing: the cloud refused the backup."** The cloud turned down the upload. Check the verbose health output for the reason.
 - **"Cloud backup failing: local backup files are missing."** Files for a waiting backup are gone from the data folder.
