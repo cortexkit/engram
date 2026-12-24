@@ -253,6 +253,47 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
 
 #[test]
 fn later_enrollment_first_copy_publishes_all_258_gaps() {
+    // Every record ends its slab, and one commit takes 257 of them.
+    let partial = first_copy_in_two_parts([0x93; 16], 258, 1, 515);
+    if let Some(partial) = partial {
+        assert_eq!(record_bytes(&partial).0, 257);
+    }
+}
+
+#[test]
+fn later_enrollment_first_copy_stops_a_part_at_the_byte_limit() {
+    const RECORD: usize = 1024 * 1024;
+    // 61 MiB leave less than a full slab below the limit, so the first part
+    // ends before the 62nd record, which has sequence 124.
+    let partial = first_copy_in_two_parts([0x92; 16], 66, RECORD, 123);
+    if let Some(partial) = partial {
+        let (slabs, bytes) = record_bytes(&partial);
+        assert_eq!(slabs, 61, "far fewer than one commit may hold");
+        assert!(bytes <= session::writer::LOCAL_BACKLOG_FOLD_BYTES as u64);
+    }
+}
+
+/// How many record slabs a saved fold uploads, and their plaintext bytes.
+fn record_bytes(plan: &engram_store::WriterFoldPlan) -> (usize, u64) {
+    let slabs: Vec<_> = plan
+        .objects
+        .iter()
+        .filter(|object| object.sealed_metadata.is_none())
+        .map(|object| object.raw_len)
+        .collect();
+    (slabs.len(), slabs.iter().sum())
+}
+
+/// Copy `records` records of `size` bytes, each after a discarded one of
+/// another stream, to the cloud. The reply to the first published head gets
+/// lost and the daemon restarts before the rest. Returns the first part's saved plan, or `None`
+/// without a Worker runtime.
+fn first_copy_in_two_parts(
+    session: [u8; 16],
+    records: u64,
+    size: usize,
+    first_part: u64,
+) -> Option<engram_store::WriterFoldPlan> {
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -263,10 +304,7 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let session = [0x93; 16];
-    let Some((worker, path, state, target, _)) = held_fixture(3, session) else {
-        return;
-    };
+    let (worker, path, state, target, _) = held_fixture(3, session)?;
     let _clock = super::scheduler::RecoveryClock;
     let started = session_wall_now_ms();
     cloud::SESSION_TEST_NOW_MS.set(Some(started));
@@ -274,9 +312,10 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
     let keys = state.enrollment().unwrap();
     let (local_path, local) = ceremony_test_state();
     let store = local.store.as_ref().unwrap();
-    for offset in 0u64..258 {
-        admit(&local, session, A, offset, b"a").unwrap();
-        admit(&local, session, B, offset, &[offset as u8]).unwrap();
+    let content = |at: u64| vec![at as u8; size];
+    for at in 0..records {
+        admit(&local, session, A, at, b"a").unwrap();
+        admit(&local, session, B, at * size as u64, &content(at)).unwrap();
     }
     assert_eq!(
         session_door::execute(
@@ -286,7 +325,7 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
             &json!({"sessionRef":hex16(&session)}),
         )
         .unwrap(),
-        json!({"floor":258}),
+        json!({"floor":records}),
     );
     while store.prune_session_discard_batch(session, A).unwrap() {}
     install_enrollment(&local, &keys);
@@ -315,16 +354,30 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
         "the first CAS reply was not dropped"
     );
     let partial = store.pending_writer_fold_plan(session).unwrap().unwrap();
-    assert_eq!(partial.last_seq, 515);
-    assert_eq!(
+    assert_eq!(partial.last_seq, first_part);
+    let (_, head) =
         read_current_session_token(&observed, &keys, session, crate::ObjectReadCaller::Other)
             .unwrap()
-            .unwrap()
-            .1
-            .body
-            .last_seq,
-        partial.last_seq,
-    );
+            .unwrap();
+    assert_eq!(head.body.last_seq, partial.last_seq);
+    let commit = session::state::read_authenticated_commit(
+        &observed,
+        &keys,
+        head.body.folded_commit.as_ref().unwrap(),
+        None,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap();
+    let engram_core::commit::DecodedSessionCommit::V2(commit) = commit else {
+        panic!("unsigned floor");
+    };
+    let floors: Vec<_> = commit
+        .body
+        .streams
+        .iter()
+        .map(|stream| (stream.label.as_str(), stream.floor))
+        .collect();
+    assert_eq!(floors, [(A, records), (B, 0)], "the first part signs them");
     drop(local);
 
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
@@ -342,13 +395,13 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
                 .unwrap();
         if head
             .as_ref()
-            .is_some_and(|(_, token)| token.body.last_seq == 516)
+            .is_some_and(|(_, token)| token.body.last_seq == 2 * records)
         {
             break;
         }
     }
     let (_, head) = head.expect("promotion published no head");
-    assert_eq!(head.body.last_seq, 516);
+    assert_eq!(head.body.last_seq, 2 * records);
     let confirmed = store.session_confirmed_state(session).unwrap().unwrap();
     let floor = confirmed
         .streams
@@ -356,11 +409,11 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
         .find(|stream| stream.label == A)
         .unwrap();
     let mut sha = RunningSha256::new();
-    sha.update(&[b'a'; 258]);
-    assert_eq!((floor.floor, floor.end), (258, 258));
+    sha.update(&vec![b'a'; records as usize]);
+    assert_eq!((floor.floor, floor.end), (records, records));
     assert_eq!(floor.sha_chaining, sha.chaining_value());
     assert_eq!(floor.sha_tail, sha.tail());
-    let mut offset = 0;
+    let mut at = 0;
     session::state::visit_records(
         &observed,
         &keys,
@@ -369,19 +422,20 @@ fn later_enrollment_first_copy_publishes_all_258_gaps() {
         crate::ObjectReadCaller::Other,
         |seq, record| {
             assert_eq!(record.stream, B);
-            assert_eq!(seq, 2 * offset + 2);
-            assert_eq!(record.offset, offset);
-            assert_eq!(record.bytes, [offset as u8]);
-            offset += 1;
+            assert_eq!(seq, 2 * at + 2);
+            assert_eq!(record.offset, at * size as u64);
+            assert!(record.bytes == content(at));
+            at += 1;
             Ok(())
         },
     )
     .unwrap();
-    assert_eq!(offset, 258);
+    assert_eq!(at, records);
     drop(local);
     drop(state);
     std::fs::remove_dir_all(local_path).unwrap();
     std::fs::remove_dir_all(path).unwrap();
+    Some(partial)
 }
 
 #[test]

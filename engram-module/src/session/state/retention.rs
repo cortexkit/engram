@@ -94,6 +94,10 @@ fn stream(label: String, end: u64) -> SessionStream {
 
 /// Select a bounded prefix of the readable suffix of every stream, using the
 /// original WAL sequences rather than walking the sparse sequence space.
+///
+/// One pass takes at most as many bytes as an ordinary fold of local records,
+/// because its records and sealed objects are in memory together. The rest
+/// follows in later passes, and the first one already signs the stream floors.
 pub(super) fn first_copy_records(
     store: &engram_store::EngramStore,
     session: [u8; 16],
@@ -128,6 +132,7 @@ pub(super) fn first_copy_records(
         .ok_or("first_copy_floor_sequence_invalid")?;
     let mut slabs = 0;
     let mut slab_bytes = 0;
+    let mut closed_bytes = 0;
     // An active lease can take new appends during publication. The sequence
     // snapshot bounds both the payloads and their indexed stream ends.
     'pages: loop {
@@ -166,7 +171,12 @@ pub(super) fn first_copy_records(
                 return Err("first_copy_floor_record_too_large".into());
             }
             if records.is_empty() || seq != last + 1 || slab_bytes + raw.len() > budget {
-                if slabs == engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
+                closed_bytes += slab_bytes;
+                // Stop before a slab that might not fit whole, so that a pass
+                // doesn't end with a small slab.
+                if slabs == engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS
+                    || closed_bytes + budget > super::super::writer::LOCAL_BACKLOG_FOLD_BYTES
+                {
                     // This record goes in the next pass. Check indexed ends
                     // through only the prefix being published now.
                     through = seq - 1;
